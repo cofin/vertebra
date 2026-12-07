@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import sqlite3
 import subprocess
 import sys
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
@@ -26,6 +25,7 @@ from tests.unit.db.oracle_test_doubles import (
     _StubSyncOraclePool,
 )
 from tests.unit.db.postgres_ports import FakeAsyncPostgresPool, FakePostgresCluster, FakeSyncPostgresPool
+from tests.unit.extensions.sqlspec._doubles import NativeBindConnection
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
 from vertebra.db.adapters.oracle import AsyncOracleDriver, OracleConfig, SyncOracleDriver
@@ -410,172 +410,11 @@ async def test_sqlspec_async_pipeline_result_count_mismatch_rolls_back() -> None
         await native.close()
 
 
-class _NativeBindConnection:
-    """DBAPI database port recording native placeholders before SQLite adaptation."""
-
-    def __init__(self) -> None:
-        self.raw = sqlite3.connect(":memory:")
-        self.raw.execute("CREATE TABLE stack_items (id INTEGER)")
-        self.calls: list[tuple[str, Any]] = []
-        self._in_tx = False
-        self.is_closed = False
-        self.closed = False
-
-    @property
-    def in_transaction(self) -> bool:
-        return self._in_tx
-
-    def connection(self) -> Any:
-        return self
-
-    def cursor(self, *, lazy_begin: bool = False) -> Any:
-        port = self
-        cursor = self.raw.cursor()
-
-        class Cursor:
-            def __init__(self) -> None:
-                self._rows: list[Any] | None = None
-
-            @property
-            def description(self) -> Any:
-                return cursor.description
-
-            @property
-            def rowcount(self) -> int:
-                return cursor.rowcount
-
-            @property
-            def lastrowid(self) -> Any:
-                return cursor.lastrowid
-
-            def execute(self, sql: str, params: Any = None) -> Cursor:
-                if lazy_begin and not port._in_tx:
-                    port.begin()
-                port.calls.append((sql, params))
-                adapted_sql, bound = port._adapt_sqlite(sql, params)
-                cursor.execute(adapted_sql, bound)
-                self._rows = list(cursor.fetchall()) if cursor.description is not None else None
-                if not lazy_begin and not port._in_tx:
-                    port.raw.commit()
-                return self
-
-            def executemany(self, sql: str, param_sets: Any) -> Cursor:
-                if lazy_begin and not port._in_tx:
-                    port.begin()
-                adapted_rows: list[Any] = []
-                adapted_sql = sql
-                for params in param_sets:
-                    port.calls.append((sql, params))
-                    adapted_sql, bound = port._adapt_sqlite(sql, params)
-                    adapted_rows.append(bound)
-                cursor.executemany(adapted_sql, adapted_rows)
-                self._rows = None
-                if not lazy_begin and not port._in_tx:
-                    port.raw.commit()
-                return self
-
-            def fetchone(self) -> Any:
-                if self._rows is not None:
-                    return self._rows.pop(0) if self._rows else None
-                return cursor.fetchone()
-
-            def fetchmany(self, size: int = 1) -> list[Any]:
-                if self._rows is not None:
-                    out = self._rows[:size]
-                    del self._rows[:size]
-                    return out
-                return cursor.fetchmany(size)
-
-            def fetchall(self) -> list[Any]:
-                if self._rows is not None:
-                    out = list(self._rows)
-                    self._rows.clear()
-                    return out
-                return cursor.fetchall()
-
-            def close(self) -> None:
-                cursor.close()
-
-        return Cursor()
-
-    @staticmethod
-    def _adapt_sqlite(sql: str, params: Any = None) -> tuple[str, Any]:
-        if "$1" in sql and params is not None:
-            return sql, {str(index): value for index, value in enumerate(params, 1)}
-        return sql.replace("%s", "?"), list(params) if isinstance(params, (list, tuple)) else (params or ())
-
-    def execute(self, sql: str, params: Any = None) -> int:
-        bound = list(params) if params is not None else []
-        self.calls.append((sql, bound))
-        adapted_sql, adapted_bound = self._adapt_sqlite(sql, bound)
-        cur = self.raw.cursor()
-        try:
-            cur.execute(adapted_sql, adapted_bound)
-            return int(cur.rowcount) if cur.rowcount >= 0 else 0
-        finally:
-            cur.close()
-
-    def execute_many(self, sql: str, param_sets: Any) -> int:
-        total = 0
-        for params in param_sets:
-            total += self.execute(sql, params)
-        return total
-
-    def execute_with_description(self, sql: str, params: Any = None) -> tuple[list[tuple[Any, ...]], list[str]]:
-        bound = list(params) if params is not None else []
-        self.calls.append((sql, bound))
-        adapted_sql, adapted_bound = self._adapt_sqlite(sql, bound)
-        cur = self.raw.cursor()
-        try:
-            cur.execute(adapted_sql, adapted_bound)
-            rows = [tuple(row) for row in cur.fetchall()]
-            cols = [str(col[0]) for col in (cur.description or ())]
-            return rows, cols
-        finally:
-            cur.close()
-
-    def fetch_all(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
-        rows, cols = _NativeBindConnection.execute_with_description(self, sql, params)
-        return [dict(zip(cols, row, strict=False)) for row in rows]
-
-    def begin(self) -> None:
-        self._in_tx = True
-
-    def savepoint(self, name: str) -> None:
-        self.raw.execute(f"SAVEPOINT {name}")
-
-    def release_savepoint(self, name: str) -> None:
-        self.raw.execute(f"RELEASE SAVEPOINT {name}")
-
-    def rollback_to_savepoint(self, name: str) -> None:
-        self.raw.execute(f"ROLLBACK TO SAVEPOINT {name}")
-
-    def commit(self) -> None:
-        self._in_tx = False
-        self.raw.commit()
-
-    def rollback(self) -> None:
-        self._in_tx = False
-        self.raw.rollback()
-
-    def close(self) -> None:
-        self._in_tx = False
-        self.is_closed = True
-        self.closed = True
-        self.raw.close()
-
-    def __enter__(self) -> Any:
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        return None
-
-
 class _AsyncNativeBindConnection:
     """Async DBAPI port retaining actual SQL and bind observations."""
 
     def __init__(self) -> None:
-        self._sync = _NativeBindConnection()
+        self._sync = NativeBindConnection()
         self.raw = self._sync.raw
         self.calls = self._sync.calls
         self.is_closed = False
@@ -712,7 +551,7 @@ def test_sqlspec_stack_preserves_native_dbapi_binds_and_rows(engine: str, config
             native.close()
         return
 
-    port = _NativeBindConnection()
+    port = NativeBindConnection()
     native = SyncMySQLDriver(MySQLConfig(dsn="mysql://localhost/db"), client=cast("Any", port))
     config = MySQLSyncConfig(native.config)
     driver = SQLSpecMySQLSyncDriver(native, statement_config=config.statement_config if config_defaults else None)
@@ -798,7 +637,7 @@ async def test_sqlspec_async_stack_preserves_native_dbapi_binds_and_rows(engine:
 
 def test_sqlspec_explicit_statement_config_remains_authoritative() -> None:
     """Caller-owned statement configuration controls compilation and retains object identity."""
-    port = _NativeBindConnection()
+    port = NativeBindConnection()
     statement_config = SQL("SELECT 1").statement_config
     config = PostgresSyncConfig(PostgreSQLConfig(dsn="postgresql://localhost/db"), statement_config=statement_config)
     driver = SQLSpecPostgresSyncDriver(port, statement_config=config.statement_config)
@@ -900,7 +739,7 @@ async def test_sqlspec_async_arrow_stack_prepares_binds_and_retains_statement(
 def test_sqlspec_batch_stack_compiles_native_binds(override_config: bool) -> None:
     """Batch stack processing applies the same native parameter profile as single execution."""
     if override_config:
-        port = _NativeBindConnection()
+        port = NativeBindConnection()
         driver = SQLSpecPostgresSyncDriver(port)
         config: StatementConfig | None = StatementConfig(dialect="postgres")
         try:

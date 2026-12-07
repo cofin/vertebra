@@ -25,6 +25,7 @@ from sqlspec.exceptions import (
 from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
 from sqlspec.utils.adapters import resolve_adapter_name, resolve_extension_store_class
 
+from tests.unit.extensions.sqlspec._doubles import FakeCursorWithRowId
 from vertebra._bigquery import SyncBigQueryCursor
 from vertebra._vertebra import (
     BigQueryError,
@@ -1521,10 +1522,6 @@ def test_bigquery_cache_hit_not_registered_without_cursor(
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_bigquery_resolve_last_inserted_id_returns_none(mode: str) -> None:
     """BigQuery drivers override resolve_last_inserted_id to return None matching dispatch_execute."""
-
-    class _FakeCursorWithRowId:
-        lastrowid = 99
-
     conn = _CountingBigQueryConnection(asynchronous=(mode == "async"))
     adapter: Any = BigQuerySyncDriver(conn) if mode == "sync" else BigQueryAsyncDriver(conn)
-    assert adapter.resolve_last_inserted_id(_FakeCursorWithRowId()) is None
+    assert adapter.resolve_last_inserted_id(FakeCursorWithRowId()) is None

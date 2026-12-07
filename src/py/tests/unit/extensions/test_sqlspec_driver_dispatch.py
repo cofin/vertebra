@@ -96,6 +96,13 @@ from sqlspec.extensions.events import AsyncEventBackendProtocol, SyncEventBacken
 from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime
 from sqlspec.typing import StatementParameters
 
+from tests.unit.extensions.sqlspec._doubles import (
+    CountingAsyncCursor,
+    CountingSyncCursor,
+    RecordingAsyncCursor,
+    RecordingSyncCursor,
+    TrackingStream,
+)
 from vertebra._vertebra import (
     BigQueryError,
     BigQueryRowError,
@@ -208,102 +215,6 @@ from vertebra.extensions.sqlspec.events import ChangeFeedAsyncEventBackend, Chan
 from vertebra.typing import ImproperConfigurationError
 
 
-class _RecordingSyncCursor:
-    """Minimal sync DB-API cursor double backed by `_RecordingSyncNativeDriver`."""
-
-    def __init__(self, driver: _RecordingSyncNativeDriver) -> None:
-        self._driver = driver
-        self.description: tuple[tuple[Any, ...], ...] | None = None
-        self.rowcount: int = -1
-        self.lastrowid: int | None = None
-        self.closed: bool = False
-        self._rows: list[tuple[Any, ...]] = []
-
-    def execute(self, sql: str, parameters: Any = None) -> None:
-        self._driver.calls.append(("execute", sql, parameters))
-        upper = sql.lstrip().upper()
-        if upper.startswith(("SELECT", "WITH", "PRAGMA", "VALUES")) or "RETURNING" in upper:
-            cols = self._driver._columns or (list(self._driver._rows[0].keys()) if self._driver._rows else ["column_0"])
-            self.description = tuple((col, None, None, None, None, None, None) for col in cols)
-            self._rows = [tuple(row.get(col) for col in cols) for row in self._driver._rows]
-            self.rowcount = -1
-        else:
-            self.description = None
-            self._rows = []
-            self.rowcount = 1
-
-    def executemany(self, sql: str, parameter_sets: Sequence[Any]) -> None:
-        batch = list(parameter_sets)
-        self._driver.calls.append(("executemany", sql, batch))
-        self.description = None
-        self._rows = []
-        self.rowcount = len(batch)
-
-    def fetchall(self) -> list[tuple[Any, ...]]:
-        rows = self._rows
-        self._rows = []
-        return rows
-
-    def fetchone(self) -> tuple[Any, ...] | None:
-        return self._rows.pop(0) if self._rows else None
-
-    def fetchmany(self, size: int = 1) -> list[tuple[Any, ...]]:
-        chunk = self._rows[:size]
-        self._rows = self._rows[size:]
-        return chunk
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class _RecordingAsyncCursor:
-    """Minimal async DB-API cursor double backed by `_RecordingAsyncNativeDriver`."""
-
-    def __init__(self, driver: _RecordingAsyncNativeDriver) -> None:
-        self._driver = driver
-        self.description: tuple[tuple[Any, ...], ...] | None = None
-        self.rowcount: int = -1
-        self.lastrowid: int | None = None
-        self.closed: bool = False
-        self._rows: list[tuple[Any, ...]] = []
-
-    async def execute(self, sql: str, parameters: Any = None) -> None:
-        self._driver.calls.append(("execute", sql, parameters))
-        upper = sql.lstrip().upper()
-        if upper.startswith(("SELECT", "WITH", "PRAGMA", "VALUES")) or "RETURNING" in upper:
-            cols = self._driver._columns or (list(self._driver._rows[0].keys()) if self._driver._rows else ["column_0"])
-            self.description = tuple((col, None, None, None, None, None, None) for col in cols)
-            self._rows = [tuple(row.get(col) for col in cols) for row in self._driver._rows]
-            self.rowcount = -1
-        else:
-            self.description = None
-            self._rows = []
-            self.rowcount = 1
-
-    async def executemany(self, sql: str, parameter_sets: Sequence[Any]) -> None:
-        batch = list(parameter_sets)
-        self._driver.calls.append(("executemany", sql, batch))
-        self.description = None
-        self._rows = []
-        self.rowcount = len(batch)
-
-    async def fetchall(self) -> list[tuple[Any, ...]]:
-        rows = self._rows
-        self._rows = []
-        return rows
-
-    async def fetchone(self) -> tuple[Any, ...] | None:
-        return self._rows.pop(0) if self._rows else None
-
-    async def fetchmany(self, size: int = 1) -> list[tuple[Any, ...]]:
-        chunk = self._rows[:size]
-        self._rows = self._rows[size:]
-        return chunk
-
-    async def close(self) -> None:
-        self.closed = True
-
-
 class _RecordingSyncNativeDriver(SyncDatabaseDriver[Any]):
     """Minimal native sync driver double recording calls for BaseSyncDriver verification."""
 
@@ -364,12 +275,12 @@ class _RecordingSyncNativeDriver(SyncDatabaseDriver[Any]):
     def rollback(self) -> None:
         self._in_tx = False
 
-    def cursor(self, *, lazy_begin: bool = False) -> _RecordingSyncCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> RecordingSyncCursor:
         _ = lazy_begin
-        return _RecordingSyncCursor(self)
+        return RecordingSyncCursor(self)
 
 
-class _SingleCallSyncCursor(_RecordingSyncCursor):
+class _SingleCallSyncCursor(RecordingSyncCursor):
     """Sync cursor double propagating configured errors, rowcount, and lastrowid."""
 
     _driver: _SingleCallSyncNative
@@ -377,13 +288,14 @@ class _SingleCallSyncCursor(_RecordingSyncCursor):
     def __init__(self, driver: _SingleCallSyncNative) -> None:
         super().__init__(driver)
 
-    def execute(self, sql: str, parameters: Any = None) -> None:
+    def execute(self, sql: str, parameters: Any = None) -> _SingleCallSyncCursor:
         if self._driver.fail_with is not None:
             raise self._driver.fail_with
         super().execute(sql, parameters)
         self.lastrowid = self._driver.lastrowid
         if self.description is None:
             self.rowcount = self._driver.rowcount
+        return self
 
 
 class _SingleCallSyncClient:
@@ -517,12 +429,12 @@ class _RecordingAsyncNativeDriver(AsyncDatabaseDriver[Any]):
     async def rollback(self) -> None:
         self._in_tx = False
 
-    def cursor(self, *, lazy_begin: bool = False) -> _RecordingAsyncCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> RecordingAsyncCursor:
         _ = lazy_begin
-        return _RecordingAsyncCursor(self)
+        return RecordingAsyncCursor(self)
 
 
-class _SingleCallAsyncCursor(_RecordingAsyncCursor):
+class _SingleCallAsyncCursor(RecordingAsyncCursor):
     """Async cursor double propagating configured errors, rowcount, and lastrowid."""
 
     _driver: _SingleCallAsyncNative
@@ -530,7 +442,7 @@ class _SingleCallAsyncCursor(_RecordingAsyncCursor):
     def __init__(self, driver: _SingleCallAsyncNative) -> None:
         super().__init__(driver)
 
-    async def execute(self, sql: str, parameters: Any = None) -> None:
+    async def execute(self, sql: str, parameters: Any = None) -> _SingleCallAsyncCursor:
         self._driver.awaited += 1
         if self._driver.fail_with is not None:
             raise self._driver.fail_with
@@ -538,6 +450,7 @@ class _SingleCallAsyncCursor(_RecordingAsyncCursor):
         self.lastrowid = self._driver.lastrowid
         if self.description is None:
             self.rowcount = self._driver.rowcount
+        return self
 
 
 class _SingleCallAsyncClient:
@@ -642,7 +555,7 @@ def test_base_drivers_inherit_template_dispatch_and_with_cursor_cache_contract()
     sync_adapter = _SampleSyncAdapter(sync_native)
     assert isinstance(sync_adapter, SyncDriverAdapterBase)
     with sync_adapter.with_cursor(sync_native) as cursor:
-        assert isinstance(cursor, _RecordingSyncCursor)
+        assert isinstance(cursor, RecordingSyncCursor)
         assert cursor.closed is False
     assert cursor.closed is True
 
@@ -659,7 +572,7 @@ async def test_base_async_driver_preserves_zero_row_columns_and_cursor_contract(
     async_adapter = _SampleAsyncAdapter(async_native)
     assert isinstance(async_adapter, AsyncDriverAdapterBase)
     async with async_adapter.with_cursor(async_native) as cursor:
-        assert isinstance(cursor, _RecordingAsyncCursor)
+        assert isinstance(cursor, RecordingAsyncCursor)
         assert cursor.closed is False
     assert cursor.closed is True
 
@@ -1161,22 +1074,6 @@ class _ResetAsyncConfig(_CustomBuildAsyncConfig):
     _driver_cls: ClassVar[type[Any]] = _ResettableAsyncNative
 
 
-class _TrackingStream:
-    """Minimal row stream double recording session-exit stream closure."""
-
-    def __init__(self) -> None:
-        self.closed_errors: list[bool] = []
-
-    def _close_for_session_exit(self, *, error: bool = False) -> None:
-        self.closed_errors.append(error)
-
-    async def _aclose_for_session_exit(self, *, error: bool = False) -> None:
-        self.closed_errors.append(error)
-
-    def _mark_session_closed(self) -> None:
-        return None
-
-
 @pytest.mark.anyio
 async def test_concurrent_provide_session_distinct_drivers_exit_cleanup_and_arg_forwarding() -> None:
     """Simultaneous sessions yield distinct drivers, close streams, reset on release, mark closed, and forward args."""
@@ -1185,7 +1082,7 @@ async def test_concurrent_provide_session_distinct_drivers_exit_cleanup_and_arg_
         share_pool=False,
         driver_features={"reset_session_on_release": True},
     )
-    stream_sync = _TrackingStream()
+    stream_sync = TrackingStream()
     with sync_cfg.provide_session() as d1, sync_cfg.provide_session() as d2:
         assert d1 is not d2
         d1._open_streams.append(stream_sync)
@@ -1206,7 +1103,7 @@ async def test_concurrent_provide_session_distinct_drivers_exit_cleanup_and_arg_
         share_pool=False,
         driver_features={"reset_session_on_release": True},
     )
-    stream_async = _TrackingStream()
+    stream_async = TrackingStream()
     async with async_cfg.provide_session() as a1, async_cfg.provide_session() as a2:
         assert a1 is not a2
         a1._open_streams.append(stream_async)
@@ -2312,57 +2209,6 @@ async def test_changefeed_table_queue_publish_many_preserves_order(tmp_path: Pat
         await async_backend.shutdown()
 
 
-class _CountingSyncCursor:
-    """Proxy around a native sync cursor counting DB-API method and property accesses."""
-
-    def __init__(self, inner: Any, counter: dict[str, int]) -> None:
-        self._inner = inner
-        self._counter = counter
-
-    def execute(self, sql: str, params: Any = None) -> Any:
-        self._counter["execute"] = self._counter.get("execute", 0) + 1
-        if params is None:
-            return self._inner.execute(sql)
-        return self._inner.execute(sql, params)
-
-    def executemany(self, sql: str, params_seq: Any) -> Any:
-        self._counter["executemany"] = self._counter.get("executemany", 0) + 1
-        return self._inner.executemany(sql, params_seq)
-
-    def fetchall(self) -> Any:
-        self._counter["fetchall"] = self._counter.get("fetchall", 0) + 1
-        return self._inner.fetchall()
-
-    def fetchone(self) -> Any:
-        self._counter["fetchone"] = self._counter.get("fetchone", 0) + 1
-        return self._inner.fetchone()
-
-    def fetchmany(self, size: int | None = None) -> Any:
-        self._counter["fetchmany"] = self._counter.get("fetchmany", 0) + 1
-        if size is None:
-            return self._inner.fetchmany()
-        return self._inner.fetchmany(size)
-
-    def close(self) -> None:
-        self._counter["close"] = self._counter.get("close", 0) + 1
-        self._inner.close()
-
-    @property
-    def description(self) -> Any:
-        self._counter["description"] = self._counter.get("description", 0) + 1
-        return self._inner.description
-
-    @property
-    def rowcount(self) -> int:
-        self._counter["rowcount"] = self._counter.get("rowcount", 0) + 1
-        return int(self._inner.rowcount)
-
-    @property
-    def lastrowid(self) -> Any:
-        self._counter["lastrowid"] = self._counter.get("lastrowid", 0) + 1
-        return self._inner.lastrowid
-
-
 class _CountingSyncDriver:
     """Proxy around a real native sync driver counting cursor openings and forwarded attributes."""
 
@@ -2373,9 +2219,9 @@ class _CountingSyncDriver:
         self.cursor_counts: dict[str, int] = {}
         self.forwarded_names: list[str] = []
 
-    def cursor(self) -> _CountingSyncCursor:
+    def cursor(self) -> CountingSyncCursor:
         self.cursor_calls += 1
-        return _CountingSyncCursor(self._inner.cursor(), self.cursor_counts)
+        return CountingSyncCursor(self._inner.cursor(), self.cursor_counts)
 
     def __getattr__(self, name: str) -> Any:
         self.forwarded_names.append(name)
@@ -2538,57 +2384,6 @@ def test_map_native_database_exception_matches_cursor_error_classes(
     assert isinstance(mapped, expected_type)
 
 
-class _CountingAsyncCursor:
-    """Proxy around a native async cursor counting DB-API method and property accesses."""
-
-    def __init__(self, inner: Any, counter: dict[str, int]) -> None:
-        self._inner = inner
-        self._counter = counter
-
-    async def execute(self, sql: str, params: Any = None) -> Any:
-        self._counter["execute"] = self._counter.get("execute", 0) + 1
-        if params is None:
-            return await self._inner.execute(sql)
-        return await self._inner.execute(sql, params)
-
-    async def executemany(self, sql: str, params_seq: Any) -> Any:
-        self._counter["executemany"] = self._counter.get("executemany", 0) + 1
-        return await self._inner.executemany(sql, params_seq)
-
-    async def fetchall(self) -> Any:
-        self._counter["fetchall"] = self._counter.get("fetchall", 0) + 1
-        return await self._inner.fetchall()
-
-    async def fetchone(self) -> Any:
-        self._counter["fetchone"] = self._counter.get("fetchone", 0) + 1
-        return await self._inner.fetchone()
-
-    async def fetchmany(self, size: int | None = None) -> Any:
-        self._counter["fetchmany"] = self._counter.get("fetchmany", 0) + 1
-        if size is None:
-            return await self._inner.fetchmany()
-        return await self._inner.fetchmany(size)
-
-    async def close(self) -> None:
-        self._counter["close"] = self._counter.get("close", 0) + 1
-        await self._inner.close()
-
-    @property
-    def description(self) -> Any:
-        self._counter["description"] = self._counter.get("description", 0) + 1
-        return self._inner.description
-
-    @property
-    def rowcount(self) -> int:
-        self._counter["rowcount"] = self._counter.get("rowcount", 0) + 1
-        return int(self._inner.rowcount)
-
-    @property
-    def lastrowid(self) -> Any:
-        self._counter["lastrowid"] = self._counter.get("lastrowid", 0) + 1
-        return self._inner.lastrowid
-
-
 class _CountingAsyncDriver:
     """Proxy around a real native async driver counting cursor openings and forwarded attributes."""
 
@@ -2599,9 +2394,9 @@ class _CountingAsyncDriver:
         self.cursor_counts: dict[str, int] = {}
         self.forwarded_names: list[str] = []
 
-    def cursor(self) -> _CountingAsyncCursor:
+    def cursor(self) -> CountingAsyncCursor:
         self.cursor_calls += 1
-        return _CountingAsyncCursor(self._inner.cursor(), self.cursor_counts)
+        return CountingAsyncCursor(self._inner.cursor(), self.cursor_counts)
 
     def __getattr__(self, name: str) -> Any:
         self.forwarded_names.append(name)
@@ -3199,9 +2994,9 @@ def test_sync_base_execute_dml_runs_one_cursor_statement() -> None:
     class _CapturingCursorNative(_RecordingSyncNativeDriver):
         def __init__(self) -> None:
             super().__init__()
-            self.last_cursor: _RecordingSyncCursor | None = None
+            self.last_cursor: RecordingSyncCursor | None = None
 
-        def cursor(self, *, lazy_begin: bool = False) -> _RecordingSyncCursor:
+        def cursor(self, *, lazy_begin: bool = False) -> RecordingSyncCursor:
             self.last_cursor = super().cursor(lazy_begin=lazy_begin)
             return self.last_cursor
 
@@ -3632,9 +3427,9 @@ async def test_async_base_execute_dml_awaits_one_cursor_statement() -> None:
     class _CapturingCursorNative(_RecordingAsyncNativeDriver):
         def __init__(self) -> None:
             super().__init__()
-            self.last_cursor: _RecordingAsyncCursor | None = None
+            self.last_cursor: RecordingAsyncCursor | None = None
 
-        def cursor(self, *, lazy_begin: bool = False) -> _RecordingAsyncCursor:
+        def cursor(self, *, lazy_begin: bool = False) -> RecordingAsyncCursor:
             self.last_cursor = super().cursor(lazy_begin=lazy_begin)
             return self.last_cursor
 
@@ -4517,7 +4312,7 @@ async def test_base_drivers_arrow_dispatch_branches_on_native_streaming() -> Non
             self._backing = _RecordingSyncNativeDriver(rows=[{"id": 10}], columns=["id"])
             self.in_transaction = False
 
-        def cursor(self, *, lazy_begin: bool = False) -> _RecordingSyncCursor:
+        def cursor(self, *, lazy_begin: bool = False) -> RecordingSyncCursor:
             return self._backing.cursor(lazy_begin=lazy_begin)
 
     class _CursorOnlyAsyncConn:
@@ -4525,7 +4320,7 @@ async def test_base_drivers_arrow_dispatch_branches_on_native_streaming() -> Non
             self._backing = _RecordingAsyncNativeDriver(rows=[{"id": 20}], columns=["id"])
             self.in_transaction = False
 
-        def cursor(self, *, lazy_begin: bool = False) -> _RecordingAsyncCursor:
+        def cursor(self, *, lazy_begin: bool = False) -> RecordingAsyncCursor:
             return self._backing.cursor(lazy_begin=lazy_begin)
 
     sync_native = _NativeArrowSyncDriver()

@@ -40,7 +40,7 @@ from sqlalchemy.util.concurrency import greenlet_spawn
 import vertebra._oracle as _oracle_native
 from tests.unit.db.oracle_test_doubles import _StubAsyncOracleClient, _StubSyncOracleClient
 from tests.unit.db.postgres_ports import FakePostgresCluster, FakeSyncPostgresPool
-from tests.unit.extensions.test_sqlspec_vtb_stacks import _NativeBindConnection
+from tests.unit.extensions.sqlspec._doubles import NativeBindConnection
 from vertebra._sqlite import AsyncSQLiteCursor, SyncSQLiteCursor
 from vertebra.db import DatabaseRegistry
 from vertebra.db.adapters.mysql import MySQLConfig, SyncMySQLDriver
@@ -182,7 +182,7 @@ async def test_async_dialect_sqlite_transaction_ownership() -> None:
 @pytest.mark.parametrize("autocommit", [False, True])
 def test_sync_dbapi_native_dml_transaction_ownership(autocommit: bool) -> None:
     """DBAPI cursors pin MySQL connections and respect commit, rollback, and autocommit."""
-    port = _NativeBindConnection()
+    port = NativeBindConnection()
     port.raw.execute("CREATE TABLE transaction_items (id INTEGER)")
     driver = SyncMySQLDriver(MySQLConfig(dsn="mysql://localhost/db"), client=cast("Any", port))
     conn = SyncDBAPIConnection("mysql+vtb://localhost/db", driver=driver, share_pool=False)

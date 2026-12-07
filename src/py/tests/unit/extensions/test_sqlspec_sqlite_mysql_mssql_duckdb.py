@@ -1,7 +1,6 @@
 """Unit tests for Vertebra SQLSpec SQLite, MySQL, MSSQL, and DuckDB adapter packages."""
 
 import asyncio
-import contextlib
 import importlib.util
 import sqlite3
 import subprocess
@@ -46,6 +45,7 @@ from sqlspec.migrations.context import MigrationContext
 from sqlspec.utils.adapters import resolve_adapter_name, resolve_extension_store_class
 from sqlspec.utils.schema import to_schema as sqlspec_to_schema
 
+from tests.unit.extensions.sqlspec._doubles import FakeAsyncPool, FakeSyncPool, TrackingStream
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
@@ -2234,21 +2234,6 @@ async def test_mysql_replicas_routing_and_replica_session() -> None:
 async def test_mysql_session_exit_closes_streams_when_rollback_raises_and_chains_notes() -> None:
     """Verify MySQL session exit closes streams even if rollback raises and chains notes via `add_note`."""
 
-    class _TrackingStream:
-        def __init__(self) -> None:
-            self.closed = False
-
-        def _close_for_session_exit(self, *, error: bool = False) -> None:
-            _ = error
-            self.closed = True
-
-        async def _aclose_for_session_exit(self, *, error: bool = False) -> None:
-            _ = error
-            self.closed = True
-
-        def _mark_session_closed(self) -> None:
-            self.closed = True
-
     class _FailingSyncRollbackConn(_RecordingSyncConn):
         def rollback(self) -> None:
             raise RuntimeError("sync rollback failure")
@@ -2264,7 +2249,7 @@ async def test_mysql_session_exit_closes_streams_when_rollback_raises_and_chains
         connection_instance=sync_conn,
         reset_session_on_release=True,
     )
-    sync_stream = _TrackingStream()
+    sync_stream = TrackingStream()
     with pytest.raises(ValueError, match="body boom") as sync_exc_info, sync_cfg.provide_session() as s_drv:
         s_drv._open_streams.append(sync_stream)
         s_drv.begin()
@@ -2281,7 +2266,7 @@ async def test_mysql_session_exit_closes_streams_when_rollback_raises_and_chains
         connection_instance=async_conn,
         reset_session_on_release=True,
     )
-    async_stream = _TrackingStream()
+    async_stream = TrackingStream()
     with pytest.raises(ValueError, match="async body boom") as async_exc_info:
         async with async_cfg.provide_session() as a_drv:
             a_drv._open_streams.append(async_stream)
@@ -2298,33 +2283,13 @@ async def test_mysql_enter_failure_releases_lease_and_marks_driver_closed() -> N
     """Verify connection/hook/prepare failures during `__enter__`/`__aenter__` release leases and close drivers."""
     events: list[str] = []
 
-    class _FakeSyncPool:
-        @contextlib.contextmanager
-        def get_connection(self) -> Any:
-            conn = _RecordingSyncConn()
-            events.append("sync_acquire")
-            try:
-                yield conn
-            finally:
-                events.append("sync_release")
-
-    class _FakeAsyncPool:
-        @contextlib.asynccontextmanager
-        async def get_connection(self) -> Any:
-            conn = _RecordingAsyncConn()
-            events.append("async_acquire")
-            try:
-                yield conn
-            finally:
-                events.append("async_release")
-
     def _fail_connect(_conn: Any) -> None:
         raise DatabaseConnectionError("Unknown MySQL server host 'bad-host'")
 
     sync_cfg = MySQLSyncConfig(
         url="mysql://user:pw@bad-host:3306/appdb",
         share_pool=False,
-        connection_instance=_FakeSyncPool(),
+        connection_instance=FakeSyncPool(_RecordingSyncConn, events=events),
         driver_features={"on_connection_create": _fail_connect},
     )
     with pytest.raises(DatabaseConnectionError, match="bad-host"), sync_cfg.provide_session():
@@ -2342,7 +2307,7 @@ async def test_mysql_enter_failure_releases_lease_and_marks_driver_closed() -> N
     sync_prepare_cfg = _TrackingSyncConfig(
         url="mysql://svc:bad@127.0.0.1:3306/appdb",
         share_pool=False,
-        connection_instance=_FakeSyncPool(),
+        connection_instance=FakeSyncPool(_RecordingSyncConn, events=events),
     )
     with pytest.raises(PermissionDeniedError, match="Access denied"), sync_prepare_cfg.provide_session():
         pass
@@ -2355,7 +2320,7 @@ async def test_mysql_enter_failure_releases_lease_and_marks_driver_closed() -> N
     async_cfg = MySQLAsyncConfig(
         url="mysql://user:pw@bad-host:3306/appdb",
         share_pool=False,
-        connection_instance=_FakeAsyncPool(),
+        connection_instance=FakeAsyncPool(_RecordingAsyncConn, events=events),
         driver_features={"on_connection_create": _fail_connect},
     )
     with pytest.raises(DatabaseConnectionError, match="bad-host"):
@@ -2374,7 +2339,7 @@ async def test_mysql_enter_failure_releases_lease_and_marks_driver_closed() -> N
     async_prepare_cfg = _TrackingAsyncConfig(
         url="mysql://svc:bad@127.0.0.1:3306/appdb",
         share_pool=False,
-        connection_instance=_FakeAsyncPool(),
+        connection_instance=FakeAsyncPool(_RecordingAsyncConn, events=events),
     )
     with pytest.raises(PermissionDeniedError, match="Access denied"):
         async with async_prepare_cfg.provide_session():
@@ -3607,26 +3572,13 @@ def test_mssql_resolves_adk_memory_and_artifact_store_classes(
 @pytest.mark.anyio
 async def test_mssql_session_context_isolation_streams_and_mark_closed() -> None:
     """Verify sync/async MSSQL session contexts yield distinct drivers, close open streams, and mark closed."""
-
-    class _TrackingStream:
-        def __init__(self) -> None:
-            self.closed = False
-
-        def _close_for_session_exit(self, *, error: bool = False) -> None:
-            _ = error
-            self.closed = True
-
-        async def _aclose_for_session_exit(self, *, error: bool = False) -> None:
-            _ = error
-            self.closed = True
-
     sync_conn = _RecordingSyncConn()
     sync_cfg = MSSQLSyncConfig(
         url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
         share_pool=False,
         connection_instance=sync_conn,
     )
-    sync_stream = _TrackingStream()
+    sync_stream = TrackingStream()
     with sync_cfg.provide_session("primary", timeout=5) as d1, sync_cfg.provide_session("primary") as d2:
         assert d1 is not d2
         assert isinstance(d1, MSSQLSyncDriver)
@@ -3646,7 +3598,7 @@ async def test_mssql_session_context_isolation_streams_and_mark_closed() -> None
         share_pool=False,
         connection_instance=async_conn,
     )
-    async_stream = _TrackingStream()
+    async_stream = TrackingStream()
     async with async_cfg.provide_session("primary") as ad1, async_cfg.provide_session("primary") as ad2:
         assert ad1 is not ad2
         assert isinstance(ad1, MSSQLAsyncDriver)
@@ -3796,30 +3748,6 @@ async def test_mssql_session_exit_releases_and_rolls_back_on_savepoint_error() -
     """Verify savepoint/session exit errors roll back uncommitted transactions, release leases, and close drivers."""
     events: list[str] = []
 
-    class _FakeSyncPool:
-        def __init__(self, conn: _RecordingSyncConn) -> None:
-            self._conn = conn
-
-        @contextlib.contextmanager
-        def get_connection(self) -> Any:
-            events.append("sync_acquire")
-            try:
-                yield self._conn
-            finally:
-                events.append("sync_release")
-
-    class _FakeAsyncPool:
-        def __init__(self, conn: _RecordingAsyncConn) -> None:
-            self._conn = conn
-
-        @contextlib.asynccontextmanager
-        async def get_connection(self) -> Any:
-            events.append("async_acquire")
-            try:
-                yield self._conn
-            finally:
-                events.append("async_release")
-
     class _FailingReleaseSyncConn(_RecordingSyncConn):
         def release_savepoint(self, name: str) -> None:
             _ = name
@@ -3834,7 +3762,7 @@ async def test_mssql_session_exit_releases_and_rolls_back_on_savepoint_error() -
     sync_cfg = MSSQLSyncConfig(
         url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
         share_pool=False,
-        connection_instance=_FakeSyncPool(sync_conn),
+        connection_instance=FakeSyncPool(sync_conn, events=events),
         reset_session_on_release=True,
     )
     with pytest.raises(RuntimeError, match="savepoint release boom"), sync_cfg.provide_session() as s_drv:
@@ -3852,7 +3780,7 @@ async def test_mssql_session_exit_releases_and_rolls_back_on_savepoint_error() -
     async_cfg = MSSQLAsyncConfig(
         url="mssql://sa:test-token-placeholder@127.0.0.1:1433/appdb",
         share_pool=False,
-        connection_instance=_FakeAsyncPool(async_conn),
+        connection_instance=FakeAsyncPool(async_conn, events=events),
         reset_session_on_release=True,
     )
     with pytest.raises(RuntimeError, match="async savepoint release boom"):
@@ -4720,26 +4648,13 @@ def test_duckdb_resolves_adk_memory_and_artifact_store_classes(
 @pytest.mark.anyio
 async def test_duckdb_session_context_isolation_streams_and_mark_closed() -> None:
     """Verify sync/async DuckDB session contexts yield distinct drivers, close open streams, and mark closed."""
-
-    class _TrackingStream:
-        def __init__(self) -> None:
-            self.closed = False
-
-        def _close_for_session_exit(self, *, error: bool = False) -> None:
-            _ = error
-            self.closed = True
-
-        async def _aclose_for_session_exit(self, *, error: bool = False) -> None:
-            _ = error
-            self.closed = True
-
     sync_conn = _RecordingSyncConn()
     sync_cfg = DuckDBSyncConfig(
         database=":memory:unit_sync_sess",
         share_pool=False,
         connection_instance=sync_conn,
     )
-    sync_stream = _TrackingStream()
+    sync_stream = TrackingStream()
     with sync_cfg.provide_session("primary", timeout=5) as d1, sync_cfg.provide_session("primary") as d2:
         assert d1 is not d2
         assert isinstance(d1, DuckDBSyncDriver)
@@ -4769,7 +4684,7 @@ async def test_duckdb_session_context_isolation_streams_and_mark_closed() -> Non
         share_pool=False,
         connection_instance=async_conn,
     )
-    async_stream = _TrackingStream()
+    async_stream = TrackingStream()
     async with async_cfg.provide_session("primary", timeout=5) as ad1, async_cfg.provide_session("primary") as ad2:
         assert ad1 is not ad2
         assert isinstance(ad1, DuckDBAsyncDriver)

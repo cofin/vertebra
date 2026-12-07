@@ -34,6 +34,13 @@ from sqlspec.exceptions import (
 )
 from sqlspec.utils.adapters import resolve_adapter_name, resolve_extension_store_class
 
+from tests.unit.extensions.sqlspec._doubles import (
+    CountingAsyncCursor,
+    CountingSyncCursor,
+    FakeCursorWithRowId,
+    RecordingAsyncCursor,
+    RecordingSyncCursor,
+)
 from vertebra._spanner import SyncSpannerCursor
 from vertebra._vertebra import SpannerAbortedError, SpannerError
 from vertebra.db.adapters.spanner import (
@@ -127,124 +134,6 @@ class _RecordingSyncSnapshot:
         self.closed = True
 
 
-class _RecordingSyncCursor:
-    """PEP 249 cursor double backed by ``_RecordingSpannerSyncNative``."""
-
-    def __init__(self, parent: "_RecordingSpannerSyncNative", **kwargs: Any) -> None:
-        self._parent = parent
-        self._kwargs = dict(kwargs)
-        self.description: tuple[tuple[Any, ...], ...] | None = None
-        self.rowcount: int = -1
-        self.lastrowid: Any = None
-        self.arraysize: int = 1
-        self._rows: list[tuple[Any, ...]] = []
-        self.closed = False
-
-    def execute(self, sql: str, params: Any = None) -> "_RecordingSyncCursor":
-        self._parent.calls.append(("execute", (sql, params), dict(self._kwargs)))
-        stripped = sql.lstrip().upper()
-        is_returning = "THEN RETURN" in stripped or "RETURNING" in stripped
-        if stripped.startswith(("SELECT", "WITH", "GRAPH")) or is_returning:
-            if self._parent.description_cols:
-                self.description = tuple(
-                    (col, None, None, None, None, None, None) for col in self._parent.description_cols
-                )
-                self._rows = [
-                    tuple(row)
-                    if isinstance(row, (tuple, list))
-                    else tuple(row[col] for col in self._parent.description_cols)
-                    for row in self._parent.description_rows
-                ]
-            elif self._parent.select_rows:
-                cols = list(self._parent.select_rows[0].keys())
-                self.description = tuple((col, None, None, None, None, None, None) for col in cols)
-                self._rows = [tuple(row[col] for col in cols) for row in self._parent.select_rows]
-            else:
-                self.description = ()
-                self._rows = []
-            self.rowcount = len(self._rows)
-            return self
-        self.description = None
-        self._rows = []
-        self.rowcount = 1
-        return self
-
-    def executemany(self, sql: str, seq_of_params: Any) -> "_RecordingSyncCursor":
-        batch = list(seq_of_params)
-        self._parent.calls.append(("executemany", (sql, batch), dict(self._kwargs)))
-        self.description = None
-        self._rows = []
-        self.rowcount = len(batch)
-        return self
-
-    def fetchall(self) -> list[tuple[Any, ...]]:
-        rows = list(self._rows)
-        self._rows = []
-        return rows
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class _RecordingAsyncCursor:
-    """Async PEP 249 cursor double backed by ``_RecordingSpannerAsyncNative``."""
-
-    def __init__(self, parent: "_RecordingSpannerAsyncNative", **kwargs: Any) -> None:
-        self._parent = parent
-        self._kwargs = dict(kwargs)
-        self.description: tuple[tuple[Any, ...], ...] | None = None
-        self.rowcount: int = -1
-        self.lastrowid: Any = None
-        self.arraysize: int = 1
-        self._rows: list[tuple[Any, ...]] = []
-        self.closed = False
-
-    async def execute(self, sql: str, params: Any = None) -> "_RecordingAsyncCursor":
-        self._parent.calls.append(("execute", (sql, params), dict(self._kwargs)))
-        stripped = sql.lstrip().upper()
-        is_returning = "THEN RETURN" in stripped or "RETURNING" in stripped
-        if stripped.startswith(("SELECT", "WITH", "GRAPH")) or is_returning:
-            if self._parent.description_cols:
-                self.description = tuple(
-                    (col, None, None, None, None, None, None) for col in self._parent.description_cols
-                )
-                self._rows = [
-                    tuple(row)
-                    if isinstance(row, (tuple, list))
-                    else tuple(row[col] for col in self._parent.description_cols)
-                    for row in self._parent.description_rows
-                ]
-            elif self._parent.select_rows:
-                cols = list(self._parent.select_rows[0].keys())
-                self.description = tuple((col, None, None, None, None, None, None) for col in cols)
-                self._rows = [tuple(row[col] for col in cols) for row in self._parent.select_rows]
-            else:
-                self.description = ()
-                self._rows = []
-            self.rowcount = len(self._rows)
-            return self
-        self.description = None
-        self._rows = []
-        self.rowcount = 1
-        return self
-
-    async def executemany(self, sql: str, seq_of_params: Any) -> "_RecordingAsyncCursor":
-        batch = list(seq_of_params)
-        self._parent.calls.append(("executemany", (sql, batch), dict(self._kwargs)))
-        self.description = None
-        self._rows = []
-        self.rowcount = len(batch)
-        return self
-
-    async def fetchall(self) -> list[tuple[Any, ...]]:
-        rows = list(self._rows)
-        self._rows = []
-        return rows
-
-    async def close(self) -> None:
-        self.closed = True
-
-
 class _RecordingSpannerSyncNative:
     """Offline synchronous double simulating ``SyncSpannerDriver`` calls."""
 
@@ -269,8 +158,14 @@ class _RecordingSpannerSyncNative:
     def close(self) -> None:
         self.closed = True
 
-    def cursor(self, **kwargs: Any) -> _RecordingSyncCursor:
-        return _RecordingSyncCursor(self, **kwargs)
+    def cursor(self, **kwargs: Any) -> RecordingSyncCursor:
+        return RecordingSyncCursor(
+            self,
+            record_kwargs=kwargs,
+            group_call_args=True,
+            fallback_column=None,
+            select_rowcount=None,
+        )
 
     @contextmanager
     def snapshot(self, staleness: StalenessBound | None = None, *, multi_use: bool = True) -> Any:
@@ -390,8 +285,14 @@ class _RecordingSpannerAsyncNative:
     async def close(self) -> None:
         self.closed = True
 
-    def cursor(self, **kwargs: Any) -> _RecordingAsyncCursor:
-        return _RecordingAsyncCursor(self, **kwargs)
+    def cursor(self, **kwargs: Any) -> RecordingAsyncCursor:
+        return RecordingAsyncCursor(
+            self,
+            record_kwargs=kwargs,
+            group_call_args=True,
+            fallback_column=None,
+            select_rowcount=None,
+        )
 
     @asynccontextmanager
     async def snapshot(self, staleness: StalenessBound | None = None, *, multi_use: bool = True) -> Any:
@@ -1231,80 +1132,6 @@ def test_spanner_select_to_storage_streaming(tmp_path: Path) -> None:
     assert async_job.telemetry["rows_processed"] == 1
 
 
-class _CountingSyncCursor:
-    """Wrapped sync cursor counting native execute, executemany, fetchall, and close calls."""
-
-    def __init__(
-        self,
-        *,
-        rows: list[tuple[Any, ...]] | None = None,
-        description: tuple[tuple[Any, ...], ...] | None = None,
-        rowcount: int = 0,
-        error: BaseException | None = None,
-    ) -> None:
-        self._rows = list(rows or [])
-        self._description = description
-        self._rowcount = rowcount
-        self._error = error
-        self.description: tuple[tuple[Any, ...], ...] | None = None
-        self.rowcount: int = -1
-        self.execute_calls: list[tuple[str, Any]] = []
-        self.executemany_calls: list[tuple[str, list[Any]]] = []
-        self.fetchall_calls: int = 0
-        self.close_calls: int = 0
-
-    def execute(self, sql: str, params: Any = None) -> "_CountingSyncCursor":
-        self.execute_calls.append((sql, params))
-        if self._error is not None:
-            raise self._error
-        self.description = self._description
-        self.rowcount = len(self._rows) if self._description is not None else self._rowcount
-        return self
-
-    def executemany(self, sql: str, seq_of_params: Any) -> "_CountingSyncCursor":
-        batch = list(seq_of_params)
-        self.executemany_calls.append((sql, batch))
-        self.description = None
-        self.rowcount = len(batch)
-        return self
-
-    def fetchall(self) -> list[tuple[Any, ...]]:
-        self.fetchall_calls += 1
-        return list(self._rows)
-
-    def close(self) -> None:
-        self.close_calls += 1
-
-
-class _CountingAsyncCursor:
-    """Wrapped async cursor counting native execute, executemany, fetchall, and close calls."""
-
-    def __init__(self, inner: _CountingSyncCursor) -> None:
-        self._inner = inner
-
-    @property
-    def description(self) -> tuple[tuple[Any, ...], ...] | None:
-        return self._inner.description
-
-    @property
-    def rowcount(self) -> int:
-        return self._inner.rowcount
-
-    async def execute(self, sql: str, params: Any = None) -> "_CountingAsyncCursor":
-        self._inner.execute(sql, params)
-        return self
-
-    async def executemany(self, sql: str, seq_of_params: Any) -> "_CountingAsyncCursor":
-        self._inner.executemany(sql, seq_of_params)
-        return self
-
-    async def fetchall(self) -> list[tuple[Any, ...]]:
-        return self._inner.fetchall()
-
-    async def close(self) -> None:
-        self._inner.close()
-
-
 class _CountingSpannerConnection:
     """Minimal Spanner connection double issuing counting sync or async cursors."""
 
@@ -1326,18 +1153,18 @@ class _CountingSpannerConnection:
         self._rowcount = rowcount
         self._error = error
         self.cursor_kwargs: list[dict[str, Any]] = []
-        self.cursors: list[_CountingSyncCursor] = []
+        self.cursors: list[CountingSyncCursor] = []
 
     def cursor(self, **kwargs: Any) -> Any:
         self.cursor_kwargs.append(dict(kwargs))
-        sync_cursor = _CountingSyncCursor(
+        sync_cursor = CountingSyncCursor(
             rows=self._rows,
             description=self._description,
             rowcount=self._rowcount,
             error=self._error,
         )
         self.cursors.append(sync_cursor)
-        return _CountingAsyncCursor(sync_cursor) if self._asynchronous else sync_cursor
+        return CountingAsyncCursor(sync_cursor) if self._asynchronous else sync_cursor
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -1848,10 +1675,6 @@ def test_spanner_cache_hit_errors_match_method_path(mode: str) -> None:
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_spanner_resolve_last_inserted_id_returns_none(mode: str) -> None:
     """Spanner drivers override resolve_last_inserted_id to return None matching dispatch_execute."""
-
-    class _FakeCursorWithRowId:
-        lastrowid = 99
-
     conn = _CountingSpannerConnection(asynchronous=(mode == "async"))
     adapter: Any = SpannerSyncDriver(conn) if mode == "sync" else SpannerAsyncDriver(conn)
-    assert adapter.resolve_last_inserted_id(_FakeCursorWithRowId()) is None
+    assert adapter.resolve_last_inserted_id(FakeCursorWithRowId()) is None
