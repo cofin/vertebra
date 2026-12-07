@@ -1,0 +1,812 @@
+"""Unit tests for OpenAPI parameter emission, LayerParameters, transitive DI params, and generic schemas."""
+
+from __future__ import annotations
+
+import enum
+import typing
+from typing import Annotated, Any, Literal
+from uuid import UUID
+
+import msgspec
+import pytest
+from advanced_alchemy.filters import LimitOffsetFilter, SearchFilter
+from advanced_alchemy.service import CursorPagination, OffsetPagination
+
+from vertebra import AppConfig, InitPlugin, Vertebra
+from vertebra._vertebra import Request, Response
+from vertebra.framework._app import _make_handler_id
+from vertebra.framework._plugins import FieldDefinition
+from vertebra.framework._router import Controller, Route, Router, get, post
+from vertebra.framework.di import DIRegistry, NamedDependency, Provider, TypeDependency
+from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin, OpenAPISpecBuilder
+from vertebra.framework.params import (
+    Body,
+    CookieParameter,
+    FromCookie,
+    FromHeader,
+    FromPath,
+    FromQuery,
+    HeaderParameter,
+    JSONBody,
+    LayerParameters,
+    PathParameter,
+    QueryParameter,
+)
+
+
+class MyItem(msgspec.Struct, frozen=True, gc=False):
+    """Domain response and request payload struct."""
+
+    id: int
+    name: str
+
+
+class AlternateItem(msgspec.Struct, frozen=True, gc=False):
+    """Second payload struct for union schema tests."""
+
+    code: str
+    active: bool = True
+
+
+class SortOrder(enum.StrEnum):
+    """Sort direction enum exposed as a reusable OpenAPI component schema."""
+
+    ASC = "asc"
+    DESC = "desc"
+
+
+class TaggedAlpha(msgspec.Struct, frozen=True, gc=False, tag=True):
+    """Tagged union member A."""
+
+    alpha: int
+
+
+class TaggedBeta(msgspec.Struct, frozen=True, gc=False, tag=True):
+    """Tagged union member B."""
+
+    beta: str
+
+
+class GenericBox[T]:
+    """Custom generic wrapper handled by a non-class-aware OpenAPISchemaPlugin."""
+
+
+class GenericBoxSchemaPlugin:
+    """OpenAPISchemaPlugin handling parameterized GenericBox[T] annotations."""
+
+    def is_plugin_supported_field(self, field_definition: Any) -> bool:
+        """Return True when field_definition has GenericBox as its generic origin."""
+        return isinstance(field_definition, FieldDefinition) and field_definition.origin is GenericBox
+
+    def to_openapi_schema(self, field_definition: Any, schema_creator: Any = None) -> dict[str, Any]:
+        """Emit a custom envelope schema referencing the wrapped element type name."""
+        _ = schema_creator
+        inner = field_definition.args[0] if field_definition.args else Any
+        inner_name = getattr(inner, "__name__", "unknown")
+        return {"type": "object", "x-boxed-type": inner_name}
+
+
+type ItemListAlias = list[MyItem]
+type PaginatedAlias[ItemT] = OffsetPagination[ItemT]
+type UnrepresentableAlias = Any
+
+
+def _params_by_key(op: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
+    """Index an OpenAPI operation's parameter objects by ``(in, name)``."""
+    return {(param["in"], param["name"]): param for param in op.get("parameters", [])}
+
+
+def test_openapi_emits_path_query_header_cookie_params_with_constraints_and_metadata() -> None:
+    """OpenAPISpecBuilder and OpenAPIPlugin emit OpenAPI 3.1 parameter objects with Meta constraints and metadata."""
+
+    @get("/items/{item_id:int}")
+    def get_item(
+        item_id: Annotated[int, PathParameter(ge=1, description="Primary item identifier")],
+        page: Annotated[
+            int,
+            QueryParameter(
+                ge=1,
+                le=100,
+                multiple_of=5,
+                description="Page size",
+                examples=(10, 20),
+            ),
+        ] = 20,
+        search: Annotated[
+            str | None,
+            QueryParameter(
+                min_length=2,
+                max_length=50,
+                pattern="^[a-z]+$",
+                description="Filter query",
+                examples=("alpha",),
+            ),
+        ] = None,
+        legacy_flag: Annotated[bool, QueryParameter(deprecated=True)] = False,
+        order: Annotated[SortOrder, QueryParameter(description="Sort direction")] = SortOrder.ASC,
+        x_tenant: Annotated[str, HeaderParameter("X-Tenant-Id", description="Tenant identifier")] = "public",
+        x_required_hdr: FromHeader[str] = "unused",
+        session_cookie: Annotated[str | None, CookieParameter("sid", required=False, description="Session ID")] = None,
+        explicit_req: Annotated[int, QueryParameter(required=True)] = 1,
+        simple_cookie: FromCookie[str] = "guest",
+        simple_query: FromQuery[float] = 1.5,
+    ) -> MyItem:
+        """Fetch a single item."""
+        _ = (
+            page,
+            search,
+            legacy_flag,
+            order,
+            x_tenant,
+            x_required_hdr,
+            session_cookie,
+            explicit_req,
+            simple_cookie,
+            simple_query,
+        )
+        return MyItem(id=item_id, name="widget")
+
+    app = Vertebra(route_handlers=[get_item], openapi_config=OpenAPIConfig(title="Params API"))
+    plugin_spec = app.plugins.get(OpenAPIPlugin).builder.build()
+    from_app_spec = OpenAPISpecBuilder.from_app(app).build()
+
+    for spec in (plugin_spec, from_app_spec):
+        op = spec["paths"]["/items/{item_id:int}"]["get"]
+        params = _params_by_key(op)
+
+        path_param = params[("path", "item_id")]
+        assert path_param["required"] is True
+        assert path_param["description"] == "Primary item identifier"
+        assert path_param["schema"] == {"type": "integer", "minimum": 1}
+
+        page_param = params[("query", "page")]
+        assert page_param["required"] is False
+        assert page_param["description"] == "Page size"
+        assert page_param["examples"] == {"example_0": {"value": 10}, "example_1": {"value": 20}}
+        assert page_param["schema"] == {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "multipleOf": 5,
+            "default": 20,
+        }
+
+        search_param = params[("query", "search")]
+        assert search_param["required"] is False
+        assert search_param["description"] == "Filter query"
+        assert search_param["example"] == "alpha"
+        assert search_param["schema"] == {
+            "anyOf": [
+                {"type": "string", "minLength": 2, "maxLength": 50, "pattern": "^[a-z]+$"},
+                {"type": "null"},
+            ]
+        }
+
+        legacy_param = params[("query", "legacy_flag")]
+        assert legacy_param["deprecated"] is True
+        assert legacy_param["required"] is False
+
+        order_param = params[("query", "order")]
+        assert order_param["required"] is False
+        assert order_param["description"] == "Sort direction"
+        assert order_param["schema"] == {"$ref": "#/components/schemas/SortOrder"}
+        assert "SortOrder" in spec["components"]["schemas"]
+        assert spec["components"]["schemas"]["SortOrder"]["enum"] == ["asc", "desc"]
+
+        tenant_param = params[("header", "x-tenant-id")]
+        assert tenant_param["required"] is False
+        assert tenant_param["description"] == "Tenant identifier"
+        assert tenant_param["schema"] == {"type": "string", "default": "public"}
+
+        req_hdr_param = params[("header", "x-required-hdr")]
+        assert req_hdr_param["required"] is False
+
+        cookie_param = params[("cookie", "sid")]
+        assert cookie_param["required"] is False
+        assert cookie_param["description"] == "Session ID"
+
+        explicit_req_param = params[("query", "explicit_req")]
+        assert explicit_req_param["required"] is True
+
+        assert params[("cookie", "simple_cookie")]["schema"] == {"type": "string", "default": "guest"}
+        assert params[("query", "simple_query")]["schema"] == {"type": "number", "default": 1.5}
+
+
+def test_openapi_synthesizes_untyped_and_implicit_path_parameters() -> None:
+    """Path template parameters emit required OpenAPI path entries even when untyped or read via Request."""
+
+    @get("/orgs/{org_id:uuid}/members/{member_id:int}")
+    def read_member(request: Request) -> MyItem:
+        _ = request
+        return MyItem(id=1, name="member")
+
+    @get("/tags/{tag_id:int}")
+    def read_tag(tag_id: Any = 1) -> MyItem:
+        return MyItem(id=int(tag_id), name="tag")
+
+    @get("/pinned/{slug}")
+    def read_pinned(slug: FromPath[str] = "home") -> MyItem:
+        return MyItem(id=1, name=slug)
+
+    app = Vertebra(
+        route_handlers=[read_member, read_tag, read_pinned],
+        openapi_config=OpenAPIConfig(title="Path API"),
+    )
+    spec = OpenAPISpecBuilder.from_app(app).build()
+
+    member_params = _params_by_key(spec["paths"]["/orgs/{org_id:uuid}/members/{member_id:int}"]["get"])
+    assert member_params[("path", "org_id")] == {
+        "name": "org_id",
+        "in": "path",
+        "required": True,
+        "schema": {"type": "string", "format": "uuid"},
+    }
+    assert member_params[("path", "member_id")] == {
+        "name": "member_id",
+        "in": "path",
+        "required": True,
+        "schema": {"type": "integer"},
+    }
+
+    tag_params = _params_by_key(spec["paths"]["/tags/{tag_id:int}"]["get"])
+    assert tag_params[("path", "tag_id")]["required"] is True
+    assert tag_params[("path", "tag_id")]["schema"] == {"type": "integer"}
+
+    pinned_params = _params_by_key(spec["paths"]["/pinned/{slug}"]["get"])
+    assert pinned_params[("path", "slug")]["required"] is True
+    assert pinned_params[("path", "slug")]["schema"] == {"type": "string"}
+
+
+def test_openapi_layer_parameters_documentation_only_and_include_in_schema_false() -> None:
+    """LayerParameters overlays, documentation_only=True params, and include_in_schema=False exclusions work across layers."""
+    app_layer = LayerParameters(
+        [
+            HeaderParameter(
+                "X-Correlation-Id",
+                description="Distributed trace correlation ID",
+                documentation_only=True,
+                required=False,
+            ),
+            QueryParameter(
+                "api_version",
+                annotation=int,
+                ge=1,
+                le=5,
+                description="Explicit API version",
+                documentation_only=True,
+            ),
+            QueryParameter("hidden_app_param", annotation=str, include_in_schema=False),
+            HeaderParameter("X-Hidden-Doc", documentation_only=True, include_in_schema=False),
+        ]
+    )
+
+    class ItemController(Controller):
+        path = "/catalog"
+        parameters = [
+            QueryParameter("limit", ge=1, le=50, description="Controller-scoped page limit"),
+            QueryParameter("debug", include_in_schema=False),
+        ]
+
+        @get(
+            "/entries",
+            parameters=[
+                QueryParameter("region", annotation=Literal["us", "eu"], default="us", description="Region filter"),
+            ],
+        )
+        def list_entries(
+            self,
+            limit: FromQuery[int] = 10,
+            debug: FromQuery[bool] = False,
+            internal_token: Annotated[str, HeaderParameter("X-Internal-Token", include_in_schema=False)] = "",
+        ) -> list[MyItem]:
+            _ = (limit, debug, internal_token)
+            return []
+
+    app = Vertebra(
+        route_handlers=[ItemController],
+        parameters=app_layer,
+        openapi_config=OpenAPIConfig(title="Layered Params API"),
+    )
+    plugin_spec = app.plugins.get(OpenAPIPlugin).builder.build()
+    from_app_spec = OpenAPISpecBuilder.from_app(app).build()
+
+    for spec in (plugin_spec, from_app_spec):
+        op = spec["paths"]["/catalog/entries"]["get"]
+        params = _params_by_key(op)
+
+        assert ("query", "debug") not in params
+        assert ("header", "x-internal-token") not in params
+        assert ("query", "hidden_app_param") not in params
+        assert ("header", "x-hidden-doc") not in params
+
+        limit_param = params[("query", "limit")]
+        assert limit_param["description"] == "Controller-scoped page limit"
+        assert limit_param["required"] is False
+        assert limit_param["schema"] == {"type": "integer", "minimum": 1, "maximum": 50, "default": 10}
+
+        corr_param = params[("header", "x-correlation-id")]
+        assert corr_param["description"] == "Distributed trace correlation ID"
+        assert corr_param["required"] is False
+        assert corr_param["schema"] == {"type": "string"}
+
+        version_param = params[("query", "api_version")]
+        assert version_param["description"] == "Explicit API version"
+        assert version_param["required"] is True
+        assert version_param["schema"] == {"type": "integer", "minimum": 1, "maximum": 5}
+
+        region_param = params[("query", "region")]
+        assert region_param["description"] == "Region filter"
+        assert region_param["required"] is False
+        assert region_param["schema"]["default"] == "us"
+        assert set(region_param["schema"]["enum"]) == {"us", "eu"}
+
+
+def test_openapi_emits_transitive_nested_di_provider_parameters_including_alchemy_filters() -> None:
+    """Transitive nested DI providers (including advanced_alchemy filter providers) emit OpenAPI parameters."""
+
+    def provide_limit_offset(
+        current_page: Annotated[int, QueryParameter(ge=1, description="1-based page index")] = 1,
+        page_size: Annotated[int, QueryParameter(ge=1, le=100, description="Items per page")] = 20,
+    ) -> LimitOffsetFilter:
+        return LimitOffsetFilter(limit=page_size, offset=(current_page - 1) * page_size)
+
+    def provide_search(
+        search_string: Annotated[str | None, QueryParameter(min_length=2, max_length=80)] = None,
+        internal_shard: Annotated[str, HeaderParameter("X-Shard-Internal", include_in_schema=False)] = "s0",
+    ) -> SearchFilter | None:
+        _ = internal_shard
+        if search_string is None:
+            return None
+        return SearchFilter(field_name="name", value=search_string)
+
+    def provide_tenant_header(
+        tenant_id: Annotated[str, HeaderParameter("X-Tenant-Id", description="Tenant scope")],
+    ) -> str:
+        return tenant_id
+
+    def provide_filters(
+        limit_offset: TypeDependency[LimitOffsetFilter],
+        search: NamedDependency[SearchFilter | None],
+        tenant_id: NamedDependency[str],
+    ) -> list[Any]:
+        _ = tenant_id
+        filters: list[Any] = [limit_offset]
+        if search is not None:
+            filters.append(search)
+        return filters
+
+    def provide_audit_context(
+        tenant_id: NamedDependency[str],
+        trace_cookie: Annotated[str | None, CookieParameter("trace_id")] = None,
+    ) -> dict[str, str | None]:
+        return {"tenant": tenant_id, "trace": trace_cookie}
+
+    @get("/authors")
+    def list_authors(
+        filters: NamedDependency[list[Any]],
+        audit: NamedDependency[dict[str, str | None]],
+    ) -> OffsetPagination[MyItem]:
+        _ = (filters, audit)
+        return OffsetPagination(items=[], limit=20, offset=0, total=0)
+
+    app = Vertebra(
+        route_handlers=[list_authors],
+        dependencies={
+            LimitOffsetFilter: Provider(provide_limit_offset, key=LimitOffsetFilter, scope="request"),
+            "search": Provider(provide_search, key="search", scope="request"),
+            "tenant_id": Provider(provide_tenant_header, key="tenant_id", scope="request"),
+            "filters": Provider(provide_filters, key="filters", scope="request"),
+            "audit": Provider(provide_audit_context, key="audit", scope="request"),
+        },
+        openapi_config=OpenAPIConfig(title="Alchemy Filters API"),
+    )
+
+    plugin_spec = app.plugins.get(OpenAPIPlugin).builder.build()
+    from_app_spec = OpenAPISpecBuilder.from_app(app).build()
+    served_spec = app._handlers[_make_handler_id("GET", "/openapi.json")]()
+
+    for spec in (plugin_spec, from_app_spec, served_spec):
+        op = spec["paths"]["/authors"]["get"]
+        raw_params = op["parameters"]
+        keys = [(p["in"], p["name"]) for p in raw_params]
+        assert len(keys) == len(set(keys))
+        params = _params_by_key(op)
+
+        assert ("header", "x-shard-internal") not in params
+        assert params[("query", "current_page")]["schema"] == {"type": "integer", "minimum": 1, "default": 1}
+        assert params[("query", "current_page")]["description"] == "1-based page index"
+        assert params[("query", "current_page")]["required"] is False
+
+        assert params[("query", "page_size")]["schema"] == {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 20,
+        }
+        assert params[("query", "page_size")]["description"] == "Items per page"
+
+        assert params[("query", "search_string")]["schema"] == {
+            "anyOf": [{"type": "string", "minLength": 2, "maxLength": 80}, {"type": "null"}]
+        }
+        assert params[("query", "search_string")]["required"] is False
+
+        assert params[("header", "x-tenant-id")]["required"] is True
+        assert params[("header", "x-tenant-id")]["description"] == "Tenant scope"
+
+        assert params[("cookie", "trace_id")]["required"] is False
+
+        resp_schema = op["responses"]["200"]["content"]["application/json"]["schema"]
+        assert resp_schema == {"$ref": "#/components/schemas/OffsetPagination_MyItem_"}
+        assert "OffsetPagination_MyItem_" in spec["components"]["schemas"]
+        assert "MyItem" in spec["components"]["schemas"]
+
+
+def test_openapi_plugin_captures_route_level_late_plugin_and_extended_di_params() -> None:
+    """OpenAPIPlugin resolves transitive DI params from route deps, late InitPlugins, and app.extend_dependencies."""
+
+    def provide_plugin_filter(
+        plugin_tag: Annotated[str, QueryParameter(min_length=1, description="Tag from late init plugin")] = "all",
+    ) -> str:
+        return plugin_tag
+
+    def provide_route_scope(
+        route_cursor: Annotated[str | None, QueryParameter(description="Route-scoped cursor")] = None,
+    ) -> str | None:
+        return route_cursor
+
+    def provide_extended_dep(
+        ext_limit: Annotated[int, QueryParameter(ge=1, le=25, description="Extended dep limit")] = 5,
+    ) -> int:
+        return ext_limit
+
+    class LateFilterInitPlugin(InitPlugin):
+        """Registers a DI provider after OpenAPIPlugin.on_app_init executes."""
+
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            """Add a late request-scoped provider to app_config.dependencies."""
+            app_config.dependencies["plugin_filter"] = Provider(
+                provide_plugin_filter,
+                key="plugin_filter",
+                scope="request",
+            )
+            return app_config
+
+    @get(
+        "/feed",
+        dependencies={
+            "route_scope": Provider(provide_route_scope, key="route_scope", scope="request"),
+        },
+    )
+    def feed(
+        plugin_filter: NamedDependency[str],
+        route_scope: NamedDependency[str | None],
+    ) -> CursorPagination[MyItem]:
+        _ = (plugin_filter, route_scope)
+        return CursorPagination(
+            items=[], limit=10, next_cursor=None, previous_cursor=None, has_next=False, has_previous=False
+        )
+
+    app = Vertebra(
+        route_handlers=[feed],
+        plugins=[OpenAPIPlugin(OpenAPIConfig(title="Dynamic DI API")), LateFilterInitPlugin()],
+    )
+    app.extend_dependencies({"ext_dep": Provider(provide_extended_dep, key="ext_dep", scope="request")})
+
+    @app.get("/late-feed")
+    def late_feed(ext_dep: NamedDependency[int]) -> list[MyItem]:
+        _ = ext_dep
+        return []
+
+    plugin_spec = app.plugins.get(OpenAPIPlugin).builder.build()
+    from_app_spec = OpenAPISpecBuilder.from_app(app).build()
+
+    for spec in (plugin_spec, from_app_spec):
+        feed_params = _params_by_key(spec["paths"]["/feed"]["get"])
+        assert feed_params[("query", "plugin_tag")]["description"] == "Tag from late init plugin"
+        assert feed_params[("query", "route_cursor")]["description"] == "Route-scoped cursor"
+
+        late_params = _params_by_key(spec["paths"]["/late-feed"]["get"])
+        assert late_params[("query", "ext_limit")]["description"] == "Extended dep limit"
+        assert late_params[("query", "ext_limit")]["schema"] == {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 25,
+            "default": 5,
+        }
+
+
+def test_openapi_add_route_direct_with_explicit_di_registry() -> None:
+    """OpenAPISpecBuilder.add_route accepts an explicit DIRegistry for transitive DI parameters."""
+
+    def provide_window(
+        window_days: Annotated[int, QueryParameter(ge=1, le=365, description="Lookback window")] = 7,
+    ) -> int:
+        return window_days
+
+    @get("/stats")
+    def stats(window: NamedDependency[int]) -> dict[str, int]:
+        return {"days": window}
+
+    registry = DIRegistry()
+    registry.register("window", Provider(provide_window, key="window", scope="request"))
+    registry.freeze()
+
+    builder = OpenAPISpecBuilder(OpenAPIConfig(title="Direct Route API"))
+    route = Route(method="GET", path="/stats", handler=stats)
+    builder.add_route(route, di_registry=registry)
+
+    spec = builder.build()
+    params = _params_by_key(spec["paths"]["/stats"]["get"])
+    assert params[("query", "window_days")]["description"] == "Lookback window"
+    assert params[("query", "window_days")]["schema"] == {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 365,
+        "default": 7,
+    }
+
+
+def test_openapi_generic_pagination_collections_unions_literals_and_type_aliases() -> None:
+    """_resolve_schema_object emits valid schemas and components for generics, unions, literals, and TypeAliasType."""
+
+    @get("/offset")
+    def list_offset() -> OffsetPagination[MyItem]:
+        return OffsetPagination(items=[], limit=10, offset=0, total=0)
+
+    @get("/cursor")
+    def list_cursor() -> CursorPagination[MyItem]:
+        return CursorPagination(
+            items=[],
+            limit=10,
+            next_cursor=None,
+            previous_cursor=None,
+            has_next=False,
+            has_previous=False,
+        )
+
+    @post("/batch")
+    def batch_items(payload: JSONBody[list[MyItem]]) -> list[MyItem]:
+        return payload
+
+    @post("/bare-batch")
+    def bare_batch(payload: list[MyItem]) -> dict[str, MyItem]:
+        return {item.name: item for item in payload}
+
+    @post("/optional")
+    def optional_item(payload: MyItem | None = None) -> MyItem | None:
+        return payload
+
+    @get("/union")
+    def union_item() -> MyItem | AlternateItem:
+        return MyItem(id=1, name="a")
+
+    @get("/tagged-union")
+    def tagged_union_item() -> TaggedAlpha | TaggedBeta:
+        return TaggedAlpha(alpha=1)
+
+    @get("/direction")
+    def sort_direction(direction: Literal["asc", "desc"] = "asc") -> Literal["asc", "desc"]:
+        return direction
+
+    @get("/alias-list")
+    def alias_list() -> ItemListAlias:
+        return []
+
+    @get("/alias-page")
+    def alias_page() -> PaginatedAlias[MyItem]:
+        return OffsetPagination(items=[], limit=10, offset=0, total=0)
+
+    @post("/annotated-body")
+    def annotated_body(payload: Annotated[OffsetPagination[MyItem], Body()]) -> CursorPagination[MyItem]:
+        _ = payload
+        return CursorPagination(
+            items=[],
+            limit=10,
+            next_cursor=None,
+            previous_cursor=None,
+            has_next=False,
+            has_previous=False,
+        )
+
+    app = Vertebra(
+        route_handlers=[
+            list_offset,
+            list_cursor,
+            batch_items,
+            bare_batch,
+            optional_item,
+            union_item,
+            tagged_union_item,
+            sort_direction,
+            alias_list,
+            alias_page,
+            annotated_body,
+        ],
+        openapi_config=OpenAPIConfig(title="Generics API"),
+    )
+    plugin_spec = app.plugins.get(OpenAPIPlugin).builder.build()
+    from_app_spec = OpenAPISpecBuilder.from_app(app).build()
+
+    for spec in (plugin_spec, from_app_spec):
+        schemas = spec["components"]["schemas"]
+        assert "MyItem" in schemas
+        assert "AlternateItem" in schemas
+        assert "OffsetPagination_MyItem_" in schemas
+        assert "CursorPagination_MyItem_" in schemas
+
+        offset_props = schemas["OffsetPagination_MyItem_"]["properties"]
+        assert offset_props["items"] == {"type": "array", "items": {"$ref": "#/components/schemas/MyItem"}}
+        assert offset_props["total"] == {"type": "integer"}
+
+        cursor_props = schemas["CursorPagination_MyItem_"]["properties"]
+        assert cursor_props["items"] == {"type": "array", "items": {"$ref": "#/components/schemas/MyItem"}}
+        assert cursor_props["has_next"] == {"type": "boolean"}
+
+        assert spec["paths"]["/offset"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/OffsetPagination_MyItem_"
+        }
+        assert spec["paths"]["/cursor"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/CursorPagination_MyItem_"
+        }
+
+        batch_op = spec["paths"]["/batch"]["post"]
+        expected_list_schema = {"type": "array", "items": {"$ref": "#/components/schemas/MyItem"}}
+        assert batch_op["requestBody"]["content"]["application/json"]["schema"] == expected_list_schema
+        assert batch_op["responses"]["200"]["content"]["application/json"]["schema"] == expected_list_schema
+
+        bare_batch_op = spec["paths"]["/bare-batch"]["post"]
+        assert bare_batch_op["requestBody"]["content"]["application/json"]["schema"] == expected_list_schema
+        assert bare_batch_op["responses"]["200"]["content"]["application/json"]["schema"] == {
+            "type": "object",
+            "additionalProperties": {"$ref": "#/components/schemas/MyItem"},
+        }
+
+        optional_op = spec["paths"]["/optional"]["post"]
+        expected_optional_schema = {"anyOf": [{"$ref": "#/components/schemas/MyItem"}, {"type": "null"}]}
+        assert optional_op["requestBody"]["content"]["application/json"]["schema"] == expected_optional_schema
+        assert optional_op["responses"]["200"]["content"]["application/json"]["schema"] == expected_optional_schema
+
+        assert spec["paths"]["/union"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] == {
+            "anyOf": [
+                {"$ref": "#/components/schemas/MyItem"},
+                {"$ref": "#/components/schemas/AlternateItem"},
+            ]
+        }
+
+        tagged_schema = spec["paths"]["/tagged-union"]["get"]["responses"]["200"]["content"]["application/json"][
+            "schema"
+        ]
+        assert tagged_schema["anyOf"] == [
+            {"$ref": "#/components/schemas/TaggedAlpha"},
+            {"$ref": "#/components/schemas/TaggedBeta"},
+        ]
+        assert tagged_schema["discriminator"]["propertyName"] == "type"
+        assert "TaggedAlpha" in schemas
+        assert "TaggedBeta" in schemas
+
+        typing_optional_builder = OpenAPISpecBuilder()
+        optional_origin: Any = typing.Optional
+        typing_optional_type: Any = optional_origin[MyItem]
+        typing_optional_builder.add_operation(
+            "/typing-optional",
+            "POST",
+            request_body_schema=typing_optional_type,
+            response_schema=typing_optional_type,
+        )
+        typing_optional_spec = typing_optional_builder.build()
+        assert (
+            typing_optional_spec["paths"]["/typing-optional"]["post"]["requestBody"]["content"]["application/json"][
+                "schema"
+            ]
+            == expected_optional_schema
+        )
+
+        dir_op = spec["paths"]["/direction"]["get"]
+        assert dir_op["responses"]["200"]["content"]["application/json"]["schema"] == {"enum": ["asc", "desc"]}
+        dir_params = _params_by_key(dir_op)
+        assert dir_params[("query", "direction")]["schema"] == {"enum": ["asc", "desc"], "default": "asc"}
+
+        assert spec["paths"]["/alias-list"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] == (
+            expected_list_schema
+        )
+        assert spec["paths"]["/alias-page"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/OffsetPagination_MyItem_"
+        }
+
+        ann_body_op = spec["paths"]["/annotated-body"]["post"]
+        assert ann_body_op["requestBody"]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/OffsetPagination_MyItem_"
+        }
+        assert ann_body_op["responses"]["200"]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/CursorPagination_MyItem_"
+        }
+
+
+@pytest.mark.parametrize(
+    "unrepresentable_type",
+    [Any, object, Response, bytes, None, type(None), UnrepresentableAlias],
+)
+def test_openapi_unrepresentable_types_return_no_json_content(unrepresentable_type: Any) -> None:
+    """Unrepresentable types gracefully resolve to None without emitting JSON request/response content."""
+    builder = OpenAPISpecBuilder(OpenAPIConfig(title="Unrepresentable API"))
+    builder.add_operation(
+        "/raw",
+        "POST",
+        request_body_schema=unrepresentable_type,
+        response_schema=unrepresentable_type,
+    )
+    spec = builder.build()
+    op = spec["paths"]["/raw"]["post"]
+    assert "requestBody" not in op
+    assert "content" not in op["responses"]["200"]
+    assert "components" not in spec
+
+
+def test_openapi_schema_plugin_takes_precedence_for_non_class_generic_types() -> None:
+    """Custom OpenAPISchemaPlugin hooks are evaluated before schema_components for parameterized generic types."""
+
+    @get("/boxed")
+    def get_boxed() -> GenericBox[MyItem]:
+        return GenericBox()
+
+    @post("/boxed")
+    def post_boxed(payload: GenericBox[MyItem]) -> GenericBox[AlternateItem]:
+        _ = payload
+        return GenericBox()
+
+    app = Vertebra(
+        route_handlers=[get_boxed, post_boxed],
+        plugins=[GenericBoxSchemaPlugin()],
+        openapi_config=OpenAPIConfig(title="Generic Plugin API"),
+    )
+    plugin_spec = app.plugins.get(OpenAPIPlugin).builder.build()
+    from_app_spec = OpenAPISpecBuilder.from_app(app).build()
+
+    for spec in (plugin_spec, from_app_spec):
+        assert spec["paths"]["/boxed"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] == {
+            "type": "object",
+            "x-boxed-type": "MyItem",
+        }
+        post_op = spec["paths"]["/boxed"]["post"]
+        assert post_op["requestBody"]["content"]["application/json"]["schema"] == {
+            "type": "object",
+            "x-boxed-type": "MyItem",
+        }
+        assert post_op["responses"]["200"]["content"]["application/json"]["schema"] == {
+            "type": "object",
+            "x-boxed-type": "AlternateItem",
+        }
+
+
+def test_openapi_add_operation_parameters_argument_and_router_layer_inheritance() -> None:
+    """OpenAPISpecBuilder.add_operation emits non-empty parameters and omits empty ones, and Router layers propagate."""
+    builder = OpenAPISpecBuilder()
+    builder.add_operation("/empty", "GET", parameters=[])
+    builder.add_operation(
+        "/explicit",
+        "GET",
+        parameters=[{"name": "q", "in": "query", "required": False, "schema": {"type": "string"}}],
+    )
+    direct_spec = builder.build()
+    assert "parameters" not in direct_spec["paths"]["/empty"]["get"]
+    assert direct_spec["paths"]["/explicit"]["get"]["parameters"] == [
+        {"name": "q", "in": "query", "required": False, "schema": {"type": "string"}}
+    ]
+
+    router = Router(
+        "/v1",
+        parameters=[HeaderParameter("X-API-Key", description="Router API key", documentation_only=True)],
+    )
+
+    @get("/records/{record_id:uuid}")
+    def get_record(record_id: UUID) -> MyItem:
+        _ = record_id
+        return MyItem(id=1, name="rec")
+
+    router.register(get_record)
+    app = Vertebra(route_handlers=[router], openapi_config=OpenAPIConfig(title="Router Layer API"))
+    spec = app.plugins.get(OpenAPIPlugin).builder.build()
+    params = _params_by_key(spec["paths"]["/v1/records/{record_id:uuid}"]["get"])
+    assert params[("path", "record_id")]["schema"] == {"type": "string", "format": "uuid"}
+    assert params[("header", "x-api-key")]["description"] == "Router API key"
+    assert params[("header", "x-api-key")]["required"] is True

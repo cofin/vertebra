@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import dataclasses
+import enum
 import html
 import inspect
 import types
 import typing
-from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAliasType
+from uuid import UUID
 
 import msgspec
 
 from vertebra._vertebra import Request, Response
 from vertebra.build._assets import escape_html_json
-from vertebra.framework._app import State, Vertebra
+from vertebra.framework._app import State, Vertebra, _make_handler_id
 from vertebra.framework._plugins import (
     DIPlugin,
     FieldDefinition,
@@ -23,13 +26,31 @@ from vertebra.framework._plugins import (
     ReceiveRoutePlugin,
 )
 from vertebra.framework._router import Controller, ParamSpec, Route, Router, normalize_path
-from vertebra.framework.di import Provider, inspect_callable_bindings
-from vertebra.framework.params import extract_param_declaration
+from vertebra.framework.di import (
+    DEFAULT_SCOPES,
+    DependencyKey,
+    DIContext,
+    DIGraphError,
+    DIRegistry,
+    Provider,
+    coerce_dependencies,
+    inspect_callable_bindings,
+)
+from vertebra.framework.params import (
+    ParamDeclaration,
+    ParameterKwarg,
+    RawBody,
+    apply_layer_parameters,
+    extract_param_declaration,
+    merge_parameter_kwargs,
+)
 from vertebra.framework.security import Principal, SecurityContext
+from vertebra.typing import Empty
 from vertebra.utils.serializers import encode_json, format_json, schema_components
 
 if TYPE_CHECKING:
     from vertebra.framework._config import AppConfig
+    from vertebra.framework.params import ParamKey
 
 __all__ = (
     "AsyncAPIDocsConfig",
@@ -462,11 +483,13 @@ class OpenAPISpecBuilder:
         schema_plugins = app.plugins.openapi
         di_plugins = app.plugins.di
         for route in app.routes:
+            route_registry = _resolve_app_route_registry(app, route)
             builder.add_route(
                 route,
                 excluded_paths=excluded_paths,
                 schema_plugins=schema_plugins,
                 di_plugins=di_plugins,
+                di_registry=route_registry,
             )
         return builder
 
@@ -477,8 +500,9 @@ class OpenAPISpecBuilder:
         excluded_paths: frozenset[str] | None = None,
         schema_plugins: Sequence[OpenAPISchemaPlugin] = (),
         di_plugins: Sequence[DIPlugin] = (),
+        di_registry: DIRegistry | None = None,
     ) -> None:
-        """Inspect a single Route and register its OpenAPI operation with DI parameter exclusion."""
+        """Inspect a single Route and register its OpenAPI operation, parameters, and schemas."""
         if not route.include_in_schema or route.opt.get("exclude_from_schema"):
             return
         effective_excluded = _excluded_paths_for_config(self._config) if excluded_paths is None else excluded_paths
@@ -498,31 +522,81 @@ class OpenAPISpecBuilder:
         if resp_schema is type(None):
             resp_schema = None
 
-        path_param_names = frozenset(seg.name for seg in route.segments if isinstance(seg, ParamSpec))
+        effective_registry = self._resolve_effective_di_registry(route, di_registry=di_registry, di_plugins=di_plugins)
+        path_spec_types = {seg.name: seg.param_type for seg in route.segments if isinstance(seg, ParamSpec)}
+        path_param_names = frozenset(path_spec_types)
         custom_schema_plugins = tuple(p for p in schema_plugins if not isinstance(p, MsgspecDIPlugin))
         request_body_schema: Any = None
+        handler_param_decls: list[ParamDeclaration] = []
+        di_keys: list[DependencyKey] = []
+
         for binding in inspect_callable_bindings(handler, di_plugins=di_plugins):
-            if binding.marker is not None or self._is_framework_seed_type(binding.annotation):
+            if binding.is_variadic:
+                continue
+            if binding.marker is not None:
+                if binding.dependency_key is not None:
+                    di_keys.append(binding.dependency_key)
+                continue
+            seed_type = self._match_framework_seed_type(binding.annotation)
+            if seed_type is not None:
+                if effective_registry is not None:
+                    seed_provider = effective_registry.providers.get(seed_type)
+                    if seed_provider is not None and not seed_provider.is_seed:
+                        di_keys.append(seed_type)
                 continue
             param_decl = extract_param_declaration(
                 binding.name,
                 binding.raw_annotation,
                 has_default=binding.has_default,
                 default=binding.default,
+                default_factory=binding.default_factory,
                 path_param_names=path_param_names,
             )
-            if param_decl is not None and param_decl.location == "body":
-                request_body_schema = param_decl.annotation
-                break
-            if inspect.isclass(binding.annotation) and issubclass(binding.annotation, msgspec.Struct):
-                request_body_schema = binding.annotation
-                break
-            if custom_schema_plugins and binding.annotation is not inspect.Parameter.empty:
-                candidate = binding.raw_annotation if binding.raw_annotation is not Any else binding.annotation
-                field_def = FieldDefinition.from_annotation(candidate, name=binding.name)
-                if any(plugin.is_plugin_supported_field(field_def) for plugin in custom_schema_plugins):
-                    request_body_schema = candidate
-                    break
+            if param_decl is not None:
+                if param_decl.location == "body":
+                    if request_body_schema is None:
+                        request_body_schema = param_decl.annotation
+                    continue
+                if (
+                    param_decl.location == "path"
+                    and param_decl.annotation is Any
+                    and param_decl.wire_name in path_spec_types
+                ):
+                    param_decl = msgspec.structs.replace(
+                        param_decl,
+                        annotation=_PATH_PARAM_TYPES.get(path_spec_types[param_decl.wire_name], str),
+                    )
+                handler_param_decls.append(param_decl)
+                continue
+            if request_body_schema is None:
+                if inspect.isclass(binding.annotation) and issubclass(binding.annotation, msgspec.Struct):
+                    request_body_schema = binding.annotation
+                    continue
+                if custom_schema_plugins and binding.annotation is not inspect.Parameter.empty:
+                    candidate = binding.raw_annotation if binding.raw_annotation is not Any else binding.annotation
+                    field_def = FieldDefinition.from_annotation(candidate, name=binding.name)
+                    if any(plugin.is_plugin_supported_field(field_def) for plugin in custom_schema_plugins):
+                        request_body_schema = candidate
+                        continue
+                if self._is_structured_generic_body_type(binding.annotation):
+                    request_body_schema = binding.annotation
+
+        provider_param_decls: tuple[ParamDeclaration, ...] = ()
+        if effective_registry is not None and di_keys:
+            valid_di_keys = [key for key in di_keys if key in effective_registry.providers]
+            if valid_di_keys:
+                provider_param_decls = effective_registry.collect_request_param_declarations(valid_di_keys)
+
+        merged_decls = self._collect_route_param_declarations(
+            route,
+            handler_param_decls,
+            provider_param_decls,
+        )
+        parameters = [
+            self._build_parameter_object(decl, schema_plugins=schema_plugins)
+            for decl in merged_decls
+            if decl.location != "body" and (decl.constraints is None or decl.constraints.include_in_schema is not False)
+        ]
 
         self.add_operation(
             path=route.path,
@@ -531,6 +605,7 @@ class OpenAPISpecBuilder:
             operation_id=route.name or getattr(handler, "__name__", None),
             response_schema=resp_schema,
             request_body_schema=request_body_schema,
+            parameters=parameters or None,
             tags=route.tags,
             schema_plugins=schema_plugins,
         )
@@ -544,6 +619,7 @@ class OpenAPISpecBuilder:
         operation_id: str | None = None,
         response_schema: Any = None,
         request_body_schema: Any = None,
+        parameters: list[dict[str, Any]] | None = None,
         tags: tuple[str, ...] = (),
         schema_plugins: Sequence[OpenAPISchemaPlugin] = (),
     ) -> None:
@@ -556,6 +632,8 @@ class OpenAPISpecBuilder:
         }
         if tags:
             op["tags"] = list(tags)
+        if parameters:
+            op["parameters"] = list(parameters)
         resolved_body = self._resolve_schema_object(
             request_body_schema,
             schema_plugins=schema_plugins,
@@ -614,9 +692,12 @@ class OpenAPISpecBuilder:
             if plugin.is_plugin_supported_field(field_def):
                 return dict(plugin.to_openapi_schema(field_def, schema_creator=self))
 
-        target = field_def.annotation
-        if not inspect.isclass(target):
+        unwrapped = self._unwrap_type_alias(field_def.annotation)
+        if self._is_unrepresentable_schema_type(unwrapped):
             return None
+
+        has_msgspec_meta = any(isinstance(meta, msgspec.Meta) for meta in field_def.metadata)
+        target = schema_type if has_msgspec_meta else field_def.annotation
 
         try:
             schemas, components = schema_components(
@@ -624,31 +705,323 @@ class OpenAPISpecBuilder:
                 ref_template="#/components/schemas/{name}",
             )
         except TypeError:
-            return None
+            return self._resolve_union_fallback(
+                unwrapped,
+                schema_plugins=schema_plugins,
+                default_name=default_name,
+            )
 
         self._schemas.update(components)
         if schemas:
             return dict(schemas[0])
-        schema_name = getattr(target, "__name__", default_name)
+        schema_name = getattr(unwrapped, "__name__", default_name)
         return {"$ref": f"#/components/schemas/{schema_name}"}
 
+    def _resolve_union_fallback(
+        self,
+        annotation: Any,
+        *,
+        schema_plugins: Sequence[OpenAPISchemaPlugin],
+        default_name: str,
+    ) -> dict[str, Any] | None:
+        """Resolve a union whose combined msgspec schema failed (such as untagged struct unions)."""
+        origin = typing.get_origin(annotation)
+        if origin is not typing.Union and origin is not types.UnionType:
+            return None
+        arm_schemas: list[dict[str, Any]] = []
+        for arm in typing.get_args(annotation):
+            if arm is type(None):
+                arm_schemas.append({"type": "null"})
+                continue
+            resolved_arm = self._resolve_schema_object(
+                arm,
+                schema_plugins=schema_plugins,
+                default_name=default_name,
+            )
+            if resolved_arm is None:
+                return None
+            arm_schemas.append(resolved_arm)
+        return {"anyOf": arm_schemas} if arm_schemas else None
+
+    def _build_parameter_object(
+        self,
+        decl: ParamDeclaration,
+        *,
+        schema_plugins: Sequence[OpenAPISchemaPlugin],
+    ) -> dict[str, Any]:
+        """Build an OpenAPI 3.1 Parameter Object dictionary from a normalized ``ParamDeclaration``."""
+        constraints = decl.constraints
+        if decl.location == "path":
+            required = True
+        elif constraints is not None and constraints.required is not None:
+            required = constraints.required
+        else:
+            required = not decl.has_default
+
+        param_schema = self._resolve_parameter_schema(decl, schema_plugins=schema_plugins)
+        param_obj: dict[str, Any] = {
+            "name": decl.wire_name,
+            "in": decl.location,
+            "required": required,
+            "schema": param_schema,
+        }
+        if constraints is not None:
+            if constraints.description:
+                param_obj["description"] = constraints.description
+            if constraints.deprecated is True:
+                param_obj["deprecated"] = True
+            if constraints.examples:
+                self._attach_parameter_examples(param_obj, constraints.examples)
+        return param_obj
+
+    def _resolve_parameter_schema(
+        self,
+        decl: ParamDeclaration,
+        *,
+        schema_plugins: Sequence[OpenAPISchemaPlugin],
+    ) -> dict[str, Any]:
+        """Build the JSON Schema object for a request parameter, applying ``msgspec.Meta`` constraints."""
+        constraints = decl.constraints
+        meta = constraints._msgspec_meta() if constraints is not None else None
+        constrained_type = self._apply_msgspec_meta(decl.annotation, meta) if meta is not None else decl.annotation
+        resolved = self._resolve_schema_object(
+            constrained_type,
+            schema_plugins=schema_plugins,
+            default_name=decl.wire_name,
+        )
+        if resolved is None and meta is not None:
+            resolved = self._resolve_schema_object(
+                decl.annotation,
+                schema_plugins=schema_plugins,
+                default_name=decl.wire_name,
+            )
+        schema = dict(resolved) if resolved is not None else {}
+        if "$ref" not in schema:
+            if constraints is not None:
+                if constraints.title:
+                    schema.setdefault("title", constraints.title)
+                if constraints.read_only is True:
+                    schema["readOnly"] = True
+            if (
+                decl.location != "path"
+                and decl.has_default
+                and decl.default_factory is None
+                and decl.default is not None
+            ):
+                if isinstance(decl.default, enum.Enum):
+                    schema.setdefault("default", decl.default.value)
+                elif isinstance(decl.default, (str, int, float, bool)):
+                    schema.setdefault("default", decl.default)
+        return schema
+
+    @classmethod
+    def _collect_route_param_declarations(
+        cls,
+        route: Route,
+        handler_param_decls: Sequence[ParamDeclaration],
+        provider_param_decls: Sequence[ParamDeclaration],
+    ) -> tuple[ParamDeclaration, ...]:
+        """Deduplicate consumer params, synthesize missing path template params, and overlay layer params."""
+        deduped: dict[ParamKey, ParamDeclaration] = {}
+        for decl in (*handler_param_decls, *provider_param_decls):
+            if decl.location == "body":
+                continue
+            key = decl.param_key
+            existing = deduped.get(key)
+            if existing is None:
+                deduped[key] = decl
+            else:
+                deduped[key] = cls._merge_duplicate_declaration(existing, decl)
+
+        for seg in route.segments:
+            if not isinstance(seg, ParamSpec):
+                continue
+            path_key: ParamKey = ("path", seg.name)
+            if path_key not in deduped:
+                deduped[path_key] = ParamDeclaration(
+                    param_name=seg.name,
+                    location="path",
+                    wire_name=seg.name,
+                    annotation=_PATH_PARAM_TYPES.get(seg.param_type, str),
+                )
+
+        consumer_decls = list(deduped.values())
+        if not route.parameters:
+            return tuple(consumer_decls)
+
+        applied = list(apply_layer_parameters(consumer_decls, route.parameters))
+        seen_keys: set[ParamKey] = {decl.param_key for decl in applied if decl.location != "body"}
+        for layer_kw in route.parameters:
+            if not layer_kw.documentation_only:
+                continue
+            layer_key = layer_kw.param_key
+            if layer_key is None or layer_key in seen_keys:
+                continue
+            seen_keys.add(layer_key)
+            applied.append(cls._declaration_from_doc_only_layer_param(layer_kw, layer_key))
+        return tuple(applied)
+
     @staticmethod
-    def _is_framework_seed_type(annotation: Any) -> bool:
-        """Return True when ``annotation`` matches a framework seed type or its Optional union."""
+    def _merge_duplicate_declaration(
+        existing: ParamDeclaration,
+        incoming: ParamDeclaration,
+    ) -> ParamDeclaration:
+        """Merge constraint and OpenAPI metadata across duplicate consumer declarations for one key."""
+        if incoming.constraints is None:
+            return existing
+        if existing.constraints is None:
+            return msgspec.structs.replace(existing, constraints=incoming.constraints)
+        merged_constraints = merge_parameter_kwargs(incoming.constraints, existing.constraints)
+        return msgspec.structs.replace(existing, constraints=merged_constraints)
+
+    @staticmethod
+    def _declaration_from_doc_only_layer_param(
+        layer_kw: ParameterKwarg,
+        layer_key: ParamKey,
+    ) -> ParamDeclaration:
+        """Build a synthetic ``ParamDeclaration`` for a ``documentation_only=True`` layer parameter."""
+        doc_annotation = layer_kw.annotation
+        if doc_annotation is Empty:
+            if layer_kw.default is not Empty and layer_kw.default is not None:
+                doc_annotation = type(layer_kw.default)
+            else:
+                doc_annotation = str
+        has_default = layer_kw.default is not Empty or layer_kw.required is False
+        default_val = layer_kw.default if layer_kw.default is not Empty else None
+        return ParamDeclaration(
+            param_name=layer_kw.name or layer_key[1],
+            location=layer_key[0],
+            wire_name=layer_key[1],
+            annotation=doc_annotation,
+            constraints=layer_kw,
+            has_default=has_default,
+            default=default_val,
+        )
+
+    @staticmethod
+    def _attach_parameter_examples(param_obj: dict[str, Any], examples: Any) -> None:
+        """Attach OpenAPI 3.1 ``example`` or ``examples`` onto a Parameter Object dictionary."""
+        if isinstance(examples, Mapping):
+            param_obj["examples"] = dict(examples)
+            return
+        if len(examples) == 1:
+            single = examples[0]
+            if isinstance(single, Mapping) and "value" in single:
+                param_obj["examples"] = {"example_0": dict(single)}
+            else:
+                param_obj["example"] = single
+            return
+        param_obj["examples"] = {
+            f"example_{idx}": (dict(item) if isinstance(item, Mapping) and "value" in item else {"value": item})
+            for idx, item in enumerate(examples)
+        }
+
+    @staticmethod
+    def _apply_msgspec_meta(annotation: Any, meta: msgspec.Meta) -> Any:
+        """Attach ``msgspec.Meta`` onto ``annotation``, pushing it inside Optional unions."""
+        origin = typing.get_origin(annotation)
+        if origin is typing.Union or origin is types.UnionType:
+            args = typing.get_args(annotation)
+            non_none = [arg for arg in args if arg is not type(None)]
+            if len(non_none) == 1 and len(non_none) < len(args):
+                constrained: Any = Annotated[non_none[0], meta]
+                return constrained | None
+        return Annotated[annotation, meta]
+
+    @staticmethod
+    def _resolve_effective_di_registry(
+        route: Route,
+        *,
+        di_registry: DIRegistry | None,
+        di_plugins: Sequence[DIPlugin],
+    ) -> DIRegistry | None:
+        """Return a frozen ``DIRegistry`` for inspecting transitive route provider parameters."""
+        if di_registry is not None:
+            return di_registry if di_registry.is_frozen else di_registry.freeze()
+        if not route.dependencies:
+            return None
+        try:
+            return _build_seed_di_registry(route.dependencies, di_plugins=di_plugins)
+        except DIGraphError:
+            return None
+
+    @staticmethod
+    def _unwrap_type_alias(annotation: Any) -> Any:
+        """Unwrap non-generic PEP 695 ``TypeAliasType`` wrappers to inspect their underlying target."""
+        cursor = annotation
+        seen: set[int] = set()
+        while isinstance(cursor, TypeAliasType):
+            obj_id = id(cursor)
+            if obj_id in seen:
+                break
+            seen.add(obj_id)
+            cursor = cursor.__value__
+        return cursor
+
+    @staticmethod
+    def _is_unrepresentable_schema_type(annotation: Any) -> bool:
+        """Return True when ``annotation`` should not emit a JSON Schema in OpenAPI operations."""
+        if (
+            annotation is None
+            or annotation is type(None)
+            or annotation is Any
+            or annotation is object
+            or annotation is inspect.Parameter.empty
+            or annotation is Empty
+        ):
+            return True
+        return annotation in _NON_JSON_SCHEMA_TYPES
+
+    @classmethod
+    def _is_structured_generic_body_type(cls, annotation: Any) -> bool:
+        """Return True when ``annotation`` is a parameterized structured generic or collection of structs."""
+        origin = typing.get_origin(annotation)
+        if origin is None:
+            return False
+        if inspect.isclass(origin) and (
+            issubclass(origin, msgspec.Struct)
+            or dataclasses.is_dataclass(origin)
+            or hasattr(origin, "__pydantic_validator__")
+            or hasattr(origin, "__attrs_attrs__")
+        ):
+            return True
+        if origin in (list, tuple, set, frozenset, Sequence, dict, Mapping):
+            args = typing.get_args(annotation)
+            return any(
+                (inspect.isclass(arg) and (issubclass(arg, msgspec.Struct) or dataclasses.is_dataclass(arg)))
+                or cls._is_structured_generic_body_type(arg)
+                for arg in args
+                if arg is not Ellipsis
+            )
+        return False
+
+    @staticmethod
+    def _match_framework_seed_type(annotation: Any) -> type[Any] | None:
+        """Return the matching framework seed type when ``annotation`` is a seed or Optional seed."""
         candidate = annotation
         origin = typing.get_origin(candidate)
         if origin is typing.Union or origin is types.UnionType:
             non_none = [arg for arg in typing.get_args(candidate) if arg is not type(None)]
             if len(non_none) == 1:
                 candidate = non_none[0]
-        return inspect.isclass(candidate) and issubclass(candidate, _FRAMEWORK_SEED_TYPES)
+        if inspect.isclass(candidate) and issubclass(candidate, _FRAMEWORK_SEED_TYPES):
+            return candidate
+        return None
+
+    @classmethod
+    def _is_framework_seed_type(cls, annotation: Any) -> bool:
+        """Return True when ``annotation`` matches a framework seed type or its Optional union."""
+        return cls._match_framework_seed_type(annotation) is not None
 
 
 class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
     """First-party plugin managing OpenAPI 3.1/3.2 schema assembly and documentation portals."""
 
     __slots__ = (
+        "_app",
+        "_app_config",
         "_app_plugins",
+        "_base_di_registry",
         "_builder",
         "_config",
         "_di_plugins",
@@ -662,7 +1035,10 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         self._config = config or OpenAPIConfig()
         self._builder = OpenAPISpecBuilder(config=self._config)
         self._excluded_paths = _excluded_paths_for_config(self._config)
+        self._app: Vertebra | None = None
+        self._app_config: AppConfig | None = None
         self._app_plugins: Sequence[Any] | None = None
+        self._base_di_registry: DIRegistry | None = None
         self._plugins_resolved = False
         self._di_plugins: tuple[DIPlugin, ...] = ()
         self._schema_plugins: tuple[OpenAPISchemaPlugin, ...] = ()
@@ -690,10 +1066,15 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
             OpenAPISpecBuilder,
             Provider.value(self._builder, key=OpenAPISpecBuilder, scope="app"),
         )
+        self._app = None
+        self._app_config = app_config
         self._app_plugins = app_config.plugins
+        self._base_di_registry = None
         self._plugins_resolved = False
         self._di_plugins = tuple(plugin for plugin in app_config.plugins if isinstance(plugin, DIPlugin))
         self._schema_plugins = tuple(plugin for plugin in app_config.plugins if isinstance(plugin, OpenAPISchemaPlugin))
+        if self._bind_app not in app_config.on_app_ready:
+            app_config.on_app_ready.append(self._bind_app)
 
         occupied = self._collect_occupied_get_paths(app_config.route_handlers)
         schema_path = normalize_path(self._config.schema_path)
@@ -736,13 +1117,46 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
             self._schema_plugins = tuple(
                 plugin for plugin in self._app_plugins if isinstance(plugin, OpenAPISchemaPlugin)
             )
+            if self._app_config is not None:
+                scopes = self._app_config.dependency_scopes or DEFAULT_SCOPES
+                try:
+                    self._base_di_registry = _build_seed_di_registry(
+                        coerce_dependencies(self._app_config.dependencies),
+                        scopes=scopes,
+                        di_plugins=self._di_plugins,
+                    )
+                except DIGraphError:
+                    self._base_di_registry = None
             self._plugins_resolved = True
+        route_registry = self._resolve_route_di_registry(route)
         self._builder.add_route(
             route,
             excluded_paths=self._excluded_paths,
             schema_plugins=self._schema_plugins,
             di_plugins=self._di_plugins,
+            di_registry=route_registry,
         )
+
+    def _bind_app(self, app: Vertebra) -> None:
+        """Retain the live ``Vertebra`` instance once initialization completes."""
+        self._app = app
+
+    def _resolve_route_di_registry(self, route: Route) -> DIRegistry | None:
+        """Resolve the frozen ``DIRegistry`` applicable to ``route`` for transitive parameter discovery."""
+        if self._app is not None:
+            return _resolve_app_route_registry(self._app, route)
+        base = self._base_di_registry
+        if base is None:
+            return None
+        if not route.dependencies:
+            return base
+        base_providers = base.providers
+        if all(base_providers.get(key) is provider for key, provider in route.dependencies.items()):
+            return base
+        try:
+            return base.merge(route.dependencies).freeze()
+        except DIGraphError:
+            return base
 
     @staticmethod
     def _collect_occupied_get_paths(route_handlers: Sequence[Any]) -> set[str]:
@@ -799,7 +1213,29 @@ _FRAMEWORK_SEED_TYPES: tuple[type[Any], ...] = (
     State,
     SecurityContext,
     Principal,
+    DIContext,
 )
+_NON_JSON_SCHEMA_TYPES: frozenset[Any] = frozenset(
+    {
+        bytes,
+        bytearray,
+        memoryview,
+        RawBody,
+        Response,
+    }
+)
+_PATH_PARAM_TYPES: dict[str, type[Any]] = {
+    "int": int,
+    "i64": int,
+    "u64": int,
+    "float": float,
+    "f64": float,
+    "bool": bool,
+    "uuid": UUID,
+    "str": str,
+    "string": str,
+    "path": str,
+}
 
 
 def _excluded_paths_for_config(cfg: OpenAPIConfig) -> frozenset[str]:
@@ -817,3 +1253,34 @@ def _excluded_paths_for_config(cfg: OpenAPIConfig) -> frozenset[str]:
             cfg.asyncapi.schema_path,
         )
     )
+
+
+def _build_seed_di_registry(
+    dependencies: Mapping[DependencyKey, Provider],
+    *,
+    scopes: Sequence[str] = DEFAULT_SCOPES,
+    di_plugins: Sequence[DIPlugin] = (),
+) -> DIRegistry:
+    """Build and freeze a ``DIRegistry`` seeded with framework types and ``dependencies``."""
+    registry = DIRegistry(scopes=scopes, di_plugins=di_plugins, name="openapi")
+    if "app" in registry.scopes:
+        registry.register_seed(Vertebra, scope="app")
+        registry.register_seed(State, scope="app")
+    if "request" in registry.scopes:
+        registry.register_seed(Request, scope="request")
+        registry.register_seed(SecurityContext, scope="request")
+        registry.register_seed(Principal, scope="request")
+    if dependencies:
+        registry.register_many(dependencies)
+    return registry.freeze()
+
+
+def _resolve_app_route_registry(app: Vertebra, route: Route) -> DIRegistry:
+    """Return the effective frozen ``DIRegistry`` for a route registered on ``app``."""
+    handler_fn = app._handlers.get(_make_handler_id(route.method, route.path))
+    attached: DIRegistry | None = getattr(handler_fn, "__vertebra_di_registry__", None)
+    if attached is not None:
+        return attached
+    if route.dependencies:
+        return app.dependency_registry.merge(route.dependencies).freeze()
+    return app.dependency_registry
