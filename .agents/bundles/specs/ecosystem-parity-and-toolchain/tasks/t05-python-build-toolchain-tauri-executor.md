@@ -4,7 +4,8 @@ kind: task
 flow_id: ecosystem-parity-and-toolchain
 task_id: t05
 title: Python Build Toolchain (Multi-Entry SPA, Managed tsgo Typecheck, Native npm, JS Test Dispatcher, Tauri Target, pnpm/yarn Executor)
-state: pending
+state: completed
+commit: 90dd0b0e
 ---
 
 # t05: Python Build Toolchain (Multi-Entry SPA, Managed `tsgo` Typecheck, Native npm, JS Test Dispatcher, Tauri Target, `pnpm`/`yarn` Executor)

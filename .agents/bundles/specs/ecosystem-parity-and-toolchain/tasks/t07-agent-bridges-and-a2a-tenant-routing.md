@@ -4,7 +4,8 @@ kind: task
 flow_id: ecosystem-parity-and-toolchain
 task_id: t07
 title: Direct Agent Bridges (agent_to_a2a, agent_to_mcp, mcp_to_tools) and A2A X-A2A-Tenant / agent_card_route_opt
-state: pending
+state: completed
+commit: ba6caa61
 ---
 
 # t07: Direct Agent Bridges (`agent_to_a2a`, `agent_to_mcp`, `mcp_to_tools`) and A2A `X-A2A-Tenant` / `agent_card_route_opt`

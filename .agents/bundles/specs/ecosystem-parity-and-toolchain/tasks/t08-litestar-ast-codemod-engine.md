@@ -4,7 +4,8 @@ kind: task
 flow_id: ecosystem-parity-and-toolchain
 task_id: t08
 title: Litestar-to-Vertebra Source-Preserving AST Codemod Engine
-state: pending
+state: completed
+commit: 490a7130
 ---
 
 # t08: Litestar-to-Vertebra Source-Preserving AST Codemod Engine

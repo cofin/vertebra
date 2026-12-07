@@ -4,7 +4,8 @@ kind: task
 flow_id: ecosystem-parity-and-toolchain
 task_id: t10
 title: Litestar Migration Guide, Feature Docs, CLI Reference Sync, and Changelogs
-state: pending
+state: completed
+commit: 1ea4b752
 ---
 
 # t10: Litestar Migration Guide, Feature Docs, CLI Reference Sync, and Changelogs

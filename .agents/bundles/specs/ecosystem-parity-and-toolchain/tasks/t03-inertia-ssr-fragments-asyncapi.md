@@ -4,7 +4,8 @@ kind: task
 flow_id: ecosystem-parity-and-toolchain
 task_id: t03
 title: litestar-vite 0.35.0 Runtime Parity (Inertia State/303/PRG, SSRCircuitBreaker, StdioIPCTransport, FragmentEngine, AsyncAPI 3.0)
-state: pending
+state: completed
+commit: a74ffdba
 ---
 
 # t03: `litestar-vite 0.35.0` Runtime Parity (Inertia State/303/PRG, `SSRCircuitBreaker`, `StdioIPCTransport`, `FragmentEngine`, AsyncAPI 3.0)

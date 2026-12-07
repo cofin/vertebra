@@ -4,7 +4,8 @@ kind: task
 flow_id: ecosystem-parity-and-toolchain
 task_id: t09
 title: Unified CLI Wiring (vtb js, vtb convert litestar, vtb doctor, vtb ai a2a)
-state: pending
+state: completed
+commit: 0e16cefb
 ---
 
 # t09: Unified CLI Wiring (`vtb js`, `vtb convert litestar`, `vtb doctor`, `vtb ai a2a`)

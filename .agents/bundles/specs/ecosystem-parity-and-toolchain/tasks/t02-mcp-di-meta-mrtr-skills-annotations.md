@@ -4,7 +4,8 @@ kind: task
 flow_id: ecosystem-parity-and-toolchain
 task_id: t02
 title: litestar-mcp 0.22.0 Core Parity (DI in @mcp_tool, Frozen AgentContext.meta, Async MRTRStore, Async SkillSource, Annotations)
-state: pending
+state: completed
+commit: 5937eccf
 ---
 
 # t02: `litestar-mcp 0.22.0` Core Parity (DI in `@mcp_tool`, Frozen `AgentContext.meta`, Async `MRTRStore`, Async `SkillSource`, Annotations)

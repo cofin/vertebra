@@ -4,7 +4,8 @@ kind: task
 flow_id: ecosystem-parity-and-toolchain
 task_id: t01
 title: Rust vertebra-bundler Multi-Entry Service Worker, Native npm Resolver/Lockfile, and Oxc+QuickJS JS Test Runner
-state: pending
+state: completed
+commit: 3d80b4c8
 ---
 
 # t01: Rust `vertebra-bundler` Multi-Entry Service Worker, Native npm Resolver/Lockfile, and Oxc+QuickJS JS Test Runner

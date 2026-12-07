@@ -45,16 +45,16 @@ Completes Vertebra's native ecosystem parity across `litestar-mcp 0.22.0` and `l
 
 ## Task Checklist
 
-- [ ] [t01: Rust vertebra-bundler Multi-Entry Service Worker, Native npm Resolver/Lockfile, and Oxc+QuickJS JS Test Runner](tasks/t01-rust-bundler-multi-entry-npm-and-test-runner.md)
-- [ ] [t02: litestar-mcp 0.22.0 Core Parity (DI in @mcp_tool, Frozen AgentContext.meta, Async MRTRStore, Async SkillSource, Annotations)](tasks/t02-mcp-di-meta-mrtr-skills-annotations.md)
-- [ ] [t03: litestar-vite 0.35.0 Runtime Parity (Inertia State/303/PRG, SSRCircuitBreaker, StdioIPCTransport, FragmentEngine, AsyncAPI 3.0)](tasks/t03-inertia-ssr-fragments-asyncapi.md)
-- [ ] [t04: TypeScript SDK CSRF Helpers and Framework-Neutral Async JSON/YAML Fixture Loader](tasks/t04-ts-csrf-sdk-and-fixture-loader.md)
-- [ ] [t05: Python Build Toolchain (Multi-Entry SPA, Managed tsgo Typecheck, Native npm, JS Test Dispatcher, Tauri Target, pnpm/yarn Executor)](tasks/t05-python-build-toolchain-tauri-executor.md)
-- [ ] [t06: Inertia TypeGen, Route Filters, CSRF Constants in routes.ts, and AsyncAPI channels.ts Codegen](tasks/t06-codegen-inertia-routes-asyncapi-channels.md)
-- [ ] [t07: Direct Agent Bridges (agent_to_a2a, agent_to_mcp, mcp_to_tools) and A2A X-A2A-Tenant / agent_card_route_opt](tasks/t07-agent-bridges-and-a2a-tenant-routing.md)
-- [ ] [t08: Litestar-to-Vertebra Source-Preserving AST Codemod Engine](tasks/t08-litestar-ast-codemod-engine.md)
-- [ ] [t09: Unified CLI Wiring (vtb js, vtb convert litestar, vtb doctor, vtb ai a2a)](tasks/t09-cli-wiring-js-convert-doctor-ai-a2a.md)
-- [ ] [t10: Litestar Migration Guide, Feature Docs, CLI Reference Sync, and Changelogs](tasks/t10-spec5-docs-and-changelog.md)
+- [x] [3d80b4c8] [t01: Rust vertebra-bundler Multi-Entry Service Worker, Native npm Resolver/Lockfile, and Oxc+QuickJS JS Test Runner](tasks/t01-rust-bundler-multi-entry-npm-and-test-runner.md)
+- [x] [5937eccf] [t02: litestar-mcp 0.22.0 Core Parity (DI in @mcp_tool, Frozen AgentContext.meta, Async MRTRStore, Async SkillSource, Annotations)](tasks/t02-mcp-di-meta-mrtr-skills-annotations.md)
+- [x] [a74ffdba] [t03: litestar-vite 0.35.0 Runtime Parity (Inertia State/303/PRG, SSRCircuitBreaker, StdioIPCTransport, FragmentEngine, AsyncAPI 3.0)](tasks/t03-inertia-ssr-fragments-asyncapi.md)
+- [x] [5ef5e034] [t04: TypeScript SDK CSRF Helpers and Framework-Neutral Async JSON/YAML Fixture Loader](tasks/t04-ts-csrf-sdk-and-fixture-loader.md)
+- [x] [90dd0b0e] [t05: Python Build Toolchain (Multi-Entry SPA, Managed tsgo Typecheck, Native npm, JS Test Dispatcher, Tauri Target, pnpm/yarn Executor)](tasks/t05-python-build-toolchain-tauri-executor.md)
+- [x] [ba04166d] [t06: Inertia TypeGen, Route Filters, CSRF Constants in routes.ts, and AsyncAPI channels.ts Codegen](tasks/t06-codegen-inertia-routes-asyncapi-channels.md)
+- [x] [ba6caa61] [t07: Direct Agent Bridges (agent_to_a2a, agent_to_mcp, mcp_to_tools) and A2A X-A2A-Tenant / agent_card_route_opt](tasks/t07-agent-bridges-and-a2a-tenant-routing.md)
+- [x] [490a7130] [t08: Litestar-to-Vertebra Source-Preserving AST Codemod Engine](tasks/t08-litestar-ast-codemod-engine.md)
+- [x] [0e16cefb] [t09: Unified CLI Wiring (vtb js, vtb convert litestar, vtb doctor, vtb ai a2a)](tasks/t09-cli-wiring-js-convert-doctor-ai-a2a.md)
+- [x] [1ea4b752] [t10: Litestar Migration Guide, Feature Docs, CLI Reference Sync, and Changelogs](tasks/t10-spec5-docs-and-changelog.md)
 
 ## Verification Gate
 

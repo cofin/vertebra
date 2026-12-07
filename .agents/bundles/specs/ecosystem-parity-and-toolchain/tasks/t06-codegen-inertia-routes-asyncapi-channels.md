@@ -4,7 +4,8 @@ kind: task
 flow_id: ecosystem-parity-and-toolchain
 task_id: t06
 title: Inertia TypeGen, Route Filters, CSRF Constants in routes.ts, and AsyncAPI channels.ts Codegen
-state: pending
+state: completed
+commit: ba04166d
 ---
 
 # t06: Inertia TypeGen, Route Filters, CSRF Constants in `routes.ts`, and AsyncAPI `channels.ts` Codegen

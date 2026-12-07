@@ -4,7 +4,8 @@ kind: task
 flow_id: ecosystem-parity-and-toolchain
 task_id: t04
 title: TypeScript SDK CSRF Helpers and Framework-Neutral Async JSON/YAML Fixture Loader
-state: pending
+state: completed
+commit: 5ef5e034
 ---
 
 # t04: TypeScript SDK CSRF Helpers and Framework-Neutral Async JSON/YAML Fixture Loader
