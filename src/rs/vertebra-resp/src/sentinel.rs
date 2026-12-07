@@ -131,18 +131,3 @@ pub fn verify_role_is_primary(resp: &RespValue) -> Result<(), RespError> {
         ))
     }
 }
-
-/// Parse a Sentinel `+switch-master` pub/sub payload: `<name> <old_host> <old_port> <new_host> <new_port>`.
-#[must_use]
-pub fn parse_switch_master_payload(payload: &str) -> Option<(String, String, u16, String, u16)> {
-    let mut parts = payload.split_whitespace();
-    let master_name = parts.next()?.to_string();
-    let old_host = parts.next()?.to_string();
-    let old_port: u16 = parts.next()?.parse().ok()?;
-    let new_host = parts.next()?.to_string();
-    let new_port: u16 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((master_name, old_host, old_port, new_host, new_port))
-}

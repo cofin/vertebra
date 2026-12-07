@@ -16,25 +16,25 @@ use vertebra_resp::client::py_helpers::{
 use vertebra_resp::codec::{
     RespValue, build_hash_expire_cmd, build_hash_field_query_cmd, decode_int_list, resp_to_py,
 };
-use vertebra_resp::config::{ValkeyConfigInner, await_pending_python_token};
-use vertebra_resp::error::ValkeyError;
+use vertebra_resp::config::{RespConfig, await_pending_python_token};
+use vertebra_resp::error::RespError;
 use vertebra_resp::streams::{
     build_xack, build_xadd, build_xautoclaim, build_xdel, build_xgroup_create, build_xrange,
     build_xreadgroup, build_zadd, decode_xautoclaim_py, decode_xrange_py, decode_xreadgroup_py,
 };
 
 pub use vertebra_resp::client::{
-    PipelineDecoder, QueuedCommand, RespEngine, ValkeyEngine, build_hset_cmd,
-    build_script_exec_cmd, build_set_cmd, classify_generic_command,
+    PipelineDecoder, QueuedCommand, RespEngine, build_hset_cmd, build_script_exec_cmd,
+    build_set_cmd, classify_generic_command,
 };
 
 use crate::VALKEY_COMPLETION_DRAINER_ATTR;
 use crate::config::ValkeyClientConfig;
 use crate::pubsub::{AsyncValkeyListener, SyncValkeyListener};
 
-fn exec_sync_valkey<F, T>(py: Python<'_>, engine: &Arc<ValkeyEngine>, fut: F) -> PyResult<T>
+fn exec_sync_valkey<F, T>(py: Python<'_>, engine: &Arc<RespEngine>, fut: F) -> PyResult<T>
 where
-    F: std::future::Future<Output = Result<T, ValkeyError>> + Send,
+    F: std::future::Future<Output = Result<T, RespError>> + Send,
     T: Send,
 {
     engine
@@ -50,7 +50,7 @@ fn spawn_valkey_task<'py, F, T, MapOk>(
     map_ok: MapOk,
 ) -> PyResult<Bound<'py, TaskAwaitable>>
 where
-    F: std::future::Future<Output = Result<T, ValkeyError>> + Send + 'static,
+    F: std::future::Future<Output = Result<T, RespError>> + Send + 'static,
     T: Send + 'static,
     MapOk: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
 {
@@ -62,7 +62,7 @@ where
         async move {
             tokio::select! {
                 res = fut => res,
-                () = cancel_wait.notified() => Err(ValkeyError::cancelled("Valkey async operation cancelled")),
+                () = cancel_wait.notified() => Err(RespError::cancelled("Valkey async operation cancelled")),
             }
         },
         map_ok,
@@ -74,12 +74,12 @@ where
 
 fn spawn_valkey_cmd_task<'py, F, T, MapOk>(
     py: Python<'py>,
-    config: &ValkeyConfigInner,
+    config: &RespConfig,
     fut: F,
     map_ok: MapOk,
 ) -> PyResult<Bound<'py, TaskAwaitable>>
 where
-    F: std::future::Future<Output = Result<T, ValkeyError>> + Send + 'static,
+    F: std::future::Future<Output = Result<T, RespError>> + Send + 'static,
     T: Send + 'static,
     MapOk: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
 {
@@ -101,19 +101,19 @@ where
 fn resolve_engine_config(
     py: Python<'_>,
     config: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Arc<ValkeyConfigInner>> {
+) -> PyResult<Arc<RespConfig>> {
     match config {
-        None => ValkeyConfigInner::from_url_str("valkey://127.0.0.1:6379")
+        None => RespConfig::from_url_str("valkey://127.0.0.1:6379")
             .map(Arc::new)
             .map_err(|e| e.to_py_err(py)),
-        Some(obj) if obj.is_none() => ValkeyConfigInner::from_url_str("valkey://127.0.0.1:6379")
+        Some(obj) if obj.is_none() => RespConfig::from_url_str("valkey://127.0.0.1:6379")
             .map(Arc::new)
             .map_err(|e| e.to_py_err(py)),
         Some(obj) => {
             if let Ok(cfg) = obj.extract::<ValkeyClientConfig>() {
                 Ok(cfg.inner)
             } else if let Ok(url) = obj.extract::<String>() {
-                ValkeyConfigInner::from_url_str(&url)
+                RespConfig::from_url_str(&url)
                     .map(Arc::new)
                     .map_err(|e| e.to_py_err(py))
             } else {
@@ -141,7 +141,7 @@ fn resolve_engine_config(
     pyclass(frozen, immutable_type, weakref, module = "vertebra._valkey")
 )]
 pub struct SyncValkeyClient {
-    engine: Arc<ValkeyEngine>,
+    engine: Arc<RespEngine>,
 }
 
 #[pymethods]
@@ -152,17 +152,17 @@ impl SyncValkeyClient {
     pub fn new(py: Python<'_>, config: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         let cfg = resolve_engine_config(py, config)?;
         Ok(Self {
-            engine: ValkeyEngine::new(cfg),
+            engine: RespEngine::new(cfg),
         })
     }
 
     #[staticmethod]
     pub fn from_url(py: Python<'_>, url: String) -> PyResult<Self> {
-        let cfg = ValkeyConfigInner::from_url_str(&url)
+        let cfg = RespConfig::from_url_str(&url)
             .map(Arc::new)
             .map_err(|e| e.to_py_err(py))?;
         Ok(Self {
-            engine: ValkeyEngine::new(cfg),
+            engine: RespEngine::new(cfg),
         })
     }
 
@@ -381,7 +381,7 @@ impl SyncValkeyClient {
             engine.execute_command_routed(cmd, &key_refs, false).await
         })?;
         resp.as_i64()
-            .ok_or_else(|| ValkeyError::data("Expected integer from INCRBY").to_py_err(py))
+            .ok_or_else(|| RespError::data("Expected integer from INCRBY").to_py_err(py))
     }
 
     #[pyo3(signature = (key, amount = 1))]
@@ -398,7 +398,7 @@ impl SyncValkeyClient {
             engine.execute_command_routed(cmd, &key_refs, false).await
         })?;
         resp.as_i64()
-            .ok_or_else(|| ValkeyError::data("Expected integer from DECRBY").to_py_err(py))
+            .ok_or_else(|| RespError::data("Expected integer from DECRBY").to_py_err(py))
     }
 
     #[pyo3(signature = (cursor = 0, *, match_pattern = None, count = None))]
@@ -463,7 +463,7 @@ impl SyncValkeyClient {
             engine.execute_command_routed(cmd, &[], false).await
         })?;
         resp.as_i64()
-            .ok_or_else(|| ValkeyError::data("Expected integer from PUBLISH").to_py_err(py))
+            .ok_or_else(|| RespError::data("Expected integer from PUBLISH").to_py_err(py))
     }
 
     #[pyo3(signature = (key, mapping, value = None))]
@@ -483,7 +483,7 @@ impl SyncValkeyClient {
             engine.execute_command_routed(cmd, &key_refs, false).await
         })?;
         resp.as_i64()
-            .ok_or_else(|| ValkeyError::data("Expected integer from HSET").to_py_err(py))
+            .ok_or_else(|| RespError::data("Expected integer from HSET").to_py_err(py))
     }
 
     pub fn hget(
@@ -530,7 +530,7 @@ impl SyncValkeyClient {
         let key_bytes = extract_bytes_arg(key)?;
         let field_list = extract_varargs_bytes(fields)?;
         if field_list.is_empty() {
-            return Err(ValkeyError::programming("HDEL requires at least one field").to_py_err(py));
+            return Err(RespError::programming("HDEL requires at least one field").to_py_err(py));
         }
         let mut cmd = Vec::with_capacity(2 + field_list.len());
         cmd.push(b"HDEL".to_vec());
@@ -542,7 +542,7 @@ impl SyncValkeyClient {
             engine.execute_command_routed(cmd, &key_refs, false).await
         })?;
         resp.as_i64()
-            .ok_or_else(|| ValkeyError::data("Expected integer from HDEL").to_py_err(py))
+            .ok_or_else(|| RespError::data("Expected integer from HDEL").to_py_err(py))
     }
 
     #[pyo3(signature = (key, ttl_seconds, *fields, condition = None))]
@@ -692,7 +692,7 @@ impl SyncValkeyClient {
         let items = args.extract::<Vec<Bound<'_, PyAny>>>()?;
         if items.is_empty() {
             return Err(
-                ValkeyError::programming("execute_command requires a command name").to_py_err(py),
+                RespError::programming("execute_command requires a command name").to_py_err(py),
             );
         }
         let mut cmd = Vec::with_capacity(items.len());
@@ -751,7 +751,7 @@ impl SyncValkeyClient {
         })?;
         resp.as_str()
             .map(std::borrow::Cow::into_owned)
-            .ok_or_else(|| ValkeyError::data("XADD returned non-string entry id").to_py_err(py))
+            .ok_or_else(|| RespError::data("XADD returned non-string entry id").to_py_err(py))
     }
 
     #[pyo3(signature = (group, consumer, streams, *, count = None, block_ms = None, noack = false))]
@@ -794,7 +794,7 @@ impl SyncValkeyClient {
             engine.execute_command_routed(cmd, &key_refs, false).await
         })?;
         resp.as_i64()
-            .ok_or_else(|| ValkeyError::data("Expected integer from XACK").to_py_err(py))
+            .ok_or_else(|| RespError::data("Expected integer from XACK").to_py_err(py))
     }
 
     #[pyo3(signature = (key, group, consumer, min_idle_ms, start_id = "0-0", *, count = None, justid = false))]
@@ -862,7 +862,7 @@ impl SyncValkeyClient {
             engine.execute_command_routed(cmd, &key_refs, false).await
         })?;
         resp.as_i64()
-            .ok_or_else(|| ValkeyError::data("Expected integer from XDEL").to_py_err(py))
+            .ok_or_else(|| RespError::data("Expected integer from XDEL").to_py_err(py))
     }
 
     #[pyo3(signature = (key, members, *, nx = false, xx = false, gt = false, lt = false, ch = false))]
@@ -887,7 +887,7 @@ impl SyncValkeyClient {
             engine.execute_command_routed(cmd, &key_refs, false).await
         })?;
         resp.as_i64()
-            .ok_or_else(|| ValkeyError::data("Expected integer from ZADD").to_py_err(py))
+            .ok_or_else(|| RespError::data("Expected integer from ZADD").to_py_err(py))
     }
 
     #[pyo3(signature = (*, transaction = false))]
@@ -967,7 +967,7 @@ impl SyncValkeyClient {
     pyclass(frozen, immutable_type, weakref, module = "vertebra._valkey")
 )]
 pub struct AsyncValkeyClient {
-    engine: Arc<ValkeyEngine>,
+    engine: Arc<RespEngine>,
 }
 
 #[pymethods]
@@ -978,17 +978,17 @@ impl AsyncValkeyClient {
     pub fn new(py: Python<'_>, config: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         let cfg = resolve_engine_config(py, config)?;
         Ok(Self {
-            engine: ValkeyEngine::new(cfg),
+            engine: RespEngine::new(cfg),
         })
     }
 
     #[staticmethod]
     pub fn from_url(py: Python<'_>, url: String) -> PyResult<Self> {
-        let cfg = ValkeyConfigInner::from_url_str(&url)
+        let cfg = RespConfig::from_url_str(&url)
             .map(Arc::new)
             .map_err(|e| e.to_py_err(py))?;
         Ok(Self {
-            engine: ValkeyEngine::new(cfg),
+            engine: RespEngine::new(cfg),
         })
     }
 
@@ -1311,7 +1311,7 @@ impl AsyncValkeyClient {
                 let key_refs = [key_bytes.as_slice()];
                 let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
                 resp.as_i64()
-                    .ok_or_else(|| ValkeyError::data("Expected integer from INCRBY"))
+                    .ok_or_else(|| RespError::data("Expected integer from INCRBY"))
             },
             |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
         )
@@ -1338,7 +1338,7 @@ impl AsyncValkeyClient {
                 let key_refs = [key_bytes.as_slice()];
                 let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
                 resp.as_i64()
-                    .ok_or_else(|| ValkeyError::data("Expected integer from DECRBY"))
+                    .ok_or_else(|| RespError::data("Expected integer from DECRBY"))
             },
             |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
         )
@@ -1422,7 +1422,7 @@ impl AsyncValkeyClient {
             async move {
                 let resp = engine.execute_command_routed(cmd, &[], false).await?;
                 resp.as_i64()
-                    .ok_or_else(|| ValkeyError::data("Expected integer from PUBLISH"))
+                    .ok_or_else(|| RespError::data("Expected integer from PUBLISH"))
             },
             |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
         )
@@ -1447,7 +1447,7 @@ impl AsyncValkeyClient {
                 let key_refs = [key_bytes.as_slice()];
                 let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
                 resp.as_i64()
-                    .ok_or_else(|| ValkeyError::data("Expected integer from HSET"))
+                    .ok_or_else(|| RespError::data("Expected integer from HSET"))
             },
             |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
         )
@@ -1510,7 +1510,7 @@ impl AsyncValkeyClient {
         let key_bytes = extract_bytes_arg(key)?;
         let field_list = extract_varargs_bytes(fields)?;
         if field_list.is_empty() {
-            return Err(ValkeyError::programming("HDEL requires at least one field").to_py_err(py));
+            return Err(RespError::programming("HDEL requires at least one field").to_py_err(py));
         }
         let mut cmd = Vec::with_capacity(2 + field_list.len());
         cmd.push(b"HDEL".to_vec());
@@ -1524,7 +1524,7 @@ impl AsyncValkeyClient {
                 let key_refs = [key_bytes.as_slice()];
                 let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
                 resp.as_i64()
-                    .ok_or_else(|| ValkeyError::data("Expected integer from HDEL"))
+                    .ok_or_else(|| RespError::data("Expected integer from HDEL"))
             },
             |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
         )
@@ -1696,7 +1696,7 @@ impl AsyncValkeyClient {
         let items = args.extract::<Vec<Bound<'_, PyAny>>>()?;
         if items.is_empty() {
             return Err(
-                ValkeyError::programming("execute_command requires a command name").to_py_err(py),
+                RespError::programming("execute_command requires a command name").to_py_err(py),
             );
         }
         let mut cmd = Vec::with_capacity(items.len());
@@ -1766,7 +1766,7 @@ impl AsyncValkeyClient {
                 let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
                 resp.as_str()
                     .map(std::borrow::Cow::into_owned)
-                    .ok_or_else(|| ValkeyError::data("XADD returned non-string entry id"))
+                    .ok_or_else(|| RespError::data("XADD returned non-string entry id"))
             },
             |py, s| Ok(s.into_pyobject(py)?.into_any().unbind()),
         )
@@ -1818,7 +1818,7 @@ impl AsyncValkeyClient {
                 let key_refs = [key_bytes.as_slice()];
                 let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
                 resp.as_i64()
-                    .ok_or_else(|| ValkeyError::data("Expected integer from XACK"))
+                    .ok_or_else(|| RespError::data("Expected integer from XACK"))
             },
             |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
         )
@@ -1899,7 +1899,7 @@ impl AsyncValkeyClient {
                 let key_refs = [key_bytes.as_slice()];
                 let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
                 resp.as_i64()
-                    .ok_or_else(|| ValkeyError::data("Expected integer from XDEL"))
+                    .ok_or_else(|| RespError::data("Expected integer from XDEL"))
             },
             |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
         )
@@ -1929,7 +1929,7 @@ impl AsyncValkeyClient {
                 let key_refs = [key_bytes.as_slice()];
                 let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
                 resp.as_i64()
-                    .ok_or_else(|| ValkeyError::data("Expected integer from ZADD"))
+                    .ok_or_else(|| RespError::data("Expected integer from ZADD"))
             },
             |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
         )
@@ -2027,7 +2027,7 @@ macro_rules! define_valkey_pipeline {
         }
 
         impl $name {
-            fn from_engine(engine: Arc<ValkeyEngine>, transaction: bool) -> Self {
+            fn from_engine(engine: Arc<RespEngine>, transaction: bool) -> Self {
                 Self {
                     inner: PipelineBuilder::new(engine, transaction),
                 }

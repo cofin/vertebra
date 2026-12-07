@@ -23,9 +23,6 @@ pub enum RespErrorKind {
     GoogleCloudAuth { is_transient: bool },
 }
 
-/// Backward-compatible alias for Valkey callers.
-pub type ValkeyErrorKind = RespErrorKind;
-
 impl RespErrorKind {
     /// Returns the Python exception class name for this category.
     #[must_use]
@@ -148,9 +145,6 @@ pub struct RespError {
     pub code: Option<String>,
 }
 
-/// Backward-compatible alias for Valkey callers.
-pub type ValkeyError = RespError;
-
 impl RespError {
     #[must_use]
     pub fn new(kind: RespErrorKind, message: impl Into<String>, code: Option<String>) -> Self {
@@ -225,12 +219,6 @@ impl RespError {
             message: trimmed.to_string(),
             code,
         }
-    }
-
-    /// Returns whether this error is a Cluster redirection (`MOVED` or `ASK`).
-    #[must_use]
-    pub fn is_cluster_redirect(&self) -> bool {
-        matches!(self.code.as_deref(), Some("MOVED" | "ASK"))
     }
 
     /// Returns whether this error indicates authentication failure (`WRONGPASS`/`NOAUTH`/`NOPERM`).

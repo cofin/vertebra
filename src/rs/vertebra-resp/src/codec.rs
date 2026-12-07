@@ -140,18 +140,6 @@ impl RespValue {
     }
 }
 
-/// Encode a RESP array command from borrowed byte slices into `dst`.
-pub fn encode_command(dst: &mut BytesMut, args: &[&[u8]]) {
-    let header = format!("*{}\r\n", args.len());
-    dst.put_slice(header.as_bytes());
-    for arg in args {
-        let prefix = format!("${}\r\n", arg.len());
-        dst.put_slice(prefix.as_bytes());
-        dst.put_slice(arg);
-        dst.put_slice(b"\r\n");
-    }
-}
-
 /// Encode a RESP array command from owned byte vectors into `dst`.
 pub fn encode_owned_command(dst: &mut BytesMut, args: &[Vec<u8>]) {
     let header = format!("*{}\r\n", args.len());

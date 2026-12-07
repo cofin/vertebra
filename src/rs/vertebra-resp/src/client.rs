@@ -89,9 +89,6 @@ pub struct RespEngine {
     closed: AtomicBool,
 }
 
-/// Backward-compatible alias for Valkey callers.
-pub type ValkeyEngine = RespEngine;
-
 impl RespEngine {
     /// Construct a new [`RespEngine`] from immutable validated configuration.
     #[must_use]

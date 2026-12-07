@@ -6,17 +6,16 @@ use pyo3::prelude::*;
 use pyo3::types::PyList;
 use tokio::sync::Notify;
 use vertebra_db::py_async::{TaskAwaitable, block_on_db, spawn_rust_db_task_with_attr_and_cancel};
-use vertebra_resp::config::{ValkeyConfigInner, await_pending_python_token};
-use vertebra_resp::error::ValkeyError;
+use vertebra_resp::config::{RespConfig, await_pending_python_token};
+use vertebra_resp::error::RespError;
 pub use vertebra_resp::pubsub::{
-    PendingDeliveryGuard, RespPubSubMessage, ValkeyListenerCore, ValkeyPubSubMessage,
-    extract_string_args,
+    PendingDeliveryGuard, RespListenerCore, RespPubSubMessage, extract_string_args,
 };
 
 use crate::VALKEY_COMPLETION_DRAINER_ATTR;
 
 fn drain_listener_messages(
-    core: &Arc<ValkeyListenerCore>,
+    core: &Arc<RespListenerCore>,
     py: Python<'_>,
     max_messages: usize,
 ) -> PyResult<Py<PyAny>> {
@@ -34,7 +33,7 @@ fn spawn_valkey_listener_unit<'py, F>(
     fut: F,
 ) -> PyResult<Bound<'py, TaskAwaitable>>
 where
-    F: std::future::Future<Output = Result<(), ValkeyError>> + Send + 'static,
+    F: std::future::Future<Output = Result<(), RespError>> + Send + 'static,
 {
     spawn_rust_db_task_with_attr_and_cancel(
         py,
@@ -62,13 +61,13 @@ where
     pyclass(frozen, immutable_type, weakref, module = "vertebra._valkey")
 )]
 pub struct SyncValkeyListener {
-    core: Arc<ValkeyListenerCore>,
+    core: Arc<RespListenerCore>,
 }
 
 impl SyncValkeyListener {
-    pub(crate) fn from_config(config: Arc<ValkeyConfigInner>) -> Self {
+    pub(crate) fn from_config(config: Arc<RespConfig>) -> Self {
         Self {
-            core: ValkeyListenerCore::new(config),
+            core: RespListenerCore::new(config),
         }
     }
 
@@ -202,13 +201,13 @@ impl Drop for SyncValkeyListener {
     pyclass(frozen, immutable_type, weakref, module = "vertebra._valkey")
 )]
 pub struct AsyncValkeyListener {
-    core: Arc<ValkeyListenerCore>,
+    core: Arc<RespListenerCore>,
 }
 
 impl AsyncValkeyListener {
-    pub(crate) fn from_config(config: Arc<ValkeyConfigInner>) -> Self {
+    pub(crate) fn from_config(config: Arc<RespConfig>) -> Self {
         Self {
-            core: ValkeyListenerCore::new(config),
+            core: RespListenerCore::new(config),
         }
     }
 
@@ -322,7 +321,7 @@ impl AsyncValkeyListener {
                 tokio::select! {
                     biased;
                     () = cancel_wait.notified() => {
-                        Err(ValkeyError::cancelled("Valkey next_message cancelled"))
+                        Err(RespError::cancelled("Valkey next_message cancelled"))
                     }
                     res = core.next_message_guarded(timeout_ms) => res,
                 }
@@ -357,7 +356,7 @@ impl AsyncValkeyListener {
     pub fn __aenter__<'py>(slf: Py<Self>, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
         spawn_rust_db_task_with_attr_and_cancel(
             py,
-            async move { Ok::<Py<Self>, ValkeyError>(slf) },
+            async move { Ok::<Py<Self>, RespError>(slf) },
             |_py, obj| Ok(obj.into_any()),
             |py, e| e.to_py_err(py),
             || {},
@@ -378,7 +377,7 @@ impl AsyncValkeyListener {
             py,
             async move {
                 core.close().await;
-                Ok::<bool, ValkeyError>(false)
+                Ok::<bool, RespError>(false)
             },
             |py, suppressed| Ok(suppressed.into_pyobject(py)?.to_owned().into_any().unbind()),
             |py, e| e.to_py_err(py),

@@ -6,8 +6,7 @@ use pyo3::prelude::*;
 
 pub use vertebra_resp::config::{
     GcpAuthSource, PendingPythonTokenRx, PythonTokenProvider, RespConfig, RespTarget,
-    ValkeyConfigInner, ValkeyTarget, await_pending_python_token, extract_gcp_auth_source,
-    parse_tls_profile,
+    await_pending_python_token, extract_gcp_auth_source, parse_tls_profile,
 };
 
 /// Configuration object for `SyncValkeyClient`, `AsyncValkeyClient`, listeners, and pipelines.
@@ -27,7 +26,7 @@ pub use vertebra_resp::config::{
 )]
 #[derive(Clone, Debug)]
 pub struct ValkeyClientConfig {
-    pub inner: Arc<ValkeyConfigInner>,
+    pub inner: Arc<RespConfig>,
 }
 
 #[pymethods]
@@ -121,7 +120,7 @@ impl ValkeyClientConfig {
             _ => None,
         };
         let tls_profile = parse_tls_profile(tls_profile).map_err(|e| e.to_py_err(py))?;
-        let inner = ValkeyConfigInner::build(
+        let inner = RespConfig::build(
             url,
             host.to_string(),
             port,
@@ -167,7 +166,7 @@ impl ValkeyClientConfig {
     /// Construct a [`ValkeyClientConfig`] directly from a Valkey connection URL.
     #[staticmethod]
     pub fn from_url(py: Python<'_>, url: String) -> PyResult<Self> {
-        let inner = ValkeyConfigInner::from_url_str(&url).map_err(|e| e.to_py_err(py))?;
+        let inner = RespConfig::from_url_str(&url).map_err(|e| e.to_py_err(py))?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -211,8 +210,8 @@ impl ValkeyClientConfig {
     #[getter]
     pub fn unix_socket_path(&self) -> Option<String> {
         match &self.inner.target {
-            ValkeyTarget::Unix { path } => Some(path.to_string_lossy().into_owned()),
-            ValkeyTarget::Tcp { .. } => None,
+            RespTarget::Unix { path } => Some(path.to_string_lossy().into_owned()),
+            RespTarget::Tcp { .. } => None,
         }
     }
 
