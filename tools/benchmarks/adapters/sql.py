@@ -1256,7 +1256,7 @@ async def _measure_upstream_sqlspec_cases(
     cases: list[AdapterBenchmarkCase] = []
     if engine == "sqlite":
         sqlite_mod = import_optional("sqlspec.adapters.sqlite")
-        if sqlite_mod is not None and hasattr(sqlite_mod, "SqliteConfig"):
+        if sqlite_mod is not None:
             upstream_cfg = sqlite_mod.SqliteConfig(connection_config={"database": dsn})
             with upstream_cfg.provide_session() as session:
                 samples = sample_sync(lambda: session.select_one(query), iterations=iterations, warmup=warmup)
@@ -1272,7 +1272,7 @@ async def _measure_upstream_sqlspec_cases(
             )
     elif engine == "duckdb":
         duckdb_mod = import_optional("sqlspec.adapters.duckdb")
-        if duckdb_mod is not None and hasattr(duckdb_mod, "DuckDBConfig"):
+        if duckdb_mod is not None:
             upstream_cfg = duckdb_mod.DuckDBConfig(connection_config={"database": dsn})
             with upstream_cfg.provide_session() as session:
                 samples = sample_sync(lambda: session.select_one(query), iterations=iterations, warmup=warmup)
@@ -1288,7 +1288,7 @@ async def _measure_upstream_sqlspec_cases(
             )
     elif engine == "postgres":
         asyncpg_mod = import_optional("sqlspec.adapters.asyncpg")
-        if asyncpg_mod is not None and hasattr(asyncpg_mod, "AsyncpgConfig"):
+        if asyncpg_mod is not None:
             upstream_cfg = asyncpg_mod.AsyncpgConfig(connection_config={"dsn": dsn})
             async with upstream_cfg.provide_session() as session:
                 samples = await sample_async(lambda: session.select_one(query), iterations=iterations, warmup=warmup)
@@ -1434,7 +1434,7 @@ def _build_aa_bench_types() -> tuple[Any, Any, Any, Any, Any]:
         {"repository_type": async_repo_cls},
     )
 
-    limit_filter_cls = getattr(aa_filters_mod, "LimitOffsetFilter", None) or aa_filters_mod.LimitOffset
+    limit_filter_cls = aa_filters_mod.LimitOffsetFilter
     return base_cls, sync_svc_cls, async_svc_cls, limit_filter_cls, sa_mod
 
 

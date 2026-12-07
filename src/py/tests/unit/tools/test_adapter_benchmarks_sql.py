@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import types
 from pathlib import Path
 from typing import Any, cast
 
@@ -880,3 +881,49 @@ def test_capture_advanced_alchemy_report_sqlite_and_cli(tmp_path: Path) -> None:
     assert rc == 0
     cli_report = parse_adapter_report_bytes(out_file.read_bytes())
     assert cli_report.engine == "advanced_alchemy:sqlite"
+
+
+@pytest.mark.parametrize(
+    ("engine", "module_name", "missing_symbol"),
+    [
+        ("sqlite", "sqlspec.adapters.sqlite", "SqliteConfig"),
+        ("duckdb", "sqlspec.adapters.duckdb", "DuckDBConfig"),
+        ("postgres", "sqlspec.adapters.asyncpg", "AsyncpgConfig"),
+    ],
+)
+def test_measure_upstream_sqlspec_cases_raises_attribute_error_when_symbol_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    engine: sql_bench.SqlSpecEngine,
+    module_name: str,
+    missing_symbol: str,
+) -> None:
+    """Verify upstream SQLSpec comparator raises AttributeError when an adapter module drops its config class."""
+    empty_mod = types.ModuleType(module_name)
+    monkeypatch.setattr(sql_bench, "import_optional", lambda name: empty_mod if name == module_name else None)
+    with pytest.raises(AttributeError, match=missing_symbol):
+        asyncio.run(
+            sql_bench._measure_upstream_sqlspec_cases(
+                engine,
+                ":memory:",
+                "SELECT 1",
+                iterations=1,
+                warmup=0,
+                gil_enabled=True,
+            )
+        )
+
+
+def test_build_aa_bench_types_raises_attribute_error_when_limit_offset_filter_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _build_aa_bench_types accesses LimitOffsetFilter directly and raises AttributeError if absent."""
+    empty_filters = types.ModuleType("advanced_alchemy.filters")
+
+    def _patched_import_optional(name: str) -> Any:
+        if name == "advanced_alchemy.filters":
+            return empty_filters
+        return import_optional(name)
+
+    monkeypatch.setattr(sql_bench, "import_optional", _patched_import_optional)
+    with pytest.raises(AttributeError, match="LimitOffsetFilter"):
+        sql_bench._build_aa_bench_types()

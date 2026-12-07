@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import shutil
+import types
 from pathlib import Path
 from typing import Any
 
 import pytest
+import tools.benchmarks.fixtures as fixtures_mod
 from tools.benchmarks.apps._data_backend import load_backend_config
 from tools.benchmarks.fixtures import (
     FIXTURE_SPECS,
     STORAGE_LOCAL_BACKENDS,
     ContainerFixtureSpec,
     FixtureLauncher,
+    _bootstrap_spanner_emulator,
+    _ensure_rustfs_bucket,
+    _wait_for_bigquery_emulator,
     build_docker_run_command,
     build_storage_config,
     get_fixture_spec,
@@ -166,3 +171,73 @@ def test_fixture_launcher_fails_loud_without_docker(monkeypatch: pytest.MonkeyPa
     launcher = FixtureLauncher(get_fixture_spec("rustfs"))
     with pytest.raises(RuntimeError, match="docker executable not found on PATH"):
         launcher.start()
+
+
+@pytest.mark.parametrize(
+    ("helper", "call_args", "module_name", "missing_symbol"),
+    [
+        (
+            _ensure_rustfs_bucket,
+            ("http://127.0.0.1:9000",),
+            "pytest_databases.helpers",
+            "create_s3_bucket",
+        ),
+        (
+            _bootstrap_spanner_emulator,
+            (9020,),
+            "pytest_databases.docker.spanner",
+            "bootstrap_spanner_emulator",
+        ),
+        (
+            _wait_for_bigquery_emulator,
+            (9050, 0.1),
+            "pytest_databases.docker.bigquery",
+            "query_bigquery_emulator",
+        ),
+    ],
+)
+def test_optional_fixture_helpers_raise_attribute_error_when_symbol_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    helper: Any,
+    call_args: tuple[Any, ...],
+    module_name: str,
+    missing_symbol: str,
+) -> None:
+    """Verify direct attribute access after import_optional raises AttributeError when an upstream symbol is absent."""
+    empty_mod = types.ModuleType(module_name)
+    monkeypatch.setattr(fixtures_mod, "import_optional", lambda name: empty_mod if name == module_name else None)
+    with pytest.raises(AttributeError, match=missing_symbol):
+        helper(*call_args)
+
+
+def test_optional_fixture_helpers_resolve_present_symbols_and_handle_missing_package(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify fixture helpers invoke exported symbols directly and handle absent pytest_databases modules."""
+    calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    def _record(label: str) -> Any:
+        def _fn(*args: Any, **kwargs: Any) -> None:
+            calls.append((label, args, kwargs))
+
+        return _fn
+
+    stub_modules = {
+        "pytest_databases.helpers": types.SimpleNamespace(create_s3_bucket=_record("rustfs")),
+        "pytest_databases.docker.spanner": types.SimpleNamespace(bootstrap_spanner_emulator=_record("spanner")),
+        "pytest_databases.docker.bigquery": types.SimpleNamespace(query_bigquery_emulator=_record("bigquery")),
+    }
+    monkeypatch.setattr(fixtures_mod, "import_optional", stub_modules.get)
+
+    _ensure_rustfs_bucket("http://127.0.0.1:9000", bucket="bench-bucket")
+    _bootstrap_spanner_emulator(9020)
+    _wait_for_bigquery_emulator(9050, 0.5)
+
+    assert [label for label, _, _ in calls] == ["rustfs", "spanner", "bigquery"]
+
+    monkeypatch.setattr(fixtures_mod, "import_optional", lambda _name: None)
+    _ensure_rustfs_bucket("http://127.0.0.1:9000")
+    with pytest.raises(RuntimeError, match="pytest-databases"):
+        _bootstrap_spanner_emulator(9020)
+    with pytest.raises(RuntimeError, match="pytest-databases"):
+        _wait_for_bigquery_emulator(9050, 0.1)

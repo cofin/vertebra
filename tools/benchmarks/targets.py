@@ -10,7 +10,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from enum import StrEnum
-from typing import Any
+from typing import Any, Protocol
 
 from tools.benchmarks.apps.asgi import STATIC_ROUTES
 
@@ -92,9 +92,19 @@ class Target:
         return self._env_data if self._env_data is not None else {}
 
 
-async def rsgi_app(scope: Any, protocol: Any) -> None:
+class _RsgiScope(Protocol):
+    """Minimal RSGI v1.6 scope surface accessed by the benchmark callable."""
+
+    @property
+    def proto(self) -> str: ...
+
+    @property
+    def path(self) -> str: ...
+
+
+async def rsgi_app(scope: _RsgiScope, protocol: Any) -> None:
     """Benchmark RSGI v1.6 application matching the standardized ASGI/native routes."""
-    if getattr(scope, "proto", "http") != "http":
+    if scope.proto != "http":
         return
     path = scope.path
     if path in STATIC_ROUTES:

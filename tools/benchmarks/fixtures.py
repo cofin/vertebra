@@ -436,18 +436,16 @@ def _wait_for_resp_pong(host: str, port: int, timeout: float) -> None:
 def _ensure_rustfs_bucket(endpoint_url: str, bucket: str = "vertebra-bench") -> None:
     """Provision the default RustFS S3 bucket when ``pytest_databases`` helpers are available."""
     helpers = import_optional("pytest_databases.helpers")
-    create_s3_bucket = getattr(helpers, "create_s3_bucket", None) if helpers is not None else None
-    if callable(create_s3_bucket):
-        create_s3_bucket(endpoint_url, bucket, access_key="rustfsadmin", secret_key="rustfsadmin")
+    if helpers is not None:
+        helpers.create_s3_bucket(endpoint_url, bucket, access_key="rustfsadmin", secret_key="rustfsadmin")
 
 
 def _bootstrap_spanner_emulator(rest_port: int) -> None:
     """Create the benchmark instance and database on a Spanner emulator through its REST port."""
     spanner_mod = import_optional("pytest_databases.docker.spanner")
-    bootstrap = getattr(spanner_mod, "bootstrap_spanner_emulator", None) if spanner_mod is not None else None
-    if not callable(bootstrap):
+    if spanner_mod is None:
         raise RuntimeError("pytest-databases is required to bootstrap the Spanner emulator fixture")
-    bootstrap(
+    spanner_mod.bootstrap_spanner_emulator(
         "127.0.0.1",
         rest_port,
         project=EMULATOR_PROJECT_ID,
@@ -459,9 +457,9 @@ def _bootstrap_spanner_emulator(rest_port: int) -> None:
 def _wait_for_bigquery_emulator(port: int, timeout: float) -> None:
     """Block until the BigQuery emulator answers a ``SELECT 1`` query."""
     bigquery_mod = import_optional("pytest_databases.docker.bigquery")
-    query = getattr(bigquery_mod, "query_bigquery_emulator", None) if bigquery_mod is not None else None
-    if not callable(query):
+    if bigquery_mod is None:
         raise RuntimeError("pytest-databases is required to probe the BigQuery emulator fixture")
+    query = bigquery_mod.query_bigquery_emulator
     deadline = time.monotonic() + timeout
     while True:
         try:

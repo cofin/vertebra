@@ -348,8 +348,7 @@ def create_spikard_data_app(backend: DataBackend | None = None) -> Any:
     handlers = bundle.make_async_core()
 
     async def put_object_endpoint(key: str, body: bytes = b"") -> Any:
-        data = body if isinstance(body, bytes) else str(body).encode("latin1")
-        return await bundle.put_payload_async(key, data)
+        return await bundle.put_payload_async(key, body)
 
     _register_decorator_routes(app, handlers, put_object_endpoint)
     return app

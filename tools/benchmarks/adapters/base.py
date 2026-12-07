@@ -338,7 +338,7 @@ def from_postgres_report(
     *,
     gil_enabled: bool | None = None,
 ) -> AdapterBenchmarkReport:
-    """Convert a legacy `PostgresBenchmarkReport` into an `AdapterBenchmarkReport`."""
+    """Convert a `PostgresBenchmarkReport` into an `AdapterBenchmarkReport`."""
     cases = tuple(
         AdapterBenchmarkCase(
             case=entry.case,

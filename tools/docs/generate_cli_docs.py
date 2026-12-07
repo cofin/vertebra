@@ -202,7 +202,7 @@ def _render_command_section(full_name: str, command: click.Command) -> list[str]
     arguments = [p for p in command.params if isinstance(p, click.Argument)]
     options = [p for p in command.params if isinstance(p, click.Option) and p.name != "help"]
 
-    arg_synopsis = " ".join(_format_argument_synopsis(arg) for arg in arguments if arg.name is not None)
+    arg_synopsis = " ".join(_format_argument_synopsis(arg) for arg in arguments)
     opt_synopsis = " [OPTIONS]" if options else ""
     usage_line = f"{full_name}{opt_synopsis}" + (f" {arg_synopsis}" if arg_synopsis else "")
 
