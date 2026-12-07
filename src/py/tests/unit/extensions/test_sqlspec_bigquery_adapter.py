@@ -1229,20 +1229,6 @@ def _instrument_bigquery_cache_hit_state(adapter: Any, *, asynchronous: bool) ->
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-def test_bigquery_cache_hit_executor_is_registered(mode: str) -> None:
-    """BigQuery sync and async adapters register the base cache-hit executor with a 3-tuple state."""
-    conn = _CountingBigQueryConnection(asynchronous=(mode == "async"))
-    if mode == "sync":
-        adapter: Any = BigQuerySyncDriver(conn)
-        assert adapter._cache_hit_executor is BaseSyncDriver._run_cached_statement
-    else:
-        adapter = BigQueryAsyncDriver(conn)
-        assert adapter._cache_hit_executor is BaseAsyncDriver._run_cached_statement
-    assert isinstance(adapter._cache_hit_state, tuple)
-    assert len(adapter._cache_hit_state) == 3
-
-
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "kind", "rows", "description", "rowcount"),
     [
@@ -1485,19 +1471,51 @@ def test_bigquery_cache_hit_error_records_no_metadata_and_matches_method_path(mo
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-def test_bigquery_cache_hit_not_registered_without_cursor(mode: str) -> None:
-    """BigQuery adapters leave _cache_hit_executor unset when the connection provides no cursor."""
+def test_bigquery_cache_hit_not_registered_without_cursor(
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BigQuery adapters route cached runs through with_cursor when connection provides no cursor at init."""
 
     class _NoCursorBigQueryConnection:
         pass
 
-    adapter: Any = (
-        BigQuerySyncDriver(_NoCursorBigQueryConnection())
-        if mode == "sync"
-        else BigQueryAsyncDriver(_NoCursorBigQueryConnection())
+    conn: Any = _NoCursorBigQueryConnection()
+    adapter_cls: type[Any] = BigQuerySyncDriver if mode == "sync" else BigQueryAsyncDriver
+    adapter: Any = adapter_cls(conn)
+    backing = _CountingBigQueryConnection(
+        asynchronous=(mode == "async"),
+        rows=[(1,)],
+        description=(("a", None, None, None, None, None, None),),
     )
-    assert adapter._cache_hit_executor is None
-    assert adapter._cache_hit_state is None
+    conn.cursor = backing.cursor
+
+    with_cursor_calls = 0
+    orig_with_cursor = adapter_cls.with_cursor
+
+    def _counted_with_cursor(self: Any, connection: Any) -> Any:
+        nonlocal with_cursor_calls
+        with_cursor_calls += 1
+        return orig_with_cursor(self, connection)
+
+    monkeypatch.setattr(adapter_cls, "with_cursor", _counted_with_cursor)
+
+    if mode == "sync":
+        adapter.execute("SELECT 1 AS a")
+        with_cursor_calls = 0
+        cached = adapter.execute("SELECT 1 AS a")
+    else:
+
+        async def _run() -> Any:
+            nonlocal with_cursor_calls
+            await adapter.execute("SELECT 1 AS a")
+            with_cursor_calls = 0
+            return await adapter.execute("SELECT 1 AS a")
+
+        cached = asyncio.run(_run())
+
+    assert with_cursor_calls == 1
+    assert cached.all() == [{"a": 1}]
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

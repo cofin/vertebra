@@ -2801,26 +2801,45 @@ def test_sync_cache_hit_executor_registration_follows_hook_overrides(
     fetch_call: str,
     dml_call: str,
 ) -> None:
-    """Sync cache-hit executor registers when base hooks match or the adapter defines its own callables."""
-    _ = (fetch_call, dml_call)
-    adapter = adapter_cls(_SingleCallSyncNative(with_client=with_client))
+    """Sync cache-hit executor accepts BaseSyncDriver owner only when base hooks match and runs one call."""
+    _ = dml_call
+    native = _SingleCallSyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
+    adapter = adapter_cls(native)
     if registered:
-        assert adapter._cache_hit_executor is BaseSyncDriver._run_cached_statement
-        assert isinstance(adapter._cache_hit_state, tuple)
-        assert len(adapter._cache_hit_state) == 3
-    else:
-        assert adapter._cache_hit_executor is None
-        assert adapter._cache_hit_state is None
-    orig_state = adapter._cache_hit_state
-    probe_state = ("probe", "probe", "probe")
+        adapter.execute("SELECT 1 AS a")
+        native.calls.clear()
+        cached_res = adapter.execute("SELECT 1 AS a")
+        assert cached_res.all() == [{"a": 1}]
+        if fetch_call:
+            assert len(native.calls) == 1
+            assert native.calls[0][0] == fetch_call
+
+    probe_calls = 0
+
+    def _probe_fetch(sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        nonlocal probe_calls
+        _ = (sql, params)
+        probe_calls += 1
+        return [(99,)], ("a",)
+
+    def _probe_dml(sql: str, params: Any = ()) -> tuple[int, int | None]:
+        _ = (sql, params)
+        return 1, None
+
     accepted = adapter.set_cached_statement_executor(
         BaseSyncDriver._run_cached_statement,
-        state=probe_state,
+        state=(_probe_fetch, _probe_dml, adapter._map_exception),
         owner=BaseSyncDriver,
     )
     assert accepted is base_hooks_unchanged
-    if not base_hooks_unchanged and registered:
-        assert adapter._cache_hit_state is orig_state
+    if registered:
+        after_probe = adapter.execute("SELECT 1 AS a")
+        if base_hooks_unchanged:
+            assert probe_calls == 1
+            assert after_probe.all() == [{"a": 99}]
+        else:
+            assert probe_calls == 0
+            assert after_probe.all() == [{"a": 1}]
 
 
 @pytest.mark.parametrize(
@@ -2845,7 +2864,6 @@ def test_sync_cache_hit_makes_one_driver_call(
     """A cached statement makes exactly one single-call driver invocation with no cursor opened."""
     native = _SingleCallSyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
     adapter = adapter_cls(native)
-    assert adapter._stmt_cache_enabled
 
     adapter.execute(sql)
     native.calls.clear()
@@ -2874,7 +2892,6 @@ def test_sync_cache_miss_runs_through_cursor(
     _ = (fetch_call, dml_call)
     native = _SingleCallSyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
     adapter = adapter_cls(native)
-    assert adapter._stmt_cache_enabled
 
     result = adapter.execute("SELECT 1 AS a")
 
@@ -2928,8 +2945,6 @@ def test_sync_cache_hit_result_matches_method_path(
     )
     exec_adapter = adapter_cls(exec_native)
     method_adapter = adapter_cls(method_native)
-    assert exec_adapter._stmt_cache_enabled
-    assert method_adapter._stmt_cache_enabled
     method_adapter.set_cached_statement_executor(None)
 
     exec_adapter.execute(sql)
@@ -2977,7 +2992,6 @@ def test_sync_cache_hit_returning_clause_builds_row_result(
     method_native = _SingleCallSyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
     exec_adapter = adapter_cls(exec_native)
     method_adapter = adapter_cls(method_native)
-    assert exec_adapter._stmt_cache_enabled
     method_adapter.set_cached_statement_executor(None)
 
     exec_adapter.execute(sql)
@@ -3053,7 +3067,6 @@ def test_sync_cache_hit_errors_match_method_path(
     method_native = _SingleCallSyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
     exec_adapter = adapter_cls(exec_native)
     method_adapter = adapter_cls(method_native)
-    assert exec_adapter._stmt_cache_enabled
     method_adapter.set_cached_statement_executor(None)
 
     exec_adapter.execute("SELECT 1 AS a")
@@ -3084,7 +3097,6 @@ def test_sync_cache_hit_error_classes_on_base_adapter(
     """BaseSyncDriver cache-hit executor maps native errors to expected SQLSpec exception classes."""
     native = _SingleCallSyncNative(rows=[{"a": 1}], columns=["a"])
     adapter = _SampleSyncAdapter(native)
-    assert adapter._stmt_cache_enabled
 
     adapter.execute("SELECT 1 AS a")
     native_error = exc_factory()
@@ -3103,7 +3115,6 @@ def test_sync_cache_hit_with_active_observability_uses_observed_path() -> None:
         native,
         observability=ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,))),
     )
-    assert adapter._stmt_cache_enabled
 
     adapter.execute("SELECT 1 AS a")
     native.calls.clear()
@@ -3132,7 +3143,6 @@ def test_sync_cache_hit_on_real_embedded_engines(engine: str) -> None:
     method_adapter.set_cached_statement_executor(None)
 
     try:
-        assert exec_adapter._stmt_cache_enabled
         exec_adapter.execute("CREATE TABLE cache_hit_items (id INTEGER PRIMARY KEY, name TEXT)")
 
         first_insert = exec_adapter.execute("INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (1, "alpha"))
@@ -3234,26 +3244,47 @@ async def test_async_cache_hit_executor_registration_follows_hook_overrides(
     fetch_call: str,
     dml_call: str,
 ) -> None:
-    """Async cache-hit executor registers when base hooks match or the adapter defines its own callables."""
-    _ = (fetch_call, dml_call)
-    adapter = adapter_cls(_SingleCallAsyncNative(with_client=with_client))
+    """Async cache-hit executor accepts BaseAsyncDriver owner only when base hooks match and awaits one call."""
+    _ = dml_call
+    native = _SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
+    adapter = adapter_cls(native)
     if registered:
-        assert adapter._cache_hit_executor is BaseAsyncDriver._run_cached_statement
-        assert isinstance(adapter._cache_hit_state, tuple)
-        assert len(adapter._cache_hit_state) == 3
-    else:
-        assert adapter._cache_hit_executor is None
-        assert adapter._cache_hit_state is None
-    orig_state = adapter._cache_hit_state
-    probe_state = ("probe", "probe", "probe")
+        await adapter.execute("SELECT 1 AS a")
+        native.calls.clear()
+        native.awaited = 0
+        cached_res = await adapter.execute("SELECT 1 AS a")
+        assert cached_res.all() == [{"a": 1}]
+        if fetch_call:
+            assert len(native.calls) == 1
+            assert native.calls[0][0] == fetch_call
+            assert native.awaited == 1
+
+    probe_calls = 0
+
+    async def _probe_fetch(sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        nonlocal probe_calls
+        _ = (sql, params)
+        probe_calls += 1
+        return [(99,)], ("a",)
+
+    async def _probe_dml(sql: str, params: Any = ()) -> tuple[int, int | None]:
+        _ = (sql, params)
+        return 1, None
+
     accepted = adapter.set_cached_statement_executor(
         BaseAsyncDriver._run_cached_statement,
-        state=probe_state,
+        state=(_probe_fetch, _probe_dml, adapter._map_exception),
         owner=BaseAsyncDriver,
     )
     assert accepted is base_hooks_unchanged
-    if not base_hooks_unchanged and registered:
-        assert adapter._cache_hit_state is orig_state
+    if registered:
+        after_probe = await adapter.execute("SELECT 1 AS a")
+        if base_hooks_unchanged:
+            assert probe_calls == 1
+            assert after_probe.all() == [{"a": 99}]
+        else:
+            assert probe_calls == 0
+            assert after_probe.all() == [{"a": 1}]
 
 
 @pytest.mark.anyio
@@ -3279,7 +3310,6 @@ async def test_async_cache_hit_awaits_one_driver_awaitable(
     """A cached async statement awaits exactly one single-call driver awaitable with no cursor opened."""
     native = _SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
     adapter = adapter_cls(native)
-    assert adapter._stmt_cache_enabled
 
     await adapter.execute(sql)
     native.calls.clear()
@@ -3311,7 +3341,6 @@ async def test_async_cache_miss_runs_through_cursor(
     _ = (fetch_call, dml_call)
     native = _SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
     adapter = adapter_cls(native)
-    assert adapter._stmt_cache_enabled
 
     result = await adapter.execute("SELECT 1 AS a")
 
@@ -3366,8 +3395,6 @@ async def test_async_cache_hit_result_matches_method_path(
     )
     exec_adapter = adapter_cls(exec_native)
     method_adapter = adapter_cls(method_native)
-    assert exec_adapter._stmt_cache_enabled
-    assert method_adapter._stmt_cache_enabled
     method_adapter.set_cached_statement_executor(None)
 
     await exec_adapter.execute(sql)
@@ -3416,7 +3443,6 @@ async def test_async_cache_hit_returning_clause_builds_row_result(
     method_native = _SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
     exec_adapter = adapter_cls(exec_native)
     method_adapter = adapter_cls(method_native)
-    assert exec_adapter._stmt_cache_enabled
     method_adapter.set_cached_statement_executor(None)
 
     await exec_adapter.execute(sql)
@@ -3466,7 +3492,6 @@ async def test_async_cache_hit_errors_match_method_path(
     method_native = _SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
     exec_adapter = adapter_cls(exec_native)
     method_adapter = adapter_cls(method_native)
-    assert exec_adapter._stmt_cache_enabled
     method_adapter.set_cached_statement_executor(None)
 
     await exec_adapter.execute("SELECT 1 AS a")
@@ -3498,7 +3523,6 @@ async def test_async_cache_hit_error_classes_on_base_adapter(
     """BaseAsyncDriver cache-hit executor maps native errors to expected SQLSpec exception classes."""
     native = _SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"])
     adapter = _SampleAsyncAdapter(native)
-    assert adapter._stmt_cache_enabled
 
     await adapter.execute("SELECT 1 AS a")
     native_error = exc_factory()
@@ -3518,7 +3542,6 @@ async def test_async_cache_hit_with_active_observability_uses_observed_path() ->
         native,
         observability=ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,))),
     )
-    assert adapter._stmt_cache_enabled
 
     await adapter.execute("SELECT 1 AS a")
     native.calls.clear()
@@ -3548,7 +3571,6 @@ async def test_async_cache_hit_on_real_embedded_engines(engine: str) -> None:
     method_adapter.set_cached_statement_executor(None)
 
     try:
-        assert exec_adapter._stmt_cache_enabled
         await exec_adapter.execute("CREATE TABLE cache_hit_items (id INTEGER PRIMARY KEY, name TEXT)")
 
         first_insert = await exec_adapter.execute("INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (1, "alpha"))
@@ -3714,17 +3736,28 @@ def test_sync_subclass_overriding_watched_hook_declines_executor(
     with_client: bool,
     hook_name: str,
 ) -> None:
-    """A sync adapter subclass overriding any watched cache-hit hook declines executor registration."""
+    """A sync adapter subclass overriding any watched cache-hit hook invokes it once on a cached execute."""
+    override_calls = 0
 
     def _override(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal override_calls
+        override_calls += 1
         return getattr(adapter_cls, hook_name)(self, *args, **kwargs)
 
     sub_cls = type(f"Sub_{adapter_cls.__name__}_{hook_name}", (adapter_cls,), {hook_name: _override})
-    adapter = sub_cls(_SingleCallSyncNative(with_client=with_client))
-    assert adapter._cache_hit_executor is None
-    assert adapter._cache_hit_state is None
+    adapter = sub_cls(_SingleCallSyncNative(rows=[{"a": 1}], columns=["a"], rowcount=1, with_client=with_client))
+    sql = (
+        "INSERT INTO items (a) VALUES (1)"
+        if hook_name in {"resolve_rowcount", "resolve_last_inserted_id"}
+        else "SELECT 1 AS a"
+    )
+    adapter.execute(sql)
+    override_calls = 0
+    adapter.execute(sql)
+    assert override_calls == 1
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize("hook_name", _WATCHED_CACHE_HIT_HOOKS)
 @pytest.mark.parametrize(
     ("adapter_cls", "with_client"),
@@ -3738,20 +3771,30 @@ def test_sync_subclass_overriding_watched_hook_declines_executor(
         pytest.param(SpannerAsyncDriver, False, id="spanner"),
     ],
 )
-def test_async_subclass_overriding_watched_hook_declines_executor(
+async def test_async_subclass_overriding_watched_hook_declines_executor(
     adapter_cls: type[BaseAsyncDriver],
     with_client: bool,
     hook_name: str,
 ) -> None:
-    """An async adapter subclass overriding any watched cache-hit hook declines executor registration."""
+    """An async adapter subclass overriding any watched cache-hit hook invokes it once on a cached execute."""
+    override_calls = 0
 
     def _override(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal override_calls
+        override_calls += 1
         return getattr(adapter_cls, hook_name)(self, *args, **kwargs)
 
     sub_cls = type(f"Sub_{adapter_cls.__name__}_{hook_name}", (adapter_cls,), {hook_name: _override})
-    adapter = sub_cls(_SingleCallAsyncNative(with_client=with_client))
-    assert adapter._cache_hit_executor is None
-    assert adapter._cache_hit_state is None
+    adapter = sub_cls(_SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"], rowcount=1, with_client=with_client))
+    sql = (
+        "INSERT INTO items (a) VALUES (1)"
+        if hook_name in {"resolve_rowcount", "resolve_last_inserted_id"}
+        else "SELECT 1 AS a"
+    )
+    await adapter.execute(sql)
+    override_calls = 0
+    await adapter.execute(sql)
+    assert override_calls == 1
 
 
 def test_sync_subclass_resolve_last_inserted_id_controls_cached_insert() -> None:
@@ -3764,7 +3807,6 @@ def test_sync_subclass_resolve_last_inserted_id_controls_cached_insert() -> None
 
     native = _SingleCallSyncNative(rowcount=1, lastrowid=99, with_client=True)
     driver = _CustomLastIdSyncDriver(native)
-    assert driver._cache_hit_executor is None
     sql = "INSERT INTO items (name) VALUES (1)"
     driver.execute(sql)
     cached_res = driver.execute(sql)
@@ -3783,7 +3825,6 @@ async def test_async_subclass_resolve_last_inserted_id_controls_cached_insert() 
 
     native = _SingleCallAsyncNative(rowcount=1, lastrowid=99, with_client=True)
     driver = _CustomLastIdAsyncDriver(native)
-    assert driver._cache_hit_executor is None
     sql = "INSERT INTO items (name) VALUES (1)"
     await driver.execute(sql)
     cached_res = await driver.execute(sql)

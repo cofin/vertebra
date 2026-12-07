@@ -1520,20 +1520,6 @@ def _instrument_spanner_cache_hit_state(adapter: Any, *, asynchronous: bool) -> 
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-def test_spanner_cache_hit_executor_is_registered(mode: str) -> None:
-    """Spanner sync and async adapters register the base cache-hit executor with a 3-tuple state."""
-    conn = _CountingSpannerConnection(asynchronous=(mode == "async"))
-    if mode == "sync":
-        adapter: Any = SpannerSyncDriver(conn)
-        assert adapter._cache_hit_executor is BaseSyncDriver._run_cached_statement
-    else:
-        adapter = SpannerAsyncDriver(conn)
-        assert adapter._cache_hit_executor is BaseAsyncDriver._run_cached_statement
-    assert isinstance(adapter._cache_hit_state, tuple)
-    assert len(adapter._cache_hit_state) == 3
-
-
-@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "kind", "rows", "description", "rowcount"),
     [
@@ -1729,42 +1715,87 @@ def test_spanner_cache_hit_read_only_session_refuses_write(mode: str) -> None:
         description=(("a", None, None, None, None, None, None),),
     )
     if mode == "sync":
-        adapter: Any = SpannerSyncDriver(conn, read_only=True)
-        with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
-            adapter._cache_hit_state[1]("UPDATE t SET a = 1", ())
-        assert conn.cursor_kwargs == []
-        fetched_rows, fetched_names = adapter._cache_hit_state[0]("SELECT 1", ())
+        config = SpannerSyncConfig(
+            project_id="p",
+            instance_id="i",
+            database_id="d",
+            connection_instance=conn,
+        )
+        try:
+            with config.provide_session(read_only=False) as writer:
+                writer.execute("UPDATE t SET a = 1")
+                writer.execute("SELECT 1 AS a")
+            conn.cursor_kwargs.clear()
+            with config.provide_session(read_only=True) as reader:
+                with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
+                    reader.execute("UPDATE t SET a = 1")
+                assert conn.cursor_kwargs == []
+                result = reader.execute("SELECT 1 AS a")
+        finally:
+            config.close()
     else:
-        adapter = SpannerAsyncDriver(conn, read_only=True)
+        async_config = SpannerAsyncConfig(
+            project_id="p",
+            instance_id="i",
+            database_id="d",
+            connection_instance=conn,
+        )
 
-        async def _run() -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-            with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
-                await adapter._cache_hit_state[1]("UPDATE t SET a = 1", ())
-            assert conn.cursor_kwargs == []
-            return cast(
-                "tuple[list[tuple[Any, ...]], tuple[str, ...]]",
-                await adapter._cache_hit_state[0]("SELECT 1", ()),
-            )
+        async def _run() -> Any:
+            try:
+                async with async_config.provide_session(read_only=False) as writer:
+                    await writer.execute("UPDATE t SET a = 1")
+                    await writer.execute("SELECT 1 AS a")
+                conn.cursor_kwargs.clear()
+                async with async_config.provide_session(read_only=True) as reader:
+                    with pytest.raises(ImproperConfigurationError, match="read-only Spanner snapshot"):
+                        await reader.execute("UPDATE t SET a = 1")
+                    assert conn.cursor_kwargs == []
+                    return await reader.execute("SELECT 1 AS a")
+            finally:
+                await async_config.close()
 
-        fetched_rows, fetched_names = asyncio.run(_run())
+        result = asyncio.run(_run())
 
-    assert fetched_rows == [(1,)]
-    assert fetched_names == ("a",)
+    assert result.all() == [{"a": 1}]
+    assert result.column_names == ["a"]
+    assert len(conn.cursor_kwargs) == 1
 
 
-def test_spanner_cache_hit_not_registered_without_cursor() -> None:
-    """Async Spanner adapter leaves _cache_hit_executor unset when connection exposes only _sync."""
+def test_spanner_cache_hit_not_registered_without_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Async Spanner adapter routes cached runs through with_cursor when connection exposes only _sync."""
 
     class _SyncOnlySpannerConnection:
         def __init__(self) -> None:
             self.config = SpannerConfig(project_id="p", instance_id="i", database_id="d")
             self.dialect = "googlesql"
             self.spanner_dialect = "googlesql"
-            self._sync = _CountingSpannerConnection()
+            self._sync = _CountingSpannerConnection(
+                rows=[(1,)],
+                description=(("a", None, None, None, None, None, None),),
+            )
 
-    adapter = SpannerAsyncDriver(_SyncOnlySpannerConnection())
-    assert adapter._cache_hit_executor is None
-    assert adapter._cache_hit_state is None
+    conn = _SyncOnlySpannerConnection()
+    adapter = SpannerAsyncDriver(conn)
+    with_cursor_calls = 0
+    orig_with_cursor = SpannerAsyncDriver.with_cursor
+
+    def _counted_with_cursor(self: Any, connection: Any) -> Any:
+        nonlocal with_cursor_calls
+        with_cursor_calls += 1
+        return orig_with_cursor(self, connection)
+
+    monkeypatch.setattr(SpannerAsyncDriver, "with_cursor", _counted_with_cursor)
+
+    async def _run() -> Any:
+        nonlocal with_cursor_calls
+        await adapter.execute("SELECT 1 AS a")
+        with_cursor_calls = 0
+        return await adapter.execute("SELECT 1 AS a")
+
+    cached = asyncio.run(_run())
+    assert with_cursor_calls == 1
+    assert cached.all() == [{"a": 1}]
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

@@ -2368,18 +2368,6 @@ async def _run_oracle_execute(adapter: Any, mode: str, sql: str, *parameters: An
     return await adapter.execute(sql, *parameters, **kwargs)
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_oracle_cache_hit_executor_is_registered(mode: str) -> None:
-    """Verify both Oracle SQLSpec adapters register the base cache-hit executor and 3-item state."""
-    adapter, _, _ = _build_oracle_cache_hit_fixture(mode)
-    expected_executor = (
-        BaseSyncDriver._run_cached_statement if mode == "sync" else BaseAsyncDriver._run_cached_statement
-    )
-    assert adapter._cache_hit_executor is expected_executor
-    assert adapter._cache_hit_state is not None
-    assert len(adapter._cache_hit_state) == 3
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
@@ -2508,28 +2496,64 @@ async def test_oracle_cache_hit_records_out_binds(mode: str) -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_oracle_cache_hit_not_registered_with_execution_args(mode: str) -> None:
-    """Verify Oracle adapters skip executor registration when `statement_config.execution_args` is non-empty."""
+async def test_oracle_cache_hit_not_registered_with_execution_args(
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Oracle adapters route cached runs through with_cursor when `statement_config.execution_args` is non-empty."""
     config = build_oracle_statement_config().replace(execution_args={"out_binds": {"out": "NUMBER"}})
     adapter, _, _ = _build_oracle_cache_hit_fixture(
         mode,
         client_factory=_OracleMatrixStubClient,
         statement_config=config,
     )
-    assert adapter._cache_hit_executor is None
+    adapter_cls = type(adapter)
+    with_cursor_calls = 0
+    orig_with_cursor = adapter_cls.with_cursor
+
+    def _counted_with_cursor(self: Any, connection: Any) -> Any:
+        nonlocal with_cursor_calls
+        with_cursor_calls += 1
+        return orig_with_cursor(self, connection)
+
+    monkeypatch.setattr(adapter_cls, "with_cursor", _counted_with_cursor)
 
     first = await _run_oracle_execute(adapter, mode, "SELECT 1 AS a FROM dual")
+    with_cursor_calls = 0
     second = await _run_oracle_execute(adapter, mode, "SELECT 1 AS a FROM dual")
+    assert with_cursor_calls == 1
     assert first.all() == [{"a": 1}]
     assert second.all() == [{"a": 1}]
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
-def test_oracle_cache_hit_not_registered_without_checkout_cursor(mode: str) -> None:
-    """Verify Oracle adapters register no cache-hit executor when the connection lacks `checkout_cursor`."""
-    conn = _NoCheckoutCursorOracleConnection()
-    adapter: Any = SQLSpecOracleSyncDriver(conn) if mode == "sync" else SQLSpecOracleAsyncDriver(conn)
-    assert adapter._cache_hit_executor is None
+async def test_oracle_cache_hit_not_registered_without_checkout_cursor(
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Oracle adapters route cached runs through with_cursor when the connection lacks `checkout_cursor` at init."""
+    conn: Any = _NoCheckoutCursorOracleConnection()
+    adapter_cls: type[Any] = SQLSpecOracleSyncDriver if mode == "sync" else SQLSpecOracleAsyncDriver
+    adapter: Any = adapter_cls(conn)
+    _, proxy, _ = _build_oracle_cache_hit_fixture(mode, client_factory=_OracleMatrixStubClient)
+    conn.checkout_cursor = proxy.checkout_cursor
+
+    with_cursor_calls = 0
+    orig_with_cursor = adapter_cls.with_cursor
+
+    def _counted_with_cursor(self: Any, connection: Any) -> Any:
+        nonlocal with_cursor_calls
+        with_cursor_calls += 1
+        return orig_with_cursor(self, connection)
+
+    monkeypatch.setattr(adapter_cls, "with_cursor", _counted_with_cursor)
+
+    await _run_oracle_execute(adapter, mode, "SELECT 1 AS a FROM dual")
+    with_cursor_calls = 0
+    cached = await _run_oracle_execute(adapter, mode, "SELECT 1 AS a FROM dual")
+    assert with_cursor_calls == 1
+    assert cached.all() == [{"a": 1}]
 
 
 @pytest.mark.anyio
@@ -2574,7 +2598,6 @@ async def test_oracle_suspend_on_success_skips_executor(mode: str) -> None:
         if mode == "sync"
         else SQLSpecOracleAsyncDriver(_FakeAsyncOracleSessionlessClient())
     )
-    assert adapter._cache_hit_executor is not None
     counts = _wrap_oracle_cache_hit_state(adapter, mode)
     sql = "UPDATE sessionless_orders SET status = 'done'"
 
@@ -2585,20 +2608,38 @@ async def test_oracle_suspend_on_success_skips_executor(mode: str) -> None:
     assert counts["dml"] == 0
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("hook_name", ["with_cursor", "resolve_last_inserted_id"])
-def test_oracle_subclass_overriding_watched_hook_declines_executor(mode: str, hook_name: str) -> None:
-    """Verify subclasses of OracleSyncDriver/OracleAsyncDriver overriding a watched hook decline executor registration."""
+async def test_oracle_subclass_overriding_watched_hook_declines_executor(mode: str, hook_name: str) -> None:
+    """Verify subclasses of OracleSyncDriver/OracleAsyncDriver overriding a watched hook invoke it on a cached execute."""
     base_cls: type[Any] = SQLSpecOracleSyncDriver if mode == "sync" else SQLSpecOracleAsyncDriver
+    override_calls = 0
 
     def _override(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal override_calls
+        override_calls += 1
         return getattr(base_cls, hook_name)(self, *args, **kwargs)
 
     sub_cls = type(f"SubOracle_{mode}_{hook_name}", (base_cls,), {hook_name: _override})
-    _, proxy, _ = _build_oracle_cache_hit_fixture(mode)
+    if hook_name == "resolve_last_inserted_id":
+        _, proxy, client = _build_oracle_cache_hit_fixture(mode)
+        client.queued_results.extend(
+            [
+                _oracle_native.OracleQueryResult([], [], rowcount=1, lastrowid="AAAR3sAAEAAAACXAAB"),
+                _oracle_native.OracleQueryResult([], [], rowcount=1, lastrowid="AAAR3sAAEAAAACXAAB"),
+            ]
+        )
+        sql = "INSERT INTO t (a) VALUES (1)"
+    else:
+        _, proxy, _ = _build_oracle_cache_hit_fixture(mode, client_factory=_OracleMatrixStubClient)
+        sql = "SELECT 1 AS a FROM dual"
+
     adapter = sub_cls(proxy)
-    assert adapter._cache_hit_executor is None
-    assert adapter._cache_hit_state is None
+    await _run_oracle_execute(adapter, mode, sql)
+    override_calls = 0
+    await _run_oracle_execute(adapter, mode, sql)
+    assert override_calls == 1
 
 
 @pytest.mark.anyio
