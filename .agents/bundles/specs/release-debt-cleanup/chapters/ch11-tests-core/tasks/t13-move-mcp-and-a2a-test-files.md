@@ -48,7 +48,7 @@ tests:
 estimated_loc: 11400
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 2
+state_revision: 3
 claimed_by: null
 claimed_at: null
 blocked_reason: null
@@ -56,10 +56,10 @@ unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-07T08:15:41Z"
 last_verified_commit: d31521a2
-last_reviewed_commit: null
+last_reviewed_commit: 5883c08c
 verification_evidence: "Fast Chapter Gate green (ruff, strict mypy 442/442 files, 15,999 collected, 374 passed, review_setup validate)"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-07T08:15:41Z"
+updated_at: "2026-12-07T08:29:44Z"
 commit: d31521a2
 sources:
   - id: scout-tests-other

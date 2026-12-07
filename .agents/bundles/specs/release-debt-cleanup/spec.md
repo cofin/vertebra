@@ -19,16 +19,16 @@ chapters:
   - ch10-tests-data
   - ch11-tests-core
   - ch12-tooling-enforcement
-current_chapter: ch11-tests-core
-current_task: "ch11-tests-core:t01"
+current_chapter: ch12-tooling-enforcement
+current_task: "ch12-tooling-enforcement:t01"
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 5
-last_verified_checkpoint: bc69d87d
-last_reviewed_chapter: ch10-tests-data
-last_reviewed_commit: bc69d87d
+state_revision: 6
+last_verified_checkpoint: 5883c08c
+last_reviewed_chapter: ch11-tests-core
+last_reviewed_commit: 5883c08c
 created_at: "2026-12-06T02:05:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:05:00Z" }
 verified: []
@@ -291,7 +291,7 @@ Adapters and SQLSpec drivers -> `db/driver/_common.py` lease plan -> `SyncSHMBro
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[10/12 files documented]`
+`[11/12 files documented]`
 
 | Target | Owner | Change |
 | --- | --- | --- |
@@ -301,7 +301,7 @@ Adapters and SQLSpec drivers -> `db/driver/_common.py` lease plan -> `SyncSHMBro
 | `.agents/bundles/product/product-guidelines.md` | ch12 | Add the boundary-only validation rule and the approval rule for public changes. |
 | `.agents/bundles/knowledge/patterns/python/hot-path-and-async-dispatch.md` | ch01 | Remove references to deleted dispatch helpers. |
 | `.agents/bundles/knowledge/patterns/python/serialization-and-utils.md` | ch01 | Remove deleted utils. |
-| `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` | ch10 (done), ch11 | New test layout and paths. |
+| `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` | ch10 (done), ch11 (done) | New test layout and paths. |
 | `.agents/bundles/knowledge/workflow.md` | ch12 | New lint rules and Makefile composition. |
 | `.agents/skills/review-core/references/checklist.md` | ch12 | Add over-check and swallowed-error items. |
 | `.agents/bundles/knowledge/domains/{data,storage,extensions}/**` | ch03, ch04, ch05, ch06, ch09 | Repoint sources and names changed by splits and removals. |
@@ -337,7 +337,7 @@ Chapter specs map each requirement to task ids. This table maps requirements to 
 - [x] [998b311b] ch08-rust-runtime — Rust Runtime Crates ([chapters/ch08-rust-runtime/spec.md](chapters/ch08-rust-runtime/spec.md))
 - [x] [663f8de1] ch09-rust-drivers — Rust Driver Crates ([chapters/ch09-rust-drivers/spec.md](chapters/ch09-rust-drivers/spec.md))
 - [x] [bc69d87d] ch10-tests-data — Database and Extension Tests ([chapters/ch10-tests-data/spec.md](chapters/ch10-tests-data/spec.md))
-- [ ] ch11-tests-core — Core, Agent, and Integration Tests ([chapters/ch11-tests-core/spec.md](chapters/ch11-tests-core/spec.md))
+- [x] [5883c08c] ch11-tests-core — Core, Agent, and Integration Tests ([chapters/ch11-tests-core/spec.md](chapters/ch11-tests-core/spec.md))
 - [ ] ch12-tooling-enforcement — TypeScript Client, Tools, and Lint Enforcement ([chapters/ch12-tooling-enforcement/spec.md](chapters/ch12-tooling-enforcement/spec.md))
 
 ### Cross-Chapter Ordering
@@ -391,7 +391,7 @@ Each chapter spec names its own check under 60 seconds: `make lint-py` or `cargo
 
 ## 6. Current State & Remaining Plan Snapshot
 
-`ch01-server-runtime` (`70fdff55`), `ch08-rust-runtime` (`998b311b`), `ch02-framework` (`ac968dab`), `ch06-host-frameworks` (`923a5c62`), `ch03-data-plane` (`c889d0b1`), `ch04-db-adapters` (`5f5ca22b`), `ch05-sqlspec` (`234bd468`), `ch07-agent` (`06358977`), and `ch09-rust-drivers` (`663f8de1`) are `completed` and reviewed (`231` completed tasks, `5` deferred `ch01:t14`, `ch05:t33`, `ch06:t24`, `ch07:t09`, `ch07:t22`). `3` chapters remain (`ch10-tests-data` next, followed by `ch11-tests-core` and `ch12-tooling-enforcement`).
+`ch01-server-runtime` (`70fdff55`), `ch08-rust-runtime` (`998b311b`), `ch02-framework` (`ac968dab`), `ch06-host-frameworks` (`923a5c62`), `ch03-data-plane` (`c889d0b1`), `ch04-db-adapters` (`5f5ca22b`), `ch05-sqlspec` (`234bd468`), `ch07-agent` (`06358977`), `ch09-rust-drivers` (`663f8de1`), `ch10-tests-data` (`bc69d87d`), and `ch11-tests-core` (`5883c08c`) are `completed` and reviewed (`283` completed tasks, `5` deferred `ch01:t14`, `ch05:t33`, `ch06:t24`, `ch07:t09`, `ch07:t22`). `1` chapter remains (`ch12-tooling-enforcement`: `28` active tasks, `1` deferred `t31`).
 
 Provenance: [^pyproject], [^makefile].
 

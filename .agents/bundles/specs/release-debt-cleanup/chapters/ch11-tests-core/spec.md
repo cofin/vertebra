@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Core, Agent, and Integration Tests"
 description: "Cut low-signal tests, consolidate source scanners for chapter 12, and reorganize every Python test directory outside unit/db and unit/extensions to mirror the source layout."
 status: stable
-state: in_progress
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -19,12 +19,12 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 2
+state_revision: 3
 current_task: null
-last_verified_checkpoint: b60e9466
-last_reviewed_commit: null
+last_verified_checkpoint: 5883c08c
+last_reviewed_commit: 5883c08c
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-07T08:15:00Z"
+updated_at: "2026-12-07T08:30:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T03:50:00Z" }
 verified: []
 tags:
@@ -272,7 +272,7 @@ Full `make py-test` and `make check` run only at `/flow:finish`. CI also runs My
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 22 tasks are implemented and verified (`22` completed, `0` pending, `0` blocked, `0` deferred) with Fast Chapter Gate passing at `b60e9466` (`ruff` clean, strict `mypy src/py/tests/unit` 0 errors across 442 files, `15,999` collected tests across `unit` and `integration`, `374 passed, 1 skipped` on the gate suite, and `review_setup validate` passing). Dual independent read-only review is the next step before chapter closeout. Pytest settings come from `pyproject.toml` [^pyproject].
+All 22 tasks are completed and dual-reviewed at `5883c08c` (`22` completed, `0` pending, `0` blocked, `0` deferred) with Fast Chapter Gate passing (`ruff` clean, strict `mypy src/py/tests/unit` 0 errors across 442 files, `807 passed` across remediated suites, and `review_setup validate` passing). Pytest settings come from `pyproject.toml` [^pyproject].
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root cleanup spec, R7, and Owner Approval Register.
 [^scout-tests-other]: `.agents/bundles/specs/release-debt-cleanup/research/scout-tests-other.md` — Scout audit: Core, Agent, and Integration Tests.
