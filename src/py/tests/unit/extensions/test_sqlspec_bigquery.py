@@ -7,10 +7,10 @@ import base64
 import math
 import subprocess
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import Any, Literal, NoReturn, cast
 
 import pyarrow as pa
 import pytest
@@ -21,6 +21,7 @@ from sqlspec.exceptions import NotFoundError as SQLSpecNotFoundError
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.runner import SyncMigrationRunner
 
+from tests.unit.db._doubles import settle
 from tests.unit.db.adapters.bigquery._doubles import MockBigQueryRestServer
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import BigQueryError, SyncGcpTokenCache
@@ -1114,80 +1115,57 @@ async def test_bigquery_async_config_driver_and_async_stores() -> None:
         assert any("PARTITION BY DATE(available_at)" in ddl for ddl in eq.create_statements())
 
 
-@pytest.mark.parametrize("config_created", [False, True])
-def test_bigquery_statement_stack_preserves_rows_over_native_rest_port(config_created: bool) -> None:
-    """Real BigQuery driver requests retain each SQLSpec read result and session transaction."""
-    server = MockBigQueryRestServer()
-    core = CoreSyncBigQueryDriver(BigQueryConfig(project_id="test-proj", rest_endpoint=f"http://{server.host_port}"))
-    driver = (
-        BigQuerySyncConfig(project_id="test-proj", connection_instance=core).create_driver()
-        if config_created
-        else BigQuerySyncDriver(core)
-    )
-    try:
-        result = driver.execute_stack(
-            StatementStack()
-            .push_execute("SELECT id FROM metrics WHERE id >= @min_id", min_id=1)
-            .push_execute("SELECT name FROM metrics")
-        )
-        assert len(result) == 2
-        assert [item.rows_affected for item in result] == [2, 2]
-        assert result[0].get_result().get_data()[0]["id"] == 1
-        assert result[1].get_result().get_data()[1]["name"] == "beta"
-        single = driver.execute_stack(
-            StatementStack().push_execute("SELECT id FROM metrics WHERE id >= @min_id", min_id=2)
-        )
-        assert single[0].get_result().get_data()[1]["id"] == 2
-        arrow = driver.execute_stack(
-            StatementStack().push_execute_arrow("SELECT id FROM metrics WHERE id >= @min_id", min_id=1)
-        )[0]
-        assert arrow.is_arrow_result()
-        assert arrow.rows_affected == 2
-        assert [row["id"] for row in arrow.get_result().data.to_pylist()] == [1, 2]
-        assert arrow.get_result().statement.named_parameters == {"min_id": 1}
-        queries = [request["body"].get("query", "") for request in server.requests]
-        assert any("BEGIN TRANSACTION" in query for query in queries)
-        assert any("COMMIT TRANSACTION" in query for query in queries)
-        assert sum("FROM metrics" in query for query in queries) == 4
-        bound_request = next(
-            request["body"] for request in server.requests if "min_id" in request["body"].get("query", "")
-        )
-        assert "@min_id" in bound_request["query"]
-        assert bound_request["queryParameters"][0]["name"] == "min_id"
-        assert bound_request["queryParameters"][0]["parameterValue"]["value"] == "1"
-    finally:
-        core.close()
-        server.close()
-
-
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("config_created", [False, True])
-async def test_bigquery_async_statement_stack_preserves_rows_over_native_rest_port(config_created: bool) -> None:
-    """Async BigQuery stack execution retains native session requests and separate row sets."""
+async def test_bigquery_statement_stack_preserves_rows_over_native_rest_port(
+    mode: Literal["sync", "async"],
+    config_created: bool,
+) -> None:
+    """Real BigQuery sync and async driver requests retain each SQLSpec read result and session transaction."""
+    core_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": CoreSyncBigQueryDriver,
+        "async": CoreAsyncBigQueryDriver,
+    }
+    config_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": BigQuerySyncConfig,
+        "async": BigQueryAsyncConfig,
+    }
+    driver_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": BigQuerySyncDriver,
+        "async": BigQueryAsyncDriver,
+    }
     server = MockBigQueryRestServer()
-    core = CoreAsyncBigQueryDriver(BigQueryConfig(project_id="test-proj", rest_endpoint=f"http://{server.host_port}"))
+    core = core_cls[mode](BigQueryConfig(project_id="test-proj", rest_endpoint=f"http://{server.host_port}"))
     driver = (
-        BigQueryAsyncConfig(project_id="test-proj", connection_instance=core).create_driver()
+        config_cls[mode](project_id="test-proj", connection_instance=core).create_driver()
         if config_created
-        else BigQueryAsyncDriver(core)
+        else driver_cls[mode](core)
     )
     try:
-        result = await driver.execute_stack(
-            StatementStack()
-            .push_execute("SELECT id FROM metrics WHERE id >= @min_id", min_id=1)
-            .push_execute("SELECT name FROM metrics")
+        result = await settle(
+            mode,
+            driver.execute_stack(
+                StatementStack()
+                .push_execute("SELECT id FROM metrics WHERE id >= @min_id", min_id=1)
+                .push_execute("SELECT name FROM metrics")
+            ),
         )
         assert len(result) == 2
         assert [item.rows_affected for item in result] == [2, 2]
         assert result[0].get_result().get_data()[0]["id"] == 1
         assert result[1].get_result().get_data()[1]["name"] == "beta"
-        single = await driver.execute_stack(
-            StatementStack().push_execute("SELECT id FROM metrics WHERE id >= @min_id", min_id=2)
+        single = await settle(
+            mode,
+            driver.execute_stack(StatementStack().push_execute("SELECT id FROM metrics WHERE id >= @min_id", min_id=2)),
         )
         assert single[0].get_result().get_data()[1]["id"] == 2
         arrow = (
-            await driver.execute_stack(
-                StatementStack().push_execute_arrow("SELECT id FROM metrics WHERE id >= @min_id", min_id=1)
+            await settle(
+                mode,
+                driver.execute_stack(
+                    StatementStack().push_execute_arrow("SELECT id FROM metrics WHERE id >= @min_id", min_id=1)
+                ),
             )
         )[0]
         assert arrow.is_arrow_result()
@@ -1205,7 +1183,7 @@ async def test_bigquery_async_statement_stack_preserves_rows_over_native_rest_po
         assert bound_request["queryParameters"][0]["name"] == "min_id"
         assert bound_request["queryParameters"][0]["parameterValue"]["value"] == "1"
     finally:
-        await core.close()
+        await settle(mode, core.close())
         server.close()
 
 
@@ -1401,45 +1379,37 @@ class _AsyncArrowOptionsBigQueryClient:
         self.sync.close()
 
 
-def test_bigquery_arrow_stack_preserves_native_storage_options() -> None:
-    """BigQuery stack options reach the real native driver's external Storage Read port."""
-    client = _ArrowOptionsBigQueryClient()
-    core = CoreSyncBigQueryDriver(BigQueryConfig(project_id="test-proj", dataset_id="analytics"), client=client)
-    driver = BigQuerySyncDriver(core)
-    try:
-        with pytest.raises((RuntimeError, StackExecutionError), match="external Arrow read reached"):
-            driver.execute_stack(
-                StatementStack().push_execute_arrow(
-                    "metrics", selected_fields=["id"], row_restriction="id = 7", max_streams=1
-                )
-            )
-        assert client.requests == [
-            ("test-proj", "analytics", "metrics", ["id"], "id = 7", 1, core.config.arrow_compression)
-        ]
-    finally:
-        core.close()
-
-
 @pytest.mark.anyio
-async def test_bigquery_async_arrow_stack_preserves_native_storage_options() -> None:
-    """Async BigQuery forwards owning Arrow options through native session execution."""
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bigquery_arrow_stack_preserves_native_storage_options(mode: Literal["sync", "async"]) -> None:
+    """BigQuery sync and async stack options reach the real native driver's external Storage Read port."""
     client = _ArrowOptionsBigQueryClient()
-    core = CoreAsyncBigQueryDriver(
-        BigQueryConfig(project_id="test-proj", dataset_id="analytics"), client=_AsyncArrowOptionsBigQueryClient(client)
-    )
-    driver = BigQueryAsyncDriver(core)
+    core_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": CoreSyncBigQueryDriver,
+        "async": CoreAsyncBigQueryDriver,
+    }
+    driver_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": BigQuerySyncDriver,
+        "async": BigQueryAsyncDriver,
+    }
+    bound_client: Any = client if mode == "sync" else _AsyncArrowOptionsBigQueryClient(client)
+    core = core_cls[mode](BigQueryConfig(project_id="test-proj", dataset_id="analytics"), client=bound_client)
+    driver = driver_cls[mode](core)
     try:
         with pytest.raises((RuntimeError, StackExecutionError), match="external Arrow read reached"):
-            await driver.execute_stack(
-                StatementStack().push_execute_arrow(
-                    "metrics", selected_fields=["id"], row_restriction="id = 7", max_streams=1
-                )
+            await settle(
+                mode,
+                driver.execute_stack(
+                    StatementStack().push_execute_arrow(
+                        "metrics", selected_fields=["id"], row_restriction="id = 7", max_streams=1
+                    )
+                ),
             )
         assert client.requests == [
             ("test-proj", "analytics", "metrics", ["id"], "id = 7", 1, core.config.arrow_compression)
         ]
     finally:
-        await core.close()
+        await settle(mode, core.close())
 
 
 @pytest.mark.parametrize("kind", ["sync-driver", "async-driver", "sync-config", "async-config"])
@@ -1471,6 +1441,8 @@ def test_configured_tenant_predicate_rejected_before_constructor_effects(
         constructors[kind]()
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "method_name",
     [
@@ -1484,10 +1456,14 @@ def test_configured_tenant_predicate_rejected_before_constructor_effects(
         "dry_run",
     ],
 )
-def test_bigquery_sync_driver_rejects_per_call_tenant_id(method_name: str) -> None:
-    """Sync BigQuery query methods raise NotSupportedError when tenant_id is supplied."""
+async def test_bigquery_driver_rejects_per_call_tenant_id(mode: Literal["sync", "async"], method_name: str) -> None:
+    """Sync and async BigQuery query methods raise NotSupportedError when tenant_id is supplied."""
     engine = _InMemoryBigQueryEngine()
-    driver = BigQuerySyncDriver(_SimulatedSyncCoreDriver(engine))
+    driver_factories: dict[Literal["sync", "async"], Callable[[], Any]] = {
+        "sync": lambda: BigQuerySyncDriver(_SimulatedSyncCoreDriver(engine)),
+        "async": lambda: BigQueryAsyncDriver(_SimulatedAsyncCoreDriver(engine)),
+    }
+    driver = driver_factories[mode]()
     calls: dict[str, Callable[[], Any]] = {
         "execute": lambda: driver.execute("SELECT 1", tenant_id="tenant-a"),
         "execute_many": lambda: driver.execute_many("INSERT INTO metrics VALUES (1)", [(1,)], tenant_id="tenant-a"),
@@ -1499,40 +1475,7 @@ def test_bigquery_sync_driver_rejects_per_call_tenant_id(method_name: str) -> No
         "dry_run": lambda: driver.dry_run("SELECT 1", tenant_id="tenant-a"),
     }
     with pytest.raises(NotSupportedError, match="Tenant session enforcement is unsupported for BigQuery"):
-        calls[method_name]()
-    assert engine.executed_sql == []
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "method_name",
-    [
-        "execute",
-        "execute_many",
-        "execute_stack",
-        "select",
-        "select_one",
-        "select_one_or_none",
-        "select_value",
-        "dry_run",
-    ],
-)
-async def test_bigquery_async_driver_rejects_per_call_tenant_id(method_name: str) -> None:
-    """Async BigQuery query methods raise NotSupportedError when tenant_id is supplied."""
-    engine = _InMemoryBigQueryEngine()
-    driver = BigQueryAsyncDriver(_SimulatedAsyncCoreDriver(engine))
-    calls: dict[str, Callable[[], Awaitable[Any]]] = {
-        "execute": lambda: driver.execute("SELECT 1", tenant_id="tenant-a"),
-        "execute_many": lambda: driver.execute_many("INSERT INTO metrics VALUES (1)", [(1,)], tenant_id="tenant-a"),
-        "execute_stack": lambda: driver.execute_stack(StatementStack().push_execute("SELECT 1"), tenant_id="tenant-a"),
-        "select": lambda: driver.select("SELECT 1", tenant_id="tenant-a"),
-        "select_one": lambda: driver.select_one("SELECT 1", tenant_id="tenant-a"),
-        "select_one_or_none": lambda: driver.select_one_or_none("SELECT 1", tenant_id="tenant-a"),
-        "select_value": lambda: driver.select_value("SELECT 1", tenant_id="tenant-a"),
-        "dry_run": lambda: driver.dry_run("SELECT 1", tenant_id="tenant-a"),
-    }
-    with pytest.raises(NotSupportedError, match="Tenant session enforcement is unsupported for BigQuery"):
-        await calls[method_name]()
+        await settle(mode, calls[method_name]())
     assert engine.executed_sql == []
 
 

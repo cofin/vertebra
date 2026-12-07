@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from sqlalchemy import Column, MetaData, String, Table, bindparam, column, create_engine, delete, insert, select, table
@@ -15,6 +15,7 @@ from sqlspec.core.parameters import ParameterStyle, TypedParameter
 from sqlspec.core.statement import SQL
 from sqlspec.exceptions import UniqueViolationError
 
+from tests.unit.db._doubles import settle
 from tests.unit.db.postgres_ports import (
     CountingAsyncPool,
     CountingSyncPool,
@@ -96,59 +97,44 @@ def test_compile_postgres_numeric_transport_preserves_transformers_filters_and_u
         native.close()
 
 
-def test_postgres_sync_stack_and_rls_emit_numeric_dollar_binds() -> None:
-    """Sync SQLSpec pipeline stack and tenant RLS setter execute with $N binds and unwrapped params."""
-    cluster = FakePostgresCluster()
-    cluster._conn.execute("CREATE TABLE items (id INTEGER, name TEXT)")
-    native = SyncPostgreSQLDriver(
-        PostgreSQLConfig(dsn="postgresql://localhost:5432/app"),
-        pool=FakeSyncPostgresPool(cluster),
-    )
-    try:
-        adapter = PostgresSyncDriver(
-            native,
-            statement_config=PostgresSyncConfig(native.config).statement_config,
-        )
-        results = adapter.execute_stack(
-            StatementStack()
-            .push_execute("INSERT INTO items (id, name) VALUES (?, ?)", TypedParameter(7, int, "id"), "alpha")
-            .push_execute("SELECT id, name FROM items WHERE id = ?", 7, LimitOffsetFilter(limit=1, offset=0))
-        )
-        assert results[0].rows_affected == 1
-        assert results[1].get_result().get_data() == [{"id": 7, "name": "alpha"}]
-        assert [(sql, params) for sql, params, _ in cluster.recorded_queries[:2]] == [
-            ("INSERT INTO items (id, name) VALUES ($1, $2)", (7, "alpha")),
-            ("SELECT id, name FROM items WHERE id = $1 LIMIT $2 OFFSET $3", (7, 1, 0)),
-        ]
-
-        cluster.recorded_queries.clear()
-        predicate_sql = adapter.apply_tenant_predicate(TenantPredicate(table_alias="o", tenant_value="acme"))
-        assert predicate_sql == "o.tenant_id = $1"
-        assert [(sql, params) for sql, params, _ in cluster.recorded_queries] == [
-            ("SELECT set_config($1, $2, $3)", ("app.tenant_id", "acme", True))
-        ]
-    finally:
-        native.close()
-
-
 @pytest.mark.anyio
-async def test_postgres_async_stack_and_rls_emit_numeric_dollar_binds() -> None:
-    """Async SQLSpec pipeline stack and tenant RLS setter execute with $N binds and unwrapped params."""
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_postgres_stack_and_rls_emit_numeric_dollar_binds(mode: Literal["sync", "async"]) -> None:
+    """Sync and async SQLSpec pipeline stacks and tenant RLS setters execute with $N binds and unwrapped params."""
     cluster = FakePostgresCluster()
     cluster._conn.execute("CREATE TABLE items (id INTEGER, name TEXT)")
-    native = AsyncPostgreSQLDriver(
+    pool_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": FakeSyncPostgresPool,
+        "async": FakeAsyncPostgresPool,
+    }
+    native_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": SyncPostgreSQLDriver,
+        "async": AsyncPostgreSQLDriver,
+    }
+    adapter_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": PostgresSyncDriver,
+        "async": PostgresAsyncDriver,
+    }
+    config_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": PostgresSyncConfig,
+        "async": PostgresAsyncConfig,
+    }
+    native = native_cls[mode](
         PostgreSQLConfig(dsn="postgresql://localhost:5432/app"),
-        pool=FakeAsyncPostgresPool(cluster),
+        pool=pool_cls[mode](cluster),
     )
     try:
-        adapter = PostgresAsyncDriver(
+        adapter = adapter_cls[mode](
             native,
-            statement_config=PostgresAsyncConfig(native.config).statement_config,
+            statement_config=config_cls[mode](native.config).statement_config,
         )
-        results = await adapter.execute_stack(
-            StatementStack()
-            .push_execute("INSERT INTO items (id, name) VALUES (?, ?)", TypedParameter(7, int, "id"), "alpha")
-            .push_execute("SELECT id, name FROM items WHERE id = ?", 7, LimitOffsetFilter(limit=1, offset=0))
+        results = await settle(
+            mode,
+            adapter.execute_stack(
+                StatementStack()
+                .push_execute("INSERT INTO items (id, name) VALUES (?, ?)", TypedParameter(7, int, "id"), "alpha")
+                .push_execute("SELECT id, name FROM items WHERE id = ?", 7, LimitOffsetFilter(limit=1, offset=0))
+            ),
         )
         assert results[0].rows_affected == 1
         assert results[1].get_result().get_data() == [{"id": 7, "name": "alpha"}]
@@ -158,13 +144,16 @@ async def test_postgres_async_stack_and_rls_emit_numeric_dollar_binds() -> None:
         ]
 
         cluster.recorded_queries.clear()
-        predicate_sql = await adapter.apply_tenant_predicate(TenantPredicate(table_alias="o", tenant_value="acme"))
+        predicate_sql = await settle(
+            mode,
+            adapter.apply_tenant_predicate(TenantPredicate(table_alias="o", tenant_value="acme")),
+        )
         assert predicate_sql == "o.tenant_id = $1"
         assert [(sql, params) for sql, params, _ in cluster.recorded_queries] == [
             ("SELECT set_config($1, $2, $3)", ("app.tenant_id", "acme", True))
         ]
     finally:
-        await native.close()
+        await settle(mode, native.close())
 
 
 @pytest.mark.parametrize("dialect_cls", [SyncPostgreSQLDialect, AsyncPostgreSQLDialect])

@@ -29,6 +29,7 @@ from sqlspec.storage.registry import StorageRegistry as SQLSpecStorageRegistry
 from tools.benchmarks.micro import ArrowPipelineBenchResult, benchmark_arrow_storage_pipeline
 
 import vertebra.extensions.sqlspec.storage as sqlspec_storage_mod
+from tests.unit.db._doubles import settle
 from vertebra._vertebra import InterfaceError
 from vertebra.db.adapters.duckdb import DuckDBSecretConfig
 from vertebra.db.arrow import ArrowCursor
@@ -1445,61 +1446,38 @@ async def test_object_store_backend_write_arrow_cursor_and_uri_qualified_globs(t
     cursor_part_1.close()
 
 
-def test_changefeed_sync_event_backend_lifecycle() -> None:
-    """SQLSpec events hydrate stored spills, redeliver nacks, and clear queued work on shutdown."""
-    store = SyncObjectStore("memory://")
-    backend = ChangeFeedSyncEventBackend(config=CDCConfig(spill_threshold_bytes=16), store=store)
-    assert backend.dequeue("orders", 0) is None
-    first_id = backend.publish("orders", {"blob": "x" * 100})
-    assert store.get("cdc/spill/1.json")
-    second_ids = backend.publish_many([("orders", {"id": 2}, None), ("other", {"id": 3}, None)])
-    assert second_ids == ["2", "3"]
-    first = backend.dequeue("orders", 0)
-    assert first is not None
-    assert (first.event_id, first.channel, first.payload) == (first_id, "orders", {"blob": "x" * 100})
-    backend.nack(first_id)
-    redelivered = backend.dequeue("orders", 0)
-    assert redelivered is not None
-    assert (redelivered.event_id, redelivered.payload) == (first_id, first.payload)
-    backend.ack(first_id)
-    backend.nack(first_id)
-    second = backend.dequeue("orders", 0)
-    assert second is not None
-    assert (second.event_id, second.payload) == ("2", {"id": 2})
-    assert backend.dequeue("orders", 0) is None
-    backend.shutdown()
-    backend.nack("2")
-    assert backend.dequeue("orders", 0) is None
-    assert backend.dequeue("other", 0) is None
-
-
 @pytest.mark.anyio
-async def test_changefeed_async_event_backend_lifecycle() -> None:
-    """The async SQLSpec backend preserves spilled payloads and acknowledgement lifecycle."""
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_changefeed_event_backend_lifecycle(mode: Literal["sync", "async"]) -> None:
+    """SQLSpec sync and async ChangeFeed backends hydrate stored spills, redeliver nacks, and clear queued work on shutdown."""
+    backend_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": ChangeFeedSyncEventBackend,
+        "async": ChangeFeedAsyncEventBackend,
+    }
     store = SyncObjectStore("memory://")
-    backend = ChangeFeedAsyncEventBackend(config=CDCConfig(spill_threshold_bytes=16), store=store)
-    assert await backend.dequeue("orders", 0) is None
-    first_id = await backend.publish("orders", {"blob": "x" * 100})
+    backend = backend_cls[mode](config=CDCConfig(spill_threshold_bytes=16), store=store)
+    assert await settle(mode, backend.dequeue("orders", 0)) is None
+    first_id = await settle(mode, backend.publish("orders", {"blob": "x" * 100}))
     assert store.get("cdc/spill/1.json")
-    second_ids = await backend.publish_many([("orders", {"id": 2}, None), ("other", {"id": 3}, None)])
+    second_ids = await settle(mode, backend.publish_many([("orders", {"id": 2}, None), ("other", {"id": 3}, None)]))
     assert second_ids == ["2", "3"]
-    first = await backend.dequeue("orders", 0)
+    first = await settle(mode, backend.dequeue("orders", 0))
     assert first is not None
     assert (first.event_id, first.channel, first.payload) == (first_id, "orders", {"blob": "x" * 100})
-    await backend.nack(first_id)
-    redelivered = await backend.dequeue("orders", 0)
+    await settle(mode, backend.nack(first_id))
+    redelivered = await settle(mode, backend.dequeue("orders", 0))
     assert redelivered is not None
     assert (redelivered.event_id, redelivered.payload) == (first_id, first.payload)
-    await backend.ack(first_id)
-    await backend.nack(first_id)
-    second = await backend.dequeue("orders", 0)
+    await settle(mode, backend.ack(first_id))
+    await settle(mode, backend.nack(first_id))
+    second = await settle(mode, backend.dequeue("orders", 0))
     assert second is not None
     assert (second.event_id, second.payload) == ("2", {"id": 2})
-    assert await backend.dequeue("orders", 0) is None
-    await backend.shutdown()
-    await backend.nack("2")
-    assert await backend.dequeue("orders", 0) is None
-    assert await backend.dequeue("other", 0) is None
+    assert await settle(mode, backend.dequeue("orders", 0)) is None
+    await settle(mode, backend.shutdown())
+    await settle(mode, backend.nack("2"))
+    assert await settle(mode, backend.dequeue("orders", 0)) is None
+    assert await settle(mode, backend.dequeue("other", 0)) is None
 
 
 _RFC3720_DIGITS = b"123456789"

@@ -12,7 +12,7 @@ from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import msgspec
 import pytest
@@ -32,6 +32,7 @@ from sqlspec.exceptions import (
     UniqueViolationError,
 )
 
+from tests.unit.db._doubles import settle
 from tests.unit.shm_test_support import read_shm_bytes, shm_exists, unique_shm_name
 from vertebra._vertebra import LeaseBroker
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
@@ -118,25 +119,54 @@ async def _make_async_items_config(
     return cfg
 
 
-def test_proxy_sync_driver_small_inline_results() -> None:
-    """Verify small result sets (< 256 rows) return inline via ProxySyncDriver."""
-    cfg = _make_sync_items_config(bind_key="primary")
+@asynccontextmanager
+async def _enter_context(mode: Literal["sync", "async"], cm: Any) -> AsyncGenerator[Any, None]:
+    """Enter a sync or async context manager based strictly on ``mode``."""
+    if mode == "async":
+        async with cm as value:
+            yield value
+        return
+    with cm as value:
+        yield value
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_proxy_driver_small_inline_results(mode: Literal["sync", "async"]) -> None:
+    """Verify small result sets (< 256 rows) return inline via ProxySyncDriver and ProxyAsyncDriver."""
+    pool_name = "primary" if mode == "sync" else "async_pool"
+    cfg: Any = (
+        _make_sync_items_config(bind_key=pool_name)
+        if mode == "sync"
+        else await _make_async_items_config(bind_key=pool_name)
+    )
+    provider_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": SQLSpecSyncProvider,
+        "async": SQLSpecAsyncProvider,
+    }
+    context_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": ProxySyncSessionContext,
+        "async": ProxyAsyncSessionContext,
+    }
     broker = SyncSHMBrokerTransport(BrokerConfig(pool_size=4, max_overflow=2))
-    provider = SQLSpecSyncProvider(cfg, broker=broker, pool_name="primary", arrow_threshold_rows=256)
+    provider = provider_cls[mode](cfg, broker=broker, pool_name=pool_name, arrow_threshold_rows=256)
     try:
-        with ProxySyncSessionContext(provider, broker=broker, pool_name="primary") as driver:
-            inserted = driver.execute("INSERT INTO items (id, name) VALUES (?, ?)", 1, "alpha")
+        async with _enter_context(mode, context_cls[mode](provider, broker=broker, pool_name=pool_name)) as driver:
+            inserted = await settle(mode, driver.execute("INSERT INTO items (id, name) VALUES (?, ?)", 1, "alpha"))
             assert isinstance(inserted, SQLResult)
             assert inserted.rows_affected == 1
 
-            batch_result = driver.execute_many(
-                "INSERT INTO items (id, name) VALUES (?, ?)",
-                [(2, "beta"), (3, "gamma")],
+            batch_result = await settle(
+                mode,
+                driver.execute_many(
+                    "INSERT INTO items (id, name) VALUES (?, ?)",
+                    [(2, "beta"), (3, "gamma")],
+                ),
             )
             assert isinstance(batch_result, SQLResult)
             assert batch_result.rows_affected == 2
 
-            rows = driver.select("SELECT id, name FROM items ORDER BY id")
+            rows = await settle(mode, driver.select("SELECT id, name FROM items ORDER BY id"))
             assert driver.last_response is not None
             assert driver.last_response.is_arrow_shm is False
             assert rows == [
@@ -145,86 +175,47 @@ def test_proxy_sync_driver_small_inline_results() -> None:
                 {"id": 3, "name": "gamma"},
             ]
 
-            typed_rows = driver.fetch("SELECT id, name FROM items ORDER BY id", schema_type=ItemRow)
+            typed_rows = await settle(
+                mode,
+                driver.fetch("SELECT id, name FROM items ORDER BY id", schema_type=ItemRow),
+            )
             assert typed_rows == [
                 ItemRow(id=1, name="alpha"),
                 ItemRow(id=2, name="beta"),
                 ItemRow(id=3, name="gamma"),
             ]
 
-            one = driver.select_one("SELECT id, name FROM items WHERE id = ?", 2, schema_type=ItemRow)
+            one = await settle(
+                mode, driver.select_one("SELECT id, name FROM items WHERE id = ?", 2, schema_type=ItemRow)
+            )
             assert one == ItemRow(id=2, name="beta")
 
-            maybe_row = driver.select_one_or_none("SELECT id, name FROM items WHERE id = ?", 999)
+            maybe_row = await settle(mode, driver.select_one_or_none("SELECT id, name FROM items WHERE id = ?", 999))
             assert maybe_row is None
 
-            existing_row = driver.select_one_or_none(
-                "SELECT id, name FROM items WHERE id = ?",
-                3,
-                schema_type=ItemRow,
+            existing_row = await settle(
+                mode,
+                driver.select_one_or_none(
+                    "SELECT id, name FROM items WHERE id = ?",
+                    3,
+                    schema_type=ItemRow,
+                ),
             )
             assert existing_row == ItemRow(id=3, name="gamma")
 
-            total = driver.select_value("SELECT COUNT(*) FROM items")
+            total = await settle(mode, driver.select_value("SELECT COUNT(*) FROM items"))
             assert total == 3
 
             with pytest.raises(NotFoundError):
-                driver.select_one("SELECT id, name FROM items WHERE id = ?", 999)
+                await settle(mode, driver.select_one("SELECT id, name FROM items WHERE id = ?", 999))
 
         metrics = broker.metrics()
         assert metrics.active_leases == 0
         assert metrics.total_acquired == 1
         assert metrics.total_released == 1
     finally:
-        provider.close()
-        cfg.close_pool()
-        broker.close()
-
-
-@pytest.mark.anyio
-async def test_proxy_async_driver_small_inline_results() -> None:
-    """Verify small result sets (< 256 rows) return inline via ProxyAsyncDriver."""
-    cfg = await _make_async_items_config(bind_key="async_pool")
-    broker = SyncSHMBrokerTransport(BrokerConfig(pool_size=4, max_overflow=2))
-    provider = SQLSpecAsyncProvider(cfg, broker=broker, pool_name="async_pool", arrow_threshold_rows=256)
-    try:
-        async with ProxyAsyncSessionContext(provider, broker=broker, pool_name="async_pool") as driver:
-            rc = await driver.execute("INSERT INTO items (id, name) VALUES (?, ?)", 10, "ten")
-            assert isinstance(rc, SQLResult)
-            assert rc.rows_affected == 1
-
-            many_rc = await driver.execute_many(
-                "INSERT INTO items (id, name) VALUES (?, ?)",
-                [(11, "eleven"), (12, "twelve")],
-            )
-            assert isinstance(many_rc, SQLResult)
-            assert many_rc.rows_affected == 2
-
-            rows = await driver.select("SELECT id, name FROM items ORDER BY id", schema_type=ItemRow)
-            assert driver.last_response is not None
-            assert driver.last_response.is_arrow_shm is False
-            assert rows == [
-                ItemRow(id=10, name="ten"),
-                ItemRow(id=11, name="eleven"),
-                ItemRow(id=12, name="twelve"),
-            ]
-
-            single = await driver.select_one("SELECT id, name FROM items WHERE id = ?", 11)
-            assert single == {"id": 11, "name": "eleven"}
-
-            missing = await driver.select_one_or_none("SELECT id, name FROM items WHERE id = ?", 404)
-            assert missing is None
-
-            val = await driver.select_value("SELECT name FROM items WHERE id = ?", 12)
-            assert val == "twelve"
-
-        metrics = broker.metrics()
-        assert metrics.active_leases == 0
-        assert metrics.total_acquired >= 1
-        assert metrics.total_released >= 1
-    finally:
-        await provider.close()
-        await cfg.close_pool()
+        await settle(mode, provider.close())
+        await settle(mode, cfg.close_pool())
         broker.close()
 
 
@@ -776,26 +767,62 @@ class _LazyAsyncStreamDriver(SQLiteAsyncDriver):
         return _AsyncLazyIter()
 
 
-def test_sync_provider_stream_paging_and_error_cleanup() -> None:
-    """Verify sync stream_open -> stream_fetch -> stream_close pages lazily and cleans up streams."""
-    cfg = _make_sync_items_config(seed_rows=[(idx, f"row-{idx}") for idx in range(1, 6)])
-    provider = SQLSpecSyncProvider(cfg)
-    lazy_conn = SyncSQLiteDriver()
-    lazy_driver = _LazySyncStreamDriver(lazy_conn)
-    lazy_provider = SQLSpecSyncProvider(lazy_driver)
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync", "async"]) -> None:
+    """Verify sync and async stream_open, stream_fetch, stream_close, error paths, and release cleanup."""
+    seed = [(idx, f"row-{idx}") for idx in range(1, 6)]
+    cfg: Any = (
+        _make_sync_items_config(seed_rows=seed) if mode == "sync" else await _make_async_items_config(seed_rows=seed)
+    )
+    provider_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": SQLSpecSyncProvider,
+        "async": SQLSpecAsyncProvider,
+    }
+    conn_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": SyncSQLiteDriver,
+        "async": AsyncSQLiteDriver,
+    }
+    lazy_driver_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": _LazySyncStreamDriver,
+        "async": _LazyAsyncStreamDriver,
+    }
+    provider = provider_cls[mode](cfg)
+    lazy_conn = conn_cls[mode]()
+    lazy_driver = lazy_driver_cls[mode](lazy_conn)
+    lazy_provider = provider_cls[mode](lazy_driver)
     try:
-        acq = provider.handle_request(BrokerRpcRequest(request_id=1, op="acquire", slot_idx=0))
+        acq = await settle(mode, provider.handle_request(BrokerRpcRequest(request_id=1, op="acquire", slot_idx=0)))
         assert acq.ok is True
 
-        open_resp = provider.handle_request(
-            BrokerRpcRequest(
-                request_id=2,
-                op="stream_open",
-                slot_idx=acq.slot_idx,
-                generation=acq.generation,
-                sql="SELECT id, name FROM items ORDER BY id",
-                chunk_rows=2,
-            )
+        bad_open = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRpcRequest(
+                    request_id=2,
+                    op="stream_open",
+                    slot_idx=acq.slot_idx,
+                    generation=acq.generation,
+                    sql="SELECT id, name FROM items",
+                    chunk_rows=0,
+                )
+            ),
+        )
+        assert bad_open.ok is False
+        assert bad_open.error_type == "ValueError"
+
+        open_resp = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRpcRequest(
+                    request_id=3,
+                    op="stream_open",
+                    slot_idx=acq.slot_idx,
+                    generation=acq.generation,
+                    sql="SELECT id, name FROM items ORDER BY id",
+                    chunk_rows=2,
+                )
+            ),
         )
         assert open_resp.ok is True
         assert open_resp.stream_id
@@ -804,95 +831,167 @@ def test_sync_provider_stream_paging_and_error_cleanup() -> None:
         assert open_resp.rows == [{"id": 1, "name": "row-1"}, {"id": 2, "name": "row-2"}]
         assert open_resp.stream_id in provider.active_streams
 
-        fetch_1 = provider.handle_request(
-            BrokerRpcRequest(
-                request_id=3,
-                op="stream_fetch",
-                slot_idx=acq.slot_idx,
-                generation=acq.generation,
-                stream_id=open_resp.stream_id,
-                chunk_rows=2,
-            )
+        fetch_1 = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRpcRequest(
+                    request_id=4,
+                    op="stream_fetch",
+                    slot_idx=acq.slot_idx,
+                    generation=acq.generation,
+                    stream_id=open_resp.stream_id,
+                    chunk_rows=2,
+                )
+            ),
         )
         assert fetch_1.ok is True
         assert fetch_1.has_more is True
         assert fetch_1.rows == [{"id": 3, "name": "row-3"}, {"id": 4, "name": "row-4"}]
 
-        fetch_2 = provider.handle_request(
-            BrokerRpcRequest(
-                request_id=4,
-                op="stream_fetch",
-                slot_idx=acq.slot_idx,
-                generation=acq.generation,
-                stream_id=open_resp.stream_id,
-                chunk_rows=2,
-            )
+        fetch_2 = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRpcRequest(
+                    request_id=5,
+                    op="stream_fetch",
+                    slot_idx=acq.slot_idx,
+                    generation=acq.generation,
+                    stream_id=open_resp.stream_id,
+                    chunk_rows=2,
+                )
+            ),
         )
         assert fetch_2.ok is True
         assert fetch_2.has_more is False
         assert fetch_2.rows == [{"id": 5, "name": "row-5"}]
         assert open_resp.stream_id not in provider.active_streams
 
-        fetch_after_close = provider.handle_request(
-            BrokerRpcRequest(
-                request_id=5,
-                op="stream_fetch",
-                slot_idx=acq.slot_idx,
-                generation=acq.generation,
-                stream_id=open_resp.stream_id,
-                chunk_rows=2,
-            )
+        fetch_after_close = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRpcRequest(
+                    request_id=6,
+                    op="stream_fetch",
+                    slot_idx=acq.slot_idx,
+                    generation=acq.generation,
+                    stream_id=open_resp.stream_id,
+                    chunk_rows=2,
+                )
+            ),
         )
         assert fetch_after_close.ok is False
         assert fetch_after_close.error_type == "NotFoundError"
 
-        lazy_acq = lazy_provider.handle_request(BrokerRpcRequest(request_id=10, op="acquire", slot_idx=0))
-        lazy_open = lazy_provider.handle_request(
-            BrokerRpcRequest(
-                request_id=11,
-                op="stream_open",
-                slot_idx=lazy_acq.slot_idx,
-                generation=lazy_acq.generation,
-                sql="SELECT id, name FROM items",
-                chunk_rows=2,
-            )
+        missing_fetch = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRpcRequest(
+                    request_id=7,
+                    op="stream_fetch",
+                    slot_idx=acq.slot_idx,
+                    generation=acq.generation,
+                    stream_id="unknown-stream",
+                    chunk_rows=2,
+                )
+            ),
+        )
+        assert missing_fetch.ok is False
+        assert missing_fetch.error_type == "NotFoundError"
+
+        lazy_acq = await settle(
+            mode,
+            lazy_provider.handle_request(BrokerRpcRequest(request_id=10, op="acquire", slot_idx=0)),
+        )
+        lazy_open = await settle(
+            mode,
+            lazy_provider.handle_request(
+                BrokerRpcRequest(
+                    request_id=11,
+                    op="stream_open",
+                    slot_idx=lazy_acq.slot_idx,
+                    generation=lazy_acq.generation,
+                    sql="SELECT id, name FROM items",
+                    chunk_rows=2,
+                )
+            ),
         )
         assert lazy_open.ok is True
         assert lazy_open.has_more is True
         assert lazy_driver.yielded_count == 2
-        assert lazy_open.rows == [{"id": 1, "name": "s-1"}, {"id": 2, "name": "s-2"}]
+        expected_prefix = "s" if mode == "sync" else "as"
+        assert lazy_open.rows == [
+            {"id": 1, "name": f"{expected_prefix}-1"},
+            {"id": 2, "name": f"{expected_prefix}-2"},
+        ]
 
-        lazy_close = lazy_provider.handle_request(
-            BrokerRpcRequest(
-                request_id=12,
-                op="stream_close",
-                slot_idx=lazy_acq.slot_idx,
-                generation=lazy_acq.generation,
-                stream_id=lazy_open.stream_id,
-            )
+        lazy_close = await settle(
+            mode,
+            lazy_provider.handle_request(
+                BrokerRpcRequest(
+                    request_id=12,
+                    op="stream_close",
+                    slot_idx=lazy_acq.slot_idx,
+                    generation=lazy_acq.generation,
+                    stream_id=lazy_open.stream_id,
+                )
+            ),
         )
         assert lazy_close.ok is True
         assert lazy_close.has_more is False
         assert lazy_driver.closed_count == 1
         assert lazy_open.stream_id not in lazy_provider.active_streams
 
-        lazy_fetch_closed = lazy_provider.handle_request(
-            BrokerRpcRequest(
-                request_id=13,
-                op="stream_fetch",
-                slot_idx=lazy_acq.slot_idx,
-                generation=lazy_acq.generation,
-                stream_id=lazy_open.stream_id,
-                chunk_rows=2,
-            )
+        lazy_fetch_closed = await settle(
+            mode,
+            lazy_provider.handle_request(
+                BrokerRpcRequest(
+                    request_id=13,
+                    op="stream_fetch",
+                    slot_idx=lazy_acq.slot_idx,
+                    generation=lazy_acq.generation,
+                    stream_id=lazy_open.stream_id,
+                    chunk_rows=2,
+                )
+            ),
         )
         assert lazy_fetch_closed.ok is False
         assert lazy_fetch_closed.error_type == "NotFoundError"
+
+        lazy_open_2 = await settle(
+            mode,
+            lazy_provider.handle_request(
+                BrokerRpcRequest(
+                    request_id=14,
+                    op="stream_open",
+                    slot_idx=lazy_acq.slot_idx,
+                    generation=lazy_acq.generation,
+                    sql="SELECT id, name FROM items",
+                    chunk_rows=2,
+                )
+            ),
+        )
+        assert lazy_open_2.ok is True
+        assert lazy_open_2.has_more is True
+
+        rel = await settle(
+            mode,
+            lazy_provider.handle_request(
+                BrokerRpcRequest(
+                    request_id=15,
+                    op="release",
+                    slot_idx=lazy_acq.slot_idx,
+                    generation=lazy_acq.generation,
+                )
+            ),
+        )
+        assert rel.ok is True
+        assert lazy_driver.closed_count == 2
+        assert len(lazy_provider.active_streams) == 0
     finally:
-        lazy_provider.close()
-        lazy_conn.close()
-        provider.close()
-        cfg.close_pool()
+        await settle(mode, lazy_provider.close())
+        await settle(mode, lazy_conn.close())
+        await settle(mode, provider.close())
+        await settle(mode, cfg.close_pool())
 
 
 @pytest.mark.parametrize("bad_chunk_rows", [0, -1, -10])
@@ -962,120 +1061,6 @@ def test_sync_provider_closes_active_streams_on_lifecycle_cleanup(cleanup_op: st
     finally:
         provider.close()
         conn.close()
-
-
-@pytest.mark.anyio
-async def test_async_provider_stream_paging_and_lifecycle_cleanup() -> None:
-    """Verify async stream_open, stream_fetch, stream_close, error paths, and release cleanup."""
-    cfg = await _make_async_items_config(seed_rows=[(idx, f"arow-{idx}") for idx in range(1, 6)])
-    provider = SQLSpecAsyncProvider(cfg)
-    lazy_conn = AsyncSQLiteDriver()
-    lazy_async = _LazyAsyncStreamDriver(lazy_conn)
-    lazy_provider = SQLSpecAsyncProvider(lazy_async)
-    try:
-        acq = await provider.handle_request(BrokerRpcRequest(request_id=1, op="acquire", slot_idx=0))
-        assert acq.ok is True
-
-        bad_open = await provider.handle_request(
-            BrokerRpcRequest(
-                request_id=2,
-                op="stream_open",
-                slot_idx=acq.slot_idx,
-                generation=acq.generation,
-                sql="SELECT id, name FROM items",
-                chunk_rows=0,
-            )
-        )
-        assert bad_open.ok is False
-        assert bad_open.error_type == "ValueError"
-
-        open_resp = await provider.handle_request(
-            BrokerRpcRequest(
-                request_id=3,
-                op="stream_open",
-                slot_idx=acq.slot_idx,
-                generation=acq.generation,
-                sql="SELECT id, name FROM items ORDER BY id",
-                chunk_rows=2,
-            )
-        )
-        assert open_resp.ok is True
-        assert open_resp.has_more is True
-        assert open_resp.rows == [{"id": 1, "name": "arow-1"}, {"id": 2, "name": "arow-2"}]
-
-        f1 = await provider.handle_request(
-            BrokerRpcRequest(
-                request_id=4,
-                op="stream_fetch",
-                slot_idx=acq.slot_idx,
-                generation=acq.generation,
-                stream_id=open_resp.stream_id,
-                chunk_rows=2,
-            )
-        )
-        assert f1.ok is True
-        assert f1.has_more is True
-        assert f1.rows == [{"id": 3, "name": "arow-3"}, {"id": 4, "name": "arow-4"}]
-
-        f2 = await provider.handle_request(
-            BrokerRpcRequest(
-                request_id=5,
-                op="stream_fetch",
-                slot_idx=acq.slot_idx,
-                generation=acq.generation,
-                stream_id=open_resp.stream_id,
-                chunk_rows=2,
-            )
-        )
-        assert f2.ok is True
-        assert f2.has_more is False
-        assert f2.rows == [{"id": 5, "name": "arow-5"}]
-        assert open_resp.stream_id not in provider.active_streams
-
-        missing_fetch = await provider.handle_request(
-            BrokerRpcRequest(
-                request_id=6,
-                op="stream_fetch",
-                slot_idx=acq.slot_idx,
-                generation=acq.generation,
-                stream_id="unknown-stream",
-                chunk_rows=2,
-            )
-        )
-        assert missing_fetch.ok is False
-        assert missing_fetch.error_type == "NotFoundError"
-
-        lazy_acq = await lazy_provider.handle_request(BrokerRpcRequest(request_id=20, op="acquire", slot_idx=0))
-        lazy_open = await lazy_provider.handle_request(
-            BrokerRpcRequest(
-                request_id=21,
-                op="stream_open",
-                slot_idx=lazy_acq.slot_idx,
-                generation=lazy_acq.generation,
-                sql="SELECT id, name FROM items",
-                chunk_rows=2,
-            )
-        )
-        assert lazy_open.ok is True
-        assert lazy_open.has_more is True
-        assert lazy_async.yielded_count == 2
-
-        rel = await lazy_provider.handle_request(
-            BrokerRpcRequest(
-                request_id=22,
-                op="release",
-                slot_idx=lazy_acq.slot_idx,
-                generation=lazy_acq.generation,
-            )
-        )
-        assert rel.ok is True
-        assert lazy_async.closed_count == 1
-        assert len(lazy_provider.active_streams) == 0
-    finally:
-        await lazy_provider.close()
-        await lazy_conn.close()
-        await provider.close()
-        await cfg.close_pool()
 
 
 def test_proxy_drivers_inherit_dispatch_hooks_declare_slots_and_drop_driver_transition() -> None:

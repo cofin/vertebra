@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import gc
 import importlib
 import io
@@ -12,7 +13,7 @@ import sys
 import tokenize
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, ClassVar, assert_type, cast
+from typing import Any, ClassVar, Literal, assert_type, cast
 
 import pyarrow as pa
 import pytest
@@ -96,6 +97,7 @@ from sqlspec.extensions.events import AsyncEventBackendProtocol, SyncEventBacken
 from sqlspec.observability import ObservabilityConfig, ObservabilityRuntime
 from sqlspec.typing import StatementParameters
 
+from tests.unit.db._doubles import settle
 from tests.unit.extensions.sqlspec._doubles import (
     CountingAsyncCursor,
     CountingSyncCursor,
@@ -2009,19 +2011,39 @@ async def test_changefeed_spilled_wakeup_without_queue_store_raises() -> None:
         await async_backend.shutdown()
 
 
-def test_changefeed_sync_schema_reconciliation_and_publish_many_order(tmp_path: Path) -> None:
-    """Sync backend reconciles queue schema via BaseEventQueueStore hooks and preserves batch order."""
-    from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteSyncConfig
+@contextlib.asynccontextmanager
+async def _enter_context(mode: Literal["sync", "async"], cm: Any) -> AsyncIterator[Any]:
+    """Enter a sync or async context manager based strictly on ``mode``."""
+    if mode == "async":
+        async with cm as value:
+            yield value
+        return
+    with cm as value:
+        yield value
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_changefeed_schema_reconciliation_and_publish_many_order(
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+) -> None:
+    """Sync and async backends reconcile queue schema via BaseEventQueueStore hooks and preserve batch order."""
+    from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteAsyncConfig, SQLiteSyncConfig
     from vertebra.extensions.sqlspec.adapters.sqlite.events import SQLiteEventQueueStore
 
     class _SpySQLiteEventQueueStore(SQLiteEventQueueStore):
-        def __init__(self, config: SQLiteSyncConfig) -> None:
+        def __init__(self, config: Any) -> None:
             super().__init__(config)
             self.reconcile_calls: list[str] = []
 
         def prepare_schema_sync(self, driver: Any) -> None:
             self.reconcile_calls.append("prepare_schema_sync")
             super().prepare_schema_sync(driver)
+
+        async def prepare_schema_async(self, driver: Any) -> None:
+            self.reconcile_calls.append("prepare_schema_async")
+            await super().prepare_schema_async(driver)
 
         def get_schema_targets(self) -> Any:
             self.reconcile_calls.append("get_schema_targets")
@@ -2030,6 +2052,10 @@ def test_changefeed_sync_schema_reconciliation_and_publish_many_order(tmp_path: 
         def reconcile_companion_objects_sync(self, driver: Any) -> None:
             self.reconcile_calls.append("reconcile_companion_objects_sync")
             super().reconcile_companion_objects_sync(driver)
+
+        async def reconcile_companion_objects_async(self, driver: Any) -> None:
+            self.reconcile_calls.append("reconcile_companion_objects_async")
+            await super().reconcile_companion_objects_async(driver)
 
         def reconcile_native_backend_sync(
             self,
@@ -2042,81 +2068,6 @@ def test_changefeed_sync_schema_reconciliation_and_publish_many_order(tmp_path: 
             self.reconcile_calls.append(f"reconcile_native_backend_sync:{backend_name}:{create_schema}")
             super().reconcile_native_backend_sync(driver, backend_name, targets, create_schema=create_schema)
 
-    db_path = tmp_path / "sync_batch.db"
-    cfg = SQLiteSyncConfig(
-        connection_config={"database": str(db_path)},
-        extension_config={"events": {"queue_table": "vtb_cdc_queue"}},
-    )
-    queue_store = _SpySQLiteEventQueueStore(cfg)
-    notify = _LoopbackSyncNotify()
-    backend = ChangeFeedSyncEventBackend(
-        queue_store=queue_store,
-        notify_source=cast(Any, notify),
-        checkpoint_key="sync-batch",
-    )
-    try:
-        events: list[tuple[str, dict[str, Any], dict[str, Any] | None]] = [
-            ("ch_a", {"seq": 0}, {"kind": "inline"}),
-            ("ch_b", {"blob": "x" * 9200}, {"kind": "spilled"}),
-            ("ch_a", {"seq": 2}, {"kind": "inline"}),
-        ]
-        ids = backend.publish_many(events)
-        assert len(ids) == 3
-        assert len(set(ids)) == 3
-        assert queue_store.reconcile_calls == [
-            "prepare_schema_sync",
-            "get_schema_targets",
-            "reconcile_companion_objects_sync",
-            "reconcile_native_backend_sync:changefeed:True",
-        ]
-        assert [ch for ch, _ in notify.published] == ["ch_a", "ch_b", "ch_a"]
-        assert len(notify.published[0][1]) <= 7999
-        assert b"spilled_to_queue" in notify.published[1][1]
-        assert len(notify.published[2][1]) <= 7999
-
-        with cfg.provide_session() as drv:
-            indexes = drv.data_dictionary.get_indexes(drv, table="vtb_cdc_queue")
-        assert any(row.get("index_name") == "idx_vtb_cdc_queue_channel_status" for row in indexes)
-
-        msg0 = backend.dequeue("ch_a", 0.0)
-        msg2 = backend.dequeue("ch_a", 0.0)
-        msg1 = backend.dequeue("ch_b", 0.0)
-        assert msg0 is not None and msg0.event_id == ids[0] and msg0.payload == {"seq": 0}
-        assert msg2 is not None and msg2.event_id == ids[2] and msg2.payload == {"seq": 2}
-        assert msg1 is not None and msg1.event_id == ids[1] and msg1.payload == {"blob": "x" * 9200}
-        assert msg1.metadata == {"kind": "spilled"}
-        backend.ack(msg0.event_id)
-        backend.ack(msg1.event_id)
-        backend.ack(msg2.event_id)
-        assert backend.load_checkpoint("ch_a") == ids[2]
-        assert backend.load_checkpoint("ch_b") == ids[1]
-    finally:
-        backend.shutdown()
-
-
-@pytest.mark.anyio
-async def test_changefeed_async_schema_reconciliation_and_publish_many_order(tmp_path: Path) -> None:
-    """Async backend reconciles queue schema via BaseEventQueueStore hooks and preserves batch order."""
-    from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteAsyncConfig
-    from vertebra.extensions.sqlspec.adapters.sqlite.events import SQLiteEventQueueStore
-
-    class _SpyAsyncSQLiteEventQueueStore(SQLiteEventQueueStore):
-        def __init__(self, config: SQLiteAsyncConfig) -> None:
-            super().__init__(config)
-            self.reconcile_calls: list[str] = []
-
-        async def prepare_schema_async(self, driver: Any) -> None:
-            self.reconcile_calls.append("prepare_schema_async")
-            await super().prepare_schema_async(driver)
-
-        def get_schema_targets(self) -> Any:
-            self.reconcile_calls.append("get_schema_targets")
-            return super().get_schema_targets()
-
-        async def reconcile_companion_objects_async(self, driver: Any) -> None:
-            self.reconcile_calls.append("reconcile_companion_objects_async")
-            await super().reconcile_companion_objects_async(driver)
-
         async def reconcile_native_backend_async(
             self,
             driver: Any,
@@ -2128,54 +2079,70 @@ async def test_changefeed_async_schema_reconciliation_and_publish_many_order(tmp
             self.reconcile_calls.append(f"reconcile_native_backend_async:{backend_name}:{create_schema}")
             await super().reconcile_native_backend_async(driver, backend_name, targets, create_schema=create_schema)
 
-    db_path = tmp_path / "async_batch.db"
-    cfg = SQLiteAsyncConfig(
+    config_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": SQLiteSyncConfig,
+        "async": SQLiteAsyncConfig,
+    }
+    notify_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": _LoopbackSyncNotify,
+        "async": _LoopbackAsyncNotify,
+    }
+    backend_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": ChangeFeedSyncEventBackend,
+        "async": ChangeFeedAsyncEventBackend,
+    }
+    table_name = f"vtb_cdc_{mode}_queue"
+    db_path = tmp_path / f"{mode}_batch.db"
+    cfg = config_cls[mode](
         connection_config={"database": str(db_path)},
-        extension_config={"events": {"queue_table": "vtb_cdc_async_queue"}},
+        extension_config={"events": {"queue_table": table_name}},
     )
-    queue_store = _SpyAsyncSQLiteEventQueueStore(cfg)
-    notify = _LoopbackAsyncNotify()
-    backend = ChangeFeedAsyncEventBackend(
+    queue_store = _SpySQLiteEventQueueStore(cfg)
+    notify = notify_cls[mode]()
+    backend = backend_cls[mode](
         queue_store=queue_store,
         notify_source=cast(Any, notify),
-        checkpoint_key="async-batch",
+        checkpoint_key=f"{mode}-batch",
     )
     try:
+        blob_char = "x" if mode == "sync" else "y"
         events: list[tuple[str, dict[str, Any], dict[str, Any] | None]] = [
             ("ch_a", {"seq": 0}, {"kind": "inline"}),
-            ("ch_b", {"blob": "y" * 9200}, {"kind": "spilled"}),
+            ("ch_b", {"blob": blob_char * 9200}, {"kind": "spilled"}),
             ("ch_a", {"seq": 2}, {"kind": "inline"}),
         ]
-        ids = await backend.publish_many(events)
+        ids = await settle(mode, backend.publish_many(events))
         assert len(ids) == 3
         assert len(set(ids)) == 3
         assert queue_store.reconcile_calls == [
-            "prepare_schema_async",
+            f"prepare_schema_{mode}",
             "get_schema_targets",
-            "reconcile_companion_objects_async",
-            "reconcile_native_backend_async:changefeed:True",
+            f"reconcile_companion_objects_{mode}",
+            f"reconcile_native_backend_{mode}:changefeed:True",
         ]
         assert [ch for ch, _ in notify.published] == ["ch_a", "ch_b", "ch_a"]
+        assert len(notify.published[0][1]) <= 7999
         assert b"spilled_to_queue" in notify.published[1][1]
+        assert len(notify.published[2][1]) <= 7999
 
-        async with cfg.provide_session() as drv:
-            indexes = await drv.data_dictionary.get_indexes(drv, table="vtb_cdc_async_queue")
-        assert any(row.get("index_name") == "idx_vtb_cdc_async_queue_channel_status" for row in indexes)
+        async with _enter_context(mode, cfg.provide_session()) as drv:
+            indexes = await settle(mode, drv.data_dictionary.get_indexes(drv, table=table_name))
+        assert any(row.get("index_name") == f"idx_{table_name}_channel_status" for row in indexes)
 
-        msg0 = await backend.dequeue("ch_a", 0.0)
-        msg2 = await backend.dequeue("ch_a", 0.0)
-        msg1 = await backend.dequeue("ch_b", 0.0)
+        msg0 = await settle(mode, backend.dequeue("ch_a", 0.0))
+        msg2 = await settle(mode, backend.dequeue("ch_a", 0.0))
+        msg1 = await settle(mode, backend.dequeue("ch_b", 0.0))
         assert msg0 is not None and msg0.event_id == ids[0] and msg0.payload == {"seq": 0}
         assert msg2 is not None and msg2.event_id == ids[2] and msg2.payload == {"seq": 2}
-        assert msg1 is not None and msg1.event_id == ids[1] and msg1.payload == {"blob": "y" * 9200}
+        assert msg1 is not None and msg1.event_id == ids[1] and msg1.payload == {"blob": blob_char * 9200}
         assert msg1.metadata == {"kind": "spilled"}
-        await backend.ack(msg0.event_id)
-        await backend.ack(msg1.event_id)
-        await backend.ack(msg2.event_id)
-        assert await backend.load_checkpoint("ch_a") == ids[2]
-        assert await backend.load_checkpoint("ch_b") == ids[1]
+        await settle(mode, backend.ack(msg0.event_id))
+        await settle(mode, backend.ack(msg1.event_id))
+        await settle(mode, backend.ack(msg2.event_id))
+        assert await settle(mode, backend.load_checkpoint("ch_a")) == ids[2]
+        assert await settle(mode, backend.load_checkpoint("ch_b")) == ids[1]
     finally:
-        await backend.shutdown()
+        await settle(mode, backend.shutdown())
 
 
 @pytest.mark.anyio
@@ -2209,156 +2176,185 @@ async def test_changefeed_table_queue_publish_many_preserves_order(tmp_path: Pat
         await async_backend.shutdown()
 
 
-class _CountingSyncDriver:
-    """Proxy around a real native sync driver counting cursor openings and forwarded attributes."""
+class _CountingDriver:
+    """Proxy around a real native sync or async driver counting cursor openings and forwarded attributes."""
 
-    def __init__(self, inner: Any) -> None:
+    def __init__(self, inner: Any, mode: Literal["sync", "async"]) -> None:
         self._inner = inner
+        self._mode = mode
         self.config = inner.config
         self.cursor_calls = 0
         self.cursor_counts: dict[str, int] = {}
         self.forwarded_names: list[str] = []
 
-    def cursor(self) -> CountingSyncCursor:
+    def cursor(self) -> CountingSyncCursor | CountingAsyncCursor:
         self.cursor_calls += 1
-        return CountingSyncCursor(self._inner.cursor(), self.cursor_counts)
+        cursor_cls = CountingSyncCursor if self._mode == "sync" else CountingAsyncCursor
+        return cursor_cls(self._inner.cursor(), self.cursor_counts)
 
     def __getattr__(self, name: str) -> Any:
         self.forwarded_names.append(name)
         return getattr(self._inner, name)
 
 
-def test_native_sync_cache_hit_opens_no_cursor() -> None:
-    """A cached sync SQLSpec query calls the bound client directly without opening a cursor."""
-    native = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-    counting = _CountingSyncDriver(native)
-    adapter = SQLiteSyncDriver(counting)
+_EMBEDDED_NATIVE_DRIVERS: dict[tuple[Literal["sync", "async"], str], tuple[type[Any], Any, type[Any]]] = {
+    ("sync", "sqlite"): (SyncSQLiteDriver, SQLiteConfig(path=":memory:"), SQLiteSyncDriver),
+    ("async", "sqlite"): (AsyncSQLiteDriver, SQLiteConfig(path=":memory:"), SQLiteAsyncDriver),
+    ("sync", "duckdb"): (SyncDuckDBDriver, DuckDBConfig(path=":memory:"), DuckDBSyncDriver),
+    ("async", "duckdb"): (AsyncDuckDBDriver, DuckDBConfig(path=":memory:"), DuckDBAsyncDriver),
+}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_native_cache_hit_opens_no_cursor(mode: Literal["sync", "async"]) -> None:
+    """A cached sync or async SQLSpec query calls the bound client directly without opening a cursor."""
+    native_cls, cfg, adapter_cls = _EMBEDDED_NATIVE_DRIVERS[(mode, "sqlite")]
+    native = native_cls(cfg)
+    counting = _CountingDriver(native, mode)
+    adapter = adapter_cls(counting)
     try:
         assert counting.forwarded_names.count("_fetch_rows") == 1
         assert counting.forwarded_names.count("_run_dml") == 1
 
-        first = adapter.execute("SELECT ? AS a", 10)
+        first = await settle(mode, adapter.execute("SELECT ? AS a", 10))
         assert first.all() == [{"a": 10}]
 
         cursor_calls_before = counting.cursor_calls
         execute_calls_before = counting.cursor_counts.get("execute", 0)
         counting.forwarded_names.clear()
 
-        second = adapter.execute("SELECT ? AS a", 25)
+        second = await settle(mode, adapter.execute("SELECT ? AS a", 25))
         assert second.all() == [{"a": 25}]
         assert counting.cursor_calls == cursor_calls_before
         assert counting.cursor_counts.get("execute", 0) == execute_calls_before
         assert counting.forwarded_names == []
     finally:
-        native.close()
+        await settle(mode, native.close())
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
-def test_native_sync_with_cursor_yields_closed_on_exit_native_cursor(engine: str) -> None:
+async def test_native_with_cursor_yields_closed_on_exit_native_cursor(
+    mode: Literal["sync", "async"],
+    engine: str,
+) -> None:
     """with_cursor yields a native cursor distinct from connection and closes it on block exit."""
-
     assert dbapi.InterfaceError is NativeInterfaceError
-    native: Any
-    adapter: BaseSyncDriver
-    if engine == "sqlite":
-        native = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-        adapter = SQLiteSyncDriver(native)
-    else:
-        native = SyncDuckDBDriver(DuckDBConfig(path=":memory:"))
-        adapter = DuckDBSyncDriver(native)
+    native_cls, cfg, adapter_cls = _EMBEDDED_NATIVE_DRIVERS[(mode, engine)]
+    native = native_cls(cfg)
+    adapter = adapter_cls(native)
     try:
-        with adapter.with_cursor(adapter.connection) as cursor:
+        async with _enter_context(mode, adapter.with_cursor(adapter.connection)) as cursor:
             assert cursor is not adapter.connection
         with pytest.raises(dbapi.InterfaceError):
-            cursor.fetchall()
+            await settle(mode, cursor.fetchall())
     finally:
-        native.close()
+        await settle(mode, native.close())
 
 
-def test_native_sync_dispatch_reads_description_rowcount_and_lastrowid() -> None:
-    """Native sync dispatch populates rows_affected, RETURNING data, and zero-row column_names from cursor state."""
-
-    native = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-    adapter = SQLiteSyncDriver(native)
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_native_dispatch_reads_description_rowcount_and_lastrowid(mode: Literal["sync", "async"]) -> None:
+    """Native sync and async dispatch populate rows_affected, RETURNING data, and zero-row column_names."""
+    native_cls, cfg, adapter_cls = _EMBEDDED_NATIVE_DRIVERS[(mode, "sqlite")]
+    native = native_cls(cfg)
+    adapter = adapter_cls(native)
     try:
-        adapter.execute("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)")
-        ins = adapter.execute("INSERT INTO items (name) VALUES (?)", "alpha")
+        await settle(
+            mode, adapter.execute("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)")
+        )
+        ins = await settle(mode, adapter.execute("INSERT INTO items (name) VALUES (?)", "alpha"))
         assert ins.rows_affected == 1
 
-        ret = adapter.execute("INSERT INTO items (name) VALUES (?) RETURNING id", "beta")
+        ret = await settle(mode, adapter.execute("INSERT INTO items (name) VALUES (?) RETURNING id", "beta"))
         assert ret.all() == [{"id": 2}]
 
-        empty = adapter.execute("SELECT id, name FROM items WHERE id = ?", 999)
+        empty = await settle(mode, adapter.execute("SELECT id, name FROM items WHERE id = ?", 999))
         assert empty.all() == []
         assert empty.column_names == ["id", "name"]
     finally:
-        native.close()
+        await settle(mode, native.close())
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
-def test_native_sync_execute_many_reports_engine_rowcount(engine: str) -> None:
-    """Native sync execute_many reports affected row counts for non-empty batches and skips native calls on empty."""
-
-    native: Any
-    adapter: BaseSyncDriver
-    if engine == "sqlite":
-        native = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-        counting = _CountingSyncDriver(native)
-        adapter = SQLiteSyncDriver(counting)
-    else:
-        native = SyncDuckDBDriver(DuckDBConfig(path=":memory:"))
-        counting = _CountingSyncDriver(native)
-        adapter = DuckDBSyncDriver(counting)
+async def test_native_execute_many_reports_engine_rowcount(
+    mode: Literal["sync", "async"],
+    engine: str,
+) -> None:
+    """Native sync and async execute_many report affected row counts and skip native calls on empty batches."""
+    native_cls, cfg, adapter_cls = _EMBEDDED_NATIVE_DRIVERS[(mode, engine)]
+    native = native_cls(cfg)
+    counting = _CountingDriver(native, mode)
+    adapter = adapter_cls(counting)
     try:
-        adapter.execute("CREATE TABLE batch_items (id INTEGER, name TEXT)")
-        res = adapter.execute_many(
-            "INSERT INTO batch_items (id, name) VALUES (?, ?)",
-            [(1, "a"), (2, "b"), (3, "c")],
+        await settle(mode, adapter.execute("CREATE TABLE batch_items (id INTEGER, name TEXT)"))
+        res = await settle(
+            mode,
+            adapter.execute_many(
+                "INSERT INTO batch_items (id, name) VALUES (?, ?)",
+                [(1, "a"), (2, "b"), (3, "c")],
+            ),
         )
         assert res.rows_affected == 3
 
         many_calls_before = counting.cursor_counts.get("executemany", 0)
-        empty_res = adapter.execute_many("INSERT INTO batch_items (id, name) VALUES (?, ?)", [])
+        empty_res = await settle(mode, adapter.execute_many("INSERT INTO batch_items (id, name) VALUES (?, ?)", []))
         assert empty_res.rows_affected == 0
         assert counting.cursor_counts.get("executemany", 0) == many_calls_before
     finally:
-        native.close()
+        await settle(mode, native.close())
 
 
-def test_native_sync_cursor_errors_map_to_sqlspec_exceptions() -> None:
-    """Native cursor errors map to sqlspec.exceptions preserving the native exception as __cause__."""
-
-    native = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-    adapter = SQLiteSyncDriver(native)
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_native_cursor_errors_map_to_sqlspec_exceptions(mode: Literal["sync", "async"]) -> None:
+    """Native sync and async cursor errors map to sqlspec.exceptions preserving the native exception as __cause__."""
+    native_cls, cfg, adapter_cls = _EMBEDDED_NATIVE_DRIVERS[(mode, "sqlite")]
+    native = native_cls(cfg)
+    adapter = adapter_cls(native)
     try:
-        adapter.execute("CREATE TABLE uniq_items (id INTEGER PRIMARY KEY)")
-        adapter.execute("INSERT INTO uniq_items (id) VALUES (?)", 1)
+        await settle(mode, adapter.execute("CREATE TABLE uniq_items (id INTEGER PRIMARY KEY)"))
+        await settle(mode, adapter.execute("INSERT INTO uniq_items (id) VALUES (?)", 1))
 
         with pytest.raises(UniqueViolationError) as dup_info:
-            adapter.execute("INSERT INTO uniq_items (id) VALUES (?)", 1)
+            await settle(mode, adapter.execute("INSERT INTO uniq_items (id) VALUES (?)", 1))
         assert type(dup_info.value.__cause__) is NativeIntegrityError
 
         with pytest.raises(SQLParsingError):
-            adapter.execute("SELECT * FROM missing_table_xyz")
+            await settle(mode, adapter.execute("SELECT * FROM missing_table_xyz"))
     finally:
-        native.close()
+        await settle(mode, native.close())
 
 
-def test_native_sync_driver_reuses_one_exception_handler() -> None:
-    """Every BaseSyncDriver reuses one exception handler clearing pending errors across calls."""
-
-    native = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-    adapter = SQLiteSyncDriver(native)
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_native_driver_reuses_one_exception_handler(mode: Literal["sync", "async"]) -> None:
+    """Every BaseSyncDriver and BaseAsyncDriver reuses one exception handler clearing pending errors across calls."""
+    native_cls, cfg, adapter_cls = _EMBEDDED_NATIVE_DRIVERS[(mode, "sqlite")]
+    sample_adapter_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": _SampleSyncAdapter,
+        "async": _SampleAsyncAdapter,
+    }
+    recording_native_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": _RecordingSyncNativeDriver,
+        "async": _RecordingAsyncNativeDriver,
+    }
+    native = native_cls(cfg)
+    adapter = adapter_cls(native)
     try:
         assert adapter.handle_database_exceptions() is adapter.handle_database_exceptions()
         with pytest.raises(SQLParsingError):
-            adapter.execute("SELECT * FROM nonexistent_table_abc")
-        ok = adapter.execute("SELECT 1 AS v")
+            await settle(mode, adapter.execute("SELECT * FROM nonexistent_table_abc"))
+        ok = await settle(mode, adapter.execute("SELECT 1 AS v"))
         assert ok.all() == [{"v": 1}]
     finally:
-        native.close()
+        await settle(mode, native.close())
 
-    sample = _SampleSyncAdapter(_RecordingSyncNativeDriver())
+    sample = sample_adapter_cls[mode](recording_native_cls[mode]())
     assert sample.handle_database_exceptions() is sample.handle_database_exceptions()
 
 
@@ -2384,165 +2380,6 @@ def test_map_native_database_exception_matches_cursor_error_classes(
     assert isinstance(mapped, expected_type)
 
 
-class _CountingAsyncDriver:
-    """Proxy around a real native async driver counting cursor openings and forwarded attributes."""
-
-    def __init__(self, inner: Any) -> None:
-        self._inner = inner
-        self.config = inner.config
-        self.cursor_calls = 0
-        self.cursor_counts: dict[str, int] = {}
-        self.forwarded_names: list[str] = []
-
-    def cursor(self) -> CountingAsyncCursor:
-        self.cursor_calls += 1
-        return CountingAsyncCursor(self._inner.cursor(), self.cursor_counts)
-
-    def __getattr__(self, name: str) -> Any:
-        self.forwarded_names.append(name)
-        return getattr(self._inner, name)
-
-
-@pytest.mark.anyio
-async def test_native_async_cache_hit_opens_no_cursor() -> None:
-    """A cached async SQLSpec query calls the bound client directly without opening a cursor."""
-    native = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-    counting = _CountingAsyncDriver(native)
-    adapter = SQLiteAsyncDriver(counting)
-    try:
-        assert counting.forwarded_names.count("_fetch_rows") == 1
-        assert counting.forwarded_names.count("_run_dml") == 1
-
-        first = await adapter.execute("SELECT ? AS a", 10)
-        assert first.all() == [{"a": 10}]
-
-        cursor_calls_before = counting.cursor_calls
-        execute_calls_before = counting.cursor_counts.get("execute", 0)
-        counting.forwarded_names.clear()
-
-        second = await adapter.execute("SELECT ? AS a", 25)
-        assert second.all() == [{"a": 25}]
-        assert counting.cursor_calls == cursor_calls_before
-        assert counting.cursor_counts.get("execute", 0) == execute_calls_before
-        assert counting.forwarded_names == []
-    finally:
-        await native.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
-async def test_native_async_with_cursor_yields_closed_on_exit_native_cursor(engine: str) -> None:
-    """with_cursor yields a native async cursor distinct from connection and closes it on block exit."""
-
-    assert dbapi.InterfaceError is NativeInterfaceError
-    native: Any
-    adapter: BaseAsyncDriver
-    if engine == "sqlite":
-        native = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-        adapter = SQLiteAsyncDriver(native)
-    else:
-        native = AsyncDuckDBDriver(DuckDBConfig(path=":memory:"))
-        adapter = DuckDBAsyncDriver(native)
-    try:
-        async with adapter.with_cursor(adapter.connection) as cursor:
-            assert cursor is not adapter.connection
-        with pytest.raises(dbapi.InterfaceError):
-            await cursor.fetchall()
-    finally:
-        await native.close()
-
-
-@pytest.mark.anyio
-async def test_native_async_dispatch_reads_description_rowcount_and_lastrowid() -> None:
-    """Native async dispatch populates rows_affected, RETURNING data, and zero-row column_names from cursor state."""
-
-    native = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-    adapter = SQLiteAsyncDriver(native)
-    try:
-        await adapter.execute("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)")
-        ins = await adapter.execute("INSERT INTO items (name) VALUES (?)", "alpha")
-        assert ins.rows_affected == 1
-
-        ret = await adapter.execute("INSERT INTO items (name) VALUES (?) RETURNING id", "beta")
-        assert ret.all() == [{"id": 2}]
-
-        empty = await adapter.execute("SELECT id, name FROM items WHERE id = ?", 999)
-        assert empty.all() == []
-        assert empty.column_names == ["id", "name"]
-    finally:
-        await native.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
-async def test_native_async_execute_many_reports_engine_rowcount(engine: str) -> None:
-    """Native async execute_many reports affected row counts for non-empty batches and skips native calls on empty."""
-
-    native: Any
-    adapter: BaseAsyncDriver
-    if engine == "sqlite":
-        native = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-        counting = _CountingAsyncDriver(native)
-        adapter = SQLiteAsyncDriver(counting)
-    else:
-        native = AsyncDuckDBDriver(DuckDBConfig(path=":memory:"))
-        counting = _CountingAsyncDriver(native)
-        adapter = DuckDBAsyncDriver(counting)
-    try:
-        await adapter.execute("CREATE TABLE batch_items (id INTEGER, name TEXT)")
-        res = await adapter.execute_many(
-            "INSERT INTO batch_items (id, name) VALUES (?, ?)",
-            [(1, "a"), (2, "b"), (3, "c")],
-        )
-        assert res.rows_affected == 3
-
-        many_calls_before = counting.cursor_counts.get("executemany", 0)
-        empty_res = await adapter.execute_many("INSERT INTO batch_items (id, name) VALUES (?, ?)", [])
-        assert empty_res.rows_affected == 0
-        assert counting.cursor_counts.get("executemany", 0) == many_calls_before
-    finally:
-        await native.close()
-
-
-@pytest.mark.anyio
-async def test_native_async_cursor_errors_map_to_sqlspec_exceptions() -> None:
-    """Native async cursor errors map to sqlspec.exceptions preserving the native exception as __cause__."""
-
-    native = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-    adapter = SQLiteAsyncDriver(native)
-    try:
-        await adapter.execute("CREATE TABLE uniq_items (id INTEGER PRIMARY KEY)")
-        await adapter.execute("INSERT INTO uniq_items (id) VALUES (?)", 1)
-
-        with pytest.raises(UniqueViolationError) as dup_info:
-            await adapter.execute("INSERT INTO uniq_items (id) VALUES (?)", 1)
-        assert type(dup_info.value.__cause__) is NativeIntegrityError
-
-        with pytest.raises(SQLParsingError):
-            await adapter.execute("SELECT * FROM missing_table_xyz")
-    finally:
-        await native.close()
-
-
-@pytest.mark.anyio
-async def test_native_async_driver_reuses_one_exception_handler() -> None:
-    """Every BaseAsyncDriver reuses one exception handler clearing pending errors across calls."""
-
-    native = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-    adapter = SQLiteAsyncDriver(native)
-    try:
-        assert adapter.handle_database_exceptions() is adapter.handle_database_exceptions()
-        with pytest.raises(SQLParsingError):
-            await adapter.execute("SELECT * FROM nonexistent_table_abc")
-        ok = await adapter.execute("SELECT 1 AS v")
-        assert ok.all() == [{"v": 1}]
-    finally:
-        await native.close()
-
-    sample = _SampleAsyncAdapter(_RecordingAsyncNativeDriver())
-    assert sample.handle_database_exceptions() is sample.handle_database_exceptions()
-
-
 def test_sqlite_select_stream_yields_expected_chunks() -> None:
     """select_stream on SQLite with chunk_size=2 over five rows yields chunks of two, two, and one."""
 
@@ -2564,247 +2401,140 @@ def test_sqlite_select_stream_yields_expected_chunks() -> None:
         native.close()
 
 
-_CACHE_HIT_SYNC_ADAPTERS = [
-    pytest.param(SQLiteSyncDriver, True, True, True, "fetch_rows", "client_execute_dml", id="sqlite"),
-    pytest.param(DuckDBSyncDriver, True, True, True, "fetch_rows", "client_execute_dml", id="duckdb"),
-    pytest.param(PostgresSyncDriver, True, True, False, "execute_with_description", "execute_dml", id="postgres"),
-    pytest.param(MySQLSyncDriver, True, True, False, "execute_with_description", "execute_dml", id="mysql"),
-    pytest.param(MSSQLSyncDriver, True, True, False, "execute_with_description", "execute_dml", id="mssql"),
-    pytest.param(OracleSyncDriver, False, False, False, "", "", id="oracle"),
-    pytest.param(SpannerSyncDriver, False, True, False, "", "", id="spanner"),
-    pytest.param(BigQuerySyncDriver, False, True, False, "", "", id="bigquery"),
+_SINGLE_CALL_NATIVE_BY_MODE: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": _SingleCallSyncNative,
+    "async": _SingleCallAsyncNative,
+}
+
+_BASE_DRIVER_BY_MODE: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": BaseSyncDriver,
+    "async": BaseAsyncDriver,
+}
+
+_SAMPLE_ADAPTER_BY_MODE: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": _SampleSyncAdapter,
+    "async": _SampleAsyncAdapter,
+}
+
+_RECORDING_NATIVE_BY_MODE: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": _RecordingSyncNativeDriver,
+    "async": _RecordingAsyncNativeDriver,
+}
+
+_CACHE_HIT_ADAPTERS = [
+    pytest.param(
+        {"sync": SQLiteSyncDriver, "async": SQLiteAsyncDriver},
+        True,
+        True,
+        True,
+        "fetch_rows",
+        "client_execute_dml",
+        id="sqlite",
+    ),
+    pytest.param(
+        {"sync": DuckDBSyncDriver, "async": DuckDBAsyncDriver},
+        True,
+        True,
+        True,
+        "fetch_rows",
+        "client_execute_dml",
+        id="duckdb",
+    ),
+    pytest.param(
+        {"sync": PostgresSyncDriver, "async": PostgresAsyncDriver},
+        True,
+        True,
+        False,
+        "execute_with_description",
+        "execute_dml",
+        id="postgres",
+    ),
+    pytest.param(
+        {"sync": MySQLSyncDriver, "async": MySQLAsyncDriver},
+        True,
+        True,
+        False,
+        "execute_with_description",
+        "execute_dml",
+        id="mysql",
+    ),
+    pytest.param(
+        {"sync": MSSQLSyncDriver, "async": MSSQLAsyncDriver},
+        True,
+        True,
+        False,
+        "execute_with_description",
+        "execute_dml",
+        id="mssql",
+    ),
+    pytest.param(
+        {"sync": OracleSyncDriver, "async": OracleAsyncDriver},
+        False,
+        False,
+        False,
+        "",
+        "",
+        id="oracle",
+    ),
+    pytest.param(
+        {"sync": SpannerSyncDriver, "async": SpannerAsyncDriver},
+        False,
+        True,
+        False,
+        "",
+        "",
+        id="spanner",
+    ),
+    pytest.param(
+        {"sync": BigQuerySyncDriver, "async": BigQueryAsyncDriver},
+        False,
+        True,
+        False,
+        "",
+        "",
+        id="bigquery",
+    ),
 ]
 
-_REGISTERED_CACHE_HIT_SYNC_ADAPTERS = [
-    pytest.param(SQLiteSyncDriver, True, "fetch_rows", "client_execute_dml", id="sqlite"),
-    pytest.param(DuckDBSyncDriver, True, "fetch_rows", "client_execute_dml", id="duckdb"),
-    pytest.param(PostgresSyncDriver, False, "execute_with_description", "execute_dml", id="postgres"),
-    pytest.param(MySQLSyncDriver, False, "execute_with_description", "execute_dml", id="mysql"),
-    pytest.param(MSSQLSyncDriver, False, "execute_with_description", "execute_dml", id="mssql"),
+_REGISTERED_CACHE_HIT_ADAPTERS = [
+    pytest.param(
+        {"sync": SQLiteSyncDriver, "async": SQLiteAsyncDriver},
+        True,
+        "fetch_rows",
+        "client_execute_dml",
+        id="sqlite",
+    ),
+    pytest.param(
+        {"sync": DuckDBSyncDriver, "async": DuckDBAsyncDriver},
+        True,
+        "fetch_rows",
+        "client_execute_dml",
+        id="duckdb",
+    ),
+    pytest.param(
+        {"sync": PostgresSyncDriver, "async": PostgresAsyncDriver},
+        False,
+        "execute_with_description",
+        "execute_dml",
+        id="postgres",
+    ),
+    pytest.param(
+        {"sync": MySQLSyncDriver, "async": MySQLAsyncDriver},
+        False,
+        "execute_with_description",
+        "execute_dml",
+        id="mysql",
+    ),
+    pytest.param(
+        {"sync": MSSQLSyncDriver, "async": MSSQLAsyncDriver},
+        False,
+        "execute_with_description",
+        "execute_dml",
+        id="mssql",
+    ),
 ]
 
-
-@pytest.mark.parametrize(
-    ("adapter_cls", "base_hooks_unchanged", "registered", "with_client", "fetch_call", "dml_call"),
-    _CACHE_HIT_SYNC_ADAPTERS,
-)
-def test_sync_cache_hit_executor_registration_follows_hook_overrides(
-    adapter_cls: type[BaseSyncDriver],
-    base_hooks_unchanged: bool,
-    registered: bool,
-    with_client: bool,
-    fetch_call: str,
-    dml_call: str,
-) -> None:
-    """Sync cache-hit executor accepts BaseSyncDriver owner only when base hooks match and runs one call."""
-    _ = dml_call
-    native = _SingleCallSyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
-    adapter = adapter_cls(native)
-    if registered:
-        adapter.execute("SELECT 1 AS a")
-        native.calls.clear()
-        cached_res = adapter.execute("SELECT 1 AS a")
-        assert cached_res.all() == [{"a": 1}]
-        if fetch_call:
-            assert len(native.calls) == 1
-            assert native.calls[0][0] == fetch_call
-
-    probe_calls = 0
-
-    def _probe_fetch(sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        nonlocal probe_calls
-        _ = (sql, params)
-        probe_calls += 1
-        return [(99,)], ("a",)
-
-    def _probe_dml(sql: str, params: Any = ()) -> tuple[int, int | None]:
-        _ = (sql, params)
-        return 1, None
-
-    accepted = adapter.set_cached_statement_executor(
-        BaseSyncDriver._run_cached_statement,
-        state=(_probe_fetch, _probe_dml, adapter._map_exception),
-        owner=BaseSyncDriver,
-    )
-    assert accepted is base_hooks_unchanged
-    if registered:
-        after_probe = adapter.execute("SELECT 1 AS a")
-        if base_hooks_unchanged:
-            assert probe_calls == 1
-            assert after_probe.all() == [{"a": 99}]
-        else:
-            assert probe_calls == 0
-            assert after_probe.all() == [{"a": 1}]
-
-
-@pytest.mark.parametrize(
-    ("adapter_cls", "with_client", "fetch_call", "dml_call"),
-    _REGISTERED_CACHE_HIT_SYNC_ADAPTERS,
-)
-@pytest.mark.parametrize(
-    ("sql", "kind"),
-    [
-        pytest.param("SELECT 1 AS a", "fetch", id="select"),
-        pytest.param("UPDATE t SET a = 2", "dml", id="update"),
-    ],
-)
-def test_sync_cache_hit_makes_one_driver_call(
-    adapter_cls: type[BaseSyncDriver],
-    with_client: bool,
-    fetch_call: str,
-    dml_call: str,
-    sql: str,
-    kind: str,
-) -> None:
-    """A cached statement makes exactly one single-call driver invocation with no cursor opened."""
-    native = _SingleCallSyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
-    adapter = adapter_cls(native)
-
-    adapter.execute(sql)
-    native.calls.clear()
-    adapter.execute(sql)
-
-    expected_call = fetch_call if kind == "fetch" else dml_call
-    cached = adapter._stmt_cache.get(sql)
-    assert cached is not None
-    assert len(native.calls) == 1
-    assert native.calls[0][0] == expected_call
-    assert native.calls[0][1] == cached.compiled_sql
-    assert all(entry[0] != "cursor" for entry in native.calls)
-
-
-@pytest.mark.parametrize(
-    ("adapter_cls", "with_client", "fetch_call", "dml_call"),
-    _REGISTERED_CACHE_HIT_SYNC_ADAPTERS,
-)
-def test_sync_cache_miss_runs_through_cursor(
-    adapter_cls: type[BaseSyncDriver],
-    with_client: bool,
-    fetch_call: str,
-    dml_call: str,
-) -> None:
-    """The first execution of a statement misses the cache and runs through a native cursor."""
-    _ = (fetch_call, dml_call)
-    native = _SingleCallSyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
-    adapter = adapter_cls(native)
-
-    result = adapter.execute("SELECT 1 AS a")
-
-    call_names = [entry[0] for entry in native.calls]
-    assert "cursor" in call_names
-    assert "execute" in call_names
-    assert result.all() == [{"a": 1}]
-
-
-@pytest.mark.parametrize(
-    ("adapter_cls", "with_client", "fetch_call", "dml_call"),
-    _REGISTERED_CACHE_HIT_SYNC_ADAPTERS,
-)
-@pytest.mark.parametrize(
-    ("case_name", "sql", "rows", "columns", "rowcount", "lastrowid"),
-    [
-        pytest.param("select", "SELECT 1 AS a", [{"a": 1}], ["a"], 1, 7, id="select"),
-        pytest.param("empty_select", "SELECT 1 AS a", [], ["a"], 0, None, id="empty-select"),
-        pytest.param("insert", "INSERT INTO t (a) VALUES (1)", [], [], 1, 7, id="insert"),
-        pytest.param("update", "UPDATE t SET a = 2", [], [], 3, 7, id="update"),
-        pytest.param("update_no_match", "UPDATE t SET a = 2", [], [], 0, 7, id="update-no-match"),
-    ],
-)
-def test_sync_cache_hit_result_matches_method_path(
-    adapter_cls: type[BaseSyncDriver],
-    with_client: bool,
-    fetch_call: str,
-    dml_call: str,
-    case_name: str,
-    sql: str,
-    rows: list[dict[str, Any]],
-    columns: list[str],
-    rowcount: int,
-    lastrowid: int | None,
-) -> None:
-    """Cached execution results match the method path across SELECT and DML shapes."""
-    _ = (fetch_call, dml_call)
-    exec_native = _SingleCallSyncNative(
-        rows=rows,
-        columns=columns,
-        rowcount=rowcount,
-        lastrowid=lastrowid,
-        with_client=with_client,
-    )
-    method_native = _SingleCallSyncNative(
-        rows=rows,
-        columns=columns,
-        rowcount=rowcount,
-        lastrowid=lastrowid,
-        with_client=with_client,
-    )
-    exec_adapter = adapter_cls(exec_native)
-    method_adapter = adapter_cls(method_native)
-    method_adapter.set_cached_statement_executor(None)
-
-    exec_adapter.execute(sql)
-    method_adapter.execute(sql)
-    exec_result = exec_adapter.execute(sql)
-    method_result = method_adapter.execute(sql)
-
-    assert exec_result.all() == method_result.all()
-    assert exec_result.column_names == method_result.column_names
-    assert exec_result.rows_affected == method_result.rows_affected
-    assert exec_result.last_inserted_id == method_result.last_inserted_id
-
-    if case_name == "select":
-        assert exec_result.all() == [{"a": 1}]
-    elif case_name == "empty_select":
-        assert exec_result.all() == []
-        assert exec_result.column_names == ["a"]
-    elif case_name == "insert":
-        assert exec_result.rows_affected == 1
-        assert exec_result.last_inserted_id == 7
-    elif case_name == "update":
-        assert exec_result.rows_affected == 3
-        assert exec_result.last_inserted_id is None
-    elif case_name == "update_no_match":
-        assert exec_result.rows_affected == 0
-        assert exec_result.last_inserted_id is None
-
-
-@pytest.mark.parametrize(
-    ("adapter_cls", "with_client", "fetch_call"),
-    [
-        pytest.param(SQLiteSyncDriver, True, "fetch_rows", id="sqlite"),
-        pytest.param(DuckDBSyncDriver, True, "fetch_rows", id="duckdb"),
-        pytest.param(PostgresSyncDriver, False, "execute_with_description", id="postgres"),
-    ],
-)
-def test_sync_cache_hit_returning_clause_builds_row_result(
-    adapter_cls: type[BaseSyncDriver],
-    with_client: bool,
-    fetch_call: str,
-) -> None:
-    """INSERT ... RETURNING routes through the fetch callable and matches the method path."""
-    sql = "INSERT INTO t (a) VALUES (1) RETURNING a"
-    exec_native = _SingleCallSyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
-    method_native = _SingleCallSyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
-    exec_adapter = adapter_cls(exec_native)
-    method_adapter = adapter_cls(method_native)
-    method_adapter.set_cached_statement_executor(None)
-
-    exec_adapter.execute(sql)
-    method_adapter.execute(sql)
-    exec_native.calls.clear()
-
-    exec_result = exec_adapter.execute(sql)
-    method_result = method_adapter.execute(sql)
-
-    assert len(exec_native.calls) == 1
-    assert exec_native.calls[0][0] == fetch_call
-    assert exec_result.all() == [{"a": 1}]
-    assert exec_result.all() == method_result.all()
-    assert exec_result.column_names == method_result.column_names
-    assert exec_result.rows_affected == method_result.rows_affected
-
-
-_SYNC_CACHE_HIT_MAPPED_ERRORS = [
+_CACHE_HIT_MAPPED_ERRORS = [
     pytest.param(
         lambda: NativeIntegrityError("UNIQUE constraint failed: t.id"),
         UniqueViolationError,
@@ -2833,247 +2563,71 @@ _SYNC_CACHE_HIT_MAPPED_ERRORS = [
 ]
 
 
-@pytest.mark.parametrize(
-    ("adapter_cls", "with_client", "fetch_call", "dml_call"),
-    _REGISTERED_CACHE_HIT_SYNC_ADAPTERS,
-)
-@pytest.mark.parametrize(
-    ("exc_factory", "mapped"),
-    [
-        pytest.param(lambda: NativeIntegrityError("UNIQUE constraint failed: t.id"), True, id="integrity"),
-        pytest.param(lambda: ProgrammingError("syntax error"), True, id="programming"),
-        pytest.param(lambda: NativeOperationalError("database is locked"), True, id="operational"),
-        pytest.param(lambda: InterfaceError("closed"), True, id="interface"),
-        pytest.param(lambda: QueryCancelledError("stopped"), True, id="cancelled"),
-        pytest.param(lambda: ValueError("boom"), False, id="unmapped"),
-    ],
-)
-def test_sync_cache_hit_errors_match_method_path(
-    adapter_cls: type[BaseSyncDriver],
-    with_client: bool,
-    fetch_call: str,
-    dml_call: str,
-    exc_factory: Any,
-    mapped: bool,
-) -> None:
-    """Errors raised on the cache-hit executor match the method path class and preserve __cause__."""
-    _ = (fetch_call, dml_call)
-    exec_native = _SingleCallSyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
-    method_native = _SingleCallSyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
-    exec_adapter = adapter_cls(exec_native)
-    method_adapter = adapter_cls(method_native)
-    method_adapter.set_cached_statement_executor(None)
-
-    exec_adapter.execute("SELECT 1 AS a")
-    method_adapter.execute("SELECT 1 AS a")
-
-    exec_error = exc_factory()
-    method_error = exc_factory()
-    exec_native.fail_with = exec_error
-    method_native.fail_with = method_error
-
-    with pytest.raises(Exception) as exec_info:
-        exec_adapter.execute("SELECT 1 AS a")
-    with pytest.raises(Exception) as method_info:
-        method_adapter.execute("SELECT 1 AS a")
-
-    assert type(exec_info.value) is type(method_info.value)
-    if mapped:
-        assert exec_info.value.__cause__ is exec_error
-    else:
-        assert exec_info.value is exec_error
-
-
-@pytest.mark.parametrize(("exc_factory", "expected_cls"), _SYNC_CACHE_HIT_MAPPED_ERRORS)
-def test_sync_cache_hit_error_classes_on_base_adapter(
-    exc_factory: Any,
-    expected_cls: type[Exception],
-) -> None:
-    """BaseSyncDriver cache-hit executor maps native errors to expected SQLSpec exception classes."""
-    native = _SingleCallSyncNative(rows=[{"a": 1}], columns=["a"])
-    adapter = _SampleSyncAdapter(native)
-
-    adapter.execute("SELECT 1 AS a")
-    native_error = exc_factory()
-    native.fail_with = native_error
-
-    with pytest.raises(expected_cls) as exc_info:
-        adapter.execute("SELECT 1 AS a")
-    assert exc_info.value.__cause__ is native_error
-
-
-def test_sync_cache_hit_with_active_observability_uses_observed_path() -> None:
-    """Active statement observers route cached statements through the observed cursor path."""
-    events: list[Any] = []
-    native = _SingleCallSyncNative(rows=[{"a": 1}], columns=["a"])
-    adapter = _SampleSyncAdapter(
-        native,
-        observability=ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,))),
-    )
-
-    adapter.execute("SELECT 1 AS a")
-    native.calls.clear()
-    adapter.execute("SELECT 1 AS a")
-
-    call_names = [entry[0] for entry in native.calls]
-    assert "cursor" in call_names
-    assert "execute_with_description" not in call_names
-    assert len(events) == 2
-
-
-@pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
-def test_sync_cache_hit_on_real_embedded_engines(engine: str) -> None:
-    """Real SQLite and DuckDB sync drivers execute cached DML, SELECT, duplicate-key, and closed-client paths."""
-    native: Any
-    exec_adapter: BaseSyncDriver
-    method_adapter: BaseSyncDriver
-    if engine == "sqlite":
-        native = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-        exec_adapter = SQLiteSyncDriver(native)
-        method_adapter = SQLiteSyncDriver(native)
-    else:
-        native = SyncDuckDBDriver(DuckDBConfig(path=":memory:"))
-        exec_adapter = DuckDBSyncDriver(native)
-        method_adapter = DuckDBSyncDriver(native)
-    method_adapter.set_cached_statement_executor(None)
-
-    try:
-        exec_adapter.execute("CREATE TABLE cache_hit_items (id INTEGER PRIMARY KEY, name TEXT)")
-
-        first_insert = exec_adapter.execute("INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (1, "alpha"))
-        assert first_insert.rows_affected == 1
-
-        second_insert = exec_adapter.execute("INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (2, "beta"))
-        assert second_insert.rows_affected == 1
-        if engine == "sqlite":
-            assert second_insert.last_inserted_id == 2
-            method_first = method_adapter.execute("INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (3, "gamma"))
-            method_second = method_adapter.execute("INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (4, "delta"))
-            assert method_first.last_inserted_id == 3
-            assert method_second.last_inserted_id == 4
-
-        first_select = exec_adapter.execute("SELECT id, name FROM cache_hit_items ORDER BY id")
-        second_select = exec_adapter.execute("SELECT id, name FROM cache_hit_items ORDER BY id")
-        expected_rows = (
-            [
-                {"id": 1, "name": "alpha"},
-                {"id": 2, "name": "beta"},
-                {"id": 3, "name": "gamma"},
-                {"id": 4, "name": "delta"},
-            ]
-            if engine == "sqlite"
-            else [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
-        )
-        assert first_select.all() == expected_rows
-        assert second_select.all() == expected_rows
-
-        with pytest.raises(UniqueViolationError) as dup_info:
-            exec_adapter.execute("INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (1, "dup"))
-        assert type(dup_info.value.__cause__) is NativeIntegrityError
-
-        method_adapter.execute("SELECT id, name FROM cache_hit_items ORDER BY id")
-    finally:
-        native.close()
-
-    with pytest.raises(Exception) as exec_closed:
-        exec_adapter.execute("SELECT id, name FROM cache_hit_items ORDER BY id")
-    with pytest.raises(Exception) as method_closed:
-        method_adapter.execute("SELECT id, name FROM cache_hit_items ORDER BY id")
-
-    assert type(exec_closed.value.__cause__) is InterfaceError
-    assert type(exec_closed.value) is type(method_closed.value)
-
-
-def test_sync_base_execute_dml_runs_one_cursor_statement() -> None:
-    """SyncDatabaseDriver.execute_dml executes once on a cursor, normalizes empty params, and closes the cursor."""
-    native = _RecordingSyncNativeDriver()
-    result = native.execute_dml("UPDATE t SET a = 2")
-    assert result == (1, None)
-    assert native.calls == [("execute", "UPDATE t SET a = 2", ())]
-
-    class _CapturingCursorNative(_RecordingSyncNativeDriver):
-        def __init__(self) -> None:
-            super().__init__()
-            self.last_cursor: RecordingSyncCursor | None = None
-
-        def cursor(self, *, lazy_begin: bool = False) -> RecordingSyncCursor:
-            self.last_cursor = super().cursor(lazy_begin=lazy_begin)
-            return self.last_cursor
-
-    capturing = _CapturingCursorNative()
-    assert capturing.execute_dml("UPDATE t SET a = 2") == (1, None)
-    assert capturing.last_cursor is not None
-    assert capturing.last_cursor.closed is True
-
-
-_CACHE_HIT_ASYNC_ADAPTERS = [
-    pytest.param(SQLiteAsyncDriver, True, True, True, "fetch_rows", "client_execute_dml", id="sqlite"),
-    pytest.param(DuckDBAsyncDriver, True, True, True, "fetch_rows", "client_execute_dml", id="duckdb"),
-    pytest.param(PostgresAsyncDriver, True, True, False, "execute_with_description", "execute_dml", id="postgres"),
-    pytest.param(MySQLAsyncDriver, True, True, False, "execute_with_description", "execute_dml", id="mysql"),
-    pytest.param(MSSQLAsyncDriver, True, True, False, "execute_with_description", "execute_dml", id="mssql"),
-    pytest.param(OracleAsyncDriver, False, False, False, "", "", id="oracle"),
-    pytest.param(SpannerAsyncDriver, False, True, False, "", "", id="spanner"),
-    pytest.param(BigQueryAsyncDriver, False, True, False, "", "", id="bigquery"),
-]
-
-_REGISTERED_CACHE_HIT_ASYNC_ADAPTERS = [
-    pytest.param(SQLiteAsyncDriver, True, "fetch_rows", "client_execute_dml", id="sqlite"),
-    pytest.param(DuckDBAsyncDriver, True, "fetch_rows", "client_execute_dml", id="duckdb"),
-    pytest.param(PostgresAsyncDriver, False, "execute_with_description", "execute_dml", id="postgres"),
-    pytest.param(MySQLAsyncDriver, False, "execute_with_description", "execute_dml", id="mysql"),
-    pytest.param(MSSQLAsyncDriver, False, "execute_with_description", "execute_dml", id="mssql"),
-]
-
-
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
-    ("adapter_cls", "base_hooks_unchanged", "registered", "with_client", "fetch_call", "dml_call"),
-    _CACHE_HIT_ASYNC_ADAPTERS,
+    ("adapter_classes", "base_hooks_unchanged", "registered", "with_client", "fetch_call", "dml_call"),
+    _CACHE_HIT_ADAPTERS,
 )
-async def test_async_cache_hit_executor_registration_follows_hook_overrides(
-    adapter_cls: type[BaseAsyncDriver],
+async def test_cache_hit_executor_registration_follows_hook_overrides(
+    mode: Literal["sync", "async"],
+    adapter_classes: dict[Literal["sync", "async"], type[Any]],
     base_hooks_unchanged: bool,
     registered: bool,
     with_client: bool,
     fetch_call: str,
     dml_call: str,
 ) -> None:
-    """Async cache-hit executor accepts BaseAsyncDriver owner only when base hooks match and awaits one call."""
+    """Cache-hit executor accepts base driver owner only when base hooks match and runs one call."""
     _ = dml_call
-    native = _SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
-    adapter = adapter_cls(native)
+    native = _SINGLE_CALL_NATIVE_BY_MODE[mode](rows=[{"a": 1}], columns=["a"], with_client=with_client)
+    adapter = adapter_classes[mode](native)
     if registered:
-        await adapter.execute("SELECT 1 AS a")
+        await settle(mode, adapter.execute("SELECT 1 AS a"))
         native.calls.clear()
-        native.awaited = 0
-        cached_res = await adapter.execute("SELECT 1 AS a")
+        if mode == "async":
+            native.awaited = 0
+        cached_res = await settle(mode, adapter.execute("SELECT 1 AS a"))
         assert cached_res.all() == [{"a": 1}]
         if fetch_call:
             assert len(native.calls) == 1
             assert native.calls[0][0] == fetch_call
-            assert native.awaited == 1
+            if mode == "async":
+                assert native.awaited == 1
 
     probe_calls = 0
 
-    async def _probe_fetch(sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    def _sync_probe_fetch(sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         nonlocal probe_calls
         _ = (sql, params)
         probe_calls += 1
         return [(99,)], ("a",)
 
-    async def _probe_dml(sql: str, params: Any = ()) -> tuple[int, int | None]:
+    def _sync_probe_dml(sql: str, params: Any = ()) -> tuple[int, int | None]:
         _ = (sql, params)
         return 1, None
 
+    async def _async_probe_fetch(sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        nonlocal probe_calls
+        _ = (sql, params)
+        probe_calls += 1
+        return [(99,)], ("a",)
+
+    async def _async_probe_dml(sql: str, params: Any = ()) -> tuple[int, int | None]:
+        _ = (sql, params)
+        return 1, None
+
+    probe_fetch: Any = _sync_probe_fetch if mode == "sync" else _async_probe_fetch
+    probe_dml: Any = _sync_probe_dml if mode == "sync" else _async_probe_dml
+    base_driver_cls = _BASE_DRIVER_BY_MODE[mode]
     accepted = adapter.set_cached_statement_executor(
-        BaseAsyncDriver._run_cached_statement,
-        state=(_probe_fetch, _probe_dml, adapter._map_exception),
-        owner=BaseAsyncDriver,
+        base_driver_cls._run_cached_statement,
+        state=(probe_fetch, probe_dml, adapter._map_exception),
+        owner=base_driver_cls,
     )
     assert accepted is base_hooks_unchanged
     if registered:
-        after_probe = await adapter.execute("SELECT 1 AS a")
+        after_probe = await settle(mode, adapter.execute("SELECT 1 AS a"))
         if base_hooks_unchanged:
             assert probe_calls == 1
             assert after_probe.all() == [{"a": 99}]
@@ -3083,9 +2637,10 @@ async def test_async_cache_hit_executor_registration_follows_hook_overrides(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
-    ("adapter_cls", "with_client", "fetch_call", "dml_call"),
-    _REGISTERED_CACHE_HIT_ASYNC_ADAPTERS,
+    ("adapter_classes", "with_client", "fetch_call", "dml_call"),
+    _REGISTERED_CACHE_HIT_ADAPTERS,
 )
 @pytest.mark.parametrize(
     ("sql", "kind"),
@@ -3094,22 +2649,24 @@ async def test_async_cache_hit_executor_registration_follows_hook_overrides(
         pytest.param("UPDATE t SET a = 2", "dml", id="update"),
     ],
 )
-async def test_async_cache_hit_awaits_one_driver_awaitable(
-    adapter_cls: type[BaseAsyncDriver],
+async def test_cache_hit_makes_one_driver_call(
+    mode: Literal["sync", "async"],
+    adapter_classes: dict[Literal["sync", "async"], type[Any]],
     with_client: bool,
     fetch_call: str,
     dml_call: str,
     sql: str,
     kind: str,
 ) -> None:
-    """A cached async statement awaits exactly one single-call driver awaitable with no cursor opened."""
-    native = _SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
-    adapter = adapter_cls(native)
+    """A cached statement makes exactly one single-call driver invocation with no cursor opened."""
+    native = _SINGLE_CALL_NATIVE_BY_MODE[mode](rows=[{"a": 1}], columns=["a"], with_client=with_client)
+    adapter = adapter_classes[mode](native)
 
-    await adapter.execute(sql)
+    await settle(mode, adapter.execute(sql))
     native.calls.clear()
-    native.awaited = 0
-    await adapter.execute(sql)
+    if mode == "async":
+        native.awaited = 0
+    await settle(mode, adapter.execute(sql))
 
     expected_call = fetch_call if kind == "fetch" else dml_call
     cached = adapter._stmt_cache.get(sql)
@@ -3117,27 +2674,30 @@ async def test_async_cache_hit_awaits_one_driver_awaitable(
     assert len(native.calls) == 1
     assert native.calls[0][0] == expected_call
     assert native.calls[0][1] == cached.compiled_sql
-    assert native.awaited == 1
+    if mode == "async":
+        assert native.awaited == 1
     assert all(entry[0] != "cursor" for entry in native.calls)
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
-    ("adapter_cls", "with_client", "fetch_call", "dml_call"),
-    _REGISTERED_CACHE_HIT_ASYNC_ADAPTERS,
+    ("adapter_classes", "with_client", "fetch_call", "dml_call"),
+    _REGISTERED_CACHE_HIT_ADAPTERS,
 )
-async def test_async_cache_miss_runs_through_cursor(
-    adapter_cls: type[BaseAsyncDriver],
+async def test_cache_miss_runs_through_cursor(
+    mode: Literal["sync", "async"],
+    adapter_classes: dict[Literal["sync", "async"], type[Any]],
     with_client: bool,
     fetch_call: str,
     dml_call: str,
 ) -> None:
-    """The first async execution of a statement misses the cache and runs through a native cursor."""
+    """The first execution of a statement misses the cache and runs through a native cursor."""
     _ = (fetch_call, dml_call)
-    native = _SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
-    adapter = adapter_cls(native)
+    native = _SINGLE_CALL_NATIVE_BY_MODE[mode](rows=[{"a": 1}], columns=["a"], with_client=with_client)
+    adapter = adapter_classes[mode](native)
 
-    result = await adapter.execute("SELECT 1 AS a")
+    result = await settle(mode, adapter.execute("SELECT 1 AS a"))
 
     call_names = [entry[0] for entry in native.calls]
     assert "cursor" in call_names
@@ -3146,9 +2706,10 @@ async def test_async_cache_miss_runs_through_cursor(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
-    ("adapter_cls", "with_client", "fetch_call", "dml_call"),
-    _REGISTERED_CACHE_HIT_ASYNC_ADAPTERS,
+    ("adapter_classes", "with_client", "fetch_call", "dml_call"),
+    _REGISTERED_CACHE_HIT_ADAPTERS,
 )
 @pytest.mark.parametrize(
     ("case_name", "sql", "rows", "columns", "rowcount", "lastrowid"),
@@ -3160,8 +2721,9 @@ async def test_async_cache_miss_runs_through_cursor(
         pytest.param("update_no_match", "UPDATE t SET a = 2", [], [], 0, 7, id="update-no-match"),
     ],
 )
-async def test_async_cache_hit_result_matches_method_path(
-    adapter_cls: type[BaseAsyncDriver],
+async def test_cache_hit_result_matches_method_path(
+    mode: Literal["sync", "async"],
+    adapter_classes: dict[Literal["sync", "async"], type[Any]],
     with_client: bool,
     fetch_call: str,
     dml_call: str,
@@ -3172,16 +2734,18 @@ async def test_async_cache_hit_result_matches_method_path(
     rowcount: int,
     lastrowid: int | None,
 ) -> None:
-    """Async cached execution results match the method path across SELECT and DML shapes."""
+    """Cached execution results match the method path across SELECT and DML shapes."""
     _ = (fetch_call, dml_call)
-    exec_native = _SingleCallAsyncNative(
+    native_cls = _SINGLE_CALL_NATIVE_BY_MODE[mode]
+    adapter_cls = adapter_classes[mode]
+    exec_native = native_cls(
         rows=rows,
         columns=columns,
         rowcount=rowcount,
         lastrowid=lastrowid,
         with_client=with_client,
     )
-    method_native = _SingleCallAsyncNative(
+    method_native = native_cls(
         rows=rows,
         columns=columns,
         rowcount=rowcount,
@@ -3192,10 +2756,10 @@ async def test_async_cache_hit_result_matches_method_path(
     method_adapter = adapter_cls(method_native)
     method_adapter.set_cached_statement_executor(None)
 
-    await exec_adapter.execute(sql)
-    await method_adapter.execute(sql)
-    exec_result = await exec_adapter.execute(sql)
-    method_result = await method_adapter.execute(sql)
+    await settle(mode, exec_adapter.execute(sql))
+    await settle(mode, method_adapter.execute(sql))
+    exec_result = await settle(mode, exec_adapter.execute(sql))
+    method_result = await settle(mode, method_adapter.execute(sql))
 
     assert exec_result.all() == method_result.all()
     assert exec_result.column_names == method_result.column_names
@@ -3219,38 +2783,49 @@ async def test_async_cache_hit_result_matches_method_path(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
-    ("adapter_cls", "with_client", "fetch_call"),
+    ("adapter_classes", "with_client", "fetch_call"),
     [
-        pytest.param(SQLiteAsyncDriver, True, "fetch_rows", id="sqlite"),
-        pytest.param(DuckDBAsyncDriver, True, "fetch_rows", id="duckdb"),
-        pytest.param(PostgresAsyncDriver, False, "execute_with_description", id="postgres"),
+        pytest.param({"sync": SQLiteSyncDriver, "async": SQLiteAsyncDriver}, True, "fetch_rows", id="sqlite"),
+        pytest.param({"sync": DuckDBSyncDriver, "async": DuckDBAsyncDriver}, True, "fetch_rows", id="duckdb"),
+        pytest.param(
+            {"sync": PostgresSyncDriver, "async": PostgresAsyncDriver},
+            False,
+            "execute_with_description",
+            id="postgres",
+        ),
     ],
 )
-async def test_async_cache_hit_returning_clause_builds_row_result(
-    adapter_cls: type[BaseAsyncDriver],
+async def test_cache_hit_returning_clause_builds_row_result(
+    mode: Literal["sync", "async"],
+    adapter_classes: dict[Literal["sync", "async"], type[Any]],
     with_client: bool,
     fetch_call: str,
 ) -> None:
-    """Async INSERT ... RETURNING routes through the fetch callable and matches the method path."""
+    """INSERT ... RETURNING routes through the fetch callable and matches the method path."""
     sql = "INSERT INTO t (a) VALUES (1) RETURNING a"
-    exec_native = _SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
-    method_native = _SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
+    native_cls = _SINGLE_CALL_NATIVE_BY_MODE[mode]
+    adapter_cls = adapter_classes[mode]
+    exec_native = native_cls(rows=[{"a": 1}], columns=["a"], with_client=with_client)
+    method_native = native_cls(rows=[{"a": 1}], columns=["a"], with_client=with_client)
     exec_adapter = adapter_cls(exec_native)
     method_adapter = adapter_cls(method_native)
     method_adapter.set_cached_statement_executor(None)
 
-    await exec_adapter.execute(sql)
-    await method_adapter.execute(sql)
+    await settle(mode, exec_adapter.execute(sql))
+    await settle(mode, method_adapter.execute(sql))
     exec_native.calls.clear()
-    exec_native.awaited = 0
+    if mode == "async":
+        exec_native.awaited = 0
 
-    exec_result = await exec_adapter.execute(sql)
-    method_result = await method_adapter.execute(sql)
+    exec_result = await settle(mode, exec_adapter.execute(sql))
+    method_result = await settle(mode, method_adapter.execute(sql))
 
     assert len(exec_native.calls) == 1
     assert exec_native.calls[0][0] == fetch_call
-    assert exec_native.awaited == 1
+    if mode == "async":
+        assert exec_native.awaited == 1
     assert exec_result.all() == [{"a": 1}]
     assert exec_result.all() == method_result.all()
     assert exec_result.column_names == method_result.column_names
@@ -3258,9 +2833,10 @@ async def test_async_cache_hit_returning_clause_builds_row_result(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
-    ("adapter_cls", "with_client", "fetch_call", "dml_call"),
-    _REGISTERED_CACHE_HIT_ASYNC_ADAPTERS,
+    ("adapter_classes", "with_client", "fetch_call", "dml_call"),
+    _REGISTERED_CACHE_HIT_ADAPTERS,
 )
 @pytest.mark.parametrize(
     ("exc_factory", "mapped"),
@@ -3273,24 +2849,27 @@ async def test_async_cache_hit_returning_clause_builds_row_result(
         pytest.param(lambda: ValueError("boom"), False, id="unmapped"),
     ],
 )
-async def test_async_cache_hit_errors_match_method_path(
-    adapter_cls: type[BaseAsyncDriver],
+async def test_cache_hit_errors_match_method_path(
+    mode: Literal["sync", "async"],
+    adapter_classes: dict[Literal["sync", "async"], type[Any]],
     with_client: bool,
     fetch_call: str,
     dml_call: str,
     exc_factory: Any,
     mapped: bool,
 ) -> None:
-    """Async errors raised on the cache-hit executor match the method path class and preserve __cause__."""
+    """Errors raised on the cache-hit executor match the method path class and preserve __cause__."""
     _ = (fetch_call, dml_call)
-    exec_native = _SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
-    method_native = _SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"], with_client=with_client)
+    native_cls = _SINGLE_CALL_NATIVE_BY_MODE[mode]
+    adapter_cls = adapter_classes[mode]
+    exec_native = native_cls(rows=[{"a": 1}], columns=["a"], with_client=with_client)
+    method_native = native_cls(rows=[{"a": 1}], columns=["a"], with_client=with_client)
     exec_adapter = adapter_cls(exec_native)
     method_adapter = adapter_cls(method_native)
     method_adapter.set_cached_statement_executor(None)
 
-    await exec_adapter.execute("SELECT 1 AS a")
-    await method_adapter.execute("SELECT 1 AS a")
+    await settle(mode, exec_adapter.execute("SELECT 1 AS a"))
+    await settle(mode, method_adapter.execute("SELECT 1 AS a"))
 
     exec_error = exc_factory()
     method_error = exc_factory()
@@ -3298,9 +2877,9 @@ async def test_async_cache_hit_errors_match_method_path(
     method_native.fail_with = method_error
 
     with pytest.raises(Exception) as exec_info:
-        await exec_adapter.execute("SELECT 1 AS a")
+        await settle(mode, exec_adapter.execute("SELECT 1 AS a"))
     with pytest.raises(Exception) as method_info:
-        await method_adapter.execute("SELECT 1 AS a")
+        await settle(mode, method_adapter.execute("SELECT 1 AS a"))
 
     assert type(exec_info.value) is type(method_info.value)
     if mapped:
@@ -3310,37 +2889,40 @@ async def test_async_cache_hit_errors_match_method_path(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(("exc_factory", "expected_cls"), _SYNC_CACHE_HIT_MAPPED_ERRORS)
-async def test_async_cache_hit_error_classes_on_base_adapter(
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(("exc_factory", "expected_cls"), _CACHE_HIT_MAPPED_ERRORS)
+async def test_cache_hit_error_classes_on_base_adapter(
+    mode: Literal["sync", "async"],
     exc_factory: Any,
     expected_cls: type[Exception],
 ) -> None:
-    """BaseAsyncDriver cache-hit executor maps native errors to expected SQLSpec exception classes."""
-    native = _SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"])
-    adapter = _SampleAsyncAdapter(native)
+    """BaseSyncDriver and BaseAsyncDriver cache-hit executors map native errors to expected SQLSpec exception classes."""
+    native = _SINGLE_CALL_NATIVE_BY_MODE[mode](rows=[{"a": 1}], columns=["a"])
+    adapter = _SAMPLE_ADAPTER_BY_MODE[mode](native)
 
-    await adapter.execute("SELECT 1 AS a")
+    await settle(mode, adapter.execute("SELECT 1 AS a"))
     native_error = exc_factory()
     native.fail_with = native_error
 
     with pytest.raises(expected_cls) as exc_info:
-        await adapter.execute("SELECT 1 AS a")
+        await settle(mode, adapter.execute("SELECT 1 AS a"))
     assert exc_info.value.__cause__ is native_error
 
 
 @pytest.mark.anyio
-async def test_async_cache_hit_with_active_observability_uses_observed_path() -> None:
-    """Active statement observers route async cached statements through the observed cursor path."""
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_cache_hit_with_active_observability_uses_observed_path(mode: Literal["sync", "async"]) -> None:
+    """Active statement observers route cached statements through the observed cursor path."""
     events: list[Any] = []
-    native = _SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"])
-    adapter = _SampleAsyncAdapter(
+    native = _SINGLE_CALL_NATIVE_BY_MODE[mode](rows=[{"a": 1}], columns=["a"])
+    adapter = _SAMPLE_ADAPTER_BY_MODE[mode](
         native,
         observability=ObservabilityRuntime(ObservabilityConfig(statement_observers=(events.append,))),
     )
 
-    await adapter.execute("SELECT 1 AS a")
+    await settle(mode, adapter.execute("SELECT 1 AS a"))
     native.calls.clear()
-    await adapter.execute("SELECT 1 AS a")
+    await settle(mode, adapter.execute("SELECT 1 AS a"))
 
     call_names = [entry[0] for entry in native.calls]
     assert "cursor" in call_names
@@ -3349,43 +2931,45 @@ async def test_async_cache_hit_with_active_observability_uses_observed_path() ->
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
-async def test_async_cache_hit_on_real_embedded_engines(engine: str) -> None:
-    """Real SQLite and DuckDB async drivers execute cached DML, SELECT, duplicate-key, and closed-client paths."""
-    native: Any
-    exec_adapter: BaseAsyncDriver
-    method_adapter: BaseAsyncDriver
-    if engine == "sqlite":
-        native = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-        exec_adapter = SQLiteAsyncDriver(native)
-        method_adapter = SQLiteAsyncDriver(native)
-    else:
-        native = AsyncDuckDBDriver(DuckDBConfig(path=":memory:"))
-        exec_adapter = DuckDBAsyncDriver(native)
-        method_adapter = DuckDBAsyncDriver(native)
+async def test_cache_hit_on_real_embedded_engines(mode: Literal["sync", "async"], engine: str) -> None:
+    """Real SQLite and DuckDB drivers execute cached DML, SELECT, duplicate-key, and closed-client paths."""
+    native_cls, cfg, adapter_cls = _EMBEDDED_NATIVE_DRIVERS[(mode, engine)]
+    native = native_cls(cfg)
+    exec_adapter = adapter_cls(native)
+    method_adapter = adapter_cls(native)
     method_adapter.set_cached_statement_executor(None)
 
     try:
-        await exec_adapter.execute("CREATE TABLE cache_hit_items (id INTEGER PRIMARY KEY, name TEXT)")
+        await settle(mode, exec_adapter.execute("CREATE TABLE cache_hit_items (id INTEGER PRIMARY KEY, name TEXT)"))
 
-        first_insert = await exec_adapter.execute("INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (1, "alpha"))
+        first_insert = await settle(
+            mode,
+            exec_adapter.execute("INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (1, "alpha")),
+        )
         assert first_insert.rows_affected == 1
 
-        second_insert = await exec_adapter.execute("INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (2, "beta"))
+        second_insert = await settle(
+            mode,
+            exec_adapter.execute("INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (2, "beta")),
+        )
         assert second_insert.rows_affected == 1
         if engine == "sqlite":
             assert second_insert.last_inserted_id == 2
-            method_first = await method_adapter.execute(
-                "INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (3, "gamma")
+            method_first = await settle(
+                mode,
+                method_adapter.execute("INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (3, "gamma")),
             )
-            method_second = await method_adapter.execute(
-                "INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (4, "delta")
+            method_second = await settle(
+                mode,
+                method_adapter.execute("INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (4, "delta")),
             )
             assert method_first.last_inserted_id == 3
             assert method_second.last_inserted_id == 4
 
-        first_select = await exec_adapter.execute("SELECT id, name FROM cache_hit_items ORDER BY id")
-        second_select = await exec_adapter.execute("SELECT id, name FROM cache_hit_items ORDER BY id")
+        first_select = await settle(mode, exec_adapter.execute("SELECT id, name FROM cache_hit_items ORDER BY id"))
+        second_select = await settle(mode, exec_adapter.execute("SELECT id, name FROM cache_hit_items ORDER BY id"))
         expected_rows = (
             [
                 {"id": 1, "name": "alpha"},
@@ -3400,41 +2984,43 @@ async def test_async_cache_hit_on_real_embedded_engines(engine: str) -> None:
         assert second_select.all() == expected_rows
 
         with pytest.raises(UniqueViolationError) as dup_info:
-            await exec_adapter.execute("INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (1, "dup"))
+            await settle(mode, exec_adapter.execute("INSERT INTO cache_hit_items (id, name) VALUES (?, ?)", (1, "dup")))
         assert type(dup_info.value.__cause__) is NativeIntegrityError
 
-        await method_adapter.execute("SELECT id, name FROM cache_hit_items ORDER BY id")
+        await settle(mode, method_adapter.execute("SELECT id, name FROM cache_hit_items ORDER BY id"))
     finally:
-        await native.close()
+        await settle(mode, native.close())
 
     with pytest.raises(Exception) as exec_closed:
-        await exec_adapter.execute("SELECT id, name FROM cache_hit_items ORDER BY id")
+        await settle(mode, exec_adapter.execute("SELECT id, name FROM cache_hit_items ORDER BY id"))
     with pytest.raises(Exception) as method_closed:
-        await method_adapter.execute("SELECT id, name FROM cache_hit_items ORDER BY id")
+        await settle(mode, method_adapter.execute("SELECT id, name FROM cache_hit_items ORDER BY id"))
 
     assert type(exec_closed.value.__cause__) is InterfaceError
     assert type(exec_closed.value) is type(method_closed.value)
 
 
 @pytest.mark.anyio
-async def test_async_base_execute_dml_awaits_one_cursor_statement() -> None:
-    """AsyncDatabaseDriver.execute_dml executes once on a cursor, normalizes empty params, and closes the cursor."""
-    native = _RecordingAsyncNativeDriver()
-    result = await native.execute_dml("UPDATE t SET a = 2")
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_base_execute_dml_runs_one_cursor_statement(mode: Literal["sync", "async"]) -> None:
+    """Sync and async DatabaseDriver.execute_dml execute once on a cursor, normalize empty params, and close the cursor."""
+    recording_cls = _RECORDING_NATIVE_BY_MODE[mode]
+    native = recording_cls()
+    result = await settle(mode, native.execute_dml("UPDATE t SET a = 2"))
     assert result == (1, None)
     assert native.calls == [("execute", "UPDATE t SET a = 2", ())]
 
-    class _CapturingCursorNative(_RecordingAsyncNativeDriver):
+    class _CapturingCursorNative(recording_cls):
         def __init__(self) -> None:
             super().__init__()
-            self.last_cursor: RecordingAsyncCursor | None = None
+            self.last_cursor: RecordingSyncCursor | RecordingAsyncCursor | None = None
 
-        def cursor(self, *, lazy_begin: bool = False) -> RecordingAsyncCursor:
+        def cursor(self, *, lazy_begin: bool = False) -> RecordingSyncCursor | RecordingAsyncCursor:
             self.last_cursor = super().cursor(lazy_begin=lazy_begin)
             return self.last_cursor
 
     capturing = _CapturingCursorNative()
-    assert await capturing.execute_dml("UPDATE t SET a = 2") == (1, None)
+    assert await settle(mode, capturing.execute_dml("UPDATE t SET a = 2")) == (1, None)
     assert capturing.last_cursor is not None
     assert capturing.last_cursor.closed is True
 
@@ -3513,25 +3099,29 @@ _WATCHED_CACHE_HIT_HOOKS = (
 )
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("hook_name", _WATCHED_CACHE_HIT_HOOKS)
 @pytest.mark.parametrize(
-    ("adapter_cls", "with_client"),
+    ("adapter_classes", "with_client"),
     [
-        pytest.param(PostgresSyncDriver, False, id="postgres"),
-        pytest.param(MySQLSyncDriver, False, id="mysql"),
-        pytest.param(MSSQLSyncDriver, False, id="mssql"),
-        pytest.param(SQLiteSyncDriver, True, id="sqlite"),
-        pytest.param(DuckDBSyncDriver, True, id="duckdb"),
-        pytest.param(BigQuerySyncDriver, False, id="bigquery"),
-        pytest.param(SpannerSyncDriver, False, id="spanner"),
+        pytest.param({"sync": PostgresSyncDriver, "async": PostgresAsyncDriver}, False, id="postgres"),
+        pytest.param({"sync": MySQLSyncDriver, "async": MySQLAsyncDriver}, False, id="mysql"),
+        pytest.param({"sync": MSSQLSyncDriver, "async": MSSQLAsyncDriver}, False, id="mssql"),
+        pytest.param({"sync": SQLiteSyncDriver, "async": SQLiteAsyncDriver}, True, id="sqlite"),
+        pytest.param({"sync": DuckDBSyncDriver, "async": DuckDBAsyncDriver}, True, id="duckdb"),
+        pytest.param({"sync": BigQuerySyncDriver, "async": BigQueryAsyncDriver}, False, id="bigquery"),
+        pytest.param({"sync": SpannerSyncDriver, "async": SpannerAsyncDriver}, False, id="spanner"),
     ],
 )
-def test_sync_subclass_overriding_watched_hook_declines_executor(
-    adapter_cls: type[BaseSyncDriver],
+async def test_subclass_overriding_watched_hook_declines_executor(
+    mode: Literal["sync", "async"],
+    adapter_classes: dict[Literal["sync", "async"], type[Any]],
     with_client: bool,
     hook_name: str,
 ) -> None:
-    """A sync adapter subclass overriding any watched cache-hit hook invokes it once on a cached execute."""
+    """An adapter subclass overriding any watched cache-hit hook invokes it once on a cached execute."""
+    adapter_cls = adapter_classes[mode]
     override_calls = 0
 
     def _override(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -3540,93 +3130,46 @@ def test_sync_subclass_overriding_watched_hook_declines_executor(
         return getattr(adapter_cls, hook_name)(self, *args, **kwargs)
 
     sub_cls = type(f"Sub_{adapter_cls.__name__}_{hook_name}", (adapter_cls,), {hook_name: _override})
-    adapter = sub_cls(_SingleCallSyncNative(rows=[{"a": 1}], columns=["a"], rowcount=1, with_client=with_client))
+    adapter = sub_cls(
+        _SINGLE_CALL_NATIVE_BY_MODE[mode](rows=[{"a": 1}], columns=["a"], rowcount=1, with_client=with_client)
+    )
     sql = (
         "INSERT INTO items (a) VALUES (1)"
         if hook_name in {"resolve_rowcount", "resolve_last_inserted_id"}
         else "SELECT 1 AS a"
     )
-    adapter.execute(sql)
+    await settle(mode, adapter.execute(sql))
     override_calls = 0
-    adapter.execute(sql)
+    await settle(mode, adapter.execute(sql))
     assert override_calls == 1
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("hook_name", _WATCHED_CACHE_HIT_HOOKS)
-@pytest.mark.parametrize(
-    ("adapter_cls", "with_client"),
-    [
-        pytest.param(PostgresAsyncDriver, False, id="postgres"),
-        pytest.param(MySQLAsyncDriver, False, id="mysql"),
-        pytest.param(MSSQLAsyncDriver, False, id="mssql"),
-        pytest.param(SQLiteAsyncDriver, True, id="sqlite"),
-        pytest.param(DuckDBAsyncDriver, True, id="duckdb"),
-        pytest.param(BigQueryAsyncDriver, False, id="bigquery"),
-        pytest.param(SpannerAsyncDriver, False, id="spanner"),
-    ],
-)
-async def test_async_subclass_overriding_watched_hook_declines_executor(
-    adapter_cls: type[BaseAsyncDriver],
-    with_client: bool,
-    hook_name: str,
-) -> None:
-    """An async adapter subclass overriding any watched cache-hit hook invokes it once on a cached execute."""
-    override_calls = 0
-
-    def _override(self: Any, *args: Any, **kwargs: Any) -> Any:
-        nonlocal override_calls
-        override_calls += 1
-        return getattr(adapter_cls, hook_name)(self, *args, **kwargs)
-
-    sub_cls = type(f"Sub_{adapter_cls.__name__}_{hook_name}", (adapter_cls,), {hook_name: _override})
-    adapter = sub_cls(_SingleCallAsyncNative(rows=[{"a": 1}], columns=["a"], rowcount=1, with_client=with_client))
-    sql = (
-        "INSERT INTO items (a) VALUES (1)"
-        if hook_name in {"resolve_rowcount", "resolve_last_inserted_id"}
-        else "SELECT 1 AS a"
-    )
-    await adapter.execute(sql)
-    override_calls = 0
-    await adapter.execute(sql)
-    assert override_calls == 1
-
-
-def test_sync_subclass_resolve_last_inserted_id_controls_cached_insert() -> None:
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_subclass_resolve_last_inserted_id_controls_cached_insert(mode: Literal["sync", "async"]) -> None:
     """Overriding resolve_last_inserted_id declines the executor and applies custom IDs on cached INSERT."""
+    base_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": SQLiteSyncDriver,
+        "async": SQLiteAsyncDriver,
+    }
+    expected_id = f"custom-{mode}-id"
 
-    class _CustomLastIdSyncDriver(SQLiteSyncDriver):
+    class _CustomLastIdDriver(base_cls[mode]):
         def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
             _ = cursor
-            return "custom-sync-id"
+            return expected_id
 
-    native = _SingleCallSyncNative(rowcount=1, lastrowid=99, with_client=True)
-    driver = _CustomLastIdSyncDriver(native)
+    native = _SINGLE_CALL_NATIVE_BY_MODE[mode](rowcount=1, lastrowid=99, with_client=True)
+    driver = _CustomLastIdDriver(native)
     sql = "INSERT INTO items (name) VALUES (1)"
-    driver.execute(sql)
-    cached_res = driver.execute(sql)
+    await settle(mode, driver.execute(sql))
+    cached_res = await settle(mode, driver.execute(sql))
     assert cached_res.rows_affected == 1
-    assert cached_res.last_inserted_id == "custom-sync-id"
+    assert cached_res.last_inserted_id == expected_id
 
 
 @pytest.mark.anyio
-async def test_async_subclass_resolve_last_inserted_id_controls_cached_insert() -> None:
-    """Overriding resolve_last_inserted_id on async drivers controls cached INSERT last_inserted_id."""
-
-    class _CustomLastIdAsyncDriver(SQLiteAsyncDriver):
-        def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
-            _ = cursor
-            return "custom-async-id"
-
-    native = _SingleCallAsyncNative(rowcount=1, lastrowid=99, with_client=True)
-    driver = _CustomLastIdAsyncDriver(native)
-    sql = "INSERT INTO items (name) VALUES (1)"
-    await driver.execute(sql)
-    cached_res = await driver.execute(sql)
-    assert cached_res.rows_affected == 1
-    assert cached_res.last_inserted_id == "custom-async-id"
-
-
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("raw_rowcount", "raw_lastrowid", "expected_rc", "expected_id"),
     [
@@ -3640,7 +3183,8 @@ async def test_async_subclass_resolve_last_inserted_id_controls_cached_insert() 
         pytest.param(1, "rowid-1", 1, "rowid-1", id="str-lastrowid"),
     ],
 )
-def test_sync_cache_hit_normalizes_rowcount_and_lastrowid(
+async def test_cache_hit_normalizes_rowcount_and_lastrowid(
+    mode: Literal["sync", "async"],
     raw_rowcount: Any,
     raw_lastrowid: Any,
     expected_rc: int,
@@ -3648,51 +3192,21 @@ def test_sync_cache_hit_normalizes_rowcount_and_lastrowid(
 ) -> None:
     """Reject bool and invalid sentinels across resolve_rowcount, executor, and method cache-hit paths."""
     sql = "INSERT INTO t (a) VALUES (1)"
-    exec_native = _SingleCallSyncNative(rowcount=raw_rowcount, lastrowid=raw_lastrowid)
-    method_native = _SingleCallSyncNative(rowcount=raw_rowcount, lastrowid=raw_lastrowid)
-    exec_adapter = PostgresSyncDriver(exec_native)
-    method_adapter = PostgresSyncDriver(method_native)
+    native_cls = _SINGLE_CALL_NATIVE_BY_MODE[mode]
+    adapter_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": PostgresSyncDriver,
+        "async": PostgresAsyncDriver,
+    }
+    exec_native = native_cls(rowcount=raw_rowcount, lastrowid=raw_lastrowid)
+    method_native = native_cls(rowcount=raw_rowcount, lastrowid=raw_lastrowid)
+    exec_adapter = adapter_cls[mode](exec_native)
+    method_adapter = adapter_cls[mode](method_native)
     method_adapter.set_cached_statement_executor(None)
 
-    exec_adapter.execute(sql)
-    method_adapter.execute(sql)
-    exec_res = exec_adapter.execute(sql)
-    method_res = method_adapter.execute(sql)
-
-    assert exec_res.rows_affected == expected_rc
-    assert method_res.rows_affected == expected_rc
-    assert exec_res.last_inserted_id == expected_id
-    assert method_res.last_inserted_id == expected_id
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("raw_rowcount", "raw_lastrowid", "expected_rc", "expected_id"),
-    [
-        pytest.param(True, 7, 0, None, id="bool-rowcount"),
-        pytest.param(-1, 7, 0, None, id="negative-rowcount"),
-        pytest.param(1, True, 1, None, id="bool-lastrowid"),
-        pytest.param(1, "rowid-2", 1, "rowid-2", id="str-lastrowid"),
-    ],
-)
-async def test_async_cache_hit_normalizes_rowcount_and_lastrowid(
-    raw_rowcount: Any,
-    raw_lastrowid: Any,
-    expected_rc: int,
-    expected_id: int | str | None,
-) -> None:
-    """Reject bool and invalid sentinels on async executor and method cache-hit paths."""
-    sql = "INSERT INTO t (a) VALUES (1)"
-    exec_native = _SingleCallAsyncNative(rowcount=raw_rowcount, lastrowid=raw_lastrowid)
-    method_native = _SingleCallAsyncNative(rowcount=raw_rowcount, lastrowid=raw_lastrowid)
-    exec_adapter = PostgresAsyncDriver(exec_native)
-    method_adapter = PostgresAsyncDriver(method_native)
-    method_adapter.set_cached_statement_executor(None)
-
-    await exec_adapter.execute(sql)
-    await method_adapter.execute(sql)
-    exec_res = await exec_adapter.execute(sql)
-    method_res = await method_adapter.execute(sql)
+    await settle(mode, exec_adapter.execute(sql))
+    await settle(mode, method_adapter.execute(sql))
+    exec_res = await settle(mode, exec_adapter.execute(sql))
+    method_res = await settle(mode, method_adapter.execute(sql))
 
     assert exec_res.rows_affected == expected_rc
     assert method_res.rows_affected == expected_rc
@@ -3844,15 +3358,17 @@ def test_sqlspec_adapter_configs_reject_invalid_connector_retry_features(
         config_cls(base_url, share_pool=False, driver_features=bad_features)
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
-    "driver_cls",
+    "driver_classes",
     [
-        PostgresSyncDriver,
-        MySQLSyncDriver,
-        MSSQLSyncDriver,
-        OracleSyncDriver,
-        BigQuerySyncDriver,
-        SpannerSyncDriver,
+        pytest.param({"sync": PostgresSyncDriver, "async": PostgresAsyncDriver}, id="postgres"),
+        pytest.param({"sync": MySQLSyncDriver, "async": MySQLAsyncDriver}, id="mysql"),
+        pytest.param({"sync": MSSQLSyncDriver, "async": MSSQLAsyncDriver}, id="mssql"),
+        pytest.param({"sync": OracleSyncDriver, "async": OracleAsyncDriver}, id="oracle"),
+        pytest.param({"sync": BigQuerySyncDriver, "async": BigQueryAsyncDriver}, id="bigquery"),
+        pytest.param({"sync": SpannerSyncDriver, "async": SpannerAsyncDriver}, id="spanner"),
     ],
 )
 @pytest.mark.parametrize(
@@ -3865,14 +3381,15 @@ def test_sqlspec_adapter_configs_reject_invalid_connector_retry_features(
         (3, 3),
     ],
 )
-def test_sync_dispatch_execute_many_normalizes_bool_and_negative_rowcount(
-    driver_cls: type[Any],
+async def test_dispatch_execute_many_normalizes_bool_and_negative_rowcount(
+    mode: Literal["sync", "async"],
+    driver_classes: dict[Literal["sync", "async"], type[Any]],
     raw_rowcount: Any,
     expected_rowcount: int,
 ) -> None:
-    """Verify sync dispatch_execute_many normalizes bool, None, and negative rowcounts to 0."""
+    """Verify sync and async dispatch_execute_many normalize bool, None, and negative rowcounts to 0."""
 
-    class _DummyCursor:
+    class _DummySyncCursor:
         def __init__(self, count: Any) -> None:
             self.rowcount = count
             self.description = None
@@ -3880,48 +3397,6 @@ def test_sync_dispatch_execute_many_normalizes_bool_and_negative_rowcount(
 
         def executemany(self, _sql: str, _params: Any) -> None:
             return None
-
-    class _DummyConn:
-        in_transaction = False
-
-        def dialect(self) -> str:
-            return "sqlite"
-
-    adapter = driver_cls(_DummyConn())
-    cursor = _DummyCursor(raw_rowcount)
-    stmt = SQL("INSERT INTO items (x) VALUES (?)", [[1], [2]], is_many=True)
-    result = adapter.dispatch_execute_many(cursor, stmt)
-    assert result.rowcount_override == expected_rowcount
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "driver_cls",
-    [
-        PostgresAsyncDriver,
-        MySQLAsyncDriver,
-        MSSQLAsyncDriver,
-        OracleAsyncDriver,
-        BigQueryAsyncDriver,
-        SpannerAsyncDriver,
-    ],
-)
-@pytest.mark.parametrize(
-    ("raw_rowcount", "expected_rowcount"),
-    [
-        (True, 0),
-        (False, 0),
-        (-1, 0),
-        (None, 0),
-        (4, 4),
-    ],
-)
-async def test_async_dispatch_execute_many_normalizes_bool_and_negative_rowcount(
-    driver_cls: type[Any],
-    raw_rowcount: Any,
-    expected_rowcount: int,
-) -> None:
-    """Verify async dispatch_execute_many normalizes bool, None, and negative rowcounts to 0."""
 
     class _DummyAsyncCursor:
         def __init__(self, count: Any) -> None:
@@ -3932,16 +3407,17 @@ async def test_async_dispatch_execute_many_normalizes_bool_and_negative_rowcount
         async def executemany(self, _sql: str, _params: Any) -> None:
             return None
 
-    class _DummyAsyncConn:
+    class _DummyConn:
         in_transaction = False
 
         def dialect(self) -> str:
             return "sqlite"
 
-    adapter = driver_cls(_DummyAsyncConn())
-    cursor = _DummyAsyncCursor(raw_rowcount)
+    cursor_cls = _DummySyncCursor if mode == "sync" else _DummyAsyncCursor
+    adapter = driver_classes[mode](_DummyConn())
+    cursor = cursor_cls(raw_rowcount)
     stmt = SQL("INSERT INTO items (x) VALUES (?)", [[1], [2]], is_many=True)
-    result = await adapter.dispatch_execute_many(cursor, stmt)
+    result = await settle(mode, adapter.dispatch_execute_many(cursor, stmt))
     assert result.rowcount_override == expected_rowcount
 
 

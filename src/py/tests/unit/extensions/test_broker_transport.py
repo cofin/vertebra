@@ -12,13 +12,14 @@ import threading
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+from tests.unit.db._doubles import settle
 from tests.unit.shm_test_support import unique_shm_name
 from vertebra import InitPlugin, Vertebra
 from vertebra._vertebra import (
@@ -691,64 +692,41 @@ def test_execute_dbrpc_and_rollback_raise_and_quarantine_on_nonzero_status(monke
     assert transport.quarantined_count() == 0
 
 
-@pytest.mark.parametrize("exc_cls", [DatabaseError, RuntimeError])
-def test_sync_lease_release_preserves_state_on_failure_and_retries(
-    monkeypatch: pytest.MonkeyPatch,
-    exc_cls: type[Exception],
-) -> None:
-    """Verify SyncConnectionLease.release keeps _released False on failure until retry succeeds."""
-    transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
-    lease = transport.acquire(worker_id=81001)
-    original_release_impl = transport._release_impl
-    attempts = 0
-
-    def _flaky_release(lease_id: str) -> bool:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise exc_cls("simulated sync release failure")
-        return original_release_impl(lease_id)
-
-    monkeypatch.setattr(transport, "_release_impl", _flaky_release)
-
-    with pytest.raises(exc_cls, match="simulated sync release failure"):
-        lease.release()
-    assert lease.is_released is False
-    assert transport.metrics().active_leases == 1
-
-    lease.release()
-    assert lease.is_released is True
-    assert transport.metrics().active_leases == 0
-    assert transport.metrics().total_released == 1
-
-
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("exc_cls", [DatabaseError, RuntimeError])
-async def test_async_lease_release_preserves_state_on_failure_and_retries(
+async def test_lease_release_preserves_state_on_failure_and_retries(
+    mode: Literal["sync", "async"],
     monkeypatch: pytest.MonkeyPatch,
     exc_cls: type[Exception],
 ) -> None:
-    """Verify AsyncConnectionLease.release keeps _released False on failure until retry succeeds."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
-    lease = await transport.acquire(worker_id=81002)
+    """Verify SyncConnectionLease and AsyncConnectionLease keep _released False on failure until retry succeeds."""
+    transport_cls: dict[Literal["sync", "async"], type[Any]] = {
+        "sync": SyncSHMBrokerTransport,
+        "async": AsyncSHMBrokerTransport,
+    }
+    worker_ids: dict[Literal["sync", "async"], int] = {"sync": 81001, "async": 81002}
+    transport = transport_cls[mode](BrokerConfig(pool_size=1, max_overflow=0))
+    lease = await settle(mode, transport.acquire(worker_id=worker_ids[mode]))
     original_release_impl = transport._release_impl
     attempts = 0
+    error_message = f"simulated {mode} release failure"
 
     def _flaky_release(lease_id: str) -> bool:
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            raise exc_cls("simulated async release failure")
+            raise exc_cls(error_message)
         return original_release_impl(lease_id)
 
     monkeypatch.setattr(transport, "_release_impl", _flaky_release)
 
-    with pytest.raises(exc_cls, match="simulated async release failure"):
-        await lease.release()
+    with pytest.raises(exc_cls, match=error_message):
+        await settle(mode, lease.release())
     assert lease.is_released is False
     assert transport.metrics().active_leases == 1
 
-    await lease.release()
+    await settle(mode, lease.release())
     assert lease.is_released is True
     assert transport.metrics().active_leases == 0
     assert transport.metrics().total_released == 1
