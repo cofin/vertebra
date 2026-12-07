@@ -400,6 +400,8 @@ def _maturin_build_command(
     if package != "core":
         manifest = repo_root / "src" / "rs" / f"vertebra-{package}" / "Cargo.toml"
         cmd.extend(["--manifest-path", str(manifest)])
+    if package == "mysql" and profile == "dev":
+        cmd.extend(["--features", "test-server"])
     return cmd
 
 

@@ -167,7 +167,7 @@ dev:                                                ## Install native extensions
 	@uv run maturin develop --uv
 	@uv run maturin develop --uv -m src/rs/vertebra-bundler/Cargo.toml
 	@uv run maturin develop --uv -m src/rs/vertebra-storage/Cargo.toml
-	@uv run maturin develop --uv -m src/rs/vertebra-mysql/Cargo.toml
+	@uv run maturin develop --uv -m src/rs/vertebra-mysql/Cargo.toml --features test-server
 	@uv run maturin develop --uv -m src/rs/vertebra-bigquery/Cargo.toml
 	@uv run maturin develop --uv -m src/rs/vertebra-mssql/Cargo.toml
 	@uv run maturin develop --uv -m src/rs/vertebra-spanner/Cargo.toml
@@ -188,7 +188,7 @@ build: ts-build                                     ## Build optimized release b
 	@uv run maturin develop --uv -r
 	@uv run maturin develop --uv -r -m src/rs/vertebra-bundler/Cargo.toml
 	@uv run maturin develop --uv -r -m src/rs/vertebra-storage/Cargo.toml
-	@uv run maturin develop --uv -r -m src/rs/vertebra-mysql/Cargo.toml
+	@uv run maturin develop --uv -r -m src/rs/vertebra-mysql/Cargo.toml --features test-server
 	@uv run maturin develop --uv -r -m src/rs/vertebra-bigquery/Cargo.toml
 	@uv run maturin develop --uv -r -m src/rs/vertebra-mssql/Cargo.toml
 	@uv run maturin develop --uv -r -m src/rs/vertebra-spanner/Cargo.toml
@@ -235,7 +235,7 @@ rs-test:                                            ## Run Rust tests (all featu
 	fi
 	export PYTHONPATH="$${py_extra_paths}$${PYTHONPATH:+:$${PYTHONPATH}}"
 	cd src/rs
-	cargo test --workspace --features tls,http3,compression,gcp
+	cargo test --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
 	cargo test -p vertebra-http --features tls,compression --lib config::tests
 	cargo test -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
 	echo "${OK} Rust tests passed"
@@ -258,6 +258,9 @@ ifeq ($(strip $(EXT)),)
 else ifeq ($(strip $(EXT)),core)
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@uv run --no-sync maturin develop --uv
+else ifeq ($(strip $(EXT)),mysql)
+	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
+	@uv run --no-sync maturin develop --uv -m src/rs/vertebra-mysql/Cargo.toml --features test-server
 else
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@uv run --no-sync maturin develop --uv -m src/rs/vertebra-$(strip $(EXT))/Cargo.toml
@@ -308,7 +311,7 @@ duckdb-wheel-check:                                 ## Build vertebra-duckdb whe
 .PHONY: mysql-test
 mysql-test:                                         ## Run MySQL Rust crate tests, stubtest, and Python MySQL test suites
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@(cd src/rs && cargo test -p vertebra-mysql -p vertebra-db --features gcp)
+	@(cd src/rs && cargo test -p vertebra-mysql -p vertebra-db --features gcp,vertebra-mysql/test-server)
 	@uv run python -m mypy.stubtest vertebra._mysql
 	@uv run pytest src/py/tests/unit/db/test_mysql_driver.py src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_mysql_native.py src/py/tests/integration/db/test_driver_conformance.py -k "mysql" -v
 	@echo "${OK} MySQL tests passed"
@@ -455,7 +458,7 @@ lint: ts-lint                                       ## Format and lint everythin
 	@echo "${INFO} Linting and fixing Rust (Fmt & Clippy)..."
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && cargo fmt --all)
-	@(cd src/rs && cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features tls,http3,compression,gcp -- -D warnings)
+	@(cd src/rs && cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings)
 	@echo "${INFO} Running type checks (Mypy & Pyright)..."
 	@uv run --no-sync mypy src/py/vertebra src/py/tests/unit src/py/tests/integration tools/scripts tools/pgo tools/benchmarks $(wildcard tools/docs docs/examples)
 	@uv run --no-sync pyright src/py/vertebra
@@ -488,7 +491,7 @@ lint-rs:                                            ## Check Rust formatting and
 	@echo "${INFO} Checking Rust (Fmt & Clippy)..."
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && cargo fmt --all -- --check)
-	@(cd src/rs && cargo clippy --workspace --all-targets --features tls,http3,compression,gcp -- -D warnings)
+	@(cd src/rs && cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings)
 
 .PHONY: lint-all
 lint-all:                                           ## Check formatting, linting, and types without mutating files (CI)
@@ -507,7 +510,7 @@ lint-all:                                           ## Check formatting, linting
 	@echo "${INFO} Checking Rust (Fmt & Clippy)..."
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && cargo fmt --all -- --check)
-	@(cd src/rs && cargo clippy --workspace --all-targets --features tls,http3,compression,gcp -- -D warnings)
+	@(cd src/rs && cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings)
 	@echo "${OK} All lint checks passed"
 
 .PHONY: review-check
