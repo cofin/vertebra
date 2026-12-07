@@ -1,16 +1,14 @@
-"""Unit tests for real Advanced Alchemy StorageBackend and SQLSpec ObjectStoreProtocol backends."""
+"""Unit tests for SQLSpec ObjectStoreProtocol storage, Arrow streaming pipelines, and FastPath responses."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import hashlib
-import subprocess
-import sys
 import threading
 import tracemalloc
 from asyncio import CancelledError
-from collections.abc import AsyncGenerator, AsyncIterator, Coroutine, Iterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Coroutine, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
@@ -19,39 +17,39 @@ from typing import Any, Literal, cast
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from advanced_alchemy.types.file_object import FileObject, StorageBackend, StoredObject, storages
-from advanced_alchemy.types.file_object.registry import StorageRegistry as AlchemyStorageRegistry
-from advanced_alchemy.types.file_object.session_tracker import FileObjectSessionTracker
-from django.core.files.base import ContentFile
 from sqlspec.protocols import ObjectStoreProtocol
 from sqlspec.storage.pipeline import AsyncStoragePipeline, SyncStoragePipeline
 from sqlspec.storage.registry import StorageRegistry as SQLSpecStorageRegistry
 from tools.benchmarks.micro import ArrowPipelineBenchResult, benchmark_arrow_storage_pipeline
 
 import vertebra.extensions.sqlspec.storage as sqlspec_storage_mod
-from tests.unit.db._doubles import settle
-from vertebra._vertebra import InterfaceError
-from vertebra.db.adapters.duckdb import DuckDBSecretConfig
+from tests.unit.shm_test_support import unique_shm_name
+from vertebra._vertebra import ArrowCursor as RustArrowCursor
+from vertebra._vertebra import Request
 from vertebra.db.arrow import ArrowCursor
-from vertebra.db.cdc import CDCConfig
-from vertebra.db.driver.capabilities import NotificationEvent
-from vertebra.extensions.alchemy.plugin import create_async_alchemy_config
 from vertebra.extensions.alchemy.storage import ObjectStoreBackend as AlchemyObjectStoreBackend
-from vertebra.extensions.alchemy.storage import register_storage_backend
-from vertebra.extensions.django import DjangoStorage
-from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteEventQueueStore, SQLiteSyncConfig
-from vertebra.extensions.sqlspec.events import ChangeFeedAsyncEventBackend, ChangeFeedSyncEventBackend
+from vertebra.extensions.django.fastpath import CompiledRoute as DjangoCompiledRoute
+from vertebra.extensions.django.fastpath import dispatch_django_direct
+from vertebra.extensions.fastapi.fastpath import CompiledRoute as FastAPICompiledRoute
+from vertebra.extensions.fastapi.fastpath import dispatch_handler_direct as dispatch_fastapi_direct
+from vertebra.extensions.flask.fastpath import CompiledRoute as FlaskCompiledRoute
+from vertebra.extensions.flask.fastpath import dispatch_wsgi_direct
+from vertebra.extensions.litestar._direct_plan import execute_direct_signature_plan
 from vertebra.extensions.sqlspec.storage import (
     ArrowFlightSerializer,
     ObjectStoreRegistry,
     register_storage_alias,
 )
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend as SQLSpecObjectStoreBackend
+from vertebra.extensions.starlette.fastpath import CompiledRoute as StarletteCompiledRoute
+from vertebra.extensions.starlette.fastpath import dispatch_handler_direct as dispatch_starlette_direct
+from vertebra.server._fastpath import ARROW_STREAM_MEDIA_TYPE, serialize_fastpath_special_result
+from vertebra.server._fastpath_core import DirectPlan
+from vertebra.server._responses import _coerce_response
 from vertebra.storage import (
     AsyncGcpTokenCache,
     AsyncObjectStore,
     AsyncReadableFile,
-    GCSConfig,
     LocalConfig,
     MemoryConfig,
     S3Config,
@@ -64,7 +62,17 @@ from vertebra.typing import ImproperConfigurationError, IntegrityError
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json
 
-native_duckdb = import_optional("vertebra._duckdb")
+_RFC3720_DIGITS = b"123456789"
+_RFC3720_DIGITS_CRC32C = "e3069283"
+type ArrowWriteFormat = Literal["parquet", "arrow-ipc", "csv"]
+_ARROW_FORMAT_SURFACES: tuple[str, ...] = (
+    "write_sync",
+    "write_async",
+    "cursor_sync",
+    "cursor_async",
+    "read_sync",
+    "read_async",
+)
 
 
 class _SQLSpecRangeServer:
@@ -460,199 +468,6 @@ async def test_sqlspec_arrow_outer_stream_closes_native_source(
             await stream.aclose()
 
 
-def test_alchemy_import_preserves_registry_api() -> None:
-    """Importing the adapter preserves Advanced Alchemy's registry API."""
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from advanced_alchemy.types.file_object import storages; "
-            "before = hasattr(storages, 'get'); "
-            "import vertebra.extensions.alchemy.storage; "
-            "assert hasattr(storages, 'get') == before",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-
-
-@pytest.mark.parametrize("target", [None, "", "  "])
-def test_alchemy_requires_explicit_target(target: str | None) -> None:
-    """Missing targets fail before changing the singleton registry or its default."""
-    registry = AlchemyStorageRegistry()
-    registered = registry.registered_backends()
-    default = registry.default_backend
-    with pytest.raises(ImproperConfigurationError):
-        AlchemyObjectStoreBackend(fs=target)
-    with pytest.raises(ImproperConfigurationError):
-        register_storage_backend("alchemy_missing_target", store=target, set_default=True)
-    with pytest.raises(ImproperConfigurationError):
-        AlchemyObjectStoreBackend()
-    assert registry.registered_backends() == registered
-    assert registry.default_backend == default
-
-
-@pytest.mark.parametrize("path", ["../escape.bin", "folder/../escape.bin", "folder\\..\\escape.bin"])
-def test_alchemy_rejects_traversal_in_keys_and_prefixes(tmp_path: Path, path: str) -> None:
-    """Namespaces reject traversal before storage or registry changes."""
-    store = SyncObjectStore.from_local(tmp_path)
-    backend = AlchemyObjectStoreBackend(fs=store, prefix="uploads")
-    with pytest.raises(ValueError):
-        backend.get_content(path)
-    registry = AlchemyStorageRegistry()
-    registered = registry.registered_backends()
-    default = registry.default_backend
-    with pytest.raises(ValueError, match="traversal"):
-        register_storage_backend(store, key="alchemy_bad_prefix", prefix=path, set_default=True)
-    assert registry.registered_backends() == registered
-    assert registry.default_backend == default
-    assert store.list() == []
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode", ["sync", "async", "async-reader"])
-async def test_alchemy_file_upload_reads_bounded_chunks(tmp_path: Path, mode: str) -> None:
-    """File-like uploads request bounded chunks and populate actual native metadata."""
-    reads: list[int] = []
-
-    class BoundedReader(BytesIO):
-        def read(self, size: int | None = -1) -> bytes:
-            assert size == 4
-            reads.append(size)
-            return super().read(size)
-
-    reader = BoundedReader(b"chunk1-chunk2")
-
-    class AsyncReader:
-        async def read(self, size: int = -1) -> bytes:
-            return reader.read(size)
-
-    backend = AlchemyObjectStoreBackend(fs=SyncObjectStore.from_local(tmp_path), prefix="uploads")
-    obj = FileObject(backend=backend, filename="chunks.bin")
-    if mode == "sync":
-        assert obj.save(reader, use_multipart=True, chunk_size=4) is obj
-    else:
-        upload_src: Any = AsyncReader() if mode == "async-reader" else reader
-        assert await obj.save_async(upload_src, use_multipart=True, chunk_size=4) is obj
-    assert reads == [4, 4, 4, 4, 4]
-    assert obj.size == 13
-    assert obj.etag is not None
-    assert obj.get_content() == b"chunk1-chunk2"
-    assert await obj.get_content_async() == b"chunk1-chunk2"
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("chunk_size", [0, -1])
-async def test_alchemy_invalid_chunk_size_preserves_source(tmp_path: Path, chunk_size: int) -> None:
-    """Invalid sizes fail before consuming either upload source."""
-    backend = AlchemyObjectStoreBackend(fs=SyncObjectStore.from_local(tmp_path))
-    reader = BytesIO(b"unread")
-    obj = FileObject(backend=backend, filename="invalid.bin")
-    with pytest.raises(ValueError, match="chunk_size"):
-        obj.save(reader, chunk_size=chunk_size)
-    with pytest.raises(ValueError, match="chunk_size"):
-        await obj.save_async(reader, chunk_size=chunk_size)
-    assert reader.tell() == 0
-    assert not backend.exists("invalid.bin")
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("async_handle", [False, True])
-async def test_alchemy_explicit_registration_and_shared_handles(tmp_path: Path, async_handle: bool) -> None:
-    """Explicit forms resolve real registry keys and share one native engine."""
-    registry = AlchemyStorageRegistry()
-    default = registry.default_backend
-    sync_store = SyncObjectStore.from_local(tmp_path)
-    store = sync_store.to_async() if async_handle else sync_store
-    try:
-        backend = register_storage_backend("alchemy_explicit", store=store, prefix="uploads", set_default=True)
-        assert registry.get_backend("alchemy_explicit") is backend
-        assert registry.default_backend == "vertebra.extensions.alchemy.storage.ObjectStoreBackend"
-        obj = FileObject(backend="alchemy_explicit", filename="uploads/one.bin")
-        assert obj.save(b"one") is obj
-        assert sync_store.get("uploads/one.bin") == b"one"
-        await obj.save_async(b"two2")
-        assert obj.size == 4
-        assert obj.get_content() == b"two2"
-        configured = register_storage_backend(LocalConfig(root=tmp_path), key="alchemy_config")
-        assert registry.get_backend("alchemy_config") is configured
-        assert configured.get_content("uploads/one.bin") == b"two2"
-        assert AlchemyObjectStoreBackend(fs="", store=store).store.get("uploads/one.bin") == b"two2"
-        memory = AlchemyObjectStoreBackend(fs=MemoryConfig())
-        FileObject(backend=memory, filename="explicit.bin").save(b"explicit")
-        assert await memory.get_content_async("explicit.bin") == b"explicit"
-        await backend.delete_object_async("one.bin")
-        assert not sync_store.exists("uploads/one.bin")
-    finally:
-        registry.unregister_backend("alchemy_explicit")
-        registry.unregister_backend("alchemy_config")
-        registry.set_default_backend(default)
-
-
-@pytest.mark.anyio
-async def test_alchemy_stream_sources_and_failure_cleanup(tmp_path: Path) -> None:
-    """Iterable sources stream to native storage and failures leave no partial objects."""
-    backend = AlchemyObjectStoreBackend(fs=LocalConfig(root=tmp_path), prefix="uploads")
-
-    def chunks() -> Iterator[bytes]:
-        yield b"chunk1-"
-        yield b"chunk2"
-
-    async def async_chunks() -> AsyncIterator[bytes]:
-        yield b"chunk1-"
-        yield b"chunk2"
-
-    sync_obj = FileObject(backend=backend, filename="sync.bin")
-    sync_obj.save(chunks(), use_multipart=True, chunk_size=4)
-    assert sync_obj.size == 13
-    assert sync_obj.get_content() == b"chunk1-chunk2"
-    async_obj = FileObject(backend=backend, filename="async.bin")
-    await async_obj.save_async(async_chunks(), use_multipart=True, chunk_size=4)
-    assert async_obj.size == 13
-    assert await async_obj.get_content_async() == b"chunk1-chunk2"
-    await async_obj.save_async(chunks())
-    assert await async_obj.get_content_async() == b"chunk1-chunk2"
-    failure = RuntimeError("source failed")
-
-    def failed_chunks() -> Iterator[bytes]:
-        yield b"partial"
-        raise failure
-
-    async def failed_async_chunks() -> AsyncIterator[bytes]:
-        yield b"partial"
-        raise failure
-
-    with pytest.raises(RuntimeError) as sync_error:
-        FileObject(backend=backend, filename="failed-sync.bin").save(failed_chunks())
-    with pytest.raises(RuntimeError) as async_error:
-        await FileObject(backend=backend, filename="failed-async.bin").save_async(failed_async_chunks())
-    assert sync_error.value is failure
-    assert async_error.value is failure
-    assert not backend.exists("failed-sync.bin")
-    assert not await backend.exists_async("failed-async.bin")
-
-    async def cancelled_chunks() -> AsyncIterator[bytes]:
-        yield b"partial"
-        raise CancelledError
-
-    with pytest.raises(CancelledError):
-        await FileObject(backend=backend, filename="cancelled.bin").save_async(cancelled_chunks())
-    assert not await backend.exists_async("cancelled.bin")
-
-
-@pytest.mark.anyio
-async def test_alchemy_unconfigured_signing() -> None:
-    """Unsupported native signing reports the capability and retains the upstream backend error contract."""
-    backend = AlchemyObjectStoreBackend(fs=MemoryConfig())
-    assert backend.supports_signing is False
-    with pytest.raises(NotImplementedError, match="not configured"):
-        backend.sign("one.bin")
-    with pytest.raises(NotImplementedError, match="not configured"):
-        await backend.sign_async(["one.bin"], for_upload=True)
-
-
 @pytest.mark.parametrize("target", [None, "", "  "])
 def test_sqlspec_object_store_requires_explicit_target(target: str | None) -> None:
     """Missing and blank targets fail before a storage engine is constructed."""
@@ -884,19 +699,6 @@ async def test_sqlspec_signing_propagates_native_argument_errors(for_upload: boo
         await backend.sign_async("k", expires_in=0, for_upload=for_upload)
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("for_upload", [False, True], ids=["get", "put"])
-async def test_alchemy_signing_propagates_native_argument_errors(for_upload: bool) -> None:
-    """Configured Advanced Alchemy signing surfaces the native expiry error unchanged."""
-    signing = SigningConfig(provider="hmac", hmac_secret="alchemy-native-error", endpoint="https://signed.example.com")
-    backend = AlchemyObjectStoreBackend(fs="memory://", signing=signing)
-    assert backend.supports_signing is True
-    with pytest.raises(ValueError, match="expires_in_secs"):
-        backend.sign("k", expires_in=0, for_upload=for_upload)
-    with pytest.raises(ValueError, match="expires_in_secs"):
-        await backend.sign_async("k", expires_in=0, for_upload=for_upload)
-
-
 @pytest.mark.parametrize("async_handle", [False, True], ids=["sync-store", "async-store"])
 @pytest.mark.parametrize(
     "auth_kwargs",
@@ -1112,270 +914,6 @@ async def test_sqlspec_object_store_backend_async_pipeline_and_arrow_streaming(t
     assert await backend.list_objects_async("folder") == []
 
 
-def test_duckdb_secret_config_sql_builder() -> None:
-    """DuckDBSecretConfig renders cloud-agnostic CREATE OR REPLACE TEMPORARY SECRET statements with escaped literals."""
-    cfg = GCSConfig(bucket="lakehouse", access_token="mock-adc-bearer-token")
-    token = cfg.resolve_adc_token()
-    assert token == "mock-adc-bearer-token"
-
-    sql = DuckDBSecretConfig(
-        name="gcs_lake",
-        secret_type="gcs",
-        value={"bearer_token": token},
-    ).to_create_secret_sql()
-    assert sql == "CREATE OR REPLACE TEMPORARY SECRET gcs_lake (TYPE gcs, BEARER_TOKEN 'mock-adc-bearer-token')"
-
-    scoped_sql = DuckDBSecretConfig(
-        name="gcs_lake",
-        secret_type="gcs",
-        value={"bearer_token": token},
-        scope="gs://lakehouse/curated",
-    ).to_create_secret_sql()
-    assert (
-        scoped_sql
-        == "CREATE OR REPLACE TEMPORARY SECRET gcs_lake (TYPE gcs, BEARER_TOKEN 'mock-adc-bearer-token', SCOPE 'gs://lakehouse/curated')"
-    )
-
-    multi_scoped_sql = DuckDBSecretConfig(
-        name="gcs_lake",
-        secret_type="gcs",
-        value={"bearer_token": token},
-        scope=("gs://lakehouse/raw", "gcs://lakehouse/raw"),
-    ).to_create_secret_sql()
-    assert (
-        multi_scoped_sql
-        == "CREATE OR REPLACE TEMPORARY SECRET gcs_lake (TYPE gcs, BEARER_TOKEN 'mock-adc-bearer-token', SCOPE ['gs://lakehouse/raw', 'gcs://lakehouse/raw'])"
-    )
-
-    with pytest.raises(InterfaceError, match="Invalid SQL identifier"):
-        DuckDBSecretConfig(
-            name="bad-name;DROP TABLE x",
-            secret_type="gcs",
-            value={"bearer_token": token},
-        ).to_create_secret_sql()
-
-
-@pytest.mark.parametrize(
-    "token_val",
-    ["", "   "],
-    ids=["empty-token", "blank-token"],
-)
-def test_duckdb_secret_config_rejects_blank_sensitive_values(token_val: str) -> None:
-    """Blank credential strings fail loudly instead of emitting a broken DuckDB secret."""
-    with pytest.raises(ImproperConfigurationError, match="must not be empty"):
-        DuckDBSecretConfig(
-            name="my_secret",
-            secret_type="gcs",
-            value={"bearer_token": token_val},
-        ).to_create_secret_sql()
-
-
-@pytest.mark.parametrize(
-    ("token", "expected_literal"),
-    [("tok'en", "'tok''en'"), ("''", "''''''"), ("mock-oauth-token.a-b_c/d+e=", "'mock-oauth-token.a-b_c/d+e='")],
-    ids=["embedded-quote", "only-quotes", "oauth-charset"],
-)
-def test_duckdb_secret_config_escapes_quotes(token: str, expected_literal: str) -> None:
-    """Single quotes inside secret values are doubled so the literal cannot terminate early."""
-    sql = DuckDBSecretConfig(
-        name="gcs_lake",
-        secret_type="gcs",
-        value={"bearer_token": token},
-    ).to_create_secret_sql()
-    assert sql == f"CREATE OR REPLACE TEMPORARY SECRET gcs_lake (TYPE gcs, BEARER_TOKEN {expected_literal})"
-
-
-@pytest.mark.parametrize("token", ["tok\x00en", "tok\ren", "tok\nen"], ids=["nul", "cr", "lf"])
-def test_duckdb_secret_config_rejects_control_characters(token: str) -> None:
-    """Secret values carrying NUL, CR, or LF characters are rejected before any SQL is rendered."""
-    with pytest.raises(InterfaceError):
-        DuckDBSecretConfig(
-            name="gcs_lake",
-            secret_type="gcs",
-            value={"bearer_token": token},
-        ).to_create_secret_sql()
-
-
-@pytest.mark.skipif(native_duckdb is None, reason="vertebra._duckdb is not installed")
-def test_duckdb_secret_config_executes_against_duckdb() -> None:
-    """Rendered cloud-agnostic secrets execute cleanly against vertebra._duckdb."""
-    assert native_duckdb is not None
-    client = native_duckdb.SyncDuckDBClient()
-    try:
-        ddl = DuckDBSecretConfig(
-            name="http_lake",
-            secret_type="http",
-            value={"bearer_token": "tok'en"},
-        ).to_create_secret_sql()
-        client.execute(ddl)
-        cur = client.cursor()
-        cur.execute("SELECT name, type FROM duckdb_secrets() WHERE name = 'http_lake'")
-        row = cur.fetchone()
-        assert row is not None
-        assert cur.description is not None
-        secret = {col[0]: val for col, val in zip(cur.description, row, strict=True)}
-        assert secret == {"name": "http_lake", "type": "http"}
-    finally:
-        client.close()
-
-
-@pytest.mark.parametrize("target", [GCSConfig(bucket="lakehouse"), "gs://lakehouse"], ids=["config", "uri"])
-@pytest.mark.parametrize("via_registry", [False, True], ids=["direct", "registered"])
-@pytest.mark.anyio
-async def test_alchemy_forwards_signing_and_token_cache(target: GCSConfig | str, via_registry: bool) -> None:
-    """StorageConfig and URI targets build both stores with the forwarded SigningConfig and token cache."""
-    signing = SigningConfig(provider="hmac", hmac_secret="alchemy-forward", endpoint="https://signed.example.com")
-    token_cache = SyncGcpTokenCache({"access_token": "forwarded-token"}, allow_ambient_adc=False)
-    registry = AlchemyStorageRegistry()
-    if via_registry:
-        backend = register_storage_backend(
-            target, key="alchemy_forwarded", signing=signing, token_cache=token_cache, registry=registry
-        )
-    else:
-        backend = AlchemyObjectStoreBackend("alchemy_forwarded", target, signing=signing, token_cache=token_cache)
-    try:
-        assert backend.sync_store.token_cache is token_cache
-        assert isinstance(backend.async_store.token_cache, AsyncGcpTokenCache)
-        assert backend.supports_signing is True
-        assert backend.sync_store.supports_signing is True
-        assert backend.async_store.supports_signing is True
-        sync_url = backend.sign("one.bin")
-        async_urls = await backend.sign_async(["one.bin"], for_upload=True)
-        assert isinstance(sync_url, str)
-        assert sync_url.startswith("https://signed.example.com/one.bin?")
-        assert isinstance(async_urls, list)
-        assert async_urls[0].startswith("https://signed.example.com/one.bin?")
-    finally:
-        if via_registry:
-            registry.unregister_backend("alchemy_forwarded")
-
-
-@pytest.mark.parametrize("async_handle", [False, True])
-@pytest.mark.parametrize(
-    "auth_kwargs",
-    [
-        {"signing": SigningConfig(provider="hmac", hmac_secret="ignored", endpoint="https://ignored.example.com")},
-        {"token_cache": SyncGcpTokenCache({"access_token": "ignored"}, allow_ambient_adc=False)},
-    ],
-    ids=["signing", "token-cache"],
-)
-def test_alchemy_rejects_auth_options_with_prebuilt_store(async_handle: bool, auth_kwargs: dict[str, Any]) -> None:
-    """Auth options for a prebuilt store fail loudly instead of being silently discarded."""
-    sync_store = SyncObjectStore("memory://")
-    store = sync_store.to_async() if async_handle else sync_store
-    with pytest.raises(ImproperConfigurationError, match="StorageConfig or URI"):
-        AlchemyObjectStoreBackend(fs=store, **auth_kwargs)
-
-
-@pytest.mark.anyio
-async def test_alchemy_storage_backend_file_object_and_session_tracker_rollback(tmp_path: Path) -> None:
-    """ObjectStoreBackend integrates with Advanced Alchemy FileObject, StoredObject, and FileObjectSessionTracker."""
-    store = SyncObjectStore(
-        f"file://{tmp_path}",
-        signing=SigningConfig(
-            provider="hmac",
-            hmac_secret="alchemy-attachment-secret",
-            endpoint="https://attachments.example.com",
-        ),
-    )
-    registry = AlchemyStorageRegistry()
-    backend = register_storage_backend(
-        store,
-        key="vtb_attachments",
-        prefix="uploads",
-        set_default=True,
-        registry=registry,
-    )
-    assert isinstance(backend, StorageBackend)
-    assert isinstance(backend, AlchemyObjectStoreBackend)
-    assert registry.get_backend("vtb_attachments") is backend
-
-    col_type = StoredObject(backend=backend)
-    assert col_type is not None
-
-    avatar = FileObject(
-        backend=backend,
-        filename="users/42/avatar.png",
-        content_type="image/png",
-    )
-    saved = avatar.save(b"\x89PNG\r\n\x1a\nfake-image")
-    assert saved.size == 18
-    assert saved.etag is not None
-    assert avatar.get_content() == b"\x89PNG\r\n\x1a\nfake-image"
-
-    signed_url = avatar.sign(expires_in=1200)
-    assert "X-Vtb-Signature=" in signed_url
-    signed_batch = backend.sign(["users/42/avatar.png"], expires_in=600, for_upload=True)
-    assert len(signed_batch) == 1
-    assert "X-Vtb-Method=PUT" in signed_batch[0]
-
-    report = FileObject(
-        backend=backend,
-        filename="users/42/report.pdf",
-        content_type="application/pdf",
-    )
-    await report.save_async(memoryview(b"%PDF-1.7-async-content"))
-    assert report.size == 22
-    assert await report.get_content_async() == b"%PDF-1.7-async-content"
-
-    source_file = tmp_path / "source_doc.txt"
-    source_file.write_bytes(b"path-based-async-upload")
-    path_obj = FileObject(backend=backend, filename="users/42/source_doc.txt")
-    await backend.save_object_async(path_obj, source_file)
-    assert path_obj.size == 23
-    assert await backend.get_content_async("users/42/source_doc.txt") == b"path-based-async-upload"
-
-    class _AsyncReadable:
-        __slots__ = ()
-
-        async def read(self) -> bytes:
-            return b"awaitable-read-stream"
-
-    stream_obj = FileObject(backend=backend, filename="users/42/stream.bin")
-    await backend.save_object_async(stream_obj, cast("Any", _AsyncReadable()))
-    assert stream_obj.size == 21
-    assert await backend.get_content_async("users/42/stream.bin") == b"awaitable-read-stream"
-    assert backend.get_range("users/42/stream.bin", 0, 9) == b"awaitable"
-    assert await backend.get_range_async("users/42/stream.bin", 10, 14) == b"read"
-    assert backend.exists("users/42/stream.bin") is True
-    assert await backend.exists_async("users/42/stream.bin") is True
-
-    backend.copy_object("users/42/stream.bin", "users/42/stream_copy.bin")
-    await backend.copy_object_async("users/42/stream_copy.bin", "users/42/stream_copy_async.bin")
-    listed_sync = backend.list_objects("users/42")
-    listed_async = await backend.list_objects_async("users/42")
-    assert len(listed_sync) >= 5
-    assert [m.path for m in listed_sync] == [m.path for m in listed_async]
-
-    multipart_obj = FileObject(backend=backend, filename="users/42/multipart.bin")
-    await backend.save_object_async(multipart_obj, b"0123456789abcdef", use_multipart=True, chunk_size=4)
-    assert multipart_obj.size == 16
-    assert await backend.get_content_async("users/42/multipart.bin") == b"0123456789abcdef"
-
-    tracker = FileObjectSessionTracker(raise_on_error=True)
-    staged_obj = FileObject(backend=backend, filename="users/42/tx_orphan.bin")
-    tracker.add_pending_save(staged_obj, b"staged-in-tx")
-    await tracker.commit_async()
-    assert await backend.get_content_async("users/42/tx_orphan.bin") == b"staged-in-tx"
-
-    rollback_tracker = FileObjectSessionTracker(raise_on_error=True)
-    rollback_tracker._saved_in_transaction.add(staged_obj)
-    await rollback_tracker.rollback_async()
-    assert not store.exists("uploads/users/42/tx_orphan.bin")
-
-    backend.delete_object("users/42/avatar.png")
-    await backend.delete_object_async(
-        [
-            "users/42/report.pdf",
-            "users/42/source_doc.txt",
-            "users/42/stream.bin",
-            "users/42/stream_copy.bin",
-            "users/42/stream_copy_async.bin",
-            "users/42/multipart.bin",
-        ]
-    )
-
-
 @pytest.mark.anyio
 async def test_streaming_storage_response_chunks_match_across_sync_and_async_iteration() -> None:
     """A store-backed StreamingStorageResponse yields identical bounded chunks through sync and async iteration."""
@@ -1444,46 +982,6 @@ async def test_object_store_backend_write_arrow_cursor_and_uri_qualified_globs(t
 
     cursor_part_0.close()
     cursor_part_1.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_changefeed_event_backend_lifecycle(mode: Literal["sync", "async"]) -> None:
-    """SQLSpec sync and async ChangeFeed backends hydrate stored spills, redeliver nacks, and clear queued work on shutdown."""
-    backend_cls: dict[Literal["sync", "async"], type[Any]] = {
-        "sync": ChangeFeedSyncEventBackend,
-        "async": ChangeFeedAsyncEventBackend,
-    }
-    store = SyncObjectStore("memory://")
-    backend = backend_cls[mode](config=CDCConfig(spill_threshold_bytes=16), store=store)
-    assert await settle(mode, backend.dequeue("orders", 0)) is None
-    first_id = await settle(mode, backend.publish("orders", {"blob": "x" * 100}))
-    assert store.get("cdc/spill/1.json")
-    second_ids = await settle(mode, backend.publish_many([("orders", {"id": 2}, None), ("other", {"id": 3}, None)]))
-    assert second_ids == ["2", "3"]
-    first = await settle(mode, backend.dequeue("orders", 0))
-    assert first is not None
-    assert (first.event_id, first.channel, first.payload) == (first_id, "orders", {"blob": "x" * 100})
-    await settle(mode, backend.nack(first_id))
-    redelivered = await settle(mode, backend.dequeue("orders", 0))
-    assert redelivered is not None
-    assert (redelivered.event_id, redelivered.payload) == (first_id, first.payload)
-    await settle(mode, backend.ack(first_id))
-    await settle(mode, backend.nack(first_id))
-    second = await settle(mode, backend.dequeue("orders", 0))
-    assert second is not None
-    assert (second.event_id, second.payload) == ("2", {"id": 2})
-    assert await settle(mode, backend.dequeue("orders", 0)) is None
-    await settle(mode, backend.shutdown())
-    await settle(mode, backend.nack("2"))
-    assert await settle(mode, backend.dequeue("orders", 0)) is None
-    assert await settle(mode, backend.dequeue("other", 0)) is None
-
-
-_RFC3720_DIGITS = b"123456789"
-_RFC3720_DIGITS_CRC32C = "e3069283"
-_RFC3720_SEQ32 = bytes(range(32))
-_RFC3720_SEQ32_CRC32C = "46dd794e"
 
 
 @pytest.mark.anyio
@@ -1686,190 +1184,6 @@ async def test_sqlspec_large_arrow_write_emits_bounded_chunks(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("mode", ["buffer", "file", "stream"])
-async def test_alchemy_save_object_integrity_options(tmp_path: Path, asynchronous: bool, mode: str) -> None:
-    """Advanced Alchemy ObjectStoreBackend enforces checksum and expected digests across input modes."""
-    backend = AlchemyObjectStoreBackend(key="alchemy-int", fs="memory://")
-    payload = _RFC3720_SEQ32
-    exp_sha = hashlib.sha256(payload).hexdigest()
-    exp_crc = _RFC3720_SEQ32_CRC32C
-    exp_md5 = hashlib.md5(payload).hexdigest()
-    key = f"alchemy/{mode}.bin"
-
-    def make_source(raw: bytes) -> Any:
-        if mode == "buffer":
-            return raw
-        if mode == "file":
-            src = tmp_path / f"{mode}-{len(raw)}.bin"
-            src.write_bytes(raw)
-            return src
-        return iter((raw[:16], raw[16:]))
-
-    file_obj = FileObject(backend="alchemy-int", filename=key, content_type="application/octet-stream")
-    if asynchronous:
-        saved = await backend.save_object_async(
-            file_obj,
-            make_source(payload),
-            checksum=True,
-            expected_sha256=exp_sha,
-            expected_crc32c=exp_crc,
-            expected_md5=exp_md5,
-        )
-    else:
-        saved = backend.save_object(
-            file_obj,
-            make_source(payload),
-            checksum=True,
-            expected_sha256=exp_sha,
-            expected_crc32c=exp_crc,
-            expected_md5=exp_md5,
-        )
-
-    assert saved.size == len(payload)
-    assert bytes(backend.sync_store.get(key)) == payload
-
-    with pytest.raises(IntegrityError):
-        if asynchronous:
-            await backend.save_object_async(file_obj, make_source(payload), expected_sha256="0" * 64)
-        else:
-            backend.save_object(file_obj, make_source(payload), expected_sha256="0" * 64)
-
-    assert bytes(backend.sync_store.get(key)) == payload
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("mode", ["buffer", "file", "stream"])
-@pytest.mark.parametrize("use_multipart", [None, False])
-async def test_alchemy_save_object_forwards_content_type_and_metadata(
-    tmp_path: Path, asynchronous: bool, mode: str, use_multipart: bool | None
-) -> None:
-    """ObjectStoreBackend forwards content_type and metadata attributes across sync and async upload modes."""
-    backend = AlchemyObjectStoreBackend(key="alchemy-meta", fs="memory://")
-    payload = b"id,name\n1,alice\n2,bob\n"
-    key = f"exports/{mode}-{use_multipart}.csv"
-    chunk_size = 64 if use_multipart is False else 8
-
-    def make_source(raw: bytes) -> Any:
-        if mode == "buffer":
-            return raw
-        if mode == "file":
-            src = tmp_path / f"{mode}-{use_multipart}.csv"
-            src.write_bytes(raw)
-            return src
-        return iter((raw[:8], raw[8:]))
-
-    file_obj = FileObject(
-        backend="alchemy-meta",
-        filename=key,
-        content_type="text/csv",
-        metadata={"owner": "team-a", "trace": "123"},
-    )
-    if asynchronous:
-        saved = await backend.save_object_async(
-            file_obj,
-            make_source(payload),
-            use_multipart=use_multipart,
-            chunk_size=chunk_size,
-        )
-        meta = await backend.get_metadata_async(key)
-    else:
-        saved = backend.save_object(
-            file_obj,
-            make_source(payload),
-            use_multipart=use_multipart,
-            chunk_size=chunk_size,
-        )
-        meta = backend.get_metadata(key)
-
-    assert saved.size == len(payload)
-    assert bytes(backend.sync_store.get(key)) == payload
-    assert meta.content_type == "text/csv"
-    assert meta.attributes == {"owner": "team-a", "trace": "123"}
-
-
-def test_alchemy_plugin_storage_key_override_for_unregistered_backend() -> None:
-    """Passing an unregistered ObjectStoreBackend applies storage_key before registering in storages."""
-    backend = AlchemyObjectStoreBackend(fs="memory://")
-    try:
-        create_async_alchemy_config(
-            "sqlite+aiosqlite:///:memory:",
-            storage_backend=backend,
-            storage_key="reports",
-        )
-        assert backend.key == "reports"
-        assert storages.get_backend("reports") is backend
-    finally:
-        storages.unregister_backend("reports")
-
-
-def test_alchemy_plugin_storage_key_enforcement_for_registered_backend() -> None:
-    """Re-registering an ObjectStoreBackend with the same key succeeds and a mismatched key raises ValueError."""
-    backend = AlchemyObjectStoreBackend(key="primary", fs="memory://")
-    storages.register_backend(backend)
-    try:
-        create_async_alchemy_config(
-            "sqlite+aiosqlite:///:memory:",
-            storage_backend=backend,
-            storage_key="primary",
-        )
-        assert storages.get_backend("primary") is backend
-
-        with pytest.raises(ValueError, match="already registered"):
-            create_async_alchemy_config(
-                "sqlite+aiosqlite:///:memory:",
-                storage_backend=backend,
-                storage_key="secondary",
-            )
-        assert backend.key == "primary"
-        assert storages.get_backend("primary") is backend
-        assert not storages.is_registered("secondary")
-    finally:
-        storages.unregister_backend("primary")
-        storages.unregister_backend("secondary")
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("file_format", ["parquet", "arrow-ipc"])
-async def test_alchemy_save_arrow_streaming_and_checksum(
-    asynchronous: bool, file_format: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Alchemy save_arrow and save_arrow_async stream batches natively without asyncio.to_thread."""
-    if asynchronous:
-
-        async def reject_to_thread(*args: object, **kwargs: object) -> Any:
-            raise AssertionError("asyncio.to_thread is forbidden on the async storage path")
-
-        monkeypatch.setattr(asyncio, "to_thread", reject_to_thread)
-
-    backend = AlchemyObjectStoreBackend(key="alchemy-arrow", fs="memory://")
-    table = pa.table({"id": [10, 20, 30], "kind": ["a", "b", "c"]})
-    ext = "parquet" if file_format == "parquet" else "arrow"
-    key = f"datasets/sample.{ext}"
-
-    if asynchronous:
-        res = await backend.save_arrow_async(key, table, format=file_format, checksum=True)
-    else:
-        res = backend.save_arrow(key, table, format=file_format, checksum=True)
-
-    stored = bytes(backend.sync_store.get(key))
-    assert res.sha256 == hashlib.sha256(stored).hexdigest()
-    assert res.md5 == hashlib.md5(stored).hexdigest()
-    assert res.crc32c is not None and len(res.crc32c) == 8
-    assert backend.sync_store.put("datasets/verify-crc.bin", stored, expected_crc32c=res.crc32c).crc32c == res.crc32c
-
-    with pytest.raises(IntegrityError):
-        if asynchronous:
-            await backend.save_arrow_async(key, table, format=file_format, expected_sha256="0" * 64)
-        else:
-            backend.save_arrow(key, table, format=file_format, expected_sha256="0" * 64)
-
-    assert bytes(backend.sync_store.get(key)) == stored
-
-
-@pytest.mark.anyio
 @pytest.mark.parametrize("adapter", ["sqlspec", "alchemy"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
@@ -1939,185 +1253,6 @@ async def test_arrow_adapters_reject_unsupported_formats(adapter: str, asynchron
                 await alchemy_backend.save_arrow_async("items/out.parquet", table, format=bad_format)
             else:
                 alchemy_backend.save_arrow("items/out.parquet", table, format=bad_format)
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("digest_attr", ["sha256", "crc32c", "md5"])
-async def test_django_storage_forwards_content_digests(asynchronous: bool, digest_attr: str) -> None:
-    """DjangoStorage forwards optional string sha256/crc32c/md5 attributes and ignores non-string attributes."""
-    store = SyncObjectStore("memory://")
-    storage = DjangoStorage(store=store, file_overwrite=True)
-    payload = _RFC3720_DIGITS
-    digests = {
-        "sha256": hashlib.sha256(payload).hexdigest(),
-        "crc32c": _RFC3720_DIGITS_CRC32C,
-        "md5": hashlib.md5(payload).hexdigest(),
-    }
-
-    valid = ContentFile(payload, name="verified.bin")
-    setattr(valid, digest_attr, digests[digest_attr])
-    saved_name = await storage.asave("verified.bin", valid) if asynchronous else storage.save("verified.bin", valid)
-    assert bytes(store.get(saved_name)) == payload
-
-    callable_attr = ContentFile(payload, name="callable.bin")
-    setattr(callable_attr, digest_attr, lambda: "callable-method-not-a-digest")
-    callable_saved = (
-        await storage.asave("callable.bin", callable_attr)
-        if asynchronous
-        else storage.save("callable.bin", callable_attr)
-    )
-    assert bytes(store.get(callable_saved)) == payload
-
-    tampered = ContentFile(b"tampered-payload", name="verified.bin")
-    setattr(tampered, digest_attr, digests[digest_attr])
-    with pytest.raises(IntegrityError) as exc_info:
-        if asynchronous:
-            await storage.asave("verified.bin", tampered)
-        else:
-            storage.save("verified.bin", tampered)
-    assert type(exc_info.value) is IntegrityError
-    assert bytes(store.get(saved_name)) == payload
-
-
-class _InMemorySyncNotifySource:
-    """In-memory SyncNotificationSource recording emitted notify frame sizes."""
-
-    def __init__(self) -> None:
-        self.published: list[tuple[str, bytes]] = []
-        self.subscribed: list[str] = []
-        self._frames: list[NotificationEvent] = []
-
-    def publish(self, channel: str, payload: bytes | str) -> None:
-        raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
-        self.published.append((channel, raw))
-        self._frames.append(NotificationEvent(channel=channel, payload=raw))
-
-    def subscribe(self, channels: Sequence[str]) -> None:
-        self.subscribed.extend(channels)
-
-    def unsubscribe(self, channels: Sequence[str]) -> None:
-        for ch in channels:
-            if ch in self.subscribed:
-                self.subscribed.remove(ch)
-
-    def listen(self) -> Iterator[NotificationEvent]:
-        while self._frames:
-            yield self._frames.pop(0)
-
-
-class _InMemoryAsyncNotifySource:
-    """In-memory AsyncNotificationSource recording emitted notify frame sizes."""
-
-    def __init__(self) -> None:
-        self.published: list[tuple[str, bytes]] = []
-        self.subscribed: list[str] = []
-        self._frames: list[NotificationEvent] = []
-
-    async def publish(self, channel: str, payload: bytes | str) -> None:
-        raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
-        self.published.append((channel, raw))
-        self._frames.append(NotificationEvent(channel=channel, payload=raw))
-
-    async def subscribe(self, channels: Sequence[str]) -> None:
-        self.subscribed.extend(channels)
-
-    async def unsubscribe(self, channels: Sequence[str]) -> None:
-        for ch in channels:
-            if ch in self.subscribed:
-                self.subscribed.remove(ch)
-
-    async def listen(self) -> AsyncIterator[NotificationEvent]:
-        while self._frames:
-            yield self._frames.pop(0)
-
-
-def test_changefeed_sync_checkpoint_restart_and_notify_spill(tmp_path: Path) -> None:
-    """Sync ChangeFeed backend persists checkpoints across restarts and spills >8000B notify frames."""
-    db_path = tmp_path / "sync_changefeed.db"
-    cfg = SQLiteSyncConfig(connection_config={"database": str(db_path)})
-    queue_store = SQLiteEventQueueStore(cfg)
-    notify = _InMemorySyncNotifySource()
-
-    backend = ChangeFeedSyncEventBackend(
-        queue_store=queue_store,
-        notify_source=notify,
-        checkpoint_key="worker-orders",
-    )
-    small_id = backend.publish("orders", {"id": 1}, {"source": "cdc"})
-    assert len(notify.published[0][1]) <= 7999
-    large_blob = "v" * 9200
-    large_id = backend.publish("orders", {"blob": large_blob}, {"oversized": True})
-    assert len(notify.published[1][1]) < 300
-
-    first_msg = backend.dequeue("orders", 0.0)
-    assert first_msg is not None
-    assert first_msg.event_id == small_id
-    assert first_msg.payload == {"id": 1}
-    backend.ack(first_msg.event_id)
-
-    second_msg = backend.dequeue("orders", 0.0)
-    assert second_msg is not None
-    assert second_msg.event_id == large_id
-    assert second_msg.payload == {"blob": large_blob}
-    assert second_msg.metadata == {"oversized": True}
-    backend.ack(second_msg.event_id)
-    backend.save_checkpoint("orders", "lsn:0/ABCDEF")
-    backend.shutdown()
-
-    restarted_cfg = SQLiteSyncConfig(connection_config={"database": str(db_path)})
-    restarted_backend = ChangeFeedSyncEventBackend(
-        queue_store=SQLiteEventQueueStore(restarted_cfg),
-        notify_source=_InMemorySyncNotifySource(),
-        checkpoint_key="worker-orders",
-    )
-    assert restarted_backend.load_checkpoint("orders") == "lsn:0/ABCDEF"
-
-
-@pytest.mark.anyio
-async def test_changefeed_async_checkpoint_restart_and_notify_spill(tmp_path: Path) -> None:
-    """Async ChangeFeed backend persists checkpoints across restarts and spills >8000B notify frames."""
-    db_path = tmp_path / "async_changefeed.db"
-    cfg = SQLiteAsyncConfig(connection_config={"database": str(db_path)})
-    queue_store = SQLiteEventQueueStore(cfg)
-    notify = _InMemoryAsyncNotifySource()
-
-    backend = ChangeFeedAsyncEventBackend(
-        queue_store=queue_store,
-        notify_source=notify,
-        checkpoint_key="worker-orders-async",
-    )
-    small_id = await backend.publish("orders", {"id": 1}, {"source": "cdc"})
-    assert len(notify.published[0][1]) <= 7999
-    large_blob = "a" * 9200
-    large_id = await backend.publish("orders", {"blob": large_blob}, {"oversized": True})
-    assert len(notify.published[1][1]) < 300
-
-    first_msg = await backend.dequeue("orders", 0.0)
-    assert first_msg is not None
-    assert first_msg.event_id == small_id
-    assert first_msg.payload == {"id": 1}
-    await backend.ack(first_msg.event_id)
-
-    second_msg = await backend.dequeue("orders", 0.0)
-    assert second_msg is not None
-    assert second_msg.event_id == large_id
-    assert second_msg.payload == {"blob": large_blob}
-    assert second_msg.metadata == {"oversized": True}
-    await backend.ack(second_msg.event_id)
-    assert await backend.load_checkpoint("orders") == large_id
-    await backend.shutdown()
-
-    restarted_cfg = SQLiteAsyncConfig(connection_config={"database": str(db_path)})
-    restarted_backend = ChangeFeedAsyncEventBackend(
-        queue_store=SQLiteEventQueueStore(restarted_cfg),
-        notify_source=_InMemoryAsyncNotifySource(),
-        checkpoint_key="worker-orders-async",
-    )
-    assert await restarted_backend.load_checkpoint("orders") == large_id
-
-
-type ArrowWriteFormat = Literal["parquet", "arrow-ipc", "csv"]
 
 
 def _arrow_extension(file_format: ArrowWriteFormat) -> str:
@@ -2491,16 +1626,6 @@ def test_arrow_storage_pipeline_microbenchmark_skips_when_optional_extra_missing
     assert benchmark_arrow_storage_pipeline(iterations=1, rounds=1, warmup_rounds=0) is None
 
 
-_ARROW_FORMAT_SURFACES: tuple[str, ...] = (
-    "write_sync",
-    "write_async",
-    "cursor_sync",
-    "cursor_async",
-    "read_sync",
-    "read_async",
-)
-
-
 async def _run_arrow_format_surface(
     backend: SQLSpecObjectStoreBackend,
     surface: str,
@@ -2629,3 +1754,184 @@ def test_sqlspec_storage_registry_custom_backend_and_live_instance_alias(tmp_pat
     assert vtb_registry.is_backend_registered("vertebra") is True
     vtb_registry.clear()
     assert vtb_registry.is_backend_registered("vertebra") is True
+
+
+@pytest.mark.anyio
+async def test_fastpath_zero_copy_arrow_cursor_and_streaming_storage() -> None:
+    """Verify FastPath zero-copy ArrowCursor and StreamingStorageResponse across all framework adapters."""
+    ipc_payload = b"ARROW1\x00\x00test-arrow-ipc-payload"
+    cursor = ArrowCursor(
+        ipc_payload,
+        rows=[(1, "alpha"), (2, "beta")],
+        columns=["id", "name"],
+    )
+    serialized = serialize_fastpath_special_result(cursor)
+    assert serialized is not None
+    status, headers, body = serialized
+    assert status == 200
+    assert (b"content-type", ARROW_STREAM_MEDIA_TYPE) in headers
+    assert body == ipc_payload
+
+    rust_cursor = RustArrowCursor.write_ipc_to_shm(unique_shm_name("fastpath"), ipc_payload, 2)
+    rust_serialized = serialize_fastpath_special_result(rust_cursor)
+    assert rust_serialized is not None
+    assert rust_serialized[2] == ipc_payload
+
+    coerced = _coerce_response(cursor, 1)
+    assert coerced.status == 200
+    assert bytes(coerced.body) == ipc_payload
+
+    direct_resp = StreamingStorageResponse(
+        content_type="application/parquet",
+        etag="etag-123",
+        content_range="bytes 0-15/16",
+        data=b"PAR1-binary-data",
+    )
+    direct_tuple = serialize_fastpath_special_result(direct_resp)
+    assert direct_tuple is not None
+    assert direct_tuple[0] == 206
+    assert (b"content-type", b"application/parquet") in direct_tuple[1]
+    assert (b"etag", b'"etag-123"') in direct_tuple[1]
+    assert (b"content-range", b"bytes 0-15/16") in direct_tuple[1]
+    assert direct_tuple[2] == b"PAR1-binary-data"
+
+    signed_resp = StreamingStorageResponse(
+        content_type="application/octet-stream",
+        etag="etag-signed",
+        signed_url="https://storage.googleapis.com/bucket/object?X-Goog-Signature=abc",
+    )
+    signed_tuple = serialize_fastpath_special_result(signed_resp)
+    assert signed_tuple is not None
+    assert signed_tuple[0] == 307
+    assert (
+        b"location",
+        b"https://storage.googleapis.com/bucket/object?X-Goog-Signature=abc",
+    ) in signed_tuple[1]
+    assert (
+        b"x-vertebra-signed-url",
+        b"https://storage.googleapis.com/bucket/object?X-Goog-Signature=abc",
+    ) in signed_tuple[1]
+
+    mem_store = SyncObjectStore.from_memory()
+    mem_store.put("reports/q1.bin", b"0123456789abcdef")
+    store_resp = StreamingStorageResponse(
+        store=mem_store,
+        key="reports/q1.bin",
+        total_size=16,
+        content_type="application/octet-stream",
+        etag="etag-q1",
+        range_start=0,
+        range_end=3,
+    )
+    store_tuple = serialize_fastpath_special_result(store_resp)
+    assert store_tuple is not None
+    assert store_tuple[0] == 206
+    assert store_tuple[2] == b"0123"
+
+    ls_plan = DirectPlan(
+        fn=lambda: cursor,
+        is_async=False,
+        status_code=200,
+        media_type="application/json",
+        path_param_names=(),
+        query_params=(),
+        body_param=None,
+        body_type=None,
+        json_headers=[(b"content-type", b"application/json")],
+        text_headers=[(b"content-type", b"text/plain")],
+        raw_bytes_headers=[(b"content-type", b"application/octet-stream")],
+    )
+    ls_out = await execute_direct_signature_plan(
+        ls_plan,
+        scope={},
+        path_params={},
+        receive=None,
+        body=b"",
+    )
+    assert ls_out is not None
+    assert ls_out[2] == ipc_payload
+
+    fa_compiled = FastAPICompiledRoute(
+        handler_id=1,
+        method="GET",
+        path_template="/parquet",
+        route=None,
+        endpoint=lambda: direct_resp,
+        is_async=False,
+        status_code=200,
+        has_middleware=False,
+        has_custom_exception_handlers=False,
+        dependant_plan=None,
+        request_param_name=None,
+        path_param_names=(),
+        query_params=(),
+        body_param_name=None,
+        body_type=None,
+        body_is_msgspec=False,
+        body_is_pydantic=False,
+        response_serializer=None,
+    )
+    fa_out = await dispatch_fastapi_direct(
+        fa_compiled,
+        scope={},
+        path_params={},
+        body=b"",
+        receive=None,
+        send=None,
+    )
+    assert fa_out is not None
+    assert fa_out[2] == b"PAR1-binary-data"
+
+    st_compiled = StarletteCompiledRoute(
+        handler_id=2,
+        method="GET",
+        path_template="/arrow",
+        route=None,
+        endpoint=lambda _req: cursor,
+        is_async=False,
+        has_middleware=False,
+    )
+    st_out = await dispatch_starlette_direct(
+        st_compiled,
+        scope={
+            "type": "http",
+            "method": "GET",
+            "path": "/arrow",
+            "headers": [],
+            "query_string": b"",
+        },
+        body=b"",
+        receive=None,
+        send=None,
+    )
+    assert st_out is not None
+    assert st_out[2] == ipc_payload
+
+    fl_compiled = FlaskCompiledRoute(
+        handler_id=3,
+        endpoint="arrow_view",
+        rule="/arrow",
+        view_func=lambda: cursor,
+        is_async=False,
+        status_code=200,
+    )
+    fl_resp = dispatch_wsgi_direct(fl_compiled, {}, {})
+    assert fl_resp is not None
+    assert bytes(fl_resp.body) == ipc_payload
+
+    dj_compiled = DjangoCompiledRoute(
+        handler_id=4,
+        name="storage_view",
+        pattern="/storage",
+        callback=lambda: direct_resp,
+        is_async=False,
+        status_code=200,
+        accepts_request=False,
+    )
+    dj_resp = dispatch_django_direct(
+        dj_compiled,
+        Request.from_parts(method="GET", path="/storage", body=b""),
+        {},
+    )
+    assert dj_resp is not None
+    assert bytes(dj_resp.body) == b"PAR1-binary-data"

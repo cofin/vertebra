@@ -21,6 +21,8 @@ import pytest
 from vertebra._vertebra import (
     aws_rds_root_ca_pem,
 )
+from vertebra.db.adapters.mysql import MySQLConfig, SyncMySQLDriver
+from vertebra.db.adapters.postgres import PostgreSQLConfig, SyncPostgreSQLDriver
 from vertebra.db.driver import (
     AZURE_MSSQL_SCOPE,
     AZURE_MYSQL_SCOPE,
@@ -1709,3 +1711,33 @@ def test_aws_incomplete_web_identity_profile_still_raises(
 def test_is_loopback_host_strips_zone_only_for_ipv6_literals(host: str, expected: bool) -> None:
     """Verify a `%zone` suffix is honoured only on IPv6 literals and never turns a hostname into loopback."""
     assert is_loopback_host(host) is expected
+
+
+@pytest.mark.anyio
+async def test_direct_tcp_iam_auth_for_postgres_and_mysql() -> None:
+    """Verify direct TCP/TLS (:5432 and :3306) IAM token password resolution without Auth Proxy socket dialers."""
+    pg_cfg = PostgreSQLConfig(
+        dsn="postgresql://iam_sa_user@10.128.0.10:5432/appdb",
+        enable_iam_auth=True,
+        iam_auth_options={"access_token": "oauth2-direct-pg-5432-token"},
+    )
+    assert pg_cfg.to_cloud_dialer_config() is None
+    assert pg_cfg.resolve_iam_password_sync() == "oauth2-direct-pg-5432-token"
+    assert await pg_cfg.resolve_iam_password_async() == "oauth2-direct-pg-5432-token"
+    pg_driver = SyncPostgreSQLDriver(pg_cfg)
+    assert pg_driver.dialer is None
+
+    mysql_cfg = MySQLConfig(
+        dsn="mysql://iam_sa_user@10.128.0.11:3306/appdb",
+        enable_iam_auth=True,
+        iam_auth_options={"access_token": "oauth2-direct-mysql-3306-token"},
+    )
+    assert mysql_cfg.to_cloud_dialer_config() is None
+    assert mysql_cfg.resolve_iam_password_sync() == "oauth2-direct-mysql-3306-token"
+    assert await mysql_cfg.resolve_iam_password_async() == "oauth2-direct-mysql-3306-token"
+    dsn_params = mysql_cfg.parse_dsn_params_sync()
+    assert dsn_params["host"] == "10.128.0.11"
+    assert dsn_params["port"] == 3306
+    assert dsn_params["password"] == "oauth2-direct-mysql-3306-token"
+    mysql_driver = SyncMySQLDriver(mysql_cfg)
+    assert mysql_driver.dialer is None

@@ -1,0 +1,454 @@
+"""Unit tests for SQLAlchemy Vector, MsgspecJSON, and Oracle JSONB column types."""
+
+from __future__ import annotations
+
+import array
+import importlib.util
+import warnings
+from typing import TYPE_CHECKING, Any, cast
+
+import pytest
+from advanced_alchemy.types import ORA_JSONB, JsonB
+from sqlalchemy import JSON as SAJSON
+from sqlalchemy import Column, Integer, MetaData, Table, create_engine, insert, select
+from sqlalchemy import Uuid as SAUuid
+from sqlalchemy.dialects import oracle as sa_oracle
+from sqlalchemy.dialects import postgresql as sa_postgresql
+from sqlalchemy.dialects import sqlite as sa_sqlite
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.schema import CreateTable
+
+import vertebra._oracle as _oracle_native
+from tests.unit.db.adapters.oracle._doubles import _StubAsyncOracleClient, _StubSyncOracleClient
+from vertebra.db.adapters.oracle import (
+    AsyncOracleDriver,
+    OracleConfig,
+    SyncOracleDriver,
+)
+from vertebra.db.dbapi import (
+    BFILE,
+    BLOB,
+    CLOB,
+    FIXED_CHAR,
+    NCLOB,
+    AsyncDBAPIConnection,
+    AsyncDBAPIModule,
+    SyncDBAPIConnection,
+    SyncDBAPIModule,
+)
+from vertebra.extensions.sqlalchemy import (
+    HalfVector,
+    MsgspecJSON,
+    OracleVector,
+    PgVector,
+    SpannerVector,
+    SparseVector,
+    SyncMySQLDialect,
+    SyncOracleDialect,
+    SyncPostgreSQLDialect,
+    SyncSQLiteDialect,
+    Vector,
+)
+from vertebra.extensions.sqlalchemy.async_adapter import (
+    SQLAlchemyAsyncDBAPI,
+)
+from vertebra.extensions.sqlalchemy.dialects import (
+    AsyncMSSQLDialect,
+    AsyncMySQLDialect,
+    AsyncOracleDialect,
+    AsyncPostgreSQLDialect,
+    SyncMSSQLDialect,
+)
+
+if TYPE_CHECKING:
+    pass
+
+
+_HAS_DUCKDB_ENGINE = importlib.util.find_spec("duckdb_engine") is not None
+_HAS_SQLALCHEMY_GCP = (
+    importlib.util.find_spec("sqlalchemy_bigquery") is not None
+    and importlib.util.find_spec("google.cloud.sqlalchemy_spanner") is not None
+)
+SyncDuckDBDialect: Any = None
+if _HAS_DUCKDB_ENGINE:
+    from vertebra.extensions.sqlalchemy.dialects import (
+        SyncDuckDBDialect as _SyncDuckDBDialect,
+    )
+
+    SyncDuckDBDialect = _SyncDuckDBDialect
+
+AsyncSpangresDialect: Any = None
+SyncBigQueryDialect: Any = None
+SyncSpangresDialect: Any = None
+SyncSpannerDialect: Any = None
+if _HAS_SQLALCHEMY_GCP:
+    from vertebra.extensions.sqlalchemy.dialects import (
+        AsyncSpangresDialect as _AsyncSpangresDialect,
+    )
+    from vertebra.extensions.sqlalchemy.dialects import (
+        SyncBigQueryDialect as _SyncBigQueryDialect,
+    )
+    from vertebra.extensions.sqlalchemy.dialects import (
+        SyncSpangresDialect as _SyncSpangresDialect,
+    )
+    from vertebra.extensions.sqlalchemy.dialects import (
+        SyncSpannerDialect as _SyncSpannerDialect,
+    )
+
+    AsyncSpangresDialect = _AsyncSpangresDialect
+    SyncBigQueryDialect = _SyncBigQueryDialect
+    SyncSpangresDialect = _SyncSpangresDialect
+    SyncSpannerDialect = _SyncSpannerDialect
+
+
+def test_vector_and_msgspec_json_types_across_dialects() -> None:
+    """Verify Vector and MsgspecJSON DDL compilation, bind processing, and Core distance expressions."""
+    vec_type = Vector(768, precision="float32", column_name="embedding")
+    assert vec_type.get_col_spec("postgresql+vtb") == "VECTOR(768)"
+    assert vec_type.get_col_spec("oracle+vtb") == "VECTOR(768, FLOAT32)"
+    assert vec_type.get_col_spec("mysql+vtb") == "VECTOR(768)"
+    assert vec_type.get_col_spec("sqlite+vtb") == "BLOB"
+
+    ora_bind = vec_type.process_bind_param([0.25, 0.5], "oracle+vtb")
+    assert isinstance(ora_bind, array.array)
+    pg_bind = vec_type.process_bind_param([0.25, 0.5], "postgresql+vtb")
+    assert pg_bind == "[0.25,0.5]"
+    assert vec_type.process_result_value(pg_bind, "postgresql+vtb") == [0.25, 0.5]
+
+    tbl = Table("items", MetaData(), Column("embedding", vec_type))
+    ora_sql = str(
+        select(tbl).where(tbl.c.embedding.cosine_distance([1.0, 0.0]) < 0.5).compile(dialect=SyncOracleDialect())
+    )
+    assert "VECTOR_DISTANCE(items.embedding," in ora_sql and "COSINE" in ora_sql
+    pg_sql = str(
+        select(tbl)
+        .where(tbl.c.embedding.cosine_distance([1.0, 0.0]) < 0.5)
+        .compile(dialect=cast(Any, SyncPostgreSQLDialect)())
+    )
+    assert "items.embedding <=>" in pg_sql
+    mysql_sql = str(
+        select(tbl).where(tbl.c.embedding.cosine_distance([1.0, 0.0]) < 0.5).compile(dialect=SyncMySQLDialect())
+    )
+    assert "DISTANCE_COSINE(items.embedding," in mysql_sql
+
+    mjson = MsgspecJSON()
+    assert mjson.get_col_spec("postgresql+vtb") == "JSONB"
+    assert mjson.get_col_spec("sqlite+vtb") == "JSONB"
+    assert mjson.get_col_spec("oracle+vtb") == "JSON"
+    assert mjson.process_result_value(memoryview(b'\x01{"a":1}'), "postgresql+vtb") == {"a": 1}
+
+
+@pytest.mark.parametrize(
+    ("dialect_cls", "expected_where_token", "expected_order_token"),
+    [
+        (SyncPostgreSQLDialect, "<=>", "<->"),
+        (SyncSpangresDialect, "<=>", "<->"),
+        (SyncOracleDialect, "VECTOR_DISTANCE", "VECTOR_DISTANCE"),
+        (SyncMySQLDialect, "DISTANCE_COSINE", "DISTANCE_EUCLIDEAN"),
+        (SyncSpannerDialect, "COSINE_DISTANCE", "EUCLIDEAN_DISTANCE"),
+        (SyncBigQueryDialect, "COSINE_DISTANCE", "EUCLIDEAN_DISTANCE"),
+    ],
+)
+def test_vector_comparator_compiles_in_select_where_and_order_by(
+    dialect_cls: type[Any],
+    expected_where_token: str,
+    expected_order_token: str,
+) -> None:
+    """Verify Vector.Comparator expressions compile in where() and order_by() across all vector dialects."""
+    if dialect_cls is None:
+        pytest.skip("optional SQLAlchemy dialect package not installed")
+    for vector_type in (
+        Vector(3),
+        PgVector(3),
+        HalfVector(3),
+        SparseVector(3),
+        OracleVector(3),
+        SpannerVector(3),
+    ):
+        tbl = Table("docs", MetaData(), Column("id", Integer, primary_key=True), Column("embedding", vector_type))
+        stmt = (
+            select(tbl)
+            .where(tbl.c.embedding.cosine_distance([0.1, 0.2, 0.3]) < 0.5)
+            .order_by(tbl.c.embedding.l2_distance([0.1, 0.2, 0.3]))
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            compiled = stmt.compile(dialect=dialect_cls())
+        assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        sql_text = str(compiled)
+        assert expected_where_token in sql_text
+        assert expected_order_token in sql_text
+        assert compiled.params
+
+    unsupported_tbl = Table("docs", MetaData(), Column("embedding", Vector(3)))
+    unsupported_stmt = select(unsupported_tbl).order_by(unsupported_tbl.c.embedding.cosine_distance([0.1, 0.2, 0.3]))
+    unsupported_dialects: tuple[Any, ...] = (
+        (SyncDuckDBDialect, SyncSQLiteDialect) if _HAS_DUCKDB_ENGINE else (SyncSQLiteDialect,)
+    )
+    for unsupported_cls in unsupported_dialects:
+        with pytest.raises(NotImplementedError):
+            unsupported_stmt.compile(dialect=unsupported_cls())
+
+
+@pytest.mark.skipif(not _HAS_SQLALCHEMY_GCP, reason="sqlalchemy GCP dialects require Python < 3.14")
+@pytest.mark.parametrize("dialect_cls", [SyncSpangresDialect, AsyncSpangresDialect])
+def test_vector_spangres_ddl_compilation(dialect_cls: type[Any]) -> None:
+    """Verify CreateTable compiles Vector(768) and Vector() cleanly on sync and async Spangres dialects."""
+    meta = MetaData()
+    tbl_dim = Table("docs_dim", meta, Column("embedding", Vector(768)))
+    tbl_unbounded = Table("docs_any", meta, Column("embedding", Vector()))
+    sp_dialect = dialect_cls()
+    assert "VECTOR(768)" in str(CreateTable(tbl_dim).compile(dialect=sp_dialect))
+    assert "VECTOR" in str(CreateTable(tbl_unbounded).compile(dialect=sp_dialect))
+
+
+def test_msgspec_json_dialect_impls_and_sqlite_jsonb_roundtrip() -> None:
+    """Verify MsgspecJSON dialect impl mapping, str bind encoding, and live SQLite JSONB round-trips."""
+    mjson = MsgspecJSON()
+    assert isinstance(mjson.load_dialect_impl(cast(Any, SyncPostgreSQLDialect)()), sa_postgresql.JSONB)
+    assert isinstance(mjson.load_dialect_impl(SyncSQLiteDialect()), sa_sqlite.JSONB)
+    mssql_dialect = cast(Any, SyncMSSQLDialect)()
+    mssql_impl = mjson.load_dialect_impl(mssql_dialect)
+    assert mssql_impl.compile(dialect=mssql_dialect) == "NVARCHAR(max)"
+    assert isinstance(mjson.load_dialect_impl(SyncOracleDialect()), sa_oracle.JSON)
+    assert isinstance(mjson.load_dialect_impl(SyncMySQLDialect()), SAJSON)
+    if _HAS_SQLALCHEMY_GCP:
+        assert isinstance(mjson.load_dialect_impl(cast(Any, SyncSpangresDialect)()), sa_postgresql.JSONB)
+        assert type(mjson.load_dialect_impl(SyncBigQueryDialect())) is SAJSON
+        assert type(mjson.load_dialect_impl(SyncSpannerDialect())) is SAJSON
+    if _HAS_DUCKDB_ENGINE:
+        assert type(mjson.load_dialect_impl(SyncDuckDBDialect())) is SAJSON
+
+    assert mjson.process_bind_param("hello", SyncSQLiteDialect()) == '"hello"'
+    assert mjson.process_result_value(memoryview(b'{"k": 2}'), SyncSQLiteDialect()) == {"k": 2}
+
+    engine = create_engine("sqlite+vtb:///:memory:")
+    meta = MetaData()
+    items = Table("json_items", meta, Column("id", Integer, primary_key=True), Column("data", MsgspecJSON()))
+    ddl_sql = str(CreateTable(items).compile(engine))
+    assert "JSONB" in ddl_sql
+    with engine.begin() as conn:
+        meta.create_all(conn)
+        conn.execute(
+            insert(items),
+            [
+                {"id": 1, "data": {"nested": [1, 2]}},
+                {"id": 2, "data": ["alpha", "beta"]},
+                {"id": 3, "data": "hello"},
+                {"id": 4, "data": None},
+            ],
+        )
+        rows = conn.execute(select(items).order_by(items.c.id)).fetchall()
+        assert rows == [
+            (1, {"nested": [1, 2]}),
+            (2, ["alpha", "beta"]),
+            (3, "hello"),
+            (4, None),
+        ]
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "dialect_cls",
+    [
+        SyncPostgreSQLDialect,
+        AsyncPostgreSQLDialect,
+        SyncOracleDialect,
+        AsyncOracleDialect,
+        SyncMySQLDialect,
+        AsyncMySQLDialect,
+        SyncMSSQLDialect,
+        AsyncMSSQLDialect,
+    ],
+)
+def test_sqlalchemy_dialects_type_descriptor(dialect_cls: type[Any]) -> None:
+    """SQLAlchemy dialects adapt colspecs via instance type_descriptor."""
+    vec = Vector(4)
+    mjson = MsgspecJSON()
+    generic_json = SAJSON()
+    generic_uuid = SAUuid()
+    inst = dialect_cls()
+    assert inst.type_descriptor(vec) is vec
+    assert inst.type_descriptor(mjson) is mjson
+    assert inst.type_descriptor(generic_json) is not None
+    assert inst.type_descriptor(generic_uuid) is not None
+    if dialect_cls is SyncPostgreSQLDialect:
+        assert type(inst.type_descriptor(generic_json)) is not SAJSON
+
+
+class _OracleJsonBlobClient(_StubSyncOracleClient):
+    """In-memory Oracle native client double servicing SQLAlchemy init and BLOB JSON round-trips."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows_by_id: dict[int, tuple[bytes | None, bytes | None]] = {}
+
+    def query(
+        self,
+        sql: str,
+        params: Any = None,
+        *,
+        out_binds: Any = None,
+        fetch_decimals: bool = False,
+        enable_lowercase_column_names: bool | None = None,
+    ) -> _oracle_native.OracleQueryResult:
+        super().query(
+            sql,
+            params,
+            out_binds=out_binds,
+            fetch_decimals=fetch_decimals,
+            enable_lowercase_column_names=enable_lowercase_column_names,
+        )
+        lower_sql = sql.lower()
+        if "product_component_version" in lower_sql:
+            col = _oracle_native.OracleColumn("version", "VARCHAR2")
+            return _oracle_native.OracleQueryResult([col], [("23.4.0.0.0",)], rowcount=1)
+        if "current_schema" in lower_sql:
+            col = _oracle_native.OracleColumn("schema", "VARCHAR2")
+            return _oracle_native.OracleQueryResult([col], [("APP_OWNER",)], rowcount=1)
+        if "v$parameter" in lower_sql:
+            col = _oracle_native.OracleColumn("value", "VARCHAR2")
+            return _oracle_native.OracleQueryResult([col], [("23.4.0.0.0",)], rowcount=1)
+        row_id = int(params["id_1"]) if isinstance(params, dict) and "id_1" in params else 1
+        stored = self.rows_by_id.get(row_id)
+        cols = [
+            _oracle_native.OracleColumn("native_data", "BLOB"),
+            _oracle_native.OracleColumn("legacy_data", "BLOB"),
+        ]
+        rows = [stored] if stored is not None else []
+        return _oracle_native.OracleQueryResult(cols, rows, rowcount=len(rows))
+
+    def execute(
+        self,
+        sql: str,
+        params: Any = None,
+        *,
+        out_binds: Any = None,
+        fetch_decimals: bool = False,
+        enable_lowercase_column_names: bool | None = None,
+    ) -> _oracle_native.OracleQueryResult:
+        super().execute(
+            sql,
+            params,
+            out_binds=out_binds,
+            fetch_decimals=fetch_decimals,
+            enable_lowercase_column_names=enable_lowercase_column_names,
+        )
+        assert isinstance(params, dict)
+        assert "ret_0" not in params
+        assert "ret_1" not in params
+        row_id = int(params["id"])
+        native_val = params.get("native_data")
+        legacy_val = params.get("legacy_data")
+        assert native_val is None or isinstance(native_val, bytes)
+        assert legacy_val is None or isinstance(legacy_val, bytes)
+        self.rows_by_id[row_id] = (native_val, legacy_val)
+        return _oracle_native.OracleQueryResult(
+            [],
+            [],
+            rowcount=1,
+            out_binds={"ret_0": native_val, "ret_1": legacy_val},
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("row_id", "payload"),
+    [
+        (1, {"key": "value"}),
+        (2, {"text": "é" * 33_000, "numbers": [7, 1.25]}),
+        (3, '{"already_json": 1}'),
+        (4, None),
+    ],
+)
+async def test_advanced_alchemy_1130b2_oracle_jsonb_blob_transport_and_returning(
+    asynchronous: bool,
+    row_id: int,
+    payload: Any,
+) -> None:
+    """Verify Advanced Alchemy 1.13.0b2 ORA_JSONB/JsonB DDL, DBAPI BLOB types, and RETURNING round-trips."""
+    sync_dbapi = SyncDBAPIModule(dialect="oracle")
+    async_dbapi = AsyncDBAPIModule(dialect="oracle")
+    sa_async_dbapi = SQLAlchemyAsyncDBAPI(dialect="oracle")
+    for mod in (sync_dbapi, async_dbapi, sa_async_dbapi):
+        assert mod.BLOB is BLOB
+        assert mod.BFILE is BFILE
+        assert mod.CLOB is CLOB
+        assert mod.NCLOB is NCLOB
+        assert mod.FIXED_CHAR is FIXED_CHAR
+        assert mod.BLOB == "BLOB"
+
+    meta = MetaData()
+    docs = Table(
+        "aa_ora_json_docs",
+        meta,
+        Column("id", Integer, primary_key=True, autoincrement=False),
+        Column("native_data", JsonB),
+        Column("legacy_data", ORA_JSONB(use_blob=True)),
+    )
+
+    dialect_23 = SyncOracleDialect()
+    dialect_23.server_version_info = (23, 4)
+    ddl_23 = str(CreateTable(docs).compile(dialect=dialect_23)).upper()
+    select_23 = str(select(docs.c.native_data, docs.c.legacy_data).compile(dialect=dialect_23)).upper()
+    assert "NATIVE_DATA JSON" in ddl_23
+    assert "LEGACY_DATA BLOB" in ddl_23
+    assert "LEGACY_DATA IS JSON" in ddl_23
+    assert "JSON_SERIALIZE(AA_ORA_JSON_DOCS.NATIVE_DATA RETURNING BLOB)" in select_23
+
+    dialect_19 = SyncOracleDialect()
+    dialect_19.server_version_info = (19, 0)
+    ddl_19 = str(CreateTable(docs).compile(dialect=dialect_19)).upper()
+    assert "NATIVE_DATA BLOB" in ddl_19
+    assert "NATIVE_DATA IS JSON" in ddl_19
+
+    ins_stmt = (
+        docs.insert()
+        .values(id=row_id, native_data=payload, legacy_data=payload)
+        .returning(docs.c.native_data, docs.c.legacy_data)
+    )
+    sel_stmt = select(docs.c.native_data, docs.c.legacy_data).where(docs.c.id == row_id)
+
+    if not asynchronous:
+        sync_client = _OracleJsonBlobClient()
+        sync_driver = SyncOracleDriver(OracleConfig(), client=sync_client)
+        sync_engine = create_engine(
+            "oracle+vtb://scott:tiger@localhost:1521/freepdb1",
+            creator=lambda: SyncDBAPIConnection("oracle+vtb://localhost", driver=sync_driver),
+        )
+        try:
+            with sync_engine.begin() as conn:
+                ret_row = conn.execute(ins_stmt).one()
+                assert ret_row.native_data == payload
+                assert ret_row.legacy_data == payload
+                fetched_row = conn.execute(sel_stmt).one()
+                assert fetched_row.native_data == payload
+                assert fetched_row.legacy_data == payload
+            exec_calls = [data for kind, data in sync_client.calls if kind == "execute"]
+            assert len(exec_calls) == 1
+            assert exec_calls[0]["out_binds"] == {"ret_0": "BLOB", "ret_1": "BLOB"}
+        finally:
+            sync_engine.dispose()
+        return
+
+    async_stub = _StubAsyncOracleClient()
+    async_stub._sync = _OracleJsonBlobClient()
+    async_driver = AsyncOracleDriver(OracleConfig(), client=async_stub)
+    async_engine = create_async_engine(
+        "oracle+vtb_async://scott:tiger@localhost:1521/freepdb1",
+        async_creator=lambda: AsyncDBAPIConnection("oracle+vtb_async://localhost", driver=async_driver),
+    )
+    try:
+        async with async_engine.begin() as aconn:
+            aret_row = (await aconn.execute(ins_stmt)).one()
+            assert aret_row.native_data == payload
+            assert aret_row.legacy_data == payload
+            afetched_row = (await aconn.execute(sel_stmt)).one()
+            assert afetched_row.native_data == payload
+            assert afetched_row.legacy_data == payload
+        aexec_calls = [data for kind, data in async_stub.calls if kind == "execute"]
+        assert len(aexec_calls) == 1
+        assert aexec_calls[0]["out_binds"] == {"ret_0": "BLOB", "ret_1": "BLOB"}
+    finally:
+        await async_engine.dispose()

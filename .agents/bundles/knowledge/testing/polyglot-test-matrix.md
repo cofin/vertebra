@@ -114,16 +114,16 @@ sources:
     resource: src/py/vertebra/agent/mcp/registry.py
     title: Unified ToolRegistry implementation
   - id: src-sqlalchemy-dialect-tests
-    resource: src/py/tests/unit/extensions/test_sqlalchemy_vtb_dialects_and_dbapi.py
+    resource: src/py/tests/unit/extensions/sqlalchemy/test_dialects.py
     title: SQLAlchemy 2.1 +vtb dialects, types, Alembic, and PEP 249 DBAPI tests
   - id: src-sqlspec-stack-tests
     resource: src/py/tests/unit/extensions/sqlspec/test_stacks.py
     title: SQLSpec StatementStack execution tests
   - id: src-broker-proxy-tests
-    resource: src/py/tests/unit/extensions/test_sqlalchemy_and_sqlspec_broker_proxy.py
+    resource: src/py/tests/unit/extensions/sqlalchemy/test_pool.py
     title: SyncBrokerPool and AsyncBrokerPool isolation tests
   - id: src-ext-cache-adk-tests
-    resource: src/py/tests/unit/extensions/test_extensions_cache_adk_and_events.py
+    resource: src/py/tests/unit/extensions/alchemy/test_cache.py
     title: Alchemy cache regions unit tests
   - id: src-bigquery-stack-regressions
     resource: src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery.py
@@ -147,7 +147,7 @@ sources:
     resource: src/py/tests/unit/tools/test_postgres_benchmarks.py
     title: Offline PostgreSQL benchmark schema and comparator CLI unit tests
   - id: src-provider-regressions
-    resource: src/py/tests/unit/extensions/test_gcp_adapters_and_sqlalchemy.py
+    resource: src/py/tests/unit/db/adapters/spanner/test_tools.py
     title: Native provider ownership, lazy resolution, policy and driver error regressions
   - id: src-provider-schema-regressions
     resource: src/py/tests/unit/agent/test_core_and_observability.py
@@ -307,10 +307,10 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-tests-unit-agent-mcp-sessions-py]: `src/py/tests/unit/agent/test_mcp_protocol_sessions_and_sse.py` — MCP protocol negotiation, session store, batching, and SSE conformance suite.
 [^src-tests-unit-agent-mcp-skills-py]: `src/py/tests/unit/agent/test_mcp_skills_and_ui_extensions.py` — MCP notifications, resource subscriptions, skills, UI extensions, and WebMCP suite.
 [^src-agent-mcp-registry-py]: `src/py/vertebra/agent/mcp/registry.py` — Unified ToolRegistry implementation.
-[^src-sqlalchemy-dialect-tests]: `src/py/tests/unit/extensions/test_sqlalchemy_vtb_dialects_and_dbapi.py` — SQLAlchemy 2.1 +vtb dialects, types, Alembic, and PEP 249 DBAPI tests.
+[^src-sqlalchemy-dialect-tests]: `src/py/tests/unit/extensions/sqlalchemy/test_dialects.py` — SQLAlchemy 2.1 +vtb dialects, types, Alembic, and PEP 249 DBAPI tests.
 [^src-sqlspec-stack-tests]: `src/py/tests/unit/extensions/sqlspec/test_stacks.py` — SQLSpec StatementStack execution tests.
-[^src-broker-proxy-tests]: `src/py/tests/unit/extensions/test_sqlalchemy_and_sqlspec_broker_proxy.py` — SyncBrokerPool and AsyncBrokerPool isolation tests.
-[^src-ext-cache-adk-tests]: `src/py/tests/unit/extensions/test_extensions_cache_adk_and_events.py` — Alchemy cache regions unit tests.
+[^src-broker-proxy-tests]: `src/py/tests/unit/extensions/sqlalchemy/test_pool.py` — SyncBrokerPool and AsyncBrokerPool isolation tests.
+[^src-ext-cache-adk-tests]: `src/py/tests/unit/extensions/alchemy/test_cache.py` — Alchemy cache regions unit tests.
 [^src-bigquery-stack-regressions]: `src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery.py` — Actual BigQuery driver stack execution over loopback REST.
 [^src-spanner-stack-regressions]: `src/py/tests/unit/extensions/sqlspec/adapters/test_spanner.py` — Actual Spanner driver stack execution over external client ports.
 [^src-verify-postgres-wheel]: `tools/scripts/verify_postgres_wheel.py` — Standalone vertebra-postgres wheel, sdist, and 14-class isolation verifier.
@@ -318,7 +318,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-db-cdc-tests]: `src/py/tests/unit/db/test_cdc.py` — ChangeFeed CDC spill bridge and logical emit unit tests.
 [^src-datafusion-tests]: `src/py/tests/unit/db/adapters/datafusion/test_datafusion.py` — Embedded DataFusion engine, object store parquet, and memfd SHM unit tests.
 [^src-postgres-bench-tests]: `src/py/tests/unit/tools/test_postgres_benchmarks.py` — Offline PostgreSQL benchmark schema and comparator CLI unit tests.
-[^src-provider-regressions]: `src/py/tests/unit/extensions/test_gcp_adapters_and_sqlalchemy.py` — Native provider ownership, lazy resolution, policy and driver error regressions.
+[^src-provider-regressions]: `src/py/tests/unit/db/adapters/spanner/test_tools.py` — Native provider ownership, lazy resolution, policy and driver error regressions.
 [^src-provider-schema-regressions]: `src/py/tests/unit/agent/test_core_and_observability.py` — Neutral provider schema and validation boundaries.
 [^src-provider-snapshot-regressions]: `src/py/tests/unit/agent/test_runtime_and_workflows.py` — Approval binding and nested invocation ownership across controlled suspension.
 [^src-db-channels-dialers-tests]: `src/py/tests/unit/db/dialer/test_cloudsql_alloydb.py` — Cloud SQL and AlloyDB zero-sidecar mTLS dialer tests.

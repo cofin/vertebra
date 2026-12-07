@@ -40,7 +40,7 @@ from tests.unit.extensions.sqlspec._doubles import (
 )
 from tests.unit.extensions.sqlspec.adapters._doubles import StoreFakeSpannerClient
 from vertebra._spanner import SyncSpannerCursor
-from vertebra._vertebra import SpannerError
+from vertebra._vertebra import SpannerError, SyncGcpTokenCache
 from vertebra.db.adapters.spanner import (
     AsyncSpannerDriver,
     Mutation,
@@ -90,6 +90,7 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
     default_statement_config,
     farm_fingerprint_shard,
     farmhash_fingerprint64,
+    resolve_spanner_config,
 )
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.storage import ArtifactReference
@@ -2109,3 +2110,25 @@ def test_spanner_resolve_last_inserted_id_returns_none(mode: str) -> None:
     conn = _CountingSpannerConnection(asynchronous=(mode == "async"))
     adapter: Any = SpannerSyncDriver(conn) if mode == "sync" else SpannerAsyncDriver(conn)
     assert adapter.resolve_last_inserted_id(FakeCursorWithRowId()) is None
+
+
+@pytest.mark.parametrize("source_kind", ["kwargs", "mapping", "dsn", "config"])
+def test_resolve_spanner_config_forwards_token_cache(source_kind: str) -> None:
+    """Verify resolve_spanner_config forwards shared GcpTokenCache instances across all input forms."""
+    cache = SyncGcpTokenCache(
+        {"access_token": "sqlspec-sp-tok"},
+        ["https://www.googleapis.com/auth/spanner.data"],
+        allow_ambient_adc=False,
+    )
+    if source_kind == "kwargs":
+        resolved = resolve_spanner_config(project_id="p", instance_id="i", database_id="d", token_cache=cache)
+    elif source_kind == "mapping":
+        resolved = resolve_spanner_config(
+            {"project_id": "p", "instance_id": "i", "database_id": "d", "token_cache": cache}
+        )
+    elif source_kind == "dsn":
+        resolved = resolve_spanner_config("spanner://p/i/d", token_cache=cache)
+    else:
+        base_cfg = SpannerConfig(project_id="p", instance_id="i", database_id="d")
+        resolved = resolve_spanner_config(base_cfg, token_cache=cache)
+    assert resolved.token_cache is cache

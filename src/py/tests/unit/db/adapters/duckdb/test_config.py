@@ -24,7 +24,11 @@ from vertebra.db.adapters.duckdb import (
     DuckDBSecretConfig,
     SyncDuckDBDriver,
 )
+from vertebra.storage import GCSConfig
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.module_loader import import_optional
+
+native_duckdb = import_optional("vertebra._duckdb")
 
 
 @pytest.mark.parametrize(
@@ -395,3 +399,110 @@ async def test_async_duckdb_dynamic_secret_propagates_improper_configuration_err
         assert await tolerant_driver.select_value("SELECT 1") == 1
     finally:
         await tolerant_driver.close()
+
+
+def test_duckdb_secret_config_sql_builder() -> None:
+    """DuckDBSecretConfig renders cloud-agnostic CREATE OR REPLACE TEMPORARY SECRET statements with escaped literals."""
+    cfg = GCSConfig(bucket="lakehouse", access_token="mock-adc-bearer-token")
+    token = cfg.resolve_adc_token()
+    assert token == "mock-adc-bearer-token"
+
+    sql = DuckDBSecretConfig(
+        name="gcs_lake",
+        secret_type="gcs",
+        value={"bearer_token": token},
+    ).to_create_secret_sql()
+    assert sql == "CREATE OR REPLACE TEMPORARY SECRET gcs_lake (TYPE gcs, BEARER_TOKEN 'mock-adc-bearer-token')"
+
+    scoped_sql = DuckDBSecretConfig(
+        name="gcs_lake",
+        secret_type="gcs",
+        value={"bearer_token": token},
+        scope="gs://lakehouse/curated",
+    ).to_create_secret_sql()
+    assert (
+        scoped_sql
+        == "CREATE OR REPLACE TEMPORARY SECRET gcs_lake (TYPE gcs, BEARER_TOKEN 'mock-adc-bearer-token', SCOPE 'gs://lakehouse/curated')"
+    )
+
+    multi_scoped_sql = DuckDBSecretConfig(
+        name="gcs_lake",
+        secret_type="gcs",
+        value={"bearer_token": token},
+        scope=("gs://lakehouse/raw", "gcs://lakehouse/raw"),
+    ).to_create_secret_sql()
+    assert (
+        multi_scoped_sql
+        == "CREATE OR REPLACE TEMPORARY SECRET gcs_lake (TYPE gcs, BEARER_TOKEN 'mock-adc-bearer-token', SCOPE ['gs://lakehouse/raw', 'gcs://lakehouse/raw'])"
+    )
+
+    with pytest.raises(InterfaceError, match="Invalid SQL identifier"):
+        DuckDBSecretConfig(
+            name="bad-name;DROP TABLE x",
+            secret_type="gcs",
+            value={"bearer_token": token},
+        ).to_create_secret_sql()
+
+
+@pytest.mark.parametrize(
+    "token_val",
+    ["", "   "],
+    ids=["empty-token", "blank-token"],
+)
+def test_duckdb_secret_config_rejects_blank_sensitive_values(token_val: str) -> None:
+    """Blank credential strings fail loudly instead of emitting a broken DuckDB secret."""
+    with pytest.raises(ImproperConfigurationError, match="must not be empty"):
+        DuckDBSecretConfig(
+            name="my_secret",
+            secret_type="gcs",
+            value={"bearer_token": token_val},
+        ).to_create_secret_sql()
+
+
+@pytest.mark.parametrize(
+    ("token", "expected_literal"),
+    [("tok'en", "'tok''en'"), ("''", "''''''"), ("mock-oauth-token.a-b_c/d+e=", "'mock-oauth-token.a-b_c/d+e='")],
+    ids=["embedded-quote", "only-quotes", "oauth-charset"],
+)
+def test_duckdb_secret_config_escapes_quotes(token: str, expected_literal: str) -> None:
+    """Single quotes inside secret values are doubled so the literal cannot terminate early."""
+    sql = DuckDBSecretConfig(
+        name="gcs_lake",
+        secret_type="gcs",
+        value={"bearer_token": token},
+    ).to_create_secret_sql()
+    assert sql == f"CREATE OR REPLACE TEMPORARY SECRET gcs_lake (TYPE gcs, BEARER_TOKEN {expected_literal})"
+
+
+@pytest.mark.parametrize("token", ["tok\x00en", "tok\ren", "tok\nen"], ids=["nul", "cr", "lf"])
+def test_duckdb_secret_config_rejects_control_characters(token: str) -> None:
+    """Secret values carrying NUL, CR, or LF characters are rejected before any SQL is rendered."""
+    with pytest.raises(InterfaceError):
+        DuckDBSecretConfig(
+            name="gcs_lake",
+            secret_type="gcs",
+            value={"bearer_token": token},
+        ).to_create_secret_sql()
+
+
+@pytest.mark.skipif(native_duckdb is None, reason="vertebra._duckdb is not installed")
+def test_duckdb_secret_config_executes_against_duckdb() -> None:
+    """Rendered cloud-agnostic secrets execute cleanly against vertebra._duckdb."""
+    assert native_duckdb is not None
+    client = native_duckdb.SyncDuckDBClient()
+    try:
+        ddl = DuckDBSecretConfig(
+            name="http_lake",
+            secret_type="http",
+            value={"bearer_token": "tok'en"},
+        ).to_create_secret_sql()
+        client.execute(ddl)
+        cur = client.cursor()
+        cur.execute("SELECT name, type FROM duckdb_secrets() WHERE name = 'http_lake'")
+        row = cur.fetchone()
+        assert row is not None
+        assert cur.description is not None
+        secret = {col[0]: val for col, val in zip(cur.description, row, strict=True)}
+        assert secret == {"name": "http_lake", "type": "http"}
+    finally:
+        client.close()

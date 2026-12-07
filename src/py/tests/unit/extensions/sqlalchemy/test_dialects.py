@@ -1,14 +1,13 @@
-"""Unit and integration tests for SQLAlchemy 2.1 +vtb dialects, types, Alembic, and PEP 249 DBAPI."""
+"""Unit tests for SQLAlchemy 2.1 +vtb dialects, native cursors, and PEP 249 DBAPI integration."""
 
 from __future__ import annotations
 
-import array
 import asyncio
 import contextlib
+import importlib
 import importlib.util
 import subprocess
 import sys
-import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -17,26 +16,14 @@ import pytest
 from advanced_alchemy.base import UUIDAuditBase
 from advanced_alchemy.repository import SQLAlchemyAsyncRepository
 from advanced_alchemy.service import SQLAlchemyAsyncRepositoryService
-from advanced_alchemy.types import ORA_JSONB, JsonB
 from advanced_alchemy.types.file_object import FileObject, StoredObject
-from alembic.autogenerate import produce_migrations, render_python_code
-from alembic.ddl.impl import DefaultImpl
-from alembic.operations import Operations
-from alembic.operations.ops import ModifyTableOps, UpgradeOps
-from alembic.runtime.migration import MigrationContext as AlembicMigrationContext
-from sqlalchemy import JSON as SAJSON
 from sqlalchemy import Column, Integer, MetaData, String, Table, create_engine, delete, insert, select, text, update
-from sqlalchemy import Uuid as SAUuid
 from sqlalchemy import exc as sa_exc
-from sqlalchemy.dialects import oracle as sa_oracle
-from sqlalchemy.dialects import postgresql as sa_postgresql
 from sqlalchemy.dialects import registry
-from sqlalchemy.dialects import sqlite as sa_sqlite
 from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.pool import StaticPool
-from sqlalchemy.schema import CreateTable
 from sqlalchemy.util.concurrency import greenlet_spawn
 
 import vertebra._oracle as _oracle_native
@@ -46,7 +33,7 @@ from tests.unit.db.adapters.postgres._doubles.ports import (
     FakeSyncPostgresPool,
 )
 from tests.unit.extensions.sqlspec._doubles import NativeBindConnection
-from vertebra._sqlite import AsyncSQLiteCursor, SyncSQLiteCursor
+from vertebra._sqlite import SyncSQLiteCursor
 from vertebra.db import (
     DatabaseRegistry,
 )
@@ -69,20 +56,15 @@ from vertebra.db.adapters.sqlite import (
     SyncSQLiteDriver,
 )
 from vertebra.db.dbapi import (
-    BFILE,
-    BLOB,
-    CLOB,
-    FIXED_CHAR,
-    NCLOB,
     NUMBER,
     AsyncDBAPIConnection,
-    AsyncDBAPIModule,
     InterfaceError,
     OperationalError,
     ProgrammingError,
     SyncDBAPIConnection,
-    SyncDBAPIModule,
 )
+from vertebra.db.dialer import aws_rds_root_ca_pem
+from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
 from vertebra.extensions.alchemy import (
     ObjectStoreBackend,
     create_alchemy_plugin,
@@ -91,32 +73,15 @@ from vertebra.extensions.alchemy import (
 )
 from vertebra.extensions.broker.transport import BrokerConfig, SyncSHMBrokerTransport
 from vertebra.extensions.sqlalchemy import (
-    CreateVectorIndexOp,
-    CreateViewOp,
-    DropVectorIndexOp,
-    HalfVector,
     MsgspecJSON,
-    OracleVector,
-    PgVector,
-    SpannerVector,
-    SparseVector,
     SyncMySQLDialect,
     SyncOracleDialect,
     SyncPostgreSQLDialect,
     SyncSQLiteDialect,
     Vector,
 )
-from vertebra.extensions.sqlalchemy.alembic import (
-    BigQueryAlembicImpl,
-    DuckDBAlembicImpl,
-    SpangresAlembicImpl,
-    SpannerAlembicImpl,
-    render_item,
-)
 from vertebra.extensions.sqlalchemy.async_adapter import (
     AsyncAdapt_vertebra_connection,
-    AsyncAdapt_vertebra_cursor,
-    AsyncAdapt_vertebra_ss_cursor,
     SQLAlchemyAsyncDBAPI,
 )
 from vertebra.extensions.sqlalchemy.dialects import (
@@ -155,27 +120,26 @@ if _HAS_DUCKDB_ENGINE:
     SyncDuckDBDialect = _SyncDuckDBDialect
 
 AsyncSpangresDialect: Any = None
-SyncBigQueryDialect: Any = None
 SyncSpangresDialect: Any = None
-SyncSpannerDialect: Any = None
 if _HAS_SQLALCHEMY_GCP:
     from vertebra.extensions.sqlalchemy.dialects import (
         AsyncSpangresDialect as _AsyncSpangresDialect,
     )
     from vertebra.extensions.sqlalchemy.dialects import (
-        SyncBigQueryDialect as _SyncBigQueryDialect,
-    )
-    from vertebra.extensions.sqlalchemy.dialects import (
         SyncSpangresDialect as _SyncSpangresDialect,
-    )
-    from vertebra.extensions.sqlalchemy.dialects import (
-        SyncSpannerDialect as _SyncSpannerDialect,
     )
 
     AsyncSpangresDialect = _AsyncSpangresDialect
-    SyncBigQueryDialect = _SyncBigQueryDialect
     SyncSpangresDialect = _SyncSpangresDialect
-    SyncSpannerDialect = _SyncSpannerDialect
+
+AsyncDuckDBDialect: Any = None
+if _HAS_DUCKDB_ENGINE:
+    from vertebra.extensions.sqlalchemy.dialects import AsyncDuckDBDialect as _AsyncDuckDBDialect
+
+    AsyncDuckDBDialect = _AsyncDuckDBDialect
+
+
+_DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
 
 
 @pytest.mark.parametrize("autocommit", [False, True])
@@ -193,22 +157,6 @@ def test_sync_dialect_sqlite_transaction_ownership(autocommit: bool) -> None:
             assert driver.select_value("SELECT COUNT(*) FROM transaction_items") == 0
     finally:
         conn.close()
-
-
-@pytest.mark.anyio
-async def test_async_dialect_sqlite_transaction_ownership() -> None:
-    """AsyncAdapt_vertebra_connection owns transactions through SQLAlchemy's async adapter."""
-    driver = AsyncSQLiteDriver()
-    await driver.execute("CREATE TABLE transaction_items (id INTEGER)")
-    module = SQLAlchemyAsyncDBAPI(dialect="sqlite")
-    adapted = await greenlet_spawn(module.connect, driver=driver, share_pool=False)
-    try:
-        cursor = await greenlet_spawn(adapted.cursor)
-        await greenlet_spawn(cursor.execute, "INSERT INTO transaction_items VALUES (?)", (1,))
-        await greenlet_spawn(adapted.rollback)
-        assert await driver.select_value("SELECT COUNT(*) FROM transaction_items") == 0
-    finally:
-        await greenlet_spawn(adapted.close)
 
 
 @pytest.mark.parametrize("autocommit", [False, True])
@@ -373,115 +321,6 @@ async def test_sqlite_vtb_async_engine_ddl_dml_and_rollback() -> None:
 
 
 @pytest.mark.anyio
-async def test_async_adapter_never_calls_cursor_aenter(monkeypatch: pytest.MonkeyPatch) -> None:
-    """AsyncAdapt_vertebra_cursor executes statements without awaiting cursor.__aenter__."""
-    orig_cursor = AsyncSQLiteDriver.cursor
-
-    class _NoAenterCursorProxy:
-        def __init__(self, inner: Any) -> None:
-            self._inner = inner
-
-        async def __aenter__(self) -> Any:
-            msg = "cursor.__aenter__ must not be called"
-            raise AssertionError(msg)
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(self._inner, name)
-
-    monkeypatch.setattr(
-        AsyncSQLiteDriver,
-        "cursor",
-        lambda self, *args, **kwargs: _NoAenterCursorProxy(orig_cursor(self, *args, **kwargs)),
-    )
-    engine = create_async_engine("sqlite+vtb_async:///:memory:")
-    try:
-        async with engine.connect() as conn:
-            row = (await conn.execute(text("SELECT 1"))).one()
-            assert row == (1,)
-    finally:
-        await engine.dispose()
-
-
-@pytest.mark.anyio
-async def test_async_adapter_transaction_opens_on_first_statement() -> None:
-    """Driver reports in_transaction after the first statement and rollback discards uncommitted rows."""
-    engine = create_async_engine("sqlite+vtb_async:///:memory:")
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("CREATE TABLE tx_items (id INTEGER)"))
-
-        async with engine.connect() as conn:
-            raw_conn = await conn.get_raw_connection()
-            driver = cast("Any", raw_conn.driver_connection).driver
-            await conn.execute(text("INSERT INTO tx_items VALUES (1)"))
-            assert driver.in_transaction is True
-            await conn.rollback()
-            count = (await conn.execute(text("SELECT COUNT(*) FROM tx_items"))).scalar_one()
-            assert count == 0
-    finally:
-        await engine.dispose()
-
-
-@pytest.mark.anyio
-async def test_async_adapter_autocommit_isolation_level_opens_no_transaction(tmp_path: Path) -> None:
-    """Autocommit mode leaves driver.in_transaction False and exposes writes immediately."""
-    db_path = tmp_path / "autocommit.db"
-    url = f"sqlite+vtb_async:///{db_path}"
-    engine_a = create_async_engine(url, connect_args={"autocommit": True})
-    engine_b = create_async_engine(url)
-    try:
-        async with engine_a.connect() as conn_a:
-            raw_conn = await conn_a.get_raw_connection()
-            driver = cast("Any", raw_conn.driver_connection).driver
-            await conn_a.execute(text("CREATE TABLE ac_items (id INTEGER)"))
-            await conn_a.execute(text("INSERT INTO ac_items VALUES (42)"))
-            assert driver.in_transaction is False
-            async with engine_b.connect() as conn_b:
-                visible = (await conn_b.execute(text("SELECT id FROM ac_items"))).scalars().all()
-                assert visible == [42]
-    finally:
-        await engine_a.dispose()
-        await engine_b.dispose()
-
-
-def test_vector_and_msgspec_json_types_across_dialects() -> None:
-    """Verify Vector and MsgspecJSON DDL compilation, bind processing, and Core distance expressions."""
-    vec_type = Vector(768, precision="float32", column_name="embedding")
-    assert vec_type.get_col_spec("postgresql+vtb") == "VECTOR(768)"
-    assert vec_type.get_col_spec("oracle+vtb") == "VECTOR(768, FLOAT32)"
-    assert vec_type.get_col_spec("mysql+vtb") == "VECTOR(768)"
-    assert vec_type.get_col_spec("sqlite+vtb") == "BLOB"
-
-    ora_bind = vec_type.process_bind_param([0.25, 0.5], "oracle+vtb")
-    assert isinstance(ora_bind, array.array)
-    pg_bind = vec_type.process_bind_param([0.25, 0.5], "postgresql+vtb")
-    assert pg_bind == "[0.25,0.5]"
-    assert vec_type.process_result_value(pg_bind, "postgresql+vtb") == [0.25, 0.5]
-
-    tbl = Table("items", MetaData(), Column("embedding", vec_type))
-    ora_sql = str(
-        select(tbl).where(tbl.c.embedding.cosine_distance([1.0, 0.0]) < 0.5).compile(dialect=SyncOracleDialect())
-    )
-    assert "VECTOR_DISTANCE(items.embedding," in ora_sql and "COSINE" in ora_sql
-    pg_sql = str(
-        select(tbl)
-        .where(tbl.c.embedding.cosine_distance([1.0, 0.0]) < 0.5)
-        .compile(dialect=cast(Any, SyncPostgreSQLDialect)())
-    )
-    assert "items.embedding <=>" in pg_sql
-    mysql_sql = str(
-        select(tbl).where(tbl.c.embedding.cosine_distance([1.0, 0.0]) < 0.5).compile(dialect=SyncMySQLDialect())
-    )
-    assert "DISTANCE_COSINE(items.embedding," in mysql_sql
-
-    mjson = MsgspecJSON()
-    assert mjson.get_col_spec("postgresql+vtb") == "JSONB"
-    assert mjson.get_col_spec("sqlite+vtb") == "JSONB"
-    assert mjson.get_col_spec("oracle+vtb") == "JSON"
-    assert mjson.process_result_value(memoryview(b'\x01{"a":1}'), "postgresql+vtb") == {"a": 1}
-
-
-@pytest.mark.anyio
 async def test_advanced_alchemy_audit_and_stored_object_lifecycle() -> None:
     """Verify real UUIDAuditBase, SQLAlchemyAsyncRepositoryService CRUD, and StoredObject rollback cleanup."""
     object_store = SyncObjectStore("memory://")
@@ -530,81 +369,6 @@ async def test_advanced_alchemy_audit_and_stored_object_lifecycle() -> None:
     await engine.dispose()
 
 
-def test_sqlalchemy_dialects_dbapi_and_alembic_integration() -> None:
-    """Verify +vtb dialect registration, DBAPI cursor, and Alembic 1.18+ DefaultImpl integrations."""
-    assert DefaultImpl.get_by_dialect(cast(Any, SyncPostgreSQLDialect)()).__name__ == "PostgresqlImpl"
-    assert DefaultImpl.get_by_dialect(SyncSQLiteDialect()).__name__ == "SQLiteImpl"
-    assert DefaultImpl.get_by_dialect(SyncOracleDialect()).__name__ == "OracleImpl"
-    assert DefaultImpl.get_by_dialect(SyncMySQLDialect()).__name__ == "MySQLImpl"
-    assert DefaultImpl.get_by_dialect(cast(Any, SyncMSSQLDialect)()).__name__ == "MSSQLImpl"
-
-    dbapi = SyncDBAPIModule()
-    conn = dbapi.connect("sqlite+vtb:///:memory:")
-    cur = conn.cursor()
-    cur.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)")
-    cur.execute("INSERT INTO t (id, val) VALUES (?, ?)", (10, "ten"))
-    cur.execute("SELECT id, val FROM t")
-    row = cur.fetchone()
-    assert row == (10, "ten")
-    assert type(row) is tuple
-    conn.close()
-
-    class DummyAutogenContext:
-        __slots__ = ("imports",)
-
-        def __init__(self) -> None:
-            self.imports: set[str] = set()
-
-    ctx = DummyAutogenContext()
-    rendered_vec = render_item("type", Vector(1536), ctx)
-    assert rendered_vec == "Vector(1536, storage_format='float32')"
-    assert "from vertebra.extensions.sqlalchemy import Vector" in ctx.imports
-    rendered_json = render_item("type", MsgspecJSON(), ctx)
-    assert rendered_json == "MsgspecJSON()"
-    assert "from vertebra.extensions.sqlalchemy import MsgspecJSON" in ctx.imports
-
-    view_op = CreateViewOp("active_users_v", "SELECT id FROM users WHERE active = 1", or_replace=True)
-    assert (
-        view_op.to_sql("postgresql+vtb")
-        == "CREATE OR REPLACE VIEW active_users_v AS SELECT id FROM users WHERE active = 1"
-    )
-    assert view_op.reverse().to_sql("postgresql+vtb") == "DROP VIEW IF EXISTS active_users_v"
-
-    pg_cfg = PostgreSQLConfig(
-        dsn="postgresql://u:p@pgbouncer:6432/app",
-        direct_dsn="postgresql://u:p@pg-primary:5432/app",
-        pooler_mode="transaction",
-    )
-    assert pg_cfg.effective_direct_dsn == "postgresql://u:p@pg-primary:5432/app"
-
-    vec_op = CreateVectorIndexOp(
-        index_name="idx_items_vec",
-        table_name="items",
-        column_name="embedding",
-        metric="cosine",
-    )
-    assert vec_op.to_sql("oracle+vtb") == (
-        "CREATE VECTOR INDEX idx_items_vec ON items (embedding) ORGANIZATION INMEMORY NEIGHBOR GRAPH DISTANCE COSINE"
-    )
-    assert vec_op.to_sql("postgresql+vtb") == (
-        "CREATE INDEX idx_items_vec ON items USING hnsw (embedding vector_cosine_ops)"
-    )
-
-    drop_op = vec_op.reverse()
-    assert isinstance(drop_op, DropVectorIndexOp)
-    assert drop_op.to_sql("oracle+vtb") == "DROP INDEX idx_items_vec"
-    assert drop_op.to_sql("postgresql+vtb") == "DROP INDEX IF EXISTS idx_items_vec"
-
-    engine = create_engine("sqlite+vtb:///:memory:")
-    with engine.begin() as sa_conn:
-        sa_conn.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY, active INTEGER)"))
-        mc = AlembicMigrationContext.configure(sa_conn)
-        ops: Any = Operations(mc)
-        ops.create_view("active_users_v", "SELECT id FROM users WHERE active = 1", or_replace=True)
-        ops.drop_view("active_users_v")
-    engine.dispose()
-
-
 def test_postgres_vtb_dialect_dbapi_and_compiler_features() -> None:
     """Verify SyncPostgreSQLDialect, SyncDBAPIModule paramstyles, compiler hooks, and cursor descriptions."""
     pg_dbapi = SyncPostgreSQLDialect.import_dbapi()
@@ -639,188 +403,6 @@ def test_postgres_vtb_dialect_dbapi_and_compiler_features() -> None:
     pg_dialect = cast(Any, SyncPostgreSQLDialect)()
     assert pg_dialect.type_descriptor(vec) is vec
     assert pg_dialect.type_descriptor(mjson) is mjson
-
-
-@pytest.mark.parametrize(
-    ("dialect_cls", "expected_where_token", "expected_order_token"),
-    [
-        (SyncPostgreSQLDialect, "<=>", "<->"),
-        (SyncSpangresDialect, "<=>", "<->"),
-        (SyncOracleDialect, "VECTOR_DISTANCE", "VECTOR_DISTANCE"),
-        (SyncMySQLDialect, "DISTANCE_COSINE", "DISTANCE_EUCLIDEAN"),
-        (SyncSpannerDialect, "COSINE_DISTANCE", "EUCLIDEAN_DISTANCE"),
-        (SyncBigQueryDialect, "COSINE_DISTANCE", "EUCLIDEAN_DISTANCE"),
-    ],
-)
-def test_vector_comparator_compiles_in_select_where_and_order_by(
-    dialect_cls: type[Any],
-    expected_where_token: str,
-    expected_order_token: str,
-) -> None:
-    """Verify Vector.Comparator expressions compile in where() and order_by() across all vector dialects."""
-    if dialect_cls is None:
-        pytest.skip("optional SQLAlchemy dialect package not installed")
-    for vector_type in (
-        Vector(3),
-        PgVector(3),
-        HalfVector(3),
-        SparseVector(3),
-        OracleVector(3),
-        SpannerVector(3),
-    ):
-        tbl = Table("docs", MetaData(), Column("id", Integer, primary_key=True), Column("embedding", vector_type))
-        stmt = (
-            select(tbl)
-            .where(tbl.c.embedding.cosine_distance([0.1, 0.2, 0.3]) < 0.5)
-            .order_by(tbl.c.embedding.l2_distance([0.1, 0.2, 0.3]))
-        )
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            compiled = stmt.compile(dialect=dialect_cls())
-        assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
-        sql_text = str(compiled)
-        assert expected_where_token in sql_text
-        assert expected_order_token in sql_text
-        assert compiled.params
-
-    unsupported_tbl = Table("docs", MetaData(), Column("embedding", Vector(3)))
-    unsupported_stmt = select(unsupported_tbl).order_by(unsupported_tbl.c.embedding.cosine_distance([0.1, 0.2, 0.3]))
-    unsupported_dialects: tuple[Any, ...] = (
-        (SyncDuckDBDialect, SyncSQLiteDialect) if _HAS_DUCKDB_ENGINE else (SyncSQLiteDialect,)
-    )
-    for unsupported_cls in unsupported_dialects:
-        with pytest.raises(NotImplementedError):
-            unsupported_stmt.compile(dialect=unsupported_cls())
-
-
-@pytest.mark.skipif(not _HAS_SQLALCHEMY_GCP, reason="sqlalchemy GCP dialects require Python < 3.14")
-@pytest.mark.parametrize("dialect_cls", [SyncSpangresDialect, AsyncSpangresDialect])
-def test_vector_spangres_ddl_compilation(dialect_cls: type[Any]) -> None:
-    """Verify CreateTable compiles Vector(768) and Vector() cleanly on sync and async Spangres dialects."""
-    meta = MetaData()
-    tbl_dim = Table("docs_dim", meta, Column("embedding", Vector(768)))
-    tbl_unbounded = Table("docs_any", meta, Column("embedding", Vector()))
-    sp_dialect = dialect_cls()
-    assert "VECTOR(768)" in str(CreateTable(tbl_dim).compile(dialect=sp_dialect))
-    assert "VECTOR" in str(CreateTable(tbl_unbounded).compile(dialect=sp_dialect))
-
-
-def test_msgspec_json_dialect_impls_and_sqlite_jsonb_roundtrip() -> None:
-    """Verify MsgspecJSON dialect impl mapping, str bind encoding, and live SQLite JSONB round-trips."""
-    mjson = MsgspecJSON()
-    assert isinstance(mjson.load_dialect_impl(cast(Any, SyncPostgreSQLDialect)()), sa_postgresql.JSONB)
-    assert isinstance(mjson.load_dialect_impl(SyncSQLiteDialect()), sa_sqlite.JSONB)
-    mssql_dialect = cast(Any, SyncMSSQLDialect)()
-    mssql_impl = mjson.load_dialect_impl(mssql_dialect)
-    assert mssql_impl.compile(dialect=mssql_dialect) == "NVARCHAR(max)"
-    assert isinstance(mjson.load_dialect_impl(SyncOracleDialect()), sa_oracle.JSON)
-    assert isinstance(mjson.load_dialect_impl(SyncMySQLDialect()), SAJSON)
-    if _HAS_SQLALCHEMY_GCP:
-        assert isinstance(mjson.load_dialect_impl(cast(Any, SyncSpangresDialect)()), sa_postgresql.JSONB)
-        assert type(mjson.load_dialect_impl(SyncBigQueryDialect())) is SAJSON
-        assert type(mjson.load_dialect_impl(SyncSpannerDialect())) is SAJSON
-    if _HAS_DUCKDB_ENGINE:
-        assert type(mjson.load_dialect_impl(SyncDuckDBDialect())) is SAJSON
-
-    assert mjson.process_bind_param("hello", SyncSQLiteDialect()) == '"hello"'
-    assert mjson.process_result_value(memoryview(b'{"k": 2}'), SyncSQLiteDialect()) == {"k": 2}
-
-    engine = create_engine("sqlite+vtb:///:memory:")
-    meta = MetaData()
-    items = Table("json_items", meta, Column("id", Integer, primary_key=True), Column("data", MsgspecJSON()))
-    ddl_sql = str(CreateTable(items).compile(engine))
-    assert "JSONB" in ddl_sql
-    with engine.begin() as conn:
-        meta.create_all(conn)
-        conn.execute(
-            insert(items),
-            [
-                {"id": 1, "data": {"nested": [1, 2]}},
-                {"id": 2, "data": ["alpha", "beta"]},
-                {"id": 3, "data": "hello"},
-                {"id": 4, "data": None},
-            ],
-        )
-        rows = conn.execute(select(items).order_by(items.c.id)).fetchall()
-        assert rows == [
-            (1, {"nested": [1, 2]}),
-            (2, ["alpha", "beta"]),
-            (3, "hello"),
-            (4, None),
-        ]
-    engine.dispose()
-
-
-def test_alembic_column_comparator_real_produce_migrations() -> None:
-    """Verify Alembic produce_migrations invokes 7-arg column comparator for matching and mismatched schemas."""
-    engine = create_engine("sqlite+vtb:///:memory:")
-    base_meta = MetaData()
-    Table(
-        "docs",
-        base_meta,
-        Column("id", Integer, primary_key=True),
-        Column("embedding", Vector(3)),
-        Column("payload", MsgspecJSON()),
-    )
-    with engine.begin() as conn:
-        base_meta.create_all(conn)
-        mc = AlembicMigrationContext.configure(conn)
-        matching_diff = produce_migrations(mc, base_meta)
-        assert matching_diff.upgrade_ops is not None
-        assert matching_diff.upgrade_ops.is_empty()
-
-        mismatched_meta = MetaData()
-        Table(
-            "docs",
-            mismatched_meta,
-            Column("id", Integer, primary_key=True),
-            Column("embedding", Integer),
-            Column("payload", Integer),
-        )
-        mismatch_diff = produce_migrations(mc, mismatched_meta)
-        assert mismatch_diff.upgrade_ops is not None
-        assert not mismatch_diff.upgrade_ops.is_empty()
-        modify_ops = [op for op in mismatch_diff.upgrade_ops.ops if isinstance(op, ModifyTableOps)]
-        assert modify_ops
-    engine.dispose()
-
-
-def test_alembic_operations_and_render_python_code() -> None:
-    """Verify MigrateOperation subclasses execute via Operations and render op.* Python code."""
-    engine = create_engine("sqlite+vtb:///:memory:")
-    with engine.begin() as conn:
-        conn.execute(text("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"))
-        mc = AlembicMigrationContext.configure(conn)
-        ops: Any = Operations(mc)
-        ops.create_view("items_v", "SELECT id, name FROM items")
-        rows = conn.execute(text("SELECT id, name FROM items_v")).fetchall()
-        assert rows == []
-        ops.drop_view("items_v")
-    engine.dispose()
-
-    upgrade_ops = UpgradeOps(
-        [
-            CreateViewOp("items_v", "SELECT id FROM items"),
-            CreateVectorIndexOp("idx_items_vec", "items", "embedding", metric="cosine"),
-            DropVectorIndexOp("idx_items_vec", "items"),
-            CreateViewOp("items_v", "SELECT id FROM items").reverse(),
-        ]
-    )
-    rendered = render_python_code(upgrade_ops)
-    assert "op.create_view('items_v', 'SELECT id FROM items')" in rendered
-    assert "op.create_vector_index('idx_items_vec', 'items', 'embedding', metric='cosine')" in rendered
-    assert "op.drop_vector_index('idx_items_vec', 'items')" in rendered
-    assert "op.drop_view('items_v')" in rendered
-
-
-def test_alembic_impl_dialect_resolution_by_name() -> None:
-    """Verify DefaultImpl.get_by_dialect resolves custom __dialect__ impls."""
-    if _HAS_DUCKDB_ENGINE:
-        assert DefaultImpl.get_by_dialect(SyncDuckDBDialect()) is DuckDBAlembicImpl
-    if _HAS_SQLALCHEMY_GCP:
-        assert DefaultImpl.get_by_dialect(SyncBigQueryDialect()) is BigQueryAlembicImpl
-        assert DefaultImpl.get_by_dialect(SyncSpannerDialect()) is SpannerAlembicImpl
-        assert DefaultImpl.get_by_dialect(cast(Any, SyncSpangresDialect)()) is SpangresAlembicImpl
 
 
 def test_alchemy_sync_config_factory() -> None:
@@ -931,34 +513,6 @@ def test_sqlalchemy_and_alchemy_extensions_import_without_sqlspec(module_name: s
     assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
 
 
-@pytest.mark.parametrize(
-    "dialect_cls",
-    [
-        SyncPostgreSQLDialect,
-        AsyncPostgreSQLDialect,
-        SyncOracleDialect,
-        AsyncOracleDialect,
-        SyncMySQLDialect,
-        AsyncMySQLDialect,
-        SyncMSSQLDialect,
-        AsyncMSSQLDialect,
-    ],
-)
-def test_sqlalchemy_dialects_type_descriptor(dialect_cls: type[Any]) -> None:
-    """SQLAlchemy dialects adapt colspecs via instance type_descriptor."""
-    vec = Vector(4)
-    mjson = MsgspecJSON()
-    generic_json = SAJSON()
-    generic_uuid = SAUuid()
-    inst = dialect_cls()
-    assert inst.type_descriptor(vec) is vec
-    assert inst.type_descriptor(mjson) is mjson
-    assert inst.type_descriptor(generic_json) is not None
-    assert inst.type_descriptor(generic_uuid) is not None
-    if dialect_cls is SyncPostgreSQLDialect:
-        assert type(inst.type_descriptor(generic_json)) is not SAJSON
-
-
 @pytest.mark.skipif(not _HAS_SQLALCHEMY_GCP, reason="sqlalchemy GCP dialects require Python < 3.14")
 @pytest.mark.parametrize("spangres_cls", [SyncSpangresDialect, AsyncSpangresDialect])
 def test_sqlalchemy_dialects_spangres_numeric_dollar_compilation(spangres_cls: type[Any]) -> None:
@@ -976,207 +530,6 @@ def test_sqlalchemy_dialects_spangres_numeric_dollar_compilation(spangres_cls: t
     compiled_ins = insert(tbl).values(id=1, email="x@y.z").compile(dialect=sp_dialect)
     ins_text = str(compiled_ins)
     assert "$1" in ins_text and "$2" in ins_text
-
-
-@pytest.mark.skipif(
-    not (_HAS_DUCKDB_ENGINE and _HAS_SQLALCHEMY_GCP),
-    reason="optional DuckDB/GCP SQLAlchemy dialects require Python < 3.14",
-)
-def test_sqlalchemy_dialects_alembic_bare_names() -> None:
-    """Alembic DefaultImpl resolves custom DuckDB, BigQuery, Spanner, and Spangres dialects."""
-    assert DefaultImpl.get_by_dialect(SyncDuckDBDialect()) is DuckDBAlembicImpl
-    assert DefaultImpl.get_by_dialect(SyncBigQueryDialect()) is BigQueryAlembicImpl
-    assert DefaultImpl.get_by_dialect(SyncSpannerDialect()) is SpannerAlembicImpl
-    assert DefaultImpl.get_by_dialect(cast(Any, SyncSpangresDialect)()) is SpangresAlembicImpl
-
-
-@pytest.mark.anyio
-async def test_async_adapter_setinputsizes_var_nextset_and_terminate() -> None:
-    """Verify synchronous setinputsizes, var, nextset, executemany RETURNING, autocommit, and terminate."""
-    seen_inputsizes: list[Any] = []
-    closed_graceful = False
-    forced_closed = False
-
-    class _FakeAsyncCursor:
-        def __init__(self) -> None:
-            self.description: tuple[tuple[Any, ...], ...] | None = None
-            self.rowcount: int = 0
-            self.lastrowid: int | None = None
-            self.arraysize: int = 1
-            self._sets: list[tuple[list[tuple[Any, ...]], tuple[tuple[Any, ...], ...] | None]] = []
-            self._rows: list[tuple[Any, ...]] = []
-            self._closed = False
-
-        async def __aenter__(self) -> _FakeAsyncCursor:
-            return self
-
-        async def __aexit__(self, *args: Any) -> None:
-            await self.close()
-
-        def setinputsizes(self, *sizes: Any) -> None:
-            seen_inputsizes.append(sizes)
-
-        def var(self, type_code: Any, size: int = 0) -> tuple[Any, int]:
-            return (type_code, size)
-
-        async def execute(self, operation: str, parameters: Any = None) -> None:
-            _ = (operation, parameters)
-            self._rows = [(1, "first")]
-            self.description = (
-                ("id", None, None, None, None, None, None),
-                ("name", None, None, None, None, None, None),
-            )
-            self.rowcount = 1
-            self.lastrowid = 1
-            self._sets = [([(2, "second")], self.description)]
-
-        async def executemany(self, operation: str, seq_of_parameters: Any) -> None:
-            _ = operation
-            self._rows = [(idx + 1, item["name"]) for idx, item in enumerate(seq_of_parameters)]
-            self.description = (
-                ("id", None, None, None, None, None, None),
-                ("name", None, None, None, None, None, None),
-            )
-            self.rowcount = len(self._rows)
-            self.lastrowid = len(self._rows)
-
-        async def nextset(self) -> bool | None:
-            if not self._sets:
-                self._rows = []
-                self.description = None
-                return None
-            rows, desc = self._sets.pop(0)
-            self._rows = rows
-            self.description = desc
-            self.rowcount = len(rows)
-            return True
-
-        async def fetchall(self) -> list[tuple[Any, ...]]:
-            rows = list(self._rows)
-            self._rows = []
-            return rows
-
-        async def fetchone(self) -> tuple[Any, ...] | None:
-            return self._rows.pop(0) if self._rows else None
-
-        async def close(self) -> None:
-            self._closed = True
-
-    class _FakeAsyncConnection:
-        def __init__(self) -> None:
-            self.autocommit = False
-            self.closed = False
-
-        def cursor(self) -> _FakeAsyncCursor:
-            return _FakeAsyncCursor()
-
-        async def commit(self) -> None:
-            return None
-
-        async def rollback(self) -> None:
-            return None
-
-        async def close(self) -> None:
-            nonlocal closed_graceful
-            closed_graceful = True
-            self.closed = True
-
-        def terminate(self) -> None:
-            nonlocal forced_closed
-            forced_closed = True
-            self.closed = True
-
-    dbapi = SQLAlchemyAsyncDBAPI(dialect="sqlite")
-    raw_graceful = _FakeAsyncConnection()
-    adapted = AsyncAdapt_vertebra_connection(dbapi, cast("Any", raw_graceful))
-    assert adapted.autocommit is False
-    adapted.autocommit = True
-    assert raw_graceful.autocommit is True
-
-    cur = await greenlet_spawn(adapted.cursor)
-    assert isinstance(cur, AsyncAdapt_vertebra_cursor)
-    assert cur._awaitable_cursor_close is True
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", RuntimeWarning)
-        cur.setinputsizes(10, 20)
-    assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
-    assert seen_inputsizes == [(10, 20)]
-    assert cur.var("VARCHAR", size=64) == ("VARCHAR", 64)
-
-    await greenlet_spawn(cur.execute, "SELECT id, name FROM t")
-    assert cur.rowcount == 1
-    assert cur.lastrowid == 1
-    assert cur.fetchall() == [(1, "first")]
-    assert await greenlet_spawn(cur.nextset) is True
-    assert cur.fetchall() == [(2, "second")]
-    assert await greenlet_spawn(cur.nextset) is None
-
-    await greenlet_spawn(
-        cur.executemany, "INSERT INTO t (name) VALUES (:name) RETURNING id, name", [{"name": "a"}, {"name": "b"}]
-    )
-    assert cur.rowcount == 2
-    assert cur.lastrowid == 2
-    assert cur.fetchall() == [(1, "a"), (2, "b")]
-    await greenlet_spawn(cur.close)
-
-    ss_cur = await greenlet_spawn(adapted.cursor, True)
-    assert isinstance(ss_cur, AsyncAdapt_vertebra_ss_cursor)
-    await greenlet_spawn(ss_cur.close)
-
-    await greenlet_spawn(adapted.terminate)
-    assert closed_graceful is True
-    assert raw_graceful.closed is True
-
-    raw_force = _FakeAsyncConnection()
-    adapted_force = AsyncAdapt_vertebra_connection(dbapi, cast("Any", raw_force))
-    with warnings.catch_warnings(record=True) as caught_force:
-        warnings.simplefilter("always", RuntimeWarning)
-        adapted_force.terminate()
-    assert [w for w in caught_force if issubclass(w.category, RuntimeWarning)] == []
-    assert forced_closed is True
-    assert raw_force.closed is True
-
-
-@pytest.mark.anyio
-async def test_async_adapter_async_creator_fn_and_error_hierarchy() -> None:
-    """Verify async_creator_fn, create_async_engine(..., async_creator=...), and DBAPI metadata."""
-    created_drivers: list[AsyncSQLiteDriver] = []
-
-    async def _make_conn() -> AsyncDBAPIConnection:
-        driver = AsyncSQLiteDriver()
-        created_drivers.append(driver)
-        return AsyncDBAPIConnection(driver=driver, share_pool=False)
-
-    pg_dbapi = SQLAlchemyAsyncDBAPI(paramstyle="numeric_dollar", dialect="postgresql")
-    assert not hasattr(pg_dbapi, "sqlite_version")
-    assert not hasattr(pg_dbapi, "sqlite_version_info")
-    assert pg_dbapi.paramstyle == "numeric_dollar"
-    assert pg_dbapi.Date(2026, 11, 17).year == 2026
-    assert pg_dbapi.Time(1, 2, 3).minute == 2
-    assert pg_dbapi.Timestamp(2026, 11, 17, 1, 2, 3).second == 3
-    assert pg_dbapi.Binary(b"abc") == b"abc"
-    assert issubclass(pg_dbapi.OperationalError, pg_dbapi.DatabaseError)
-    assert issubclass(pg_dbapi.DatabaseError, pg_dbapi.Error)
-
-    sqlite_dbapi = SQLAlchemyAsyncDBAPI(dialect="sqlite")
-    assert isinstance(sqlite_dbapi.sqlite_version, str)
-    assert isinstance(sqlite_dbapi.sqlite_version_info, tuple)
-
-    adapted = await greenlet_spawn(sqlite_dbapi.connect, async_creator_fn=_make_conn)
-    try:
-        assert isinstance(adapted, AsyncAdapt_vertebra_connection)
-        assert len(created_drivers) == 1
-    finally:
-        await greenlet_spawn(adapted.close)
-
-    async_engine = create_async_engine("sqlite+vtb_async:///:memory:", async_creator=_make_conn)
-    try:
-        async with async_engine.connect() as conn:
-            res = await conn.exec_driver_sql("SELECT 41")
-            assert res.fetchone() == (41,)
-        assert len(created_drivers) == 2
-    finally:
-        await async_engine.dispose()
 
 
 @pytest.mark.parametrize(
@@ -1844,184 +1197,6 @@ async def test_sqlite_is_disconnect_closed_connection(dialect_cls: type[Any]) ->
         assert dialect.is_disconnect(aexc_info.value) is True
 
 
-class _OracleJsonBlobClient(_StubSyncOracleClient):
-    """In-memory Oracle native client double servicing SQLAlchemy init and BLOB JSON round-trips."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.rows_by_id: dict[int, tuple[bytes | None, bytes | None]] = {}
-
-    def query(
-        self,
-        sql: str,
-        params: Any = None,
-        *,
-        out_binds: Any = None,
-        fetch_decimals: bool = False,
-        enable_lowercase_column_names: bool | None = None,
-    ) -> _oracle_native.OracleQueryResult:
-        super().query(
-            sql,
-            params,
-            out_binds=out_binds,
-            fetch_decimals=fetch_decimals,
-            enable_lowercase_column_names=enable_lowercase_column_names,
-        )
-        lower_sql = sql.lower()
-        if "product_component_version" in lower_sql:
-            col = _oracle_native.OracleColumn("version", "VARCHAR2")
-            return _oracle_native.OracleQueryResult([col], [("23.4.0.0.0",)], rowcount=1)
-        if "current_schema" in lower_sql:
-            col = _oracle_native.OracleColumn("schema", "VARCHAR2")
-            return _oracle_native.OracleQueryResult([col], [("APP_OWNER",)], rowcount=1)
-        if "v$parameter" in lower_sql:
-            col = _oracle_native.OracleColumn("value", "VARCHAR2")
-            return _oracle_native.OracleQueryResult([col], [("23.4.0.0.0",)], rowcount=1)
-        row_id = int(params["id_1"]) if isinstance(params, dict) and "id_1" in params else 1
-        stored = self.rows_by_id.get(row_id)
-        cols = [
-            _oracle_native.OracleColumn("native_data", "BLOB"),
-            _oracle_native.OracleColumn("legacy_data", "BLOB"),
-        ]
-        rows = [stored] if stored is not None else []
-        return _oracle_native.OracleQueryResult(cols, rows, rowcount=len(rows))
-
-    def execute(
-        self,
-        sql: str,
-        params: Any = None,
-        *,
-        out_binds: Any = None,
-        fetch_decimals: bool = False,
-        enable_lowercase_column_names: bool | None = None,
-    ) -> _oracle_native.OracleQueryResult:
-        super().execute(
-            sql,
-            params,
-            out_binds=out_binds,
-            fetch_decimals=fetch_decimals,
-            enable_lowercase_column_names=enable_lowercase_column_names,
-        )
-        assert isinstance(params, dict)
-        assert "ret_0" not in params
-        assert "ret_1" not in params
-        row_id = int(params["id"])
-        native_val = params.get("native_data")
-        legacy_val = params.get("legacy_data")
-        assert native_val is None or isinstance(native_val, bytes)
-        assert legacy_val is None or isinstance(legacy_val, bytes)
-        self.rows_by_id[row_id] = (native_val, legacy_val)
-        return _oracle_native.OracleQueryResult(
-            [],
-            [],
-            rowcount=1,
-            out_binds={"ret_0": native_val, "ret_1": legacy_val},
-        )
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize(
-    ("row_id", "payload"),
-    [
-        (1, {"key": "value"}),
-        (2, {"text": "é" * 33_000, "numbers": [7, 1.25]}),
-        (3, '{"already_json": 1}'),
-        (4, None),
-    ],
-)
-async def test_advanced_alchemy_1130b2_oracle_jsonb_blob_transport_and_returning(
-    asynchronous: bool,
-    row_id: int,
-    payload: Any,
-) -> None:
-    """Verify Advanced Alchemy 1.13.0b2 ORA_JSONB/JsonB DDL, DBAPI BLOB types, and RETURNING round-trips."""
-    sync_dbapi = SyncDBAPIModule(dialect="oracle")
-    async_dbapi = AsyncDBAPIModule(dialect="oracle")
-    sa_async_dbapi = SQLAlchemyAsyncDBAPI(dialect="oracle")
-    for mod in (sync_dbapi, async_dbapi, sa_async_dbapi):
-        assert mod.BLOB is BLOB
-        assert mod.BFILE is BFILE
-        assert mod.CLOB is CLOB
-        assert mod.NCLOB is NCLOB
-        assert mod.FIXED_CHAR is FIXED_CHAR
-        assert mod.BLOB == "BLOB"
-
-    meta = MetaData()
-    docs = Table(
-        "aa_ora_json_docs",
-        meta,
-        Column("id", Integer, primary_key=True, autoincrement=False),
-        Column("native_data", JsonB),
-        Column("legacy_data", ORA_JSONB(use_blob=True)),
-    )
-
-    dialect_23 = SyncOracleDialect()
-    dialect_23.server_version_info = (23, 4)
-    ddl_23 = str(CreateTable(docs).compile(dialect=dialect_23)).upper()
-    select_23 = str(select(docs.c.native_data, docs.c.legacy_data).compile(dialect=dialect_23)).upper()
-    assert "NATIVE_DATA JSON" in ddl_23
-    assert "LEGACY_DATA BLOB" in ddl_23
-    assert "LEGACY_DATA IS JSON" in ddl_23
-    assert "JSON_SERIALIZE(AA_ORA_JSON_DOCS.NATIVE_DATA RETURNING BLOB)" in select_23
-
-    dialect_19 = SyncOracleDialect()
-    dialect_19.server_version_info = (19, 0)
-    ddl_19 = str(CreateTable(docs).compile(dialect=dialect_19)).upper()
-    assert "NATIVE_DATA BLOB" in ddl_19
-    assert "NATIVE_DATA IS JSON" in ddl_19
-
-    ins_stmt = (
-        docs.insert()
-        .values(id=row_id, native_data=payload, legacy_data=payload)
-        .returning(docs.c.native_data, docs.c.legacy_data)
-    )
-    sel_stmt = select(docs.c.native_data, docs.c.legacy_data).where(docs.c.id == row_id)
-
-    if not asynchronous:
-        sync_client = _OracleJsonBlobClient()
-        sync_driver = SyncOracleDriver(OracleConfig(), client=sync_client)
-        sync_engine = create_engine(
-            "oracle+vtb://scott:tiger@localhost:1521/freepdb1",
-            creator=lambda: SyncDBAPIConnection("oracle+vtb://localhost", driver=sync_driver),
-        )
-        try:
-            with sync_engine.begin() as conn:
-                ret_row = conn.execute(ins_stmt).one()
-                assert ret_row.native_data == payload
-                assert ret_row.legacy_data == payload
-                fetched_row = conn.execute(sel_stmt).one()
-                assert fetched_row.native_data == payload
-                assert fetched_row.legacy_data == payload
-            exec_calls = [data for kind, data in sync_client.calls if kind == "execute"]
-            assert len(exec_calls) == 1
-            assert exec_calls[0]["out_binds"] == {"ret_0": "BLOB", "ret_1": "BLOB"}
-        finally:
-            sync_engine.dispose()
-        return
-
-    async_stub = _StubAsyncOracleClient()
-    async_stub._sync = _OracleJsonBlobClient()
-    async_driver = AsyncOracleDriver(OracleConfig(), client=async_stub)
-    async_engine = create_async_engine(
-        "oracle+vtb_async://scott:tiger@localhost:1521/freepdb1",
-        async_creator=lambda: AsyncDBAPIConnection("oracle+vtb_async://localhost", driver=async_driver),
-    )
-    try:
-        async with async_engine.begin() as aconn:
-            aret_row = (await aconn.execute(ins_stmt)).one()
-            assert aret_row.native_data == payload
-            assert aret_row.legacy_data == payload
-            afetched_row = (await aconn.execute(sel_stmt)).one()
-            assert afetched_row.native_data == payload
-            assert afetched_row.legacy_data == payload
-        aexec_calls = [data for kind, data in async_stub.calls if kind == "execute"]
-        assert len(aexec_calls) == 1
-        assert aexec_calls[0]["out_binds"] == {"ret_0": "BLOB", "ret_1": "BLOB"}
-    finally:
-        await async_engine.dispose()
-
-
 @pytest.mark.parametrize(
     "url",
     [
@@ -2209,24 +1384,6 @@ def test_sqlite_vtb_engine_cursor_is_native_cursor() -> None:
         engine.dispose()
 
 
-@pytest.mark.anyio
-async def test_asyncio_adapter_receives_native_async_cursor() -> None:
-    """Verify SQLAlchemy asyncio adapter holds an exact AsyncSQLiteCursor and executes queries."""
-    driver = AsyncSQLiteDriver()
-    module = SQLAlchemyAsyncDBAPI(dialect="sqlite")
-    adapted = await greenlet_spawn(module.connect, driver=driver, share_pool=False)
-    try:
-        cursor = await greenlet_spawn(adapted.cursor)
-        try:
-            assert type(cast("Any", cursor._cursor)) is AsyncSQLiteCursor
-            await greenlet_spawn(cursor.execute, "select 1")
-            assert await greenlet_spawn(cursor.fetchall) == [(1,)]
-        finally:
-            await greenlet_spawn(cursor.close)
-    finally:
-        await greenlet_spawn(adapted.close)
-
-
 def test_sqlite_dialect_defaults_max_readers_zero_and_respects_override(tmp_path: Path) -> None:
     """Verify SQLite +vtb/+vtb_async dialects default max_readers=0, extract URL overrides, and honor connect_args."""
     db_path = tmp_path / "dialect_readers.db"
@@ -2376,16 +1533,6 @@ async def test_sqlite_sqlalchemy_begin_nested_savepoint_and_outer_rollback(tmp_p
             assert count == 0
     finally:
         await async_engine.dispose()
-
-
-AsyncDuckDBDialect: Any = None
-if _HAS_DUCKDB_ENGINE:
-    from vertebra.extensions.sqlalchemy.dialects import AsyncDuckDBDialect as _AsyncDuckDBDialect
-
-    AsyncDuckDBDialect = _AsyncDuckDBDialect
-
-
-_DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
 
 
 class _MockLeaseGrant:
@@ -3005,3 +2152,105 @@ def test_duckdb_is_disconnect_codes(
     dialect = dialect_cls()
     err = _FakeMSSQLProtocolError(message, sqlstate=sqlstate)
     assert dialect.is_disconnect(err, _ConnStub(closed)) is expected
+
+
+class _StaticTokenProvider(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Deterministic `DatabaseTokenProvider` fixture returning a static placeholder token."""
+
+    token: str = "test-token-placeholder"
+
+    def resolve_sync(self, *, force_refresh: bool = False) -> str:
+        _ = force_refresh
+        return self.token
+
+    async def resolve_async(self, *, force_refresh: bool = False) -> str:
+        _ = force_refresh
+        return self.token
+
+    def invalidate(self) -> None:
+        return None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("sync_dialect_cls", "async_dialect_cls", "sync_url", "async_url", "ca_kwarg", "ca_is_bytes"),
+    [
+        (
+            SyncPostgreSQLDialect,
+            AsyncPostgreSQLDialect,
+            "postgresql+vtb://iam_user@localhost:5432/app",
+            "postgresql+vtb_async://iam_user@localhost:5432/app",
+            "ca_pem",
+            False,
+        ),
+        (
+            SyncMySQLDialect,
+            AsyncMySQLDialect,
+            "mysql+vtb://iam_user@localhost:3306/app",
+            "mysql+vtb_async://iam_user@localhost:3306/app",
+            "ssl_ca",
+            False,
+        ),
+        (
+            SyncMSSQLDialect,
+            AsyncMSSQLDialect,
+            "mssql+vtb://iam_user@localhost:1433/app",
+            "mssql+vtb_async://iam_user@localhost:1433/app",
+            "ca_pem",
+            True,
+        ),
+    ],
+    ids=["postgresql+vtb", "mysql+vtb", "mssql+vtb"],
+)
+async def test_sqlalchemy_vtb_dialects_forward_token_provider_and_ca_connect_args(
+    sync_dialect_cls: type[Any],
+    async_dialect_cls: type[Any],
+    sync_url: str,
+    async_url: str,
+    ca_kwarg: str,
+    ca_is_bytes: bool,
+) -> None:
+    """Verify SQLAlchemy +vtb and +vtb_async dialects forward token_provider and CA options into DBAPI configs."""
+    provider = _StaticTokenProvider()
+    assert isinstance(provider, DatabaseTokenProvider)
+    ca_pem_text = aws_rds_root_ca_pem()
+    ca_value: str | bytes = ca_pem_text.encode("utf-8") if ca_is_bytes else ca_pem_text
+    ca_kwargs: dict[str, Any] = {ca_kwarg: ca_value}
+
+    sync_dialect = sync_dialect_cls()
+    sync_args, sync_params = sync_dialect.create_connect_args(make_url(sync_url))
+    sync_dbapi = sync_dialect.import_dbapi()
+    sync_conn = sync_dbapi.connect(
+        *sync_args,
+        **sync_params,
+        share_pool=False,
+        token_provider=provider,
+        **ca_kwargs,
+    )
+    try:
+        assert sync_conn.config is not None
+        sync_cfg = cast("Any", sync_conn.config)
+        assert sync_cfg.token_provider is provider
+        assert getattr(sync_cfg, ca_kwarg) == ca_value
+    finally:
+        sync_conn.close()
+
+    async_dialect = async_dialect_cls()
+    async_args, async_params = async_dialect.create_connect_args(make_url(async_url))
+    assert async_args == []
+    async_conn = AsyncDBAPIConnection(
+        async_params["url"],
+        share_pool=False,
+        token_provider=provider,
+        **ca_kwargs,
+    )
+    try:
+        assert async_conn.config is not None
+        async_cfg = cast("Any", async_conn.config)
+        assert async_cfg.token_provider is provider
+        assert getattr(async_cfg, ca_kwarg) == ca_value
+    finally:
+        await async_conn.close()
+
+    with pytest.raises(InterfaceError, match="unsupported_cloud_arg"):
+        sync_dbapi.connect(*sync_args, **sync_params, share_pool=False, unsupported_cloud_arg=True)

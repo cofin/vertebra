@@ -1,4 +1,4 @@
-"""Unit tests for canonical extension drop-in names, alchemy generics, and host binders."""
+"""Unit tests for Advanced Alchemy exports, generics, lazy resolution, and host binders."""
 
 from __future__ import annotations
 
@@ -77,7 +77,6 @@ from litestar.plugins import InitPluginProtocol
 from sqlalchemy import Boolean, ForeignKey, Integer, String, create_engine, event, select
 from sqlalchemy.dialects.oracle.base import OracleDialect
 from sqlalchemy.dialects.sqlite.base import SQLiteDialect
-from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import IntegrityError as SQLAlchemyIntegrityError
 from sqlalchemy.exc import StatementError as SQLAlchemyStatementError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
@@ -110,9 +109,6 @@ from vertebra.cli.plugin_registry import (
     discover_entry_point_commands,
     register_app_cli_plugins,
 )
-from vertebra.db.dbapi import AsyncDBAPIConnection, InterfaceError
-from vertebra.db.dialer import aws_rds_root_ca_pem
-from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
 from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.extensions.alchemy import (
     AsyncSHMBrokerTransport,
@@ -144,12 +140,6 @@ from vertebra.extensions.litestar import (
 from vertebra.extensions.sqlalchemy.dialects import (
     ALL_DIALECT_SCHEMES,
     DIALECT_DESCRIPTORS,
-    AsyncMSSQLDialect,
-    AsyncMySQLDialect,
-    AsyncPostgreSQLDialect,
-    SyncMSSQLDialect,
-    SyncMySQLDialect,
-    SyncPostgreSQLDialect,
 )
 from vertebra.storage import SyncObjectStore
 from vertebra.typing import MissingDependencyError
@@ -810,108 +800,6 @@ else:
 """
     proc = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
     assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-
-
-class _StaticTokenProvider(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Deterministic `DatabaseTokenProvider` fixture returning a static placeholder token."""
-
-    token: str = "test-token-placeholder"
-
-    def resolve_sync(self, *, force_refresh: bool = False) -> str:
-        _ = force_refresh
-        return self.token
-
-    async def resolve_async(self, *, force_refresh: bool = False) -> str:
-        _ = force_refresh
-        return self.token
-
-    def invalidate(self) -> None:
-        return None
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("sync_dialect_cls", "async_dialect_cls", "sync_url", "async_url", "ca_kwarg", "ca_is_bytes"),
-    [
-        (
-            SyncPostgreSQLDialect,
-            AsyncPostgreSQLDialect,
-            "postgresql+vtb://iam_user@localhost:5432/app",
-            "postgresql+vtb_async://iam_user@localhost:5432/app",
-            "ca_pem",
-            False,
-        ),
-        (
-            SyncMySQLDialect,
-            AsyncMySQLDialect,
-            "mysql+vtb://iam_user@localhost:3306/app",
-            "mysql+vtb_async://iam_user@localhost:3306/app",
-            "ssl_ca",
-            False,
-        ),
-        (
-            SyncMSSQLDialect,
-            AsyncMSSQLDialect,
-            "mssql+vtb://iam_user@localhost:1433/app",
-            "mssql+vtb_async://iam_user@localhost:1433/app",
-            "ca_pem",
-            True,
-        ),
-    ],
-    ids=["postgresql+vtb", "mysql+vtb", "mssql+vtb"],
-)
-async def test_sqlalchemy_vtb_dialects_forward_token_provider_and_ca_connect_args(
-    sync_dialect_cls: type[Any],
-    async_dialect_cls: type[Any],
-    sync_url: str,
-    async_url: str,
-    ca_kwarg: str,
-    ca_is_bytes: bool,
-) -> None:
-    """Verify SQLAlchemy +vtb and +vtb_async dialects forward token_provider and CA options into DBAPI configs."""
-    provider = _StaticTokenProvider()
-    assert isinstance(provider, DatabaseTokenProvider)
-    ca_pem_text = aws_rds_root_ca_pem()
-    ca_value: str | bytes = ca_pem_text.encode("utf-8") if ca_is_bytes else ca_pem_text
-    ca_kwargs: dict[str, Any] = {ca_kwarg: ca_value}
-
-    sync_dialect = sync_dialect_cls()
-    sync_args, sync_params = sync_dialect.create_connect_args(make_url(sync_url))
-    sync_dbapi = sync_dialect.import_dbapi()
-    sync_conn = sync_dbapi.connect(
-        *sync_args,
-        **sync_params,
-        share_pool=False,
-        token_provider=provider,
-        **ca_kwargs,
-    )
-    try:
-        assert sync_conn.config is not None
-        sync_cfg = cast("Any", sync_conn.config)
-        assert sync_cfg.token_provider is provider
-        assert getattr(sync_cfg, ca_kwarg) == ca_value
-    finally:
-        sync_conn.close()
-
-    async_dialect = async_dialect_cls()
-    async_args, async_params = async_dialect.create_connect_args(make_url(async_url))
-    assert async_args == []
-    async_conn = AsyncDBAPIConnection(
-        async_params["url"],
-        share_pool=False,
-        token_provider=provider,
-        **ca_kwargs,
-    )
-    try:
-        assert async_conn.config is not None
-        async_cfg = cast("Any", async_conn.config)
-        assert async_cfg.token_provider is provider
-        assert getattr(async_cfg, ca_kwarg) == ca_value
-    finally:
-        await async_conn.close()
-
-    with pytest.raises(InterfaceError, match="unsupported_cloud_arg"):
-        sync_dbapi.connect(*sync_args, **sync_params, share_pool=False, unsupported_cloud_arg=True)
 
 
 def test_alchemy_late_bound_engine_factories(monkeypatch: pytest.MonkeyPatch) -> None:

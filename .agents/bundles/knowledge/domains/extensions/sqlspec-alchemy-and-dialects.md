@@ -180,7 +180,7 @@ sources:
 - `alchemy/broker.py` re-exports `SyncBrokerLeaseSource` / `AsyncBrokerLeaseSource` (defined in `vertebra.extensions.broker._lease` and re-exported by `vertebra.extensions.broker.transport`); `ObjectStoreBackend` preserves `content_type` and `metadata` across both SQLSpec and Advanced Alchemy [^src-extensions-sqlspec-storage-py] [^src-extensions-alchemy-storage-py].
 <!-- truth: end -->
 
-These packages integrate SQLSpec, Advanced Alchemy, SQLAlchemy 2.1, and Alembic without hard-importing optional dependencies at module load (using [`vertebra.utils.module_loader`](../../../../../src/py/vertebra/utils/module_loader.py)). Unit suites live under `src/py/tests/unit/extensions/` (`sqlspec/`, `sqlspec/adapters/`, `test_drop_in_names_and_generics.py`, `test_sqlalchemy_vtb_dialects_and_dbapi.py`, and `test_sqlalchemy_and_sqlspec_broker_proxy.py`).
+These packages integrate SQLSpec, Advanced Alchemy, SQLAlchemy 2.1, and Alembic without hard-importing optional dependencies at module load (using [`vertebra.utils.module_loader`](../../../../../src/py/vertebra/utils/module_loader.py)). Unit suites live under `src/py/tests/unit/extensions/` (`sqlspec/`, `sqlspec/adapters/`, `alchemy/`, and `sqlalchemy/`).
 
 ## 1. Plugins, Tier-1 Adapters & Tier-2 Broker Proxy
 
