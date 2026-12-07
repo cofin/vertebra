@@ -1390,7 +1390,7 @@ def _rewrite_aa_url(engine: AdvancedAlchemyEngine, dsn: str, *, dialect: str) ->
     """Rewrite a SQLite path/URI or PostgreSQL DSN into an explicit SQLAlchemy URL."""
     cleaned = dsn.strip()
     if engine == "sqlite":
-        from tools.benchmarks.apps._db_drivers import normalize_sqlite_target
+        from tools.benchmarks.apps.db.core import normalize_sqlite_target
 
         target = normalize_sqlite_target(cleaned)
         if target == ":memory:":

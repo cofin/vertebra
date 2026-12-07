@@ -29,10 +29,10 @@ from tools.benchmarks.apps._data_backend import (
     WorldRow,
     load_backend_config,
 )
-from tools.benchmarks.apps._db_drivers import PostgresWorldDriver
 from tools.benchmarks.apps._db_orm_drivers import rewrite_sqlalchemy_url
 from tools.benchmarks.apps.data_grpc import grpc_asgi_app, grpc_native_app
 from tools.benchmarks.apps.data_native import native_data_app
+from tools.benchmarks.apps.db.postgres import PostgresWorldDriver
 from tools.benchmarks.drivers import (
     DriverBinaryNotFoundError,
     GhzDriver,

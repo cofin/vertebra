@@ -13,7 +13,7 @@ import weakref
 from typing import Any, Final
 
 from tools.benchmarks.apps._data_backend import WORLD_ROW_COUNT, DataBackendConfig, WorldRow
-from tools.benchmarks.apps._db_drivers import (
+from tools.benchmarks.apps.db.core import (
     POSTGRES_BENCH_INSTALL_HINT,
     WorldDriver,
     _LoopInitLocks,
@@ -24,6 +24,8 @@ from tools.benchmarks.apps._db_drivers import (
     resolve_async_broker_transport,
     resolve_benchmark_broker,
     resolve_sync_broker_transport,
+)
+from tools.benchmarks.apps.db.seed import (
     seed_postgres_world_async,
     seed_postgres_world_sync,
     seed_sqlite_world_sync,

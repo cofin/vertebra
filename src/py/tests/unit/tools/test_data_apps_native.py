@@ -248,7 +248,7 @@ def test_data_backend_offline_operations(db_backend: str, db_dsn: str) -> None:
 
 def test_sqlite_in_memory_isolation() -> None:
     """Verify two SQLite :memory: drivers keep independent state through the public WorldDriver API."""
-    from tools.benchmarks.apps._db_drivers import build_world_driver
+    from tools.benchmarks.apps.db.core import build_world_driver
 
     first = build_world_driver(DataBackendConfig(db_backend="sqlite", db_dsn=":memory:"), pool_size=4)
     second = build_world_driver(DataBackendConfig(db_backend="sqlite", db_dsn=":memory:"), pool_size=4)
@@ -350,16 +350,14 @@ def test_create_native_data_app_routes_and_handlers() -> None:
 
 def test_build_world_driver_returns_renamed_driver_classes() -> None:
     """Verify build_world_driver returns renamed driver classes and typed row coercion works."""
-    from tools.benchmarks.apps._db_drivers import (
-        PostgresWorldDriver,
-        PsycopgWorldDriver,
-        Sqlite3WorldDriver,
-        SQLiteWorldDriver,
+    from tools.benchmarks.apps.db.core import (
         _LoopInitLocks,
         build_world_driver,
         mapping_to_world_row,
         tuple_to_world_row,
     )
+    from tools.benchmarks.apps.db.postgres import PostgresWorldDriver, PsycopgWorldDriver
+    from tools.benchmarks.apps.db.sqlite import Sqlite3WorldDriver, SQLiteWorldDriver
 
     cases: list[tuple[DataBackendConfig, type[Any]]] = [
         (DataBackendConfig(db_backend="sqlite", db_adapter="native", db_dsn=":memory:"), SQLiteWorldDriver),
@@ -410,7 +408,7 @@ def test_build_world_driver_returns_renamed_driver_classes() -> None:
 
 def test_sqlite_world_driver_surfaces_close_and_aclose_errors() -> None:
     """Verify SQLiteWorldDriver surfaces sync and async close failures instead of swallowing them."""
-    from tools.benchmarks.apps._db_drivers import SQLiteWorldDriver
+    from tools.benchmarks.apps.db.sqlite import SQLiteWorldDriver
 
     driver = SQLiteWorldDriver(DataBackendConfig(db_backend="sqlite", db_dsn=":memory:"), pool_size=2)
     real_sync_driver = driver._sync_driver
@@ -446,7 +444,7 @@ def test_sqlite_world_driver_surfaces_close_and_aclose_errors() -> None:
 
 def test_seed_pg_native_sync_rolls_back_and_preserves_primary_error() -> None:
     """Verify _seed_pg_native_sync rolls back and re-raises the primary error even if rollback fails."""
-    from tools.benchmarks.apps._db_drivers import _seed_pg_native_sync
+    from tools.benchmarks.apps.db.seed import _seed_pg_native_sync
 
     from vertebra.db.driver import DatabaseError
 
