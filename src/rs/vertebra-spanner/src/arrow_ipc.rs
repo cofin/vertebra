@@ -19,6 +19,7 @@ use google_cloud_spanner::value::Value as OfficialValue;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
 use vertebra_db::arrow_shm::{ShmArrowStreamWriter, write_shm_arrow_region_unregistered};
+use vertebra_db::civil::civil_from_days;
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::client::SpannerError;
@@ -54,19 +55,15 @@ impl SpannerMutationMode {
     }
 }
 
-/// Allocate the next unique process-scoped POSIX shared-memory name (`/vtb-sp-<pid>-<seq>`)
-/// for a Spanner `VTBARROW` result cursor.
-#[inline]
-pub fn next_spanner_shm_name() -> String {
-    next_shm_name("/vtb-sp", '-')
-}
+const SPANNER_SHM_PREFIX: &str = "/vtb-sp";
+const SPANNER_SHM_SEP: char = '-';
 
 /// Open a [`ShmArrowStreamWriter`] backed by a fresh `/vtb-sp-*` POSIX shared-memory segment
 /// initialized with `schema_ipc_frame`.
 pub fn open_spanner_shm_writer(
     schema_ipc_frame: &[u8],
 ) -> Result<ShmArrowStreamWriter, SpannerError> {
-    let shm_name = next_spanner_shm_name();
+    let shm_name = next_shm_name(SPANNER_SHM_PREFIX, SPANNER_SHM_SEP);
     ShmArrowStreamWriter::create(
         &shm_name,
         DEFAULT_SPANNER_ARROW_SHM_CAPACITY,
@@ -80,7 +77,7 @@ pub fn open_spanner_shm_writer(
 pub fn write_spanner_shm_frame(
     ipc_bytes: &[u8],
 ) -> Result<(String, usize, Arc<ShmRegion>), SpannerError> {
-    let shm_name = next_spanner_shm_name();
+    let shm_name = next_shm_name(SPANNER_SHM_PREFIX, SPANNER_SHM_SEP);
     write_shm_arrow_region_unregistered(&shm_name, ipc_bytes).map_err(SpannerError::Protocol)
 }
 
@@ -90,20 +87,6 @@ pub fn decode_arrow_ipc_to_ffi_input(
 ) -> Result<ArrowFfiInput, SpannerError> {
     vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow(ipc_or_vtbarrow)
         .map_err(SpannerError::InvalidArgument)
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
 }
 
 fn format_days_iso(days: i64) -> String {

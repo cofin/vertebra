@@ -21,6 +21,7 @@ pub mod arrow_ffi;
 pub mod arrow_shm;
 #[cfg(feature = "broker")]
 pub mod broker_capsule;
+pub mod civil;
 #[cfg(feature = "transport")]
 pub mod connection;
 #[cfg(feature = "dialer")]
@@ -47,6 +48,7 @@ pub mod py_bytes;
 pub mod py_cursor;
 #[cfg(feature = "pyo3")]
 pub mod py_errors;
+pub mod sql_text;
 
 /// Install `rustls`' `aws-lc-rs` `CryptoProvider` as the process default if none is installed yet.
 #[cfg(feature = "rustls-provider")]

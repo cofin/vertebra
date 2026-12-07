@@ -28,6 +28,7 @@ use rusqlite::types::ValueRef;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, resolve_column_indices};
 use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
+use vertebra_db::civil::civil_from_days;
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::errors::SqliteClientError;
@@ -342,24 +343,9 @@ pub fn execute_select_to_arrow(
     })
 }
 
-#[inline]
-fn civil_from_days(z: i32) -> (i32, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u32;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i32) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year, m, d)
-}
-
 fn format_date_days(days: i32, buf: &mut String) {
     buf.clear();
-    let (y, m, d) = civil_from_days(days);
+    let (y, m, d) = civil_from_days(i64::from(days));
     let _ = write!(buf, "{y:04}-{m:02}-{d:02}");
 }
 
@@ -367,7 +353,7 @@ fn format_timestamp_micros(total_us: i64, buf: &mut String) {
     buf.clear();
     let secs = total_us.div_euclid(1_000_000);
     let us = total_us.rem_euclid(1_000_000) as u32;
-    let days = secs.div_euclid(86_400) as i32;
+    let days = secs.div_euclid(86_400);
     let rem_secs = secs.rem_euclid(86_400) as u32;
     let hh = rem_secs / 3_600;
     let mm = (rem_secs % 3_600) / 60;

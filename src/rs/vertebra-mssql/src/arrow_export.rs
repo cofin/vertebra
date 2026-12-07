@@ -25,13 +25,8 @@ pub const DEFAULT_MSSQL_ARROW_SHM_CAPACITY: usize = 64 * 1024;
 pub type ShmArrowBatchPart = (String, usize, usize, Arc<ShmRegion>);
 
 const UNIX_EPOCH_CE_DAYS: i32 = 719_163;
-
-/// Allocate the next unique process-scoped POSIX shared-memory name (`/vtb-ms-<pid>-<seq>`)
-/// for an MSSQL `VTBARROW` result cursor.
-#[inline]
-pub fn next_mssql_shm_name() -> String {
-    next_shm_name("/vtb-ms", '-')
-}
+const MSSQL_SHM_PREFIX: &str = "/vtb-ms";
+const MSSQL_SHM_SEP: char = '-';
 
 /// Map a [`ColumnType`] and sample column values onto an Arrow [`DataType`].
 pub fn column_to_arrow_data_type(
@@ -261,7 +256,7 @@ pub fn query_result_to_shm_arrow(res: &MssqlQueryResult) -> Result<ShmArrowBatch
     let schema = build_arrow_schema(&res.columns, &res.rows);
     let batch = rows_to_record_batch(schema, &res.rows)?;
     let ipc_bytes = encode_batch_to_ipc_stream(&batch)?;
-    let shm_name = next_mssql_shm_name();
+    let shm_name = next_shm_name(MSSQL_SHM_PREFIX, MSSQL_SHM_SEP);
     let (norm_name, byte_len, region) =
         write_shm_arrow_region_unregistered(&shm_name, &ipc_bytes).map_err(MssqlError::data)?;
     Ok((norm_name, byte_len, res.rows.len(), region))
@@ -278,7 +273,7 @@ pub fn query_result_to_shm_arrow_batches(
     if res.rows.is_empty() {
         let empty_batch = rows_to_record_batch(schema, &[])?;
         let ipc_bytes = encode_batch_to_ipc_stream(&empty_batch)?;
-        let shm_name = next_mssql_shm_name();
+        let shm_name = next_shm_name(MSSQL_SHM_PREFIX, MSSQL_SHM_SEP);
         let (norm_name, byte_len, region) =
             write_shm_arrow_region_unregistered(&shm_name, &ipc_bytes).map_err(MssqlError::data)?;
         return Ok(vec![(norm_name, byte_len, 0, region)]);
@@ -288,7 +283,7 @@ pub fn query_result_to_shm_arrow_batches(
     for chunk in res.rows.chunks(step) {
         let batch = rows_to_record_batch(Arc::clone(&schema), chunk)?;
         let ipc_bytes = encode_batch_to_ipc_stream(&batch)?;
-        let shm_name = next_mssql_shm_name();
+        let shm_name = next_shm_name(MSSQL_SHM_PREFIX, MSSQL_SHM_SEP);
         let (norm_name, byte_len, region) =
             write_shm_arrow_region_unregistered(&shm_name, &ipc_bytes).map_err(MssqlError::data)?;
         out.push((norm_name, byte_len, chunk.len(), region));
