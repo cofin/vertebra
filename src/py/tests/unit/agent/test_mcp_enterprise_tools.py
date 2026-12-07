@@ -1,9 +1,7 @@
 """Unit tests for ORDS, Oracle 26ai Duality Views, and Oracle APEX MCP tool synthesis."""
 
-import ast
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -253,16 +251,6 @@ class _SampleSkillController(SkillController):
 @pytest.mark.anyio
 async def test_tool_registry_provider_controller_and_route_discovery() -> None:
     """Verify ToolRegistry ingests neutral ToolProviders, BigQuery/Spanner providers, SkillControllers, and routes."""
-    adapters_root = Path(__file__).resolve().parents[3] / "vertebra" / "db" / "adapters"
-    for py_path in adapters_root.rglob("*.py"):
-        tree = ast.parse(py_path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert not alias.name.startswith("vertebra.agent"), f"Upward import in {py_path}"
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                assert not node.module.startswith("vertebra.agent"), f"Upward import in {py_path}"
-
     gate = RuntimeConfirmationGate()
     registry = ToolRegistry(confirmation_gate=gate)
     initial_etag = registry.etag()

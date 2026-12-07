@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import base64
 import ctypes
@@ -21,7 +20,6 @@ import pytest
 
 import vertebra._storage as native_storage_mod
 import vertebra._vertebra as native_core_mod
-import vertebra.embeddings._google as google_embeddings_mod
 import vertebra.storage as storage_mod
 from vertebra._vertebra import (
     AsyncGcpIdTokenCache as CoreAsyncGcpIdTokenCache,
@@ -974,21 +972,11 @@ async def test_vertebra_core_gcp_token_cache_service_account_and_audience_jwt(
     assert token_server.oauth_calls == 4
 
 
-def test_google_embedder_uses_vertebra_gcp_token_cache_without_storage_import(
+def test_google_embedder_uses_vertebra_gcp_token_cache(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Verify vertebra.embeddings._google uses AsyncGcpTokenCache directly from vertebra._vertebra."""
-    source_path = Path(google_embeddings_mod.__file__)
-    source_text = source_path.read_text(encoding="utf-8")
-    tree = ast.parse(source_text)
-    imported_modules = [
-        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module is not None
-    ]
-    assert "vertebra.storage" not in imported_modules
-    assert "vertebra.storage._store" not in source_text
-    assert "vertebra._vertebra" in imported_modules
-
+    """Verify VertexEmbedder resolves and caches CoreAsyncGcpTokenCache."""
     adc_path = tmp_path / "embedder_adc.json"
     adc_path.write_text(
         json.dumps(

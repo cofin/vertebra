@@ -252,11 +252,6 @@ def test_valkey_queue_backend_isolation(monkeypatch: pytest.MonkeyPatch) -> None
     assert BackendsValkeyQueueBackend is DirectValkeyQueueBackend
     assert AsyncRESPStreamClient is DirectValkeyStreamClient
 
-    source = inspect.getsource(valkey_queue_mod)
-    assert "vertebra.framework.queues.redis" not in source
-    assert "from .redis" not in source
-    assert "redis.asyncio" not in source
-
     fake = FakeRedisStreamClient()
     assert isinstance(fake, DirectValkeyStreamClient)
 

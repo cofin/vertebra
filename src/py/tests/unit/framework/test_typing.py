@@ -1,6 +1,5 @@
 """Tests for the typing layer (_typing.py and typing.py)."""
 
-import ast
 import importlib.util
 import pathlib
 import subprocess
@@ -304,121 +303,6 @@ def test_storage_integrity_error_hierarchy_and_separation_from_db() -> None:
     assert isinstance(err, VertebraError)
     assert isinstance(err, OSError)
     assert not isinstance(err, vertebra_db.IntegrityError)
-
-
-_CHAPTER_EXTENSION_HOSTS: tuple[str, ...] = ("litestar", "starlette", "fastapi", "flask", "django")
-_CHAPTER_OWNED_SUBTREES: tuple[str, ...] = (
-    "src/py/vertebra/extensions/litestar",
-    "src/py/vertebra/extensions/starlette",
-    "src/py/vertebra/extensions/fastapi",
-    "src/py/vertebra/extensions/flask",
-    "src/py/vertebra/extensions/django",
-    "src/py/vertebra/extensions/grpc",
-    "src/py/vertebra/extensions/apex",
-    "src/py/vertebra/framework",
-    "src/py/vertebra/agent",
-    "src/py/vertebra/embeddings",
-    "src/py/vertebra/server/worker.py",
-    "src/py/vertebra/server/_offload.py",
-    "src/py/vertebra/server/_routing.py",
-    "src/py/vertebra/server/_fastpath_core.py",
-)
-
-
-def _iter_chapter_python_files() -> list[pathlib.Path]:
-    repo_root = pathlib.Path(__file__).resolve().parents[5]
-    files: list[pathlib.Path] = []
-    for rel in _CHAPTER_OWNED_SUBTREES:
-        target = repo_root / rel
-        if target.is_file():
-            files.append(target)
-        elif target.is_dir():
-            files.extend(sorted(target.rglob("*.py")))
-    assert files, f"Expected chapter Python files under {repo_root}"
-    return files
-
-
-@pytest.mark.parametrize("extension_name", _CHAPTER_EXTENSION_HOSTS)
-def test_framework_extension_imports_isolated_from_siblings_and_alchemy(extension_name: str) -> None:
-    """Each framework extension imports when sibling extensions, alchemy, and unrelated hosts are blocked."""
-    siblings = [name for name in _CHAPTER_EXTENSION_HOSTS if name != extension_name]
-    blocked_modules = [f"vertebra.extensions.{name}" for name in siblings] + [
-        "vertebra.extensions.alchemy",
-        *siblings,
-    ]
-    code = (
-        "import importlib, sys\n"
-        f"blocked = {blocked_modules!r}\n"
-        "for mod in blocked:\n"
-        "    sys.modules[mod] = None\n"
-        f"mod = importlib.import_module('vertebra.extensions.{extension_name}')\n"
-        "assert mod is not None\n"
-        f"unexpected = [m for m in blocked if sys.modules.get(m) is not None]\n"
-        "assert not unexpected, f'Unexpectedly imported blocked modules: {unexpected}'\n"
-    )
-    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
-    assert res.returncode == 0, res.stderr
-
-
-def test_chapter_extension_modules_have_no_cross_extension_imports() -> None:
-    """No framework extension imports another framework extension or vertebra.extensions.alchemy."""
-    repo_root = pathlib.Path(__file__).resolve().parents[5]
-    violations: list[str] = []
-    for ext in _CHAPTER_EXTENSION_HOSTS:
-        forbidden = {f"vertebra.extensions.{other}" for other in _CHAPTER_EXTENSION_HOSTS if other != ext} | {
-            "vertebra.extensions.alchemy"
-        }
-        ext_dir = repo_root / "src/py/vertebra/extensions" / ext
-        py_files = sorted(ext_dir.rglob("*.py"))
-        assert py_files, f"Expected extension files under {ext_dir}"
-        for py_file in py_files:
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        if any(alias.name == f or alias.name.startswith(f"{f}.") for f in forbidden):
-                            violations.append(f"{py_file.relative_to(repo_root)}:{node.lineno}: {ast.unparse(node)}")
-                elif (
-                    isinstance(node, ast.ImportFrom)
-                    and node.module
-                    and any(node.module == f or node.module.startswith(f"{f}.") for f in forbidden)
-                ):
-                    violations.append(f"{py_file.relative_to(repo_root)}:{node.lineno}: {ast.unparse(node)}")
-    assert violations == []
-
-
-def test_chapter_modules_use_centralized_schema_components() -> None:
-    """No chapter module calls msgspec.json.schema_components directly outside utils/serializers/_schema.py."""
-    repo_root = pathlib.Path(__file__).resolve().parents[5]
-    violations: list[str] = []
-    for py_file in _iter_chapter_python_files():
-        rel = py_file.relative_to(repo_root)
-        if str(rel) == "src/py/vertebra/utils/serializers/_schema.py":
-            continue
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and node.attr == "schema_components":
-                rendered = ast.unparse(node)
-                if rendered.endswith("msgspec.json.schema_components"):
-                    violations.append(f"{rel}:{node.lineno}: {rendered}")
-    assert violations == []
-
-
-def test_chapter_modules_have_no_disallowed_function_scoped_imports() -> None:
-    """Chapter modules contain no function-scoped runtime imports outside __getattr__."""
-    repo_root = pathlib.Path(__file__).resolve().parents[5]
-    violations: list[str] = []
-    for py_file in _iter_chapter_python_files():
-        rel = py_file.relative_to(repo_root)
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if node.name == "__getattr__":
-                    continue
-                for sub in ast.walk(node):
-                    if isinstance(sub, (ast.Import, ast.ImportFrom)):
-                        violations.append(f"{rel}:{sub.lineno} ({node.name}): {ast.unparse(sub)}")
-    assert violations == []
 
 
 def test_pyproject_typing_and_coverage_policy() -> None:

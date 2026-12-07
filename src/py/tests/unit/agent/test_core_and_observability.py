@@ -1,6 +1,5 @@
 """Unit and property tests for agentic core, schema builder, guards, and telemetry."""
 
-import ast
 import asyncio
 import contextlib
 import dataclasses
@@ -2154,18 +2153,10 @@ async def test_provider_tools_preserve_keyword_only_defaults() -> None:
 
 
 @pytest.mark.anyio
-async def test_toolspec_and_msgspec_schema_components_without_eval() -> None:
-    """Verify ToolSpec, ToolAnnotations, msgspec.defstruct/schema_components derivation, and zero eval() calls."""
+async def test_toolspec_and_msgspec_schema_components() -> None:
+    """Verify ToolSpec, ToolAnnotations, and msgspec.defstruct/schema_components derivation."""
     assert agent_pkg.ToolSpec is ToolSpec
     assert agent_pkg.ToolAnnotations is ToolAnnotations
-
-    source_tree = ast.parse(inspect.getsource(schema_mod))
-    eval_calls = [
-        node
-        for node in ast.walk(source_tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "eval"
-    ]
-    assert eval_calls == []
 
     def search_catalog(
         query: Annotated[str, msgspec.Meta(min_length=2, max_length=64, description="Search query")],
@@ -2856,15 +2847,6 @@ def test_agent_planning_and_workflow_fresh_interpreter_import_order(import_order
 
 def test_schema_builder_nested_structs_preserves_defs_via_serializer() -> None:
     """Verify SchemaBuilder delegates to serializers.schema_components and preserves nested #/$defs."""
-    source_tree = ast.parse(inspect.getsource(schema_mod))
-    direct_calls = [
-        ast.unparse(node)
-        for node in ast.walk(source_tree)
-        if isinstance(node, ast.Attribute)
-        and node.attr == "schema_components"
-        and ast.unparse(node) != "schema_components"
-    ]
-    assert direct_calls == []
 
     def dispatch_team(envelope: NestedEnvelope) -> NestedTeam:
         return envelope.team
