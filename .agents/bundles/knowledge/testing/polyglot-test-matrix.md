@@ -209,6 +209,9 @@ sources:
   - id: src-ext-import-boundary-tests
     resource: src/py/tests/unit/extensions/test_import_boundaries.py
     title: Extension AST import-boundary and SQLSpec public-seam gate tests
+  - id: src-core-import-boundary-tests
+    resource: src/py/tests/unit/test_import_boundaries.py
+    title: Core import-boundary gates and lint hand-off source scanners
   - id: src-postgres-notify-tests
     resource: src/py/tests/unit/db/adapters/postgres/test_notify.py
     title: PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests
@@ -268,19 +271,22 @@ Two rules keep the jobs behind `build-native` running and fast:
 - **Matching uv cache inputs**: the `astral-sh/setup-uv` cache key includes `prune-cache` and `cache-python` along with the Python version and the `uv.lock` hash, and the action restores exact keys only. `build-native` saves the free-threaded caches unpruned with the toolchain, so `test-python` and `test-db-conformance` pass the same two inputs with `save-cache: false`. A job with different inputs misses the cache and rebuilds every dependency that ships no free-threaded wheel (`grpcio` takes 13 to 20 minutes), which exceeds the `test-python` timeout on `3.15t`. A `uv.lock` change still costs one cold `build-native` per free-threaded version.
 - **Keep-alive assertions**: the outbound HTTP client returns a connection to its pool from a background task after the response body ends, so a request sent straight after the previous one can open a second connection on a busy runner. Keep-alive tests send several sequential requests and assert that fewer connections than requests were opened; they never assert an exact connection count for more than one request.
 
-## 4. Database & Extension Unit Test Layout
+## 4. Python Unit Test Layout
 
-Unit tests under `src/py/tests/unit/db/` and `src/py/tests/unit/extensions/` mirror `src/py/vertebra/db/` and `src/py/vertebra/extensions/` with an `__init__.py` in every package directory so pytest never shadows host packages (`django`, `flask`, `litestar`).
+Unit tests under `src/py/tests/unit/` follow a mirrored `tests/unit/<pkg>/test_<module>.py` layout matching `src/py/vertebra/<pkg>/<module>.py`, with an `__init__.py` in every package directory so pytest never shadows host packages (`django`, `flask`, `litestar`) or duplicate module basenames.
 
 | Path | Role |
 |---|---|
-| `src/py/tests/unit/db/adapters/<engine>/` | Per-engine suites (`postgres`, `oracle`, `spanner`, `mysql`, `mssql`, `sqlite`, `duckdb`, `bigquery`, `datafusion`, `redis_valkey`) with module-mirrored `test_<module>.py` files plus package-local `_doubles.py` or `conftest.py` where shared. |
-| `src/py/tests/unit/db/{driver,dialer,dbapi}/` | Core driver capabilities, unified contracts, leases, cloud auth, errors, cloud dialers, and DB-API suites. |
-| `src/py/tests/unit/db/_doubles.py`, `_pipeline_contract.py` | Shared broker/lease/awaitable doubles, the `settle(mode, value)` sync/async twin helper[^src-db-doubles], and the shared pipeline exit contract exercised across engines[^src-db-pipeline-contract]. |
-| `src/py/tests/unit/extensions/<package>/` | Package-mirrored suites (`sqlspec/`, `sqlspec/adapters/`, `sqlalchemy/`, `alchemy/`, `broker/`, `django/`, `fastapi/`, `flask/`, `starlette/`, `litestar/`, `grpc/`, `apex/`), with shared SQLSpec doubles under `sqlspec/_doubles.py` and `sqlspec/adapters/_doubles.py`. |
-| `db/test_import_boundaries.py`, `extensions/test_import_boundaries.py` | Consolidated AST and import-boundary gates for database purity, adapter isolation, and SQLSpec public-seam rules[^src-db-import-boundary-tests][^src-ext-import-boundary-tests]. |
+| `src/py/tests/unit/agent/{core,mcp,mcp/core,a2a,providers,bridges}/` | Mirrored agent runtime, confirmation, controller, session, workflow, provider, A2A, bridge, and MCP suites, with package-local `_doubles.py`, `_sse_doubles.py`, and `_native_doubles.py` helpers. |
+| `src/py/tests/unit/framework/`, `framework/security/` | Framework app, routing, DI, params, queues, channels, stores, HTMX, Vite, and security (`config`, `csrf`, `jwt`, `oidc`, `plugin`, `principal`, `rate_limit`, `surface`) suites, plus `_queue_doubles.py` and `security/_security_doubles.py`. |
+| `src/py/tests/unit/{server,ffi,telemetry,storage,cache,cli,embeddings,utils,wasm,docs}/` | Mirrored server dispatch/worker/platform/hotpath (`_server_doubles.py`), FFI, telemetry (`logger`, `db_propagation`, `genai`, `otel`, `plugin`), storage (`_doubles.py`), cache, CLI, embeddings, utility, WebAssembly, and docs example suites. |
+| `src/py/tests/unit/build/{codegen,packaging}/`, `src/py/tests/unit/tools/` | Bundler, codegen, standalone/onefile/PGO/extension-wheel packaging, benchmark, review-setup, and repository tooling suites. |
+| `src/py/tests/unit/db/adapters/<engine>/`, `db/{driver,dialer,dbapi}/` | Per-engine database suites (`postgres`, `oracle`, `spanner`, `mysql`, `mssql`, `sqlite`, `duckdb`, `bigquery`, `datafusion`, `redis_valkey`), core driver/dialer/DB-API suites, shared `_doubles.py` (`settle(mode, value)`)[^src-db-doubles], and `_pipeline_contract.py`[^src-db-pipeline-contract]. |
+| `src/py/tests/unit/extensions/<package>/` | Package-mirrored extension suites (`sqlspec/`, `sqlspec/adapters/`, `sqlalchemy/`, `alchemy/`, `broker/`, `django/`, `fastapi/`, `flask/`, `starlette/`, `litestar/`, `grpc/`, `apex/`), with shared SQLSpec doubles under `sqlspec/_doubles.py` and `sqlspec/adapters/_doubles.py`. |
+| `unit/test_import_boundaries.py`, `db/test_import_boundaries.py`, `extensions/test_import_boundaries.py` | Consolidated AST and import-boundary gates across core, database, and extension packages[^src-core-import-boundary-tests][^src-db-import-boundary-tests][^src-ext-import-boundary-tests]. |
+| `unit/test_{typing,freethreaded_gil,conftest_shm_cleanup}.py` | Cross-cutting Python typing contract, free-threaded GIL, and shared-memory cleanup suites. |
 
-Sync and async twin tests with identical assertions parametrize over `mode` (`"sync"`, `"async"`) and resolve results via `settle(mode, value)` instead of duplicating test bodies. Shared doubles live in `_doubles.py` modules rather than importing another `test_*.py` file.
+`src/py/tests/unit/test_import_boundaries.py` holds permanent import-boundary gates, and chapter 12 replaces its `schema_components`, function-scoped-import, and `eval` scanners with `TID251`, `PLC0415`, and `S307`[^src-core-import-boundary-tests]. Sync and async twin tests with identical assertions parametrize over `mode` (`"sync"`, `"async"`) and resolve results via `settle(mode, value)` instead of duplicating test bodies. Shared test doubles live in `_<topic>_doubles.py` or `_doubles.py` modules rather than importing another `test_*.py` file.
 
 ## 5. Suite Inventory, Shared-Memory Hygiene & Boundary Evidence
 
@@ -362,5 +368,6 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-db-doubles]: `src/py/tests/unit/db/_doubles.py` — Shared database broker, lease, awaitable, reader, and conformer doubles plus settle helper.
 [^src-db-pipeline-contract]: `src/py/tests/unit/db/_pipeline_contract.py` — Shared cross-engine pipeline exit contract scenarios.
 [^src-ext-import-boundary-tests]: `src/py/tests/unit/extensions/test_import_boundaries.py` — Extension AST import-boundary and SQLSpec public-seam gate tests.
+[^src-core-import-boundary-tests]: `src/py/tests/unit/test_import_boundaries.py` — Core import-boundary gates and lint hand-off source scanners.
 [^src-postgres-notify-tests]: `src/py/tests/unit/db/adapters/postgres/test_notify.py` — PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests.
 [^src-docs-example-tests]: `src/py/tests/unit/docs/test_examples.py` exercises documentation examples.
