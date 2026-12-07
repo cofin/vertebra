@@ -29,21 +29,21 @@ use crate::portal::{
 use crate::python_values::{extract_parameters, query_result_to_python};
 use crate::session::cancel::OperationGeneration;
 use crate::session::pipeline_scope::{
-    PipelineScopeToken, extract_pipeline_batch, outcomes_to_python, pipeline_error_to_py,
+    PipelineScopeToken, outcomes_to_python, pipeline_error_to_py,
 };
 use crate::session::statements::PoolerMode;
-use crate::session::{
-    ClientBeginConnect, CloseAction, CommandBudget, CopyTaskCleanupGuard, SessionHandle,
-};
+use crate::session::{ClientBeginConnect, CloseAction, CopyTaskCleanupGuard, SessionHandle};
 use crate::sync_client::{
-    ExtractedArrowPayload, OwnedBusyGuard, build_validated_config, copy_out_row_to_python,
-    decode_ipc_payload_to_ffi_input, extract_arrow_batch_size, extract_arrow_payload,
+    ExtractedArrowPayload, OwnedBusyGuard, attach_client_lease, build_validated_config,
+    copy_out_row_to_python, ensure_copy_in_open, extract_arrow_batch_size, extract_arrow_payload,
     extract_batch_size, extract_cloud_auth_options, extract_copy_rows_and_oids,
     extract_iam_auth_options, extract_ipc_buffer_bytes, extract_listener_channels,
-    extract_max_result_bytes, extract_max_rows, extract_opt_copy_columns, extract_queue_capacity,
-    extract_scope_id, extract_session_gucs, extract_strict_bool, extract_strict_f64,
-    extract_strict_i64, extract_strict_opt_f64, extract_strict_opt_i64, extract_strict_u64,
-    extract_threshold_rows,
+    extract_max_result_bytes, extract_max_rows, extract_opt_copy_columns,
+    extract_or_fail_pipeline_batch, extract_queue_capacity, extract_scope_id, extract_session_gucs,
+    extract_strict_bool, extract_strict_f64, extract_strict_i64, extract_strict_opt_i64,
+    extract_strict_u64, extract_threshold_rows, prepare_budgeted_op, prepare_extended_query,
+    query_results_to_py_tuple, release_client_lease, resolve_arrow_load_input,
+    session_parameters_dict, validate_no_nul_sql,
 };
 
 const _: () = assert!(DEFAULT_NOTIFICATION_QUEUE_CAPACITY == 1024);
@@ -82,6 +82,21 @@ where
             Err(err)
         }
     }
+}
+
+pub(crate) fn spawn_aenter_self<'py, T: pyo3::PyClass>(
+    slf: PyRef<'py, T>,
+) -> PyResult<Bound<'py, TaskAwaitable>> {
+    let py = slf.py();
+    let py_self = slf.into_pyobject(py)?.into_any().unbind();
+    let awaitable = spawn_rust_db_task_with_attr(
+        py,
+        async { Ok::<(), PostgresError>(()) },
+        move |_py, ()| Ok(py_self),
+        postgres_error_to_py,
+        POSTGRES_COMPLETION_DRAINER_ATTR,
+    )?;
+    Bound::new(py, awaitable)
 }
 
 /// Physical asynchronous native PostgreSQL client (`vertebra._postgres.AsyncPostgresClient`).
@@ -366,16 +381,7 @@ impl AsyncPostgresCopyOut {
 
     /// Enter an `async with` scope resolving to this `AsyncPostgresCopyOut`.
     pub fn __aenter__<'py>(slf: PyRef<'py, Self>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let py = slf.py();
-        let py_self: Py<Self> = slf.into_pyobject(py)?.unbind();
-        let awaitable = spawn_rust_db_task_with_attr(
-            py,
-            async { Ok::<(), PostgresError>(()) },
-            move |_py, ()| Ok(py_self.into_any()),
-            postgres_error_to_py,
-            POSTGRES_COMPLETION_DRAINER_ATTR,
-        )?;
-        Bound::new(py, awaitable)
+        spawn_aenter_self(slf)
     }
 
     /// Asynchronously close the stream when leaving `async with` without suppressing exceptions.
@@ -514,14 +520,7 @@ impl AsyncPostgresCopyIn {
         column_oids: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let busy_guard = OwnedBusyGuard::try_enter(py, &self.busy, "COPY FROM")?;
-        if self.closed_flag.load(Ordering::Acquire) {
-            return Err(postgres_error_to_py(
-                py,
-                PostgresError::Interface(
-                    "cannot call write() on a closed COPY FROM stream".to_string(),
-                ),
-            ));
-        }
+        ensure_copy_in_open(py, &self.closed_flag, "write")?;
         let (oids, pg_rows) = match extract_copy_rows_and_oids(py, rows, column_oids) {
             Ok(extracted) => extracted,
             Err(err) => {
@@ -586,14 +585,7 @@ impl AsyncPostgresCopyIn {
         batch_ipc: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let busy_guard = OwnedBusyGuard::try_enter(py, &self.busy, "COPY FROM")?;
-        if self.closed_flag.load(Ordering::Acquire) {
-            return Err(postgres_error_to_py(
-                py,
-                PostgresError::Interface(
-                    "cannot call write_arrow_ipc() on a closed COPY FROM stream".to_string(),
-                ),
-            ));
-        }
+        ensure_copy_in_open(py, &self.closed_flag, "write_arrow_ipc")?;
         let ipc_bytes = match extract_ipc_buffer_bytes(py, batch_ipc, "batch_ipc") {
             Ok(buf) => buf,
             Err(err) => {
@@ -658,14 +650,7 @@ impl AsyncPostgresCopyIn {
         batch: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let busy_guard = OwnedBusyGuard::try_enter(py, &self.busy, "COPY FROM")?;
-        if self.closed_flag.load(Ordering::Acquire) {
-            return Err(postgres_error_to_py(
-                py,
-                PostgresError::Interface(
-                    "cannot call write_arrow() on a closed COPY FROM stream".to_string(),
-                ),
-            ));
-        }
+        ensure_copy_in_open(py, &self.closed_flag, "write_arrow")?;
         let payload = match extract_arrow_payload(py, batch, "batch") {
             Ok(p) => p,
             Err(err) => {
@@ -733,14 +718,7 @@ impl AsyncPostgresCopyIn {
     /// Asynchronously emit the binary `-1i16` trailer and `CopyDone`, commit COPY-owned scope, and resolve row count.
     pub fn finish<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
         let busy_guard = OwnedBusyGuard::try_enter(py, &self.busy, "COPY FROM")?;
-        if self.closed_flag.load(Ordering::Acquire) {
-            return Err(postgres_error_to_py(
-                py,
-                PostgresError::Interface(
-                    "cannot call finish() on a closed COPY FROM stream".to_string(),
-                ),
-            ));
-        }
+        ensure_copy_in_open(py, &self.closed_flag, "finish")?;
         let (cancel_ctl, step_guard) =
             ActiveCopyStepCancel::new_pair(&self.session, self.lease_op_gen);
         let stream = Arc::clone(&self.stream);
@@ -782,16 +760,7 @@ impl AsyncPostgresCopyIn {
 
     /// Enter an `async with` scope resolving to this `AsyncPostgresCopyIn`.
     pub fn __aenter__<'py>(slf: PyRef<'py, Self>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let py = slf.py();
-        let py_self: Py<Self> = slf.into_pyobject(py)?.unbind();
-        let awaitable = spawn_rust_db_task_with_attr(
-            py,
-            async { Ok::<(), PostgresError>(()) },
-            move |_py, ()| Ok(py_self.into_any()),
-            postgres_error_to_py,
-            POSTGRES_COMPLETION_DRAINER_ATTR,
-        )?;
-        Bound::new(py, awaitable)
+        spawn_aenter_self(slf)
     }
 
     /// Abort via `aclose()` when leaving `async with` unfinished or on exception without suppressing exceptions.
@@ -1025,16 +994,7 @@ impl AsyncPostgresArrowStream {
 
     /// Enter an `async with` scope resolving to this `AsyncPostgresArrowStream`.
     pub fn __aenter__<'py>(slf: PyRef<'py, Self>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let py = slf.py();
-        let py_self: Py<Self> = slf.into_pyobject(py)?.unbind();
-        let awaitable = spawn_rust_db_task_with_attr(
-            py,
-            async { Ok::<(), PostgresError>(()) },
-            move |_py, ()| Ok(py_self.into_any()),
-            postgres_error_to_py,
-            POSTGRES_COMPLETION_DRAINER_ATTR,
-        )?;
-        Bound::new(py, awaitable)
+        spawn_aenter_self(slf)
     }
 
     /// Idempotently close the stream on `async with` exit without suppressing exceptions.
@@ -1641,16 +1601,7 @@ impl AsyncPostgresListener {
 
     /// Enter an `async with` scope resolving to this `AsyncPostgresListener`.
     pub fn __aenter__<'py>(slf: PyRef<'py, Self>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let py = slf.py();
-        let py_self: Py<Self> = slf.into_pyobject(py)?.unbind();
-        let awaitable = spawn_rust_db_task_with_attr(
-            py,
-            async { Ok::<(), PostgresError>(()) },
-            move |_py, ()| Ok(py_self.into_any()),
-            postgres_error_to_py,
-            POSTGRES_COMPLETION_DRAINER_ATTR,
-        )?;
-        Bound::new(py, awaitable)
+        spawn_aenter_self(slf)
     }
 
     /// Idempotently close the listener on `async with` exit without suppressing exceptions.
@@ -1971,30 +1922,12 @@ impl AsyncPostgresClient {
 
     /// Attach a broker lease release callable to this client, releasing any previously held guard.
     pub fn attach_lease(&self, py: Python<'_>, release: Py<PyAny>) {
-        let prev = {
-            let mut guard = self
-                .lease
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.replace(LeaseGuard::new(release))
-        };
-        if let Some(mut old) = prev {
-            old.release(py);
-        }
+        attach_client_lease(py, &self.lease, release);
     }
 
     /// Release any attached broker lease guard immediately. Idempotent.
     pub fn release_lease(&self, py: Python<'_>) {
-        let prev = {
-            let mut guard = self
-                .lease
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.take()
-        };
-        if let Some(mut old) = prev {
-            old.release(py);
-        }
+        release_client_lease(py, &self.lease);
     }
 
     /// Establish a physical PostgreSQL session asynchronously and publish `Ready` exclusively inside `map_ok`.
@@ -2081,39 +2014,29 @@ impl AsyncPostgresClient {
         parameter_oids: Option<&Bound<'py, PyAny>>,
         timeout: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let timeout_secs = extract_strict_opt_f64(timeout)?;
-        let timeout_dur = CommandBudget::validate_optional_seconds(timeout_secs)
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        self.session
-            .ensure_ordinary_reservable()
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        let none_bound = py.None().into_bound(py);
-        let params_ref = parameters.unwrap_or(&none_bound);
-        let (params, oids) = extract_parameters(py, params_ref, parameter_oids)
-            .map_err(|e| postgres_error_to_py(py, e))?;
+        let prepared = prepare_extended_query(
+            py,
+            &self.session,
+            sql,
+            parameters,
+            parameter_oids,
+            timeout,
+            false,
+        )?;
         let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        let budget = match CommandBudget::start_from_duration(timeout_dur) {
-            Ok(b) => b,
-            Err(err) => {
-                session.unreserve_operation_generation(op_gen);
-                return Err(postgres_error_to_py(py, err));
-            }
-        };
-        let sql_owned = sql.to_owned();
         spawn_cancellable_op(
             py,
             &self.session,
-            op_gen,
+            prepared.op_gen,
             async move {
                 session
                     .query_as_with_generation_and_budget(
-                        op_gen,
+                        prepared.op_gen,
                         None,
-                        &sql_owned,
-                        &params,
-                        oids.as_deref(),
-                        budget,
+                        &prepared.sql,
+                        &prepared.params,
+                        prepared.oids.as_deref(),
+                        prepared.budget,
                     )
                     .await
             },
@@ -2130,21 +2053,8 @@ impl AsyncPostgresClient {
         sql: &str,
         timeout: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let timeout_secs = extract_strict_opt_f64(timeout)?;
-        let timeout_dur = CommandBudget::validate_optional_seconds(timeout_secs)
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        self.session
-            .ensure_ordinary_reservable()
-            .map_err(|e| postgres_error_to_py(py, e))?;
+        let (op_gen, budget) = prepare_budgeted_op(py, &self.session, timeout)?;
         let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        let budget = match CommandBudget::start_from_duration(timeout_dur) {
-            Ok(b) => b,
-            Err(err) => {
-                session.unreserve_operation_generation(op_gen);
-                return Err(postgres_error_to_py(py, err));
-            }
-        };
         let sql_owned = sql.to_owned();
         spawn_cancellable_op(
             py,
@@ -2155,13 +2065,7 @@ impl AsyncPostgresClient {
                     .simple_query_with_generation_and_budget(op_gen, &sql_owned, budget)
                     .await
             },
-            |py, results| {
-                let mut py_results = Vec::with_capacity(results.len());
-                for res in &results {
-                    py_results.push(query_result_to_python(py, res)?);
-                }
-                Ok(PyTuple::new(py, py_results)?.into_any().unbind())
-            },
+            |py, results| query_results_to_py_tuple(py, &results),
             postgres_error_to_py,
         )
     }
@@ -2176,27 +2080,27 @@ impl AsyncPostgresClient {
         parameter_oids: Option<&Bound<'py, PyAny>>,
         #[pyo3(from_py_with = extract_batch_size)] batch_size: i32,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        self.session
-            .ensure_ordinary_reservable()
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        let none_bound = py.None().into_bound(py);
-        let params_ref = parameters.unwrap_or(&none_bound);
-        let (params, oids) = extract_parameters(py, params_ref, parameter_oids)
-            .map_err(|e| postgres_error_to_py(py, e))?;
+        let prepared = prepare_extended_query(
+            py,
+            &self.session,
+            sql,
+            parameters,
+            parameter_oids,
+            None,
+            false,
+        )?;
         let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        let sql_owned = sql.to_owned();
         spawn_cancellable_op(
             py,
             &self.session,
-            op_gen,
+            prepared.op_gen,
             async move {
                 session
                     .open_portal_with_generation(
-                        op_gen,
-                        &sql_owned,
-                        &params,
-                        oids.as_deref(),
+                        prepared.op_gen,
+                        &prepared.sql,
+                        &prepared.params,
+                        prepared.oids.as_deref(),
                         batch_size,
                     )
                     .await
@@ -2227,47 +2131,29 @@ impl AsyncPostgresClient {
         #[pyo3(from_py_with = extract_threshold_rows)] threshold_rows: usize,
         #[pyo3(from_py_with = extract_max_result_bytes)] max_result_bytes: usize,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let timeout_secs = extract_strict_opt_f64(timeout)?;
-        let timeout_dur = CommandBudget::validate_optional_seconds(timeout_secs)
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        if sql.as_bytes().contains(&0) {
-            return Err(postgres_error_to_py(
-                py,
-                PostgresError::Data(
-                    "SQL query string cannot contain embedded NUL byte".to_string(),
-                ),
-            ));
-        }
-        self.session
-            .ensure_ordinary_reservable()
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        let none_bound = py.None().into_bound(py);
-        let params_ref = parameters.unwrap_or(&none_bound);
-        let (params, oids) = extract_parameters(py, params_ref, parameter_oids)
-            .map_err(|e| postgres_error_to_py(py, e))?;
+        let prepared = prepare_extended_query(
+            py,
+            &self.session,
+            sql,
+            parameters,
+            parameter_oids,
+            timeout,
+            true,
+        )?;
         let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        let budget = match CommandBudget::start_from_duration(timeout_dur) {
-            Ok(b) => b,
-            Err(err) => {
-                session.unreserve_operation_generation(op_gen);
-                return Err(postgres_error_to_py(py, err));
-            }
-        };
-        let sql_owned = sql.to_owned();
         spawn_cancellable_op(
             py,
             &self.session,
-            op_gen,
+            prepared.op_gen,
             async move {
                 execute_select_to_arrow(
                     &session,
-                    op_gen,
-                    &sql_owned,
-                    &params,
-                    oids.as_deref(),
+                    prepared.op_gen,
+                    &prepared.sql,
+                    &prepared.params,
+                    prepared.oids.as_deref(),
                     None,
-                    budget,
+                    prepared.budget,
                     threshold_rows,
                     max_result_bytes,
                 )
@@ -2297,14 +2183,7 @@ impl AsyncPostgresClient {
         columns: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<AsyncPostgresArrowStream> {
         let cols_owned = extract_opt_copy_columns(columns)?;
-        if sql.as_bytes().contains(&0) {
-            return Err(postgres_error_to_py(
-                py,
-                PostgresError::Data(
-                    "SQL query string cannot contain embedded NUL byte".to_string(),
-                ),
-            ));
-        }
+        validate_no_nul_sql(py, sql)?;
         let none_bound = py.None().into_bound(py);
         let params_ref = parameters.unwrap_or(&none_bound);
         let (params, oids) = extract_parameters(py, params_ref, parameter_oids)
@@ -2461,18 +2340,7 @@ impl AsyncPostgresClient {
             &self.session,
             op_gen,
             async move {
-                let input = match payload {
-                    ExtractedArrowPayload::Ffi(input) => input,
-                    ExtractedArrowPayload::Ipc(ipc_bytes) => {
-                        match decode_ipc_payload_to_ffi_input(&ipc_bytes) {
-                            Ok(inp) => inp,
-                            Err(err) => {
-                                session.unreserve_operation_generation(op_gen);
-                                return Err(err);
-                            }
-                        }
-                    }
-                };
+                let input = resolve_arrow_load_input(payload, &session, op_gen)?;
                 session
                     .load_from_arrow_stream_with_generation_as(
                         op_gen,
@@ -2510,15 +2378,7 @@ impl AsyncPostgresClient {
         #[pyo3(from_py_with = extract_scope_id)] scope_id: PipelineScopeToken,
         operations: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let batch = match extract_pipeline_batch(py, operations) {
-            Ok(b) => b,
-            Err(err) => {
-                let _ = self
-                    .session
-                    .mark_pipeline_scope_failed(scope_id, err.clone());
-                return Err(pipeline_error_to_py(py, err));
-            }
-        };
+        let batch = extract_or_fail_pipeline_batch(py, &self.session, scope_id, operations)?;
         let session = Arc::clone(&self.session);
         let op_gen = session.reserve_operation_generation();
         spawn_cancellable_op(
@@ -2734,11 +2594,7 @@ impl AsyncPostgresClient {
     /// Return a newly allocated dictionary copy of the session's `ParameterStatus` values.
     #[getter]
     pub fn parameters<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let dict = PyDict::new(py);
-        for (k, v) in self.session.parameters() {
-            dict.set_item(k, v)?;
-        }
-        Ok(dict)
+        session_parameters_dict(py, &self.session)
     }
 
     fn __repr__(&self) -> String {
