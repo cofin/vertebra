@@ -73,6 +73,37 @@ app = Vertebra(
 )
 ```
 
+### Dependency injection, metadata & annotations
+
+`@mcp_tool` handlers resolve Vertebra DI parameters (`NamedDependency`,
+`TypeDependency`, and `State`) from the active request context and exclude them
+from the published JSON Schema—including when promoted to background tasks.
+Read deeply frozen caller `params._meta` through `AgentContext.current().meta`.
+Tool descriptions automatically trim `Args:`/`Returns:`/`Raises:` blocks with
+`strip_docstring_sections`, and route-backed tools infer `ToolAnnotations`
+(`readOnlyHint`, `destructiveHint`, `idempotentHint`) from their HTTP method
+via `infer_http_method_annotations`:
+
+```python
+from vertebra import NamedDependency
+from vertebra.agent.core import (
+    AgentContext,
+    ToolAnnotations,
+    strip_docstring_sections,
+)
+from vertebra.agent.mcp import infer_http_method_annotations, mcp_tool
+
+
+@mcp_tool(description="Look up an invoice for the active tenant.")
+async def get_invoice(
+    invoice_id: str,
+    repo: NamedDependency[dict[str, str]],
+) -> dict[str, object]:
+    ctx = AgentContext.current()
+    trace = ctx.meta.get("trace_id") if ctx is not None else None
+    return {"id": invoice_id, "source": repo["name"], "trace": trace}
+```
+
 ## Transport, Extensions & CLI
 
 The native endpoint and Python and TypeScript clients use MCP 2026-07-28 by
@@ -193,6 +224,30 @@ continuations for tool calls, prompts, and resource reads. A resumed request
 reuses the original arguments and includes its latest `requestState` and
 typed `inputResponses`. Provide a shared continuation store and stable signing
 key when workers serve the same endpoint.
+
+### Shared MRTR stores & async skill sources
+
+Share interactive continuations across workers with `RedisMRTRStore` or
+`CacheMRTRStore`, and pause tool execution for user confirmation with
+`confirm_tool_call`. Load dynamic or request-scoped skills by implementing
+`AsyncSkillSource` and constructing in-memory bundles with `Skill.from_content`
+and `SkillFile.from_content`:
+
+```python
+from vertebra.agent.mcp import (
+    AsyncSkillSource,
+    CacheMRTRStore,
+    RedisMRTRStore,
+    Skill,
+    SkillFile,
+    confirm_tool_call,
+)
+
+skill = Skill.from_content(
+    "---\nname: billing\ndescription: Billing playbooks.\n---\nUse ledger API.",
+    files={"notes.md": SkillFile.from_content("notes.md", "Audit weekly.")},
+)
+```
 
 The draft bindings in `vertebra.agent.mcp.experimental` require explicit
 registration, an approved policy or backend, and matching revisions. The

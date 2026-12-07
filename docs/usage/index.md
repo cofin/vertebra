@@ -10,6 +10,7 @@ Practical guides for building, scaling, testing, and deploying applications with
 | **[DI, Security & OpenAPI](framework-features.md)** | Scoped dependency injection, security guards, CSRF and rate limiting, OpenAPI 3.1 with Scalar UI, and AsyncAPI 3.0. |
 | **[Passkeys and OAuth for native webviews](native-webview-identity.md)** | WebAuthn, OAuth/OIDC, app-owned sessions, and Apple and Android associations. |
 | **[Queues, LiveState, Email & Telemetry](queues-and-realtime.md)** | Background job queues, cron schedules, real-time state sync and pub/sub channels, key-value stores, email delivery, and OpenTelemetry metrics. |
+| **[Migrating from Litestar](litestar-migration.md)** | Automated `vtb convert litestar` codemod, API and plugin equivalence tables, testing fixtures, and behavioral differences. |
 
 ## Server & Runtime
 
@@ -17,7 +18,7 @@ Practical guides for building, scaling, testing, and deploying applications with
 | --- | --- |
 | **[Server & Workers](server-and-workers.md)** | Embedded and shared-memory topologies, worker lanes, CLI runner commands, ASGI/WSGI/RSGI adapters, and free-threaded Python execution. |
 | **[Packaging & Deployment](packaging-and-deployment.md)** | Standalone and single-file builds, TypeScript/Zod/OpenAPI/Protobuf codegen, container cgroups, and WebAssembly sandboxes. |
-| **[Testing](testing.md)** | In-process handler testing, dependency overrides, and in-memory object store, SQLite, and queue test backends. |
+| **[Testing](testing.md)** | In-process handler testing, dependency overrides, JSON/YAML fixture loaders, and in-memory object store, SQLite, and queue test backends. |
 
 ## Databases & Analytics
 

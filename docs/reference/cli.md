@@ -152,11 +152,46 @@ vtb build [OPTIONS]
 | `--compression` | `choice(zlib | zstd)` | - | Compression for --onefile payloads (default: zstd with --tauri-sidecar, zlib otherwise) |
 | `--entry-kind` | `choice(auto | server | command)` | - | Tauri sidecar entry kind (default: auto, resolved by importing the entry once at build time). |
 
+#### `vtb doctor`
+
+Run frontend, build, lockfile, Tauri, and SSR configuration diagnostics.
+
+```bash
+vtb doctor [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--project-dir` | `directory` | - | Project directory to inspect (defaults to the current working directory). |
+| `--json` | `flag` | `False` | Emit the diagnostic report as JSON. |
+
+#### `vtb convert litestar`
+
+Convert Litestar source files or directories to native Vertebra code.
+
+```bash
+vtb convert litestar [OPTIONS] <PATH>
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `path` | `path` | Yes | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--dry-run` | `flag` | `False` | Preview conversion without writing files (default when neither --in-place nor --output is specified). |
+| `--in-place`, `-i` | `flag` | `False` | Rewrite converted Python files in place. |
+| `--output`, `-o` | `path` | - | Write converted Python files into a separate output directory. |
+| `--diff` | `flag` | `False` | Print unified diffs for modified files. |
+| `--json` | `flag` | `False` | Emit the full ConversionReport as JSON. |
+| `--exclude` | `text` | - | Glob pattern or path to exclude while scanning (repeatable). |
+| `--strict` | `flag` | `False` | Exit non-zero if any unconvertible constructs are detected. |
+
 ## JavaScript & Frontend Tooling
 
 #### `vtb js add`
 
-Add ESM dependencies to ``[tool.vtb.js]`` in pyproject.toml.
+Add ESM dependencies to ``[tool.vertebra.js]`` in pyproject.toml.
 
 PACKAGES are package names, optionally with versions (e.g., ``react@18``).
 
@@ -174,7 +209,7 @@ vtb js add [OPTIONS] <PACKAGES>...
 
 #### `vtb js remove`
 
-Remove ESM dependencies from ``[tool.vtb.js]`` in pyproject.toml.
+Remove ESM dependencies from ``[tool.vertebra.js]`` in pyproject.toml.
 
 PACKAGES are package names to remove.
 
@@ -188,7 +223,7 @@ vtb js remove <PACKAGES>...
 
 #### `vtb js list`
 
-List ESM dependencies from ``[tool.vtb.js]`` in pyproject.toml.
+List ESM dependencies from ``[tool.vertebra.js]`` in pyproject.toml.
 
 ```bash
 vtb js list
@@ -196,15 +231,23 @@ vtb js list
 
 #### `vtb js install`
 
-Sync the wheel-bundled @vertebra/client SDK and generate import map.
+Install JS dependencies, sync the wheel-bundled @vertebra/client SDK, and generate import map.
 
 ```bash
-vtb js install
+vtb js install [OPTIONS]
 ```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--frozen` | `flag` | `False` | Require an existing lockfile that satisfies all declared dependencies. |
+| `--offline` | `flag` | `False` | Resolve exclusively from lockfile and local cache without network access. |
+| `--registry` | `text` | - | Override the npm registry base URL. |
+| `--no-dev` | `flag` | `False` | Skip dev-dependencies during installation. |
+| `--lockfile` | `file` | - | Explicit lockfile path override. |
 
 #### `vtb js build`
 
-Build frontend assets or export a static SPA for production.
+Build frontend assets or export a static or Tauri SPA for production.
 
 ```bash
 vtb js build [OPTIONS]
@@ -212,9 +255,9 @@ vtb js build [OPTIONS]
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--target` | `choice(assets | static)` | `"assets"` | Build assets or a static SPA. |
-| `--entry` | `text` | - | Select a configured frontend entry for the static SPA. |
-| `--api-base-url` | `text` | - | Set the static SPA API endpoint. |
+| `--target` | `choice(assets | static | tauri)` | `"assets"` | Build assets, export a static SPA, or export a Tauri SPA. |
+| `--entry` | `text` | - | Select a configured frontend entry for the static or Tauri SPA. |
+| `--api-base-url` | `text` | - | Set the static or Tauri SPA API endpoint. |
 | `--asset-base-url` | `text` | - | Set the static SPA asset base path (defaults to ./). |
 
 #### `vtb js generate-types`
@@ -228,11 +271,50 @@ vtb js generate-types [OPTIONS]
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--output`, `-o` | `path` | - | Output directory. |
-| `--target`, `-t` | `choice(zod | valibot | openapi | protobuf)` | - | Schema targets to emit (repeatable; overrides [tool.vertebra] codegen_targets). |
+| `--target`, `-t` | `choice(zod | valibot | openapi | protobuf | asyncapi | inertia)` | - | Schema targets to emit (repeatable; overrides [tool.vertebra] codegen_targets). |
+
+#### `vtb js typecheck`
+
+Run managed TypeScript typechecking via ``tsgo --noEmit``.
+
+```bash
+vtb js typecheck [OPTIONS] [EXTRA_ARGS]...
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `extra_args` | `text` | No | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--project`, `-p` | `text` | - | Path to tsconfig.json (defaults to [tool.vertebra.js].tsconfig or tsconfig.json). |
+| `--tsgo-bin` | `text` | - | Explicit path to a pre-installed tsgo binary. |
+| `--tsgo-version` | `text` | - | Override the managed tsgo release version. |
+| `--offline` | `flag` | `False` | Fail loudly if the managed tsgo binary is not already cached. |
+
+#### `vtb js test`
+
+Run JavaScript and TypeScript tests via native QuickJS, Bun, or Node.
+
+```bash
+vtb js test [OPTIONS] [PATHS]...
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `paths` | `path` | No | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--runner` | `choice(auto | native | bun | node)` | `"auto"` | JavaScript test runner backend. |
+| `-k`, `--filter` | `text` | - | Filter test cases by substring or name pattern. |
+| `--bail` | `flag` | `False` | Stop execution after the first failing test. |
+| `--timeout` | `integer` | `5000` | Per-test timeout in milliseconds. |
+| `-v`, `--verbose` | `flag` | `False` | Display passing test details and runner output. |
 
 #### `vtb js exec`
 
-Execute a command with npx/bunx.
+Execute a JavaScript tool using local ``node_modules/.bin`` or the detected package manager.
 
 CMD is the command and arguments to run.
 
@@ -440,6 +522,46 @@ vtb ai mcp export-tool-spec [OPTIONS]
 | `--compact` | `flag` | `False` | Emit compact single-line JSON output |
 | `--strict-bounds` | `flag` | `False` | Fail when any tool or nested JSON Schema description exceeds default character limits |
 | `--output` | `file` | - | Write exported specification to a file instead of stdout |
+
+#### `vtb ai a2a card`
+
+Inspect an A2A 1.0 Agent Card from a local application or remote URL.
+
+```bash
+vtb ai a2a card [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Working directory for application autodiscovery |
+| `--url` | `text` | - | Remote A2A server base URL or direct Agent Card JSON URL |
+| `--json` | `flag` | `False` | Emit raw Agent Card JSON |
+| `--timeout` | `float` | `30.0` | HTTP request timeout in seconds for --url |
+
+#### `vtb ai a2a send`
+
+Send a text message to a local or remote A2A 1.0 agent via SendMessage.
+
+```bash
+vtb ai a2a send [OPTIONS] <MESSAGE>
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `message` | `text` | Yes | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Working directory for application autodiscovery |
+| `--url` | `text` | - | Remote A2A 1.0 JSON-RPC endpoint URL |
+| `--tenant` | `text` | - | Optional A2A tenant identifier (sent via X-A2A-Tenant) |
+| `--token` | `text` | - | Optional Bearer access token for remote calls |
+| `--context-id` | `text` | - | Optional conversation context identifier |
+| `--skill-id` | `text` | - | Optional skill identifier attached in message metadata |
+| `--json` | `flag` | `False` | Emit raw JSON response |
+| `--timeout` | `float` | `30.0` | HTTP request timeout in seconds for --url |
 
 #### `vtb queues status`
 

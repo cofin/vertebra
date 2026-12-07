@@ -22,7 +22,8 @@
 | `@vertebra/client/vue` | Vue 3 provider and reactive query and mutation composables. |
 | `@vertebra/client/svelte` | Svelte context helpers and reactive query and mutation stores. |
 | `@vertebra/client/angular` | Angular client service and query and mutation helpers. |
-| `@vertebra/client/htmx` | HTMX request header and JSON payload helper. |
+| `@vertebra/client/htmx` | HTMX request header, automatic CSRF injection, and JSON payload helper. |
+| `@vertebra/client/csrf` | Origin-checked CSRF token discovery (`getCsrfToken`, `isTrustedOrigin`) and fetch helpers (`csrfFetch`, `createCsrfFetch`). |
 | `@vertebra/client/store` | Client-side reactive session store and default singleton. |
 | `@vertebra/client/hmr` | Development hot-reload client and HMR wire protocol types. |
 | `@vertebra/client/wasm` | Browser WebAssembly loader, options, and magic-byte constants. |
@@ -50,6 +51,17 @@ import {
   wsUrl,
   createRoutes,
   interpolateRoutePath,
+  CSRF_SAFE_METHODS,
+  DEFAULT_CSRF_COOKIE_NAME,
+  DEFAULT_CSRF_HEADER_NAME,
+  csrfFetch,
+  createCsrfFetch,
+  getCsrfToken,
+  isTrustedOrigin,
+  type CsrfFetch,
+  type CsrfFetchOptions,
+  type CsrfRequestInit,
+  type CsrfTokenOptions,
   type ClientConfig,
   type CreateRoutesOptions,
   type ExtractRouteParams,
@@ -90,6 +102,17 @@ import {
 | `ServerError` | Class | Raised on `5xx` HTTP responses. |
 | `ValidationError` | Class | Raised on `422 Unprocessable Entity` responses with structured `fieldErrors`. |
 | `throwParsedError` | Function | Parses an error `Response` and throws the matching `ClientError` subclass. |
+| `DEFAULT_CSRF_COOKIE_NAME` | Const | Default CSRF cookie name (`"vtb_csrf"`). |
+| `DEFAULT_CSRF_HEADER_NAME` | Const | Default CSRF request header name (`"x-csrf-token"`). |
+| `CSRF_SAFE_METHODS` | Const | Safe HTTP methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`) excluded from CSRF injection. |
+| `getCsrfToken` | Function | Discovers the active CSRF token from `document.cookie`, `<meta>`, or `globalThis`. |
+| `isTrustedOrigin` | Function | Checks whether a target URL is same-origin or matches an explicit trusted origin allowlist. |
+| `csrfFetch` | Function | Wraps `fetch` to attach the CSRF header on trusted non-safe requests. |
+| `createCsrfFetch` | Function | Builds a pre-configured `CsrfFetch` wrapper with shared token and trusted-origin options. |
+| `CsrfTokenOptions` | Type | Cookie, meta tag, and global key overrides for `getCsrfToken`. |
+| `CsrfFetchOptions` | Type | Header name, explicit token, trusted origins, safe methods, and fetch overrides. |
+| `CsrfRequestInit` | Type | Extended `RequestInit` accepted by `csrfFetch` and `createCsrfFetch`. |
+| `CsrfFetch` | Type | Function signature returned by `createCsrfFetch`. |
 
 ## Real-Time Transports
 

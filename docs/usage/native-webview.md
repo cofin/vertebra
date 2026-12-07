@@ -19,6 +19,30 @@ api_base_url = "http://127.0.0.1:39479"
 vtb js build --target static
 ```
 
+### Tauri target configuration and diagnostics
+
+Use `vtb js build --target tauri` to export a Tauri-ready SPA bundle aligned
+with `TauriConfig` (`src-tauri/tauri.conf.json`, `frontend_dist`,
+`disable_service_worker=True`). Validate dev server origins with
+`validate_tauri_dev_url`, and run `vtb doctor` to check Tauri bundle alignment,
+manifest paths, and exposed metadata files before packaging:
+
+```python
+from vertebra.build.tauri import TauriConfig, validate_tauri_dev_url
+
+tauri = TauriConfig(
+    conf_path="src-tauri/tauri.conf.json",
+    frontend_dist="native-dist",
+    disable_service_worker=True,
+)
+dev_url = validate_tauri_dev_url("http://127.0.0.1:5173")
+```
+
+```sh
+vtb js build --target tauri
+vtb doctor
+```
+
 When `entry` is an array of paths, pass `--entry src/main.ts` to select the module for the exported HTML. The API endpoint is resolved from `--api-base-url`, then `API_BASE_URL`, then `api_base_url` in `pyproject.toml`. Build output exposes the endpoint in `globalThis.__VERTEBRA_CONFIG__.apiBaseURL`. Choose the endpoint in trusted startup code before constructing the SDK client. A desktop initialization script can predefine `globalThis.__VERTEBRA_CONFIG__` to supply a launcher-selected loopback address. API endpoint changes leave the HTML and compiled assets byte-identical.
 
 ```ts

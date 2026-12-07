@@ -96,6 +96,33 @@ if (typeof add === "function") {
 }
 ```
 
+## CSRF Protection
+
+Import `@vertebra/client/csrf` (also re-exported from `@vertebra/client`) for
+origin-checked CSRF header injection matching `CSRFConfig` defaults
+(`vtb_csrf` cookie, `x-csrf-token` header). `@vertebra/client/htmx` injects the
+token automatically on non-safe requests, and `vtb js generate-types` emits
+matching CSRF constants in `routes.ts` alongside typed WebSocket/SSE helpers in
+`channels.ts`:
+
+```typescript
+import {
+  createCsrfFetch,
+  csrfFetch,
+  getCsrfToken,
+  isTrustedOrigin,
+} from "@vertebra/client/csrf";
+
+const token = getCsrfToken();
+const trusted = isTrustedOrigin("https://api.example.com", [
+  "https://api.example.com",
+]);
+const authedFetch = createCsrfFetch({
+  trustedOrigins: ["https://api.example.com"],
+});
+await csrfFetch("/api/orders", { method: "POST", body: "{}" });
+```
+
 ## Framework Adapters
 
 Import framework-specific hooks, stores, and Vite plugins from `@vertebra/client/<framework>` (supports React, Vue, Svelte, Angular, and Vite):
