@@ -52,7 +52,6 @@ STUBTEST_MODULES := vertebra._vertebra $(addprefix vertebra._,$(EXTENSIONS))
 WORKSPACE_EXCLUDES := $(addprefix --exclude vertebra-,py $(EXTENSIONS))
 DEV_EXT_FLAGS_mysql := --features test-server
 PY_LINT_PATHS := src/py/vertebra src/py/tests tools docs/examples
-PY_TYPE_PATHS := src/py/vertebra src/py/tests/unit src/py/tests/integration tools/scripts tools/pgo tools/docs tools/benchmarks docs/examples
 NAME ?= pre-cleanup
 BASELINE ?= pre-cleanup
 
@@ -339,10 +338,8 @@ core-wheel-check:                                   ## Build relocatable vertebr
 	@uv run --no-sync python tools/scripts/smoke_vtb_run.py --vtb /tmp/vtb-core-smoke-venv/bin/vtb --wheel-dir /tmp/vtb-core-wheel --workdir /tmp/vtb-core-smoke-app
 	@echo "${OK} Core wheel and vtb run smoke verified"
 
-WHEEL_PACKAGES := $(EXTENSIONS)
-
-.PHONY: $(addsuffix -wheel-check,$(WHEEL_PACKAGES))
-$(addsuffix -wheel-check,$(WHEEL_PACKAGES)): %-wheel-check: ## Build and verify one companion wheel (PKG-wheel-check)
+.PHONY: $(addsuffix -wheel-check,$(EXTENSIONS))
+$(addsuffix -wheel-check,$(EXTENSIONS)): %-wheel-check: ## Build and verify one companion wheel (PKG-wheel-check)
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/verify_wheels.py --package $*
 	@echo "${OK} vertebra-$* wheel isolation verified"
@@ -374,16 +371,14 @@ _lint-fix: ts-lint
 	@(cd src/rs && cargo fmt --all)
 	@(cd src/rs && cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings)
 	@echo "${INFO} Running type checks (Mypy & Pyright)..."
-	@uv run --no-sync mypy $(PY_TYPE_PATHS)
+	@uv run --no-sync mypy
 	@uv run --no-sync pyright
 	@echo "${INFO} Checking optional extras parity and package metadata..."
 	@uv run --no-sync python tools/scripts/check_extras.py
 	@uv run --no-sync python tools/scripts/check_package_metadata.py
 
 .PHONY: lint
-lint: _lint-fix                                     ## Format and lint everything with auto-fixes (Python, Rust, TS)
-	@echo "${INFO} Checking native extension stubs (stubtest)..."
-	@$(MAKE) stubtest
+lint: _lint-fix stubtest                            ## Format and lint everything with auto-fixes (Python, Rust, TS)
 	@echo "${OK} Lint complete"
 
 .PHONY: lint-ts
@@ -396,7 +391,7 @@ lint-py:                                            ## Check Python lint, format
 	@echo "${INFO} Checking Python (Ruff, Mypy, Pyright, extras & metadata)..."
 	@uv run --no-sync ruff check $(PY_LINT_PATHS)
 	@uv run --no-sync ruff format --check $(PY_LINT_PATHS)
-	@uv run --no-sync mypy $(PY_TYPE_PATHS)
+	@uv run --no-sync mypy
 	@uv run --no-sync pyright
 	@uv run --no-sync python tools/scripts/check_extras.py
 	@uv run --no-sync python tools/scripts/check_package_metadata.py

@@ -9,6 +9,16 @@ import msgspec
 
 from tools.benchmarks.adapters.base import AdapterBenchmarkCase, AdapterBenchmarkReport
 
+__all__ = (
+    "COMPARATORLESS_CASES",
+    "COMPARATOR_ALLOW_LIST",
+    "COMPARATOR_PAIRS",
+    "ComparatorCheckOutcome",
+    "ComparatorStatus",
+    "_format_comparator_outcome",
+    "check_report_against_comparators",
+)
+
 type ComparatorStatus = Literal["pass", "fail", "allowed", "missing", "skipped"]
 
 COMPARATOR_PAIRS: Final[dict[str, tuple[str, ...]]] = {
@@ -69,17 +79,6 @@ class ComparatorCheckOutcome(msgspec.Struct, frozen=True, gc=False):
     median_ratio: float | None
     status: ComparatorStatus
     reason: str | None = None
-
-
-__all__ = (
-    "COMPARATORLESS_CASES",
-    "COMPARATOR_ALLOW_LIST",
-    "COMPARATOR_PAIRS",
-    "ComparatorCheckOutcome",
-    "ComparatorStatus",
-    "_format_comparator_outcome",
-    "check_report_against_comparators",
-)
 
 
 def check_report_against_comparators(

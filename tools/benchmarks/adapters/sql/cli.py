@@ -44,6 +44,71 @@ from tools.benchmarks.adapters.sql.sqlspec import capture_sqlspec_report
 __all__ = ("main",)
 
 
+def main(argv: list[str] | None = None) -> int:
+    """Run CLI `capture`, `check`, or `compare` commands returning exit status `0` (pass) or non-zero (failure)."""
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "capture":
+        if args.engine not in SUPPORTED_SQL_ENGINES:
+            sys.stderr.write(
+                f"Unsupported engine {args.engine!r}; expected one of: {', '.join(SUPPORTED_SQL_ENGINES)}\n"
+            )
+            return 2
+        report = asyncio.run(_dispatch_capture(args))
+        encoded = format_adapter_report_bytes(report)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_bytes(encoded + b"\n")
+        else:
+            sys.stdout.write(encoded.decode("utf-8") + "\n")
+        return 0
+
+    if args.command == "check":
+        check_outcomes: list[ComparatorCheckOutcome] = []
+        for report_path in args.report:
+            report = parse_adapter_report_bytes(report_path.read_bytes())
+            check_outcomes.extend(
+                check_report_against_comparators(
+                    report,
+                    max_median_ratio=args.max_median_ratio,
+                )
+            )
+        if not check_outcomes:
+            sys.stderr.write("No Vertebra case with a known comparator found\n")
+            return 2
+        has_failure = False
+        for check_outcome in check_outcomes:
+            sys.stdout.write(_format_comparator_outcome(check_outcome) + "\n")
+            if check_outcome.status == "fail" or (check_outcome.status == "missing" and not args.allow_missing):
+                has_failure = True
+        return 1 if has_failure else 0
+
+    candidate_report = parse_adapter_report_bytes(args.candidate.read_bytes())
+    baseline_report = parse_adapter_report_bytes(args.baseline.read_bytes())
+    driver_mode: DriverMode | None = args.driver_mode
+    outcomes = compare_adapter_reports(
+        candidate_report,
+        baseline_report,
+        candidate_driver=args.candidate_driver,
+        baseline_driver=args.baseline_driver,
+        driver_mode=driver_mode,
+        min_throughput_ratio=args.min_throughput_ratio,
+        max_latency_ratio=args.max_latency_ratio,
+    )
+    failures = [outcome for outcome in outcomes if not outcome.passed]
+    for outcome in outcomes:
+        status = "PASS" if outcome.passed else "FAIL"
+        line = (
+            f"[{status}] {outcome.case} ({outcome.candidate_driver} vs {outcome.baseline_driver}): "
+            f"throughput_ratio={outcome.throughput_ratio:.3f}, p99_ratio={outcome.p99_ratio:.3f}"
+        )
+        if outcome.reason:
+            line += f" ({outcome.reason})"
+        sys.stdout.write(line + "\n")
+    return 1 if failures else 0
+
+
 async def _dispatch_capture(args: argparse.Namespace) -> AdapterBenchmarkReport:
     engine: str = args.engine
     include_external = not args.no_external
@@ -181,68 +246,3 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum allowed candidate/baseline p99 latency ratio.",
     )
     return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    """Run CLI `capture`, `check`, or `compare` commands returning exit status `0` (pass) or non-zero (failure)."""
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-
-    if args.command == "capture":
-        if args.engine not in SUPPORTED_SQL_ENGINES:
-            sys.stderr.write(
-                f"Unsupported engine {args.engine!r}; expected one of: {', '.join(SUPPORTED_SQL_ENGINES)}\n"
-            )
-            return 2
-        report = asyncio.run(_dispatch_capture(args))
-        encoded = format_adapter_report_bytes(report)
-        if args.output is not None:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_bytes(encoded + b"\n")
-        else:
-            sys.stdout.write(encoded.decode("utf-8") + "\n")
-        return 0
-
-    if args.command == "check":
-        check_outcomes: list[ComparatorCheckOutcome] = []
-        for report_path in args.report:
-            report = parse_adapter_report_bytes(report_path.read_bytes())
-            check_outcomes.extend(
-                check_report_against_comparators(
-                    report,
-                    max_median_ratio=args.max_median_ratio,
-                )
-            )
-        if not check_outcomes:
-            sys.stderr.write("No Vertebra case with a known comparator found\n")
-            return 2
-        has_failure = False
-        for check_outcome in check_outcomes:
-            sys.stdout.write(_format_comparator_outcome(check_outcome) + "\n")
-            if check_outcome.status == "fail" or (check_outcome.status == "missing" and not args.allow_missing):
-                has_failure = True
-        return 1 if has_failure else 0
-
-    candidate_report = parse_adapter_report_bytes(args.candidate.read_bytes())
-    baseline_report = parse_adapter_report_bytes(args.baseline.read_bytes())
-    driver_mode: DriverMode | None = args.driver_mode
-    outcomes = compare_adapter_reports(
-        candidate_report,
-        baseline_report,
-        candidate_driver=args.candidate_driver,
-        baseline_driver=args.baseline_driver,
-        driver_mode=driver_mode,
-        min_throughput_ratio=args.min_throughput_ratio,
-        max_latency_ratio=args.max_latency_ratio,
-    )
-    failures = [outcome for outcome in outcomes if not outcome.passed]
-    for outcome in outcomes:
-        status = "PASS" if outcome.passed else "FAIL"
-        line = (
-            f"[{status}] {outcome.case} ({outcome.candidate_driver} vs {outcome.baseline_driver}): "
-            f"throughput_ratio={outcome.throughput_ratio:.3f}, p99_ratio={outcome.p99_ratio:.3f}"
-        )
-        if outcome.reason:
-            line += f" ({outcome.reason})"
-        sys.stdout.write(line + "\n")
-    return 1 if failures else 0

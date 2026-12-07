@@ -92,7 +92,7 @@ make redis-test      # vertebra-redis Rust tests, stubtest, and Python Redis/que
 make valkey-test     # vertebra-valkey Rust tests, stubtest, and Python Valkey/queue suites (make valkey-wheel-check)
 make core-wheel-check # Build relocatable vertebra-server + vertebra-core wheel and smoke test vtb run (plus make <pkg>-wheel-check via verify_wheels.py for all 12 companion crates)
 make db-conformance  # Live database conformance suite (ENGINE=<duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey> [VERSION=<v>])
-make postgres-bench-check # Criterion postgres_native test mode + Ruff/Mypy + comparator tests (make postgres-bench for live run)
+make postgres-bench-check # Criterion postgres_native test mode + comparator tests (make postgres-bench for live run)
 make docs            # Scan public docstrings (.pyi-only --check-overloads), check diagrams and CLI docs, build Zensical site, run postbuild, and verify artifacts
 make docs-check      # make docs + live zensical serve HTTP 200 check (make docs-serve, make docs-clean, make docs-rust)
 

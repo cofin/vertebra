@@ -32,7 +32,7 @@ blocked_reason: null
 unblock_condition: null
 next_step: null
 last_verified_at: "2026-12-07T11:30:14Z"
-last_verified_commit: f2929d28
+last_verified_commit: 366ccd60
 last_reviewed_commit: null
 verification_evidence: "Baseline 281 hits -> 0 errors; temp proof fired BLE001+S110; dispatch owners exempted in 366ccd60; 5,174 mirrored tests passed"
 created_at: "2026-12-06T02:10:00Z"

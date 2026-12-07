@@ -289,10 +289,7 @@ jobs:
           sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
           sccache-region: ${{ vars.SCCACHE_REGION || 'auto' }}
       - name: Check Rust formatting and Clippy lints
-        working-directory: src/rs
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --features tls,http3,compression,gcp -- -D warnings
+        run: make lint-rs
 
   test-typescript:
     runs-on: ubuntu-slim
@@ -424,8 +421,7 @@ jobs:
       - name: Verify native extension stubs (stubtest)
         run: |
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
-          uv run --no-sync python -c 'import importlib.util, sys; missing = [m for m in ("vertebra._vertebra", "vertebra._bundler", "vertebra._storage", "vertebra._mysql", "vertebra._bigquery", "vertebra._mssql", "vertebra._spanner", "vertebra._duckdb", "vertebra._oracle", "vertebra._postgres", "vertebra._sqlite", "vertebra._redis", "vertebra._valkey") if importlib.util.find_spec(m) is None]; sys.exit(f"Missing native extensions: {missing}") if missing else None'
-          uv run --no-sync python -m mypy.stubtest vertebra._vertebra vertebra._bundler vertebra._storage vertebra._mysql vertebra._bigquery vertebra._mssql vertebra._spanner vertebra._duckdb vertebra._oracle vertebra._postgres vertebra._sqlite vertebra._redis vertebra._valkey
+          make stubtest
       - name: Report sccache stats
         if: vars.SCCACHE_BACKEND != ''
         run: sccache --show-stats || true

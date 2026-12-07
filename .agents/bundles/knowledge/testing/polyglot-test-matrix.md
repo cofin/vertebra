@@ -211,7 +211,7 @@ sources:
     title: Extension AST import-boundary and SQLSpec public-seam gate tests
   - id: src-core-import-boundary-tests
     resource: src/py/tests/unit/test_import_boundaries.py
-    title: Core import-boundary gates and lint hand-off source scanners
+    title: Permanent core architectural import-boundary gates
   - id: src-postgres-notify-tests
     resource: src/py/tests/unit/db/adapters/postgres/test_notify.py
     title: PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests
@@ -252,13 +252,13 @@ Vertebra runs verification gates across Rust (`cargo test`), Python (`pytest` + 
 | `lint-ts` | `typescript`, `ci`, or `run_full` | `bun install --frozen-lockfile`, `make lint-ts` (`biome check .`, `tsc --noEmit`, `tsc -p tsconfig.test.json`) | `ubuntu-slim` |
 | `build-ts` | `typescript`, `python`, `rust`, `packaging`, `ci`, or `run_full` | `bun run build`, uploaded as the `ts-bundle` artifact | `ubuntu-latest` |
 | `lint-python` | `python`, `rust`, `ci`, or `run_full` | `uv sync --frozen --no-install-local --all-extras --group test --group lint --group build --group polars`, then `make lint-py` (`ruff check`, `ruff format --check`, `mypy`, bare `pyright`, `check_extras.py`, `check_package_metadata.py`) | `ubuntu-slim` |
-| `lint-rust` | `rust`, `ci`, or `run_full` | `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp -- -D warnings` | `ubuntu-latest` |
+| `lint-rust` | `rust`, `ci`, or `run_full` | `make lint-rs` (`cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings`) | `ubuntu-latest` |
 | `test-typescript` | `typescript`, `ci`, or `run_full`, after `build-ts` | `bun run test` against the downloaded `ts-bundle` | `ubuntu-slim` |
-| `build-docs` | `docs`, `ci`, or `run_full` | `uv sync --frozen --no-install-project --only-group doc`, docstring scan, CLI docs check, `zensical build --clean`, `postbuild`, `verify_docs_artifacts` | `ubuntu-slim` |
+| `build-docs` | `docs`, `ci`, or `run_full` | `uv sync --frozen --no-install-project --only-group doc`, `make docs` | `ubuntu-slim` |
 | `build-native` | `python`, `rust`, `packaging`, `ci`, or `run_full`, after `build-ts` and the lint jobs that ran | `build_ci_wheels.py build --profile dev --with-server` (sdists on `3.12`), wheel install, 13-extension `mypy.stubtest`, uploaded as `ci-wheels-<python>` | Python `3.12`, `3.14t`, `3.15t` on pull requests; plus `3.13`, `3.14`, `3.15` on the full matrix |
 | `test-python` | `python`, `rust`, `ci`, or `run_full`, after `build-native` | `uv sync --frozen --no-install-local --group test`, wheel install, `pytest -n auto --dist loadscope src/py/tests/unit`, `pytest src/py/tests/integration`; coverage (`coverage.xml`) on `3.12` | Same Python matrix as `build-native` |
 | `verify-wheels` | `packaging`, `python`, `rust`, `ci`, or `run_full`, after `build-native` | `build_ci_wheels.py verify --wheel-dir dist/wheels --sdist-dir dist/sdist` | `ubuntu-latest` |
-| `test-rust` | `rust`, `ci`, or `run_full`, after `lint-rust` | Windows `cargo check` (`x86_64-pc-windows-msvc`) + `make rs-test` (`tls,http3,compression,gcp`) | `ubuntu-latest` |
+| `test-rust` | `rust`, `ci`, or `run_full`, after `lint-rust` | Windows `cargo check` (`x86_64-pc-windows-msvc`) + `make rs-test` (`tls,http3,compression,gcp,vertebra-mysql/test-server`) | `ubuntu-latest` |
 | `test-rust-macos` | (`rust_macos`, `ci`, or `run_full`) and (full matrix, `full-ci` label, or `macos` label) | `cargo test --workspace --features tls,http3,compression,gcp` | `macos-latest` |
 | `postgres-conformance` | `db_code`, `ci`, or `run_full`, after `build-native` | `test_driver_conformance.py -v` filtered by `VERTEBRA_CONFORMANCE_ENGINES=postgres`, `VERTEBRA_CONFORMANCE_POSTGRES_VERSION=<pg_version>`, and `VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS=1`, plus live replication/feature/deadline suites on PG `18` | PG `14` and `18` on pull requests; `14`–`18` on the full matrix |
 | `test-db-conformance` | `db_code`, `ci`, or `run_full`, after `build-native` | `make db-conformance ENGINE=<engine> VERSION=<version>` (`test_driver_conformance.py` + `test_{duckdb,mysql,mssql}_native.py`) with the zero-skip `ConformanceGate` (`VERTEBRA_CONFORMANCE_ENGINES`) and `ServiceVersionMatrix` | Pull requests: one `3.12` row each for `duckdb`, `sqlite`, `mysql` `8.4`, `mariadb` `11.8`, `mssql` `2025`, `redis`, `valkey`. Full matrix: 16 rows adding `3.14t` rows for `duckdb`, `sqlite`, `redis`, `valkey`, `mysql` `8.4`, plus `mysql` `8.0`/`9.7`, `mariadb` `11.4`, `mssql` `2022` |
@@ -286,7 +286,7 @@ Unit tests under `src/py/tests/unit/` follow a mirrored `tests/unit/<pkg>/test_<
 | `unit/test_import_boundaries.py`, `db/test_import_boundaries.py`, `extensions/test_import_boundaries.py` | Consolidated AST and import-boundary gates across core, database, and extension packages[^src-core-import-boundary-tests][^src-db-import-boundary-tests][^src-ext-import-boundary-tests]. |
 | `unit/test_{typing,freethreaded_gil,conftest_shm_cleanup}.py` | Cross-cutting Python typing contract, free-threaded GIL, and shared-memory cleanup suites. |
 
-`src/py/tests/unit/test_import_boundaries.py` holds permanent import-boundary gates alongside temporary `schema_components`, function-scoped-import, and `eval` source scanners pending Ruff `TID251`, `PLC0415`, and `S307` enforcement[^src-core-import-boundary-tests]. Sync and async twin tests with identical assertions parametrize over `mode` (`"sync"`, `"async"`) and resolve results via `settle(mode, value)` instead of duplicating test bodies. Shared test doubles live in `_<topic>_doubles.py` or `_doubles.py` modules rather than importing another `test_*.py` file.
+`src/py/tests/unit/test_import_boundaries.py` holds the 5 permanent architectural import-boundary gates (framework extension subprocess isolation, cross-extension AST import ban, database adapter upward import ban against `vertebra.agent`, Google embedder boundary against `vertebra.storage`, and Valkey queue backend isolation from `vertebra.framework.queues.redis`)[^src-core-import-boundary-tests]. Sync and async twin tests with identical assertions parametrize over `mode` (`"sync"`, `"async"`) and resolve results via `settle(mode, value)` instead of duplicating test bodies. Shared test doubles live in `_<topic>_doubles.py` or `_doubles.py` modules rather than importing another `test_*.py` file.
 
 ## 5. Suite Inventory, Shared-Memory Hygiene & Boundary Evidence
 
@@ -368,6 +368,6 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-db-doubles]: `src/py/tests/unit/db/_doubles.py` — Shared database broker, lease, awaitable, reader, and conformer doubles plus settle helper.
 [^src-db-pipeline-contract]: `src/py/tests/unit/db/_pipeline_contract.py` — Shared cross-engine pipeline exit contract scenarios.
 [^src-ext-import-boundary-tests]: `src/py/tests/unit/extensions/test_import_boundaries.py` — Extension AST import-boundary and SQLSpec public-seam gate tests.
-[^src-core-import-boundary-tests]: `src/py/tests/unit/test_import_boundaries.py` — Core import-boundary gates and lint hand-off source scanners.
+[^src-core-import-boundary-tests]: `src/py/tests/unit/test_import_boundaries.py` — Permanent core architectural import-boundary gates.
 [^src-postgres-notify-tests]: `src/py/tests/unit/db/adapters/postgres/test_notify.py` — PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests.
 [^src-docs-example-tests]: `src/py/tests/unit/docs/test_examples.py` exercises documentation examples.

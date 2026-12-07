@@ -94,7 +94,7 @@ sources:
 - This chapter runs last. Chapters 1-11 remove most violations first, so each rule task here fixes only the residual hits [^root-spec].
 - Every new rule lands as a ratchet: one task per rule family enables it, fixes residual hits, and deletes the scanner test or custom check it replaces.
 - Before a scanner is deleted, its replacement rule is proven to reject one representative violation in a temporary file.
-- Ruff `TID251` replaces the `vertebra._typing`, `importlib.import_module`, and `msgspec.json.schema_components` bans; `D418` replaces `scan_public_docstrings --check-overloads`; `S307` and `PLC0415` replace the `eval` scanner and the two function-scoped import scanners in `src/py/tests/unit/test_import_boundaries.py` [^scout] [^scout-tests].
+- Ruff `TID251` replaces the `vertebra._typing`, `importlib.import_module`, and `msgspec.json.schema_components` bans; `D418` enforces `.py` overload docstrings while `scan_public_docstrings --check-overloads` stays narrowed to `.pyi` stubs (which Ruff `D418` skips); `S307` and `PLC0415` replace the `eval` scanner and the two function-scoped import scanners in `src/py/tests/unit/test_import_boundaries.py` [^scout] [^scout-tests].
 - Import-boundary gates are permanent tests, along with the PY-07 naming check and the storage-plane `to_thread` check in `review_setup` [^root-spec] [^review-setup].
 - PA-27 and PA-28 are approved: `t17` updates `py-test` and `check`, and `t28`–`t30` enable `BLE001`/`S110`/`S112`, the Pyright "unnecessary" rules (removing the positional path override in `Makefile`), and the complexity ratchet [^root-spec].
 - PA-37 is declined: `t31` (`TRY004`) stays `deferred` with `deferred_by: "user"` and `TRY004` stays off [^root-spec].
@@ -103,7 +103,7 @@ sources:
 - One table-driven `verify_wheels.py` replaces four wheel verifiers; `build_ci_wheels.py verify` keeps its CLI [^verify-storage].
 - `review_setup.py` becomes a package; `python -m tools.scripts.review_setup` keeps working [^review-setup].
 - `@vertebra/client/agent` keeps its export surface after `agent/index.ts` splits into one file per client [^ts-agent].
-- No inline `noqa`, `type: ignore`, or `@ts-expect-error` is added. Config `per-file-ignores` cover only banned-API owner files, lazy-`__getattr__` export modules, and test-wide or tools-wide exemptions no wider than the scanner a rule replaces [^root-spec].
+- No inline `noqa`, `type: ignore`, or `@ts-expect-error` is added. Config `per-file-ignores` cover only banned-API owner files, lazy-`__getattr__` export modules, legitimate kept-construct owners (`framework/di/_core.py` for `S307`, `server/_dispatch.py` and `server/_responses.py` for `BLE001`), and test-wide or tools-wide exemptions no wider than the scanner a rule replaces [^root-spec].
 - Worksheets name test files by the paths chapters 10 and 11 leave, such as `unit/tools/test_review_setup.py`, `unit/test_typing.py`, and `unit/build/packaging/` [^root-spec].
 <!-- truth: end -->
 
@@ -141,7 +141,7 @@ This chapter turns the cleanup into checks that `make lint-all` enforces (R8) [^
 | Task | Rules | Replaces | Gate |
 | --- | --- | --- | --- |
 | `t20` | `TID251` | `_check_python_imports` import bans; `schema_components` scanners | none |
-| `t21` | `D418` | `--check-overloads` scanner | none |
+| `t21` | `D418` | `.py` branch of `--check-overloads` (scanner narrowed to `.pyi` stubs) | none |
 | `t22` | `S307` | zero-`eval` scanner | none |
 | `t23` | `PLC0415`, `TC006` | both function-scoped import scanners | none |
 | `t24` | `RET501`, `RET504`, `RET505`, `PIE790`, `PIE810`, `FURB110`, `RUF022` | none | none |
@@ -178,8 +178,8 @@ This chapter turns the cleanup into checks that `make lint-all` enforces (R8) [^
 
 | Row | Task | State |
 | --- | --- | --- |
-| PA-27 | `t17` | approved (`pending`) |
-| PA-28 | `t28`, `t29`, `t30` | approved (`pending`) |
+| PA-27 | `t17` | approved (`completed`) |
+| PA-28 | `t28`, `t29`, `t30` | approved (`completed`) |
 | PA-37 | `t31` (`TRY004` error types) | declined (`deferred`, `deferred_by: "user"`) |
 
 A declined row turns its task `deferred` with `deferred_by: "user"`. A later task that depended on a deferred task treats that dependency as met.

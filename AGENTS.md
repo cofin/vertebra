@@ -49,13 +49,13 @@ make postgres-test # Run vertebra-postgres Rust tests and _postgres stubtest (ma
 make redis-test  # Run vertebra-redis Rust unit tests, stubtest, and Python Redis, RESP3, and queue-backend/channel suites (make redis-wheel-check verifies wheel isolation)
 make valkey-test # Run vertebra-valkey Rust unit tests, stubtest, and Python Valkey, RESP3, and queue-backend/channel suites (make valkey-wheel-check verifies wheel isolation)
 make db-conformance # Run live database conformance suite (ENGINE=<duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey> [VERSION=<v>] required)
-make postgres-bench-check # Run Criterion postgres_native test mode, script lint/mypy, and comparator unit suite
+make postgres-bench-check # Run Criterion postgres_native test mode and comparator unit suite
 make core-wheel-check # Build relocatable vertebra-server + vertebra-core wheel and smoke test vtb run (plus make <pkg>-wheel-check via verify_wheels.py for all 12 companion crates, 13 total wheel checks)
 make ts-test     # Run the TypeScript Vitest suite with isolated localstorage
 make test        # Run all Rust, Python, and TypeScript test suites
 make coverage    # Run pytest with coverage (coverage.xml, htmlcov/)
 make check       # Full verification gate: make dev + make lint + make rs-test + make ts-test + make coverage
-make docs        # Scan docstrings, check CLI docs, build Zensical site, run postbuild, and verify artifacts
+make docs        # Scan docstrings, verify diagrams (render_diagrams --check), check CLI docs, build Zensical site, run postbuild, and verify artifacts
 make docs-serve  # Build docs and serve Zensical documentation locally at http://127.0.0.1:8000
 make docs-check  # Build docs (`make docs`) and verify live `zensical serve` responds with HTTP 200
 make docs-clean  # Remove site/ and .cache/ documentation artifacts

@@ -4,6 +4,7 @@ import ast
 import os
 import re
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 from tools.scripts.review_setup._agent_checks import (
@@ -17,10 +18,7 @@ from tools.scripts.review_setup._catalog_checks import (
     check_manifest,
     check_suppressions,
 )
-from tools.scripts.review_setup._loaders import (
-    _get_tracked_files,
-    _strip_leading_dot_slash,
-)
+from tools.scripts.review_setup._loaders import _strip_leading_dot_slash
 from tools.scripts.review_setup.manifest import (
     ReviewIssue,
     ReviewManifest,
@@ -62,13 +60,13 @@ class ReviewSetupValidator:
         """Execute selected validator rules and collect issues."""
         active_rules = rules if rules is not None else self.DEFAULT_RULES
         rule_checks: dict[str, Callable[[], list[ReviewIssue]]] = {
-            "manifest": self._check_manifest,
-            "checklist": self._check_checklist,
-            "suppressions": self._check_suppressions,
-            "skills": self._check_skills,
-            "agents": self._check_agents,
-            "index": self._check_index,
-            "files": self._check_files,
+            "manifest": partial(check_manifest, self.repo_root, self._manifest_path, self._manifest),
+            "checklist": partial(check_checklist, self.repo_root, self._manifest),
+            "suppressions": partial(check_suppressions, self.repo_root, self._manifest),
+            "skills": partial(check_skills, self.repo_root, self._manifest),
+            "agents": partial(check_agents, self.repo_root, self._manifest),
+            "index": partial(check_index, self.repo_root, self._manifest),
+            "files": partial(check_files, self.repo_root),
             "bundles": self._check_bundles,
             "privacy": self._check_privacy,
             "python_imports": self._check_python_imports,
@@ -78,34 +76,6 @@ class ReviewSetupValidator:
             if rule_name in active_rules:
                 issues.extend(check())
         return issues
-
-    def _check_manifest(self) -> list[ReviewIssue]:
-        """Validate areas.toml schema, prefixes, path coverage, and knowledge links."""
-        return check_manifest(self.repo_root, self._manifest_path, self._manifest)
-
-    def _check_checklist(self) -> list[ReviewIssue]:
-        """Validate checklist sections, ID uniqueness, ordering, and syntax."""
-        return check_checklist(self.repo_root, self._manifest)
-
-    def _check_suppressions(self) -> list[ReviewIssue]:
-        """Validate false-positive suppression catalog headings, IDs, and links."""
-        return check_suppressions(self.repo_root, self._manifest)
-
-    def _check_skills(self) -> list[ReviewIssue]:
-        """Validate review capability skills, line budgets, and FP parity."""
-        return check_skills(self.repo_root, self._manifest)
-
-    def _check_agents(self) -> list[ReviewIssue]:
-        """Validate custom agent definitions, tools, commands, and preloads."""
-        return check_agents(self.repo_root, self._manifest)
-
-    def _check_index(self) -> list[ReviewIssue]:
-        """Validate .agents/skills/index.md area table rows and links."""
-        return check_index(self.repo_root, self._manifest)
-
-    def _check_files(self) -> list[ReviewIssue]:
-        """Validate absence of symlinks, executable bits, and gitignore status."""
-        return check_files(self.repo_root)
 
     @staticmethod
     def _validate_commit_sha(
@@ -512,7 +482,3 @@ class ReviewSetupValidator:
                     )
 
         return issues
-
-    def _get_tracked_files(self) -> list[str]:
-        """Collect tracked source files under repo root."""
-        return _get_tracked_files(self.repo_root)

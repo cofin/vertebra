@@ -17,32 +17,6 @@ __all__: list[str] = [
 ]
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    """Build CLI argument parser for validate, route, and ledger subcommands."""
-    parser = argparse.ArgumentParser(
-        prog="python -m tools.scripts.review_setup",
-        description="Manifest-driven structural validator, router, and finding ledger checker.",
-    )
-    subparsers = parser.add_subparsers(dest="subcommand")
-
-    validate_parser = subparsers.add_parser("validate", help="Validate review setup rules.")
-    validate_parser.add_argument("--rules", default=None, help="Comma-separated rule names to execute.")
-    validate_parser.add_argument("--repo-root", default=None, help="Repository root directory.")
-
-    route_parser = subparsers.add_parser("route", help="Route changed files to review areas and shards.")
-    route_parser.add_argument("--base", default="origin/main", help="Git ref to diff against.")
-    route_parser.add_argument(
-        "--files",
-        action="store_true",
-        help="Read newline-delimited file paths from stdin instead of running git diff.",
-    )
-
-    ledger_parser = subparsers.add_parser("ledger", help="Validate a finding ledger file.")
-    ledger_parser.add_argument("path", nargs="?", default=None, help="Path to the markdown finding ledger.")
-
-    return parser
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint supporting validate, route, and ledger commands."""
     parser = _build_parser()
@@ -106,3 +80,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1 if issues else 0
 
     return 1
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser for validate, route, and ledger subcommands."""
+    parser = argparse.ArgumentParser(
+        prog="python -m tools.scripts.review_setup",
+        description="Manifest-driven structural validator, router, and finding ledger checker.",
+    )
+    subparsers = parser.add_subparsers(dest="subcommand")
+
+    validate_parser = subparsers.add_parser("validate", help="Validate review setup rules.")
+    validate_parser.add_argument("--rules", default=None, help="Comma-separated rule names to execute.")
+    validate_parser.add_argument("--repo-root", default=None, help="Repository root directory.")
+
+    route_parser = subparsers.add_parser("route", help="Route changed files to review areas and shards.")
+    route_parser.add_argument("--base", default="origin/main", help="Git ref to diff against.")
+    route_parser.add_argument(
+        "--files",
+        action="store_true",
+        help="Read newline-delimited file paths from stdin instead of running git diff.",
+    )
+
+    ledger_parser = subparsers.add_parser("ledger", help="Validate a finding ledger file.")
+    ledger_parser.add_argument("path", nargs="?", default=None, help="Path to the markdown finding ledger.")
+
+    return parser
