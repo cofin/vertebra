@@ -452,9 +452,10 @@ def test_flask_fastpath_wsgi_uses_standard_http_status_lines() -> None:
     def missing_item() -> tuple[dict[str, str], int]:
         return {"error": "missing"}, 404
 
-    @vertebra_route(status_code=201)
     def created_item() -> dict[str, str]:
         return {"created": "yes"}
+
+    vertebra_route(created_item, status_code=201)
 
     app.add_url_rule("/missing", endpoint="missing_item", view_func=missing_item, methods=["GET"])
     app.add_url_rule("/created", endpoint="created_item", view_func=created_item, methods=["POST"])

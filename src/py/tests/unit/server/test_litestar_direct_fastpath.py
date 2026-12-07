@@ -163,7 +163,7 @@ def _load_litestar_fastpath_test_primitives() -> dict[str, Any]:
             self.headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in raw_hdrs}
 
         async def body(self) -> bytes:
-            conn_state = ScopeState.from_scope(self.scope)
+            conn_state: Any = ScopeState.from_scope(self.scope)
             if conn_state.body is not Empty and conn_state.body is not None:
                 return bytes(conn_state.body)
             msg = await self._receive()
@@ -874,7 +874,7 @@ async def test_fastpath_wrap_asgi_replays_body_on_fallback_and_handles_empty_sen
         "query_string": b"",
         "headers": [(b"content-type", b"application/json")],
     }
-    fresh_state = ScopeState.from_scope(fresh_scope)
+    fresh_state = ScopeState.from_scope(cast("Any", fresh_scope))
     assert _is_empty_sentinel(fresh_state.body)
 
     invalid_payload = b'{"sku":"BAD","quantity":"not-an-int"}'
@@ -998,7 +998,7 @@ async def test_fastpath_http_exception_serialization_disqualifiers_query_and_upl
 
     @post("/upload")
     async def upload_handler(request: Request[Any, Any, Any]) -> dict[str, str]:
-        conn_state = ScopeState.from_scope(request.scope)
+        conn_state: Any = ScopeState.from_scope(request.scope)
         if hasattr(conn_state, "form"):
             conn_state.form = {"file": _UploadFileDouble("doc.pdf")}
         else:
@@ -1141,7 +1141,7 @@ async def test_v2_ownership_layers_hooks_metadata_and_unoffloaded_middleware_dis
         path="/mv-echo",
         headers=[(b"content-type", b"application/json")],
     )
-    conn_state = ScopeState.from_scope(mv_scope)
+    conn_state: Any = ScopeState.from_scope(cast("Any", mv_scope))
     conn_state.body = memoryview(b'{"sku":"MV1","quantity":2}')
     mv_res = await mv_bypass.dispatch(mv_scope, noop_receive, noop_send)
     assert mv_res is not None
