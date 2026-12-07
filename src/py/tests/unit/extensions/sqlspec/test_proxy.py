@@ -1,23 +1,28 @@
-"""Behavioral and unit tests for SQLSpecProvider, ProxySyncDriver, ProxyAsyncDriver, VTBARROW ArrowCursor SHM, and AlchemyPlugin session brokering."""
+"""Unit tests for Vertebra SQLSpec SHM proxy drivers and configs."""
 
 from __future__ import annotations
 
 import asyncio
-import sqlite3
+import os
 import threading
 import warnings
-from collections.abc import AsyncGenerator, Generator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import msgspec
+import pyarrow as pa
 import pytest
 from advanced_alchemy.extensions.litestar import SQLAlchemyPlugin
-from sqlspec.adapters.aiosqlite import AiosqliteConfig
-from sqlspec.adapters.sqlite import SqliteConfig
+from sqlspec import SQL, StatementStack, sql
 from sqlspec.core import SQLResult
+from sqlspec.core.filters import LimitOffsetFilter
+from sqlspec.core.parameters import ParameterStyle, ParameterStyleConfig
+from sqlspec.core.result import ArrowResult
+from sqlspec.core.statement import StatementConfig
+from sqlspec.driver import AsyncDriverAdapterBase, AsyncRowStream, SyncDriverAdapterBase, SyncRowStream
 from sqlspec.exceptions import (
     DataError,
     IntegrityError,
@@ -29,37 +34,43 @@ from sqlspec.exceptions import (
     StackExecutionError,
     UniqueViolationError,
 )
+from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
 
 from tests.unit.db._doubles import settle
+from tests.unit.extensions.sqlspec._doubles import (
+    LazyAsyncStreamDriver,
+    LazySyncStreamDriver,
+    enter_context,
+    make_async_items_config,
+    make_sync_items_config,
+)
 from tests.unit.shm_test_support import read_shm_bytes, shm_exists, unique_shm_name
 from vertebra._vertebra import LeaseBroker
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.db.driver import InterfaceError
 from vertebra.extensions.alchemy import (
-    AsyncSHMBrokerTransport,
     AsyncSHMSessionBroker,
-    BrokerConfig,
     BrokerPlugin,
-    SyncSHMBrokerTransport,
     SyncSHMSessionBroker,
     create_alchemy_plugin,
     create_sync_alchemy_config,
 )
-from vertebra.extensions.broker import AsyncBrokerLeaseSource, SyncBrokerLeaseSource
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
+from vertebra.extensions.broker.transport import AsyncSHMBrokerTransport, BrokerConfig, SyncSHMBrokerTransport
 from vertebra.extensions.sqlspec._leases import quarantine_lease
 from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteAsyncConfig,
-    SQLiteAsyncDriver,
     SQLiteSyncConfig,
     SQLiteSyncDriver,
 )
 from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig, ProxySyncConfig
 from vertebra.extensions.sqlspec.provider import (
+    AsyncBrokerLeaseSource,
     BrokerRpcRequest,
     BrokerRpcResponse,
     SQLSpecAsyncProvider,
     SQLSpecSyncProvider,
+    SyncBrokerLeaseSource,
 )
 from vertebra.extensions.sqlspec.proxy import (
     ProxyAsyncDriver,
@@ -86,56 +97,15 @@ class StrictPositiveRow(msgspec.Struct, frozen=True, gc=False):
     name: int
 
 
-def _make_sync_items_config(
-    *,
-    path: str = ":memory:",
-    bind_key: str = "default",
-    seed_rows: list[tuple[int, str]] | None = None,
-) -> SQLiteSyncConfig:
-    """Create a SQLiteSyncConfig initialized with the items table and optional seed rows."""
-    cfg = SQLiteSyncConfig(path=path, bind_key=bind_key, share_pool=False)
-    with cfg.provide_session() as sess:
-        sess.execute("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
-        if seed_rows:
-            sess.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", seed_rows)
-    return cfg
-
-
-async def _make_async_items_config(
-    *,
-    path: str = ":memory:",
-    bind_key: str = "default",
-    seed_rows: list[tuple[int, str]] | None = None,
-) -> SQLiteAsyncConfig:
-    """Create a SQLiteAsyncConfig initialized with the items table and optional seed rows."""
-    cfg = SQLiteAsyncConfig(path=path, bind_key=bind_key, share_pool=False)
-    async with cfg.provide_session() as sess:
-        await sess.execute("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
-        if seed_rows:
-            await sess.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", seed_rows)
-    return cfg
-
-
-@asynccontextmanager
-async def _enter_context(mode: Literal["sync", "async"], cm: Any) -> AsyncGenerator[Any, None]:
-    """Enter a sync or async context manager based strictly on ``mode``."""
-    if mode == "async":
-        async with cm as value:
-            yield value
-        return
-    with cm as value:
-        yield value
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_proxy_driver_small_inline_results(mode: Literal["sync", "async"]) -> None:
     """Verify small result sets (< 256 rows) return inline via ProxySyncDriver and ProxyAsyncDriver."""
     pool_name = "primary" if mode == "sync" else "async_pool"
     cfg: Any = (
-        _make_sync_items_config(bind_key=pool_name)
+        make_sync_items_config(bind_key=pool_name)
         if mode == "sync"
-        else await _make_async_items_config(bind_key=pool_name)
+        else await make_async_items_config(bind_key=pool_name)
     )
     provider_cls: dict[Literal["sync", "async"], type[Any]] = {
         "sync": SQLSpecSyncProvider,
@@ -148,7 +118,7 @@ async def test_proxy_driver_small_inline_results(mode: Literal["sync", "async"])
     broker = SyncSHMBrokerTransport(BrokerConfig(pool_size=4, max_overflow=2))
     provider = provider_cls[mode](cfg, broker=broker, pool_name=pool_name, arrow_threshold_rows=256)
     try:
-        async with _enter_context(mode, context_cls[mode](provider, broker=broker, pool_name=pool_name)) as driver:
+        async with enter_context(mode, context_cls[mode](provider, broker=broker, pool_name=pool_name)) as driver:
             inserted = await settle(mode, driver.execute("INSERT INTO items (id, name) VALUES (?, ?)", 1, "alpha"))
             assert isinstance(inserted, SQLResult)
             assert inserted.rows_affected == 1
@@ -221,7 +191,7 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
     """Verify >= 256 row results and select_to_arrow spill to VTBARROW ArrowCursor and always unlink."""
     db_path = str(tmp_path / "large_items.db")
     batch = [(idx, f"item-{idx}") for idx in range(1, 301)]
-    sync_cfg = _make_sync_items_config(path=db_path, seed_rows=batch)
+    sync_cfg = make_sync_items_config(path=db_path, seed_rows=batch)
     async_cfg = SQLiteAsyncConfig(path=db_path, share_pool=False)
     broker = SyncSHMBrokerTransport(BrokerConfig(pool_size=4, max_overflow=1))
     provider = SQLSpecSyncProvider(sync_cfg, broker=broker, arrow_threshold_rows=256)
@@ -325,7 +295,7 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
 async def test_multi_statement_transaction_pinning_sync_and_async(tmp_path: Path) -> None:
     """Verify begin -> execute -> commit/rollback stays pinned to the exact (slot_idx, generation) lease."""
     db_path = str(tmp_path / "tx_pin.db")
-    sync_cfg = _make_sync_items_config(path=db_path)
+    sync_cfg = make_sync_items_config(path=db_path)
     async_cfg = SQLiteAsyncConfig(path=db_path, share_pool=False)
     broker = SyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=1))
     provider = SQLSpecSyncProvider(sync_cfg, broker=broker)
@@ -383,7 +353,7 @@ async def test_multi_statement_transaction_pinning_sync_and_async(tmp_path: Path
 
 def test_raw_frame_serialization_and_error_handling() -> None:
     """Verify handle_raw_frame supports both MessagePack and JSON envelopes and propagates errors."""
-    cfg = _make_sync_items_config()
+    cfg = make_sync_items_config()
     provider = SQLSpecSyncProvider(cfg)
     try:
         acq_req = BrokerRpcRequest(request_id=1, op="acquire", pool_name="default", worker_pid=1234)
@@ -528,40 +498,10 @@ async def test_alchemy_plugin_and_shm_session_broker_proxied_sessions() -> None:
 
 
 @pytest.mark.anyio
-async def test_proxy_async_driver_and_provider_reclaim_async_broker_leases() -> None:
-    """Verify ProxyAsyncDriver and SQLSpecAsyncProvider await async lease releases on AsyncSHMBrokerTransport."""
-    cfg = await _make_async_items_config(bind_key="single_slot_async")
-    async_broker = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=50))
-    provider = SQLSpecAsyncProvider(cfg, broker=async_broker, pool_name="single_slot_async")
-    try:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", RuntimeWarning)
-            async with ProxyAsyncSessionContext(provider, broker=async_broker, pool_name="single_slot_async") as d1:
-                res = await d1.execute("INSERT INTO items (id, name) VALUES (?, ?)", 101, "slot-1")
-                assert isinstance(res, SQLResult)
-                assert res.rows_affected == 1
-            assert async_broker.metrics().active_leases == 0
-
-            async with ProxyAsyncSessionContext(provider, broker=async_broker, pool_name="single_slot_async") as d2:
-                assert await d2.select_value("SELECT name FROM items WHERE id = ?", 101) == "slot-1"
-            assert async_broker.metrics().active_leases == 0
-            assert async_broker.metrics().total_released == async_broker.metrics().total_acquired
-
-            await provider.close()
-
-        runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
-        assert runtime_warnings == []
-    finally:
-        await provider.close()
-        await cfg.close_pool()
-        await async_broker.close()
-
-
-@pytest.mark.anyio
 async def test_proxy_sync_driver_releases_and_quarantines_async_shm_transport_synchronously() -> None:
     """Verify ProxySyncDriver releases via lease.release_sync() and rejects sync transport quarantine."""
     async_broker = AsyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=100))
-    sync_cfg = _make_sync_items_config()
+    sync_cfg = make_sync_items_config()
     provider = SQLSpecSyncProvider(sync_cfg)
     try:
         driver = ProxySyncDriver(provider, broker=async_broker)
@@ -588,451 +528,6 @@ async def test_proxy_sync_driver_releases_and_quarantines_async_shm_transport_sy
         provider.close()
         sync_cfg.close_pool()
         await async_broker.close()
-
-
-@pytest.mark.parametrize(
-    "params",
-    [
-        [1, "alpha"],
-        (2, "beta"),
-    ],
-)
-@pytest.mark.anyio
-async def test_provider_dispatches_sqlspec_sqlite_sequence_params(
-    params: list[Any] | tuple[Any, ...],
-) -> None:
-    """Verify SQLSpecSyncProvider and SQLSpecAsyncProvider dispatch sequence params onto SQLite SQLSpec configs."""
-    sync_cfg = _make_sync_items_config()
-    try:
-        sync_provider = SQLSpecSyncProvider(sync_cfg)
-        acq = sync_provider.handle_request(BrokerRpcRequest(request_id=1, op="acquire", slot_idx=0))
-        assert acq.ok is True
-
-        ins = sync_provider.handle_request(
-            BrokerRpcRequest(
-                request_id=2,
-                op="execute",
-                slot_idx=acq.slot_idx,
-                generation=acq.generation,
-                sql="INSERT INTO items (id, name) VALUES (?, ?)",
-                params=list(params),
-            )
-        )
-        assert ins.ok is True
-        assert ins.rowcount == 1
-
-        sel = sync_provider.handle_request(
-            BrokerRpcRequest(
-                request_id=3,
-                op="select",
-                slot_idx=acq.slot_idx,
-                generation=acq.generation,
-                sql="SELECT id, name FROM items WHERE id = ?",
-                params=[params[0]],
-            )
-        )
-        assert sel.ok is True
-        assert sel.rows == [{"id": params[0], "name": params[1]}]
-        sync_provider.close()
-    finally:
-        sync_cfg.close_pool()
-
-    async_cfg = await _make_async_items_config()
-    try:
-        async_provider = SQLSpecAsyncProvider(async_cfg)
-        acq_async = await async_provider.handle_request(BrokerRpcRequest(request_id=10, op="acquire", slot_idx=0))
-        assert acq_async.ok is True
-
-        ins_async = await async_provider.handle_request(
-            BrokerRpcRequest(
-                request_id=11,
-                op="execute",
-                slot_idx=acq_async.slot_idx,
-                generation=acq_async.generation,
-                sql="INSERT INTO items (id, name) VALUES (?, ?)",
-                params=list(params),
-            )
-        )
-        assert ins_async.ok is True
-        assert ins_async.rowcount == 1
-
-        sel_async = await async_provider.handle_request(
-            BrokerRpcRequest(
-                request_id=12,
-                op="select",
-                slot_idx=acq_async.slot_idx,
-                generation=acq_async.generation,
-                sql="SELECT id, name FROM items WHERE id = ?",
-                params=[params[0]],
-            )
-        )
-        assert sel_async.ok is True
-        assert sel_async.rows == [{"id": params[0], "name": params[1]}]
-        await async_provider.close()
-    finally:
-        await async_cfg.close_pool()
-
-
-class _LazySyncStreamDriver(SQLiteSyncDriver):
-    """SQLiteSyncDriver subclass with lazy row stream tracking for stream lifecycle tests."""
-
-    def __init__(self, connection: Any, *, raise_on_close: bool = False) -> None:
-        super().__init__(connection)
-        self.yielded_count = 0
-        self.closed_count = 0
-        self.raise_on_close = raise_on_close
-
-    def select_stream(self, statement: Any, /, *parameters: Any, chunk_size: int = 1000, **kwargs: Any) -> Any:
-        _ = (statement, parameters, chunk_size, kwargs)
-        driver = self
-
-        class _LazyIter:
-            column_types = {"id": "INTEGER", "name": "TEXT"}
-
-            def __iter__(self) -> _LazyIter:
-                return self
-
-            def __next__(self) -> dict[str, Any]:
-                if driver.yielded_count >= 5:
-                    raise StopIteration
-                driver.yielded_count += 1
-                return {"id": driver.yielded_count, "name": f"s-{driver.yielded_count}"}
-
-            def close(self) -> None:
-                driver.closed_count += 1
-                if driver.raise_on_close:
-                    raise RuntimeError("close failure")
-
-        return _LazyIter()
-
-
-class _LazyAsyncStreamDriver(SQLiteAsyncDriver):
-    """SQLiteAsyncDriver subclass with lazy async row stream tracking for stream lifecycle tests."""
-
-    def __init__(self, connection: Any, *, raise_on_close: bool = False) -> None:
-        super().__init__(connection)
-        self.yielded_count = 0
-        self.closed_count = 0
-        self.raise_on_close = raise_on_close
-
-    def select_stream(self, statement: Any, /, *parameters: Any, chunk_size: int = 1000, **kwargs: Any) -> Any:
-        _ = (statement, parameters, chunk_size, kwargs)
-        driver = self
-
-        class _AsyncLazyIter:
-            column_types = {"id": "INTEGER", "name": "TEXT"}
-
-            def __aiter__(self) -> _AsyncLazyIter:
-                return self
-
-            async def __anext__(self) -> dict[str, Any]:
-                if driver.yielded_count >= 5:
-                    raise StopAsyncIteration
-                driver.yielded_count += 1
-                return {"id": driver.yielded_count, "name": f"as-{driver.yielded_count}"}
-
-            async def aclose(self) -> None:
-                driver.closed_count += 1
-                if driver.raise_on_close:
-                    raise RuntimeError("async close failure")
-
-        return _AsyncLazyIter()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync", "async"]) -> None:
-    """Verify sync and async stream_open, stream_fetch, stream_close, error paths, and release cleanup."""
-    seed = [(idx, f"row-{idx}") for idx in range(1, 6)]
-    cfg: Any = (
-        _make_sync_items_config(seed_rows=seed) if mode == "sync" else await _make_async_items_config(seed_rows=seed)
-    )
-    provider_cls: dict[Literal["sync", "async"], type[Any]] = {
-        "sync": SQLSpecSyncProvider,
-        "async": SQLSpecAsyncProvider,
-    }
-    conn_cls: dict[Literal["sync", "async"], type[Any]] = {
-        "sync": SyncSQLiteDriver,
-        "async": AsyncSQLiteDriver,
-    }
-    lazy_driver_cls: dict[Literal["sync", "async"], type[Any]] = {
-        "sync": _LazySyncStreamDriver,
-        "async": _LazyAsyncStreamDriver,
-    }
-    provider = provider_cls[mode](cfg)
-    lazy_conn = conn_cls[mode]()
-    lazy_driver = lazy_driver_cls[mode](lazy_conn)
-    lazy_provider = provider_cls[mode](lazy_driver)
-    try:
-        acq = await settle(mode, provider.handle_request(BrokerRpcRequest(request_id=1, op="acquire", slot_idx=0)))
-        assert acq.ok is True
-
-        bad_open = await settle(
-            mode,
-            provider.handle_request(
-                BrokerRpcRequest(
-                    request_id=2,
-                    op="stream_open",
-                    slot_idx=acq.slot_idx,
-                    generation=acq.generation,
-                    sql="SELECT id, name FROM items",
-                    chunk_rows=0,
-                )
-            ),
-        )
-        assert bad_open.ok is False
-        assert bad_open.error_type == "ValueError"
-
-        open_resp = await settle(
-            mode,
-            provider.handle_request(
-                BrokerRpcRequest(
-                    request_id=3,
-                    op="stream_open",
-                    slot_idx=acq.slot_idx,
-                    generation=acq.generation,
-                    sql="SELECT id, name FROM items ORDER BY id",
-                    chunk_rows=2,
-                )
-            ),
-        )
-        assert open_resp.ok is True
-        assert open_resp.stream_id
-        assert open_resp.has_more is True
-        assert open_resp.columns == ["id", "name"]
-        assert open_resp.rows == [{"id": 1, "name": "row-1"}, {"id": 2, "name": "row-2"}]
-        assert open_resp.stream_id in provider.active_streams
-
-        fetch_1 = await settle(
-            mode,
-            provider.handle_request(
-                BrokerRpcRequest(
-                    request_id=4,
-                    op="stream_fetch",
-                    slot_idx=acq.slot_idx,
-                    generation=acq.generation,
-                    stream_id=open_resp.stream_id,
-                    chunk_rows=2,
-                )
-            ),
-        )
-        assert fetch_1.ok is True
-        assert fetch_1.has_more is True
-        assert fetch_1.rows == [{"id": 3, "name": "row-3"}, {"id": 4, "name": "row-4"}]
-
-        fetch_2 = await settle(
-            mode,
-            provider.handle_request(
-                BrokerRpcRequest(
-                    request_id=5,
-                    op="stream_fetch",
-                    slot_idx=acq.slot_idx,
-                    generation=acq.generation,
-                    stream_id=open_resp.stream_id,
-                    chunk_rows=2,
-                )
-            ),
-        )
-        assert fetch_2.ok is True
-        assert fetch_2.has_more is False
-        assert fetch_2.rows == [{"id": 5, "name": "row-5"}]
-        assert open_resp.stream_id not in provider.active_streams
-
-        fetch_after_close = await settle(
-            mode,
-            provider.handle_request(
-                BrokerRpcRequest(
-                    request_id=6,
-                    op="stream_fetch",
-                    slot_idx=acq.slot_idx,
-                    generation=acq.generation,
-                    stream_id=open_resp.stream_id,
-                    chunk_rows=2,
-                )
-            ),
-        )
-        assert fetch_after_close.ok is False
-        assert fetch_after_close.error_type == "NotFoundError"
-
-        missing_fetch = await settle(
-            mode,
-            provider.handle_request(
-                BrokerRpcRequest(
-                    request_id=7,
-                    op="stream_fetch",
-                    slot_idx=acq.slot_idx,
-                    generation=acq.generation,
-                    stream_id="unknown-stream",
-                    chunk_rows=2,
-                )
-            ),
-        )
-        assert missing_fetch.ok is False
-        assert missing_fetch.error_type == "NotFoundError"
-
-        lazy_acq = await settle(
-            mode,
-            lazy_provider.handle_request(BrokerRpcRequest(request_id=10, op="acquire", slot_idx=0)),
-        )
-        lazy_open = await settle(
-            mode,
-            lazy_provider.handle_request(
-                BrokerRpcRequest(
-                    request_id=11,
-                    op="stream_open",
-                    slot_idx=lazy_acq.slot_idx,
-                    generation=lazy_acq.generation,
-                    sql="SELECT id, name FROM items",
-                    chunk_rows=2,
-                )
-            ),
-        )
-        assert lazy_open.ok is True
-        assert lazy_open.has_more is True
-        assert lazy_driver.yielded_count == 2
-        expected_prefix = "s" if mode == "sync" else "as"
-        assert lazy_open.rows == [
-            {"id": 1, "name": f"{expected_prefix}-1"},
-            {"id": 2, "name": f"{expected_prefix}-2"},
-        ]
-
-        lazy_close = await settle(
-            mode,
-            lazy_provider.handle_request(
-                BrokerRpcRequest(
-                    request_id=12,
-                    op="stream_close",
-                    slot_idx=lazy_acq.slot_idx,
-                    generation=lazy_acq.generation,
-                    stream_id=lazy_open.stream_id,
-                )
-            ),
-        )
-        assert lazy_close.ok is True
-        assert lazy_close.has_more is False
-        assert lazy_driver.closed_count == 1
-        assert lazy_open.stream_id not in lazy_provider.active_streams
-
-        lazy_fetch_closed = await settle(
-            mode,
-            lazy_provider.handle_request(
-                BrokerRpcRequest(
-                    request_id=13,
-                    op="stream_fetch",
-                    slot_idx=lazy_acq.slot_idx,
-                    generation=lazy_acq.generation,
-                    stream_id=lazy_open.stream_id,
-                    chunk_rows=2,
-                )
-            ),
-        )
-        assert lazy_fetch_closed.ok is False
-        assert lazy_fetch_closed.error_type == "NotFoundError"
-
-        lazy_open_2 = await settle(
-            mode,
-            lazy_provider.handle_request(
-                BrokerRpcRequest(
-                    request_id=14,
-                    op="stream_open",
-                    slot_idx=lazy_acq.slot_idx,
-                    generation=lazy_acq.generation,
-                    sql="SELECT id, name FROM items",
-                    chunk_rows=2,
-                )
-            ),
-        )
-        assert lazy_open_2.ok is True
-        assert lazy_open_2.has_more is True
-
-        rel = await settle(
-            mode,
-            lazy_provider.handle_request(
-                BrokerRpcRequest(
-                    request_id=15,
-                    op="release",
-                    slot_idx=lazy_acq.slot_idx,
-                    generation=lazy_acq.generation,
-                )
-            ),
-        )
-        assert rel.ok is True
-        assert lazy_driver.closed_count == 2
-        assert len(lazy_provider.active_streams) == 0
-    finally:
-        await settle(mode, lazy_provider.close())
-        await settle(mode, lazy_conn.close())
-        await settle(mode, provider.close())
-        await settle(mode, cfg.close_pool())
-
-
-@pytest.mark.parametrize("bad_chunk_rows", [0, -1, -10])
-def test_sync_provider_stream_open_rejects_nonpositive_chunk_rows(bad_chunk_rows: int) -> None:
-    """Verify stream_open with chunk_rows <= 0 fails with ValueError response."""
-    cfg = _make_sync_items_config()
-    provider = SQLSpecSyncProvider(cfg)
-    try:
-        resp = provider.handle_request(
-            BrokerRpcRequest(
-                request_id=1,
-                op="stream_open",
-                slot_idx=0,
-                generation=1,
-                sql="SELECT 1",
-                chunk_rows=bad_chunk_rows,
-            )
-        )
-        assert resp.ok is False
-        assert resp.error_type == "ValueError"
-    finally:
-        provider.close()
-        cfg.close_pool()
-
-
-@pytest.mark.parametrize("cleanup_op", ["rollback", "release", "provider_close"])
-def test_sync_provider_closes_active_streams_on_lifecycle_cleanup(cleanup_op: str) -> None:
-    """Verify active streams are closed under suppress(Exception) on rollback, release, and close."""
-    conn = SyncSQLiteDriver()
-    driver = _LazySyncStreamDriver(conn, raise_on_close=True)
-    provider = SQLSpecSyncProvider(driver)
-    try:
-        acq = provider.handle_request(BrokerRpcRequest(request_id=1, op="acquire", slot_idx=0))
-        if cleanup_op == "rollback":
-            provider.handle_request(
-                BrokerRpcRequest(request_id=2, op="begin", slot_idx=acq.slot_idx, generation=acq.generation)
-            )
-        open_resp = provider.handle_request(
-            BrokerRpcRequest(
-                request_id=3,
-                op="stream_open",
-                slot_idx=acq.slot_idx,
-                generation=acq.generation,
-                sql="SELECT id, name FROM items",
-                chunk_rows=2,
-            )
-        )
-        assert open_resp.has_more is True
-        assert driver.closed_count == 0
-
-        if cleanup_op == "provider_close":
-            provider.close()
-        else:
-            cleanup_resp = provider.handle_request(
-                BrokerRpcRequest(
-                    request_id=4,
-                    op=cleanup_op,
-                    slot_idx=acq.slot_idx,
-                    generation=acq.generation,
-                    in_tx=(cleanup_op == "rollback"),
-                )
-            )
-            assert cleanup_resp.ok is True
-
-        assert driver.closed_count == 1
-        assert len(provider.active_streams) == 0
-    finally:
-        provider.close()
-        conn.close()
 
 
 @pytest.mark.parametrize(
@@ -1071,7 +566,7 @@ def test_proxy_raise_for_error_mapping(error_type: str, expected_cls: type[Excep
 async def test_proxy_sync_and_async_chunked_streaming_and_early_close() -> None:
     """Verify select_stream uses paged stream_open/stream_fetch RPCs and cleans up on early close or error."""
     sync_conn = SyncSQLiteDriver()
-    sync_driver_upstream = _LazySyncStreamDriver(sync_conn)
+    sync_driver_upstream = LazySyncStreamDriver(sync_conn)
     sync_provider = SQLSpecSyncProvider(sync_driver_upstream)
     sync_ops: list[str] = []
 
@@ -1106,7 +601,7 @@ async def test_proxy_sync_and_async_chunked_streaming_and_early_close() -> None:
         sync_conn.close()
 
     async_conn = AsyncSQLiteDriver()
-    async_driver_upstream = _LazyAsyncStreamDriver(async_conn)
+    async_driver_upstream = LazyAsyncStreamDriver(async_conn)
     async_provider = SQLSpecAsyncProvider(async_driver_upstream)
     async_ops: list[str] = []
 
@@ -1172,7 +667,7 @@ async def test_proxy_configs_provide_connection_leasing_arg_forwarding_and_savep
     assert delegating_cfg.provide_session("arg1", opt=True) == (("arg1",), {"opt": True})
     assert delegating_cfg.provide_connection("arg2", opt=False) == (("arg2",), {"opt": False})
 
-    proxied_inner = _make_sync_items_config(bind_key="primary")
+    proxied_inner = make_sync_items_config(bind_key="primary")
     proxied_cfg = ProxySyncConfig(proxied_inner, broker=broker)
     try:
         with proxied_cfg.provide_connection("ignored_pool", worker_pid=777) as conn:
@@ -1209,7 +704,7 @@ async def test_proxy_configs_provide_connection_leasing_arg_forwarding_and_savep
     assert async_delegating_cfg.provide_connection("a2", opt=False) == (("a2",), {"opt": False})
 
     async_broker = AsyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
-    async_proxied_inner = await _make_async_items_config(bind_key="async_primary")
+    async_proxied_inner = await make_async_items_config(bind_key="async_primary")
     async_proxied_cfg = ProxyAsyncConfig(async_proxied_inner, broker=async_broker)
     try:
         async with async_proxied_cfg.provide_connection("ignored_pool", worker_pid=888) as aconn:
@@ -1263,7 +758,7 @@ def test_proxy_config_deep_merges_extension_config_and_exposes_replica_hooks() -
         share_pool=False,
     )
     replica_broker = SyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
-    replica_inner = _make_sync_items_config(bind_key="analytics_ro", seed_rows=[(42, "from-replica")])
+    replica_inner = make_sync_items_config(bind_key="analytics_ro", seed_rows=[(42, "from-replica")])
     async_replica_inner = SQLiteAsyncConfig(path=":memory:", bind_key="analytics_ro_async", share_pool=False)
     async_primary_inner = SQLiteAsyncConfig(
         path=":memory:",
@@ -1348,123 +843,6 @@ def test_proxy_drivers_resolve_rowcount_and_last_inserted_id(raw_rowcount: Any, 
     assert async_driver.resolve_rowcount(response) == expected
     assert sync_driver.resolve_last_inserted_id(cursor_with_id) is None
     assert async_driver.resolve_last_inserted_id(cursor_with_id) is None
-
-
-@pytest.mark.parametrize(
-    ("provider_cls", "make_bad_upstream"),
-    [
-        pytest.param(SQLSpecSyncProvider, lambda: lambda: None, id="sync-factory-callable"),
-        pytest.param(SQLSpecAsyncProvider, lambda: lambda: None, id="async-factory-callable"),
-        pytest.param(SQLSpecSyncProvider, lambda: sqlite3.connect(":memory:"), id="sync-dbapi-connection"),
-        pytest.param(SQLSpecAsyncProvider, lambda: sqlite3.connect(":memory:"), id="async-dbapi-connection"),
-        pytest.param(SQLSpecSyncProvider, lambda: sqlite3.connect(":memory:").cursor(), id="sync-dbapi-cursor"),
-        pytest.param(SQLSpecAsyncProvider, lambda: sqlite3.connect(":memory:").cursor(), id="async-dbapi-cursor"),
-        pytest.param(SQLSpecSyncProvider, SyncSQLiteDriver, id="sync-raw-vertebra-driver"),
-        pytest.param(SQLSpecAsyncProvider, AsyncSQLiteDriver, id="async-raw-vertebra-driver"),
-        pytest.param(
-            SQLSpecSyncProvider,
-            lambda: SimpleNamespace(provide_session=lambda: None),
-            id="sync-duck-typed-namespace",
-        ),
-        pytest.param(
-            SQLSpecAsyncProvider,
-            lambda: SimpleNamespace(provide_session=lambda: None),
-            id="async-duck-typed-namespace",
-        ),
-        pytest.param(
-            SQLSpecSyncProvider,
-            lambda: SQLiteAsyncConfig(path=":memory:", share_pool=False),
-            id="sync-rejects-async-config",
-        ),
-        pytest.param(
-            SQLSpecAsyncProvider,
-            lambda: SQLiteSyncConfig(path=":memory:", share_pool=False),
-            id="async-rejects-sync-config",
-        ),
-        pytest.param(
-            SQLSpecSyncProvider,
-            lambda: SQLiteAsyncDriver(AsyncSQLiteDriver()),
-            id="sync-rejects-async-driver",
-        ),
-        pytest.param(
-            SQLSpecAsyncProvider,
-            lambda: SQLiteSyncDriver(SyncSQLiteDriver()),
-            id="async-rejects-sync-driver",
-        ),
-        pytest.param(
-            SQLSpecSyncProvider,
-            lambda: {"default": lambda: None},
-            id="sync-mapping-with-factory-value",
-        ),
-        pytest.param(
-            SQLSpecAsyncProvider,
-            lambda: {"default": lambda: None},
-            id="async-mapping-with-factory-value",
-        ),
-        pytest.param(
-            SQLSpecSyncProvider,
-            lambda: {1: SQLiteSyncConfig(path=":memory:", share_pool=False)},
-            id="sync-mapping-with-non-str-key",
-        ),
-    ],
-)
-@pytest.mark.anyio
-async def test_provider_rejects_non_sqlspec_upstreams_with_type_error(
-    provider_cls: type[SQLSpecSyncProvider] | type[SQLSpecAsyncProvider],
-    make_bad_upstream: Any,
-) -> None:
-    """Verify SQLSpecSyncProvider and SQLSpecAsyncProvider reject non-SQLSpec upstreams with TypeError."""
-    bad = make_bad_upstream()
-    try:
-        with pytest.raises(TypeError, match="upstream"):
-            provider_cls(bad)
-
-        empty_provider: Any = provider_cls()
-        if not isinstance(bad, dict):
-            with pytest.raises(TypeError, match="upstream must be a"):
-                empty_provider.register_pool("bad", bad)
-    finally:
-        if isinstance(bad, sqlite3.Cursor):
-            bad.close()
-            bad.connection.close()
-        elif isinstance(bad, (sqlite3.Connection, SyncSQLiteDriver)):
-            bad.close()
-        elif isinstance(bad, AsyncSQLiteDriver):
-            await bad.close()
-        elif isinstance(bad, SQLiteSyncDriver):
-            bad.connection.close()
-        elif isinstance(bad, SQLiteAsyncDriver):
-            await bad.connection.close()
-        elif isinstance(bad, SQLiteSyncConfig):
-            bad.close_pool()
-        elif isinstance(bad, SQLiteAsyncConfig):
-            await bad.close_pool()
-        elif isinstance(bad, dict):
-            for val in bad.values():
-                if isinstance(val, SQLiteSyncConfig):
-                    val.close_pool()
-                elif isinstance(val, SQLiteAsyncConfig):
-                    await val.close_pool()
-
-
-@pytest.mark.anyio
-async def test_provider_accepts_sqlspec_configs_and_drivers_end_to_end() -> None:
-    """Verify SQLSpecSyncProvider and SQLSpecAsyncProvider serve requests from sqlspec SQLite configs and drivers."""
-    sqlspec_sync_cfg = SqliteConfig(connection_config={"database": ":memory:"})
-    sync_provider = SQLSpecSyncProvider({"primary": sqlspec_sync_cfg})
-    try:
-        with ProxySyncDriver(sync_provider, pool_name="primary") as driver:
-            assert driver.select_value("SELECT 21 + 21") == 42
-    finally:
-        sync_provider.close()
-
-    sqlspec_async_cfg = AiosqliteConfig(connection_config={"database": ":memory:"})
-    async_provider = SQLSpecAsyncProvider({"primary": sqlspec_async_cfg})
-    try:
-        async with ProxyAsyncDriver(async_provider, pool_name="primary") as adriver:
-            assert await adriver.select_value("SELECT 20 + 22") == 42
-    finally:
-        await async_provider.close()
 
 
 def test_proxy_sync_config_real_lease_broker_release_and_quarantine() -> None:
@@ -1593,112 +971,489 @@ async def test_proxy_configs_reject_duck_typed_brokers_without_quarantine_and_ac
         await async_inner.close_pool()
 
 
-@pytest.mark.anyio
-async def test_providers_reject_non_protocol_brokers_at_construction() -> None:
-    """Verify SQLSpecSyncProvider and SQLSpecAsyncProvider reject non-protocol brokers with TypeError."""
+@pytest.mark.parametrize(
+    ("dialect_name", "style"),
+    [
+        ("postgres", ParameterStyle.NUMERIC),
+        ("oracle", ParameterStyle.NAMED_COLON),
+        ("sqlite", ParameterStyle.QMARK),
+    ],
+)
+def test_proxy_drivers_subclass_sqlspec_bases_and_preserve_statement_config(
+    dialect_name: str,
+    style: ParameterStyle,
+) -> None:
+    """Verify ProxySyncDriver/ProxyAsyncDriver inherit adapter bases, preserve statement_config, and stay reflect-free."""
+    stmt_cfg = StatementConfig(
+        dialect=dialect_name,
+        parameter_config=ParameterStyleConfig(default_parameter_style=style, supported_parameter_styles={style}),
+    )
 
-    class _NoQuarantineBroker:
+    class WrappedCfg:
+        dialect = dialect_name
+        bind_key = "primary"
+        statement_config = stmt_cfg
+        driver_features: dict[str, Any] = {}
+
+        def provide_session(self) -> Any:
+            return self
+
+    proxy_sync_cfg = ProxySyncConfig(WrappedCfg())
+    proxy_async_cfg = ProxyAsyncConfig(WrappedCfg())
+    sync_driver = ProxySyncDriver(SQLSpecSyncProvider(proxy_sync_cfg), statement_config=proxy_sync_cfg.statement_config)
+    async_driver = ProxyAsyncDriver(
+        SQLSpecAsyncProvider(proxy_async_cfg), statement_config=proxy_async_cfg.statement_config
+    )
+    assert isinstance(sync_driver, SyncDriverAdapterBase)
+    assert isinstance(async_driver, AsyncDriverAdapterBase)
+    assert sync_driver.statement_config is stmt_cfg
+    assert async_driver.statement_config is stmt_cfg
+    assert sync_driver.dialect == dialect_name
+    assert async_driver.dialect == dialect_name
+
+    assert BrokerRpcRequest.__struct_config__.gc is True
+    assert BrokerRpcResponse.__struct_config__.gc is True
+    assert sync_driver.data_dictionary is None
+    assert async_driver.data_dictionary is None
+    assert sync_driver.provider is not None
+    assert sync_driver.provider.resolve_upstream_optional("primary") is not None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("count_with_window", [False, True])
+async def test_proxy_drivers_compile_sql_filters_stacks_and_common_driver_params(count_with_window: bool) -> None:
+    """Verify proxy drivers compile SQL/filters/styles, dispatch stacks/totals, bind single strings, and unwrap configs."""
+    pg_cfg = StatementConfig(
+        dialect="postgres",
+        parameter_config=ParameterStyleConfig(
+            default_parameter_style=ParameterStyle.NUMERIC,
+            supported_parameter_styles={ParameterStyle.NUMERIC},
+        ),
+    )
+    pg_upstream_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
+    pg_provider = SQLSpecSyncProvider(pg_upstream_cfg)
+    pg_proxy = ProxySyncDriver(pg_provider, statement_config=pg_cfg)
+    try:
+        compiled_sql, compiled_params, _ = pg_proxy.compile_with_broker(
+            pg_proxy,
+            pg_proxy.broker,
+            "postgres",
+            SQL("SELECT id FROM items WHERE id = :id", id=42),
+        )
+        assert compiled_sql.strip() == "SELECT id FROM items WHERE id = $1"
+        assert compiled_params == [42]
+    finally:
+        pg_proxy.close()
+        pg_provider.close()
+        pg_upstream_cfg.close_pool()
+
+    sqlite_cfg = StatementConfig(
+        dialect="sqlite",
+        parameter_config=ParameterStyleConfig(
+            default_parameter_style=ParameterStyle.QMARK,
+            supported_parameter_styles={ParameterStyle.QMARK},
+        ),
+    )
+    sync_upstream_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False, statement_config=sqlite_cfg)
+    sync_provider = SQLSpecSyncProvider(sync_upstream_cfg)
+    async_upstream_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False, statement_config=sqlite_cfg)
+    async_provider = SQLSpecAsyncProvider(async_upstream_cfg)
+    try:
+        proxy_sync = ProxySyncDriver(sync_provider, statement_config=sqlite_cfg)
+        try:
+            proxy_sync.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+            proxy_sync.execute("INSERT INTO items VALUES (?, ?)", 1, "a")
+            proxy_sync.execute("INSERT INTO items VALUES (?, ?)", 2, "b")
+            proxy_sync.execute("INSERT INTO items VALUES (?, ?)", 3, "c")
+
+            qb_sql, qb_params, _ = proxy_sync.compile_with_broker(
+                proxy_sync,
+                proxy_sync.broker,
+                "sqlite",
+                sql.select("id", "name").from_("items").where_eq("id", 2),
+                (LimitOffsetFilter(limit=2, offset=1),),
+            )
+            assert "WHERE" in qb_sql.upper()
+            assert "LIMIT" in qb_sql.upper()
+            assert qb_params == [2, 2, 1]
+
+            assert proxy_sync.select_value("SELECT ?", "hello") == "hello"
+            assert proxy_sync.select_value_or_none("SELECT name FROM items WHERE id = ?", 2) == "b"
+            assert proxy_sync.select_value_or_none("SELECT name FROM items WHERE id = ?", 999) is None
+
+            rows, total = proxy_sync.select_with_total(
+                "SELECT id, name FROM items ORDER BY id",
+                LimitOffsetFilter(limit=2, offset=1),
+                count_with_window=count_with_window,
+            )
+            assert total == 3
+            assert [row["id"] for row in rows] == [2, 3]
+
+            ok_stack = (
+                StatementStack()
+                .push_execute("INSERT INTO items VALUES (?, ?)", 4, "d")
+                .push_execute("INSERT INTO items VALUES (?, ?)", 5, "e")
+            )
+            ok_results = proxy_sync.execute_stack(ok_stack)
+            assert len(ok_results) == 2
+            assert ok_results[0].result is not None
+            assert ok_results[0].result.operation_type == "INSERT"
+            assert proxy_sync.select_value("SELECT COUNT(*) FROM items") == 5
+
+            fail_stack = (
+                StatementStack()
+                .push_execute("INSERT INTO items VALUES (?, ?)", 6, "f")
+                .push_execute("INSERT INTO items VALUES (?, ?)", 1, "dup")
+            )
+            with pytest.raises(StackExecutionError):
+                proxy_sync.execute_stack(fail_stack)
+            assert proxy_sync.select_value("SELECT COUNT(*) FROM items") == 5
+
+            cont_stack = (
+                StatementStack()
+                .push_execute("INSERT INTO items VALUES (?, ?)", 1, "dup")
+                .push_execute("INSERT INTO items VALUES (?, ?)", 7, "g")
+            )
+            cont_results = proxy_sync.execute_stack(cont_stack, continue_on_error=True)
+            assert len(cont_results) == 2
+            assert isinstance(cont_results[0].error, StackExecutionError)
+            assert cont_results[1].error is None
+            assert proxy_sync.select_value("SELECT COUNT(*) FROM items") == 6
+        finally:
+            proxy_sync.close()
+
+        proxy_async = ProxyAsyncDriver(async_provider, statement_config=sqlite_cfg)
+        try:
+            await proxy_async.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+            await proxy_async.execute("INSERT INTO items VALUES (?, ?)", 1, "a")
+            await proxy_async.execute("INSERT INTO items VALUES (?, ?)", 2, "b")
+            await proxy_async.execute("INSERT INTO items VALUES (?, ?)", 3, "c")
+
+            assert await proxy_async.select_value("SELECT ?", "hello") == "hello"
+            assert await proxy_async.select_value_or_none("SELECT name FROM items WHERE id = ?", 2) == "b"
+            assert await proxy_async.select_value_or_none("SELECT name FROM items WHERE id = ?", 999) is None
+
+            arows, atotal = await proxy_async.select_with_total(
+                "SELECT id, name FROM items ORDER BY id",
+                LimitOffsetFilter(limit=2, offset=1),
+                count_with_window=count_with_window,
+            )
+            assert atotal == 3
+            assert [row["id"] for row in arows] == [2, 3]
+
+            aok_results = await proxy_async.execute_stack(ok_stack)
+            assert len(aok_results) == 2
+            assert aok_results[0].result is not None
+            assert aok_results[0].result.operation_type == "INSERT"
+            assert await proxy_async.select_value("SELECT COUNT(*) FROM items") == 5
+
+            with pytest.raises(StackExecutionError):
+                await proxy_async.execute_stack(fail_stack)
+            assert await proxy_async.select_value("SELECT COUNT(*) FROM items") == 5
+
+            acont_results = await proxy_async.execute_stack(cont_stack, continue_on_error=True)
+            assert len(acont_results) == 2
+            assert isinstance(acont_results[0].error, StackExecutionError)
+            assert acont_results[1].error is None
+            assert await proxy_async.select_value("SELECT COUNT(*) FROM items") == 6
+        finally:
+            await proxy_async.close()
+
+        proxy_sync_cfg = ProxySyncConfig(sync_upstream_cfg, provider=sync_provider)
+        proxy_async_cfg = ProxyAsyncConfig(async_upstream_cfg, provider=async_provider)
+        with proxy_sync_cfg.provide_proxied_session() as sess:
+            assert isinstance(sess, ProxySyncDriver)
+            assert sess.select_value("SELECT ?", 11) == 11
+        async with proxy_async_cfg.provide_proxied_session() as asess:
+            assert isinstance(asess, ProxyAsyncDriver)
+            assert await asess.select_value("SELECT ?", 12) == 12
+    finally:
+        sync_provider.close()
+        sync_upstream_cfg.close_pool()
+        await async_provider.close()
+        await async_upstream_cfg.close_pool()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("return_format", ["table", "batch", "batches", "reader"])
+async def test_proxy_drivers_streams_arrow_formats_stacks_nested_tx_and_rpc_type_error(
+    return_format: Literal["table", "batch", "batches", "reader"],
+) -> None:
+    """Verify streams, Arrow formats/native_only, named/mapping params, nested tx, worker quarantine, and _send_rpc."""
+    sqlite_cfg = StatementConfig(
+        dialect="sqlite",
+        parameter_config=ParameterStyleConfig(
+            default_parameter_style=ParameterStyle.QMARK,
+            supported_parameter_styles={ParameterStyle.QMARK, ParameterStyle.NAMED_COLON},
+        ),
+    )
+    sync_upstream_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False, statement_config=sqlite_cfg)
+    sync_provider = SQLSpecSyncProvider(sync_upstream_cfg, arrow_threshold_rows=1)
+    proxy_sync = ProxySyncDriver(sync_provider, statement_config=sqlite_cfg)
+    try:
+        proxy_sync.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        proxy_sync.execute("INSERT INTO items VALUES (:id, :name)", {"id": 1, "name": "named-1"})
+        assert proxy_sync.select_value("SELECT name FROM items WHERE id = :id", {"id": 1}) == "named-1"
+
+        proxy_sync.begin()
+        assert proxy_sync._connection_in_transaction() is True
+        with proxy_sync.transaction():
+            proxy_sync.execute("INSERT INTO items VALUES (?, ?)", 2, "nested-2")
+        assert proxy_sync._connection_in_transaction() is True
+        proxy_sync.commit()
+        assert proxy_sync._connection_in_transaction() is False
+        assert proxy_sync.select_value("SELECT COUNT(*) FROM items") == 2
+
+        stack = (
+            StatementStack()
+            .push_execute_many("INSERT INTO items VALUES (?, ?)", [(3, "many-3"), (4, "many-4")])
+            .push_execute_script("INSERT INTO items VALUES (5, 'script-5'); INSERT INTO items VALUES (6, 'script-6');")
+            .push_execute_arrow("SELECT id, name FROM items ORDER BY id")
+        )
+        stack_results = proxy_sync.execute_stack(stack)
+        assert len(stack_results) == 3
+        assert isinstance(stack_results[2].result, ArrowResult)
+        assert stack_results[2].result.num_rows == 6
+
+        with pytest.raises(TypeError):
+            proxy_sync.execute_stack(cast("Any", "not-a-stack"))
+        with pytest.raises(ValueError):
+            proxy_sync.execute_stack(StatementStack())
+
+        with pytest.raises(ValueError, match="execute_many payload cannot be empty"):
+            StatementStack().push_execute_many("INSERT INTO items VALUES (?, ?)", [])
+        empty_args_op = type(
+            "BadOp", (), {"method": "execute_many", "statement": "SELECT 1", "arguments": (), "keyword_arguments": {}}
+        )()
+        with pytest.raises(ValueError, match="parameter sets"):
+            proxy_sync._execute_stack_operation_sync(empty_args_op)
+
+        direct_stream = proxy_sync.dispatch_select_stream(SQL("SELECT id, name FROM items ORDER BY id"), chunk_size=2)
+        assert isinstance(direct_stream, SyncRowStream)
+        with direct_stream as open_direct_stream:
+            assert [row["id"] for row in open_direct_stream] == [1, 2, 3, 4, 5, 6]
+        with proxy_sync.select_stream(
+            SQL("SELECT id, name FROM items ORDER BY id"), chunk_size=2, native_only=True
+        ) as native_stream:
+            assert [row["id"] for row in native_stream] == [1, 2, 3, 4, 5, 6]
+        with proxy_sync.select_stream(
+            SQL("SELECT id, name FROM items ORDER BY id"), chunk_size=2, native_only=False
+        ) as open_stream:
+            streamed_rows = list(open_stream)
+        assert [row["id"] for row in streamed_rows] == [1, 2, 3, 4, 5, 6]
+
+        arrow_res = proxy_sync.select_to_arrow(
+            "SELECT id, name FROM items ORDER BY id",
+            native_only=True,
+            return_format=return_format,
+        )
+        assert isinstance(arrow_res, ArrowResult)
+        assert arrow_res.rows_affected == 6
+        arrow_payload = arrow_res.get_data()
+        if return_format == "table":
+            assert isinstance(arrow_payload, pa.Table)
+            assert arrow_payload.num_rows == 6
+        elif return_format == "batch":
+            assert isinstance(arrow_payload, pa.RecordBatch)
+            assert arrow_payload.num_rows == 6
+        elif return_format == "batches":
+            assert isinstance(arrow_payload, list)
+            assert sum(batch.num_rows for batch in arrow_payload) == 6
+        else:
+            assert isinstance(arrow_payload, pa.RecordBatchReader)
+            assert arrow_payload.read_all().num_rows == 6
+
+        with pytest.raises(ValueError, match="Unsupported Arrow return_format"):
+            proxy_sync.select_to_arrow("SELECT id FROM items ORDER BY id", return_format=cast("Any", "invalid"))
+    finally:
+        proxy_sync.close()
+        sync_provider.close()
+        sync_upstream_cfg.close_pool()
+
+    non_shm_proxy = ProxySyncDriver(
+        lambda req: BrokerRpcResponse(
+            request_id=req.request_id,
+            ok=True,
+            slot_idx=req.slot_idx,
+            generation=max(1, req.generation),
+            rows=[[1]] if req.op == "select_to_arrow" else [],
+            columns=["id"] if req.op == "select_to_arrow" else [],
+            is_arrow_shm=False,
+        ),
+        statement_config=sqlite_cfg,
+    )
+    try:
+        with pytest.raises(SQLSpecImproperConfigurationError, match="native SHM Arrow"):
+            non_shm_proxy.select_to_arrow("SELECT id FROM items ORDER BY id", native_only=True)
+    finally:
+        non_shm_proxy.close()
+
+    call_count = 0
+
+    def _bad_rpc_transport(_req: BrokerRpcRequest) -> int:
+        nonlocal call_count
+        call_count += 1
+        return 42
+
+    bad_proxy = ProxySyncDriver(cast("Any", _bad_rpc_transport))
+    try:
+        with pytest.raises(TypeError, match="Unexpected RPC transport response type"):
+            bad_proxy.acquire_lease()
+        assert call_count == 1
+    finally:
+        bad_proxy.close()
+
+    class WorkerBrokerDouble:
+        def __init__(self) -> None:
+            self.quarantined = 0
+
         def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> tuple[int, int]:
             _ = (bind_key, worker_id)
-            return (0, 1)
+            return (1, 1)
 
-    sync_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
-    async_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False)
-    bad_broker: Any = _NoQuarantineBroker()
-    pattern = r"SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"
+        def quarantine(self, lease: Any) -> None:
+            _ = lease
+            self.quarantined += 1
+
+    worker_broker = WorkerBrokerDouble()
+    err_driver = ProxySyncDriver(
+        lambda req: BrokerRpcResponse(
+            request_id=req.request_id,
+            ok=req.op != "release",
+            slot_idx=1,
+            generation=1,
+            error_type="RuntimeError" if req.op == "release" else "",
+            error_message="release boom" if req.op == "release" else "",
+        ),
+        broker=worker_broker,
+    )
     try:
-        with pytest.raises(TypeError, match=pattern):
-            SQLSpecSyncProvider(sync_cfg, broker=bad_broker)
-        with pytest.raises(TypeError, match=pattern):
-            SQLSpecAsyncProvider(async_cfg, broker=bad_broker)
-        with pytest.raises(TypeError, match=pattern):
-            SQLSpecSyncProvider(sync_cfg, broker=object())
-        with pytest.raises(TypeError, match=pattern):
-            SQLSpecAsyncProvider(async_cfg, broker=object())
+        err_driver.acquire_lease()
+        with pytest.raises(LeaseQuarantinedError):
+            err_driver.release_lease()
+        assert worker_broker.quarantined == 1
     finally:
-        sync_cfg.close_pool()
-        await async_cfg.close_pool()
+        err_driver.close()
+
+    async_upstream_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False, statement_config=sqlite_cfg)
+    async_provider = SQLSpecAsyncProvider(async_upstream_cfg, arrow_threshold_rows=1)
+    proxy_async = ProxyAsyncDriver(async_provider, statement_config=sqlite_cfg)
+    try:
+        await proxy_async.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        await proxy_async.execute("INSERT INTO items VALUES (:id, :name)", {"id": 1, "name": "async-named"})
+        await proxy_async.begin()
+        assert proxy_async._connection_in_transaction() is True
+        async with proxy_async.transaction():
+            await proxy_async.execute("INSERT INTO items VALUES (?, ?)", 2, "async-nested")
+        assert proxy_async._connection_in_transaction() is True
+        await proxy_async.commit()
+        assert proxy_async._connection_in_transaction() is False
+
+        direct_astream = proxy_async.dispatch_select_stream(SQL("SELECT id, name FROM items ORDER BY id"), chunk_size=1)
+        assert isinstance(direct_astream, AsyncRowStream)
+        async with direct_astream as open_direct_astream:
+            assert [row["id"] async for row in open_direct_astream] == [1, 2]
+        async with proxy_async.select_stream(
+            SQL("SELECT id, name FROM items ORDER BY id"), chunk_size=1, native_only=True
+        ) as native_astream:
+            assert [row["id"] async for row in native_astream] == [1, 2]
+        async with proxy_async.select_stream(
+            SQL("SELECT id, name FROM items ORDER BY id"), chunk_size=1, native_only=False
+        ) as open_astream:
+            astreamed = [row async for row in open_astream]
+        assert [row["id"] for row in astreamed] == [1, 2]
+
+        async_arrow = await proxy_async.select_to_arrow(
+            "SELECT id, name FROM items ORDER BY id",
+            native_only=True,
+            return_format=return_format,
+        )
+        assert isinstance(async_arrow, ArrowResult)
+        assert async_arrow.rows_affected == 2
+        async_payload = async_arrow.get_data()
+        if return_format == "table":
+            assert isinstance(async_payload, pa.Table)
+            assert async_payload.num_rows == 2
+        elif return_format == "batch":
+            assert isinstance(async_payload, pa.RecordBatch)
+            assert async_payload.num_rows == 2
+        elif return_format == "batches":
+            assert isinstance(async_payload, list)
+            assert sum(batch.num_rows for batch in async_payload) == 2
+        else:
+            assert isinstance(async_payload, pa.RecordBatchReader)
+            assert async_payload.read_all().num_rows == 2
+    finally:
+        await proxy_async.close()
+        await async_provider.close()
+        await async_upstream_cfg.close_pool()
 
 
 @pytest.mark.anyio
-async def test_async_broker_lease_source_runs_coroutines_on_event_loop() -> None:
-    """Verify AsyncBrokerLeaseSource acquire, release, and quarantine coroutines run on the event loop."""
-    expected_loop = asyncio.get_running_loop()
-    expected_thread = threading.get_ident()
-    fail_rollback = False
-
-    class _EventLoopLease:
-        def __init__(self, slot_index: int, generation: int, events: list[tuple[str, Any, int]]) -> None:
-            self.slot_index = slot_index
-            self.generation = generation
-            self.quarantined = False
-            self.released = 0
-            self._events = events
-
-        async def release(self) -> None:
-            loop = asyncio.get_running_loop()
-            self._events.append(("release", loop, threading.get_ident()))
-            self.released += 1
-
-    class _EventLoopAsyncBroker:
-        def __init__(self) -> None:
-            self.events: list[tuple[str, Any, int]] = []
-            self.leases: list[_EventLoopLease] = []
-
-        async def acquire(
-            self,
-            *,
-            bind_key: str | None = "default",
-            worker_id: int | None = None,
-        ) -> _EventLoopLease:
-            _ = (bind_key, worker_id)
-            loop = asyncio.get_running_loop()
-            self.events.append(("acquire", loop, threading.get_ident()))
-            lease = _EventLoopLease(0, len(self.leases) + 1, self.events)
-            self.leases.append(lease)
-            return lease
-
-        async def quarantine(self, lease: _EventLoopLease, /) -> None:
-            loop = asyncio.get_running_loop()
-            self.events.append(("quarantine", loop, threading.get_ident()))
-            lease.quarantined = True
-
-    class _ToggleRollbackDriver(SQLiteAsyncDriver):
-        async def rollback(self) -> None:
-            if fail_rollback:
-                raise RuntimeError("async rollback failed")
-            await super().rollback()
-
-    class _ToggleRollbackConfig(SQLiteAsyncConfig):
-        @asynccontextmanager
-        async def provide_session(self, *args: Any, **kwargs: Any) -> AsyncGenerator[SQLiteAsyncDriver]:
-            async with super().provide_session(*args, **kwargs) as driver:
-                yield _ToggleRollbackDriver(driver.connection, statement_config=driver.statement_config)
-
-    broker = _EventLoopAsyncBroker()
-    assert isinstance(broker, AsyncBrokerLeaseSource)
-    cfg = _ToggleRollbackConfig(path=":memory:", share_pool=False)
-    provider = SQLSpecAsyncProvider(cfg, broker=broker)
+async def test_proxy_async_driver_contended_sync_shm_broker_does_not_block_event_loop() -> None:
+    """Verify ProxyAsyncDriver offloads contended SyncSHMBrokerTransport and SyncBrokerLeaseSource without blocking."""
+    transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
+    async_upstream_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False)
+    async_provider = SQLSpecAsyncProvider(async_upstream_cfg)
+    proxy_async = ProxyAsyncDriver(async_provider, broker=transport, pool_name="shared")
+    held_lease: Any = None
     try:
-        async with ProxyAsyncDriver(provider, broker=broker) as driver:
-            assert await driver.select_value("SELECT 19") == 19
-
-        assert broker.leases[0].released == 1
-        assert broker.leases[0].quarantined is False
-
-        fail_rollback = True
-        with pytest.raises(LeaseQuarantinedError):
-            async with ProxyAsyncDriver(provider, broker=broker) as bad_driver:
-                await bad_driver.begin()
-
-        assert broker.leases[1].quarantined is True
-        assert broker.leases[1].released == 0
-        assert [(name, loop is expected_loop, tid == expected_thread) for name, loop, tid in broker.events] == [
-            ("acquire", True, True),
-            ("release", True, True),
-            ("acquire", True, True),
-            ("quarantine", True, True),
-        ]
+        transport.register_partition("shared", pool_size=1, max_overflow=0)
+        held_lease = transport.acquire(worker_id=os.getpid(), bind_key="shared", timeout_ms=500)
+        select_task = asyncio.create_task(proxy_async.select_value("SELECT 42"))
+        ticks = 0
+        while not select_task.done() and (transport.metrics().waiting_threads < 1 or ticks < 3):
+            ticks += 1
+            await asyncio.sleep(0)
+        assert ticks >= 3
+        assert transport.metrics().waiting_threads == 1
+        held_lease.release()
+        held_lease = None
+        assert await select_task == 42
+        assert transport.metrics().active_leases == 0
+        assert async_provider.active_leases == 0
     finally:
-        await provider.close()
-        await cfg.close_pool()
+        if held_lease is not None:
+            held_lease.release()
+        await proxy_async.close()
+        await async_provider.close()
+        await async_upstream_cfg.close_pool()
+        transport.close()
+
+    started = threading.Event()
+    release_gate = threading.Event()
+
+    class _BlockingSyncLeaseSource:
+        def __init__(self) -> None:
+            self.quarantined = 0
+
+        def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> tuple[int, int]:
+            _ = (bind_key, worker_id)
+            started.set()
+            assert release_gate.wait(timeout=5.0)
+            return (0, 1)
+
+        def quarantine(self, lease: Any) -> None:
+            _ = lease
+            self.quarantined += 1
+
+    blocking_double = _BlockingSyncLeaseSource()
+    assert isinstance(blocking_double, SyncBrokerLeaseSource)
+    double_upstream_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False)
+    double_provider = SQLSpecAsyncProvider(double_upstream_cfg)
+    double_proxy = ProxyAsyncDriver(double_provider, broker=blocking_double, pool_name="shared")
+    try:
+        double_task = asyncio.create_task(double_proxy.select_value("SELECT 7"))
+        loop_ticks = 0
+        while not double_task.done() and (not started.is_set() or loop_ticks < 3):
+            loop_ticks += 1
+            await asyncio.sleep(0)
+        assert started.is_set()
+        assert loop_ticks >= 3
+        release_gate.set()
+        assert await double_task == 7
+    finally:
+        release_gate.set()
+        await double_proxy.close()
+        await double_provider.close()
+        await double_upstream_cfg.close_pool()

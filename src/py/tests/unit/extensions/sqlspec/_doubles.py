@@ -4,10 +4,25 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
-from typing import TYPE_CHECKING, Any, Self, cast
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
+
+from sqlspec.core import ParameterStyle, StatementConfig
+
+from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
+from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
+from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver
+from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
+from vertebra.extensions.sqlspec.adapters.duckdb import DuckDBAsyncDriver, DuckDBSyncDriver
+from vertebra.extensions.sqlspec.adapters.sqlite import (
+    SQLiteAsyncConfig,
+    SQLiteAsyncDriver,
+    SQLiteSyncConfig,
+    SQLiteSyncDriver,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Generator, Iterable
+    from collections.abc import AsyncGenerator, Generator, Iterable, Mapping, Sequence
     from types import TracebackType
 
 __all__ = (
@@ -19,7 +34,18 @@ __all__ = (
     "NativeBindConnection",
     "RecordingAsyncCursor",
     "RecordingSyncCursor",
+    "CountingDriver",
+    "EMBEDDED_NATIVE_DRIVERS",
+    "LazyAsyncStreamDriver",
+    "LazySyncStreamDriver",
+    "RecordingAsyncNativeDriver",
+    "RecordingSyncNativeDriver",
+    "SampleAsyncAdapter",
+    "SampleSyncAdapter",
     "TrackingStream",
+    "enter_context",
+    "make_async_items_config",
+    "make_sync_items_config",
 )
 
 _ROW_RETURNING_PREFIXES = ("SELECT", "WITH", "PRAGMA", "VALUES", "GRAPH")
@@ -683,3 +709,289 @@ class NativeBindConnection:
         tb: TracebackType | None,
     ) -> None:
         return None
+
+
+class RecordingSyncNativeDriver(SyncDatabaseDriver[Any]):
+    """Minimal native sync driver double recording calls for BaseSyncDriver verification."""
+
+    def __init__(self, rows: list[dict[str, Any]] | None = None, columns: list[str] | None = None) -> None:
+        self._in_tx = False
+        self._closed = False
+        self.calls: list[tuple[str, str, Any]] = []
+        self._rows = list(rows or [])
+        self._columns = list(columns or [])
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def in_transaction(self) -> bool:
+        return self._in_tx
+
+    def open(self) -> None:
+        self._closed = False
+
+    def close(self) -> None:
+        self._closed = True
+
+    def execute(self, sql: str, parameters: Any = None, **kwargs: Any) -> int:
+        _ = kwargs
+        self.calls.append(("execute", sql, parameters))
+        return 1
+
+    def execute_many(
+        self,
+        sql: str,
+        parameter_sets: Sequence[Sequence[Any] | Mapping[str, Any]] = (),
+        **kwargs: Any,
+    ) -> int:
+        _ = kwargs
+        batch = list(parameter_sets)
+        self.calls.append(("execute_many", sql, batch))
+        return len(batch)
+
+    def execute_with_description(
+        self,
+        sql: str,
+        parameters: Any = None,
+        **kwargs: Any,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        _ = kwargs
+        self.calls.append(("execute_with_description", sql, parameters))
+        tuple_rows = [tuple(r.get(c) for c in self._columns) for r in self._rows]
+        return tuple_rows, tuple(self._columns)
+
+    def begin(self) -> None:
+        self._in_tx = True
+
+    def commit(self) -> None:
+        self._in_tx = False
+
+    def rollback(self) -> None:
+        self._in_tx = False
+
+    def cursor(self, *, lazy_begin: bool = False) -> RecordingSyncCursor:
+        _ = lazy_begin
+        return RecordingSyncCursor(self)
+
+
+class RecordingAsyncNativeDriver(AsyncDatabaseDriver[Any]):
+    """Minimal native async driver double recording calls for BaseAsyncDriver verification."""
+
+    def __init__(self, rows: list[dict[str, Any]] | None = None, columns: list[str] | None = None) -> None:
+        self._in_tx = False
+        self._closed = False
+        self.calls: list[tuple[str, str, Any]] = []
+        self._rows = list(rows or [])
+        self._columns = list(columns or [])
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def in_transaction(self) -> bool:
+        return self._in_tx
+
+    async def open(self) -> None:
+        self._closed = False
+
+    async def close(self) -> None:
+        self._closed = True
+
+    async def execute(self, sql: str, parameters: Any = None, **kwargs: Any) -> int:
+        _ = kwargs
+        self.calls.append(("execute", sql, parameters))
+        return 1
+
+    async def execute_many(
+        self,
+        sql: str,
+        parameter_sets: Sequence[Sequence[Any] | Mapping[str, Any]] = (),
+        **kwargs: Any,
+    ) -> int:
+        _ = kwargs
+        batch = list(parameter_sets)
+        self.calls.append(("execute_many", sql, batch))
+        return len(batch)
+
+    async def execute_with_description(
+        self,
+        sql: str,
+        parameters: Any = None,
+        **kwargs: Any,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        _ = kwargs
+        self.calls.append(("execute_with_description", sql, parameters))
+        tuple_rows = [tuple(r.get(c) for c in self._columns) for r in self._rows]
+        return tuple_rows, tuple(self._columns)
+
+    async def begin(self) -> None:
+        self._in_tx = True
+
+    async def commit(self) -> None:
+        self._in_tx = False
+
+    async def rollback(self) -> None:
+        self._in_tx = False
+
+    def cursor(self, *, lazy_begin: bool = False) -> RecordingAsyncCursor:
+        _ = lazy_begin
+        return RecordingAsyncCursor(self)
+
+
+class SampleSyncAdapter(BaseSyncDriver):
+    """Concrete BaseSyncDriver subclass for sqlite qmark execution."""
+
+    dialect = "sqlite"
+
+    @classmethod
+    def _default_statement_config(cls) -> StatementConfig:
+        return cls._build_statement_config("sqlite", ParameterStyle.QMARK)
+
+
+class SampleAsyncAdapter(BaseAsyncDriver):
+    """Concrete BaseAsyncDriver subclass for sqlite qmark execution."""
+
+    dialect = "sqlite"
+
+    @classmethod
+    def _default_statement_config(cls) -> StatementConfig:
+        return BaseSyncDriver._build_statement_config("sqlite", ParameterStyle.QMARK)
+
+
+class CountingDriver:
+    """Proxy around a real native sync or async driver counting cursor openings and forwarded attributes."""
+
+    def __init__(self, inner: Any, mode: Literal["sync", "async"]) -> None:
+        self._inner = inner
+        self._mode = mode
+        self.config = inner.config
+        self.cursor_calls = 0
+        self.cursor_counts: dict[str, int] = {}
+        self.forwarded_names: list[str] = []
+
+    def cursor(self) -> CountingSyncCursor | CountingAsyncCursor:
+        self.cursor_calls += 1
+        cursor_cls = CountingSyncCursor if self._mode == "sync" else CountingAsyncCursor
+        return cursor_cls(self._inner.cursor(), self.cursor_counts)
+
+    def __getattr__(self, name: str) -> Any:
+        self.forwarded_names.append(name)
+        return getattr(self._inner, name)
+
+
+EMBEDDED_NATIVE_DRIVERS: dict[tuple[Literal["sync", "async"], str], tuple[type[Any], Any, type[Any]]] = {
+    ("sync", "sqlite"): (SyncSQLiteDriver, SQLiteConfig(path=":memory:"), SQLiteSyncDriver),
+    ("async", "sqlite"): (AsyncSQLiteDriver, SQLiteConfig(path=":memory:"), SQLiteAsyncDriver),
+    ("sync", "duckdb"): (SyncDuckDBDriver, DuckDBConfig(path=":memory:"), DuckDBSyncDriver),
+    ("async", "duckdb"): (AsyncDuckDBDriver, DuckDBConfig(path=":memory:"), DuckDBAsyncDriver),
+}
+
+
+def make_sync_items_config(
+    *,
+    path: str = ":memory:",
+    bind_key: str = "default",
+    seed_rows: list[tuple[int, str]] | None = None,
+) -> SQLiteSyncConfig:
+    """Create a SQLiteSyncConfig initialized with the items table and optional seed rows."""
+    cfg = SQLiteSyncConfig(path=path, bind_key=bind_key, share_pool=False)
+    with cfg.provide_session() as sess:
+        sess.execute("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        if seed_rows:
+            sess.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", seed_rows)
+    return cfg
+
+
+async def make_async_items_config(
+    *,
+    path: str = ":memory:",
+    bind_key: str = "default",
+    seed_rows: list[tuple[int, str]] | None = None,
+) -> SQLiteAsyncConfig:
+    """Create a SQLiteAsyncConfig initialized with the items table and optional seed rows."""
+    cfg = SQLiteAsyncConfig(path=path, bind_key=bind_key, share_pool=False)
+    async with cfg.provide_session() as sess:
+        await sess.execute("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        if seed_rows:
+            await sess.execute_many("INSERT INTO items (id, name) VALUES (?, ?)", seed_rows)
+    return cfg
+
+
+@asynccontextmanager
+async def enter_context(mode: Literal["sync", "async"], cm: Any) -> AsyncGenerator[Any, None]:
+    """Enter a sync or async context manager based strictly on ``mode``."""
+    if mode == "async":
+        async with cm as value:
+            yield value
+        return
+    with cm as value:
+        yield value
+
+
+class LazySyncStreamDriver(SQLiteSyncDriver):
+    """SQLiteSyncDriver subclass with lazy row stream tracking for stream lifecycle tests."""
+
+    def __init__(self, connection: Any, *, raise_on_close: bool = False) -> None:
+        super().__init__(connection)
+        self.yielded_count = 0
+        self.closed_count = 0
+        self.raise_on_close = raise_on_close
+
+    def select_stream(self, statement: Any, /, *parameters: Any, chunk_size: int = 1000, **kwargs: Any) -> Any:
+        _ = (statement, parameters, chunk_size, kwargs)
+        driver = self
+
+        class _LazyIter:
+            column_types = {"id": "INTEGER", "name": "TEXT"}
+
+            def __iter__(self) -> _LazyIter:
+                return self
+
+            def __next__(self) -> dict[str, Any]:
+                if driver.yielded_count >= 5:
+                    raise StopIteration
+                driver.yielded_count += 1
+                return {"id": driver.yielded_count, "name": f"s-{driver.yielded_count}"}
+
+            def close(self) -> None:
+                driver.closed_count += 1
+                if driver.raise_on_close:
+                    raise RuntimeError("close failure")
+
+        return _LazyIter()
+
+
+class LazyAsyncStreamDriver(SQLiteAsyncDriver):
+    """SQLiteAsyncDriver subclass with lazy async row stream tracking for stream lifecycle tests."""
+
+    def __init__(self, connection: Any, *, raise_on_close: bool = False) -> None:
+        super().__init__(connection)
+        self.yielded_count = 0
+        self.closed_count = 0
+        self.raise_on_close = raise_on_close
+
+    def select_stream(self, statement: Any, /, *parameters: Any, chunk_size: int = 1000, **kwargs: Any) -> Any:
+        _ = (statement, parameters, chunk_size, kwargs)
+        driver = self
+
+        class _AsyncLazyIter:
+            column_types = {"id": "INTEGER", "name": "TEXT"}
+
+            def __aiter__(self) -> _AsyncLazyIter:
+                return self
+
+            async def __anext__(self) -> dict[str, Any]:
+                if driver.yielded_count >= 5:
+                    raise StopAsyncIteration
+                driver.yielded_count += 1
+                return {"id": driver.yielded_count, "name": f"as-{driver.yielded_count}"}
+
+            async def aclose(self) -> None:
+                driver.closed_count += 1
+                if driver.raise_on_close:
+                    raise RuntimeError("async close failure")
+
+        return _AsyncLazyIter()

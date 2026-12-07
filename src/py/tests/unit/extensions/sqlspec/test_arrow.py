@@ -1,0 +1,257 @@
+"""Unit tests for Vertebra SQLSpec select_to_arrow dispatch and batch streaming."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
+import pyarrow as pa
+import pytest
+from sqlspec.core import SQL
+
+from tests.unit.extensions.sqlspec._doubles import (
+    RecordingAsyncCursor,
+    RecordingAsyncNativeDriver,
+    RecordingSyncCursor,
+    RecordingSyncNativeDriver,
+    SampleAsyncAdapter,
+    SampleSyncAdapter,
+)
+from vertebra.db.arrow import ArrowCursor
+from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteAsyncDriver, SQLiteSyncDriver
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+
+@pytest.mark.anyio
+async def test_sqlspec_select_to_arrow_batches_returns_list_and_releases_cursor() -> None:
+    """`return_format='batches'` returns a multi-pass `list` and releases raw `ArrowCursor` in `finally:`."""
+    release_events: list[str] = []
+
+    class _TrackingArrowCursor(ArrowCursor):
+        def release(self) -> bool:
+            release_events.append("released")
+            return super().release()
+
+    def _make_cursor() -> _TrackingArrowCursor:
+        tbl = pa.table({"id": [1, 2, 3, 4]})
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, tbl.schema) as writer:
+            writer.write_table(tbl)
+        return _TrackingArrowCursor(sink.getvalue().to_pybytes(), columns=("id",), row_count=4)
+
+    class _SyncArrowConn:
+        def select_to_arrow(self, sql: str, params: Any = None) -> _TrackingArrowCursor:
+            _ = (sql, params)
+            return _make_cursor()
+
+    class _AsyncArrowConn:
+        async def select_to_arrow(self, sql: str, params: Any = None) -> _TrackingArrowCursor:
+            _ = (sql, params)
+            return _make_cursor()
+
+    sync_driver = SQLiteSyncDriver(_SyncArrowConn())
+    sync_res = sync_driver.select_to_arrow("SELECT id FROM t", return_format="batches", batch_size=2)
+    assert isinstance(sync_res.data, list)
+    assert [b.num_rows for b in sync_res.data] == [2, 2]
+    assert sum(b.num_rows for b in sync_res.data) == 4
+    assert sync_res.rows_affected == 4
+    assert len(release_events) == 1
+
+    async_driver = SQLiteAsyncDriver(_AsyncArrowConn())
+    async_res = await async_driver.select_to_arrow("SELECT id FROM t", return_format="batches", batch_size=2)
+    assert isinstance(async_res.data, list)
+    assert [b.num_rows for b in async_res.data] == [2, 2]
+    assert sum(b.num_rows for b in async_res.data) == 4
+    assert async_res.rows_affected == 4
+    assert len(release_events) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("return_format", "batch_size"),
+    [
+        pytest.param("table", None, id="table"),
+        pytest.param("batch", 2, id="batch"),
+        pytest.param("batches", 2, id="batches"),
+        pytest.param("reader", 2, id="reader"),
+    ],
+)
+async def test_sqlspec_select_to_arrow_reports_table_rows_for_every_return_format(
+    return_format: Any,
+    batch_size: int | None,
+) -> None:
+    """`rows_affected` is the row count of the native Arrow table, not the batch count of the formatted payload."""
+
+    class _SyncTableConn:
+        def select_to_arrow(self, sql: str, params: Any = None) -> pa.Table:
+            _ = (sql, params)
+            return pa.table({"id": [1, 2, 3]})
+
+    class _AsyncTableConn:
+        async def select_to_arrow(self, sql: str, params: Any = None) -> pa.Table:
+            _ = (sql, params)
+            return pa.table({"id": [1, 2, 3]})
+
+    sync_res = SQLiteSyncDriver(_SyncTableConn()).select_to_arrow(
+        "SELECT id FROM t", return_format=return_format, batch_size=batch_size
+    )
+    async_res = await SQLiteAsyncDriver(_AsyncTableConn()).select_to_arrow(
+        "SELECT id FROM t", return_format=return_format, batch_size=batch_size
+    )
+
+    assert (sync_res.rows_affected, async_res.rows_affected) == (3, 3)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("batch_size", "expected_declared", "expected_undeclared"),
+    [
+        pytest.param(2, {"batch_size": 2}, {}, id="batch-size-set"),
+        pytest.param(None, {"batch_size": None}, {}, id="batch-size-unset"),
+    ],
+)
+async def test_sqlspec_select_to_arrow_forwards_batch_size_only_to_connections_declaring_it(
+    batch_size: int | None,
+    expected_declared: dict[str, Any],
+    expected_undeclared: dict[str, Any],
+) -> None:
+    """`batch_size` reaches a native Arrow entry point that names it and is withheld from one that only takes `**kwargs`."""
+    seen: dict[str, dict[str, Any]] = {}
+
+    class _SyncDeclaringConn:
+        def select_to_arrow(self, sql: str, params: Any = None, *, batch_size: int | None = None) -> pa.Table:
+            _ = (sql, params)
+            seen["sync-declared"] = {"batch_size": batch_size}
+            return pa.table({"id": [1, 2, 3]})
+
+    class _AsyncDeclaringConn:
+        async def select_to_arrow(self, sql: str, params: Any = None, *, batch_size: int | None = None) -> pa.Table:
+            _ = (sql, params)
+            seen["async-declared"] = {"batch_size": batch_size}
+            return pa.table({"id": [1, 2, 3]})
+
+    class _SyncKeywordConn:
+        def select_to_arrow(self, sql: str, params: Any = None, **options: Any) -> pa.Table:
+            _ = (sql, params)
+            seen["sync-undeclared"] = options
+            return pa.table({"id": [1, 2, 3]})
+
+    class _AsyncKeywordConn:
+        async def select_to_arrow(self, sql: str, params: Any = None, **options: Any) -> pa.Table:
+            _ = (sql, params)
+            seen["async-undeclared"] = options
+            return pa.table({"id": [1, 2, 3]})
+
+    for sync_conn in (_SyncDeclaringConn(), _SyncKeywordConn()):
+        SQLiteSyncDriver(sync_conn).select_to_arrow("SELECT id FROM t", batch_size=batch_size)
+    for async_conn in (_AsyncDeclaringConn(), _AsyncKeywordConn()):
+        await SQLiteAsyncDriver(async_conn).select_to_arrow("SELECT id FROM t", batch_size=batch_size)
+
+    assert seen == {
+        "sync-declared": expected_declared,
+        "async-declared": expected_declared,
+        "sync-undeclared": expected_undeclared,
+        "async-undeclared": expected_undeclared,
+    }
+
+
+@pytest.mark.anyio
+async def test_base_drivers_arrow_dispatch_branches_on_native_streaming() -> None:
+    """BaseSyncDriver and BaseAsyncDriver branch directly on native Arrow methods."""
+
+    class _NativeArrowSyncDriver(RecordingSyncNativeDriver):
+        def select_to_arrow(
+            self,
+            sql: str,
+            parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+            *,
+            threshold_rows: int = 0,
+            **kwargs: Any,
+        ) -> Any:
+            _ = (threshold_rows, kwargs)
+            self.calls.append(("select_to_arrow", sql, parameters))
+            return pa.table({"id": [1, 2]})
+
+        def stream_arrow_batches(
+            self,
+            sql: str,
+            parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+            *,
+            batch_size: int = 1024,
+            **kwargs: Any,
+        ) -> Iterator[Any]:
+            _ = kwargs
+            self.calls.append(("stream_arrow_batches", sql, (parameters, batch_size)))
+            return iter(pa.table({"id": [1, 2]}).to_batches(max_chunksize=batch_size))
+
+    class _NativeArrowAsyncDriver(RecordingAsyncNativeDriver):
+        async def select_to_arrow(
+            self,
+            sql: str,
+            parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+            *,
+            threshold_rows: int = 0,
+            **kwargs: Any,
+        ) -> Any:
+            _ = (threshold_rows, kwargs)
+            self.calls.append(("select_to_arrow", sql, parameters))
+            return pa.table({"id": [3, 4]})
+
+        def stream_arrow_batches(
+            self,
+            sql: str,
+            parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+            *,
+            batch_size: int = 1024,
+            **kwargs: Any,
+        ) -> AsyncIterator[Any]:
+            _ = kwargs
+            self.calls.append(("stream_arrow_batches", sql, (parameters, batch_size)))
+
+            async def _gen() -> AsyncIterator[Any]:
+                for batch in pa.table({"id": [3, 4]}).to_batches(max_chunksize=batch_size):
+                    yield batch
+
+            return _gen()
+
+    class _CursorOnlySyncConn:
+        def __init__(self) -> None:
+            self._backing = RecordingSyncNativeDriver(rows=[{"id": 10}], columns=["id"])
+            self.in_transaction = False
+
+        def cursor(self, *, lazy_begin: bool = False) -> RecordingSyncCursor:
+            return self._backing.cursor(lazy_begin=lazy_begin)
+
+    class _CursorOnlyAsyncConn:
+        def __init__(self) -> None:
+            self._backing = RecordingAsyncNativeDriver(rows=[{"id": 20}], columns=["id"])
+            self.in_transaction = False
+
+        def cursor(self, *, lazy_begin: bool = False) -> RecordingAsyncCursor:
+            return self._backing.cursor(lazy_begin=lazy_begin)
+
+    sync_native = _NativeArrowSyncDriver()
+    sync_adapter = SampleSyncAdapter(sync_native)
+    sync_arrow = sync_adapter.select_to_arrow("SELECT id FROM items")
+    assert sync_arrow.rows_affected == 2
+    assert sync_native.calls[0][0] == "select_to_arrow"
+    sync_stream = sync_adapter.dispatch_select_stream(SQL("SELECT id FROM items"), chunk_size=2)
+    assert sync_stream is not None
+
+    sync_fallback = SampleSyncAdapter(_CursorOnlySyncConn())
+    assert sync_fallback.dispatch_select_stream(SQL("SELECT id FROM items"), chunk_size=2) is None
+    assert sync_fallback.select_to_arrow("SELECT id FROM items").rows_affected == 1
+
+    async_native = _NativeArrowAsyncDriver()
+    async_adapter = SampleAsyncAdapter(async_native)
+    async_arrow = await async_adapter.select_to_arrow("SELECT id FROM items")
+    assert async_arrow.rows_affected == 2
+    assert async_native.calls[0][0] == "select_to_arrow"
+    async_stream = async_adapter.dispatch_select_stream(SQL("SELECT id FROM items"), chunk_size=2)
+    assert async_stream is not None
+
+    async_fallback = SampleAsyncAdapter(_CursorOnlyAsyncConn())
+    assert async_fallback.dispatch_select_stream(SQL("SELECT id FROM items"), chunk_size=2) is None
+    assert (await async_fallback.select_to_arrow("SELECT id FROM items")).rows_affected == 1

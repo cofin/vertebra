@@ -117,19 +117,19 @@ sources:
     resource: src/py/tests/unit/extensions/test_sqlalchemy_vtb_dialects_and_dbapi.py
     title: SQLAlchemy 2.1 +vtb dialects, types, Alembic, and PEP 249 DBAPI tests
   - id: src-sqlspec-stack-tests
-    resource: src/py/tests/unit/extensions/test_sqlspec_vtb_stacks.py
-    title: SQLSpec StatementStack execution and PostgreSQL/Oracle adapter stack tests
+    resource: src/py/tests/unit/extensions/sqlspec/test_stacks.py
+    title: SQLSpec StatementStack execution tests
   - id: src-broker-proxy-tests
     resource: src/py/tests/unit/extensions/test_sqlalchemy_and_sqlspec_broker_proxy.py
-    title: SyncBrokerPool, SQLSpec provider, and Proxy*Driver isolation and cancellation tests
+    title: SyncBrokerPool and AsyncBrokerPool isolation tests
   - id: src-ext-cache-adk-tests
     resource: src/py/tests/unit/extensions/test_extensions_cache_adk_and_events.py
-    title: Alchemy cache regions, SQLSpec ADK stores, CDC/Events backends, and reconcile tests
+    title: Alchemy cache regions unit tests
   - id: src-bigquery-stack-regressions
-    resource: src/py/tests/unit/extensions/test_sqlspec_bigquery.py
+    resource: src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery.py
     title: Actual BigQuery driver stack execution over loopback REST
   - id: src-spanner-stack-regressions
-    resource: src/py/tests/unit/extensions/test_sqlspec_spanner.py
+    resource: src/py/tests/unit/extensions/sqlspec/adapters/test_spanner.py
     title: Actual Spanner driver stack execution over external client ports
   - id: src-verify-postgres-wheel
     resource: tools/scripts/verify_postgres_wheel.py
@@ -308,11 +308,11 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-tests-unit-agent-mcp-skills-py]: `src/py/tests/unit/agent/test_mcp_skills_and_ui_extensions.py` — MCP notifications, resource subscriptions, skills, UI extensions, and WebMCP suite.
 [^src-agent-mcp-registry-py]: `src/py/vertebra/agent/mcp/registry.py` — Unified ToolRegistry implementation.
 [^src-sqlalchemy-dialect-tests]: `src/py/tests/unit/extensions/test_sqlalchemy_vtb_dialects_and_dbapi.py` — SQLAlchemy 2.1 +vtb dialects, types, Alembic, and PEP 249 DBAPI tests.
-[^src-sqlspec-stack-tests]: `src/py/tests/unit/extensions/test_sqlspec_vtb_stacks.py` — SQLSpec StatementStack execution and PostgreSQL/Oracle adapter stack tests.
-[^src-broker-proxy-tests]: `src/py/tests/unit/extensions/test_sqlalchemy_and_sqlspec_broker_proxy.py` — SyncBrokerPool, SQLSpec provider, and Proxy*Driver isolation and cancellation tests.
-[^src-ext-cache-adk-tests]: `src/py/tests/unit/extensions/test_extensions_cache_adk_and_events.py` — Alchemy cache regions, SQLSpec ADK stores, CDC/Events backends, and reconcile tests.
-[^src-bigquery-stack-regressions]: `src/py/tests/unit/extensions/test_sqlspec_bigquery.py` — Actual BigQuery driver stack execution over loopback REST.
-[^src-spanner-stack-regressions]: `src/py/tests/unit/extensions/test_sqlspec_spanner.py` — Actual Spanner driver stack execution over external client ports.
+[^src-sqlspec-stack-tests]: `src/py/tests/unit/extensions/sqlspec/test_stacks.py` — SQLSpec StatementStack execution tests.
+[^src-broker-proxy-tests]: `src/py/tests/unit/extensions/test_sqlalchemy_and_sqlspec_broker_proxy.py` — SyncBrokerPool and AsyncBrokerPool isolation tests.
+[^src-ext-cache-adk-tests]: `src/py/tests/unit/extensions/test_extensions_cache_adk_and_events.py` — Alchemy cache regions unit tests.
+[^src-bigquery-stack-regressions]: `src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery.py` — Actual BigQuery driver stack execution over loopback REST.
+[^src-spanner-stack-regressions]: `src/py/tests/unit/extensions/sqlspec/adapters/test_spanner.py` — Actual Spanner driver stack execution over external client ports.
 [^src-verify-postgres-wheel]: `tools/scripts/verify_postgres_wheel.py` — Standalone vertebra-postgres wheel, sdist, and 14-class isolation verifier.
 [^src-pg-dataplane-tests]: `src/py/tests/unit/db/test_rls.py` — PostgreSQL and Oracle RLS tenant predicate and session GUC unit tests.
 [^src-db-cdc-tests]: `src/py/tests/unit/db/test_cdc.py` — ChangeFeed CDC spill bridge and logical emit unit tests.
