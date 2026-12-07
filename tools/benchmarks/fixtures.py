@@ -271,8 +271,10 @@ def build_storage_config(
 ) -> dict[str, Any]:
     """Return normalized storage config kwargs for a cloud emulator or local backend.
 
-    Matches the constructor fields used in ``src/py/tests/integration/storage/conftest.py``
-    without importing ``vertebra._storage`` at module import time.
+    Populates the provider config constructor fields (``bucket``/``container``,
+    ``endpoint``, credentials, and emulator/HTTP flags for cloud backends, or
+    ``root``/``namespace`` for local/memory backends) without importing
+    ``vertebra._storage`` at module import time.
 
     Args:
         backend: Storage backend identifier (``rustfs``, ``floci_aws``, ``floci_s3``,
