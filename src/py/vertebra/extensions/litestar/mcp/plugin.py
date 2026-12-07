@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from importlib.metadata import version
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from vertebra.agent.mcp.models import MCPConfig as VertebraMCPConfig
 from vertebra.agent.mcp.routes import build_well_known_mcp_document
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
     from litestar import Request
     from litestar_mcp import LitestarMCP, MCPConfig
+    from litestar_mcp.mcp.tasks import MCPTaskExecutor
 
 __all__ = ["create_mcp_plugin"]
 
@@ -27,6 +28,7 @@ def create_mcp_plugin(
     *,
     name: str = "Vertebra MCP API",
     enable_tasks: bool = True,
+    task_executor: MCPTaskExecutor | Literal["in_process"] | bool | None = None,
     registry: Any | None = None,
     expose_well_known: bool = True,
     well_known_path: str = "/.well-known/mcp.json",
@@ -43,17 +45,21 @@ def create_mcp_plugin(
     installed = re.match(r"(\d+)\.(\d+)\.(\d+)(?:[.+]|$)", version("litestar-mcp"))
     if (
         installed is None
-        or tuple(map(int, installed.groups())) < (0, 20, 2)
+        or tuple(map(int, installed.groups())) < (0, 22, 0)
         or not {
             "2026-07-28",
             "2025-11-25",
         }.issubset(supported)
     ):
-        raise MissingDependencyError("litestar-mcp", install_package="litestar-mcp>=0.21.0")
+        raise MissingDependencyError("litestar-mcp", install_package="litestar-mcp>=0.22.0")
     resolved = (
         config
         if config is not None
-        else module.MCPConfig(name=name, tasks=create_shm_mcp_task_config() if enable_tasks else False, **kwargs)
+        else module.MCPConfig(
+            name=name,
+            tasks=create_shm_mcp_task_config(executor=task_executor) if enable_tasks else False,
+            **kwargs,
+        )
     )
     plugin = cast("LitestarMCP", module.LitestarMCP(resolved))
     bind_skill_sources(plugin)

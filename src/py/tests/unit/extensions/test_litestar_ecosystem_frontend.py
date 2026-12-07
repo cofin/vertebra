@@ -174,3 +174,23 @@ def test_vite_static_before_request_hook_enforces_prefix_boundary() -> None:
     req_meta = SimpleNamespace(path="/static/manifest.json", url=SimpleNamespace(path="/static/manifest.json"))
     blocked = hook(req_meta)
     assert blocked is not None and blocked.status_code == 404
+
+
+def test_create_vite_plugin_preserves_tauri_config() -> None:
+    """Verify create_vite_plugin forwards TauriConfig cleanly on litestar-vite 0.35.0."""
+    from pathlib import Path
+
+    from litestar_vite import TauriConfig, VitePlugin
+
+    tauri_cfg = TauriConfig(
+        conf_path=Path("desktop/tauri.conf.json"),
+        frontend_dist=Path("desktop-dist"),
+        public_dir=Path("desktop-public"),
+    )
+    plugin = create_vite_plugin(tauri=tauri_cfg)
+    assert isinstance(plugin, VitePlugin)
+    assert plugin.config.tauri == tauri_cfg
+    assert plugin.config.tauri is not None
+    assert plugin.config.tauri.conf_path == Path("desktop/tauri.conf.json")
+    assert plugin.config.tauri.frontend_dist == Path("desktop-dist")
+    assert plugin.config.tauri.public_dir == Path("desktop-public")
