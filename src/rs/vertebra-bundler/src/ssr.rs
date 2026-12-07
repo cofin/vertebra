@@ -8,7 +8,8 @@ use crate::errors::{BundlerError, Result};
 use pyo3::prelude::*;
 use rquickjs::function::Rest;
 use rquickjs::{
-    CatchResultExt, Context, Function, Module, Object, Runtime, String as JsString, Value,
+    CatchResultExt, CaughtError, Context, Function, Module, Object, Runtime, String as JsString,
+    Value,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -367,10 +368,35 @@ impl SSRPool {
                 .catch(&ctx)
                 .map_err(|e| BundlerError::Ssr(format!("JSON.parse failed: {e}")))?;
 
-            let result: Object = render_fn
+            let raw_result: Value<'_> = render_fn
                 .call((component, parsed_props))
                 .catch(&ctx)
                 .map_err(|e| BundlerError::Ssr(format!("__ssr_render failed: {e}")))?;
+
+            let resolved_val: Value<'_> = if raw_result.is_promise() {
+                let promise = raw_result.into_promise().ok_or_else(|| {
+                    BundlerError::Ssr("SSR render returned an invalid Promise".to_string())
+                })?;
+                match promise.finish::<Value<'_>>().catch(&ctx) {
+                    Ok(resolved) => resolved,
+                    Err(CaughtError::Error(rquickjs::Error::WouldBlock)) => {
+                        return Err(BundlerError::Ssr(
+                            "SSR render returned an unsettled Promise".to_string(),
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(BundlerError::Ssr(format!("__ssr_render failed: {err}")));
+                    }
+                }
+            } else {
+                raw_result
+            };
+
+            let result: Object = resolved_val.into_object().ok_or_else(|| {
+                BundlerError::Ssr(
+                    "__ssr_render must return an object with { head, body }".to_string(),
+                )
+            })?;
 
             let head_val: Value = result
                 .get("head")
@@ -398,12 +424,16 @@ impl SSRPool {
         });
 
         eng.runtime.set_interrupt_handler(None);
+        let has_pending_jobs = eng.runtime.is_job_pending();
+
+        if render_outcome.is_err() || has_pending_jobs {
+            *slot_guard = None;
+        }
 
         let render_result = match render_outcome {
             Ok(res) => res,
             Err(err) => {
                 if Instant::now() >= deadline {
-                    *slot_guard = None;
                     return Err(BundlerError::Ssr(format!(
                         "SSR render timed out after {}ms (slot rebuilt): {err}",
                         self.render_timeout.as_millis()
@@ -689,5 +719,162 @@ mod tests {
             "Cache length {} exceeded bound of 256",
             pool.cache_len()
         );
+    }
+
+    #[test]
+    fn test_ssr_unsettled_promise_resets_slot_and_recovers() {
+        const UNSETTLED_BUNDLE: &str = r#"
+            globalThis.__ssr_render = function(component, props) {
+                if (component === "Hang") {
+                    return new Promise(() => {});
+                }
+                return {
+                    head: ["<title>" + component + "</title>"],
+                    body: "<div>" + (props.msg || "ok") + "</div>"
+                };
+            };
+        "#;
+        let bundle = create_bundle_file(UNSETTLED_BUNDLE);
+        let pool = SSRPool::new(bundle.path().to_str().unwrap(), 1).unwrap();
+
+        let err = pool
+            .render("Hang", "{}")
+            .expect_err("Expected unsettled Promise to fail");
+        match &err {
+            BundlerError::Ssr(msg) => assert!(
+                msg.to_ascii_lowercase().contains("unsettled promise"),
+                "Expected unsettled promise error, got: {msg}"
+            ),
+            other => panic!("Expected BundlerError::Ssr, got: {other:?}"),
+        }
+        assert!(
+            pool.slots[0].engine.lock().unwrap().is_none(),
+            "Slot engine should be reset to None after unsettled Promise"
+        );
+        assert_eq!(pool.cache_len(), 0);
+
+        let recovered = pool
+            .render("Home", r#"{"msg":"recovered"}"#)
+            .expect("Subsequent render should rebuild slot and succeed");
+        assert_eq!(recovered.head, vec!["<title>Home</title>"]);
+        assert_eq!(recovered.body, "<div>recovered</div>");
+        assert!(pool.slots[0].engine.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn test_ssr_runtime_exception_resets_dirty_global_state() {
+        const POISON_BUNDLE: &str = r#"
+            globalThis.__ssr_render = function(component, props) {
+                if (component === "Poison") {
+                    globalThis.__poisoned = true;
+                    throw new Error("boom after mutating global");
+                }
+                return {
+                    head: [],
+                    body: "poisoned=" + (typeof globalThis.__poisoned)
+                };
+            };
+        "#;
+        let bundle = create_bundle_file(POISON_BUNDLE);
+        let pool = SSRPool::new(bundle.path().to_str().unwrap(), 1).unwrap();
+
+        let err = pool
+            .render("Poison", "{}")
+            .expect_err("Expected runtime exception to fail");
+        assert!(
+            matches!(err, BundlerError::Ssr(_)),
+            "Expected BundlerError::Ssr, got: {err:?}"
+        );
+        assert!(
+            pool.slots[0].engine.lock().unwrap().is_none(),
+            "Slot engine should be reset to None after runtime exception"
+        );
+        assert_eq!(pool.cache_len(), 0);
+
+        let clean = pool
+            .render("Clean", "{}")
+            .expect("Subsequent render should rebuild a clean slot");
+        assert_eq!(clean.body, "poisoned=undefined");
+    }
+
+    #[test]
+    fn test_ssr_resolved_and_rejected_promises() {
+        const ASYNC_BUNDLE: &str = r#"
+            globalThis.__ssr_render = async function(component, props) {
+                await Promise.resolve();
+                if (component === "Reject") {
+                    globalThis.__leaked = true;
+                    throw new Error("async failure");
+                }
+                return {
+                    head: [],
+                    body: "ok:" + (typeof globalThis.__leaked)
+                };
+            };
+        "#;
+        let bundle = create_bundle_file(ASYNC_BUNDLE);
+        let pool = SSRPool::new(bundle.path().to_str().unwrap(), 1).unwrap();
+
+        let ok = pool
+            .render("Resolve", "{}")
+            .expect("Resolved async render should succeed");
+        assert!(ok.head.is_empty());
+        assert_eq!(ok.body, "ok:undefined");
+        assert!(pool.slots[0].engine.lock().unwrap().is_some());
+
+        let err = pool
+            .render("Reject", "{}")
+            .expect_err("Rejected promise should fail");
+        match &err {
+            BundlerError::Ssr(msg) => assert!(
+                msg.contains("async failure"),
+                "Expected rejected promise message, got: {msg}"
+            ),
+            other => panic!("Expected BundlerError::Ssr, got: {other:?}"),
+        }
+        assert!(
+            pool.slots[0].engine.lock().unwrap().is_none(),
+            "Slot engine should be reset to None after rejected Promise"
+        );
+
+        let recovered = pool
+            .render("AfterReject", "{}")
+            .expect("Render after rejected promise should rebuild slot and succeed");
+        assert!(recovered.head.is_empty());
+        assert_eq!(recovered.body, "ok:undefined");
+    }
+
+    #[test]
+    fn test_ssr_dangling_pending_jobs_resets_slot() {
+        const ORPHAN_JOB_BUNDLE: &str = r#"
+            globalThis.__ssr_render = function(component, props) {
+                if (component === "Orphan") {
+                    Promise.resolve().then(() => {
+                        globalThis.__orphanRan = true;
+                    });
+                    return { head: [], body: "sync-with-orphan" };
+                }
+                return {
+                    head: [],
+                    body: "orphan=" + (typeof globalThis.__orphanRan)
+                };
+            };
+        "#;
+        let bundle = create_bundle_file(ORPHAN_JOB_BUNDLE);
+        let pool = SSRPool::new(bundle.path().to_str().unwrap(), 1).unwrap();
+
+        let res = pool
+            .render("Orphan", "{}")
+            .expect("Sync render with orphan microtask should still return its result");
+        assert_eq!(res.body, "sync-with-orphan");
+        assert!(
+            pool.slots[0].engine.lock().unwrap().is_none(),
+            "Slot engine should be reset when pending jobs remain after render"
+        );
+
+        let next = pool
+            .render("Clean", "{}")
+            .expect("Next render should rebuild a clean slot");
+        assert_eq!(next.body, "orphan=undefined");
     }
 }
