@@ -54,3 +54,6 @@ hyper-util = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 pyo3 = { workspace = true, features = ["auto-initialize"] }
+
+[lints]
+workspace = true

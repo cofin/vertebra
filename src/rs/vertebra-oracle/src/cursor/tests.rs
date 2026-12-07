@@ -783,7 +783,7 @@ fn cursor_out_binds_matrix_named_positional_returning_hints_and_case_insensitive
         assert!(matches!(
             build_execute_command(
                 "SELECT 1 FROM dual".to_owned(),
-                bind_args.clone(),
+                bind_args,
                 out_spec.clone(),
                 select_facts,
                 opts,

@@ -258,7 +258,6 @@ pub(crate) struct BuiltReply {
 }
 
 /// Coerce a worker reply into Python objects and populate any out-bind variables in place.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_reply(
     py: Python<'_>,
     reply: WorkerReply,
@@ -463,7 +462,6 @@ pub(crate) fn spawn_single_call(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn store_built_reply(state: &mut CursorState, built: BuiltReply) {
     state.store(
         built.description,
@@ -476,7 +474,6 @@ pub(super) fn store_built_reply(state: &mut CursorState, built: BuiltReply) {
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn store_reply(
     py: Python<'_>,
     state: &mut CursorState,

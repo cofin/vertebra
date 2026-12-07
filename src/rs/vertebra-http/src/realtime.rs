@@ -1235,7 +1235,7 @@ mod tests {
         let headers = offer_headers(&[&format!("{LIVE_STATE}, {ticket_item}")]);
         assert_eq!(parse_offer(&headers, &[]), (TicketOffer::One(TICKET), None));
         assert_eq!(
-            parse_offer(&headers, &[ticket_item.clone(), LIVE_STATE.to_owned()]),
+            parse_offer(&headers, &[ticket_item, LIVE_STATE.to_owned()]),
             (TicketOffer::One(TICKET), Some(LIVE_STATE))
         );
 

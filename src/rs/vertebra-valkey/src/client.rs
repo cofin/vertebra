@@ -187,7 +187,6 @@ pub struct SyncValkeyClient {
 }
 
 #[pymethods]
-#[allow(clippy::too_many_arguments)]
 impl SyncValkeyClient {
     #[new]
     #[pyo3(signature = (config = None))]
@@ -918,7 +917,6 @@ pub struct AsyncValkeyClient {
 }
 
 #[pymethods]
-#[allow(clippy::too_many_arguments)]
 impl AsyncValkeyClient {
     #[new]
     #[pyo3(signature = (config = None))]
@@ -1767,7 +1765,6 @@ macro_rules! define_valkey_pipeline {
         }
 
         #[pymethods]
-        #[allow(clippy::too_many_arguments)]
         impl $name {
     #[getter]
     pub fn transaction(&self) -> bool {

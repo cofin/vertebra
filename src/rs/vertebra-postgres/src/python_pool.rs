@@ -50,7 +50,6 @@ fn validate_non_negative_usize(value: i64, field_name: &str) -> Result<usize, Po
         .map_err(|_| PostgresError::Config(format!("{field_name} overflowed usize: {value}")))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_validated_pool_config_and_options(
     py: Python<'_>,
     user: String,
@@ -238,7 +237,6 @@ impl SyncPostgresPool {
         reset_timeout = 10.0,
         close_timeout = 30.0
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         py: Python<'_>,
         user: String,
@@ -493,7 +491,6 @@ impl SyncPostgresPool {
         reset_timeout = 10.0,
         close_timeout = 30.0
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn validate_configuration(
         &self,
         py: Python<'_>,
@@ -660,7 +657,6 @@ impl AsyncPostgresPool {
         reset_timeout = 10.0,
         close_timeout = 30.0
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         py: Python<'_>,
         user: String,
@@ -926,7 +922,6 @@ impl AsyncPostgresPool {
         reset_timeout = 10.0,
         close_timeout = 30.0
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn validate_configuration(
         &self,
         py: Python<'_>,

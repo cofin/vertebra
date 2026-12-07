@@ -1456,6 +1456,10 @@ fn resp_to_py_set_unhashable_fallback_preserves_all_elements() {
         provider.ensure_token_sync(py, false).unwrap();
         let src = GcpAuthSource::PythonCallable(provider);
         py.detach(move || {
+            #[allow(
+                clippy::redundant_clone,
+                reason = "test explicitly verifies GcpAuthSource::clone succeeds while detached from the GIL"
+            )]
             let cloned = src.clone();
             if let GcpAuthSource::PythonCallable(ref p) = cloned {
                 let (tok, gen_id) = p.resolve_cached(None).unwrap();

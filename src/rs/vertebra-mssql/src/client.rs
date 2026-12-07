@@ -371,7 +371,7 @@ impl MssqlClient {
     }
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "compile-time Send + Sync assertion")]
 const fn _assert_client_send_sync() {
     const fn check<T: Send + Sync>() {}
     check::<MssqlClient>();

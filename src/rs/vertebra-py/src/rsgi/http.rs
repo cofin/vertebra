@@ -1093,7 +1093,6 @@ impl RsgiBatchLoopCallback {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn drive_rsgi_targets_inline(
     py: Python<'_>,
     app: &Bound<'_, PyAny>,
@@ -1253,7 +1252,6 @@ fn drive_rsgi_targets_inline(
 
 /// Drive a batch of RSGI v1.6 HTTP requests using C-API `PyIter_Send` single-step execution.
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
 #[pyo3(
     name = "drive_rsgi_batch",
     signature = (

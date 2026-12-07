@@ -355,11 +355,11 @@ impl PostgresConfig {
 
         if let Some(ref inst) = raw.cloud_sql_instance {
             validate_non_empty_no_nul("cloud_sql_instance", inst)?;
-            CloudSqlInstanceUri::parse(inst).map_err(|e| PostgresError::Config(e.to_string()))?;
+            CloudSqlInstanceUri::parse(inst).map_err(PostgresError::Config)?;
         }
         if let Some(ref uri) = raw.alloydb_instance_uri {
             validate_non_empty_no_nul("alloydb_instance_uri", uri)?;
-            AlloyDbClusterUri::parse(uri).map_err(|e| PostgresError::Config(e.to_string()))?;
+            AlloyDbClusterUri::parse(uri).map_err(PostgresError::Config)?;
         }
 
         let endpoint_count = u8::from(raw.unix_socket.is_some())

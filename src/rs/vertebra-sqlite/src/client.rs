@@ -51,7 +51,6 @@ fn extract_sqlite_arrow_input(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn parse_config(
     path: &str,
     wal_mode: bool,
@@ -250,7 +249,6 @@ impl SyncSQLiteClient {
 #[pymethods]
 impl SyncSQLiteClient {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         path = ":memory:",
         *,
@@ -572,7 +570,6 @@ impl AsyncSQLiteClient {
 #[pymethods]
 impl AsyncSQLiteClient {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         path = ":memory:",
         *,

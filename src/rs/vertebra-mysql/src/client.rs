@@ -1505,7 +1505,6 @@ macro_rules! impl_mysql_client_pymethods {
                 credentials_json = None,
                 target_service_account = None,
             ))]
-            #[allow(clippy::too_many_arguments)]
             pub fn new(
                 dsn: &str,
                 host: Option<String>,

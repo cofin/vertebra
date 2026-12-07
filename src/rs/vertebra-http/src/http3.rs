@@ -658,7 +658,6 @@ where
 }
 
 #[cfg(feature = "http3")]
-#[allow(clippy::too_many_arguments)]
 async fn handle_webtransport_connect<W>(
     req: Request<()>,
     mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,

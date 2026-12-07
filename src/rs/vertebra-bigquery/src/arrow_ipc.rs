@@ -52,7 +52,10 @@ pub fn strip_vtbarrow_frame(stream: Bytes) -> Result<Bytes, BigQueryError> {
 const BIGQUERY_SHM_PREFIX: &str = "/vtb-bq";
 const BIGQUERY_SHM_SEP: char = '-';
 
-#[allow(deprecated)]
+#[allow(
+    deprecated,
+    reason = "google-cloud-bigquery ArrowRecordBatch::set_row_count is deprecated upstream while still required by the wire schema"
+)]
 pub(crate) fn build_arrow_record_batch(req: &ArrowAppendRequest) -> bq_model::ArrowRecordBatch {
     bq_model::ArrowRecordBatch::new()
         .set_serialized_record_batch(req.record_batch.clone())

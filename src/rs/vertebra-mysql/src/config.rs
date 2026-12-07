@@ -109,7 +109,6 @@ impl std::fmt::Display for MySQLConnectConfig {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 impl MySQLConnectConfig {
     pub fn from_dsn_and_kwargs(
         dsn: &str,
@@ -818,7 +817,6 @@ fn percent_decode_str(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_query_param(
     key: &str,
     value: &str,

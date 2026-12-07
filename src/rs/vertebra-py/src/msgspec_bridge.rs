@@ -322,7 +322,10 @@ pub fn decode_msgspec_from_slice<'py>(
 }
 
 /// Decode a PEP 3118 buffer owner (`Request` or `WsgiInput`) directly via `msgspec` using `PyObject_Vectorcall`.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "callers pass a borrowed PyObject* while holding Python<'py> GIL proof"
+)]
 pub fn decode_msgspec_from_buffer<'py>(
     py: Python<'py>,
     buffer_owner_ptr: *mut ffi::PyObject,

@@ -40,7 +40,6 @@ fn validate_set_options(ex: Option<i64>, px: Option<i64>, nx: bool, xx: bool) ->
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_engine_from_args(
     py: Python<'_>,
     url: &str,
@@ -245,7 +244,6 @@ pub struct SyncRedisClient {
 }
 
 #[pymethods]
-#[allow(clippy::too_many_arguments)]
 impl SyncRedisClient {
     #[new]
     #[pyo3(signature = (
@@ -268,7 +266,6 @@ impl SyncRedisClient {
         max_connections = 32,
         tls_profile = "compatible"
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         py: Python<'_>,
         url: &str,
@@ -751,7 +748,6 @@ pub struct AsyncRedisClient {
 }
 
 #[pymethods]
-#[allow(clippy::too_many_arguments)]
 impl AsyncRedisClient {
     #[new]
     #[pyo3(signature = (
@@ -774,7 +770,6 @@ impl AsyncRedisClient {
         max_connections = 32,
         tls_profile = "compatible"
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         py: Python<'_>,
         url: &str,

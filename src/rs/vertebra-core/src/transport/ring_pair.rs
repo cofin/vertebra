@@ -1023,7 +1023,6 @@ impl RingPair {
     /// All passed file descriptors must be valid, open shared-memory or eventfd
     /// descriptors initialized with layouts matching `config`.
     #[cfg(unix)]
-    #[allow(clippy::too_many_arguments)]
     pub unsafe fn from_inherited(
         config: RingPairConfig,
         req_ring_fd: RawFd,
@@ -1373,7 +1372,10 @@ pub struct RingPairFds {
 #[cfg(unix)]
 impl RingPairFds {
     pub fn to_env_vars(&self, worker_id: usize) -> Vec<(String, String)> {
-        #[allow(unused_mut)]
+        #[allow(
+            unused_mut,
+            reason = "mutated only on non-Linux Unix targets to append pipe notify write FDs"
+        )]
         let mut vars = vec![
             ("VERTEBRA_TRANSPORT_MODE".into(), "shm".into()),
             ("VERTEBRA_WORKER_ID".into(), worker_id.to_string()),
@@ -1438,7 +1440,10 @@ impl RingPairFds {
     }
 
     pub fn all_fds(&self) -> Vec<RawFd> {
-        #[allow(unused_mut)]
+        #[allow(
+            unused_mut,
+            reason = "mutated only on non-Linux Unix targets to append pipe notify write FDs"
+        )]
         let mut fds = vec![
             self.req_ring_fd,
             self.resp_small_fd,
@@ -1644,7 +1649,7 @@ mod tests {
                     .collect();
 
                 let flags = flags & !(crate::protocol::flags::COMPRESSED | crate::protocol::flags::SHM_OVERFLOW);
-                let snap = BatchSnapshot::new_with_flags(slab_data.clone(), nodes.clone(), flags);
+                let snap = BatchSnapshot::new_with_flags(slab_data, nodes, flags);
                 let mut buf = vec![0u8; snap.serialized_size()];
                 let written = snap.serialize_into(&mut buf);
                 prop_assert_eq!(written, snap.serialized_size());
@@ -1665,7 +1670,7 @@ mod tests {
     #[test]
     fn ring_pair_from_inherited_round_trips() {
         let config = RingPairConfig::default();
-        let pair = RingPair::create(config.clone()).expect("create");
+        let pair = RingPair::create(config).expect("create");
 
         // Get FDs for inheritance
         let req_fd = pair.request_ring_handle().expect("request ring handle");

@@ -241,7 +241,10 @@ impl MappedRing {
         unsafe { &*(self.ptr.as_ptr().add(off).cast::<RingSlotMeta>()) }
     }
 
-    #[allow(clippy::mut_from_ref)]
+    #[allow(
+        clippy::mut_from_ref,
+        reason = "shared-memory slot mutation is externally synchronized by ring_lock"
+    )]
     fn ring_meta_mut(&self, idx: usize) -> &mut RingSlotMeta {
         let off = self.layout.ring_meta_off + idx * core::mem::size_of::<RingSlotMeta>();
         // SAFETY: Caller holds `ring_lock`, ensuring exclusive mutable access to ring slot metadata.
@@ -254,7 +257,10 @@ impl MappedRing {
         unsafe { core::slice::from_raw_parts(self.ptr.as_ptr().add(off), self.layout.slot_bytes) }
     }
 
-    #[allow(clippy::mut_from_ref)]
+    #[allow(
+        clippy::mut_from_ref,
+        reason = "shared-memory slot payload mutation is externally synchronized by ring_lock"
+    )]
     fn ring_payload_mut(&self, idx: usize) -> &mut [u8] {
         let off = self.layout.ring_payload_off + idx * self.layout.aligned_slot_bytes;
         // SAFETY: `idx < self.layout.capacity`, and caller holds `ring_lock`.
@@ -269,7 +275,10 @@ impl MappedRing {
         unsafe { &*(self.ptr.as_ptr().add(off).cast::<RecordSlotMeta>()) }
     }
 
-    #[allow(clippy::mut_from_ref)]
+    #[allow(
+        clippy::mut_from_ref,
+        reason = "shared-memory record metadata mutation is externally synchronized by record_lock"
+    )]
     fn record_meta_mut(&self, idx: usize) -> &mut RecordSlotMeta {
         let off = self.layout.record_meta_off + idx * core::mem::size_of::<RecordSlotMeta>();
         // SAFETY: Caller holds `record_lock`, ensuring exclusive mutable access to record slot metadata.
@@ -282,7 +291,10 @@ impl MappedRing {
         unsafe { core::slice::from_raw_parts(self.ptr.as_ptr().add(off), self.layout.slot_bytes) }
     }
 
-    #[allow(clippy::mut_from_ref)]
+    #[allow(
+        clippy::mut_from_ref,
+        reason = "shared-memory record payload mutation is externally synchronized by record_lock"
+    )]
     fn record_payload_mut(&self, idx: usize) -> &mut [u8] {
         let off = self.layout.record_payload_off + idx * self.layout.aligned_slot_bytes;
         // SAFETY: `idx < self.layout.capacity`, and caller holds `record_lock`.

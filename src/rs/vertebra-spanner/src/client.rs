@@ -926,7 +926,6 @@ impl SpannerClient {
 
     /// Stream Arrow record batches directly from an [`ArrowFfiInput`] into chunked write-only
     /// Cloud Spanner mutation commits without Python dict or JSON intermediates.
-    #[allow(clippy::too_many_arguments)]
     pub async fn load_from_arrow(
         &self,
         table: &str,

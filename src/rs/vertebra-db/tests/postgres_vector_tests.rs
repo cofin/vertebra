@@ -4,7 +4,10 @@ use vertebra_db::postgres::{
 };
 
 #[test]
-#[allow(clippy::excessive_precision)]
+#[allow(
+    clippy::excessive_precision,
+    reason = "exact IEEE-754 f32 literals exercise half-float ties-to-even rounding"
+)]
 fn test_halfvec_ties_to_even_signed_zero_subnormal_and_max_finite() {
     let inputs = [
         1.00048828125_f32,

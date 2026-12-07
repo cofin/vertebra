@@ -645,5 +645,5 @@ impl Connection for MssqlSession {
     }
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "compile-time Future + Send assertion")]
 fn _assert_session_future_send<F: Future + Send>(_: F) {}

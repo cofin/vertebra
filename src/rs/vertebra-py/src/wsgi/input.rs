@@ -208,7 +208,6 @@ impl WsgiInput {
         crate::msgspec_bridge::decode_grpc_frames_from_slice(py, remaining, target_type, format)
     }
 
-    #[allow(unsafe_op_in_unsafe_fn)]
     // SAFETY: Invoked by CPython's buffer protocol with the GIL attached (`slf` is a live
     // `WsgiInput` and `view` is a valid non-null `Py_buffer*`). `PyBuffer_FillInfo` rejects
     // `PyBUF_WRITABLE` (`readonly = 1`, returning `-1`) and sets `(*view).obj` to an incremented
@@ -230,21 +229,23 @@ impl WsgiInput {
         };
         let len = slice.len() as ffi::Py_ssize_t;
         drop(borrow);
-        let ret = ffi::PyBuffer_FillInfo(
-            view,
-            slf.as_ptr(),
-            ptr as *mut std::os::raw::c_void,
-            len,
-            1,
-            flags,
-        );
+        // SAFETY: Caller guarantees `view` is a valid non-null `Py_buffer*` and `slf` is attached to `py`.
+        let ret = unsafe {
+            ffi::PyBuffer_FillInfo(
+                view,
+                slf.as_ptr(),
+                ptr as *mut std::os::raw::c_void,
+                len,
+                1,
+                flags,
+            )
+        };
         if ret == -1 {
             return Err(PyErr::fetch(py));
         }
         Ok(())
     }
 
-    #[allow(unsafe_op_in_unsafe_fn)]
     // SAFETY: Paired PEP 3118 release hook invoked by CPython on `PyBuffer_Release`; `WsgiInput`
     // holds no per-view heap allocation and `(*view).obj` drop decrefs the pinned exporter.
     unsafe fn __releasebuffer__(&self, _view: *mut ffi::Py_buffer) {}

@@ -27,6 +27,16 @@ authors = ["Vertebra Contributors"]
 license = "MIT"
 repository = "https://github.com/cofin/vertebra"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+allow_attributes_without_reason = "warn"
+redundant_clone = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
 [workspace.dependencies]
 arrow-array = { version = "=60.1.0", default-features = false }
 arrow-buffer = { version = "=60.2.0", default-features = false }

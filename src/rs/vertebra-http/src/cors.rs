@@ -282,7 +282,7 @@ mod tests {
         assert!(!cfg.is_origin_allowed("https://app.example"));
         assert_eq!(cfg.resolve_allow_origin("https://app.example"), None);
 
-        let compiled = cfg.clone().compile();
+        let compiled = cfg.compile();
         assert!(!compiled.is_origin_allowed("https://app.example"));
         let (status, preflight_hdrs) =
             compiled.evaluate_preflight("https://app.example", Some("GET"), None);

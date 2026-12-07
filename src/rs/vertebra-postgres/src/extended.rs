@@ -74,7 +74,6 @@ impl PreparedDescription {
 }
 
 /// Encode a PostgreSQL Protocol 3.0 `Bind` (`'B'`) frontend message into `out`.
-#[allow(clippy::too_many_arguments)]
 pub fn encode_bind(
     portal: &str,
     statement: &str,

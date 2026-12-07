@@ -96,7 +96,6 @@ fn submit_embedded_op(bridge: &BatchBridge, control: &[u8], data: &[u8]) -> PyRe
 /// An empty `id` with `assign_id` set makes the hub use the entry's sequence as its id.
 #[pyfunction]
 #[pyo3(signature = (topic, id, event, data, *, terminal=false, pause=false, seq=0, assign_id=false))]
-#[allow(clippy::too_many_arguments)]
 pub fn sse_publish(
     py: Python<'_>,
     topic: &str,
@@ -269,7 +268,6 @@ impl TopicSubscription {
         evict_on_detach=false,
         end_on_pause=false,
     ))]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         topic: &str,

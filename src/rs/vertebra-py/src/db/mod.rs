@@ -103,7 +103,10 @@ mod tests {
             let cursor = ok.expect("from capsule after rejected overflow");
             assert_eq!(cursor.shm_name, norm_name);
             assert_eq!(cursor.row_count, 5);
-            let dup_name = Some(norm_name.clone());
+            #[cfg(target_os = "linux")]
+            let expected_shm_path = (!norm_name.starts_with("/tmp/"))
+                .then(|| std::path::PathBuf::from(format!("/dev/shm{norm_name}")));
+            let dup_name = Some(norm_name);
             let dup = ArrowCursor::_from_shm_capsule(py, dup_name, byte_len, 5, &capsule);
             assert!(dup.is_err());
 
@@ -122,9 +125,8 @@ mod tests {
 
             assert!(py_cursor.borrow().release(py));
             #[cfg(target_os = "linux")]
-            if !norm_name.starts_with("/tmp/") {
-                let shm_path = format!("/dev/shm{norm_name}");
-                assert!(!std::path::Path::new(&shm_path).exists());
+            if let Some(shm_path) = expected_shm_path {
+                assert!(!shm_path.exists());
             }
 
             let still_readable: Vec<u8> = py
@@ -1226,13 +1228,14 @@ mod tests {
             let cap_name = format!("vtb-py-cap-drop-{pid}");
             let (norm_cap, byte_len, shm_cap) =
                 ArrowCursor::_allocate_shm_capsule(py, &cap_name, &ipc_buf).unwrap();
+            #[cfg(target_os = "linux")]
+            let expected_cap_path = std::path::PathBuf::from(format!("/dev/shm{norm_cap}"));
             let cap_cursor =
-                ArrowCursor::_from_shm_capsule(py, Some(norm_cap.clone()), byte_len, 3, &shm_cap)
-                    .unwrap();
+                ArrowCursor::_from_shm_capsule(py, Some(norm_cap), byte_len, 3, &shm_cap).unwrap();
             let cap_stream = cap_cursor.__arrow_c_stream__(py, None).unwrap();
             drop(cap_cursor);
             #[cfg(target_os = "linux")]
-            assert!(!std::path::Path::new(&format!("/dev/shm{norm_cap}")).exists());
+            assert!(!expected_cap_path.exists());
             drop(cap_stream);
         });
     }

@@ -72,7 +72,6 @@ impl ValkeyClientConfig {
         protocol_resp3 = true,
         enable_capa_redirect = true,
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         py: Python<'_>,
         url: Option<String>,

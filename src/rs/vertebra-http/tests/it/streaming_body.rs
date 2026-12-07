@@ -766,7 +766,10 @@ async fn backpressured_slow_stream_drains_after_sibling_fast_stream_completes() 
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn dispatcher_new_with_queue_depth_enforces_configured_backpressure() {
     use vertebra_core::bridge::StreamDelivery;
     use vertebra_http::dispatcher::{BridgeCorrelation, DispatchBackend, Dispatcher};

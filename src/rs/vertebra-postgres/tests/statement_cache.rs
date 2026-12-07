@@ -358,7 +358,7 @@ fn statement_cache_o1_lru_eviction_promotion_and_slot_recycling() {
         )
         .unwrap();
     assert_eq!(s2_updated.name, "vtb_s_custom");
-    assert_eq!(cache.take_evicted_names(), vec![s2.name.clone()]);
+    assert_eq!(cache.take_evicted_names(), vec![s2.name]);
     assert_eq!(cache.len(), 3);
 
     // Inserting s4 must evict s3 (now LRU head).

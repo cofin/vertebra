@@ -53,3 +53,6 @@ extension-module = ["pyo3/extension-module"]
 [lib]
 name = "_vertebra"
 crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true

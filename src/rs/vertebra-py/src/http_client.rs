@@ -110,7 +110,6 @@ fn parse_method(method: &str) -> PyResult<http::Method> {
         .map_err(|_| PyValueError::new_err(format!("invalid HTTP method {method:?}")))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_config(
     http2: bool,
     http2_prior_knowledge: bool,
@@ -622,7 +621,6 @@ macro_rules! client_methods {
             address_policy="any", user_agent=None
         ))]
         #[pyo3(text_signature = "(*, http2=True, http2_prior_knowledge=False, max_connections=256, pool_max_idle_per_host=32, pool_idle_timeout_s=90.0, pool_timeout_s=10.0, connect_timeout_s=10.0, read_timeout_s=120.0, timeout_s=None, http2_keep_alive_interval_s=30.0, follow_redirects=False, max_redirects=5, max_response_bytes=67108864, default_headers=None, trust_env=True, ca_certificates=None, address_policy=\"any\", user_agent=None)")]
-        #[allow(clippy::too_many_arguments)]
         fn new(
             py: Python<'_>,
             http2: bool,
@@ -763,7 +761,6 @@ client_methods!(PyAsyncHttpClient {
         url, *, headers, body, dialect, variant=None, aws_sigv4=None,
         max_frame_bytes=16_777_216, max_buffered_bytes=1_048_576, timeout_s=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     fn provider_stream(
         &self,
         py: Python<'_>,

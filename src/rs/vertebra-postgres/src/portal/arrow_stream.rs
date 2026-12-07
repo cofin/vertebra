@@ -114,7 +114,6 @@ impl ArrowPortalStream {
     }
 
     /// Open a session-pinned [`ArrowPortalStream`] under a fenced [`OperationGeneration`] and optional caller [`TransactionOwner`].
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_as_with_generation(
         session: &Arc<SessionHandle>,
         op_gen: OperationGeneration,

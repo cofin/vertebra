@@ -349,7 +349,6 @@ impl VectorView {
         self.to_bytes(py)
     }
 
-    #[allow(unsafe_op_in_unsafe_fn)]
     // SAFETY: Invoked by CPython's buffer protocol with the GIL attached (`slf` is a live
     // `VectorView` and `view` is a valid non-null `Py_buffer*`). `PyBuffer_FillInfo` rejects
     // `PyBUF_WRITABLE` (`readonly = 1`, returning `-1` before any `*view` writes) and sets
@@ -363,33 +362,35 @@ impl VectorView {
         let py = slf.py();
         let this = slf.get();
         let slice = this.row_bytes()?;
-        let ret = ffi::PyBuffer_FillInfo(
-            view,
-            slf.as_ptr(),
-            slice.as_ptr() as *mut c_void,
-            slice.len() as ffi::Py_ssize_t,
-            1,
-            flags,
-        );
-        if ret == -1 {
-            return Err(PyErr::fetch(py));
-        }
-        let dtype = this.slab.dtype();
-        (*view).itemsize = dtype.elem_bytes() as ffi::Py_ssize_t;
-        if (flags & ffi::PyBUF_FORMAT) == ffi::PyBUF_FORMAT {
-            (*view).format = pep3118_format_cstr(dtype).as_ptr().cast_mut();
-        }
-        (*view).ndim = 1;
-        if (flags & ffi::PyBUF_ND) == ffi::PyBUF_ND {
-            (*view).shape = (&raw const this.shape_storage[0]).cast_mut();
-        }
-        if (flags & ffi::PyBUF_STRIDES) == ffi::PyBUF_STRIDES {
-            (*view).strides = (&raw const this.stride_storage[0]).cast_mut();
+        // SAFETY: Caller guarantees `view` is a valid non-null `Py_buffer*` and `slf` is attached to `py`.
+        unsafe {
+            let ret = ffi::PyBuffer_FillInfo(
+                view,
+                slf.as_ptr(),
+                slice.as_ptr() as *mut c_void,
+                slice.len() as ffi::Py_ssize_t,
+                1,
+                flags,
+            );
+            if ret == -1 {
+                return Err(PyErr::fetch(py));
+            }
+            let dtype = this.slab.dtype();
+            (*view).itemsize = dtype.elem_bytes() as ffi::Py_ssize_t;
+            if (flags & ffi::PyBUF_FORMAT) == ffi::PyBUF_FORMAT {
+                (*view).format = pep3118_format_cstr(dtype).as_ptr().cast_mut();
+            }
+            (*view).ndim = 1;
+            if (flags & ffi::PyBUF_ND) == ffi::PyBUF_ND {
+                (*view).shape = (&raw const this.shape_storage[0]).cast_mut();
+            }
+            if (flags & ffi::PyBUF_STRIDES) == ffi::PyBUF_STRIDES {
+                (*view).strides = (&raw const this.stride_storage[0]).cast_mut();
+            }
         }
         Ok(())
     }
 
-    #[allow(unsafe_op_in_unsafe_fn)]
     // SAFETY: Paired PEP 3118 release hook invoked by CPython on `PyBuffer_Release`; `VectorView`
     // holds no per-view heap allocation and `(*view).obj` drop decrefs the pinned exporter.
     unsafe fn __releasebuffer__(&self, _view: *mut ffi::Py_buffer) {}
@@ -828,7 +829,6 @@ impl VectorBatchView {
         ))
     }
 
-    #[allow(unsafe_op_in_unsafe_fn)]
     // SAFETY: Invoked by CPython's buffer protocol with the GIL attached (`slf` is a live
     // `VectorBatchView` and `view` is a valid non-null `Py_buffer*`). `PyBuffer_FillInfo` rejects
     // `PyBUF_WRITABLE` (`readonly = 1`, returning `-1` before any `*view` writes) and sets
@@ -843,33 +843,35 @@ impl VectorBatchView {
         let this = slf.get();
         let ptr = this.slab.data_ptr();
         let byte_len = this.slab.data_byte_len();
-        let ret = ffi::PyBuffer_FillInfo(
-            view,
-            slf.as_ptr(),
-            ptr as *mut c_void,
-            byte_len as ffi::Py_ssize_t,
-            1,
-            flags,
-        );
-        if ret == -1 {
-            return Err(PyErr::fetch(py));
-        }
-        let dtype = this.slab.dtype();
-        (*view).itemsize = dtype.elem_bytes() as ffi::Py_ssize_t;
-        if (flags & ffi::PyBUF_FORMAT) == ffi::PyBUF_FORMAT {
-            (*view).format = pep3118_format_cstr(dtype).as_ptr().cast_mut();
-        }
-        (*view).ndim = 2;
-        if (flags & ffi::PyBUF_ND) == ffi::PyBUF_ND {
-            (*view).shape = (&raw const this.shape_storage[0]).cast_mut();
-        }
-        if (flags & ffi::PyBUF_STRIDES) == ffi::PyBUF_STRIDES {
-            (*view).strides = (&raw const this.stride_storage[0]).cast_mut();
+        // SAFETY: Caller guarantees `view` is a valid non-null `Py_buffer*` and `slf` is attached to `py`.
+        unsafe {
+            let ret = ffi::PyBuffer_FillInfo(
+                view,
+                slf.as_ptr(),
+                ptr as *mut c_void,
+                byte_len as ffi::Py_ssize_t,
+                1,
+                flags,
+            );
+            if ret == -1 {
+                return Err(PyErr::fetch(py));
+            }
+            let dtype = this.slab.dtype();
+            (*view).itemsize = dtype.elem_bytes() as ffi::Py_ssize_t;
+            if (flags & ffi::PyBUF_FORMAT) == ffi::PyBUF_FORMAT {
+                (*view).format = pep3118_format_cstr(dtype).as_ptr().cast_mut();
+            }
+            (*view).ndim = 2;
+            if (flags & ffi::PyBUF_ND) == ffi::PyBUF_ND {
+                (*view).shape = (&raw const this.shape_storage[0]).cast_mut();
+            }
+            if (flags & ffi::PyBUF_STRIDES) == ffi::PyBUF_STRIDES {
+                (*view).strides = (&raw const this.stride_storage[0]).cast_mut();
+            }
         }
         Ok(())
     }
 
-    #[allow(unsafe_op_in_unsafe_fn)]
     // SAFETY: Paired PEP 3118 release hook invoked by CPython on `PyBuffer_Release`;
     // `VectorBatchView` holds no per-view heap allocation and `(*view).obj` drop decrefs the pinned exporter.
     unsafe fn __releasebuffer__(&self, _view: *mut ffi::Py_buffer) {}

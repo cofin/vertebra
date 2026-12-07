@@ -193,7 +193,6 @@ macro_rules! impl_oracle_client_pymethods {
                 ecid=None,
                 enable_reset_relay=true,
             ))]
-            #[allow(clippy::too_many_arguments)]
             pub fn new(
                 py: Python<'_>,
                 user: Option<String>,
@@ -441,7 +440,6 @@ macro_rules! impl_oracle_client_pymethods {
                     ),
                     text_signature = "($self, sql, params=(), *, out_binds=None, enable_uuid_binary=True, fetch_decimals=False, vector_return_format='list', enable_lowercase_column_names=True)"
                 )]
-                #[allow(clippy::too_many_arguments)]
                 pub fn $sc_name(
                     &self,
                     py: Python<'_>,
@@ -538,7 +536,6 @@ impl SyncOracleClient {
             .map_err(|e| e.to_py_err(py))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn single_call(
         &self,
         py: Python<'_>,
@@ -861,7 +858,6 @@ impl AsyncOracleClient {
         self.worker.dispatch_async(py, cmd, |py, _| Ok(py.None()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn single_call(
         &self,
         py: Python<'_>,

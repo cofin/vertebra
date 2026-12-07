@@ -251,7 +251,6 @@ pub(crate) fn extract_oracle_arrow_input(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_raw_oracle_options(
     user: Option<String>,
     password: Option<String>,

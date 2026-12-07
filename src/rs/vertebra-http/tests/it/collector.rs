@@ -1,4 +1,7 @@
-#![allow(clippy::await_holding_lock)]
+#![allow(
+    clippy::await_holding_lock,
+    reason = "integration tests hold the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 //! Unit tests for the batch collector.
 //!
 //! The collector drains through `dispatch_to_bridge()`, which uses the global

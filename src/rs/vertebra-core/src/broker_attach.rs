@@ -421,7 +421,10 @@ fn recv_ack_and_fd(stream: &UnixStream) -> Result<(OwnedFd, usize), AttachError>
     // SAFETY: Reading control header fields populated by `recvmsg`.
     let ctrl_base = unsafe { cmsg_space.buf.as_ptr() } as usize;
     // SAFETY: `buf` is 128 bytes long; `msg_controllen` is clamped to buffer capacity.
-    #[allow(clippy::unnecessary_cast)]
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "libc::msghdr::msg_controllen is u32 on macOS and usize on Linux"
+    )]
     let ctrl_len = unsafe { (msg_controllen as usize).min(cmsg_space.buf.len()) };
     let ctrl_end = ctrl_base + ctrl_len;
     // SAFETY: `CMSG_LEN(0)` evaluates the aligned header size with zero data bytes.

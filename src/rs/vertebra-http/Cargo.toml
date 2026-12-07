@@ -104,3 +104,6 @@ harness = false
 [lib]
 name = "vertebra_http"
 crate-type = ["lib"]
+
+[lints]
+workspace = true

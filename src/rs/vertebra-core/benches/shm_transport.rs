@@ -84,7 +84,7 @@ fn bench_batch_snapshot_serde(c: &mut Criterion) {
             })
             .collect();
 
-        let snap = BatchSnapshot::new(slab.clone(), nodes);
+        let snap = BatchSnapshot::new(slab, nodes);
         let size = snap.serialized_size();
         let mut buf = vec![0u8; size];
 
@@ -163,7 +163,7 @@ fn bench_transport_parity(c: &mut Criterion) {
         })
         .collect();
 
-    let snap = Arc::new(BatchSnapshot::new(slab.clone(), nodes.clone()));
+    let snap = Arc::new(BatchSnapshot::new(slab, nodes));
 
     // InProcess path: crossbeam channel send + recv
     group.bench_function("inprocess_crossbeam", |b| {

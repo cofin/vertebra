@@ -33,7 +33,6 @@ impl SyntheticRequest {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn build(
         method: &str,
         path: &str,
@@ -60,7 +59,6 @@ impl SyntheticRequest {
 
     /// Build a one-node batch that also carries encoded router path parameters
     /// ([`vertebra_core::transport::encode_path_params`] format).
-    #[allow(clippy::too_many_arguments)]
     pub fn build_with_path_params(
         method: &str,
         path: &str,
