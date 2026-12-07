@@ -144,6 +144,15 @@ def _compare_vector_types(
         if meta_dim is not None and str(meta_dim) not in inspected_str:
             alter_column_op.modify_type = metadata_type
         return PriorityDispatchResult.STOP
+    if dialect_name == "duckdb" and ("FLOAT[" in inspected_str or "REAL[" in inspected_str):
+        meta_dim = metadata_type.dimensions
+        if meta_dim is not None:
+            if f"[{meta_dim}]" not in inspected_str:
+                alter_column_op.modify_type = metadata_type
+            return PriorityDispatchResult.STOP
+        if inspected_str.strip() not in ("FLOAT[]", "REAL[]"):
+            alter_column_op.modify_type = metadata_type
+        return PriorityDispatchResult.STOP
     if inspected_str == "BLOB" and dialect_name == "sqlite":
         return PriorityDispatchResult.STOP
     if inspected_str.startswith("ARRAY") and dialect_name in ("spanner", "bigquery"):
