@@ -8,15 +8,15 @@ use std::time::Duration;
 use pyo3::prelude::*;
 use vertebra_db::py_async::{TaskAwaitable, block_on_db, spawn_rust_db_task_with_attr};
 
-use crate::async_client::{POSTGRES_COMPLETION_DRAINER_ATTR, PyAsyncPostgresClient};
+use crate::async_client::{AsyncPostgresClient, POSTGRES_COMPLETION_DRAINER_ATTR};
 use crate::config::PostgresConfig;
-use crate::cursor::{PyAsyncPostgresCursor, PySyncPostgresCursor, cursor_interface_err};
+use crate::cursor::{AsyncPostgresCursor, SyncPostgresCursor, cursor_interface_err};
 use crate::errors::{PostgresError, postgres_error_to_py};
 use crate::pool::{PooledConnection, PostgresPool, PostgresPoolOptions};
 use crate::session::SessionHandle;
 use crate::session::statements::PoolerMode;
 use crate::sync_client::{
-    PySyncPostgresClient, build_validated_config, extract_cloud_auth_options,
+    SyncPostgresClient, build_validated_config, extract_cloud_auth_options,
     extract_iam_auth_options, extract_session_gucs, extract_strict_f64, extract_strict_i64,
     extract_strict_opt_i64,
 };
@@ -186,11 +186,11 @@ impl ArmedPooledLease {
     immutable_type,
     weakref
 )]
-pub struct PySyncPostgresPool {
+pub struct SyncPostgresPool {
     pool: Arc<PostgresPool>,
 }
 
-impl PySyncPostgresPool {
+impl SyncPostgresPool {
     /// Borrow the underlying [`PostgresPool`].
     pub const fn pool(&self) -> &Arc<PostgresPool> {
         &self.pool
@@ -198,7 +198,7 @@ impl PySyncPostgresPool {
 }
 
 #[pymethods]
-impl PySyncPostgresPool {
+impl SyncPostgresPool {
     #[new]
     #[pyo3(signature = (
         *,
@@ -324,26 +324,26 @@ impl PySyncPostgresPool {
     }
 
     /// Acquire a pooled physical session lease, returning a connected `SyncPostgresClient`.
-    pub fn acquire(&self, py: Python<'_>) -> PyResult<PySyncPostgresClient> {
+    pub fn acquire(&self, py: Python<'_>) -> PyResult<SyncPostgresClient> {
         let pool = Arc::clone(&self.pool);
         let lease = py
             .detach(move || block_on_db(async move { pool.acquire().await }))
             .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(PySyncPostgresClient::from_session(Arc::new(
+        Ok(SyncPostgresClient::from_session(Arc::new(
             SessionHandle::from_pooled(lease),
         )))
     }
 
     /// Create a synchronous PEP 249 cursor backed by this pool's one-shot path without I/O.
     #[pyo3(signature = (*, lazy_begin = false))]
-    pub fn cursor(&self, py: Python<'_>, lazy_begin: bool) -> PyResult<PySyncPostgresCursor> {
+    pub fn cursor(&self, py: Python<'_>, lazy_begin: bool) -> PyResult<SyncPostgresCursor> {
         if lazy_begin {
             return Err(cursor_interface_err(
                 py,
                 "a pool cursor has no session; lazy_begin needs a client cursor",
             ));
         }
-        Ok(PySyncPostgresCursor::from_pool(Arc::clone(&self.pool)))
+        Ok(SyncPostgresCursor::from_pool(Arc::clone(&self.pool)))
     }
 
     /// Run one statement and return its rows and column names.
@@ -608,11 +608,11 @@ impl PySyncPostgresPool {
     immutable_type,
     weakref
 )]
-pub struct PyAsyncPostgresPool {
+pub struct AsyncPostgresPool {
     pool: Arc<PostgresPool>,
 }
 
-impl PyAsyncPostgresPool {
+impl AsyncPostgresPool {
     /// Borrow the underlying [`PostgresPool`].
     pub const fn pool(&self) -> &Arc<PostgresPool> {
         &self.pool
@@ -620,7 +620,7 @@ impl PyAsyncPostgresPool {
 }
 
 #[pymethods]
-impl PyAsyncPostgresPool {
+impl AsyncPostgresPool {
     #[new]
     #[pyo3(signature = (
         *,
@@ -753,9 +753,8 @@ impl PyAsyncPostgresPool {
             async move { pool.acquire().await.map(ArmedPooledLease::new) },
             |py, mut armed| {
                 let lease = armed.take();
-                let client = PyAsyncPostgresClient::from_session(Arc::new(
-                    SessionHandle::from_pooled(lease),
-                ));
+                let client =
+                    AsyncPostgresClient::from_session(Arc::new(SessionHandle::from_pooled(lease)));
                 Ok(Py::new(py, client)?.into_any())
             },
             postgres_error_to_py,
@@ -765,14 +764,14 @@ impl PyAsyncPostgresPool {
 
     /// Create an asynchronous PEP 249 cursor backed by this pool's one-shot path without I/O.
     #[pyo3(signature = (*, lazy_begin = false))]
-    pub fn cursor(&self, py: Python<'_>, lazy_begin: bool) -> PyResult<PyAsyncPostgresCursor> {
+    pub fn cursor(&self, py: Python<'_>, lazy_begin: bool) -> PyResult<AsyncPostgresCursor> {
         if lazy_begin {
             return Err(cursor_interface_err(
                 py,
                 "a pool cursor has no session; lazy_begin needs a client cursor",
             ));
         }
-        Ok(PyAsyncPostgresCursor::from_pool(Arc::clone(&self.pool)))
+        Ok(AsyncPostgresCursor::from_pool(Arc::clone(&self.pool)))
     }
 
     /// Run one statement asynchronously and return its rows and column names.
@@ -1036,7 +1035,7 @@ impl PyAsyncPostgresPool {
 
 /// Register `SyncPostgresPool` and `AsyncPostgresPool` on the `vertebra._postgres` module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PySyncPostgresPool>()?;
-    m.add_class::<PyAsyncPostgresPool>()?;
+    m.add_class::<SyncPostgresPool>()?;
+    m.add_class::<AsyncPostgresPool>()?;
     Ok(())
 }

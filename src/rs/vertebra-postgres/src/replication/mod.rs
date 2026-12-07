@@ -1004,13 +1004,13 @@ struct PendingReplicationError {
     frozen,
     immutable_type
 )]
-pub struct PyAsyncPostgresReplication {
+pub struct AsyncPostgresReplication {
     supervisor: Arc<ReplicationSupervisor>,
     next_ctl: Arc<ReplicationNextControl>,
     published_generation: Arc<AtomicU64>,
 }
 
-impl PyAsyncPostgresReplication {
+impl AsyncPostgresReplication {
     /// Wrap an open [`ReplicationSupervisor`] in the frozen Python stream handle.
     pub(crate) fn from_supervisor(supervisor: ReplicationSupervisor) -> Self {
         Self {
@@ -1104,7 +1104,7 @@ impl PyAsyncPostgresReplication {
 }
 
 #[pymethods]
-impl PyAsyncPostgresReplication {
+impl AsyncPostgresReplication {
     /// Return a read-only snapshot indicating whether the supervisor is permanently closed (`False` during reconnect backoff).
     #[getter]
     pub fn closed(&self) -> bool {
@@ -1179,7 +1179,7 @@ impl PyAsyncPostgresReplication {
 }
 
 pub(crate) fn register_pymodule(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PyAsyncPostgresReplication>()
+    m.add_class::<AsyncPostgresReplication>()
 }
 
 struct PendingOpenReplicationGuard {
@@ -1193,12 +1193,12 @@ impl PendingOpenReplicationGuard {
         }
     }
 
-    fn take_into_py_replication(&mut self) -> PyAsyncPostgresReplication {
+    fn take_into_py_replication(&mut self) -> AsyncPostgresReplication {
         let supervisor = self
             .supervisor
             .take()
             .expect("PendingOpenReplicationGuard consumed exactly once");
-        PyAsyncPostgresReplication::from_supervisor(supervisor)
+        AsyncPostgresReplication::from_supervisor(supervisor)
     }
 }
 

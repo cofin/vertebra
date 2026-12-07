@@ -52,16 +52,16 @@ pub mod transaction;
 pub mod types;
 
 pub use crate::async_client::{
-    PyAsyncPostgresArrowStream, PyAsyncPostgresCopyIn, PyAsyncPostgresCopyOut,
-    PyAsyncPostgresListener, PyAsyncPostgresPortal, PySyncPostgresListener,
+    AsyncPostgresArrowStream, AsyncPostgresCopyIn, AsyncPostgresCopyOut, AsyncPostgresListener,
+    AsyncPostgresPortal, SyncPostgresListener,
 };
-pub use crate::replication::PyAsyncPostgresReplication;
+pub use crate::replication::AsyncPostgresReplication;
 pub use crate::session::statements::{
     CachedStatement, PoolerCapabilities, PoolerMode, StatementCache, StatementKey,
 };
 pub use crate::session::{CommandBudget, CommandDeadlineGuard};
 pub use crate::sync_client::{
-    PySyncPostgresArrowStream, PySyncPostgresCopyIn, PySyncPostgresCopyOut, PySyncPostgresPortal,
+    SyncPostgresArrowStream, SyncPostgresCopyIn, SyncPostgresCopyOut, SyncPostgresPortal,
 };
 pub use codecs::{
     CodecContext, decode_value, decode_value_with_catalog, encode_value, encode_value_with_catalog,
@@ -83,7 +83,7 @@ pub use pipeline::{
 };
 pub use pool::{PoolStats, PooledConnection, PostgresPool, PostgresPoolOptions};
 pub use portal::{ArrowPortalStream, Portal, PortalEvent};
-pub use python_pool::{PyAsyncPostgresPool, PySyncPostgresPool};
+pub use python_pool::{AsyncPostgresPool, SyncPostgresPool};
 pub use python_values::{
     extract_parameters, extract_pg_value, extract_pipeline_operations, pg_value_to_python,
     pipeline_outcomes_to_python, query_result_to_python, server_error_to_python,
@@ -957,8 +957,8 @@ fn _postgres(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("GIL_USED", GIL_USED)?;
     m.add_function(wrap_pyfunction!(broker_engine_capsule, m)?)?;
     m.add_function(wrap_pyfunction!(bind_plan::compile_binds, m)?)?;
-    sync_client::PySyncPostgresClient::register(m)?;
-    async_client::PyAsyncPostgresClient::register(m)?;
+    sync_client::SyncPostgresClient::register(m)?;
+    async_client::AsyncPostgresClient::register(m)?;
     python_pool::register(m)?;
     replication::register_pymodule(m)?;
     Ok(())

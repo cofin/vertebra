@@ -546,14 +546,14 @@ async fn run_executemany_cancellable(
     immutable_type,
     weakref
 )]
-pub struct PySyncPostgresCursor {
+pub struct SyncPostgresCursor {
     source: CursorSource,
     state: Mutex<BufferedCursorState>,
     execute_lock: Arc<tokio::sync::Mutex<()>>,
     lazy_begin: bool,
 }
 
-impl PySyncPostgresCursor {
+impl SyncPostgresCursor {
     /// Construct a cursor bound to `session` without performing any network I/O.
     pub(crate) fn new(session: Arc<SessionHandle>, lazy_begin: bool) -> Self {
         Self {
@@ -584,7 +584,7 @@ impl PySyncPostgresCursor {
 }
 
 #[pymethods]
-impl PySyncPostgresCursor {
+impl SyncPostgresCursor {
     /// Return the 7-item PEP 249 column description tuple, or `None` when no result set is present.
     #[getter]
     pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
@@ -1488,7 +1488,7 @@ impl Drop for ExecReleaseGuard {
     immutable_type,
     weakref
 )]
-pub struct PyAsyncPostgresCursor {
+pub struct AsyncPostgresCursor {
     source: CursorSource,
     state: Arc<Mutex<BufferedCursorState>>,
     execute_lock: Arc<tokio::sync::Mutex<()>>,
@@ -1497,7 +1497,7 @@ pub struct PyAsyncPostgresCursor {
     lazy_begin: bool,
 }
 
-impl PyAsyncPostgresCursor {
+impl AsyncPostgresCursor {
     /// Construct an async cursor bound to `session` without performing any network I/O.
     pub(crate) fn new(session: Arc<SessionHandle>, lazy_begin: bool) -> Self {
         Self {
@@ -1583,7 +1583,7 @@ fn cancel_async_cursor_op(
 }
 
 #[pymethods]
-impl PyAsyncPostgresCursor {
+impl AsyncPostgresCursor {
     /// Return the 7-item PEP 249 column description tuple, or `None` when no result set is present.
     #[getter]
     pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {

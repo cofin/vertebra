@@ -746,12 +746,12 @@ pub(crate) fn build_validated_config(
         weakref
     )
 )]
-pub struct PySyncPostgresClient {
+pub struct SyncPostgresClient {
     pub(crate) session: Arc<SessionHandle>,
     lease: Mutex<Option<LeaseGuard>>,
 }
 
-impl PySyncPostgresClient {
+impl SyncPostgresClient {
     /// Wrap an existing [`SessionHandle`] (such as a checked-out pool lease).
     pub fn from_session(session: Arc<SessionHandle>) -> Self {
         Self {
@@ -763,12 +763,12 @@ impl PySyncPostgresClient {
     /// Register synchronous client, cursor, portal, Arrow stream, and COPY types on `vertebra._postgres`.
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<Self>()?;
-        m.add_class::<crate::cursor::PySyncPostgresCursor>()?;
-        m.add_class::<PySyncPostgresPortal>()?;
-        m.add_class::<PySyncPostgresArrowStream>()?;
-        m.add_class::<PySyncPostgresCopyOut>()?;
-        m.add_class::<PySyncPostgresCopyIn>()?;
-        m.add_class::<crate::async_client::PySyncPostgresListener>()
+        m.add_class::<crate::cursor::SyncPostgresCursor>()?;
+        m.add_class::<SyncPostgresPortal>()?;
+        m.add_class::<SyncPostgresArrowStream>()?;
+        m.add_class::<SyncPostgresCopyOut>()?;
+        m.add_class::<SyncPostgresCopyIn>()?;
+        m.add_class::<crate::async_client::SyncPostgresListener>()
     }
 }
 
@@ -779,14 +779,14 @@ impl PySyncPostgresClient {
     frozen,
     immutable_type
 )]
-pub struct PySyncPostgresCopyOut {
+pub struct SyncPostgresCopyOut {
     stream: tokio::sync::Mutex<CopyOut>,
     exhausted_flag: Arc<AtomicBool>,
     closed_flag: Arc<AtomicBool>,
     busy: AtomicBool,
 }
 
-impl PySyncPostgresCopyOut {
+impl SyncPostgresCopyOut {
     pub(crate) fn from_stream(stream: CopyOut) -> Self {
         let (exhausted_flag, closed_flag) = stream.status_flags();
         Self {
@@ -799,7 +799,7 @@ impl PySyncPostgresCopyOut {
 }
 
 #[pymethods]
-impl PySyncPostgresCopyOut {
+impl SyncPostgresCopyOut {
     /// Return the stream itself as a synchronous row iterator.
     pub fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
@@ -868,13 +868,13 @@ impl PySyncPostgresCopyOut {
     frozen,
     immutable_type
 )]
-pub struct PySyncPostgresCopyIn {
+pub struct SyncPostgresCopyIn {
     stream: tokio::sync::Mutex<CopyFromStream>,
     closed_flag: Arc<AtomicBool>,
     busy: AtomicBool,
 }
 
-impl PySyncPostgresCopyIn {
+impl SyncPostgresCopyIn {
     pub(crate) fn from_stream(stream: CopyFromStream) -> Self {
         let closed_flag = stream.closed_flag();
         Self {
@@ -886,7 +886,7 @@ impl PySyncPostgresCopyIn {
 }
 
 #[pymethods]
-impl PySyncPostgresCopyIn {
+impl SyncPostgresCopyIn {
     /// Encode and flush binary `COPY` rows against explicit PostgreSQL target `column_oids`.
     pub fn write(
         &self,
@@ -1064,13 +1064,13 @@ impl PySyncPostgresCopyIn {
     frozen,
     immutable_type
 )]
-pub struct PySyncPostgresPortal {
+pub struct SyncPostgresPortal {
     portal: tokio::sync::Mutex<Portal>,
     exhausted_flag: Arc<AtomicBool>,
     closed_flag: Arc<AtomicBool>,
 }
 
-impl PySyncPostgresPortal {
+impl SyncPostgresPortal {
     pub(crate) fn from_portal(portal: Portal) -> Self {
         let (exhausted_flag, closed_flag) = portal.status_flags();
         Self {
@@ -1082,7 +1082,7 @@ impl PySyncPostgresPortal {
 }
 
 #[pymethods]
-impl PySyncPostgresPortal {
+impl SyncPostgresPortal {
     /// Fetch up to `max_rows` rows (`>= 1`) from the suspended server portal as a `PostgresQueryResult`.
     pub fn fetch(
         &self,
@@ -1139,14 +1139,14 @@ impl PySyncPostgresPortal {
     frozen,
     immutable_type
 )]
-pub struct PySyncPostgresArrowStream {
+pub struct SyncPostgresArrowStream {
     stream: tokio::sync::Mutex<ArrowPortalStream>,
     exhausted_flag: Arc<AtomicBool>,
     closed_flag: Arc<AtomicBool>,
     busy: AtomicBool,
 }
 
-impl PySyncPostgresArrowStream {
+impl SyncPostgresArrowStream {
     pub(crate) fn from_stream(stream: ArrowPortalStream) -> Self {
         let (exhausted_flag, closed_flag) = stream.status_flags();
         Self {
@@ -1159,7 +1159,7 @@ impl PySyncPostgresArrowStream {
 }
 
 #[pymethods]
-impl PySyncPostgresArrowStream {
+impl SyncPostgresArrowStream {
     /// Return the stream itself as a synchronous iterator of `ArrowCursor` batches.
     pub fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
@@ -1223,7 +1223,7 @@ impl PySyncPostgresArrowStream {
 }
 
 #[pymethods]
-impl PySyncPostgresClient {
+impl SyncPostgresClient {
     #[new]
     #[pyo3(signature = (
         *,
@@ -1328,8 +1328,8 @@ impl PySyncPostgresClient {
 
     /// Create a synchronous PEP 249 cursor bound to this client's session without network I/O.
     #[pyo3(signature = (*, lazy_begin = false))]
-    pub fn cursor(&self, lazy_begin: bool) -> crate::cursor::PySyncPostgresCursor {
-        crate::cursor::PySyncPostgresCursor::new(Arc::clone(&self.session), lazy_begin)
+    pub fn cursor(&self, lazy_begin: bool) -> crate::cursor::SyncPostgresCursor {
+        crate::cursor::SyncPostgresCursor::new(Arc::clone(&self.session), lazy_begin)
     }
 
     /// Run one statement and return its rows and column names.
@@ -1613,7 +1613,7 @@ impl PySyncPostgresClient {
         parameters: Option<&Bound<'_, PyAny>>,
         parameter_oids: Option<&Bound<'_, PyAny>>,
         #[pyo3(from_py_with = extract_batch_size)] batch_size: i32,
-    ) -> PyResult<PySyncPostgresPortal> {
+    ) -> PyResult<SyncPostgresPortal> {
         self.session
             .ensure_ordinary_reservable()
             .map_err(|e| postgres_error_to_py(py, e))?;
@@ -1639,7 +1639,7 @@ impl PySyncPostgresClient {
                 })
             })
             .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(PySyncPostgresPortal::from_portal(portal))
+        Ok(SyncPostgresPortal::from_portal(portal))
     }
 
     /// Execute `sql` directly into an inline or `VTBARROW` shared-memory `PostgresArrowResult` without materializing Python rows.
@@ -1729,7 +1729,7 @@ impl PySyncPostgresClient {
         parameter_oids: Option<&Bound<'_, PyAny>>,
         #[pyo3(from_py_with = extract_arrow_batch_size)] batch_size: i32,
         columns: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<PySyncPostgresArrowStream> {
+    ) -> PyResult<SyncPostgresArrowStream> {
         let cols_owned = extract_opt_copy_columns(columns)?;
         if sql.as_bytes().contains(&0) {
             return Err(postgres_error_to_py(
@@ -1766,11 +1766,11 @@ impl PySyncPostgresClient {
                 })
             })
             .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(PySyncPostgresArrowStream::from_stream(stream))
+        Ok(SyncPostgresArrowStream::from_stream(stream))
     }
 
     /// Open an exclusive binary `COPY ... TO STDOUT (FORMAT binary)` streaming iterator.
-    pub fn copy_to(&self, py: Python<'_>, sql: &str) -> PyResult<PySyncPostgresCopyOut> {
+    pub fn copy_to(&self, py: Python<'_>, sql: &str) -> PyResult<SyncPostgresCopyOut> {
         let session = Arc::clone(&self.session);
         let op_gen = session.reserve_operation_generation();
         let sql_owned = sql.to_owned();
@@ -1783,11 +1783,11 @@ impl PySyncPostgresClient {
                 })
             })
             .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(PySyncPostgresCopyOut::from_stream(stream))
+        Ok(SyncPostgresCopyOut::from_stream(stream))
     }
 
     /// Open an exclusive binary `COPY ... FROM STDIN (FORMAT binary)` write stream.
-    pub fn copy_from(&self, py: Python<'_>, sql: &str) -> PyResult<PySyncPostgresCopyIn> {
+    pub fn copy_from(&self, py: Python<'_>, sql: &str) -> PyResult<SyncPostgresCopyIn> {
         let session = Arc::clone(&self.session);
         let op_gen = session.reserve_operation_generation();
         let sql_owned = sql.to_owned();
@@ -1800,7 +1800,7 @@ impl PySyncPostgresClient {
                 })
             })
             .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(PySyncPostgresCopyIn::from_stream(stream))
+        Ok(SyncPostgresCopyIn::from_stream(stream))
     }
 
     /// Validate schema against `pg_catalog`, open a binary `COPY ... FROM STDIN` stream, and flush `first_batch_ipc` (IPC buffer or Arrow C Data Interface array/stream).
@@ -1812,7 +1812,7 @@ impl PySyncPostgresClient {
         first_batch_ipc: &Bound<'_, PyAny>,
         columns: Option<&Bound<'_, PyAny>>,
         schema_name: Option<&str>,
-    ) -> PyResult<PySyncPostgresCopyIn> {
+    ) -> PyResult<SyncPostgresCopyIn> {
         let cols_owned = extract_opt_copy_columns(columns)?;
         let payload = extract_arrow_payload(py, first_batch_ipc, "first_batch_ipc")?;
         let session = Arc::clone(&self.session);
@@ -1851,7 +1851,7 @@ impl PySyncPostgresClient {
                 })
             })
             .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(PySyncPostgresCopyIn::from_stream(stream))
+        Ok(SyncPostgresCopyIn::from_stream(stream))
     }
 
     /// Stream an Arrow C Data Interface source (`__arrow_c_stream__`, `__arrow_c_array__`, `PyCapsule`) or IPC buffer directly into PostgreSQL binary `COPY` and return the inserted row count.
@@ -2068,7 +2068,7 @@ impl PySyncPostgresClient {
         channels: &Bound<'_, PyAny>,
         #[pyo3(from_py_with = extract_queue_capacity)] queue_capacity: usize,
         #[pyo3(from_py_with = extract_strict_bool)] reconnect: bool,
-    ) -> PyResult<crate::async_client::PySyncPostgresListener> {
+    ) -> PyResult<crate::async_client::SyncPostgresListener> {
         if self.session.is_client_closed() {
             return Err(postgres_error_to_py(
                 py,
@@ -2089,7 +2089,7 @@ impl PySyncPostgresClient {
                 })
             })
             .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(crate::async_client::PySyncPostgresListener::from_listener(
+        Ok(crate::async_client::SyncPostgresListener::from_listener(
             listener,
         ))
     }

@@ -106,12 +106,12 @@ where
         weakref
     )
 )]
-pub struct PyAsyncPostgresClient {
+pub struct AsyncPostgresClient {
     pub(crate) session: Arc<SessionHandle>,
     lease: Mutex<Option<LeaseGuard>>,
 }
 
-impl PyAsyncPostgresClient {
+impl AsyncPostgresClient {
     /// Wrap an existing [`SessionHandle`] (such as a checked-out pool lease).
     pub fn from_session(session: Arc<SessionHandle>) -> Self {
         Self {
@@ -123,12 +123,12 @@ impl PyAsyncPostgresClient {
     /// Register asynchronous client, cursor, portal, Arrow stream, COPY, and listener types on `vertebra._postgres`.
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<Self>()?;
-        m.add_class::<crate::cursor::PyAsyncPostgresCursor>()?;
-        m.add_class::<PyAsyncPostgresPortal>()?;
-        m.add_class::<PyAsyncPostgresArrowStream>()?;
-        m.add_class::<PyAsyncPostgresCopyOut>()?;
-        m.add_class::<PyAsyncPostgresCopyIn>()?;
-        m.add_class::<PyAsyncPostgresListener>()
+        m.add_class::<crate::cursor::AsyncPostgresCursor>()?;
+        m.add_class::<AsyncPostgresPortal>()?;
+        m.add_class::<AsyncPostgresArrowStream>()?;
+        m.add_class::<AsyncPostgresCopyOut>()?;
+        m.add_class::<AsyncPostgresCopyIn>()?;
+        m.add_class::<AsyncPostgresListener>()
     }
 }
 
@@ -228,7 +228,7 @@ impl Drop for ActiveCopyStepGuard {
     frozen,
     immutable_type
 )]
-pub struct PyAsyncPostgresCopyOut {
+pub struct AsyncPostgresCopyOut {
     stream: Arc<tokio::sync::Mutex<CopyOut>>,
     session: Arc<SessionHandle>,
     lease_op_gen: OperationGeneration,
@@ -237,7 +237,7 @@ pub struct PyAsyncPostgresCopyOut {
     busy: Arc<AtomicBool>,
 }
 
-impl PyAsyncPostgresCopyOut {
+impl AsyncPostgresCopyOut {
     pub(crate) fn from_stream(
         stream: CopyOut,
         session: Arc<SessionHandle>,
@@ -295,7 +295,7 @@ impl PyAsyncPostgresCopyOut {
 }
 
 #[pymethods]
-impl PyAsyncPostgresCopyOut {
+impl AsyncPostgresCopyOut {
     /// Return the stream itself as an asynchronous row iterator.
     pub fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
@@ -407,7 +407,7 @@ impl PyAsyncPostgresCopyOut {
     frozen,
     immutable_type
 )]
-pub struct PyAsyncPostgresCopyIn {
+pub struct AsyncPostgresCopyIn {
     stream: Arc<tokio::sync::Mutex<CopyFromStream>>,
     session: Arc<SessionHandle>,
     lease_op_gen: OperationGeneration,
@@ -415,7 +415,7 @@ pub struct PyAsyncPostgresCopyIn {
     busy: Arc<AtomicBool>,
 }
 
-impl PyAsyncPostgresCopyIn {
+impl AsyncPostgresCopyIn {
     pub(crate) fn from_stream(
         stream: CopyFromStream,
         session: Arc<SessionHandle>,
@@ -505,7 +505,7 @@ impl PyAsyncPostgresCopyIn {
 }
 
 #[pymethods]
-impl PyAsyncPostgresCopyIn {
+impl AsyncPostgresCopyIn {
     /// Asynchronously encode and flush binary `COPY` rows against explicit PostgreSQL target `column_oids`.
     pub fn write<'py>(
         &self,
@@ -822,14 +822,14 @@ impl PyAsyncPostgresCopyIn {
     frozen,
     immutable_type
 )]
-pub struct PyAsyncPostgresPortal {
+pub struct AsyncPostgresPortal {
     portal: Arc<tokio::sync::Mutex<Portal>>,
     session: Arc<SessionHandle>,
     exhausted_flag: Arc<AtomicBool>,
     closed_flag: Arc<AtomicBool>,
 }
 
-impl PyAsyncPostgresPortal {
+impl AsyncPostgresPortal {
     pub(crate) fn from_portal(portal: Portal) -> Self {
         let (exhausted_flag, closed_flag) = portal.status_flags();
         let session = Arc::clone(portal.session());
@@ -843,7 +843,7 @@ impl PyAsyncPostgresPortal {
 }
 
 #[pymethods]
-impl PyAsyncPostgresPortal {
+impl AsyncPostgresPortal {
     /// Fetch up to `max_rows` rows (`>= 1`) asynchronously from the suspended server portal as a `PostgresQueryResult`.
     pub fn fetch<'py>(
         &self,
@@ -910,11 +910,11 @@ impl PyAsyncPostgresPortal {
     frozen,
     immutable_type
 )]
-pub struct PyAsyncPostgresArrowStream {
+pub struct AsyncPostgresArrowStream {
     shared: Arc<AsyncArrowPortalShared>,
 }
 
-impl PyAsyncPostgresArrowStream {
+impl AsyncPostgresArrowStream {
     pub(crate) fn new_unopened(session: Arc<SessionHandle>, args: UnopenedArrowPortalArgs) -> Self {
         Self {
             shared: Arc::new(AsyncArrowPortalShared::new_unopened(session, args)),
@@ -975,7 +975,7 @@ impl PyAsyncPostgresArrowStream {
 }
 
 #[pymethods]
-impl PyAsyncPostgresArrowStream {
+impl AsyncPostgresArrowStream {
     /// Return the stream itself as an asynchronous `ArrowCursor` batch iterator.
     pub fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
@@ -1069,12 +1069,12 @@ impl PendingOpenListenerGuard {
         }
     }
 
-    fn take_into_py_listener(&mut self) -> PyAsyncPostgresListener {
+    fn take_into_py_listener(&mut self) -> AsyncPostgresListener {
         let listener = self
             .listener
             .take()
             .expect("PendingOpenListenerGuard consumed exactly once");
-        PyAsyncPostgresListener::from_listener(listener)
+        AsyncPostgresListener::from_listener(listener)
     }
 }
 
@@ -1452,12 +1452,12 @@ fn frame_to_py_tuple(py: Python<'_>, frame: &NotificationFrame) -> PyResult<Py<P
     immutable_type,
     weakref
 )]
-pub struct PyAsyncPostgresListener {
+pub struct AsyncPostgresListener {
     listener: Arc<PostgresListener>,
     next_ctl: Arc<NextControl>,
 }
 
-impl PyAsyncPostgresListener {
+impl AsyncPostgresListener {
     pub(crate) fn from_listener(listener: PostgresListener) -> Self {
         Self {
             listener: Arc::new(listener),
@@ -1479,7 +1479,7 @@ impl PyAsyncPostgresListener {
 }
 
 #[pymethods]
-impl PyAsyncPostgresListener {
+impl AsyncPostgresListener {
     /// Return a read-only zero-I/O snapshot of whether the listener has permanently closed (`False` during reconnect backoff).
     #[getter]
     pub fn closed(&self) -> bool {
@@ -1683,11 +1683,11 @@ impl PyAsyncPostgresListener {
     immutable_type,
     weakref
 )]
-pub struct PySyncPostgresListener {
+pub struct SyncPostgresListener {
     listener: Arc<PostgresListener>,
 }
 
-impl PySyncPostgresListener {
+impl SyncPostgresListener {
     pub(crate) fn from_listener(listener: PostgresListener) -> Self {
         Self {
             listener: Arc::new(listener),
@@ -1696,7 +1696,7 @@ impl PySyncPostgresListener {
 }
 
 #[pymethods]
-impl PySyncPostgresListener {
+impl SyncPostgresListener {
     #[getter]
     pub fn closed(&self) -> bool {
         self.listener.is_closed()
@@ -1760,7 +1760,7 @@ impl PySyncPostgresListener {
 }
 
 #[pymethods]
-impl PyAsyncPostgresClient {
+impl AsyncPostgresClient {
     #[new]
     #[pyo3(signature = (
         *,
@@ -1865,8 +1865,8 @@ impl PyAsyncPostgresClient {
 
     /// Create an asynchronous PEP 249 cursor bound to this client's session without network I/O.
     #[pyo3(signature = (*, lazy_begin = false))]
-    pub fn cursor(&self, lazy_begin: bool) -> crate::cursor::PyAsyncPostgresCursor {
-        crate::cursor::PyAsyncPostgresCursor::new(Arc::clone(&self.session), lazy_begin)
+    pub fn cursor(&self, lazy_begin: bool) -> crate::cursor::AsyncPostgresCursor {
+        crate::cursor::AsyncPostgresCursor::new(Arc::clone(&self.session), lazy_begin)
     }
 
     /// Run one statement asynchronously and return its rows and column names.
@@ -2201,7 +2201,7 @@ impl PyAsyncPostgresClient {
                     )
                     .await
             },
-            |py, portal| Ok(Py::new(py, PyAsyncPostgresPortal::from_portal(portal))?.into_any()),
+            |py, portal| Ok(Py::new(py, AsyncPostgresPortal::from_portal(portal))?.into_any()),
             postgres_error_to_py,
         )
     }
@@ -2295,7 +2295,7 @@ impl PyAsyncPostgresClient {
         parameter_oids: Option<&Bound<'_, PyAny>>,
         #[pyo3(from_py_with = extract_arrow_batch_size)] batch_size: i32,
         columns: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<PyAsyncPostgresArrowStream> {
+    ) -> PyResult<AsyncPostgresArrowStream> {
         let cols_owned = extract_opt_copy_columns(columns)?;
         if sql.as_bytes().contains(&0) {
             return Err(postgres_error_to_py(
@@ -2312,7 +2312,7 @@ impl PyAsyncPostgresClient {
         self.session
             .ensure_ordinary_reservable()
             .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(PyAsyncPostgresArrowStream::new_unopened(
+        Ok(AsyncPostgresArrowStream::new_unopened(
             Arc::clone(&self.session),
             UnopenedArrowPortalArgs {
                 sql: sql.to_owned(),
@@ -2342,7 +2342,7 @@ impl PyAsyncPostgresClient {
             move |py, stream| {
                 Ok(Py::new(
                     py,
-                    PyAsyncPostgresCopyOut::from_stream(stream, wrapper_session, op_gen),
+                    AsyncPostgresCopyOut::from_stream(stream, wrapper_session, op_gen),
                 )?
                 .into_any())
             },
@@ -2372,7 +2372,7 @@ impl PyAsyncPostgresClient {
             move |py, stream| {
                 Ok(Py::new(
                     py,
-                    PyAsyncPostgresCopyIn::from_stream(stream, wrapper_session, op_gen),
+                    AsyncPostgresCopyIn::from_stream(stream, wrapper_session, op_gen),
                 )?
                 .into_any())
             },
@@ -2432,7 +2432,7 @@ impl PyAsyncPostgresClient {
             move |py, stream| {
                 Ok(Py::new(
                     py,
-                    PyAsyncPostgresCopyIn::from_stream(stream, wrapper_session, op_gen),
+                    AsyncPostgresCopyIn::from_stream(stream, wrapper_session, op_gen),
                 )?
                 .into_any())
             },
