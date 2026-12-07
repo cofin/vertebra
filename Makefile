@@ -313,7 +313,7 @@ mysql-test:                                         ## Run MySQL Rust crate test
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && cargo test -p vertebra-mysql -p vertebra-db --features gcp,vertebra-mysql/test-server)
 	@uv run python -m mypy.stubtest vertebra._mysql
-	@uv run pytest src/py/tests/unit/db/test_mysql_driver.py src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_mysql_native.py src/py/tests/integration/db/test_driver_conformance.py -k "mysql" -v
+	@uv run pytest src/py/tests/unit/db/adapters/mysql src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_mysql_native.py src/py/tests/integration/db/test_driver_conformance.py -k "mysql" -v
 	@echo "${OK} MySQL tests passed"
 
 .PHONY: mysql-wheel-check
@@ -328,7 +328,7 @@ mssql-test:                                         ## Run Rust and Python SQL S
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && cargo test -p vertebra-mssql --locked)
 	@uv run python -m mypy.stubtest vertebra._mssql
-	@uv run pytest src/py/tests/unit/db/test_mssql_driver.py src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_mssql_native.py src/py/tests/integration/db/test_driver_conformance.py -k "mssql" -v
+	@uv run pytest src/py/tests/unit/db/adapters/mssql src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_mssql_native.py src/py/tests/integration/db/test_driver_conformance.py -k "mssql" -v
 	@echo "${OK} MSSQL tests passed"
 
 .PHONY: mssql-wheel-check
@@ -344,7 +344,7 @@ oracle-test:                                        ## Run Oracle Rust unit test
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-oracle --locked
 	@PYTHONPATH="src/py:." uv run --no-sync python -m mypy.stubtest vertebra._oracle
-	@PYTHONPATH="src/py:." uv run --no-sync pytest src/py/tests/unit/db/test_oracle_adapter.py src/py/tests/unit/db/test_oracle_context_notify_and_queues.py src/py/tests/integration/db/test_oracle_native.py -v
+	@PYTHONPATH="src/py:." uv run --no-sync pytest src/py/tests/unit/db/adapters/oracle src/py/tests/integration/db/test_oracle_native.py -v
 	@echo "${OK} Oracle tests passed"
 
 .PHONY: oracle-wheel-check

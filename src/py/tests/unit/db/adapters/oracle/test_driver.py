@@ -1,37 +1,21 @@
-"""Offline unit tests for the native Oracle adapter, dialer, codecs, pools, and pipelines."""
+"""Unit tests for Oracle drivers, pools, relay, leases, single-call routing, and session context."""
 
 from __future__ import annotations
 
 import asyncio
-import datetime
 import gc
 import importlib
 import sys
 import time
-import uuid
-import weakref
 from collections.abc import Mapping, Sequence
-from contextlib import asynccontextmanager
-from decimal import Decimal
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pyarrow as pa
 import pytest
 
 import vertebra._oracle as _oracle
-import vertebra.db.adapters.oracle.core as oracle_core_mod
 from tests.unit.db._doubles import AsyncRecordingBroker, CountingAwaitable, RecordingBroker, settle
-from tests.unit.db._pipeline_contract import (
-    PIPELINE_EXIT_SCENARIOS,
-    PipelineExitScenario,
-    PipelineSql,
-    run_async_pipeline_exit,
-    run_sync_pipeline_exit,
-)
-from tests.unit.db.oracle_test_doubles import (
-    _MOCK_OAUTH_TOKEN,
-    _build_wallet_zip_bytes,
+from tests.unit.db.adapters.oracle._doubles import (
     _EmployeeRow,
     _reserve_closed_local_port,
     _StubAsyncOracleClient,
@@ -39,199 +23,43 @@ from tests.unit.db.oracle_test_doubles import (
     _StubSyncOracleClient,
     _StubSyncOraclePool,
 )
-from vertebra._vertebra import VectorView
 from vertebra.db.adapters.oracle import (
     AsyncOracleDriver,
-    AsyncOraclePipeline,
     AsyncOraclePool,
     SyncOracleDriver,
-    SyncOraclePipeline,
     SyncOraclePool,
 )
 from vertebra.db.adapters.oracle.config import (
-    DEFAULT_ORACLE_DSN,
     OracleConfig,
-    OracleConnectDescriptor,
-    OracleDrcpConfig,
     OracleDriverFeatures,
     OracleSessionAttrs,
-    OracleTopologyConfig,
-    OracleWallet,
 )
 from vertebra.db.adapters.oracle.core import OracleCore
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import (
     ConnectionFailure,
-    DataError,
     IntegrityError,
     InterfaceError,
     NotFoundError,
-    NotSupportedError,
     OperationalError,
     PoolExhaustedError,
     ProgrammingError,
-    QueryCancelledError,
-)
-from vertebra.db.driver.capabilities import (
-    AsyncPipelineCapable,
-    SyncPipelineCapable,
 )
 from vertebra.extensions.sqlspec.adapters.oracle import OracleAsyncConfig, OracleSyncConfig
-from vertebra.extensions.sqlspec.adapters.oracle._typing import OracleConnectionParams, OraclePoolParams
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
-    from pathlib import Path
+    pass
 
+from sqlspec import StatementStack
+from sqlspec.core.parameters import ParameterStyle
 
-@pytest.mark.parametrize(
-    ("kwargs", "expected_host", "expected_port", "expected_service", "expected_sid", "expected_protocol"),
-    [
-        (
-            {},
-            "localhost",
-            1521,
-            "FREEPDB1",
-            None,
-            "TCP",
-        ),
-        (
-            {"host": "db.internal", "port": 1530, "service_name": "ORCLPDB1"},
-            "db.internal",
-            1530,
-            "ORCLPDB1",
-            None,
-            "TCP",
-        ),
-        (
-            {"host": "legacy.internal", "port": 1521, "sid": "ORCLSID"},
-            "legacy.internal",
-            1521,
-            None,
-            "ORCLSID",
-            "TCP",
-        ),
-        (
-            {"dsn": "oracle://rac.internal:1525/PROD"},
-            "rac.internal",
-            1525,
-            "PROD",
-            None,
-            "TCP",
-        ),
-        (
-            {
-                "connect_descriptor_str": (
-                    "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=explicit.internal)(PORT=1522))"
-                    "(CONNECT_DATA=(SERVICE_NAME=EXPLICIT_SVC)))"
-                ),
-                "dsn": "oracle://rac.internal:1525/PROD",
-                "host": "db.internal",
-            },
-            "explicit.internal",
-            1522,
-            "EXPLICIT_SVC",
-            None,
-            "TCPS",
-        ),
-    ],
+from tests.unit.db.adapters.oracle._doubles import (
+    _AsyncDriverDouble,
+    _SyncDriverDouble,
 )
-def test_oracle_config_connect_descriptor_precedence(
-    kwargs: dict[str, Any],
-    expected_host: str,
-    expected_port: int,
-    expected_service: str | None,
-    expected_sid: str | None,
-    expected_protocol: str,
-) -> None:
-    """Verify descriptor precedence in `OracleConfig.connect_descriptor()`."""
-    cfg = OracleConfig(**kwargs)
-    assert DEFAULT_ORACLE_DSN == "oracle://localhost:1521/FREEPDB1"
-    desc = cfg.connect_descriptor()
-    assert isinstance(desc, OracleConnectDescriptor)
-    assert desc.host == expected_host
-    assert desc.port == expected_port
-    assert desc.service_name == expected_service
-    assert desc.sid == expected_sid
-    assert desc.protocol == expected_protocol
-
-
-@pytest.mark.parametrize(
-    "bad_kwargs",
-    [
-        {"host": "memory"},
-        {"host": ":memory:"},
-        {"dsn": ":memory:"},
-        {"dsn": "memory://"},
-        {"dsn": "oracle://:memory:"},
-        {"dsn": "oracle://memory/FREEPDB1"},
-        {"connect_descriptor_str": "memory"},
-    ],
-)
-def test_oracle_rejects_synthetic_memory_endpoints_across_config_and_native_types(
-    bad_kwargs: dict[str, Any],
-) -> None:
-    """Verify Python `OracleConfig` and Rust `_oracle` types reject synthetic memory endpoints."""
-    with pytest.raises(ImproperConfigurationError):
-        OracleConfig(**bad_kwargs)
-
-    native_kwargs = dict(bad_kwargs)
-    if "connect_descriptor_str" in native_kwargs:
-        native_kwargs["connect_descriptor"] = native_kwargs.pop("connect_descriptor_str")
-    with pytest.raises(InterfaceError):
-        _oracle.SyncOracleClient(**native_kwargs)
-    with pytest.raises(InterfaceError):
-        _oracle.AsyncOracleClient(**native_kwargs)
-    with pytest.raises(InterfaceError):
-        _oracle.SyncOraclePool(min_size=0, max_size=1, **native_kwargs)
-    with pytest.raises(InterfaceError):
-        _oracle.AsyncOraclePool(min_size=0, max_size=1, **native_kwargs)
-
-
-def test_oracle_config_topology_and_wallet_resolution(tmp_path: Path) -> None:
-    """Verify `OracleTopologyConfig.to_tns_descriptor()` and `OracleWallet` alias resolution."""
-    topo_cfg = OracleConfig(
-        topology=OracleTopologyConfig(
-            hosts=("rac1.internal", "rac2.internal"),
-            port=1522,
-            service_name="RAC_SVC",
-            protocol="TCPS",
-        ),
-        host="ignored.internal",
-    )
-    topo_desc = topo_cfg.connect_descriptor()
-    assert topo_desc.host == "rac1.internal"
-    assert topo_desc.port == 1522
-    assert topo_desc.service_name == "RAC_SVC"
-    assert topo_desc.protocol == "TCPS"
-
-    wallet_bytes = _build_wallet_zip_bytes()
-    wallet_cfg = OracleConfig(wallet_zip=wallet_bytes, tns_alias="mydb_high")
-    wallet_desc = wallet_cfg.connect_descriptor()
-    assert wallet_desc.host == "adb.us-ashburn-1.oraclecloud.com"
-    assert wallet_desc.port == 1522
-    assert wallet_desc.service_name == "g1_mydb_high.adb.oraclecloud.com"
-    assert wallet_desc.protocol == "TCPS"
-
-    zip_file = tmp_path / "Wallet_MYDB.zip"
-    zip_file.write_bytes(wallet_bytes)
-    path_cfg = OracleConfig(
-        wallet_path=str(zip_file),
-        tns_alias="mydb_high",
-        drcp=OracleDrcpConfig(cclass="APP_POOL", purity="SELF", connection_tag="ROLE=ADMIN"),
-        auth_mode="token",
-        access_token=_MOCK_OAUTH_TOKEN,
-    )
-    path_desc = path_cfg.connect_descriptor()
-    assert path_desc.host == "adb.us-ashburn-1.oraclecloud.com"
-    assert path_cfg.drcp.cclass == "APP_POOL"
-    assert path_cfg.drcp.purity == "SELF"
-    assert path_cfg.drcp.connection_tag == "ROLE=ADMIN"
-    assert path_cfg.auth_mode == "token"
-    assert path_cfg.access_token == _MOCK_OAUTH_TOKEN
-    wallet = OracleWallet.from_path(zip_file)
-    assert "MYDB_HIGH" in wallet.aliases
+from vertebra.db.rls import AsyncTenantConnectionScope, SyncTenantConnectionScope, TenantPredicate, TenantScopeConfig
+from vertebra.extensions.sqlspec.adapters.oracle import OracleAsyncDriver, OracleSyncDriver
 
 
 @pytest.mark.parametrize(
@@ -361,294 +189,6 @@ async def test_async_oracle_client_drainer_fail_loud_connect_and_lifecycle() -> 
     assert client.closed is True
     with pytest.raises(InterfaceError, match="closed"):
         await client.execute("SELECT 1 FROM DUAL")
-
-
-def test_oracle_column_query_result_and_pipeline_outcome_pyclasses() -> None:
-    """Verify OracleColumn, OracleQueryResult, and OraclePipelineOutcome PyO3 classes and immutability."""
-    col = _oracle.OracleColumn("id", "NUMBER", 2, 22, 10, 0, False)
-    assert col.name == "id"
-    assert col.type_code == 2
-    assert col.type_name == "NUMBER"
-    assert col.oracle_type == "NUMBER"
-    assert col.db_size == 22
-    assert col.precision == 10
-    assert col.scale == 0
-    assert col.nullable is False
-
-    res = _oracle.OracleQueryResult([col], [(1,)], rowcount=1, out_binds=(42,), lastrowid="AAAR3sAAEAAAACXAAA")
-    assert len(res) == 1
-    assert res.is_empty() is False
-    assert res.rowcount == 1
-    assert res.lastrowid == "AAAR3sAAEAAAACXAAA"
-    assert res.out_binds == (42,)
-    assert len(res.columns) == 1
-    assert res.columns[0].name == "id"
-    assert res.rows == [(1,)]
-    assert res.to_dicts() == [{"id": 1}]
-
-    outcome = _oracle.OraclePipelineOutcome("completed", res)
-    assert outcome.status == "completed"
-    assert outcome.result is not None
-    assert outcome.error is None
-
-    empty_res = _oracle.OracleQueryResult([col], [], rowcount=0)
-    assert len(empty_res) == 0
-    assert empty_res.is_empty() is True
-
-    attr_name = "name"
-    with pytest.raises(AttributeError):
-        setattr(col, attr_name, "x")
-
-
-@pytest.mark.parametrize(
-    ("raw_val", "col_type", "expected_val"),
-    [
-        (42, "NUMBER", 42),
-        (Decimal("12345.67"), "NUMBER", Decimal("12345.67")),
-        (3.14159, "BINARY_DOUBLE", 3.14159),
-        ("hello UTF-8 \u2603", "VARCHAR2", "hello UTF-8 \u2603"),
-        (b"\x00\x01\x02\xff", "RAW", b"\x00\x01\x02\xff"),
-        (True, "BOOLEAN", True),
-        (False, "BOOLEAN", False),
-        (datetime.date(2026, 11, 9), "DATE", datetime.date(2026, 11, 9)),
-        (
-            datetime.datetime(2026, 11, 9, 14, 30, 45, 123456),
-            "TIMESTAMP",
-            datetime.datetime(2026, 11, 9, 14, 30, 45, 123456),
-        ),
-        (
-            datetime.datetime(
-                2026,
-                11,
-                9,
-                14,
-                30,
-                45,
-                123000,
-                tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30)),
-            ),
-            "TIMESTAMP WITH TIME ZONE",
-            datetime.datetime(
-                2026,
-                11,
-                9,
-                14,
-                30,
-                45,
-                123000,
-                tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30)),
-            ),
-        ),
-        ("inline clob payload", "CLOB", "inline clob payload"),
-        (b"inline blob payload", "BLOB", b"inline blob payload"),
-    ],
-)
-def test_oracle_scalar_and_temporal_codecs_roundtrip(
-    raw_val: Any,
-    col_type: str,
-    expected_val: Any,
-) -> None:
-    """Verify scalar, temporal, boolean, and inline LOB round-trip coercion."""
-    features = OracleDriverFeatures(fetch_decimals=(col_type == "NUMBER" and isinstance(raw_val, Decimal)))
-    coerced_bind = OracleCore.coerce_bind_parameter(raw_val, features=features)
-    decoded_cell = OracleCore.coerce_row_cell(coerced_bind, col_type, features=features)
-    assert decoded_cell == expected_val
-    assert type(decoded_cell) is type(expected_val)
-    if isinstance(expected_val, datetime.datetime) and expected_val.tzinfo is not None:
-        assert decoded_cell.utcoffset() == datetime.timedelta(hours=5, minutes=30)
-
-
-def test_oracle_oson_codec_roundtrip_and_invalid_magic() -> None:
-    """Verify OSON 0xFF 'J' 'Z' 0x01 round-trip and DataError on corrupted header."""
-    payload = {"tenant": "acme", "scores": [1, 2, 3]}
-    encoded = OracleCore.encode_oson(payload)
-    assert encoded.startswith(b"\xffJZ\x01")
-    decoded = OracleCore.decode_oson(encoded)
-    assert decoded == payload
-
-    with pytest.raises((DataError, ValueError)):
-        OracleCore.decode_oson(b"\xffJZ\x99corrupted")
-
-
-@pytest.mark.parametrize(
-    ("dtype", "values", "expected_dtype_name", "expected_dims", "expected_list"),
-    [
-        ("FLOAT32", [1.5, -2.25, 3.0], "float32", 3, [1.5, -2.25, 3.0]),
-        ("FLOAT64", [1.125, -0.5], "float64", 2, [1.125, -0.5]),
-        ("INT8", [-128, 0, 127], "int8", 3, [-128, 0, 127]),
-        ("BINARY", b"\xaa\x55", "binary", 16, [170, 85]),
-    ],
-)
-def test_oracle_vector_codec_all_dtypes_and_return_formats(
-    dtype: Any,
-    values: Any,
-    expected_dtype_name: str,
-    expected_dims: int,
-    expected_list: list[Any],
-) -> None:
-    """Verify Oracle 26ai 0xDB 0x01 VECTOR codec across all dtypes and return formats."""
-    encoded = OracleCore.encode_vector(values, dtype=dtype)
-    assert encoded.startswith(OracleCore.ORACLE_VECTOR_MAGIC)
-    assert OracleCore.ORACLE_VECTOR_MAGIC == b"\xdb\x01"
-
-    vv = OracleCore.decode_vector(encoded, return_format="vector_view")
-    assert isinstance(vv, VectorView)
-    assert vv.dtype == expected_dtype_name
-    assert vv.dimensions == expected_dims
-    if expected_dtype_name in ("float32", "int8"):
-        assert vv.to_list() == expected_list
-
-    as_list = OracleCore.decode_vector(encoded, return_format="list")
-    assert as_list == expected_list
-
-    as_bytes = OracleCore.decode_vector(encoded, return_format="bytes")
-    assert isinstance(as_bytes, bytes)
-    assert len(as_bytes) > 0
-
-
-def test_oracle_uuid_raw16_feature_toggle() -> None:
-    """Verify RAW(16) <-> uuid.UUID conversion governed by enable_uuid_binary."""
-    u = uuid.uuid4()
-    enabled = OracleDriverFeatures(enable_uuid_binary=True)
-    disabled = OracleDriverFeatures(enable_uuid_binary=False)
-
-    bound_bytes = OracleCore.coerce_bind_parameter(u, features=enabled)
-    assert isinstance(bound_bytes, bytes)
-    assert len(bound_bytes) == 16
-    assert bound_bytes == u.bytes
-
-    hydrated = OracleCore.coerce_row_cell(u.bytes, "RAW", features=enabled)
-    assert isinstance(hydrated, uuid.UUID)
-    assert hydrated == u
-
-    raw_passthrough = OracleCore.coerce_row_cell(u.bytes, "RAW", features=disabled)
-    assert isinstance(raw_passthrough, bytes)
-    assert raw_passthrough == u.bytes
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("sql", "params", "is_mapping"),
-    [
-        (
-            "SELECT :1 AS id, :2 AS name, :3 AS uid_raw, :4 AS doc, :5 AS emb FROM DUAL",
-            (
-                42,
-                "Ada",
-                uuid.UUID("12345678-1234-5678-1234-567812345678"),
-                {"role": "admin"},
-                VectorView.from_f32([1.0, 2.0], False),
-            ),
-            False,
-        ),
-        (
-            "SELECT :id AS id, :name AS name, :uid_raw AS uid_raw, :doc AS doc, :emb AS emb FROM DUAL",
-            {
-                "id": 42,
-                ":name": "Ada",
-                ":uid_raw": uuid.UUID("12345678-1234-5678-1234-567812345678"),
-                "doc": {"role": "admin"},
-                "emb": VectorView.from_f32([1.0, 2.0], False),
-            },
-            True,
-        ),
-    ],
-)
-async def test_oracle_positional_and_named_bind_lowering(
-    sql: str,
-    params: Any,
-    is_mapping: bool,
-) -> None:
-    """Verify positional (:1..:n) and named (:name / id) bind lowering and cell hydration."""
-    expected_uuid = uuid.UUID("12345678-1234-5678-1234-567812345678")
-    oson_bytes = OracleCore.encode_oson({"role": "admin"})
-    vec_bytes = OracleCore.encode_vector([1.0, 2.0], dtype="FLOAT32")
-    cols = [
-        _oracle.OracleColumn("ID", "NUMBER"),
-        _oracle.OracleColumn("NAME", "VARCHAR2"),
-        _oracle.OracleColumn("UID_RAW", "RAW", db_size=16),
-        _oracle.OracleColumn("DOC", "JSON"),
-        _oracle.OracleColumn("EMB", "VECTOR"),
-    ]
-    canned = _oracle.OracleQueryResult(cols, [(42, "Ada", expected_uuid.bytes, oson_bytes, vec_bytes)], rowcount=1)
-    vv_cfg = OracleConfig(driver_features=OracleDriverFeatures(vector_return_format="vector_view"))
-
-    sync_stub = _StubSyncOracleClient()
-    sync_stub.queued_results.append(canned)
-    sync_driver = SyncOracleDriver(vv_cfg, client=sync_stub)
-    rows = sync_driver.select(sql, params)
-    assert len(rows) == 1
-    row = rows[0]
-    assert row["id"] == 42
-    assert row["name"] == "Ada"
-    assert row["uid_raw"] == expected_uuid
-    assert row["doc"] == {"role": "admin"}
-    assert isinstance(row["emb"], VectorView)
-    assert row["emb"].to_list() == [1.0, 2.0]
-
-    assert sync_stub.calls[0][0] == "fetch_dicts"
-    assert sync_stub.cursor_calls == []
-    query_calls = [payload for method, payload in sync_stub.calls if method == "query"]
-    assert len(query_calls) == 1
-    coerced = query_calls[0]["params"]
-    if is_mapping:
-        assert set(coerced.keys()) == {"id", "name", "uid_raw", "doc", "emb"}
-        assert coerced["uid_raw"] == expected_uuid.bytes
-        assert coerced["doc"].startswith(b"\xffJZ\x01")
-        assert coerced["emb"].startswith(b"\xdb\x01")
-    else:
-        assert coerced[2] == expected_uuid.bytes
-        assert coerced[3].startswith(b"\xffJZ\x01")
-        assert coerced[4].startswith(b"\xdb\x01")
-    sync_driver.close()
-
-    async_stub = _StubAsyncOracleClient()
-    async_stub.queued_results.append(canned)
-    async_driver = AsyncOracleDriver(vv_cfg, client=async_stub)
-    async_rows = await async_driver.select(sql, params)
-    assert len(async_rows) == 1
-    assert async_rows[0]["uid_raw"] == expected_uuid
-    assert async_rows[0]["doc"] == {"role": "admin"}
-    assert isinstance(async_rows[0]["emb"], VectorView)
-    assert async_rows[0]["emb"].to_list() == [1.0, 2.0]
-    await async_driver.close()
-
-
-@pytest.mark.anyio
-async def test_oracle_dml_returning_into_single_round_trip() -> None:
-    """Verify DML ... RETURNING ... INTO routes via execute() once and projects out_binds."""
-    dml_sql = "INSERT INTO items (name) VALUES (:name) RETURNING id, name INTO :id, :name"
-    cols = [_oracle.OracleColumn("ID", "NUMBER"), _oracle.OracleColumn("NAME", "VARCHAR2")]
-
-    sync_stub = _StubSyncOracleClient()
-    sync_stub.queued_results.extend(
-        [
-            _oracle.OracleQueryResult(cols, [], rowcount=1, out_binds={"id": 101, "name": "widget"}),
-            _oracle.OracleQueryResult(cols, [], rowcount=1, out_binds=(102, "gadget")),
-        ]
-    )
-    sync_driver = SyncOracleDriver(client=sync_stub)
-    first = sync_driver.select_one(dml_sql, {"name": "widget"})
-    assert first == {"id": 101, "name": "widget"}
-    tuples = sync_driver.execute_tuples(dml_sql, {"name": "gadget"})
-    assert tuples == [(102, "gadget")]
-    assert [c[0] for c in sync_stub.calls] == ["fetch_dicts", "execute", "fetch_rows", "execute"]
-    assert sync_stub.cursor_calls == []
-    sync_driver.close()
-
-    async_stub = _StubAsyncOracleClient()
-    async_stub.queued_results.extend(
-        [
-            _oracle.OracleQueryResult(cols, [], rowcount=1, out_binds={"id": 101, "name": "widget"}),
-            _oracle.OracleQueryResult(cols, [], rowcount=1, out_binds={"id": 102, "name": "gadget"}),
-        ]
-    )
-    async_driver = AsyncOracleDriver(client=async_stub)
-    assert await async_driver.select_one(dml_sql, {"name": "widget"}) == {"id": 101, "name": "widget"}
-    assert await async_driver.exec_returning(dml_sql, {"name": "gadget"}) == [{"id": 102, "name": "gadget"}]
-    assert [c[0] for c in async_stub.calls] == ["fetch_dicts", "execute", "fetch_dicts", "execute"]
-    assert async_stub.cursor_calls == []
-    await async_driver.close()
 
 
 @pytest.mark.anyio
@@ -1139,294 +679,6 @@ async def test_oracle_driver_savepoint_and_rollback_to_savepoint() -> None:
             await async_driver.release_savepoint("bad;name")
 
 
-@pytest.mark.anyio
-async def test_sync_and_async_pipeline_delayed_commit_on_clean_exit() -> None:
-    """Verify SyncOraclePipeline and AsyncOraclePipeline hold transaction across results() and commit on exit."""
-    row_res = _oracle.OracleQueryResult(
-        [_oracle.OracleColumn("ID", "NUMBER"), _oracle.OracleColumn("LABEL", "VARCHAR2")],
-        [(1, "a")],
-        rowcount=1,
-    )
-    outcomes = [
-        _oracle.OraclePipelineOutcome("completed", _oracle.OracleQueryResult([], [], rowcount=1)),
-        _oracle.OraclePipelineOutcome("completed", row_res),
-    ]
-
-    sync_stub = _StubSyncOracleClient()
-    sync_stub.queued_pipeline.append(outcomes)
-    with SyncOracleDriver(client=sync_stub) as driver:
-        assert isinstance(driver, SyncPipelineCapable)
-        with driver.pipeline() as pipe:
-            assert isinstance(pipe, SyncOraclePipeline)
-            assert driver.in_transaction is True
-            with pytest.raises(InterfaceError, match="already active"):
-                driver.pipeline()
-            pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (1, "a"))
-            pipe.select("SELECT id, label FROM items WHERE id = :1", (1,))
-            res = pipe.results()
-            assert res == [1, [{"id": 1, "label": "a"}]]
-            assert driver.in_transaction is True
-            assert driver.transaction_events == ("BEGIN",)
-        assert driver.in_transaction is False
-        assert driver.transaction_events == ("BEGIN", "COMMIT")
-
-    async_stub = _StubAsyncOracleClient()
-    async_stub.queued_pipeline.append(outcomes)
-    async with AsyncOracleDriver(client=async_stub) as async_driver:
-        assert isinstance(async_driver, AsyncPipelineCapable)
-        async with async_driver.pipeline() as apipe:
-            assert isinstance(apipe, AsyncOraclePipeline)
-            assert async_driver.in_transaction is True
-            with pytest.raises(InterfaceError, match="already active"):
-                async_driver.pipeline()
-            apipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (1, "a"))
-            apipe.select("SELECT id, label FROM items WHERE id = :1", (1,))
-            ares = await apipe.results()
-            assert ares == [1, [{"id": 1, "label": "a"}]]
-            assert async_driver.in_transaction is True
-            assert async_driver.transaction_events == ("BEGIN",)
-        assert async_driver.in_transaction is False
-        assert async_driver.transaction_events == ("BEGIN", "COMMIT")
-
-
-@pytest.mark.anyio
-async def test_pipeline_rolls_back_when_caller_raises_after_results() -> None:
-    """Verify raising after pipe.results() or exiting with unexecuted ops rolls back the batch."""
-    row_res = _oracle.OracleQueryResult(
-        [_oracle.OracleColumn("ID", "NUMBER"), _oracle.OracleColumn("LABEL", "VARCHAR2")],
-        [(1, "transient")],
-        rowcount=1,
-    )
-    outcomes = [
-        _oracle.OraclePipelineOutcome("completed", _oracle.OracleQueryResult([], [], rowcount=1)),
-        _oracle.OraclePipelineOutcome("completed", row_res),
-    ]
-
-    sync_stub = _StubSyncOracleClient()
-    sync_stub.queued_pipeline.append(outcomes)
-    with SyncOracleDriver(client=sync_stub) as driver:
-        with pytest.raises(ValueError, match="hydration failed"), driver.pipeline() as pipe:
-            pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (1, "transient"))
-            pipe.select("SELECT id, label FROM items WHERE id = :1", (1,))
-            assert pipe.results() == [1, [{"id": 1, "label": "transient"}]]
-            raise ValueError("hydration failed")
-        assert driver.in_transaction is False
-        assert driver.transaction_events == ("BEGIN", "ROLLBACK")
-
-        with driver.pipeline() as pipe2:
-            pipe2.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (2, "auto_flushed"))
-        second_events: tuple[str, ...] = driver.transaction_events
-        assert second_events == ("BEGIN", "ROLLBACK", "BEGIN", "COMMIT")
-        batch_calls = [c for c in sync_stub.calls if c[0] == "execute_pipeline_batch"]
-        assert len(batch_calls) == 2
-
-    async_stub = _StubAsyncOracleClient()
-    async_stub.queued_pipeline.append(outcomes)
-    async with AsyncOracleDriver(client=async_stub) as async_driver:
-        with pytest.raises(ValueError, match="hydration failed"):
-            async with async_driver.pipeline() as apipe:
-                apipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (1, "transient"))
-                apipe.select("SELECT id, label FROM items WHERE id = :1", (1,))
-                assert await apipe.results() == [1, [{"id": 1, "label": "transient"}]]
-                raise ValueError("hydration failed")
-        assert async_driver.in_transaction is False
-        assert async_driver.transaction_events == ("BEGIN", "ROLLBACK")
-
-
-@pytest.mark.anyio
-async def test_pipeline_nested_inside_transaction_uses_oracle_savepoint_without_release() -> None:
-    """Verify nested pipeline inside transaction() uses SAVEPOINT _vtb_pipe_<n> without RELEASE SAVEPOINT."""
-    sync_stub = _StubSyncOracleClient()
-    with SyncOracleDriver(client=sync_stub) as driver:
-        with driver.transaction():
-            with driver.pipeline() as pipe1:
-                pipe1.execute("INSERT INTO items (id, label) VALUES (2, 'inner_ok')")
-                assert pipe1.results() == [1]
-            assert driver.in_transaction is True
-            assert list(driver.transaction_events) == ["BEGIN", "SAVEPOINT _vtb_pipe_1"]
-
-            with pytest.raises(RuntimeError, match="inner abort"), driver.pipeline() as pipe2:
-                pipe2.execute("INSERT INTO items (id, label) VALUES (3, 'inner_bad')")
-                assert pipe2.results() == [1]
-                raise RuntimeError("inner abort")
-            assert driver.in_transaction is True
-            assert list(driver.transaction_events) == [
-                "BEGIN",
-                "SAVEPOINT _vtb_pipe_1",
-                "SAVEPOINT _vtb_pipe_2",
-                "ROLLBACK TO SAVEPOINT _vtb_pipe_2",
-            ]
-        assert driver.in_transaction is False
-        assert list(driver.transaction_events) == [
-            "BEGIN",
-            "SAVEPOINT _vtb_pipe_1",
-            "SAVEPOINT _vtb_pipe_2",
-            "ROLLBACK TO SAVEPOINT _vtb_pipe_2",
-            "COMMIT",
-        ]
-
-    async_stub = _StubAsyncOracleClient()
-    async with AsyncOracleDriver(client=async_stub) as async_driver, async_driver.transaction():
-        async with async_driver.pipeline() as apipe1:
-            apipe1.execute("INSERT INTO items (id, label) VALUES (2, 'inner_ok')")
-            assert await apipe1.results() == [1]
-        with pytest.raises(RuntimeError, match="inner abort"):
-            async with async_driver.pipeline() as apipe2:
-                apipe2.execute("INSERT INTO items (id, label) VALUES (3, 'inner_bad')")
-                assert await apipe2.results() == [1]
-                raise RuntimeError("inner abort")
-        assert async_driver.transaction_events == (
-            "BEGIN",
-            "SAVEPOINT _vtb_pipe_1",
-            "SAVEPOINT _vtb_pipe_2",
-            "ROLLBACK TO SAVEPOINT _vtb_pipe_2",
-        )
-
-
-@pytest.mark.anyio
-async def test_pipeline_mid_batch_error_marks_subsequent_skipped_and_rolls_back() -> None:
-    """Verify mid-batch ORA-00001 failure marks later steps 'skipped', raises IntegrityError, and rolls back."""
-    dup_err = IntegrityError("ORA-00001: unique constraint violated")
-    dup_err.sqlstate = "23505"
-    dup_err.vendor_code = 1
-    mid_batch = [
-        _oracle.OraclePipelineOutcome("completed", _oracle.OracleQueryResult([], [], rowcount=1)),
-        _oracle.OraclePipelineOutcome("error", None, dup_err),
-        _oracle.OraclePipelineOutcome("skipped", None, None),
-    ]
-
-    sync_stub = _StubSyncOracleClient()
-    sync_stub.queued_pipeline.append(mid_batch)
-    with SyncOracleDriver(client=sync_stub) as driver:
-        with pytest.raises(IntegrityError) as exc_info, driver.pipeline() as pipe:
-            pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (1, "first"))
-            pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (1, "duplicate"))
-            pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (2, "never_run"))
-            pipe.results()
-        assert exc_info.value.sqlstate == "23505"
-        assert exc_info.value.vendor_code == 1
-        assert tuple(o.status for o in driver.last_pipeline_outcomes) == ("completed", "error", "skipped")
-        assert driver.transaction_events == ("BEGIN", "ROLLBACK")
-
-    async_stub = _StubAsyncOracleClient()
-    async_stub.queued_pipeline.append(mid_batch)
-    async with AsyncOracleDriver(client=async_stub) as async_driver:
-        with pytest.raises(IntegrityError) as aexc_info:
-            async with async_driver.pipeline() as apipe:
-                apipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (1, "first"))
-                apipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (1, "duplicate"))
-                apipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (2, "never_run"))
-                await apipe.results()
-        assert aexc_info.value.sqlstate == "23505"
-        assert tuple(o.status for o in async_driver.last_pipeline_outcomes) == ("completed", "error", "skipped")
-        assert async_driver.transaction_events == ("BEGIN", "ROLLBACK")
-
-
-def _assert_oracle_pipeline_stub_contract(
-    driver: SyncOracleDriver | AsyncOracleDriver,
-    stub: _StubSyncOracleClient | _StubAsyncOracleClient,
-    scenario: PipelineExitScenario,
-) -> None:
-    """Verify Oracle stub batch calls and transaction event log for a pipeline exit scenario."""
-    batch_calls = [c for c in stub.calls if c[0] == "execute_pipeline_batch"]
-    flushed_labels = {
-        op[1][1]
-        for _, payload in batch_calls
-        for op in payload["operations"]
-        if isinstance(op[1], (tuple, list)) and len(op[1]) >= 2
-    }
-    if scenario == "auto_flush":
-        assert driver.transaction_events == ("BEGIN", "COMMIT")
-        assert len(batch_calls) == 1
-        assert flushed_labels == {"auto"}
-    elif scenario == "tail_flush":
-        assert driver.transaction_events == ("BEGIN", "COMMIT")
-        assert len(batch_calls) == 2
-        assert flushed_labels == {"first", "tail"}
-    elif scenario == "caller_tx_rollback":
-        assert driver.transaction_events == ("BEGIN", "SAVEPOINT _vtb_pipe_1", "ROLLBACK")
-        assert len(batch_calls) == 1
-        assert flushed_labels == {"inner"}
-    elif scenario == "exception_discard":
-        assert driver.transaction_events == ("BEGIN", "ROLLBACK")
-        assert len(batch_calls) == 1
-        assert flushed_labels == {"first"}
-    else:
-        assert driver.transaction_events == (
-            "BEGIN",
-            "SAVEPOINT _vtb_pipe_1",
-            "ROLLBACK TO SAVEPOINT _vtb_pipe_1",
-            "COMMIT",
-        )
-        assert len(batch_calls) == 1
-        assert flushed_labels == {"inner_flushed"}
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.parametrize("scenario", PIPELINE_EXIT_SCENARIOS)
-async def test_oracle_pipeline_exit_contract(
-    mode: Literal["sync", "async"],
-    scenario: PipelineExitScenario,
-) -> None:
-    """Oracle pipelines honor flush, commit, discard, and caller transaction ownership."""
-    sql = PipelineSql(
-        create="",
-        insert="INSERT INTO pipeline_exit (id, label) VALUES (:1, :2)",
-        select="",
-    )
-    if mode == "sync":
-        sync_stub = _StubSyncOracleClient()
-        with SyncOracleDriver(client=sync_stub) as driver:
-            run_sync_pipeline_exit(driver, scenario, sql)
-            _assert_oracle_pipeline_stub_contract(driver, sync_stub, scenario)
-        return
-    async_stub = _StubAsyncOracleClient()
-    async with AsyncOracleDriver(client=async_stub) as async_driver:
-        await run_async_pipeline_exit(async_driver, scenario, sql)
-        _assert_oracle_pipeline_stub_contract(async_driver, async_stub, scenario)
-
-
-def test_oracledb_crate_ttc_pipeline_capability_probe() -> None:
-    """Verify ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED and QueryCancelledError availability."""
-    assert _oracle.ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED is False
-    assert issubclass(QueryCancelledError, OperationalError)
-
-
-@pytest.mark.parametrize(
-    ("symbol_name", "target_module", "expected_module"),
-    [
-        ("SyncOracleDriver", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle._sync"),
-        ("SyncOracleDriver", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle._sync"),
-        ("SyncOracleDriver", "vertebra.db.adapters.oracle._sync", "vertebra.db.adapters.oracle._sync"),
-        ("AsyncOracleDriver", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle._async"),
-        ("AsyncOracleDriver", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle._async"),
-        ("AsyncOracleDriver", "vertebra.db.adapters.oracle._async", "vertebra.db.adapters.oracle._async"),
-        ("SyncOraclePipeline", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle.pipeline"),
-        ("SyncOraclePipeline", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle.pipeline"),
-        ("SyncOraclePipeline", "vertebra.db.adapters.oracle.pipeline", "vertebra.db.adapters.oracle.pipeline"),
-        ("AsyncOraclePipeline", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle.pipeline"),
-        ("AsyncOraclePipeline", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle.pipeline"),
-        ("AsyncOraclePipeline", "vertebra.db.adapters.oracle.pipeline", "vertebra.db.adapters.oracle.pipeline"),
-        ("SyncOraclePool", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle._sync"),
-        ("SyncOraclePool", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle._sync"),
-        ("SyncOraclePool", "vertebra.db.adapters.oracle._sync", "vertebra.db.adapters.oracle._sync"),
-        ("AsyncOraclePool", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle._async"),
-        ("AsyncOraclePool", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle._async"),
-        ("AsyncOraclePool", "vertebra.db.adapters.oracle._async", "vertebra.db.adapters.oracle._async"),
-    ],
-)
-def test_oracle_driver_and_pipeline_resolution_identity(
-    symbol_name: str,
-    target_module: str,
-    expected_module: str,
-) -> None:
-    """Verify Oracle sync/async driver, pool, and pipeline classes resolve identically across import paths."""
-    mod = importlib.import_module(target_module)
-    exp_mod = importlib.import_module(expected_module)
-    assert getattr(mod, symbol_name) is getattr(exp_mod, symbol_name)
-
-
 def test_oracle_driver_defers_native_extension_import() -> None:
     """Verify importing vertebra.db.adapters.oracle.driver does not eagerly import vertebra._oracle."""
     saved = {
@@ -1529,606 +781,6 @@ def test_relay_constructor_wrong_type(cls: type[Any]) -> None:
         )
 
 
-def test_oracle_config_relay_default() -> None:
-    """Verify OracleConfig.enable_reset_relay defaults to True and propagates to kwargs."""
-    cfg = OracleConfig()
-    assert cfg.enable_reset_relay is True
-    assert cfg.to_client_kwargs()["enable_reset_relay"] is True
-    resolved_cfg, pool_kw = OracleConfig.resolve_pool_kwargs(cfg, {})
-    assert resolved_cfg.enable_reset_relay is True
-    assert pool_kw["enable_reset_relay"] is True
-
-
-@pytest.mark.parametrize("enable_reset_relay", [True, False])
-def test_oracle_config_relay_client_kwargs(enable_reset_relay: bool) -> None:
-    """Verify OracleConfig.to_client_kwargs emits enable_reset_relay and keeps pool_key unchanged."""
-    cfg = OracleConfig(enable_reset_relay=enable_reset_relay)
-    assert cfg.enable_reset_relay is enable_reset_relay
-    assert cfg.to_client_kwargs()["enable_reset_relay"] is enable_reset_relay
-    assert cfg.pool_key() == OracleConfig(enable_reset_relay=not enable_reset_relay).pool_key()
-
-
-@pytest.mark.parametrize("enable_reset_relay", [True, False])
-def test_oracle_config_relay_pool_kwargs(enable_reset_relay: bool) -> None:
-    """Verify resolve_pool_kwargs preserves enable_reset_relay from config and overrides."""
-    resolved_from_cfg, kw_from_cfg = OracleConfig.resolve_pool_kwargs(
-        OracleConfig(enable_reset_relay=enable_reset_relay),
-        {},
-    )
-    assert resolved_from_cfg.enable_reset_relay is enable_reset_relay
-    assert kw_from_cfg["enable_reset_relay"] is enable_reset_relay
-
-    resolved_from_override, kw_from_override = OracleConfig.resolve_pool_kwargs(
-        None,
-        {"enable_reset_relay": enable_reset_relay},
-    )
-    assert resolved_from_override.enable_reset_relay is enable_reset_relay
-    assert kw_from_override["enable_reset_relay"] is enable_reset_relay
-
-
-@pytest.mark.parametrize("enable_reset_relay", [True, False])
-def test_oracle_config_relay_native_construct(enable_reset_relay: bool) -> None:
-    """Verify native Oracle clients and pools construct from OracleConfig kwargs for both relay states."""
-    cfg = OracleConfig(
-        host="nonexistent.invalid",
-        port=1521,
-        service_name="FREEPDB1",
-        user="hr",
-        password="test-token-placeholder",
-        enable_reset_relay=enable_reset_relay,
-    )
-    client_kw = cfg.to_client_kwargs()
-    sync_client = _oracle.SyncOracleClient(**client_kw)
-    assert sync_client.closed is False
-    sync_client.close()
-    assert sync_client.closed is True
-
-    async_client = _oracle.AsyncOracleClient(**client_kw)
-    assert async_client.closed is False
-
-    async def _close_async(obj: Any) -> None:
-        await obj.close()
-
-    asyncio.run(_close_async(async_client))
-    assert async_client.closed is True
-
-    _, pool_kw = OracleConfig.resolve_pool_kwargs(cfg, {})
-    sync_pool = _oracle.SyncOraclePool(**pool_kw)
-    assert sync_pool.closed is False
-    sync_pool.close()
-    assert sync_pool.closed is True
-
-    async_pool = _oracle.AsyncOraclePool(**pool_kw)
-    assert async_pool.closed is False
-    asyncio.run(_close_async(async_pool))
-    assert async_pool.closed is True
-
-
-@pytest.mark.parametrize("enable_reset_relay", [True, False])
-def test_oracle_config_relay_from_url(enable_reset_relay: bool) -> None:
-    """Verify OracleConfig.from_url accepts enable_reset_relay keyword override and defaults to True."""
-    default_cfg = OracleConfig.from_url("oracle://u:test-token-placeholder@h:1521/svc")
-    assert default_cfg.enable_reset_relay is True
-
-    overridden_cfg = OracleConfig.from_url(
-        "oracle://u:test-token-placeholder@h:1521/svc",
-        enable_reset_relay=enable_reset_relay,
-    )
-    assert overridden_cfg.enable_reset_relay is enable_reset_relay
-    assert overridden_cfg.to_client_kwargs()["enable_reset_relay"] is enable_reset_relay
-
-
-@pytest.mark.parametrize("vector_return_format", ["list", "vector_view", "bytes"])
-def test_sync_cursor_creation_options_and_validation(vector_return_format: str) -> None:
-    """Verify SyncOracleClient.cursor() zero-I/O creation, options, fetch controls, and context manager."""
-    client = _oracle.SyncOracleClient(
-        host="127.0.0.1",
-        port=_reserve_closed_local_port(),
-        service_name="FREEPDB1",
-        user="hr",
-        password="test-token-placeholder",
-        connect_timeout=0.5,
-    )
-    try:
-        with pytest.raises(InterfaceError, match="vector_return_format"):
-            client.cursor(vector_return_format="x")
-
-        cur = client.cursor(
-            enable_uuid_binary=True,
-            fetch_decimals=True,
-            vector_return_format=vector_return_format,
-            enable_lowercase_column_names=False,
-            lazy_begin=False,
-        )
-        assert isinstance(cur, _oracle.SyncOracleCursor)
-        assert cur.description is None
-        assert cur.rowcount == -1
-        assert cur.lastrowid is None
-        assert cur.arraysize == 1
-        assert cur.touches_session_context is False
-
-        cur.arraysize = 16
-        assert cur.arraysize == 16
-        for bad_size in (0, -1, -100):
-            with pytest.raises(ProgrammingError, match="arraysize"):
-                cur.arraysize = bad_size
-
-        assert cur.fetchone() is None
-        assert cur.fetchmany(0) == []
-        assert cur.fetchmany() == []
-        assert cur.fetchall() == []
-        with pytest.raises(ProgrammingError, match="non-negative"):
-            cur.fetchmany(-1)
-
-        with cur as entered:
-            assert entered is cur
-        with pytest.raises(InterfaceError, match="closed"):
-            cur.fetchone()
-    finally:
-        client.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_cursor_closed_bind_validation_and_session_flag(mode: Literal["sync", "async"]) -> None:
-    """Verify sync and async OracleCursor closed errors, bind InterfaceError mapping, and session flag tracking."""
-    client_cls: Any = {"sync": _oracle.SyncOracleClient, "async": _oracle.AsyncOracleClient}[mode]
-    client = client_cls(
-        host="127.0.0.1",
-        port=_reserve_closed_local_port(),
-        service_name="FREEPDB1",
-        user="hr",
-        password="test-token-placeholder",
-        connect_timeout=0.5,
-    )
-    try:
-        cur = client.cursor()
-        assert await settle(mode, cur.executemany("BEGIN DBMS_SESSION.SET_IDENTIFIER(:1); END;", [])) is cur
-        assert cur.rowcount == 0
-        assert cur.description is None
-        assert cur.touches_session_context is True
-
-        assert await settle(mode, cur.executemany("INSERT INTO t (id) VALUES (:1)", [])) is cur
-        assert cur.rowcount == 0
-        assert cur.touches_session_context is False
-
-        invalid_params: list[Any] = ["not-a-seq", b"bytes", 42, {123: "v"}]
-        for bad_params in invalid_params:
-            with pytest.raises(InterfaceError):
-                await settle(mode, cur.execute("SELECT :1 FROM dual", bad_params))
-            assert cur.description is None
-            assert cur.rowcount == -1
-            assert cur.lastrowid is None
-            assert cur.touches_session_context is False
-
-        with pytest.raises((ConnectionFailure, OperationalError)):
-            await settle(mode, cur.execute("SELECT 1 AS a, 'x' AS b FROM dual"))
-        assert cur.description is None
-        assert cur.rowcount == -1
-        assert cur.lastrowid is None
-        assert cur.touches_session_context is False
-
-        await settle(mode, cur.close())
-        await settle(mode, cur.close())
-        with pytest.raises(InterfaceError, match="closed"):
-            await settle(mode, cur.execute("SELECT 1 FROM dual"))
-        with pytest.raises(InterfaceError, match="closed"):
-            await settle(mode, cur.executemany("INSERT INTO t VALUES (:1)", [(1,)]))
-        with pytest.raises(InterfaceError, match="closed"):
-            await settle(mode, cur.fetchone())
-        with pytest.raises(InterfaceError, match="closed"):
-            await settle(mode, cur.fetchmany(1))
-        with pytest.raises(InterfaceError, match="closed"):
-            await settle(mode, cur.fetchall())
-    finally:
-        await settle(mode, client.close())
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_cursor_lazy_begin_and_lease_lifecycle(mode: Literal["sync", "async"]) -> None:
-    """Verify sync and async OracleClient lazy_begin transaction opening and LeaseGuard attach/release/drop."""
-    client_cls: Any = {"sync": _oracle.SyncOracleClient, "async": _oracle.AsyncOracleClient}[mode]
-    client = client_cls(
-        host="127.0.0.1",
-        port=_reserve_closed_local_port(),
-        service_name="FREEPDB1",
-        user="hr",
-        password="test-token-placeholder",
-        connect_timeout=0.5,
-    )
-    try:
-        default_cur = client.cursor()
-        with pytest.raises((ConnectionFailure, OperationalError)):
-            await settle(mode, default_cur.execute("INSERT INTO t VALUES (1)"))
-        assert client.in_transaction is False
-
-        tx_cur = client.cursor(lazy_begin=True)
-        with pytest.raises((ConnectionFailure, OperationalError)):
-            await settle(mode, tx_cur.execute("INSERT INTO t VALUES (1)"))
-        assert client.in_transaction is True
-
-        await settle(mode, client.commit())
-        assert client.in_transaction is False
-
-        with pytest.raises((ConnectionFailure, OperationalError)):
-            await settle(mode, tx_cur.execute("INSERT INTO t VALUES (2)"))
-        assert client.in_transaction is True
-        await settle(mode, client.rollback())
-        assert client.in_transaction is False
-
-        calls: list[str] = []
-        client.attach_lease(lambda: calls.append("first"))
-        client.release_lease()
-        client.release_lease()
-        assert calls == ["first"]
-
-        client.attach_lease(lambda: calls.append("second"))
-        client.attach_lease(lambda: calls.append("third"))
-        assert calls == ["first", "second"]
-
-        await settle(mode, client.close())
-        assert calls == ["first", "second", "third"]
-
-        with pytest.raises(InterfaceError, match="closed"):
-            await settle(mode, tx_cur.execute("INSERT INTO t VALUES (3)"))
-        assert tx_cur.description is None
-        assert tx_cur.rowcount == -1
-    finally:
-        await settle(mode, client.close())
-
-    drop_calls: list[int] = []
-    ephemeral = client_cls(
-        host="127.0.0.1",
-        port=_reserve_closed_local_port(),
-        service_name="FREEPDB1",
-        user="hr",
-        password="test-token-placeholder",
-    )
-    ephemeral.attach_lease(lambda: drop_calls.append(1))
-    del ephemeral
-    gc.collect()
-    assert drop_calls == [1]
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("vector_return_format", ["list", "vector_view", "bytes"])
-async def test_async_cursor_creation_options_and_validation(vector_return_format: str) -> None:
-    """Verify AsyncOracleClient.cursor() zero-I/O creation, options, and fetch controls."""
-    client = _oracle.AsyncOracleClient(
-        host="127.0.0.1",
-        port=_reserve_closed_local_port(),
-        service_name="FREEPDB1",
-        user="hr",
-        password="test-token-placeholder",
-        connect_timeout=0.5,
-    )
-    try:
-        with pytest.raises(InterfaceError, match="vector_return_format"):
-            client.cursor(vector_return_format="x")
-
-        cur = client.cursor(
-            enable_uuid_binary=True,
-            fetch_decimals=True,
-            vector_return_format=vector_return_format,
-            enable_lowercase_column_names=False,
-            lazy_begin=False,
-        )
-        assert isinstance(cur, _oracle.AsyncOracleCursor)
-        assert cur.description is None
-        assert cur.rowcount == -1
-        assert cur.lastrowid is None
-        assert cur.arraysize == 1
-        assert cur.touches_session_context is False
-
-        cur.arraysize = 8
-        assert cur.arraysize == 8
-        for bad_size in (0, -2):
-            with pytest.raises(ProgrammingError, match="arraysize"):
-                cur.arraysize = bad_size
-
-        assert await cur.fetchone() is None
-        assert await cur.fetchmany(0) == []
-        assert await cur.fetchmany() == []
-        assert await cur.fetchall() == []
-        with pytest.raises(ProgrammingError, match="non-negative"):
-            await cur.fetchmany(-1)
-
-        await cur.close()
-        await cur.close()
-        with pytest.raises(InterfaceError, match="closed"):
-            await cur.fetchone()
-    finally:
-        await client.close()
-
-
-def test_cursor_out_bind_var_and_surface() -> None:
-    """Verify OracleOutBindVar constructor, attributes, getvalue/setvalue, and converter behavior."""
-    var = _oracle.OracleOutBindVar("NUMBER", arraysize=0, outconverter=str)
-    assert type(var).__module__ == "vertebra._oracle"
-    assert var.type_code == "NUMBER"
-    assert var.size == 0
-    assert var.arraysize == 1
-    assert var.outconverter is str
-    assert var.values == [None]
-    assert var.getvalue(0) is None
-
-    same_list = var.values
-    var.setvalue(2, 5)
-    assert var.values is same_list
-    assert var.values == [None, None, 5]
-    assert var.getvalue(2) == "5"
-    assert var.getvalue(0) is None
-    with pytest.raises(IndexError):
-        var.getvalue(9)
-
-    var.type_code = "VARCHAR2"
-    var.size = 64
-    var.arraysize = 3
-    var.outconverter = None
-    var.values = ["a", "b", "c"]
-    assert var.type_code == "VARCHAR2"
-    assert var.size == 64
-    assert var.arraysize == 3
-    assert var.outconverter is None
-    assert var.getvalue(1) == "b"
-
-
-@pytest.mark.anyio
-async def test_cursor_out_bind_cursor_var_and_size_noops() -> None:
-    """Verify SyncOracleCursor and AsyncOracleCursor var(), setinputsizes(), setoutputsize(), and out_binds."""
-    sync_client = _oracle.SyncOracleClient(
-        host="127.0.0.1",
-        port=_reserve_closed_local_port(),
-        service_name="FREEPDB1",
-        user="hr",
-        password="test-token-placeholder",
-        connect_timeout=0.5,
-    )
-    async_client = _oracle.AsyncOracleClient(
-        host="127.0.0.1",
-        port=_reserve_closed_local_port(),
-        service_name="FREEPDB1",
-        user="hr",
-        password="test-token-placeholder",
-        connect_timeout=0.5,
-    )
-    try:
-        sync_cur = sync_client.cursor()
-        assert sync_cur.out_binds is None
-        sync_cur_any: Any = sync_cur
-        with pytest.raises(AttributeError):
-            sync_cur_any.out_binds = {}
-        sync_var = sync_cur.var(int)
-        assert isinstance(sync_var, _oracle.OracleOutBindVar)
-        assert sync_var.values == [None]
-        assert sync_var.arraysize == 1
-        assert sync_var.size == 0
-        sync_cur.setinputsizes(10, 20)
-        sync_cur.setoutputsize(100)
-        sync_cur.setoutputsize(100, 1)
-
-        sync_cur.close()
-        with pytest.raises(InterfaceError, match="closed"):
-            sync_cur.var(int)
-
-        async_cur = async_client.cursor()
-        assert async_cur.out_binds is None
-        async_var = async_cur.var(int, size=8, arraysize=2, outconverter=str)
-        assert isinstance(async_var, _oracle.OracleOutBindVar)
-        assert async_var.size == 8
-        assert async_var.arraysize == 2
-        assert async_var.values == [None, None]
-        async_cur.setinputsizes(10)
-        async_cur.setoutputsize(200, 2)
-
-        await async_cur.close()
-        with pytest.raises(InterfaceError, match="closed"):
-            async_cur.var(int)
-    finally:
-        sync_client.close()
-        await async_client.close()
-
-
-@pytest.mark.parametrize("param_shape", ["named", "positional", "duck_typed"])
-@pytest.mark.anyio
-async def test_cursor_out_bind_executemany_rejected(param_shape: str) -> None:
-    """Verify executemany rejects out-bind variables with NotSupportedError on sync and async cursors."""
-
-    class _DuckOutVar:
-        def __init__(self) -> None:
-            self.type_code = "NUMBER"
-
-        def setvalue(self, pos: int, value: Any) -> None:
-            self._last = (pos, value)
-
-    sync_client = _oracle.SyncOracleClient(
-        host="127.0.0.1",
-        port=_reserve_closed_local_port(),
-        service_name="FREEPDB1",
-        user="hr",
-        password="test-token-placeholder",
-        connect_timeout=0.5,
-    )
-    async_client = _oracle.AsyncOracleClient(
-        host="127.0.0.1",
-        port=_reserve_closed_local_port(),
-        service_name="FREEPDB1",
-        user="hr",
-        password="test-token-placeholder",
-        connect_timeout=0.5,
-    )
-    try:
-        sync_cur = sync_client.cursor()
-        async_cur = async_client.cursor()
-        var_obj: Any = _DuckOutVar() if param_shape == "duck_typed" else sync_cur.var("NUMBER")
-        batch: list[Any] = [{"out": var_obj}] if param_shape == "named" else [(1, var_obj)]
-
-        with pytest.raises(NotSupportedError):
-            sync_cur.executemany("INSERT INTO t (a) VALUES (:1)", batch)
-        with pytest.raises(NotSupportedError):
-            await async_cur.executemany("INSERT INTO t (a) VALUES (:1)", batch)
-    finally:
-        sync_client.close()
-        await async_client.close()
-
-
-@pytest.mark.parametrize(
-    ("sql", "params_factory", "out_binds"),
-    [
-        (
-            "BEGIN :out := :a + 1; END;",
-            lambda cur: {"a": 41, "out": cur.var("NUMBER")},
-            None,
-        ),
-        (
-            "BEGIN :2 := :1 + 1; END;",
-            lambda cur: [41, cur.var("NUMBER")],
-            None,
-        ),
-        (
-            "INSERT INTO t (name) VALUES (:name) RETURNING id INTO :id",
-            lambda cur: {"name": "x", "id": cur.var("NUMBER")},
-            None,
-        ),
-        (
-            "BEGIN :out := 1; END;",
-            lambda cur: {"out": cur.var("STRING")},
-            {"out": "NUMBER"},
-        ),
-        (
-            "BEGIN :out := 1; END;",
-            lambda cur: {"OUT": cur.var("NUMBER")},
-            None,
-        ),
-        (
-            "SELECT 1 FROM dual",
-            lambda _cur: (),
-            None,
-        ),
-    ],
-)
-@pytest.mark.anyio
-async def test_cursor_out_bind_execute_accepts_vars_and_keyword_hints(
-    sql: str,
-    params_factory: Any,
-    out_binds: dict[str, str] | list[str] | None,
-) -> None:
-    """Verify SyncOracleCursor and AsyncOracleCursor execute accept out-bind vars and keyword-only out_binds."""
-    sync_client = _oracle.SyncOracleClient(
-        host="127.0.0.1",
-        port=_reserve_closed_local_port(),
-        service_name="FREEPDB1",
-        user="hr",
-        password="test-token-placeholder",
-        connect_timeout=0.5,
-    )
-    async_client = _oracle.AsyncOracleClient(
-        host="127.0.0.1",
-        port=_reserve_closed_local_port(),
-        service_name="FREEPDB1",
-        user="hr",
-        password="test-token-placeholder",
-        connect_timeout=0.5,
-    )
-    try:
-        sync_cur = sync_client.cursor()
-        with pytest.raises((ConnectionFailure, OperationalError)):
-            sync_cur.execute(sql, params_factory(sync_cur), out_binds=out_binds)
-        assert sync_cur.out_binds is None
-
-        async_cur = async_client.cursor()
-        with pytest.raises((ConnectionFailure, OperationalError)):
-            await async_cur.execute(sql, params_factory(async_cur), out_binds=out_binds)
-        assert async_cur.out_binds is None
-    finally:
-        sync_client.close()
-        await async_client.close()
-
-
-@pytest.mark.anyio
-async def test_cursor_out_bind_execute_keyword_only_and_validation() -> None:
-    """Verify execute rejects positional out_binds with TypeError and string out_binds with InterfaceError."""
-    sync_client = _oracle.SyncOracleClient(
-        host="127.0.0.1",
-        port=_reserve_closed_local_port(),
-        service_name="FREEPDB1",
-        user="hr",
-        password="test-token-placeholder",
-        connect_timeout=0.5,
-    )
-    async_client = _oracle.AsyncOracleClient(
-        host="127.0.0.1",
-        port=_reserve_closed_local_port(),
-        service_name="FREEPDB1",
-        user="hr",
-        password="test-token-placeholder",
-        connect_timeout=0.5,
-    )
-    try:
-        sync_cur = sync_client.cursor()
-        sync_exec: Any = sync_cur.execute
-        with pytest.raises(TypeError):
-            sync_exec("SELECT 1 FROM dual", (), ["NUMBER"])
-        with pytest.raises(InterfaceError, match="out_binds"):
-            sync_cur.execute("SELECT 1 FROM dual", (), out_binds="NUMBER")
-
-        async_cur = async_client.cursor()
-        async_exec: Any = async_cur.execute
-        with pytest.raises(TypeError):
-            await async_exec("SELECT 1 FROM dual", (), ["NUMBER"])
-        with pytest.raises(InterfaceError, match="out_binds"):
-            await async_cur.execute("SELECT 1 FROM dual", (), out_binds="NUMBER")
-    finally:
-        sync_client.close()
-        await async_client.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.parametrize(
-    ("lowercase", "expected_rows"),
-    [
-        (True, [{"a": 1}]),
-        (False, [{"A": 1}]),
-    ],
-)
-async def test_oracle_driver_cursor_select_and_casing(
-    mode: Literal["sync", "async"],
-    lowercase: bool,
-    expected_rows: list[dict[str, Any]],
-) -> None:
-    """Verify OracleDriver.select routes through single-call fetch_dicts with cached _cursor_options."""
-    stub_cls: Any = {"sync": _StubSyncOracleClient, "async": _StubAsyncOracleClient}[mode]
-    driver_cls: Any = {"sync": SyncOracleDriver, "async": AsyncOracleDriver}[mode]
-    stub = stub_cls()
-    stub.queued_results.append(_oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1))
-    cfg = OracleConfig(
-        driver_features=OracleDriverFeatures(
-            enable_lowercase_column_names=lowercase,
-            enable_uuid_binary=False,
-            fetch_decimals=True,
-            vector_return_format="array",
-        )
-    )
-    driver = driver_cls(cfg, client=stub)
-    opts = driver._cursor_options()
-    assert driver._cursor_options() is opts
-    assert opts == {
-        "enable_uuid_binary": False,
-        "fetch_decimals": True,
-        "vector_return_format": "array",
-        "enable_lowercase_column_names": lowercase,
-    }
-    assert await settle(mode, driver.select("SELECT 1 AS a FROM dual")) == expected_rows
-    assert stub.cursor_calls == []
-    fetch_calls = [payload for kind, payload in stub.calls if kind == "fetch_dicts"]
-    assert len(fetch_calls) == 1
-    assert fetch_calls[0]["enable_lowercase_column_names"] is lowercase
-    assert fetch_calls[0]["fetch_decimals"] is True
-    await settle(mode, driver.close())
-
-
 def test_sync_oracle_driver_execute_dml_ddl_tuples_out_bind_and_errors() -> None:
     """Verify DML rowcount, DDL empty description, tuples, out-bind population, and ORA-00001 IntegrityError."""
     stub = _StubSyncOracleClient()
@@ -2165,75 +817,6 @@ def test_sync_oracle_driver_execute_dml_ddl_tuples_out_bind_and_errors() -> None
     with pytest.raises(IntegrityError, match="ORA-00001"):
         driver.execute("INSERT INTO items (id) VALUES (1)")
     driver.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.parametrize("lazy_begin", [False, True])
-async def test_oracle_driver_cursor_and_checkout_cursor_contracts(
-    mode: Literal["sync", "async"],
-    lazy_begin: bool,
-) -> None:
-    """Verify cursor() on pooled/unpooled/tx drivers and checkout_cursor() lifecycle."""
-
-    @asynccontextmanager
-    async def _sync_cm(cm: Any) -> AsyncIterator[Any]:
-        with cm as value:
-            yield value
-
-    stub_cls: Any = {"sync": _StubSyncOracleClient, "async": _StubAsyncOracleClient}[mode]
-    raw_pool_cls: Any = {"sync": _StubSyncOraclePool, "async": _StubAsyncOraclePool}[mode]
-    pool_cls: Any = {"sync": SyncOraclePool, "async": AsyncOraclePool}[mode]
-    driver_cls: Any = {"sync": SyncOracleDriver, "async": AsyncOracleDriver}[mode]
-
-    single_stub = stub_cls()
-    single_driver = driver_cls(client=single_stub)
-    single_cur = single_driver.cursor(lazy_begin=lazy_begin)
-    assert single_stub.cursor_calls[-1]["lazy_begin"] is lazy_begin
-    await settle(mode, single_cur.close())
-    await settle(mode, single_driver.close())
-
-    pool = pool_cls(native_pool=raw_pool_cls(min_size=0, max_size=2))
-    pooled_driver = driver_cls(pool=pool)
-    with pytest.raises(
-        InterfaceError,
-        match=r"cursor\(\) needs an open transaction on a pooled Oracle driver; use checkout_cursor\(\)",
-    ):
-        pooled_driver.cursor(lazy_begin=lazy_begin)
-
-    checkout_cm = (
-        pooled_driver.checkout_cursor(lazy_begin=lazy_begin)
-        if mode == "async"
-        else _sync_cm(pooled_driver.checkout_cursor(lazy_begin=lazy_begin))
-    )
-    async with checkout_cm as cur:
-        stub_cur: Any = cur
-        backing_client = stub_cur._sync._client if mode == "async" else stub_cur._client
-        backing_client.queued_results.append(
-            _oracle.OracleQueryResult([_oracle.OracleColumn("VAL", "NUMBER")], [(1,)], rowcount=1)
-        )
-        await settle(mode, cur.execute("SELECT 1 FROM dual"))
-        assert await settle(mode, cur.fetchall()) == [(1,)]
-        assert stub_cur.lazy_begin is lazy_begin
-        assert pool.borrowed_size == 1
-    assert stub_cur.closed is True
-    assert pool.borrowed_size == 0
-    assert pool.idle_size == 1
-
-    await settle(mode, pooled_driver.begin())
-    try:
-        tx_cur: Any = pooled_driver.cursor(lazy_begin=lazy_begin)
-        if mode == "async":
-            assert tx_cur._sync._client is cast("_StubAsyncOracleClient", pooled_driver.client)._sync
-        else:
-            assert tx_cur._client is cast("Any", pooled_driver.client)
-        assert tx_cur.lazy_begin is lazy_begin
-        await settle(mode, tx_cur.close())
-    finally:
-        await settle(mode, pooled_driver.rollback())
-    assert pool.borrowed_size == 0
-    await settle(mode, pooled_driver.close())
-    await settle(mode, pool.close())
 
 
 def test_sync_oracle_driver_session_context_only_tracked_when_flagged(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2482,6 +1065,8 @@ def test_async_oracle_driver_lease_pooled_transaction_and_cancel(
 
 
 _SINGLE_CALL_NATIVE_METHODS: frozenset[str] = frozenset({"fetch_rows", "fetch_dicts", "fetch_value", "execute_dml"})
+
+
 _SYNC_SINGLE_CALL_CASES: list[tuple[str, str, str, Any]] = [
     ("select", "SELECT 1 AS a FROM dual", "fetch_dicts", [{"a": 1}]),
     ("select_one", "SELECT 1 AS a FROM dual", "fetch_dicts", {"a": 1}),
@@ -3512,33 +2097,6 @@ async def test_oracle_load_from_arrow_routes_c_data_interface_directly(source_ki
         assert arrow_calls[0]["direct_path"] is False
 
 
-def test_oracle_config_forwards_seps_wallet_and_session_callback(tmp_path: Path) -> None:
-    """`OracleConfig` forwards `externalauth`, `wallet_password`, `tns_admin`, and handles single-file wallets."""
-    sso_file = tmp_path / "cwallet.sso"
-    sso_file.write_bytes(b"\x30\x00")
-    wallet = OracleWallet.from_path(sso_file)
-    assert wallet.cwallet_sso is not None
-
-    def _on_session(conn: Any) -> None:
-        _ = conn
-
-    cfg = OracleConfig(
-        dsn="oracle://alias_entry",
-        externalauth=True,
-        wallet_password="wallet-secret-placeholder",
-        tns_admin=str(tmp_path),
-        session_callback=_on_session,
-        homogeneous=False,
-        driver_features=OracleDriverFeatures(prefetchrows=20, arraysize=200),
-    )
-    client_kwargs = cfg.to_client_kwargs()
-    assert client_kwargs["externalauth"] is True
-    assert client_kwargs["wallet_password"] == "wallet-secret-placeholder"
-    assert client_kwargs["tns_admin"] == str(tmp_path)
-    assert client_kwargs["prefetchrows"] == 20
-    assert client_kwargs["arraysize"] == 200
-
-
 @pytest.mark.anyio
 async def test_oracle_session_callback_variants_and_sqlspec_hooks() -> None:
     """Verify 1-arg, 2-arg, sync/async, and PL/SQL `session_callback` plus SQLSpec `on_connection_create`."""
@@ -3563,7 +2121,7 @@ async def test_oracle_session_callback_variants_and_sqlspec_hooks() -> None:
         def close(self) -> None:
             return None
 
-    sync_conn = _SyncConn()
+    sync_conn: Any = _SyncConn()
     SyncOraclePool.invoke_session_callback(lambda conn: events.append(("1arg", conn)), sync_conn, "tag-a")
     SyncOraclePool.invoke_session_callback(
         lambda conn, tag: events.append(("2arg", (conn, tag))),
@@ -3617,147 +2175,6 @@ async def test_oracle_session_callback_variants_and_sqlspec_hooks() -> None:
     assert len(async_cb_calls) == 1
 
 
-@pytest.mark.parametrize("config_cls", [OracleSyncConfig, OracleAsyncConfig])
-@pytest.mark.parametrize(
-    ("bad_kwargs", "expected_match"),
-    [
-        ({"thick_mode": True}, "thick"),
-        ({"lib_dir": "/opt/oracle/instantclient"}, "thick"),
-        ({"unknown_pool_option": 123}, "unknown_pool_option"),
-    ],
-)
-def test_oracle_sqlspec_rejects_unsupported_pool_params(
-    config_cls: type[Any],
-    bad_kwargs: dict[str, Any],
-    expected_match: str,
-) -> None:
-    """`OracleSyncConfig` and `OracleAsyncConfig` reject thick-mode and unknown `OraclePoolParams` keys."""
-    with pytest.raises(ImproperConfigurationError, match=expected_match):
-        config_cls(
-            dsn="oracle://scott:tiger@localhost:1521/FREEPDB1",
-            share_pool=False,
-            connection_config=bad_kwargs,
-        )
-
-
-@pytest.mark.parametrize(
-    "param_key",
-    sorted({*OracleConnectionParams.__annotations__, *OraclePoolParams.__annotations__}),
-)
-def test_oracle_sqlspec_param_typeddict_keys_are_not_rejected_as_unknown(param_key: str) -> None:
-    """Every key the Oracle parameter TypedDicts declare reaches value validation instead of the unknown-key error."""
-    message = ""
-    try:
-        OracleSyncConfig(
-            dsn="oracle://scott:tiger@localhost:1521/FREEPDB1",
-            share_pool=False,
-            connection_config={param_key: None},
-        )
-    except (ImproperConfigurationError, TypeError, AttributeError) as exc:
-        message = str(exc)
-
-    assert "parameter(s)" not in message
-
-
-@pytest.mark.parametrize(
-    ("auth_kwargs", "expected_auth_mode"),
-    [
-        pytest.param({}, "password", id="default"),
-        pytest.param({"externalauth": True}, "external", id="externalauth-flag"),
-        pytest.param({"auth_mode": "external"}, "external", id="explicit-external"),
-        pytest.param({"externalauth": True, "auth_mode": "external"}, "external", id="both"),
-    ],
-)
-def test_oracle_config_auth_mode_reports_external_authentication(
-    auth_kwargs: dict[str, Any],
-    expected_auth_mode: str,
-) -> None:
-    """`OracleConfig.auth_mode` reads `external` whenever `externalauth=True`, matching `to_client_kwargs()`."""
-    cfg = OracleConfig(dsn="oracle://alias_entry", **auth_kwargs)
-
-    assert (cfg.auth_mode, cfg.to_client_kwargs()["auth_mode"]) == (expected_auth_mode, expected_auth_mode)
-
-
-def test_oracle_native_objects_support_weakref_and_cursor_rowfactory_validation() -> None:
-    """Native Oracle clients, pools, and cursors support weak references and validate `rowfactory`."""
-    refs: weakref.WeakSet[Any] = weakref.WeakSet()
-    sync_client = _oracle.SyncOracleClient(host="nonexistent.invalid", service_name="FREEPDB1")
-    async_client = _oracle.AsyncOracleClient(host="nonexistent.invalid", service_name="FREEPDB1")
-    sync_pool = _oracle.SyncOraclePool(host="nonexistent.invalid", service_name="FREEPDB1", min_size=0, max_size=1)
-    async_pool = _oracle.AsyncOraclePool(host="nonexistent.invalid", service_name="FREEPDB1", min_size=0, max_size=1)
-    sync_cursor = sync_client.cursor()
-    async_cursor = async_client.cursor()
-
-    refs.add(sync_client)
-    refs.add(async_client)
-    refs.add(sync_pool)
-    refs.add(async_pool)
-    refs.add(sync_cursor)
-    refs.add(async_cursor)
-    assert len(refs) == 6
-    assert weakref.ref(sync_client)() is sync_client
-    assert weakref.ref(async_cursor)() is async_cursor
-
-    assert sync_cursor.rowfactory is None
-    assert async_cursor.rowfactory is None
-
-    def _factory(*cols: Any) -> dict[str, Any]:
-        return {"cols": cols}
-
-    sync_cursor.rowfactory = _factory
-    async_cursor.rowfactory = _factory
-    assert sync_cursor.rowfactory is _factory
-    assert async_cursor.rowfactory is _factory
-    sync_cursor.rowfactory = None
-    async_cursor.rowfactory = None
-    assert sync_cursor.rowfactory is None
-    assert async_cursor.rowfactory is None
-
-    with pytest.raises(TypeError):
-        sync_cursor.rowfactory = cast("Any", 42)
-    with pytest.raises(TypeError):
-        async_cursor.rowfactory = cast("Any", "not-callable")
-
-    with pytest.raises((InterfaceError, ProgrammingError, ValueError)):
-        sync_cursor.callproc("bad; DROP TABLE x")
-    with pytest.raises((InterfaceError, ProgrammingError, ValueError)):
-        sync_cursor.callfunc("bad; DROP TABLE x", int)
-    with pytest.raises(ProgrammingError, match="NOT_A_TYPE"):
-        sync_cursor.callfunc("pkg.fn", "NOT_A_TYPE")
-    with pytest.raises(TypeError, match="return_type"):
-        sync_cursor.callfunc("pkg.fn", cast("Any", object()))
-
-    sync_cursor.close()
-    sync_client.close()
-    sync_pool.close()
-
-
-@pytest.mark.parametrize("value", ["compatible", " Compatible "])
-def test_oracle_config_accepts_compatible_tls_profile(value: str) -> None:
-    """`OracleConfig` accepts the compatible TLS profile and forwards it to the native client kwargs."""
-    cfg = OracleConfig(host="db.internal", service_name="FREEPDB1", tls_profile=value)
-    assert cfg.tls_profile == "compatible"
-    assert cfg.to_client_kwargs()["tls_profile"] == "compatible"
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "match_pattern"),
-    [
-        ({"tls_profile": "modern"}, "expected `compatible` or `strict`"),
-        ({"tls_profile": "strict"}, "not available for the Oracle driver"),
-        ({"tls_profile": "strict", "protocol": "tcp"}, "not available for the Oracle driver"),
-        ({"tls_profile": "strict", "protocol": "tcps"}, "not available for the Oracle driver"),
-    ],
-)
-def test_oracle_tls_profile_rejects_unknown_and_strict(kwargs: dict[str, Any], match_pattern: str) -> None:
-    """`OracleConfig` and the native client reject an unknown TLS profile and the strict profile."""
-    with pytest.raises(ImproperConfigurationError, match=match_pattern):
-        OracleConfig(host="db.internal", service_name="FREEPDB1", **kwargs)
-    with pytest.raises(Exception, match=match_pattern) as exc_info:
-        _oracle.SyncOracleClient(host="db.internal", port=1521, service_name="FREEPDB1", user="hr", **kwargs)
-    assert not isinstance(exc_info.value, TypeError)
-
-
 def test_oracle_driver_and_pool_base_mro_and_shared_limits() -> None:
     """Verify sync and async Oracle pools report matching limits and stats."""
     cfg = OracleConfig(host="db.internal", service_name="FREEPDB1", pool_min_size=1, pool_max_size=4)
@@ -3769,26 +2186,6 @@ def test_oracle_driver_and_pool_base_mro_and_shared_limits() -> None:
         async_pool.size,
     )
     assert sync_pool.stats() == async_pool.stats()
-
-
-def test_oracle_tns_connect_and_data_packets_roundtrip() -> None:
-    """Verify `encode_tns_connect_packet` and `encode_tns_data_packet` encode exact TNS wire frames."""
-    descriptor = (
-        "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=localhost)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=FREEPDB1)))"
-    )
-    connect_pkt = OracleCore.encode_tns_connect_packet(descriptor)
-    pkt_type, flags, payload = OracleCore.decode_tns_packet(connect_pkt)
-    assert pkt_type == 1
-    assert flags == 0
-    assert payload == descriptor.encode("utf-8")
-    assert len(connect_pkt) == 58 + len(payload)
-
-    data_pkt = OracleCore.encode_tns_data_packet(0x0040, b"hello")
-    data_type, data_flags, data_payload = OracleCore.decode_tns_packet(data_pkt)
-    assert data_type == 6
-    assert data_flags == 0x0040
-    assert data_payload == b"hello"
-    assert len(data_pkt) == 15
 
 
 @pytest.mark.anyio
@@ -3849,41 +2246,204 @@ async def test_oracle_pool_checkout_session_callbacks_and_driver_close() -> None
     assert async_stub.closed is True
 
 
-def test_oracle_config_session_callback_narrowed_catch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Wrap ValueError from validate_identifier as ImproperConfigurationError while propagating unexpected errors."""
-    with pytest.raises(ImproperConfigurationError, match="Invalid Oracle session_callback"):
-        OracleConfig(session_callback="bad;proc")
+def test_oracle_core_build_session_and_clear_context_set_identifier_default() -> None:
+    """Verify default USERENV namespace builds DBMS_SESSION.SET_IDENTIFIER and CLEAR_IDENTIFIER."""
+    cfg = OracleConfig()
+    assert cfg.context_namespace == "USERENV"
+    assert cfg.context_package_proc is None
+    assert cfg.context_clear_proc is None
 
-    def _boom(*args: Any, **kwargs: Any) -> str:
-        _ = (args, kwargs)
-        msg = "unexpected identifier validator failure"
-        raise RuntimeError(msg)
+    set_sql, set_params = OracleCore.build_session_context_sql("acme-42")
+    assert set_sql == "BEGIN DBMS_SESSION.SET_IDENTIFIER(:value); END;"
+    assert set_params == {"value": "acme-42"}
 
-    monkeypatch.setattr("vertebra.db.adapters.oracle.config.validate_identifier", _boom)
-    with pytest.raises(RuntimeError, match="unexpected identifier validator failure"):
-        OracleConfig(session_callback="pkg.init_session")
+    clear_sql, clear_params = OracleCore.build_clear_context_sql()
+    assert clear_sql == "BEGIN DBMS_SESSION.CLEAR_IDENTIFIER; END;"
+    assert clear_params == {}
 
 
-def test_oracle_core_decode_oson_narrowed_catch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Convert JSON ValueError and TypeError inside OSON frames to DataError while propagating unexpected errors."""
-    bad_json_frame = OracleCore.encode_oson_payload(b"{not-valid-json")
-    with pytest.raises(DataError, match="Invalid JSON payload inside OSON frame"):
-        OracleCore.decode_oson(bad_json_frame)
+def test_oracle_core_build_session_and_clear_context_trusted_package() -> None:
+    """Verify trusted context package procedures and custom namespaces build parameterized PL/SQL blocks."""
+    scope_cfg = TenantScopeConfig(setting_name="app.tenant_id")
+    set_sql, set_params = OracleCore.build_session_context_sql(
+        "acme-42",
+        scope_cfg,
+        namespace="VERTEBRA_CTX",
+        context_package_proc="APP_SEC.CTX_PKG.SET_ATTR",
+    )
+    assert set_sql == "BEGIN APP_SEC.CTX_PKG.SET_ATTR(:namespace, :attribute, :value); END;"
+    assert set_params == {"namespace": "VERTEBRA_CTX", "attribute": "tenant_id", "value": "acme-42"}
 
-    def _type_error(data: Any) -> Any:
-        _ = data
-        msg = "bad json buffer type"
-        raise TypeError(msg)
+    clear_sql, clear_params = OracleCore.build_clear_context_sql(
+        scope_cfg,
+        namespace="VERTEBRA_CTX",
+        context_clear_proc="APP_SEC.CTX_PKG.CLEAR_ATTR",
+    )
+    assert clear_sql == "BEGIN APP_SEC.CTX_PKG.CLEAR_ATTR(:namespace, :attribute); END;"
+    assert clear_params == {"namespace": "VERTEBRA_CTX", "attribute": "tenant_id"}
 
-    monkeypatch.setattr(oracle_core_mod, "decode_json", _type_error)
-    with pytest.raises(DataError, match="Invalid JSON payload inside OSON frame"):
-        OracleCore.decode_oson(OracleCore.encode_oson_payload(b"{}"))
+    direct_sql, direct_params = OracleCore.build_session_context_sql(
+        "acme-42",
+        scope_cfg,
+        namespace="VERTEBRA_CTX",
+    )
+    assert direct_sql == "BEGIN DBMS_SESSION.SET_CONTEXT(:namespace, :attribute, :value); END;"
+    assert direct_params == {"namespace": "VERTEBRA_CTX", "attribute": "tenant_id", "value": "acme-42"}
 
-    def _boom(data: Any) -> Any:
-        _ = data
-        msg = "unexpected decoder failure"
-        raise RuntimeError(msg)
+    direct_clear_sql, direct_clear_params = OracleCore.build_clear_context_sql(
+        scope_cfg,
+        namespace="VERTEBRA_CTX",
+    )
+    assert direct_clear_sql == "BEGIN DBMS_SESSION.CLEAR_CONTEXT(:namespace, NULL, :attribute); END;"
+    assert direct_clear_params == {"namespace": "VERTEBRA_CTX", "attribute": "tenant_id"}
 
-    monkeypatch.setattr(oracle_core_mod, "decode_json", _boom)
-    with pytest.raises(RuntimeError, match="unexpected decoder failure"):
-        OracleCore.decode_oson(OracleCore.encode_oson_payload(b"{}"))
+
+@pytest.mark.parametrize(
+    "bad_proc",
+    [
+        "PKG.PROC; DROP USER system",
+        "PKG.PROC()",
+        "PKG.PROC -- comment",
+        "123PKG.PROC",
+    ],
+)
+def test_oracle_core_rejects_malicious_context_package_proc(bad_proc: str) -> None:
+    """Verify PL/SQL injection in context_package_proc or context_clear_proc raises ValueError."""
+    with pytest.raises(ValueError, match="Invalid"):
+        OracleCore.build_session_context_sql("acme-42", context_package_proc=bad_proc)
+    with pytest.raises(ValueError, match="Invalid"):
+        OracleCore.build_clear_context_sql(context_clear_proc=bad_proc)
+
+
+@pytest.mark.anyio
+async def test_tenant_connection_scope_resets_on_rollback_and_evicts_on_reset_error() -> None:
+    """Verify SyncTenantConnectionScope and AsyncTenantConnectionScope reset on rollback and evict on reset failure."""
+    sync_ok = _SyncDriverDouble(fail_reset=False)
+    with pytest.raises(RuntimeError, match="rolled back body"), SyncTenantConnectionScope(sync_ok, "tenant-a"):
+        raise RuntimeError("rolled back body")
+    assert sync_ok.evicted is False
+    assert [e[0] for e in sync_ok.events] == ["enter", "exit"]
+    assert sync_ok.events[1][1] == ("BEGIN DBMS_SESSION.CLEAR_IDENTIFIER; END;", {})
+
+    sync_bad = _SyncDriverDouble(fail_reset=True)
+    with pytest.raises(OperationalError, match="ORA-03113"), SyncTenantConnectionScope(sync_bad, "tenant-a"):
+        pass
+    assert sync_bad.evicted is True
+    assert [e[0] for e in sync_bad.events] == ["enter", "exit", "evict"]
+
+    async_ok = _AsyncDriverDouble(fail_reset=False)
+    with pytest.raises(RuntimeError, match="async body failure"):
+        async with AsyncTenantConnectionScope(async_ok, "tenant-a"):
+            raise RuntimeError("async body failure")
+    assert async_ok.evicted is False
+    assert [e[0] for e in async_ok.events] == ["enter", "exit"]
+
+    async_bad = _AsyncDriverDouble(fail_reset=True)
+    with pytest.raises(OperationalError, match="ORA-03113"):
+        async with AsyncTenantConnectionScope(async_bad, "tenant-a"):
+            pass
+    assert async_bad.evicted is True
+    assert [e[0] for e in async_bad.events] == ["enter", "exit", "evict"]
+
+
+@pytest.mark.anyio
+async def test_sqlspec_oracle_drivers_declare_named_colon_and_compile_stack() -> None:
+    """Verify OracleSyncDriver and OracleAsyncDriver declare NAMED_COLON and execute_stack uses pipeline()."""
+    assert OracleSyncDriver._execution_parameter_style == ParameterStyle.NAMED_COLON
+    assert OracleAsyncDriver._execution_parameter_style == ParameterStyle.NAMED_COLON
+
+    cols = [_oracle.OracleColumn("ID", "NUMBER"), _oracle.OracleColumn("LABEL", "VARCHAR2")]
+    sync_stub = _StubSyncOracleClient()
+    sync_stub.queued_pipeline.append(
+        [
+            _oracle.OraclePipelineOutcome("completed", _oracle.OracleQueryResult([], [], rowcount=1)),
+            _oracle.OraclePipelineOutcome("completed", _oracle.OracleQueryResult(cols, [(7, "seven")], rowcount=1)),
+        ]
+    )
+    with SyncOracleDriver(client=sync_stub) as native_sync:
+        sync_adapter = OracleSyncDriver(native_sync)
+        stmt = sync_adapter.prepare_statement("SELECT id, label FROM items WHERE id = ?", (7,))
+        compiled_sql, compiled_params = stmt.compile()
+        assert "?" not in compiled_sql
+        assert ":" in compiled_sql
+        assert compiled_params
+
+        stack = (
+            StatementStack()
+            .push_execute("INSERT INTO items (id, label) VALUES (?, ?)", 7, "seven")
+            .push_execute("SELECT id, label FROM items WHERE id = ?", 7)
+        )
+        stack_results = sync_adapter.execute_stack(stack)
+        assert len(stack_results) == 2
+        assert stack_results[0].rows_affected == 1
+        assert stack_results[1].result is not None
+        assert stack_results[1].result.data == [{"id": 7, "label": "seven"}]
+
+    async_stub = _StubAsyncOracleClient()
+    async_stub.queued_pipeline.append(
+        [
+            _oracle.OraclePipelineOutcome("completed", _oracle.OracleQueryResult([], [], rowcount=1)),
+            _oracle.OraclePipelineOutcome("completed", _oracle.OracleQueryResult(cols, [(9, "nine")], rowcount=1)),
+        ]
+    )
+    async with AsyncOracleDriver(client=async_stub) as native_async:
+        async_adapter = OracleAsyncDriver(native_async)
+        astack = (
+            StatementStack()
+            .push_execute("INSERT INTO items (id, label) VALUES (?, ?)", 9, "nine")
+            .push_execute("SELECT id, label FROM items WHERE id = ?", 9)
+        )
+        astack_results = await async_adapter.execute_stack(astack)
+        assert len(astack_results) == 2
+        assert astack_results[0].rows_affected == 1
+        assert astack_results[1].result is not None
+        assert astack_results[1].result.data == [{"id": 9, "label": "nine"}]
+
+
+@pytest.mark.anyio
+async def test_sqlspec_oracle_apply_tenant_predicate_and_driver_scope_dispatches() -> None:
+    """Verify apply_tenant_predicate and driver tenant scope hooks issue SET_IDENTIFIER or trusted PL/SQL."""
+    sync_stub = _StubSyncOracleClient()
+    with SyncOracleDriver(client=sync_stub) as sync_default:
+        sync_adapter_default = OracleSyncDriver(sync_default)
+        pred_sql = sync_adapter_default.apply_tenant_predicate(TenantPredicate(tenant_value="t-99"))
+        assert pred_sql == "tenant_id = :tenant_id"
+        default_execs = [payload for kind, payload in sync_stub.calls if kind == "execute"]
+        assert default_execs[0]["sql"] == "BEGIN DBMS_SESSION.SET_IDENTIFIER(:value); END;"
+        assert default_execs[0]["params"] == {"value": "t-99"}
+
+        with SyncTenantConnectionScope(sync_default, "scoped-sync"):
+            assert sync_default._session_context[("USERENV", "tenant_id")] == "scoped-sync"
+        assert ("USERENV", "tenant_id") not in sync_default._session_context
+        default_execs = [payload for kind, payload in sync_stub.calls if kind == "execute"]
+        assert default_execs[2]["sql"] == "BEGIN DBMS_SESSION.CLEAR_IDENTIFIER; END;"
+
+    trusted_cfg = OracleConfig(
+        context_namespace="APP_CTX",
+        context_package_proc="SEC_PKG.SET_CTX",
+        context_clear_proc="SEC_PKG.CLEAR_CTX",
+    )
+    trusted_sync_stub = _StubSyncOracleClient()
+    with SyncOracleDriver(trusted_cfg, client=trusted_sync_stub) as sync_trusted:
+        sync_adapter_trusted = OracleSyncDriver(sync_trusted)
+        assert (
+            sync_adapter_trusted.apply_tenant_predicate(TenantPredicate(tenant_value="t-tr"))
+            == "tenant_id = :tenant_id"
+        )
+        trusted_execs = [payload for kind, payload in trusted_sync_stub.calls if kind == "execute"]
+        assert trusted_execs[0]["sql"] == "BEGIN SEC_PKG.SET_CTX(:namespace, :attribute, :value); END;"
+        with SyncTenantConnectionScope(sync_trusted, "scoped-trusted"):
+            assert sync_trusted._session_context[("APP_CTX", "tenant_id")] == "scoped-trusted"
+        trusted_execs = [payload for kind, payload in trusted_sync_stub.calls if kind == "execute"]
+        assert trusted_execs[2]["sql"] == "BEGIN SEC_PKG.CLEAR_CTX(:namespace, :attribute); END;"
+
+    trusted_async_stub = _StubAsyncOracleClient()
+    async with AsyncOracleDriver(trusted_cfg, client=trusted_async_stub) as async_trusted:
+        async_adapter_trusted = OracleAsyncDriver(async_trusted)
+        apred = await async_adapter_trusted.apply_tenant_predicate(TenantPredicate(tenant_value="async-tr"))
+        assert apred == "tenant_id = :tenant_id"
+        async with AsyncTenantConnectionScope(async_trusted, "async-scoped"):
+            assert async_trusted._session_context[("APP_CTX", "tenant_id")] == "async-scoped"
+        assert ("APP_CTX", "tenant_id") not in async_trusted._session_context
+        async_execs = [payload for kind, payload in trusted_async_stub.calls if kind == "execute"]
+        assert async_execs[2]["sql"] == "BEGIN SEC_PKG.CLEAR_CTX(:namespace, :attribute); END;"

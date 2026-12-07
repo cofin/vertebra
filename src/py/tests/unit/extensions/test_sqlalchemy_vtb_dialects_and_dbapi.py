@@ -38,8 +38,8 @@ from sqlalchemy.schema import CreateTable
 from sqlalchemy.util.concurrency import greenlet_spawn
 
 import vertebra._oracle as _oracle_native
+from tests.unit.db.adapters.oracle._doubles import _StubAsyncOracleClient, _StubSyncOracleClient
 from tests.unit.db.adapters.postgres._doubles.ports import FakePostgresCluster, FakeSyncPostgresPool
-from tests.unit.db.oracle_test_doubles import _StubAsyncOracleClient, _StubSyncOracleClient
 from tests.unit.extensions.sqlspec._doubles import NativeBindConnection
 from vertebra._sqlite import AsyncSQLiteCursor, SyncSQLiteCursor
 from vertebra.db import DatabaseRegistry
