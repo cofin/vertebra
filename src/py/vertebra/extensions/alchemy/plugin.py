@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal, Protocol, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, overload
 from urllib.parse import unquote
 
 from advanced_alchemy.config import EngineConfig as BaseEngineConfig
 
 from vertebra.cache import SyncCacheStore
-from vertebra.db.registry import SCHEME_REGISTRY
 from vertebra.extensions.alchemy.cache import (
     CacheConfig,
     CacheManager,
@@ -17,10 +16,17 @@ from vertebra.extensions.alchemy.cache import (
     msgspec_model_deserializer,
     msgspec_model_serializer,
 )
+from vertebra.extensions.alchemy.config import (
+    AlchemyAsyncConfig,
+    AlchemySyncConfig,
+    _has_multi_url_routing,
+    _normalize_routing_config,
+    normalize_alchemy_url,
+)
 from vertebra.extensions.alchemy.storage import ObjectStoreBackend, register_storage_backend
 from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
-from vertebra.typing import MissingDependencyError
+from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import import_optional
 
 try:
@@ -93,12 +99,20 @@ if TYPE_CHECKING:
         SQLAlchemyPlugin: Callable[..., object]
 
 
-type FrameworkHost = Literal["litestar", "fastapi", "starlette", "flask"]
+type FrameworkHost = Literal["vertebra", "litestar", "fastapi", "starlette", "flask"]
 type AsyncAlchemyConfig = (
-    SQLAlchemyAsyncConfig | FastAPISQLAlchemyAsyncConfig | StarletteSQLAlchemyAsyncConfig | FlaskSQLAlchemyAsyncConfig
+    AlchemyAsyncConfig
+    | SQLAlchemyAsyncConfig
+    | FastAPISQLAlchemyAsyncConfig
+    | StarletteSQLAlchemyAsyncConfig
+    | FlaskSQLAlchemyAsyncConfig
 )
 type SyncAlchemyConfig = (
-    SQLAlchemySyncConfig | FastAPISQLAlchemySyncConfig | StarletteSQLAlchemySyncConfig | FlaskSQLAlchemySyncConfig
+    AlchemySyncConfig
+    | SQLAlchemySyncConfig
+    | FastAPISQLAlchemySyncConfig
+    | StarletteSQLAlchemySyncConfig
+    | FlaskSQLAlchemySyncConfig
 )
 type BrokerTransportInput = (
     SyncSHMSessionBroker
@@ -109,7 +123,7 @@ type BrokerTransportInput = (
     | AsyncSHMBrokerTransport
 )
 
-_SUPPORTED_FRAMEWORKS: tuple[FrameworkHost, ...] = ("litestar", "fastapi", "starlette", "flask")
+_SUPPORTED_FRAMEWORKS: tuple[FrameworkHost, ...] = ("vertebra", "litestar", "fastapi", "starlette", "flask")
 
 __all__ = (
     "create_alchemy_plugin",
@@ -120,33 +134,6 @@ __all__ = (
     "create_sync_alchemy_config",
     "normalize_alchemy_url",
 )
-
-
-def normalize_alchemy_url(connection_string: str, *, is_async: bool = True) -> str:
-    """Normalize shorthand URLs across registered database configs into canonical `+vtb` / `+vtb_async` dialect URLs."""
-    if "://" not in connection_string:
-        return connection_string
-    scheme, rest = connection_string.split("://", 1)
-    if "+" in scheme:
-        return connection_string
-    lowered = scheme.lower()
-    driver_suffix = "+vtb_async" if is_async else "+vtb"
-    cfg_cls = SCHEME_REGISTRY.get(lowered)
-    if cfg_cls is not None:
-        target_engine = "spangres" if lowered == "spangres" else cfg_cls.url_schemes[0]
-        if target_engine in (
-            "postgresql",
-            "mysql",
-            "sqlite",
-            "oracle",
-            "mssql",
-            "duckdb",
-            "bigquery",
-            "spanner",
-            "spangres",
-        ):
-            return f"{target_engine}{driver_suffix}://{rest}"
-    return connection_string
 
 
 def _import_framework_extension(framework: FrameworkHost) -> _FrameworkExtensionModule:
@@ -168,11 +155,28 @@ def _resolve_framework_types(
     if framework not in _SUPPORTED_FRAMEWORKS:
         msg = f"Unsupported framework host: {framework!r}. Expected one of {_SUPPORTED_FRAMEWORKS}"
         raise ValueError(msg)
+    if framework == "vertebra":
+        native_cfg: type[AsyncAlchemyConfig] | type[SyncAlchemyConfig] = (
+            AlchemyAsyncConfig if is_async else AlchemySyncConfig
+        )
+        return native_cfg, BaseEngineConfig
     mod = _import_framework_extension(framework)
     resolved_cfg: type[AsyncAlchemyConfig] | type[SyncAlchemyConfig] = (
         mod.SQLAlchemyAsyncConfig if is_async else mod.SQLAlchemySyncConfig
     )
     return resolved_cfg, mod.EngineConfig
+
+
+def _probe_external_config_source(target_cls: Any) -> tuple[str | None, Any]:
+    """Probe Advanced Alchemy's ``from_pyproject`` / ``from_env`` loaders for an external connection string."""
+    loader = getattr(target_cls, "from_pyproject", None) or getattr(target_cls, "from_env", None)
+    if not callable(loader):
+        return None, None
+    probed = loader()
+    probed_conn = getattr(probed, "connection_string", None)
+    if isinstance(probed_conn, str) and probed_conn.strip():
+        return probed_conn.strip(), loader
+    return None, None
 
 
 def _resolve_probe_url(
@@ -211,26 +215,41 @@ def _build_alchemy_config[ConfigT](
     kwargs: dict[str, object],
 ) -> ConfigT | AsyncAlchemyConfig | SyncAlchemyConfig:
     """Validate source cardinality, resolve host config types, and construct an Alchemy config."""
+    explicit_empty_conn = connection_string is not None and not connection_string.strip()
     normalized_conn = connection_string if connection_string is not None and connection_string.strip() else None
     source_count = sum(source is not None for source in (normalized_conn, routing_config, engine_instance))
-    if source_count == 0:
-        msg = f"{fn_name} requires one of connection_string, routing_config, or engine_instance"
-        raise ValueError(msg)
     if source_count > 1:
         msg = f"{fn_name} accepts only one of connection_string, routing_config, or engine_instance"
         raise ValueError(msg)
 
     resolved_host_cfg_cls, engine_config_cls = _resolve_framework_types(framework, is_async=is_async)
-    target_cls: Callable[..., ConfigT | AsyncAlchemyConfig | SyncAlchemyConfig] = (
-        cast("Callable[..., ConfigT]", config_cls)
-        if config_cls is not None
-        else cast("Callable[..., AsyncAlchemyConfig | SyncAlchemyConfig]", resolved_host_cfg_cls)
-    )
+    target_cls: Any = config_cls if config_cls is not None else resolved_host_cfg_cls
+
+    external_loader: Any = None
+    if source_count == 0:
+        if explicit_empty_conn:
+            msg = f"{fn_name} requires one of connection_string, routing_config, or engine_instance"
+            raise ValueError(msg)
+        external_conn, external_loader = _probe_external_config_source(target_cls)
+        if external_conn is None:
+            msg = f"{fn_name} requires one of connection_string, routing_config, or engine_instance"
+            raise ValueError(msg)
+        normalized_conn = external_conn
+
+    if broker is not None and _has_multi_url_routing(routing_config):
+        msg = (
+            f"{fn_name} does not support single-URL broker pool attachment with multi-URL routing_config; "
+            "configure per-engine pools or use a single-URL configuration"
+        )
+        raise ImproperConfigurationError(msg)
 
     resolved_url = normalize_alchemy_url(normalized_conn, is_async=is_async) if normalized_conn is not None else None
+    resolved_routing = (
+        _normalize_routing_config(routing_config, is_async=is_async) if routing_config is not None else None
+    )
     _register_storage_if_provided(storage_backend, storage_key)
 
-    probe_url = _resolve_probe_url(resolved_url, routing_config, engine_instance)
+    probe_url = _resolve_probe_url(resolved_url, resolved_routing, engine_instance)
     _prepare_engine_config(
         probe_url,
         broker,
@@ -243,12 +262,14 @@ def _build_alchemy_config[ConfigT](
 
     if resolved_url is not None:
         kwargs["connection_string"] = resolved_url
-    if routing_config is not None:
-        kwargs["routing_config"] = routing_config
+    if resolved_routing is not None:
+        kwargs["routing_config"] = resolved_routing
     if engine_instance is not None:
         kwargs["engine_instance"] = engine_instance
 
-    return target_cls(**kwargs)
+    if external_loader is not None:
+        return cast("ConfigT | AsyncAlchemyConfig | SyncAlchemyConfig", external_loader(**kwargs))
+    return cast("ConfigT | AsyncAlchemyConfig | SyncAlchemyConfig", target_cls(**kwargs))
 
 
 @overload
@@ -265,6 +286,22 @@ def create_async_alchemy_config[ConfigT](
     config_cls: type[ConfigT],
     **kwargs: object,
 ) -> ConfigT: ...
+
+
+@overload
+def create_async_alchemy_config(
+    connection_string: str | None = None,
+    *,
+    framework: Literal["vertebra"],
+    routing_config: RoutingConfig | None = None,
+    engine_instance: AsyncEngine | None = None,
+    broker: BrokerTransportInput | None = None,
+    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_key: str = "default",
+    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    config_cls: None = None,
+    **kwargs: object,
+) -> AlchemyAsyncConfig: ...
 
 
 @overload
@@ -394,6 +431,22 @@ def create_sync_alchemy_config[ConfigT](
     config_cls: type[ConfigT],
     **kwargs: object,
 ) -> ConfigT: ...
+
+
+@overload
+def create_sync_alchemy_config(
+    connection_string: str | None = None,
+    *,
+    framework: Literal["vertebra"],
+    routing_config: RoutingConfig | None = None,
+    engine_instance: Engine | None = None,
+    broker: BrokerTransportInput | None = None,
+    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_key: str = "default",
+    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    config_cls: None = None,
+    **kwargs: object,
+) -> AlchemySyncConfig: ...
 
 
 @overload

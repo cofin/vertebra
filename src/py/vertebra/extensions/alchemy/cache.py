@@ -452,6 +452,15 @@ class ZeroCopyServiceMixin:
         format: Literal["msgpack", "json"] = "msgpack",
     ) -> OffsetPagination[ModelDTOT]: ...
 
+    @overload
+    def to_schema(
+        self,
+        data: CursorPagination[Any],
+        *,
+        schema_type: type[ModelDTOT],
+        format: Literal["msgpack", "json"] = "msgpack",
+    ) -> CursorPagination[ModelDTOT]: ...
+
     def to_schema(
         self,
         data: ModelOrRowMappingT
@@ -463,7 +472,8 @@ class ZeroCopyServiceMixin:
         | Row[Any]
         | Sequence[Row[Any]]
         | Mapping[str, object]
-        | Sequence[Mapping[str, object]],
+        | Sequence[Mapping[str, object]]
+        | CursorPagination[Any],
         total: int | None = None,
         filters: Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None = None,
         *,
@@ -481,16 +491,45 @@ class ZeroCopyServiceMixin:
     ):
         """Convert ORM model instance(s) into ``schema_type``, ``OffsetPagination``, or ``CursorPagination``."""
         _ = format
+        if isinstance(data, CursorPagination):
+            if schema_type is None:
+                return cast("CursorPagination[ModelOrRowMappingT]", data)
+            projected_cursor_items = _project_sequence_items(self, list(data.items), schema_type)
+            return cast(
+                "CursorPagination[ModelDTOT]",
+                CursorPagination(
+                    items=projected_cursor_items,
+                    limit=data.limit,
+                    next_cursor=data.next_cursor,
+                    previous_cursor=data.previous_cursor,
+                    has_next=data.has_next,
+                    has_previous=data.has_previous,
+                ),
+            )
+
         resolved_filters = filters if filters is not None else ()
         cursor_page = ResultConverter._to_cursor_page(
             cast("ResultConverter", self),
             data,
             resolved_filters,
-            schema_type,
+            None,
             pagination_type,
         )
         if cursor_page is not None:
-            return cursor_page
+            if schema_type is None:
+                return cast("CursorPagination[ModelOrRowMappingT]", cursor_page)
+            projected_items = _project_sequence_items(self, list(cursor_page.items), schema_type)
+            return cast(
+                "CursorPagination[ModelDTOT]",
+                CursorPagination(
+                    items=projected_items,
+                    limit=cursor_page.limit,
+                    next_cursor=cursor_page.next_cursor,
+                    previous_cursor=cursor_page.previous_cursor,
+                    has_next=cursor_page.has_next,
+                    has_previous=cursor_page.has_previous,
+                ),
+            )
         if schema_type is None:
             if isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray)):
                 return cast(
@@ -499,18 +538,19 @@ class ZeroCopyServiceMixin:
                 )
             return cast("ModelOrRowMappingT", data)
 
-        if not hasattr(schema_type, "__pydantic_validator__"):
+        if isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray)):
+            items = list(data)
+            projected_seq = _project_sequence_zero_copy(items, schema_type)
+            if projected_seq is not None:
+                return cast("OffsetPagination[ModelDTOT]", _build_pagination(projected_seq, filters, total))
+        elif not hasattr(schema_type, "__pydantic_validator__"):
             plan = ZeroCopyCodecRegistry.compile(schema_type)
-            if plan.kind in ("msgspec", "dataclass", "attrs"):
-                if isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray)):
-                    items = list(data)
-                    if not items:
-                        return cast("OffsetPagination[ModelDTOT]", _build_pagination([], filters, total))
-                    if not isinstance(items[0], Mapping) and hasattr(items[0], "__dict__"):
-                        projected = cast("list[ModelDTOT]", plan.orm_to_struct(items))
-                        return _build_pagination(projected, filters, total)
-                elif not isinstance(data, Mapping) and hasattr(data, "__dict__"):
-                    return cast("ModelDTOT", plan.orm_to_struct(data))
+            if (
+                plan.kind in ("msgspec", "dataclass", "attrs")
+                and not isinstance(data, Mapping)
+                and hasattr(data, "__dict__")
+            ):
+                return cast("ModelDTOT", plan.orm_to_struct(data))
 
         converter_fn: Any = ResultConverter.to_schema
         return cast(
@@ -566,3 +606,34 @@ def create_cache_config(
         deserializer=msgspec_model_deserializer,
         region_factory=_region_factory,
     )
+
+
+def _project_sequence_zero_copy[T](items: list[Any], schema_type: type[T]) -> list[T] | None:
+    """Project a sequence of ORM models or mappings via ``ZeroCopyCodecRegistry``, or return ``None`` on fallback."""
+    if hasattr(schema_type, "__pydantic_validator__"):
+        return None
+    plan = ZeroCopyCodecRegistry.compile(schema_type)
+    if plan.kind not in ("msgspec", "dataclass", "attrs"):
+        return None
+    if not items:
+        return []
+    first = items[0]
+    if not isinstance(first, Mapping) and hasattr(first, "__dict__"):
+        return cast("list[T]", plan.orm_to_struct(items))
+    if isinstance(first, Mapping):
+        return [cast("T", plan.hydrate_one(dict(item))) for item in items]
+    return None
+
+
+def _project_sequence_items[T](
+    converter: object,
+    items: list[Any],
+    schema_type: type[T],
+) -> list[T]:
+    """Project sequence items via ``ZeroCopyCodecRegistry``, falling back to ``ResultConverter.to_schema``."""
+    projected = _project_sequence_zero_copy(items, schema_type)
+    if projected is not None:
+        return projected
+    converter_fn: Any = ResultConverter.to_schema
+    page = converter_fn(converter, items, schema_type=schema_type)
+    return list(page.items)
