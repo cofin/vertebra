@@ -8,7 +8,7 @@ import inspect
 import io
 from collections.abc import AsyncIterator, Mapping
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import msgspec
@@ -3040,8 +3040,8 @@ async def test_mcp_core_aclose_closes_owned_cache_stores_once(monkeypatch: pytes
 
     session_closes = 0
     broker_closes = 0
-    orig_session_aclose = session_store.aclose
-    orig_broker_close = broker.close
+    orig_session_aclose = cast("Any", session_store).aclose
+    orig_broker_close = cast("Any", broker).close
 
     async def _tracked_session_aclose() -> None:
         nonlocal session_closes
