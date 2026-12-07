@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 
 use bytes::{BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
-use vertebra_postgres::codecs::{INT4_OID, TEXT_OID};
+use vertebra_postgres::codecs::{INT4_OID, JSONB_OID, TEXT_OID, UUID_OID};
 use vertebra_postgres::config::{PostgresConfig, RawPostgresOptions};
 use vertebra_postgres::errors::PostgresError;
 use vertebra_postgres::extended::Parameter;
@@ -522,4 +522,128 @@ async fn partial_send_eof_retires_connection_broken() {
     assert!(conn.is_broken());
     assert!(conn.is_closed());
     dropper.await.unwrap();
+}
+
+fn parse_bind_param_formats(bind_body: &[u8]) -> Vec<i16> {
+    let portal_end = bind_body.iter().position(|&b| b == 0).unwrap() + 1;
+    let stmt_end = portal_end
+        + bind_body[portal_end..]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap()
+        + 1;
+    let count = i16::from_be_bytes([bind_body[stmt_end], bind_body[stmt_end + 1]]) as usize;
+    let mut fmts = Vec::with_capacity(count);
+    let mut pos = stmt_end + 2;
+    for _ in 0..count {
+        fmts.push(i16::from_be_bytes([bind_body[pos], bind_body[pos + 1]]));
+        pos += 2;
+    }
+    fmts
+}
+
+fn parse_parse_param_oids(parse_body: &[u8]) -> Vec<u32> {
+    let stmt_end = parse_body.iter().position(|&b| b == 0).unwrap() + 1;
+    let sql_end = stmt_end + parse_body[stmt_end..].iter().position(|&b| b == 0).unwrap() + 1;
+    let count = i16::from_be_bytes([parse_body[sql_end], parse_body[sql_end + 1]]) as usize;
+    let mut oids = Vec::with_capacity(count);
+    let mut pos = sql_end + 2;
+    for _ in 0..count {
+        oids.push(u32::from_be_bytes([
+            parse_body[pos],
+            parse_body[pos + 1],
+            parse_body[pos + 2],
+            parse_body[pos + 3],
+        ]));
+        pos += 4;
+    }
+    oids
+}
+
+#[tokio::test]
+async fn warm_pipeline_binds_text_values_in_text_format_for_described_uuid_and_jsonb_oids() {
+    for cache_capacity in [64usize, 0usize] {
+        let (client_io, mut srv) = tokio::io::duplex(65536);
+        let stats = Arc::new(WireStats::default());
+        let instrumented = InstrumentedDuplex {
+            inner: client_io,
+            stats: Arc::clone(&stats),
+        };
+        let mut raw = RawPostgresOptions::new("127.0.0.1", "postgres", "appdb");
+        raw.sslmode = "disable".to_string();
+        raw.statement_cache_size = cache_capacity as i64;
+        let cfg = PostgresConfig::validate(raw).unwrap();
+        let mut params = BTreeMap::new();
+        params.insert("DateStyle".to_string(), "ISO, MDY".to_string());
+        params.insert("TimeZone".to_string(), "UTC".to_string());
+        let mut conn = PostgresConnection::from_stream(instrumented, &cfg, params, None);
+
+        let server_task = tokio::spawn(async move {
+            let f1 = read_frontend_until_sync(&mut srv).await;
+            let parse_frame = f1.iter().find(|(tag, _)| *tag == b'P').unwrap();
+            assert_eq!(
+                parse_parse_param_oids(&parse_frame.1),
+                vec![0, 0, INT4_OID],
+                "cold Parse must send OID 0 for untyped PgValue::Text parameters"
+            );
+            let mut resp1 = Vec::new();
+            resp1.extend_from_slice(&frame(b'1', b""));
+            resp1.extend_from_slice(&param_desc(&[UUID_OID, JSONB_OID, INT4_OID]));
+            resp1.extend_from_slice(&row_desc(&[("ok", INT4_OID, 0)]));
+            resp1.extend_from_slice(&frame(b'2', b""));
+            resp1.extend_from_slice(&row_desc(&[("ok", INT4_OID, 0)]));
+            resp1.extend_from_slice(&data_row_single(b"1"));
+            resp1.extend_from_slice(&cmd_complete("SELECT 1"));
+            resp1.extend_from_slice(&frame(b'Z', b"I"));
+            srv.write_all(&resp1).await.unwrap();
+
+            let f2 = read_frontend_until_sync(&mut srv).await;
+            let bind_frame = f2.iter().find(|(tag, _)| *tag == b'B').unwrap();
+            assert_eq!(
+                parse_bind_param_formats(&bind_frame.1),
+                vec![0, 0, 1],
+                "warm Bind must force Format::Text (0) for PgValue::Text against UUID_OID/JSONB_OID while keeping Format::Binary (1) for Int4"
+            );
+            let mut resp2 = Vec::new();
+            if cache_capacity == 0 {
+                resp2.extend_from_slice(&frame(b'1', b""));
+            }
+            resp2.extend_from_slice(&frame(b'2', b""));
+            if cache_capacity == 0 {
+                resp2.extend_from_slice(&row_desc(&[("ok", INT4_OID, 1)]));
+            }
+            resp2.extend_from_slice(&data_row_single(&2_i32.to_be_bytes()));
+            resp2.extend_from_slice(&cmd_complete("SELECT 1"));
+            resp2.extend_from_slice(&frame(b'Z', b"I"));
+            srv.write_all(&resp2).await.unwrap();
+        });
+
+        let sql = "SELECT 1 AS ok WHERE $1::uuid IS NOT NULL AND $2::jsonb IS NOT NULL AND $3 = 7";
+        let make_batch = || {
+            PipelineBatch::new(vec![PipelineOperation::with_parameters(
+                sql,
+                vec![
+                    Parameter::new(PgValue::Text(
+                        "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                    )),
+                    Parameter::new(PgValue::Text("{\"k\":1}".to_string())),
+                    Parameter::new(PgValue::Int4(7)),
+                ],
+            )])
+        };
+
+        let out1 = conn.pipeline_results(&make_batch()).await.unwrap();
+        assert!(matches!(
+            &out1[0],
+            PipelineOutcome::Result(r) if r.rows == vec![vec![PgValue::Int4(1)]]
+        ));
+
+        let out2 = conn.pipeline_results(&make_batch()).await.unwrap();
+        assert!(matches!(
+            &out2[0],
+            PipelineOutcome::Result(r) if r.rows == vec![vec![PgValue::Int4(2)]]
+        ));
+
+        server_task.await.unwrap();
+    }
 }

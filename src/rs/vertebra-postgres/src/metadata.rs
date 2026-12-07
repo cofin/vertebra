@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::codecs::{
     BOOL_OID, BYTEA_OID, CodecContext, DATE_OID, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID,
-    INT8_OID, INTERVAL_OID, JSONB_OID, NUMERIC_OID, RECORD_OID, TEXT_OID, TIME_OID, TIMESTAMP_OID,
+    INT8_OID, INTERVAL_OID, JSONB_OID, NUMERIC_OID, RECORD_OID, TIME_OID, TIMESTAMP_OID,
     TIMESTAMPTZ_OID, TypeCatalog, TypeInfo, TypeKind, UUID_OID, VARBIT_OID,
     decode_value_with_catalog, format_for_oid_with_catalog,
 };
@@ -314,7 +314,7 @@ fn infer_parameter_oid(
         PgValue::Int8(_) => Ok(INT8_OID),
         PgValue::Float4(_) => Ok(FLOAT4_OID),
         PgValue::Float8(_) => Ok(FLOAT8_OID),
-        PgValue::Text(_) => Ok(TEXT_OID),
+        PgValue::Text(_) => Ok(0),
         PgValue::Bytes(_) => Ok(BYTEA_OID),
         PgValue::Uuid(_) => Ok(UUID_OID),
         PgValue::Numeric(_) => Ok(NUMERIC_OID),

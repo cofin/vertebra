@@ -520,11 +520,12 @@ impl PostgresConnection {
                     .collect();
                 let param_formats: Vec<Format> = effective_param_oids
                     .iter()
-                    .map(|&oid| {
-                        if oid != 0 {
-                            format_for_oid_with_catalog(oid, &catalog_snapshot)
-                        } else {
+                    .zip(resolved.parameters.iter())
+                    .map(|(&oid, param)| {
+                        if matches!(param.value, PgValue::Text(_)) || oid == 0 {
                             Format::Text
+                        } else {
+                            format_for_oid_with_catalog(oid, &catalog_snapshot)
                         }
                     })
                     .collect();
@@ -592,11 +593,12 @@ impl PostgresConnection {
                     .collect();
                 let param_formats: Vec<Format> = effective_param_oids
                     .iter()
-                    .map(|&oid| {
-                        if oid != 0 {
-                            format_for_oid_with_catalog(oid, &catalog_snapshot)
-                        } else {
+                    .zip(resolved.parameters.iter())
+                    .map(|(&oid, param)| {
+                        if matches!(param.value, PgValue::Text(_)) || oid == 0 {
                             Format::Text
+                        } else {
+                            format_for_oid_with_catalog(oid, &catalog_snapshot)
                         }
                     })
                     .collect();

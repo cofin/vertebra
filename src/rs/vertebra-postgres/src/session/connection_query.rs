@@ -210,11 +210,12 @@ impl PostgresConnection {
             .collect();
         let param_formats: Vec<crate::result::Format> = effective_param_oids
             .iter()
-            .map(|&oid| {
-                if oid != 0 {
-                    crate::codecs::format_for_oid_with_catalog(oid, &self.type_catalog)
-                } else {
+            .zip(resolved.parameters.iter())
+            .map(|(&oid, param)| {
+                if matches!(param.value, crate::result::PgValue::Text(_)) || oid == 0 {
                     crate::result::Format::Text
+                } else {
+                    crate::codecs::format_for_oid_with_catalog(oid, &self.type_catalog)
                 }
             })
             .collect();
@@ -420,8 +421,12 @@ impl PostgresConnection {
         let param_formats: Vec<crate::result::Format> = resolved
             .parameter_oids
             .iter()
-            .map(|&oid| {
-                if !result_formats.is_empty() && oid != 0 {
+            .zip(resolved.parameters.iter())
+            .map(|(&oid, param)| {
+                if !result_formats.is_empty()
+                    && oid != 0
+                    && !matches!(param.value, crate::result::PgValue::Text(_))
+                {
                     crate::codecs::format_for_oid_with_catalog(oid, &self.type_catalog)
                 } else {
                     crate::result::Format::Text
@@ -1042,8 +1047,9 @@ pub(super) async fn setup_named_portal_on_conn(
     let param_formats: Vec<crate::result::Format> = resolved
         .parameter_oids
         .iter()
-        .map(|&oid| {
-            if oid != 0 {
+        .zip(resolved.parameters.iter())
+        .map(|(&oid, param)| {
+            if oid != 0 && !matches!(param.value, crate::result::PgValue::Text(_)) {
                 crate::codecs::format_for_oid_with_catalog(oid, &conn.type_catalog)
             } else {
                 crate::result::Format::Text
@@ -1530,5 +1536,84 @@ mod tests {
             other => panic!("expected Composite row value, got {other:?}"),
         }
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn negotiate_described_formats_forces_text_for_pgvalue_text_against_uuid_and_jsonb() {
+        let (client_io, _server_io) = tokio::io::duplex(4096);
+        let mut raw = RawPostgresOptions::new("127.0.0.1", "alice", "appdb");
+        raw.sslmode = "disable".to_string();
+        let cfg = crate::config::PostgresConfig::validate(raw).unwrap();
+        let conn = crate::session::PostgresConnection::from_stream(
+            client_io,
+            &cfg,
+            std::collections::BTreeMap::new(),
+            None,
+        );
+
+        let params = vec![
+            crate::extended::Parameter::new(PgValue::Text(
+                "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            )),
+            crate::extended::Parameter::new(PgValue::Text("{\"k\":1}".to_string())),
+            crate::extended::Parameter::new(PgValue::Int4(42)),
+        ];
+        let resolved = crate::metadata::resolve_parameter_metadata_from_catalog(
+            conn.type_catalog(),
+            &params,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.parameter_oids, vec![0, 0, crate::codecs::INT4_OID]);
+        assert!(!resolved.all_formats_known);
+
+        let description = crate::extended::PreparedDescription {
+            parameter_oids: vec![
+                crate::codecs::UUID_OID,
+                crate::codecs::JSONB_OID,
+                crate::codecs::INT4_OID,
+            ],
+            result_columns: vec![
+                crate::result::Column::try_new(
+                    "id",
+                    crate::codecs::UUID_OID,
+                    Format::Text,
+                    -1,
+                    0,
+                    0,
+                )
+                .unwrap(),
+            ],
+        };
+        let (effective_oids, param_formats, result_formats) =
+            conn.negotiate_described_formats(&description, &resolved);
+        assert_eq!(
+            effective_oids,
+            vec![
+                crate::codecs::UUID_OID,
+                crate::codecs::JSONB_OID,
+                crate::codecs::INT4_OID
+            ]
+        );
+        assert_eq!(
+            param_formats,
+            vec![Format::Text, Format::Text, Format::Binary]
+        );
+        assert_eq!(result_formats, vec![Format::Binary]);
+
+        let mut bind_buf = BytesMut::new();
+        crate::extended::encode_bind(
+            "",
+            "vtb_ps_1",
+            &resolved.parameters,
+            &effective_oids,
+            &param_formats,
+            &result_formats,
+            &CodecContext::default(),
+            conn.type_catalog(),
+            &mut bind_buf,
+        )
+        .expect("warm Bind with PgValue::Text against UUID_OID/JSONB_OID must encode cleanly");
+        assert_eq!(bind_buf[0], b'B');
     }
 }

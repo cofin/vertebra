@@ -17,7 +17,7 @@ use crate::query::{
     COMMAND_IO_DEADLINE_EXCEEDED_MSG, parse_command_tag_affected_rows, parse_error_response,
     parse_row_description,
 };
-use crate::result::{Column, Format, TransactionStatus};
+use crate::result::{Column, Format, PgValue, TransactionStatus};
 use crate::session::cancel::OperationGeneration;
 use crate::session::statements::PoolerMode;
 use crate::session::{
@@ -207,11 +207,12 @@ async fn execute_select_to_arrow_on_conn(
         .collect();
     let param_formats: Vec<Format> = effective_param_oids
         .iter()
-        .map(|&oid| {
-            if oid != 0 {
-                format_for_oid_with_catalog(oid, &conn.type_catalog)
-            } else {
+        .zip(resolved.parameters.iter())
+        .map(|(&oid, param)| {
+            if matches!(param.value, PgValue::Text(_)) || oid == 0 {
                 Format::Text
+            } else {
+                format_for_oid_with_catalog(oid, &conn.type_catalog)
             }
         })
         .collect();

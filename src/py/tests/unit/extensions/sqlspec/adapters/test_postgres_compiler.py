@@ -1023,3 +1023,46 @@ async def test_postgres_native_cursor_cache_hit_crud_typed_param_and_dbapi(async
             dbapi_sync.close()
     finally:
         native_sync.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("code_value", [None, "abc"])
+async def test_postgres_repeated_named_colon_parameter_compiles_to_reused_numeric_placeholder(
+    mode: Literal["sync", "async"],
+    code_value: str | None,
+) -> None:
+    """Repeated :name binds compile to reused $N placeholders with one positional parameter value."""
+    cluster = FakePostgresCluster()
+    cfg = PostgreSQLConfig(dsn="postgresql://localhost:5432/app")
+    if mode == "async":
+        native: Any = AsyncPostgreSQLDriver(cfg, pool=FakeAsyncPostgresPool(cluster))
+        adapter: Any = PostgresAsyncDriver(
+            native,
+            statement_config=PostgresAsyncConfig(cfg).statement_config,
+        )
+    else:
+        native = SyncPostgreSQLDriver(cfg, pool=FakeSyncPostgresPool(cluster))
+        adapter = PostgresSyncDriver(
+            native,
+            statement_config=PostgresSyncConfig(cfg).statement_config,
+        )
+
+    try:
+        _, compiled_sql, bound = compile_postgres_numeric_transport(
+            adapter,
+            "SELECT * FROM t WHERE (:code IS NULL OR code = :code)",
+            ({"code": code_value},),
+        )
+        assert compiled_sql == "SELECT * FROM t WHERE ($1 IS NULL OR code = $1)"
+        assert tuple(bound) == (code_value,)
+
+        _, multi_sql, multi_bound = compile_postgres_numeric_transport(
+            adapter,
+            "SELECT * FROM t WHERE (:code IS NULL OR code = :code) AND (tenant = :tenant OR fallback = :tenant)",
+            ({"code": code_value, "tenant": "acme"},),
+        )
+        assert multi_sql == "SELECT * FROM t WHERE ($1 IS NULL OR code = $1) AND (tenant = $2 OR fallback = $2)"
+        assert tuple(multi_bound) == (code_value, "acme")
+    finally:
+        await settle(mode, native.close())
