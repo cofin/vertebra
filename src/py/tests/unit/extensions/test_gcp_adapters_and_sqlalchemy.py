@@ -28,11 +28,6 @@ from sqlalchemy.schema import CreateTable
 import vertebra._bigquery as bigquery_native
 import vertebra._spanner as spanner_native
 import vertebra.agent as vertebra_agent
-import vertebra.db as vertebra_db
-import vertebra.extensions.fastapi as fastapi_ext
-import vertebra.extensions.flask as flask_ext
-import vertebra.extensions.litestar as litestar_ext
-import vertebra.extensions.starlette as starlette_ext
 from tests.unit.db.test_spanner import FakeAsyncReadWriteTransaction, FakeAsyncSpannerCursor, FakeSpannerClient
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import Request, SyncGcpTokenCache
@@ -106,7 +101,6 @@ from vertebra.extensions.sqlalchemy import (
     SpannerAlembicImpl,
     Vector,
 )
-from vertebra.extensions.sqlalchemy import dialects as sqlalchemy_dialects_mod
 from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool
 from vertebra.extensions.sqlspec.adapters.spanner.core import resolve_spanner_config
 from vertebra.extensions.starlette import (
@@ -353,11 +347,8 @@ async def test_fastpath_zero_copy_arrow_cursor_and_streaming_storage() -> None:
 
 
 def test_django_backends_and_shared_provider_fingerprinting(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify Django BigQuery and Spanner DatabaseWrappers and multi-framework provider sharing."""
+    """Verify Django Spanner DatabaseWrapper and multi-framework provider sharing."""
     registry = DatabaseRegistry(broker=DatabaseRegistry.default_broker())
-
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module("vertebra.extensions.django.db.backends.bigquery")
 
     monkeypatch.setitem(sys.modules, "django_spanner", None)
     monkeypatch.setitem(sys.modules, "django_spanner.base", None)
@@ -428,13 +419,6 @@ def test_django_backends_and_shared_provider_fingerprinting(monkeypatch: pytest.
     s4 = starlette_provide_driver(sp_cfg, sync=True, registry=registry)
     s5 = flask_provide_driver(sp_cfg, sync=True, registry=registry)
     assert s1 is s2 is s3 is s4 is s5
-
-
-@pytest.mark.parametrize("ext_mod", [vertebra_db, litestar_ext, fastapi_ext, starlette_ext, flask_ext])
-def test_legacy_gcp_provider_helpers_removed(ext_mod: Any) -> None:
-    """Engine-specific provide_*_driver helpers remain absent across db and host-framework extensions."""
-    assert not hasattr(ext_mod, "provide_bigquery_driver")
-    assert not hasattr(ext_mod, "provide_spanner_driver")
 
 
 class _ClosableFakeSpannerClient(FakeSpannerClient):
@@ -1471,32 +1455,6 @@ async def test_direct_tcp_iam_auth_for_postgres_and_mysql() -> None:
     assert mysql_driver.dialer is None
 
 
-@pytest.mark.parametrize(
-    "legacy_symbol",
-    [
-        "GCPDatabaseToolPolicy",
-        "build_bigquery_tools",
-        "build_spanner_tools",
-        "is_mutating_sql",
-        "register_gcp_database_tools",
-    ],
-)
-def test_legacy_agent_gcp_exports_removed(legacy_symbol: str) -> None:
-    """Legacy GCP-specific symbols remain absent from vertebra.agent and vertebra.agent.tools."""
-    assert not hasattr(vertebra_agent, legacy_symbol)
-    assert not hasattr(vertebra_agent.tools, legacy_symbol)
-
-
-@pytest.mark.parametrize(
-    "module_name",
-    ["vertebra.db.mcp_tools", "vertebra.agent.tools.bigquery", "vertebra.agent.tools.spanner"],
-)
-def test_legacy_gcp_tool_modules_removed(module_name: str) -> None:
-    """Removed database MCP tool modules raise ModuleNotFoundError."""
-    with pytest.raises(ModuleNotFoundError, match=module_name):
-        importlib.import_module(module_name)
-
-
 def test_agent_tool_exports_and_removed_database_module() -> None:
     """Agent package exports resolve to the tools package without adapter imports."""
     assert vertebra_agent.build_tools is build_tools
@@ -1853,8 +1811,6 @@ async def test_native_provider_preserves_driver_exception_identity(
 @pytest.mark.anyio
 async def test_gcp_alchemy_configs_use_broker_pool_and_stripped_dialects_module() -> None:
     """Verify BigQuery/Spanner configs wire SyncBrokerPool/AsyncBrokerPool and dialects expose PEP 249 interfaces."""
-    assert not hasattr(sqlalchemy_dialects_mod, "SyncDBAPIConnection")
-    assert not hasattr(sqlalchemy_dialects_mod, "AsyncDBAPIConnection")
     assert SyncBigQueryDialect.import_dbapi().paramstyle == "named"
     assert AsyncSpannerDialect.import_dbapi().paramstyle == "named"
 

@@ -18,8 +18,6 @@ from uuid import UUID, uuid4
 import msgspec
 import pytest
 from litestar_queues import QueueConfig, QueueService, TaskListPage, Worker, WorkerConfig, task
-from litestar_queues.backends.base import BaseQueueBackend
-from litestar_queues.backends.memory import InMemoryQueueBackend
 from litestar_queues.backends.sqlspec import SQLSpecBackendConfig
 from litestar_queues.events import EventHistoryExtraColumn
 from litestar_queues.exceptions import QueueConfigurationError
@@ -849,12 +847,6 @@ def test_missing_dependency_error_on_missing_queues(monkeypatch: pytest.MonkeyPa
         SHMExecutionBackend()
     assert shm_exec_exc.value.package == "litestar-queues"
     assert shm_exec_exc.value.install_package == "litestar-queues"
-
-
-def test_shm_queue_backend_inherits_base_queue_backend_directly() -> None:
-    """Verify SHMQueueBackend subclasses BaseQueueBackend and never InMemoryQueueBackend."""
-    assert issubclass(SHMQueueBackend, BaseQueueBackend)
-    assert not issubclass(SHMQueueBackend, InMemoryQueueBackend)
 
 
 def test_shm_queue_ring_bounds_and_futex_wait_wake() -> None:

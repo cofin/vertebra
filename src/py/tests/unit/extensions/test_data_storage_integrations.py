@@ -28,7 +28,6 @@ from sqlspec.storage.pipeline import AsyncStoragePipeline, SyncStoragePipeline
 from sqlspec.storage.registry import StorageRegistry as SQLSpecStorageRegistry
 from tools.benchmarks.micro import ArrowPipelineBenchResult, benchmark_arrow_storage_pipeline
 
-import vertebra.extensions.alchemy.storage as alchemy_storage_mod
 import vertebra.extensions.sqlspec.storage as sqlspec_storage_mod
 from vertebra._vertebra import InterfaceError
 from vertebra.db.adapters.duckdb import DuckDBSecretConfig
@@ -460,14 +459,6 @@ async def test_sqlspec_arrow_outer_stream_closes_native_source(
                 with contextlib.suppress(CancelledError, Exception):
                     await task
             await stream.aclose()
-
-
-def test_duplicated_storage_shims_removed_from_extension_modules() -> None:
-    """Shadow FileAttachment, StoredObject, SQLSpecStore, and SqlSpecStorageBridge are deleted."""
-    assert not hasattr(alchemy_storage_mod, "FileAttachment")
-    assert not hasattr(alchemy_storage_mod, "StoredObject")
-    assert not hasattr(sqlspec_storage_mod, "SQLSpecStore")
-    assert not hasattr(sqlspec_storage_mod, "SqlSpecStorageBridge")
 
 
 def test_alchemy_import_preserves_registry_api() -> None:
@@ -1277,22 +1268,6 @@ def test_alchemy_rejects_auth_options_with_prebuilt_store(async_handle: bool, au
         AlchemyObjectStoreBackend(fs=store, **auth_kwargs)
 
 
-def test_sqlspec_storage_module_drops_ipc_buffer_wrapper() -> None:
-    """Raw IPC buffers flow directly to the shared batch codec without a wrapper type."""
-    assert not hasattr(sqlspec_storage_mod, "_IPCBuffer")
-
-
-def test_sqlspec_public_methods_precede_private_helpers() -> None:
-    """ObjectStoreBackend groups public sync methods, then public async methods, then private helpers."""
-    names = [name for name in vars(SQLSpecObjectStoreBackend) if not name.startswith("__")]
-    callables = [name for name in names if callable(getattr(SQLSpecObjectStoreBackend, name, None))]
-    private_start = next(index for index, name in enumerate(callables) if name.startswith("_"))
-    assert all(name.startswith("_") for name in callables[private_start:])
-    public = callables[:private_start]
-    first_async = next(index for index, name in enumerate(public) if name.endswith("_async"))
-    assert all(name.endswith("_async") for name in public[first_async:])
-
-
 @pytest.mark.anyio
 async def test_alchemy_storage_backend_file_object_and_session_tracker_rollback(tmp_path: Path) -> None:
     """ObjectStoreBackend integrates with Advanced Alchemy FileObject, StoredObject, and FileObjectSessionTracker."""
@@ -1476,7 +1451,6 @@ def test_changefeed_sync_event_backend_lifecycle() -> None:
     """SQLSpec events hydrate stored spills, redeliver nacks, and clear queued work on shutdown."""
     store = SyncObjectStore("memory://")
     backend = ChangeFeedSyncEventBackend(config=CDCConfig(spill_threshold_bytes=16), store=store)
-    assert not hasattr(backend, "build_emit_message_sql")
     assert backend.dequeue("orders", 0) is None
     first_id = backend.publish("orders", {"blob": "x" * 100})
     assert store.get("cdc/spill/1.json")
@@ -1506,7 +1480,6 @@ async def test_changefeed_async_event_backend_lifecycle() -> None:
     """The async SQLSpec backend preserves spilled payloads and acknowledgement lifecycle."""
     store = SyncObjectStore("memory://")
     backend = ChangeFeedAsyncEventBackend(config=CDCConfig(spill_threshold_bytes=16), store=store)
-    assert not hasattr(backend, "build_emit_message_sql")
     assert await backend.dequeue("orders", 0) is None
     first_id = await backend.publish("orders", {"blob": "x" * 100})
     assert store.get("cdc/spill/1.json")

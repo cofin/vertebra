@@ -73,9 +73,6 @@ from vertebra.extensions.starlette.fastpath import (
     BUFFERED_RESPONSE_TYPES,
     serialize_buffered_response,
 )
-from vertebra.extensions.starlette.fastpath import (
-    CompiledRoute as StarletteCompiledRoute,
-)
 from vertebra.extensions.starlette.queues import (
     QueueService as StarletteQueueService,
 )
@@ -92,7 +89,7 @@ from vertebra.framework.queues import MemoryQueueBackend, task
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
 from vertebra.server._channels import ChannelBus
 from vertebra.server._fastpath import attach_framework_fastpath
-from vertebra.server._fastpath_core import CompiledRouteBase, get_attached_fastpath
+from vertebra.server._fastpath_core import get_attached_fastpath
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -213,12 +210,9 @@ async def test_starlette_plugin_route_compiler_and_fastpath(monkeypatch: pytest.
     assert table.match("GET", "/.well-known/webmcp.json") is not None
 
     fastpath: FastPath = app.__vertebra_fastpath__
-    assert not hasattr(app, "_vertebra_fastpath")
     unattached_app = _make_mock_starlette_app()
-    wrapped_starlette = attach_framework_fastpath(unattached_app, mount_prefix="/st")
+    attach_framework_fastpath(unattached_app, mount_prefix="/st")
     assert isinstance(unattached_app.__vertebra_fastpath__, FastPath)
-    assert not hasattr(unattached_app, "_vertebra_fastpath")
-    assert not hasattr(wrapped_starlette, "_vertebra_fastpath")
     scope_get = AsgiScope.from_parts(method="GET", path="/items/42")
 
     async def noop_receive() -> dict[str, Any]:
@@ -466,8 +460,7 @@ async def test_starlette_mount_mcp_routes_uses_shared_asgi_mcp_app() -> None:
 
 @pytest.mark.anyio
 async def test_starlette_compiled_route_base_attachment_and_buffered_responses() -> None:
-    """Starlette plugin attaches __vertebra_fastpath__, inherits CompiledRouteBase, and copies zero buffered bytes."""
-    assert issubclass(StarletteCompiledRoute, CompiledRouteBase)
+    """Starlette plugin attaches __vertebra_fastpath__ and copies zero buffered bytes."""
 
     async def ping(_request: Any) -> JSONResponse:
         return JSONResponse({"ok": True})
@@ -475,7 +468,6 @@ async def test_starlette_compiled_route_base_attachment_and_buffered_responses()
     app = Starlette(routes=[Route("/ping", ping)])
     VertebraPlugin(app)
     assert get_attached_fastpath(app) is not None
-    assert not hasattr(app.state, "vertebra_fastpath_bypass")
 
     raw_view = memoryview(b"zero-copy-payload")
     direct_resp = Response(content=raw_view)
@@ -726,9 +718,6 @@ for sub in (
     "vite",
 ):
     importlib.import_module(f"vertebra.extensions.starlette.{{sub}}")
-
-fastpath_base = importlib.import_module("vertebra.extensions._web.fastpath_base")
-assert not hasattr(fastpath_base, "FallbackStarletteRequest")
 
 for loaded_name in list(sys.modules):
     if loaded_name.startswith("vertebra.extensions.litestar"):

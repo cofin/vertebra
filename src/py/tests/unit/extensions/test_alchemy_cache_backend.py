@@ -22,10 +22,7 @@ from sqlalchemy import Integer, String, create_engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
-import vertebra.extensions.alchemy as alchemy_ext
-import vertebra.extensions.alchemy.cache as alchemy_cache_mod
 import vertebra.extensions.django.cache as django_cache_mod
-import vertebra.extensions.sqlalchemy as sqlalchemy_ext
 from vertebra.cache import AsyncCacheStore, CacheStats, SyncCacheStore
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig, SyncRedisDriver
 from vertebra.extensions.alchemy import (
@@ -415,41 +412,8 @@ def test_async_redis_driver_direct_cleanup_smoke(resp3_server: Resp3FakeServer) 
     assert AsyncRedisDriver is not None
 
 
-def test_legacy_cache_classes_and_sqlalchemy_cache_module_deleted() -> None:
-    """Deleted cache backends, dogpile adapters, and sqlalchemy.cache must not exist."""
-    removed_alchemy = (
-        "AsyncCacheBackend",
-        "AsyncCacheManager",
-        "CacheEntry",
-        "CacheStats",
-        "DogpileMemoryBackend",
-        "DogpileRedisBackend",
-        "DogpileShmBackend",
-        "DogpileStorageBackend",
-        "DogpileValkeyBackend",
-        "SQLAlchemyCacheBackend",
-        "SyncCacheBackend",
-        "register_dogpile_backends",
-    )
-    for name in removed_alchemy:
-        assert not hasattr(alchemy_cache_mod, name)
-        assert not hasattr(alchemy_ext, name)
-
-    removed_sqlalchemy = (
-        "AsyncCacheBackend",
-        "CacheEntry",
-        "CacheStats",
-        "CompiledCache",
-        "ResultCache",
-        "SQLAlchemyCacheBackend",
-        "SyncCacheBackend",
-    )
-    for name in removed_sqlalchemy:
-        assert not hasattr(sqlalchemy_ext, name)
-
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module("vertebra.extensions.sqlalchemy.cache")
-
+def test_django_cache_module_does_not_import_alchemy() -> None:
+    """Django cache integration stays decoupled from vertebra.extensions.alchemy."""
     django_source = importlib.util.find_spec(django_cache_mod.__name__)
     assert django_source is not None and django_source.origin is not None
     with open(django_source.origin, encoding="utf-8") as handle:

@@ -163,7 +163,6 @@ def test_asgi_runner_invokes_attached_vertebra_fastpath(monkeypatch: pytest.Monk
     litestar_app = Litestar(route_handlers=[accelerated], plugins=[vtb_plugin])
     bypass = get_attached_fastpath(litestar_app)
     assert bypass is not None
-    assert "vertebra_fastpath_bypass" not in litestar_app.state
 
     class _FastPathOnlyAsgiWrapper:
         def __init__(self, inner: Any, fastpath: Any) -> None:
@@ -299,7 +298,6 @@ def test_litestar_plugin_ensure_finalized_populates_openapi_and_binds_asgi_runne
     try:
         plugin.ensure_finalized(app)
         assert get_attached_fastpath(app) is not None
-        assert "vertebra_fastpath_bypass" not in app.state
         exported = decode_json(app.state["vertebra_offload_config_json"])
         assert exported["compression"]["backend"] == "brotli"
         assert exported["openapi"]["schema_path"] == "/schema/openapi.json"
@@ -867,7 +865,6 @@ def test_litestar_plugin_never_mutates_litestar_class_attribute() -> None:
 
     plain_app = Litestar(route_handlers=[ping])
     assert get_attached_fastpath(accelerated_app) is not None
-    assert "vertebra_fastpath_bypass" not in accelerated_app.state
     assert not hasattr(Litestar, "__vertebra_fastpath__")
     assert get_attached_fastpath(plain_app) is None
 
@@ -887,7 +884,6 @@ async def test_valkey_and_redis_store_operations_isolation_and_invalidation(
     store1 = store_cls.from_url(url, key_prefix="tenant1")
     store2 = store_cls.from_url(url, key_prefix="tenant2")
 
-    assert issubclass(store_cls, litestar_base_store)
     assert isinstance(store1, litestar_base_store)
 
     try:

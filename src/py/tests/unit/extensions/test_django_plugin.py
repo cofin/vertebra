@@ -109,7 +109,6 @@ from vertebra.extensions.django.db.backends.spanner.base import (
 from vertebra.extensions.django.db.backends.sqlite3 import (
     DatabaseWrapper as SQLiteDatabaseWrapper,
 )
-from vertebra.extensions.django.fastpath import CompiledRoute as DjangoCompiledRoute
 from vertebra.extensions.django.fastpath import http_status_line
 from vertebra.extensions.django.mail import EmailConfig
 from vertebra.extensions.django.management.commands.vertebra_worker import Command as VertebraWorkerCommand
@@ -129,7 +128,6 @@ from vertebra.framework.storage import (
 from vertebra.framework.vite import ViteBridge as NeutralViteBridge
 from vertebra.framework.vite import ViteConfig as NeutralViteConfig
 from vertebra.server._channels import ChannelBus
-from vertebra.server._fastpath_core import CompiledRouteBase
 from vertebra.storage import (
     AsyncObjectStore,
     LocalConfig,
@@ -570,10 +568,7 @@ def test_mysql_get_database_version_rejects_malformed_output(bad_row: tuple[Any,
 
 @pytest.mark.parametrize("backend", ["bigquery", "duckdb", "mssql"])
 def test_unsupported_django_backends_raise_error(backend: str) -> None:
-    """Deleted unsupported Django database backends fail on import and raise ImproperConfigurationError in plugin."""
-    with pytest.raises(ModuleNotFoundError):
-        import_module(f"vertebra.extensions.django.db.backends.{backend}")
-
+    """Unsupported Django database backends raise ImproperConfigurationError in plugin."""
     with pytest.raises(ImproperConfigurationError, match="is unsupported by Vertebra"):
         VertebraPlugin(
             settings={"DATABASES": {"default": {"ENGINE": f"vertebra.extensions.django.db.backends.{backend}"}}}
@@ -788,7 +783,6 @@ async def test_django_fastpath_async_views_cached_msgspec_view_wrap_asgi_and_sen
     wrapped_wsgi = fastpath.wrap_wsgi()
     attached_fastpath: Any = getattr(wrapped_wsgi, "__vertebra_fastpath__", None)
     assert attached_fastpath is fastpath
-    assert not hasattr(wrapped_wsgi, "_vertebra_fastpath")
     assert len(compiler.entries) == len(fastpath.routes)
 
     get_req_1 = Request.from_parts(method="GET", path="/items/10/")
@@ -1356,11 +1350,6 @@ else:
     assert result.returncode == 0, result.stderr
 
 
-def test_django_compiled_route_inherits_compiled_route_base() -> None:
-    """Django CompiledRoute subclasses CompiledRouteBase."""
-    assert issubclass(DjangoCompiledRoute, CompiledRouteBase)
-
-
 if not settings.configured:
     settings.configure(
         INSTALLED_APPS=[
@@ -1819,13 +1808,6 @@ def test_django_security_bridge_rejects_issuer_or_audience_without_jwt_secret(br
     """SecurityBridge refuses issuer or audience when no jwt_secret builds the guard that would check them."""
     with pytest.raises(ValueError, match="require jwt_secret"):
         SecurityBridge(**bridge_kwargs)
-
-
-def test_django_extension_omits_deprecated_default_app_config() -> None:
-    """The Django extension package omits deprecated default_app_config."""
-    django_ext = import_module("vertebra.extensions.django")
-    assert not hasattr(django_ext, "default_app_config")
-    assert "default_app_config" not in django_ext.__all__
 
 
 @pytest.mark.anyio

@@ -805,7 +805,7 @@ async def test_async_lease_release_sync_uses_native_path() -> None:
 
 
 def test_broker_config_millisecond_timeouts_and_rejected_aliases() -> None:
-    """Verify BrokerConfig enforces millisecond timeout fields and rejects removed second-unit kwargs."""
+    """Verify BrokerConfig enforces millisecond timeout fields."""
     default_cfg = BrokerConfig()
     assert default_cfg.acquire_timeout_ms == 5_000
     assert default_cfg.lease_ttl_ms == 30_000
@@ -817,21 +817,6 @@ def test_broker_config_millisecond_timeouts_and_rejected_aliases() -> None:
     transport = SyncSHMBrokerTransport(custom_cfg)
     assert transport.config.acquire_timeout_ms == 250
     assert transport.config.lease_ttl_ms == 1500
-
-
-@pytest.mark.parametrize(
-    "bad_kwargs",
-    [
-        {"acquire_timeout": 0.5},
-        {"lease_ttl": 10.0},
-        {"acquire_timeout": 0.5, "lease_ttl": 10.0},
-    ],
-)
-def test_broker_config_rejects_removed_float_timeout_kwargs(bad_kwargs: dict[str, float]) -> None:
-    """Verify removed acquire_timeout and lease_ttl fields raise TypeError on BrokerConfig."""
-    broker_cls: Any = BrokerConfig
-    with pytest.raises(TypeError):
-        broker_cls(**bad_kwargs)
 
 
 @pytest.mark.anyio

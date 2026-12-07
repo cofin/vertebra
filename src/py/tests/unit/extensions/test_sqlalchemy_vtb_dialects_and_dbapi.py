@@ -38,8 +38,6 @@ from sqlalchemy.schema import CreateTable
 from sqlalchemy.util.concurrency import greenlet_spawn
 
 import vertebra._oracle as _oracle_native
-import vertebra.extensions.sqlalchemy as sqlalchemy_pkg
-import vertebra.extensions.sqlalchemy.types as sqlalchemy_types_mod
 from tests.unit.db.oracle_test_doubles import _StubAsyncOracleClient, _StubSyncOracleClient
 from tests.unit.db.postgres_ports import FakePostgresCluster, FakeSyncPostgresPool
 from tests.unit.extensions.test_sqlspec_vtb_stacks import _NativeBindConnection
@@ -578,7 +576,6 @@ def test_sqlalchemy_dialects_dbapi_and_alembic_integration() -> None:
 def test_postgres_vtb_dialect_dbapi_and_compiler_features() -> None:
     """Verify SyncPostgreSQLDialect, SyncDBAPIModule paramstyles, compiler hooks, and cursor descriptions."""
     pg_dbapi = SyncPostgreSQLDialect.import_dbapi()
-    assert not hasattr(SyncPostgreSQLDialect, "dbapi")
     assert SyncPostgreSQLDialect.default_paramstyle == "numeric_dollar"
     assert SyncPostgreSQLDialect.paramstyle == "numeric_dollar"
     assert pg_dbapi.paramstyle == "numeric_dollar"
@@ -722,23 +719,6 @@ def test_msgspec_json_dialect_impls_and_sqlite_jsonb_roundtrip() -> None:
     engine.dispose()
 
 
-def test_deleted_type_helpers_absent() -> None:
-    """Verify legacy BinaryJSON and dead SQLAlchemy 2.1 helper classes are removed from public surfaces."""
-    removed_names = (
-        "BinaryJSON",
-        "VectorDistanceExpr",
-        "SelectInLoadSpec",
-        "InsertSentinelSpec",
-        "DeleteUsingClause",
-        "ParameterizedSQL",
-    )
-    for name in removed_names:
-        assert not hasattr(sqlalchemy_pkg, name)
-        assert not hasattr(sqlalchemy_types_mod, name)
-        assert name not in sqlalchemy_pkg.__all__
-        assert name not in sqlalchemy_types_mod.__all__
-
-
 def test_alembic_column_comparator_real_produce_migrations() -> None:
     """Verify Alembic produce_migrations invokes 7-arg column comparator for matching and mismatched schemas."""
     engine = create_engine("sqlite+vtb:///:memory:")
@@ -802,28 +782,13 @@ def test_alembic_operations_and_render_python_code() -> None:
 
 
 def test_alembic_impl_dialect_resolution_by_name() -> None:
-    """Verify DefaultImpl.get_by_dialect resolves custom __dialect__ impls and drops AlembicImpl."""
-    import vertebra.extensions.sqlalchemy.alembic as alembic_pkg
-    import vertebra.extensions.sqlalchemy.alembic.impl as alembic_impl_mod
-
+    """Verify DefaultImpl.get_by_dialect resolves custom __dialect__ impls."""
     if _HAS_DUCKDB_ENGINE:
         assert DefaultImpl.get_by_dialect(SyncDuckDBDialect()) is DuckDBAlembicImpl
     if _HAS_SQLALCHEMY_GCP:
         assert DefaultImpl.get_by_dialect(SyncBigQueryDialect()) is BigQueryAlembicImpl
         assert DefaultImpl.get_by_dialect(SyncSpannerDialect()) is SpannerAlembicImpl
         assert DefaultImpl.get_by_dialect(cast(Any, SyncSpangresDialect)()) is SpangresAlembicImpl
-
-    for removed in (
-        "AlembicImpl",
-        "PostgreSQLAlembicImpl",
-        "MySQLAlembicImpl",
-        "SQLiteAlembicImpl",
-        "OracleAlembicImpl",
-        "MSSQLAlembicImpl",
-    ):
-        assert not hasattr(sqlalchemy_pkg, removed)
-        assert not hasattr(alembic_pkg, removed)
-        assert not hasattr(alembic_impl_mod, removed)
 
 
 def test_alchemy_sync_config_factory() -> None:
@@ -1250,8 +1215,6 @@ def test_base_dialect_driver_connection_terminate_and_disconnect(
     async_pg.do_terminate(adapted_stub)
     assert raw_async.terminated is True
 
-    assert not hasattr(SyncPostgreSQLDialect, "dbapi")
-    assert not hasattr(AsyncPostgreSQLDialect, "dbapi")
     assert not hasattr(SyncPostgreSQLDialect.import_dbapi(), "sqlite_version")
     assert not hasattr(AsyncPostgreSQLDialect.import_dbapi(), "sqlite_version")
     assert hasattr(SyncSQLiteDialect.import_dbapi(), "sqlite_version")

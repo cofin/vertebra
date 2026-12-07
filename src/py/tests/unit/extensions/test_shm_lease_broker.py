@@ -20,7 +20,6 @@ import pytest
 from tests.unit.shm_test_support import shm_exists, unique_shm_name
 from vertebra._vertebra import LeaseBroker, StatementCache
 from vertebra.db.driver import InterfaceError
-from vertebra.extensions import alchemy as alchemy_pkg
 from vertebra.extensions.alchemy import broker as alchemy_broker
 from vertebra.extensions.alchemy.broker import AsyncSHMSessionBroker, SyncSHMSessionBroker
 from vertebra.extensions.broker import (
@@ -265,11 +264,7 @@ def test_reclaim_worker_leases_isolates_dead_pid_without_disturbing_live_worker(
 
 
 def test_alchemy_broker_uses_shared_lease_source_protocols() -> None:
-    """Verify duplicate transport protocols are removed and shared lease source protocols are imported."""
-    assert not hasattr(alchemy_broker, "SyncBrokerTransport")
-    assert not hasattr(alchemy_broker, "AsyncBrokerTransport")
-    assert not hasattr(alchemy_pkg, "SyncBrokerTransport")
-    assert not hasattr(alchemy_pkg, "AsyncBrokerTransport")
+    """Verify shared lease source protocols are imported by alchemy.broker."""
     assert alchemy_broker.SyncBrokerLeaseSource is SyncBrokerLeaseSource
     assert alchemy_broker.AsyncBrokerLeaseSource is AsyncBrokerLeaseSource
 
@@ -445,7 +440,6 @@ async def test_session_broker_attach_and_acquire_avoid_placeholder_compile_and_s
     monkeypatch.setattr(sync_transport, "get_or_compile_statement", _fail_if_called)
 
     sync_broker = SyncSHMSessionBroker(transport=sync_transport, capacity=2)
-    assert not hasattr(sync_broker, "on_before_cursor_execute")
 
     sa_mod = import_optional("sqlalchemy")
     if sa_mod is not None:

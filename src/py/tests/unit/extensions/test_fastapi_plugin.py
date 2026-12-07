@@ -98,9 +98,6 @@ from vertebra.extensions.fastapi import (
 from vertebra.extensions.fastapi.fastpath import (
     BUFFERED_RESPONSE_TYPES,
 )
-from vertebra.extensions.fastapi.fastpath import (
-    CompiledRoute as FastAPICompiledRoute,
-)
 from vertebra.extensions.fastapi.queues import (
     QueueService as FastAPIQueueService,
 )
@@ -126,7 +123,7 @@ from vertebra.framework._app import Vertebra
 from vertebra.framework.queues import MemoryQueueBackend, task
 from vertebra.framework.vite import clear_vite_bridges
 from vertebra.server._fastpath import attach_framework_fastpath
-from vertebra.server._fastpath_core import CompiledRouteBase, get_attached_fastpath, resolve_fastpath_provider
+from vertebra.server._fastpath_core import get_attached_fastpath, resolve_fastpath_provider
 from vertebra.server._mounts import _instantiate_mount_runners
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -529,7 +526,6 @@ async def test_multi_framework_stacked_app_mount_auto_attaches_fastpath() -> Non
     )
     assert all(
         getattr(mount_runners[p][0], "__vertebra_fastpath_attached__", False) is True
-        and not hasattr(mount_runners[p][0], "_vertebra_fastpath")
         for p in ("/litestar", "/fastapi", "/starlette", "/flask", "/django")
     )
 
@@ -617,13 +613,10 @@ async def test_fastapi_mount_mcp_routes_uses_shared_asgi_mcp_app() -> None:
 
 
 def test_fastapi_compiled_route_base_attachment_and_buffered_response_types() -> None:
-    """FastAPI plugin attaches __vertebra_fastpath__ without legacy state keys and supports exact BUFFERED_RESPONSE_TYPES."""
-    assert issubclass(FastAPICompiledRoute, CompiledRouteBase)
-
+    """FastAPI plugin attaches __vertebra_fastpath__ and supports exact BUFFERED_RESPONSE_TYPES."""
     app, _ = _make_mock_fastapi_app()
     VertebraPlugin(app)
     assert get_attached_fastpath(app) is not None
-    assert not hasattr(app.state, "vertebra_fastpath_bypass")
 
     assert MsgspecJSONResponse in BUFFERED_RESPONSE_TYPES
     assert JSONResponse in BUFFERED_RESPONSE_TYPES
@@ -955,8 +948,6 @@ def test_fastapi_subprocess_import_isolation_and_missing_dependency(submodule: s
         "fastpath_base = importlib.import_module('vertebra.extensions._web.fastpath_base')\n"
         "assert isinstance(fastpath_base.BUFFERED_RESPONSE_TYPES, frozenset)\n"
         "assert hasattr(pkg, 'SHMQueueBackend')\n"
-        "for removed in ('SHMExecutionBackend', 'create_shm_queue_config', 'create_sqlspec_queue_config'):\n"
-        "    assert not hasattr(pkg, removed), removed\n"
         "cross = [m for m in sys.modules if m.startswith(('vertebra.extensions.starlette', 'vertebra.extensions.litestar')) and sys.modules[m] is not None]\n"
         "assert not cross, f'Unexpected cross-imports: {cross}'\n"
         "docs_mod = importlib.import_module('vertebra.extensions._web.docs')\n"

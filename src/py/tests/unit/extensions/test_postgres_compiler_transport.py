@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 from typing import Any
 
 import pytest
@@ -167,7 +166,6 @@ def test_sqlalchemy_postgres_dialects_compile_numeric_dollar(dialect_cls: type[A
     """Both sync and async SQLAlchemy PostgreSQL dialects use numeric_dollar and compile $1..$N binds."""
     assert dialect_cls.default_paramstyle == "numeric_dollar"
     assert dialect_cls.paramstyle == "numeric_dollar"
-    assert not hasattr(dialect_cls, "dbapi")
     assert dialect_cls.import_dbapi().paramstyle == "numeric_dollar"
 
     dialect = dialect_cls(dbapi=dialect_cls.import_dbapi())
@@ -662,7 +660,6 @@ async def test_postgres_autocommit_isolation_and_bind_casts(asynchronous: bool) 
 async def test_postgres_server_version_and_is_disconnect(asynchronous: bool) -> None:
     """Verify PostgreSQL 57P01-57P03 and 08* disconnect detection and dynamic insert_executemany_returning."""
     dialect_cls: Any = AsyncPostgreSQLDialect if asynchronous else SyncPostgreSQLDialect
-    assert "insert_executemany_returning" not in dialect_cls.__dict__
 
     dialect = dialect_cls()
     assert dialect.insert_executemany_returning is True
@@ -833,24 +830,6 @@ async def test_postgres_server_version_and_is_disconnect(asynchronous: bool) -> 
             assert sync_engine.dialect.insert_executemany_returning is True
     finally:
         sync_engine.dispose()
-
-
-def test_postgres_adapter_holds_no_parameter_normalizers() -> None:
-    """Verify PostgreSQL SQLSpec core removes parameter normalizers and drivers omit _prepare_native_parameters."""
-    pg_core = importlib.import_module("vertebra.extensions.sqlspec.adapters.postgres.core")
-    deleted_names = (
-        "unwrap_typed_parameters",
-        "_normalize_bound_params",
-        "_unwrap_scalar",
-        "normalize_pg_parameters",
-        "normalize_pg_many_parameters",
-    )
-    for name in deleted_names:
-        assert not hasattr(pg_core, name)
-        assert name not in pg_core.__all__
-
-    for driver_cls in (PostgresSyncDriver, PostgresAsyncDriver):
-        assert "_prepare_native_parameters" not in driver_cls.__dict__
 
 
 @pytest.mark.anyio

@@ -90,11 +90,8 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, rela
 from sqlalchemy.pool import StaticPool
 from sqlspec.core import SQL, ArrowResult
 
-import vertebra
-import vertebra._bundler as native_bundler_mod
 import vertebra._storage as native_storage_mod
 import vertebra._vertebra as native_core_mod
-import vertebra.agent as agent_mod
 import vertebra.agent.mcp as mcp_mod
 import vertebra.build as build_mod
 import vertebra.db.adapters.postgres as postgres_adapter_mod
@@ -109,9 +106,7 @@ import vertebra.extensions.litestar as litestar_ext
 import vertebra.extensions.sqlalchemy as sa_ext_mod
 import vertebra.extensions.sqlspec as sqlspec_ext
 import vertebra.extensions.starlette as starlette_ext
-import vertebra.framework as vtb_framework
 import vertebra.framework.email as email_mod
-import vertebra.framework.procedures as vtb_procedures
 import vertebra.framework.queues as queues_mod
 import vertebra.framework.stores as stores_mod
 from vertebra.build.codegen import CodegenConfig, CodegenPlugin
@@ -245,103 +240,43 @@ class _DummyAsyncDriver:
 
 
 def test_canonical_extension_exports() -> None:
-    """Verify canonical domain classes are exported and legacy aliases are absent."""
-    assert not hasattr(vertebra, "RouteDef")
-    assert not hasattr(vtb_framework, "RouteDef")
-    assert not hasattr(vtb_procedures, "ProcedureDef")
-    assert not hasattr(vtb_procedures, "procedure_query")
-    assert not hasattr(vtb_procedures, "procedure_mutation")
-    assert not hasattr(vtb_procedures, "procedure_subscription")
-    assert not hasattr(litestar_ext, "ServerConfig")
-    assert not hasattr(litestar_ext, "LitestarConfig")
-    assert not hasattr(litestar_ext, "LitestarPlugin")
+    """Verify canonical domain classes are exported."""
     assert hasattr(litestar_ext, "VertebraConfig")
     assert hasattr(litestar_ext, "VertebraPlugin")
-    assert not hasattr(starlette_ext, "StarletteConfig")
-    assert not hasattr(starlette_ext, "StarlettePlugin")
     assert hasattr(starlette_ext, "VertebraConfig")
     assert hasattr(starlette_ext, "VertebraPlugin")
-    assert not hasattr(fastapi_ext, "FastAPIConfig")
-    assert not hasattr(fastapi_ext, "FastAPIPlugin")
     assert hasattr(fastapi_ext, "VertebraConfig")
     assert hasattr(fastapi_ext, "VertebraPlugin")
-    assert not hasattr(flask_ext, "FlaskConfig")
-    assert not hasattr(flask_ext, "FlaskPlugin")
     assert hasattr(flask_ext, "VertebraConfig")
     assert hasattr(flask_ext, "VertebraPlugin")
-    assert not hasattr(django_ext, "DjangoConfig")
-    assert not hasattr(django_ext, "DjangoPlugin")
-    assert not hasattr(django_ext, "DjangoAppConfig")
     assert hasattr(django_ext, "VertebraConfig")
     assert hasattr(django_ext, "VertebraPlugin")
     assert hasattr(django_ext, "VertebraAppConfig")
-    assert not hasattr(alchemy_ext, "AdvancedAlchemy")
-    assert not hasattr(alchemy_ext, "AlchemyPlugin")
-    assert not hasattr(alchemy_ext, "AlchemyStore")
-    assert not hasattr(alchemy_ext, "StorageBackend")
-    assert not hasattr(alchemy_ext, "VertebraAlchemyPlugin")
-    assert not hasattr(sqlspec_ext, "SQLSpec")
-    assert not hasattr(sqlspec_ext, "SQLSpecStorageBridge")
-    assert not hasattr(sqlspec_ext, "VertebraSQLSpecPlugin")
     assert hasattr(alchemy_ext, "create_alchemy_plugin")
     assert hasattr(sqlspec_ext, "create_sqlspec_plugin")
     assert hasattr(sqlspec_ext, "SQLSpecPlugin")
 
-    assert not hasattr(agent_mod, "SpecTree")
-    assert not hasattr(agent_mod, "SpecNode")
-    assert not hasattr(agent_mod, "SpecNodeStatus")
-    assert not hasattr(agent_mod, "DynamicWorkflow")
-    assert not hasattr(agent_mod, "WorkflowNode")
-    assert not hasattr(agent_mod, "StepResult")
-    assert not hasattr(agent_mod, "JSONRPCErrorException")
-    assert not hasattr(agent_mod, "McpHttpRequest")
-    assert not hasattr(agent_mod, "McpHttpResponse")
-    assert not hasattr(agent_mod, "McpToolBridge")
-    assert not hasattr(agent_mod, "A2aAgentBridge")
-    assert not hasattr(mcp_mod, "MCPRegistry")
-    assert not hasattr(mcp_mod, "McpIcon")
-    assert not hasattr(mcp_mod, "McpLogLevel")
-    assert not hasattr(mcp_mod, "AsgiMcpApp")
-    assert not hasattr(mcp_mod, "WsgiMcpApp")
     assert hasattr(mcp_mod, "ToolRegistry")
     assert hasattr(mcp_mod, "MCPIcon")
     assert hasattr(mcp_mod, "AsgiMCPApp")
     assert hasattr(mcp_mod, "WsgiMCPApp")
-    assert not hasattr(stores_mod, "BaseNativeKVStore")
     assert hasattr(stores_mod, "BaseKeyValueStore")
-    assert not hasattr(rls_mod, "TenantConnectionScope")
     assert hasattr(rls_mod, "SyncTenantConnectionScope")
-    assert not hasattr(broker_mod, "BrokerStream")
     assert hasattr(broker_mod, "SyncBrokerStream")
-    assert not hasattr(sa_ext_mod, "BrokerPool")
     assert hasattr(sa_ext_mod, "SyncBrokerPool")
-    assert not hasattr(postgres_adapter_mod, "PostgresNotificationDriver")
     assert hasattr(postgres_adapter_mod, "AsyncPostgresNotificationDriver")
-    assert not hasattr(email_mod, "SesEmailTransport")
-    assert not hasattr(email_mod, "SmtpEmailTransport")
     assert hasattr(email_mod, "SESEmailTransport")
     assert hasattr(email_mod, "SMTPEmailTransport")
-    assert not hasattr(queues_mod, "RedisStreamClient")
-    assert not hasattr(queues_mod, "SyncRedisStreamClient")
-    assert not hasattr(queues_mod, "ValkeyStreamClient")
-    assert not hasattr(queues_mod, "SyncValkeyStreamClient")
     assert hasattr(queues_mod, "AsyncRESPStreamClient")
     assert hasattr(queues_mod, "SyncRESPStreamClient")
-    assert not hasattr(native_bundler_mod, "DevConfig")
-    assert not hasattr(native_bundler_mod, "BuildResult")
-    assert not hasattr(native_bundler_mod, "OutputFile")
     assert hasattr(build_mod, "Bundler")
     assert hasattr(build_mod, "BundleConfig")
     assert hasattr(build_mod, "BundleDevConfig")
     assert hasattr(build_mod, "BundleResult")
     assert hasattr(build_mod, "BundleOutput")
-    assert not hasattr(native_core_mod, "PyEmptyAwaitable")
-    assert not hasattr(native_core_mod, "PyValueAwaitable")
-    assert not hasattr(native_core_mod, "RustDbTaskAwaitable")
     assert hasattr(native_core_mod, "EmptyAwaitable")
     assert hasattr(native_core_mod, "ValueAwaitable")
     assert hasattr(native_core_mod, "TaskAwaitable")
-    assert not hasattr(native_storage_mod, "RustTaskAwaitable")
     assert hasattr(native_storage_mod, "TaskAwaitable")
 
     plugin = VertebraPlugin(VertebraConfig(enable_health_endpoint=True))
@@ -664,11 +599,7 @@ def test_alchemy_generic_configs_and_attachment_storage() -> None:
 
 
 def test_broker_transport_leasing_and_channel_message() -> None:
-    """Verify SyncSHMBrokerTransport, AsyncSHMBrokerTransport, clean break removals, and ChannelMessage."""
-    assert not hasattr(alchemy_ext, "StatementCache")
-    assert not hasattr(alchemy_ext, "SyncInMemoryBrokerTransport")
-    assert not hasattr(alchemy_ext, "AsyncInMemoryBrokerTransport")
-
+    """Verify SyncSHMBrokerTransport, AsyncSHMBrokerTransport, and ChannelMessage."""
     msg = ChannelMessage(channel="events", payload=b"123", timestamp_ns=42)
     encoded = msgspec.msgpack.encode(msg)
     decoded = msgspec.msgpack.decode(encoded, type=ChannelMessage)

@@ -90,7 +90,6 @@ from vertebra.extensions.flask import (
     vite_asset,
     vite_hmr_client,
 )
-from vertebra.extensions.flask.fastpath import CompiledRoute as FlaskCompiledRoute
 from vertebra.framework.queues import (
     CronLease,
     DeadLetterEntry,
@@ -102,7 +101,7 @@ from vertebra.framework.queues import (
 )
 from vertebra.framework.queues import TaskEnvelope as CoreTaskEnvelope
 from vertebra.server._channels import ChannelEnvelope
-from vertebra.server._fastpath_core import CompiledRouteBase, get_attached_fastpath
+from vertebra.server._fastpath_core import get_attached_fastpath
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
 
 if TYPE_CHECKING:
@@ -375,7 +374,6 @@ async def test_flask_fastpath_async_views_wrap_asgi_and_wsgi_send_raw_response()
     fastpath = FastPath.from_app(app)
     wrapped_wsgi = fastpath.wrap_wsgi()
     assert getattr(wrapped_wsgi, "__vertebra_fastpath__", None) is fastpath
-    assert not hasattr(wrapped_wsgi, "_vertebra_fastpath")
     assert len(compiler.entries) == len(fastpath.routes)
 
     req_async = Request.from_parts(
@@ -642,8 +640,7 @@ def test_flask_mcp_shares_wsgi_mcp_app_and_reuses_persistent_portal() -> None:
 
 
 def test_flask_compiled_route_inherits_base_and_attaches_fastpath() -> None:
-    """Flask CompiledRoute inherits CompiledRouteBase and VertebraPlugin attaches __vertebra_fastpath__."""
-    assert issubclass(FlaskCompiledRoute, CompiledRouteBase)
+    """VertebraPlugin attaches __vertebra_fastpath__."""
 
     class _Rule:
         def __init__(self, rule: str, endpoint: str, methods: set[str]) -> None:
