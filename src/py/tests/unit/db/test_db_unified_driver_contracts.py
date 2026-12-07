@@ -48,7 +48,6 @@ from vertebra.db.driver._common import (
     SPANGRES_DIALECT_TAG,
     BaseDatabaseConfig,
     CommonDriverMixin,
-    _lease_releaser,
 )
 from vertebra.db.driver.capabilities import AsyncChangeSource, SyncChangeSource
 from vertebra.db.registry import REGISTERED_CONFIG_TYPES
@@ -1290,29 +1289,45 @@ def _direct_and_arg_referents(obj: Any) -> list[Any]:
 
 
 @pytest.mark.parametrize("shape", ["native_broker", "sync_transport", "self_releasing"])
-def test_lease_releaser_invokes_expected_broker_release_shape(shape: str) -> None:
-    """_lease_releaser invokes the matching release path for every typed broker shape."""
+def test_driver_releases_broker_lease_for_each_broker_shape(shape: str) -> None:
+    """Public driver checkout and commit acquire and release one lease for every typed broker shape."""
+    cfg = PostgreSQLConfig(dsn="postgresql://localhost/test")
+    pool = FakeSyncPostgresPool(FakePostgresCluster())
     if shape == "native_broker":
         broker = LeaseBroker(pool_size=1, max_overflow=0)
-        grant = broker.acquire(1, 0, 500, 0)
-        assert grant is not None
-        assert broker.stats().active_leases == 1
-        _lease_releaser(broker, grant)()
-        assert broker.stats().active_leases == 0
-        assert broker.stats().total_released == 1
+        driver = SyncPostgreSQLDriver(cfg, pool=pool, broker=broker)
+        try:
+            driver.begin()
+            assert broker.stats().active_leases == 1
+            driver.commit()
+            assert broker.stats().active_leases == 0
+            assert broker.stats().total_released == 1
+        finally:
+            driver.close()
     elif shape == "sync_transport":
         transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
-        lease = transport.acquire(worker_id=1)
-        assert transport.metrics().active_leases == 1
-        _lease_releaser(transport, lease)()
-        assert transport.metrics().active_leases == 0
-        assert transport.metrics().total_released == 1
+        driver = SyncPostgreSQLDriver(cfg, pool=pool, broker=transport)
+        try:
+            driver.begin()
+            assert transport.metrics().active_leases == 1
+            driver.commit()
+            assert transport.metrics().active_leases == 0
+            assert transport.metrics().total_released == 1
+        finally:
+            driver.close()
     else:
         self_lease = _SelfReleasingLease()
         source = _RecordingLeaseSource(lease=self_lease)
         assert isinstance(source, SyncBrokerLeaseSource)
-        _lease_releaser(source, self_lease)()
-        assert self_lease.releases == 1
+        driver = SyncPostgreSQLDriver(cfg, pool=pool, broker=source)
+        try:
+            driver.begin()
+            assert len(source.acquired) == 1
+            assert self_lease.releases == 0
+            driver.commit()
+            assert self_lease.releases == 1
+        finally:
+            driver.close()
 
 
 def test_lease_releaser_holds_no_driver_reference() -> None:

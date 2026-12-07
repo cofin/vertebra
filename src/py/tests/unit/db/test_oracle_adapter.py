@@ -2448,7 +2448,6 @@ def test_sync_oracle_driver_lease_no_broker_runs_no_lease_calls() -> None:
     """Verify ten statements with broker=None never invoke lease attachment or release."""
     stub = _StubSyncOracleClient()
     driver = SyncOracleDriver(client=stub, broker=None)
-    assert driver._lease_at_checkout is False
     driver.connect()
     for _ in range(10):
         stub.queued_results.append(_oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(1,)], rowcount=1))
@@ -2464,7 +2463,6 @@ def test_sync_oracle_driver_lease_pooled_transaction_and_error_discard() -> None
     raw_pool = _StubSyncOraclePool(min_size=0, max_size=2)
     pool = SyncOraclePool(native_pool=raw_pool)
     driver = SyncOracleDriver(pool=pool, broker=broker)
-    assert driver._lease_at_checkout is True
 
     driver.begin()
     for _ in range(5):
@@ -2727,7 +2725,6 @@ def test_async_oracle_driver_lease_no_broker_runs_no_lease_calls() -> None:
     async def _run() -> None:
         stub = _StubAsyncOracleClient()
         driver = AsyncOracleDriver(client=stub, broker=None)
-        assert driver._lease_at_checkout is False
         await driver.connect()
         for _ in range(10):
             stub.queued_results.append(
@@ -2758,7 +2755,6 @@ def test_async_oracle_driver_lease_pooled_transaction_and_cancel(
         raw_pool = _StubAsyncOraclePool(min_size=0, max_size=2)
         pool = AsyncOraclePool(native_pool=raw_pool)
         driver = AsyncOracleDriver(pool=pool, broker=broker)
-        assert driver._lease_at_checkout is True
 
         await driver.begin()
         for _ in range(5):
@@ -3066,10 +3062,9 @@ def test_sync_oracle_driver_pending_session_attrs_then_direct_route(
         raw_pool = _StubSyncOraclePool(min_size=0, max_size=2)
         pool = SyncOraclePool(cfg, native_pool=raw_pool)
         driver = SyncOracleDriver(cfg, pool=pool)
-        assert driver._pending_session_attrs is not None
+        assert raw_pool.created_clients == []
 
         assert driver.execute("UPDATE items SET n = 1") == 1
-        assert driver._pending_session_attrs is None
         assert driver.last_piggyback_frame is not None
         assert raw_pool.single_calls == []
         assert len(raw_pool.created_clients) == 1
@@ -3091,18 +3086,24 @@ def test_sync_oracle_driver_pending_session_attrs_then_direct_route(
             _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(2,)], rowcount=1),
         ]
     )
+    set_attr_calls: list[dict[str, str | None]] = []
+    orig_set_session_attrs = stub.set_session_attrs
+
+    def _spy_set_session_attrs(**kwargs: Any) -> None:
+        set_attr_calls.append(dict(kwargs))
+        orig_set_session_attrs(**kwargs)
+
+    monkeypatch.setattr(stub, "set_session_attrs", _spy_set_session_attrs)
     driver = SyncOracleDriver(cfg, client=stub)
-    assert driver._pending_session_attrs is not None
+    assert set_attr_calls == []
 
     assert driver.select("SELECT 1 AS a FROM dual") == [{"a": 1}]
-    assert driver._pending_session_attrs is None
+    assert len(set_attr_calls) == 1
     assert stub.active_session_attrs["client_identifier"] == "user-7"
     assert driver.last_piggyback_frame is not None
 
-    apply_calls: list[Any] = []
-    monkeypatch.setattr(driver, "_apply_pending_session_attrs", apply_calls.append)
     assert driver.select("SELECT 2 AS a FROM dual") == [{"a": 2}]
-    assert apply_calls == []
+    assert len(set_attr_calls) == 1
     assert stub.cursor_calls == []
     driver.close()
 
@@ -3742,10 +3743,9 @@ def test_async_oracle_driver_pending_session_attrs_then_direct_route(
             raw_pool = _CountingAsyncOraclePool(min_size=0, max_size=2)
             pool = AsyncOraclePool(cfg, native_pool=raw_pool)
             driver = AsyncOracleDriver(cfg, pool=pool)
-            assert driver._pending_session_attrs is not None
+            assert raw_pool.created_clients == []
 
             assert await driver.execute("UPDATE items SET n = 1") == 1
-            assert driver._pending_session_attrs is None
             assert driver.last_piggyback_frame is not None
             assert raw_pool.single_calls == []
             assert len(raw_pool.created_clients) == 1
@@ -3776,25 +3776,31 @@ def test_async_oracle_driver_pending_session_attrs_then_direct_route(
                 _oracle.OracleQueryResult([_oracle.OracleColumn("A", "NUMBER")], [(2,)], rowcount=1),
             ]
         )
+        set_attr_calls: list[dict[str, str | None]] = []
+        orig_set_session_attrs = stub.set_session_attrs
+
+        def _spy_set_session_attrs(**kwargs: Any) -> None:
+            set_attr_calls.append(dict(kwargs))
+            orig_set_session_attrs(**kwargs)
+
+        monkeypatch.setattr(stub, "set_session_attrs", _spy_set_session_attrs)
         driver = AsyncOracleDriver(cfg, client=stub)
-        assert driver._pending_session_attrs is not None
+        assert set_attr_calls == []
 
         assert await driver.select("SELECT 1 AS a FROM dual") == [{"a": 1}]
-        assert driver._pending_session_attrs is None
+        assert len(set_attr_calls) == 1
         assert stub.active_session_attrs["client_identifier"] == "user-7"
         assert driver.last_piggyback_frame is not None
 
-        apply_calls: list[Any] = []
         checked_calls = []
 
         async def _spy_checked_single(*args: Any, **kwargs: Any) -> Any:
             checked_calls.append("checked")
             raise AssertionError("subsequent single-client statements must take the direct route")
 
-        monkeypatch.setattr(driver, "_apply_pending_session_attrs", apply_calls.append)
         monkeypatch.setattr(driver, "_single_call_checked", _spy_checked_single)
         assert await driver.select("SELECT 2 AS a FROM dual") == [{"a": 2}]
-        assert apply_calls == []
+        assert len(set_attr_calls) == 1
         assert checked_calls == []
         assert stub.cursor_calls == []
         assert stub.await_counter == [2]

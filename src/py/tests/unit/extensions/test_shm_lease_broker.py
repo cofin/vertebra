@@ -17,8 +17,10 @@ from typing import Any, cast
 
 import pytest
 
+from tests.unit.db.postgres_ports import FakeAsyncPostgresPool, FakePostgresCluster
 from tests.unit.shm_test_support import shm_exists, unique_shm_name
 from vertebra._vertebra import LeaseBroker, StatementCache
+from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig
 from vertebra.db.driver import InterfaceError
 from vertebra.extensions.alchemy import broker as alchemy_broker
 from vertebra.extensions.alchemy.broker import AsyncSHMSessionBroker, SyncSHMSessionBroker
@@ -469,27 +471,29 @@ async def test_session_broker_attach_and_acquire_avoid_placeholder_compile_and_s
 
 
 @pytest.mark.anyio
-async def test_release_lease_releases_async_connection_lease_via_release_sync() -> None:
-    """Verify _release_lease and _release_pid_lease release AsyncConnectionLease via release_sync()."""
-    from vertebra.db.driver._common import CommonDriverMixin, _release_lease
-
+async def test_async_driver_releases_async_broker_transport_lease_without_warnings() -> None:
+    """Verify an async driver releases AsyncSHMBrokerTransport leases cleanly on query and transaction end."""
     transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
-    lease = await transport.acquire(worker_id=1)
-    assert transport.metrics().active_leases == 1
-    _release_lease(transport, lease)
-    assert transport.metrics().active_leases == 0
+    driver = AsyncPostgreSQLDriver(
+        PostgreSQLConfig(dsn="postgresql://localhost/test"),
+        pool=FakeAsyncPostgresPool(FakePostgresCluster()),
+        broker=transport,
+    )
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            assert await driver.select_value("SELECT 1") == 1
+            assert transport.metrics().active_leases == 0
+            assert transport.metrics().total_released == 1
 
-    class _DummyDriver(CommonDriverMixin[Any]):
-        __slots__ = ()
-
-    dummy = _DummyDriver(object(), broker=transport)
-    lease_two = await transport.acquire(worker_id=2)
-    assert transport.metrics().active_leases == 1
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", RuntimeWarning)
-        dummy._release_pid_lease(lease_two)
-    assert transport.metrics().active_leases == 0
-    assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+            await driver.begin()
+            assert transport.metrics().active_leases == 1
+            await driver.commit()
+            assert transport.metrics().active_leases == 0
+            assert transport.metrics().total_released == 2
+        assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+    finally:
+        await driver.close()
 
 
 def test_session_brokers_reject_non_conforming_transport_without_quarantine() -> None:
