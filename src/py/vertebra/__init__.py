@@ -227,6 +227,7 @@ __lazy_modules__ = [
     "vertebra.storage",
     "vertebra.supervisor",
     "vertebra.telemetry",
+    "vertebra.testing",
     "vertebra.typing",
     "vertebra.utils",
 ]
