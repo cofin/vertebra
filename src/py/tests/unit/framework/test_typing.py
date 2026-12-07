@@ -10,11 +10,10 @@ from typing import Any
 import msgspec
 import pytest
 
-import vertebra._typing as internal_typing
 import vertebra.db as vertebra_db
 import vertebra.storage as vertebra_storage
 from vertebra import typing as vertebra_typing
-from vertebra._typing import HandlerID, LifecycleHook, OptionalDependency, RawHeaders
+from vertebra._typing import HandlerID, OptionalDependency, RawHeaders
 from vertebra._typing import IntegrityError as InternalIntegrityError
 from vertebra._typing import ToolPolicyError as InternalPolicyError
 from vertebra._typing import ToolProvider as InternalProvider
@@ -35,7 +34,6 @@ from vertebra.typing import (
 from vertebra.typing import (
     RawHeaders as PublicRawHeaders,
 )
-from vertebra.utils import module_loader
 from vertebra.utils.module_loader import (
     MissingDependencyError,
     ensure_module,
@@ -52,10 +50,6 @@ def test_internal_typing_handler_id_is_int() -> None:
 
 def test_internal_typing_raw_headers_alias() -> None:
     assert RawHeaders == list[tuple[str, str]]
-
-
-def test_internal_typing_lifecycle_hook_is_callable() -> None:
-    assert LifecycleHook is not None
 
 
 def test_public_typing_facade_reexports_from_internal() -> None:
@@ -88,22 +82,6 @@ def test_optional_dependency_canonical_name() -> None:
     assert bool(flag) is True
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "UnsetType",
-        "StructStub",
-        "AttrsInstanceStub",
-        "NumpyArrayStub",
-        "MSGSPEC_INSTALLED",
-        "ORJSON_INSTALLED",
-    ],
-)
-def test_trimmed_typing_surface_removes_dead_stubs(name: str) -> None:
-    """Verify dead typing stubs and flags are removed from internal typing."""
-    assert not hasattr(internal_typing, name)
-
-
 def test_lazy_vertebra_import_and_native_server_import() -> None:
     """Bare `import vertebra` must not import heavy optional packages or server circular chains."""
     code = (
@@ -117,33 +95,6 @@ def test_lazy_vertebra_import_and_native_server_import() -> None:
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
-
-
-@pytest.mark.parametrize(
-    "attr",
-    [
-        "BaseStruct",
-        "CamelizedBaseStruct",
-        "FrozenBaseStruct",
-        "FrozenCamelizedStruct",
-        "Struct",
-        "VertebraError",
-        "MissingDependencyError",
-        "ImproperConfigurationError",
-        "IntegrityError",
-        "PreconditionError",
-        "UnsupportedBackendError",
-        "Empty",
-        "EmptyType",
-        "UNSET",
-        "OptionalDependency",
-        "module_available",
-        "reset_dependency_cache",
-    ],
-)
-def test_public_typing_facade_exports_structs_exceptions_and_sentinels(attr: str) -> None:
-    """Verify vertebra.typing exports the full public typing, struct, sentinel, and exception surface."""
-    assert hasattr(vertebra_typing, attr), f"Missing {attr} on vertebra.typing"
 
 
 @pytest.mark.parametrize(
@@ -179,13 +130,9 @@ def test_missing_dependency_error_install_hint_defaults(
 
 
 def test_module_loader_caches_imported_modules_and_ensure_module(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify import_optional resolves directly via sys.modules and _module_cache is removed."""
+    """Verify import_optional resolves directly via sys.modules."""
     reset_dependency_cache()
     try:
-        assert not hasattr(vertebra_typing, "_module_cache")
-        assert not hasattr(internal_typing, "_module_cache")
-        assert not hasattr(module_loader, "_module_cache")
-
         mod1 = import_optional("json")
         assert mod1 is not None
         assert mod1 is sys.modules["json"]

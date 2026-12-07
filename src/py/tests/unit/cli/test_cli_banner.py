@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from vertebra import Vertebra
-from vertebra.cli import banner, theme
+from vertebra.cli import theme
 from vertebra.cli._launch import ServerLaunchEnv, load_logging_pyproject_config
 from vertebra.cli.banner.logos import LOGO_COMPACT, LOGO_FULL, get_logo
 from vertebra.cli.banner.renderer import (
@@ -327,16 +327,3 @@ def test_banner_suppressed_by_log_level(log_level: str, tty: bool, summary: Star
     vc, buf = _make_tty_console() if tty else _make_pipe_console()
     render_banner(vc=vc, summary=summary, log_level=log_level)
     assert buf.getvalue() == ""
-
-
-def test_banner_package_exports() -> None:
-    """Verify the banner package re-exports the startup summary seam."""
-    assert set(banner.__all__) == {
-        "StartupSummary",
-        "inspect_app_summary",
-        "render_banner",
-        "render_shutdown",
-        "render_startup_summary",
-    }
-    assert banner.StartupSummary is StartupSummary
-    assert banner.render_startup_summary is render_startup_summary

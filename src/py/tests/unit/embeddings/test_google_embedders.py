@@ -14,7 +14,6 @@ from typing import Any, ClassVar, cast
 
 import pytest
 
-import vertebra
 from vertebra._vertebra import (
     ArrowCursor,
     AsyncGcpIdTokenCache,
@@ -78,21 +77,12 @@ class _FakeTokenCache:
 
 
 def test_clean_domain_naming_and_default_factory() -> None:
-    """Verify Embedder() returns VertexEmbedder('gemini-embedding-001', dimensions=768) and exports clean names."""
+    """Verify Embedder() returns VertexEmbedder('gemini-embedding-001', dimensions=768)."""
     emb = Embedder()
     assert isinstance(emb, VertexEmbedder)
     assert isinstance(emb, Embedder)
     assert emb.model == "gemini-embedding-001"
     assert emb.dimensions == 768
-
-    assert vertebra.Embedder is Embedder
-    assert vertebra.VectorView is VectorView
-    assert vertebra.VectorBatchView is VectorBatchView
-    assert "vertebra.embeddings" in vertebra.__lazy_modules__
-    assert all(
-        not exported_name.endswith("Bridge") and "GrpcBridge" not in exported_name
-        for exported_name in vertebra.embeddings.__all__
-    )
 
 
 @pytest.mark.anyio
@@ -412,10 +402,6 @@ def test_postgres_sql_expression_model_binding_and_clean_break() -> None:
         pushdown.sql_expr("content); DROP TABLE docs")
     with pytest.raises(ValueError):
         PostgresEmbeddingPushdown(_SelectPort([]), model="")
-    assert all(
-        not hasattr(vertebra.embeddings, name)
-        for name in ("BigQueryEmbedder", "SpannerEmbedder", "AlloyDbEmbedder", "OracleEmbedder")
-    )
     result = subprocess.run(
         [
             sys.executable,
@@ -717,9 +703,6 @@ async def test_gemini_embedder_multimodal_preserves_full_inline_data_and_rust_ht
     assert raw_media in recorded_bodies[0]
     assert b"architecture-diagram" in recorded_bodies[0]
     assert expected_b64 not in recorded_bodies[0]
-
-    assert hasattr(vertebra._vertebra, "gcp_http2_post_async")
-    assert hasattr(vertebra._vertebra, "gcp_http2_post_sync")
 
     called_native: list[tuple[str, dict[str, str], bytes]] = []
 

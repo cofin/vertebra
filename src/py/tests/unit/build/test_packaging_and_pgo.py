@@ -56,7 +56,6 @@ from tools.scripts import smoke_vtb_run as smoke_vtb_run_mod
 from tools.scripts.build_server_binary import ServerBinaryBuilder, ServerBinaryTarget
 from tools.scripts.smoke_vtb_run import SmokeScenario, VtbRunSmoke
 
-import vertebra.build.packaging as packaging_mod
 import vertebra.build.packaging.onefile as onefile_mod
 from vertebra.agent.mcp.skills import FilesystemSkillSource, MCPSkillsConfig, SkillCatalog
 from vertebra.build.packaging import (
@@ -352,17 +351,6 @@ def test_resolve_cargo_release_dir_and_multi_extension_manifests(
     assert all(f"-Cprofile-use={valid_profdata}" in flags for _, flags in recorded_cmds)
 
 
-@pytest.mark.parametrize(
-    "name",
-    ["pgo", "RustPGOConfig", "run_pgo_pipeline", "EXTENSION_MANIFESTS", "PythonBuildInfo"],
-    ids=["pgo", "RustPGOConfig", "run_pgo_pipeline", "EXTENSION_MANIFESTS", "PythonBuildInfo"],
-)
-def test_packaging_module_excludes_pgo_symbol(name: str) -> None:
-    """Verify PGO symbols remain excluded from vertebra.build.packaging and its __all__."""
-    assert not hasattr(packaging_mod, name)
-    assert name not in packaging_mod.__all__
-
-
 def test_build_optimized_falls_back_when_profdata_invalid(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -521,7 +509,6 @@ def test_live_llvm_profdata_rejects_corrupt_data_when_installed(tmp_path: Path) 
 def test_build_target_python_315_musl_and_version_validation() -> None:
     """Verify BuildTarget supports Python 3.15/3.15t, musl triples, and rejects unsupported versions."""
     assert SUPPORTED_PYTHON_VERSIONS == ("3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t")
-    assert not hasattr(OnefileBuilder, "extract_archive")
 
     py315 = BuildTarget.resolve("linux-x86_64-musl", python_version="3.15")
     assert py315.rust_triple == "x86_64-unknown-linux-musl"

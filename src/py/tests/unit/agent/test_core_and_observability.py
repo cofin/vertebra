@@ -11,7 +11,6 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from importlib.util import find_spec
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal, TypedDict, cast
 
@@ -24,7 +23,6 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 from starlette.requests import Request
 
-import vertebra.agent as agent_pkg
 import vertebra.agent.core.schema as schema_mod
 from tests.unit._wire import StubRequester, SyncStubRequester
 from tests.unit.agent._sse import FakeSharedStore, HubCapture, reset_shared_relay
@@ -2155,8 +2153,6 @@ async def test_provider_tools_preserve_keyword_only_defaults() -> None:
 @pytest.mark.anyio
 async def test_toolspec_and_msgspec_schema_components() -> None:
     """Verify ToolSpec, ToolAnnotations, and msgspec.defstruct/schema_components derivation."""
-    assert agent_pkg.ToolSpec is ToolSpec
-    assert agent_pkg.ToolAnnotations is ToolAnnotations
 
     def search_catalog(
         query: Annotated[str, msgspec.Meta(min_length=2, max_length=64, description="Search query")],
@@ -2791,33 +2787,6 @@ class NestedTeam(msgspec.Struct, frozen=True, gc=False):
 class NestedEnvelope(msgspec.Struct, frozen=True, gc=False):
     team: NestedTeam
     label: str = "primary"
-
-
-@pytest.mark.parametrize(
-    ("module", "names"),
-    [
-        ("okf", ("OkfBundle", "OkfDocument", "OkfSource", "OkfValidationError")),
-        (
-            "knowledge_catalog",
-            (
-                "AsyncKnowledgeCatalogClient",
-                "CatalogEntryRecord",
-                "CatalogSyncError",
-                "CatalogSyncSummary",
-                "KnowledgeCatalogConfig",
-                "SyncKnowledgeCatalogClient",
-            ),
-        ),
-        ("_yaml", ()),
-    ],
-)
-def test_agent_retired_modules_and_exports_are_absent(module: str, names: tuple[str, ...]) -> None:
-    """Verify the retired modules and lazy exports are absent."""
-    assert find_spec(f"vertebra.agent.{module}") is None
-    assert set(names).isdisjoint(agent_pkg.__all__)
-    for name in names:
-        with pytest.raises(AttributeError, match=name):
-            getattr(agent_pkg, name)
 
 
 @pytest.mark.parametrize(

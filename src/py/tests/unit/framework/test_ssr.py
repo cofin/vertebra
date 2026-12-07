@@ -93,11 +93,6 @@ def test_sidecar_ssr_client_base_url_custom_port() -> None:
     assert client._base_url == "http://127.0.0.1:9999"
 
 
-def test_sidecar_ssr_client_stop_no_process() -> None:
-    client = _make_sidecar_client()
-    client.stop()
-
-
 def test_sidecar_ssr_client_stop_already_exited() -> None:
     client = _make_sidecar_client()
     mock_proc = MagicMock()

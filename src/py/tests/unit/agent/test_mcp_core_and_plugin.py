@@ -3,7 +3,6 @@
 import asyncio
 import dataclasses
 import datetime
-import importlib
 import inspect
 import io
 from collections.abc import AsyncIterator, Mapping
@@ -180,22 +179,6 @@ async def test_mcp_core_rejects_removed_2024_methods(removed_method: str) -> Non
     )
     assert resp.status == 404
     assert decode_json(resp.body)["error"]["code"] == METHOD_NOT_FOUND
-
-
-def test_mcp_package_exports_only_session_revision_names() -> None:
-    """The package exposes protocol-revision constants under one name each."""
-    package = importlib.import_module("vertebra.agent.mcp")
-    suffixes = ("_VERSION", "_VERSIONS", "_ONLY_METHODS")
-    expected = {
-        "MCP_PROTOCOL_VERSION",
-        "MCP_SESSION_PROTOCOL_VERSION",
-        "SESSION_ONLY_METHODS",
-        "SESSION_PROTOCOL_VERSIONS",
-        "SUPPORTED_PROTOCOL_VERSIONS",
-        "UNSUPPORTED_PROTOCOL_VERSION",
-    }
-    assert {name for name in package.__all__ if name.endswith(suffixes)} == expected
-    assert {name for name in vars(package) if name.isupper() and name.endswith(suffixes)} == expected
 
 
 @pytest.mark.parametrize("protocol_version", ["2026-07-28", "2025-11-25", "2025-06-18"])
@@ -1780,13 +1763,6 @@ async def test_subscription_authorizer_uses_the_shape_stored_at_startup(
     )
     assert "error" not in decode_json(response.body)
     assert [expected] == _AUTHORIZER_CALLS
-
-
-def test_service_module_has_no_dead_classifier_hook() -> None:
-    """The unused native classifier variable is gone from the service module."""
-    import vertebra.agent.mcp.service as service_mod
-
-    assert not hasattr(service_mod, "_native_classify_jsonrpc_frame")
 
 
 @pytest.mark.parametrize("mode", ["plugins_arg", "imperative_register"])

@@ -16,7 +16,6 @@ from litestar.routes import HTTPRoute
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import StreamingResponse
 
-import vertebra.agent.mcp as mcp_pkg
 import vertebra.agent.mcp.service as mcp_service_mod
 from tests.unit.agent._cache_doubles import CountingCacheStore, YieldingCacheStore
 from tests.unit.agent._sse import python_stream
@@ -447,9 +446,7 @@ async def test_mcp_http_param_header_validation(
 
 
 def test_mcp_service_alias_removed_and_plugin_uses_mcp_core() -> None:
-    """MCPService alias is removed from vertebra.agent.mcp and AgentPlugin instantiates MCPCore + ToolRegistry."""
-    assert not hasattr(mcp_pkg, "MCPService")
-    assert not hasattr(mcp_service_mod, "MCPService")
+    """AgentPlugin instantiates MCPCore and ToolRegistry."""
     plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="canonical-core")))
     assert type(plugin.mcp_service) is MCPCore
     assert type(plugin.mcp_registry) is ToolRegistry

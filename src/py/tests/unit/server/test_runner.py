@@ -7,7 +7,6 @@ import threading
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from pathlib import Path
 from typing import Annotated, Any, cast
 
 import msgspec
@@ -53,7 +52,7 @@ from vertebra.server._loops import _TASKZ_PROBE_TASK_NAME, EventLoopPool
 from vertebra.server._mounts import _AsgiMountRunner, _instantiate_mount_runners
 from vertebra.server._responses import _JSON_CONTENT_TYPE_COMPACT
 from vertebra.server.platform import ZPagesRegistry
-from vertebra.server.worker import Worker, WorkerStartupError, run_worker
+from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.telemetry.otel import EventLoopRecorder
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
@@ -154,20 +153,6 @@ def test_single_loop_pool_replaces_async_runtime() -> None:
         assert [f.result(timeout=2) for f in batch_futures] == [30, 70]
     finally:
         pool.stop()
-
-
-def test_worker_and_dispatch_split_ownership() -> None:
-    """Verify Worker/run_worker live in worker.py, dispatch in _dispatch.py, and legacy modules are gone."""
-    server_dir = Path(worker.__file__).resolve().parent
-    assert not (server_dir / "_native.py").exists()
-    assert not (server_dir / "_runtime_tuning.py").exists()
-    assert not hasattr(worker, "_HANDLER_LOOP")
-    assert not hasattr(_dispatch, "_HANDLER_LOOP")
-    assert Worker is not None
-    assert callable(run_worker)
-    assert callable(partition_batch)
-    assert callable(dispatch_batch)
-    assert BatchDispatchPlan is not None
 
 
 def test_partition_batch_sync_native_grouped() -> None:

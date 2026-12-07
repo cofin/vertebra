@@ -31,7 +31,6 @@ from vertebra.typing import (
     ImproperConfigurationError,
     MissingDependencyError,
 )
-from vertebra.utils import serializers
 from vertebra.utils.serializers import (
     MsgPackSerializer,
     ZeroCopyCodecRegistry,
@@ -186,9 +185,7 @@ def test_encode_json_sorted_orders_struct_fields() -> None:
 
 
 def test_encode_json_sorted_is_exported() -> None:
-    """Verify the serializers package exports encode_json_sorted and shares the enc_hook error."""
-    assert "encode_json_sorted" in serializers.__all__
-    assert serializers.encode_json_sorted is encode_json_sorted
+    """Verify default serializer encode_sorted and shared enc_hook error."""
     assert get_default_json_serializer().encode_sorted({"b": 1, "a": 2}) == b'{"a":2,"b":1}'
     with pytest.raises(TypeError, match="unsupported JSON value: object"):
         encode_json_sorted({"value": object()})

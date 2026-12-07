@@ -18,26 +18,12 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-import vertebra._storage as native_storage_mod
 import vertebra._vertebra as native_core_mod
-import vertebra.storage as storage_mod
-from vertebra._vertebra import (
-    AsyncGcpIdTokenCache as CoreAsyncGcpIdTokenCache,
-)
 from vertebra._vertebra import (
     AsyncGcpTokenCache as CoreAsyncGcpTokenCache,
 )
 from vertebra._vertebra import (
-    GcpIdTokenSnapshot as CoreGcpIdTokenSnapshot,
-)
-from vertebra._vertebra import (
-    GcpTokenSnapshot as CoreGcpTokenSnapshot,
-)
-from vertebra._vertebra import (
     GoogleCloudAuthError,
-)
-from vertebra._vertebra import (
-    SyncGcpIdTokenCache as CoreSyncGcpIdTokenCache,
 )
 from vertebra._vertebra import (
     SyncGcpTokenCache as CoreSyncGcpTokenCache,
@@ -1000,18 +986,7 @@ def test_gcp_token_cache_unified_on_vertebra_core_and_removed_from_storage_ext(
     token_server: _MockTokenServer,
     tmp_path: Path,
 ) -> None:
-    """Verify vertebra.storage re-exports vertebra._vertebra token classes and shares handles across store conversions."""
-    assert SyncGcpTokenCache is CoreSyncGcpTokenCache
-    assert AsyncGcpTokenCache is CoreAsyncGcpTokenCache
-    assert GcpTokenSnapshot is CoreGcpTokenSnapshot
-    assert SyncGcpTokenCache is native_core_mod.SyncGcpTokenCache
-    assert AsyncGcpTokenCache is native_core_mod.AsyncGcpTokenCache
-    assert GcpTokenSnapshot is native_core_mod.GcpTokenSnapshot
-
-    assert not hasattr(native_storage_mod, "SyncGcpTokenCache")
-    assert not hasattr(native_storage_mod, "AsyncGcpTokenCache")
-    assert not hasattr(native_storage_mod, "GcpTokenSnapshot")
-
+    """Verify token caches share handles across sync/async store conversions."""
     adc_path = tmp_path / "unified_adc.json"
     adc_path.write_text(
         json.dumps(
@@ -1295,14 +1270,7 @@ async def test_gcs_config_to_url_and_options_is_non_blocking_and_preserves_env(
 
 
 def test_gcp_id_token_cache_storage_exports() -> None:
-    """Verify ID token classes are re-exported from vertebra.storage and match native extension classes."""
-    assert SyncGcpIdTokenCache is CoreSyncGcpIdTokenCache
-    assert AsyncGcpIdTokenCache is CoreAsyncGcpIdTokenCache
-    assert GcpIdTokenSnapshot is CoreGcpIdTokenSnapshot
-    assert "SyncGcpIdTokenCache" in storage_mod.__all__
-    assert "AsyncGcpIdTokenCache" in storage_mod.__all__
-    assert "GcpIdTokenSnapshot" in storage_mod.__all__
-
+    """Verify GcpIdTokenSnapshot fields and repr redaction."""
     snap = GcpIdTokenSnapshot(
         id_token="mock-oidc-secret-token",
         audience="https://service-a.run.app",

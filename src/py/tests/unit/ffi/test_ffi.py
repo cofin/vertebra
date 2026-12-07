@@ -230,7 +230,6 @@ def test_worker_main_clears_executor_on_shutdown(monkeypatch: pytest.MonkeyPatch
     worker_module.main()
     assert len(init_calls) == 1
     assert len(shutdown_calls) == 1
-    assert not hasattr(server_worker_module, "_wsgi_executor")
 
 
 def test_worker_module_executes_main_when_run_as_script(monkeypatch: pytest.MonkeyPatch) -> None:

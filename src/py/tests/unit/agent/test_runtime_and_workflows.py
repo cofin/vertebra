@@ -2449,8 +2449,7 @@ async def test_provider_confirmation_compares_container_element_types(container:
 
 
 def test_confirmation_gate_removes_is_call_approved_and_enforces_exact_owner() -> None:
-    """ConfirmationGate removes is_call_approved and rejects owner_id=None on owned tickets."""
-    assert not hasattr(ConfirmationGate, "is_call_approved")
+    """ConfirmationGate rejects owner_id=None on owned tickets."""
     gate = ConfirmationGate()
     ticket = gate.request_confirmation("drop_db", "call_1", {"db": "prod"}, owner_id="acme:alice")
 

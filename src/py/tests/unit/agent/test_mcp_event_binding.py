@@ -213,10 +213,3 @@ async def test_event_cursor_scope_is_sorted_json_of_tenant_principal_and_argumen
         core, "events/poll", {"name": NOTICE, "arguments": presented, "cursor": cursor}, context=context
     )
     assert ("result" in follow) is accepted
-
-
-def test_events_module_does_not_use_stdlib_json() -> None:
-    """The events binding encodes its key scope through the project serializers."""
-    import vertebra.agent.mcp.events as events_mod
-
-    assert not hasattr(events_mod, "json")

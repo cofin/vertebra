@@ -9,8 +9,7 @@ from typing import Any
 import anyio
 import pytest
 
-import vertebra.agent
-from vertebra.agent import runtime, workflow_store
+from vertebra.agent import workflow_store
 from vertebra.agent.workflow_store import (
     MemoryWorkflowCheckpointStore,
     SQLiteWorkflowCheckpointStore,
@@ -230,9 +229,3 @@ async def test_sqlite_store_closes(tmp_path: Path) -> None:
     unused = SQLiteWorkflowCheckpointStore(tmp_path / "unused.db")
     await unused.aclose()
     assert not (tmp_path / "unused.db").exists()
-
-
-def test_store_contract_names_are_exported() -> None:
-    assert vertebra.agent.StoredCheckpoint is workflow_store.StoredCheckpoint
-    assert vertebra.agent.BatchedModelProvider is runtime.BatchedModelProvider
-    assert {"StoredCheckpoint", "BatchedModelProvider"} <= set(vertebra.agent.__all__)

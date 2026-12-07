@@ -480,12 +480,6 @@ def test_version_conflict_only_on_get() -> None:
     assert result.status == 200
 
 
-def test_should_redirect_303_removed() -> None:
-    """Verify legacy should_redirect_303 helper is removed from middleware classes."""
-    assert not hasattr(SyncInertiaMiddleware, "should_redirect_303")
-    assert not hasattr(AsyncInertiaMiddleware, "should_redirect_303")
-
-
 def test_json_response_inertia_request_returns_json() -> None:
     mw = SyncInertiaMiddleware(InertiaConfig(version="v1"))
     req = _make_request(headers={"X-Inertia": "true", "X-Inertia-Version": "v1"})

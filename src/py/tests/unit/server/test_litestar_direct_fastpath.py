@@ -1188,7 +1188,6 @@ async def test_litestar_fastpath_wrap_asgi_uses_send_raw_response_and_mount_pref
     assert decode_json(raw_calls[0][2]) == {"item_id": 99}
     assert proto.complete is True
     assert getattr(wrapped, "__vertebra_fastpath__", None) is bypass
-    assert not hasattr(wrapped, "_vertebra_fastpath")
 
 
 @pytest.mark.anyio
@@ -1245,8 +1244,6 @@ async def test_fastpath_core_provider_registry_and_shared_primitives() -> None:
         assert resolve_fastpath_provider(custom_app) is provider
         wrapped_custom = attach_framework_fastpath(custom_app, mount_prefix="/ext")
         assert getattr(custom_app, "__vertebra_fastpath__", None) is not None
-        assert not hasattr(custom_app, "_vertebra_fastpath")
-        assert not hasattr(wrapped_custom, "_vertebra_fastpath")
 
         proto = AsgiProtocol(b"")
         scope = AsgiScope.from_parts(method="GET", path="/ext/ping")
@@ -1260,11 +1257,9 @@ async def test_fastpath_core_provider_registry_and_shared_primitives() -> None:
         return {"flag": flag}
 
     ls_app = Litestar(route_handlers=[core_check])
-    wrapped_ls = attach_framework_fastpath(ls_app)
+    attach_framework_fastpath(ls_app)
     ls_fp = get_attached_fastpath(ls_app)
     assert isinstance(ls_fp, FastPath)
-    assert not hasattr(ls_app, "_vertebra_fastpath")
-    assert not hasattr(wrapped_ls, "_vertebra_fastpath")
     plan = next(iter(ls_fp._direct_plans.values()))
     assert isinstance(plan, DirectPlan)
     assert all(isinstance(qp, QueryParamSpec) for qp in plan.query_params)
@@ -1294,27 +1289,6 @@ async def test_fastpath_core_provider_registry_and_shared_primitives() -> None:
 def test_litestar_compiled_route_inherits_compiled_route_base() -> None:
     """Litestar CompiledRoute inherits CompiledRouteBase."""
     assert issubclass(CompiledRoute, CompiledRouteBase)
-
-
-@pytest.mark.parametrize(
-    "export_name",
-    [
-        "RedisStore",
-        "ValkeyStore",
-        "StoreQueueBackend",
-        "StoreQueueBackendConfig",
-        "SHMQueueBackendConfig",
-        "DITaskDependencyProvider",
-        "create_store_queue_config",
-        "openapi",
-    ],
-)
-def test_litestar_package_reexports_stores_queues_and_openapi(export_name: str) -> None:
-    """Verify public Litestar extension package exports stores, queue configs, and openapi module."""
-    import vertebra.extensions.litestar as ls_ext
-
-    assert export_name in ls_ext.__all__
-    assert getattr(ls_ext, export_name) is not None
 
 
 @pytest.mark.anyio

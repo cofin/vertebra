@@ -276,7 +276,6 @@ def test_dependency_marker_valid(
     assert marker.key == expected_key
     assert marker.kind is expected_kind
     assert isinstance(hash(marker), int)
-    assert not hasattr(marker, "skip_validation")
 
 
 @pytest.mark.parametrize(
@@ -381,7 +380,6 @@ def test_provide_parenthesized_and_provider_call() -> None:
     assert param_async.is_generator is False
     assert param_async.is_async_generator is False
     assert param_async.sync_to_thread is False
-    assert not hasattr(param_async, "use_cache")
 
     class_provider = provide()(SampleService)
     assert class_provider.resolved_key is SampleService

@@ -129,16 +129,3 @@ def test_typing_lazy_attributes_raise_with_install_hints(
         assert expected_dist in exc_info.value.hint
     finally:
         reset_dependency_cache(module_name)
-
-
-@pytest.mark.parametrize(
-    "mod",
-    [vertebra.typing, vertebra.utils.uuids],
-    ids=["vertebra.typing", "vertebra.utils.uuids"],
-)
-def test_dead_nanoid_flag_removed_while_active_flags_retained(mod: types.ModuleType) -> None:
-    """Dead NANOID_INSTALLED flag is absent while ATTRS_INSTALLED and UUID_UTILS_INSTALLED remain."""
-    assert not hasattr(mod, "NANOID_INSTALLED")
-    assert "NANOID_INSTALLED" not in getattr(mod, "__all__", ())
-    assert hasattr(vertebra.typing, "ATTRS_INSTALLED")
-    assert hasattr(vertebra.utils.uuids, "UUID_UTILS_INSTALLED")

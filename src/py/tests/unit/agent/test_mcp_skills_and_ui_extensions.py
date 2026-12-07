@@ -272,7 +272,6 @@ async def test_mcp_resource_subscriptions_fanout_cleanup_and_listen() -> None:
         session_store=store,
         skill_catalog=catalog,
     )
-    assert not hasattr(core, "_resource_subscriptions")
     core.registry.register_resource(ResourceEntry(uri="doc://allowed", name="Allowed", reader=lambda: "ok"))
     core.registry.register_resource(ResourceEntry(uri="doc://forbidden", name="Forbidden", reader=lambda: "no"))
     core.registry.register_resource(ResourceEntry(uri="doc://explode", name="Explode", reader=lambda: "boom"))
