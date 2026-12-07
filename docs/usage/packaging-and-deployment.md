@@ -77,6 +77,61 @@ When running inside Docker, Kubernetes, or Cloud Run:
 3. **Process supervision**: With `--workers > 1`, the supervisor monitors worker processes, coordinates graceful `SIGTERM` drains, and restarts crashed workers.
 4. **Google Cloud TLS certificates**: Spanner Data and BigQuery Storage gRPC clients trust both system roots and bundled roots. Spanner admin DDL runs over REST using the OS certificate store, so minimal container images running Spanner DDL must include a CA bundle such as `ca-certificates`. Standard proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`) apply to REST calls.
 
+## Free-Threaded Python 3.15t Docker Recipe
+
+Use a multi-stage `debian:bookworm-slim` build with `uv` to ship free-threaded Python `3.15t` (`--topology embedded`) without shipping compilers in the runtime image. Install `build-essential` and `libffi-dev` in the builder stage only when your lockfile includes sdist-only C extensions:
+
+```dockerfile
+FROM debian:bookworm-slim AS builder
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+ENV UV_PYTHON_INSTALL_DIR=/opt/python \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        build-essential \
+        libffi-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN uv python install 3.15t
+
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --python 3.15t --no-install-project
+COPY . .
+RUN uv sync --frozen --no-dev --python 3.15t
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV UV_PYTHON_INSTALL_DIR=/opt/python \
+    PATH="/app/.venv/bin:/opt/python/bin:$PATH" \
+    PYTHON_GIL=0
+
+WORKDIR /app
+COPY --from=builder /opt/python /opt/python
+COPY --from=builder /app/.venv /app/.venv
+COPY --from=builder /app/pyproject.toml /app/
+COPY --from=builder /app/app /app/app
+
+EXPOSE 8000
+CMD ["vtb", "run", "app:app", "--topology", "embedded", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+Verify the container keeps the GIL disabled at runtime:
+
+```bash
+docker run --rm myapp:3.15t python -c "import sys; assert sys._is_gil_enabled() is False"
+```
+
+Setting `PYTHON_GIL=0` prevents CPython from re-enabling the GIL if a third-party C extension does not declare `Py_MOD_GIL_NOT_USED`. Before building containers, run `vtb build --standalone --target linux-x86_64 --python-version 3.15t`: Vertebra inspects `uv.lock` and `pylock.toml` before staging and prints an early warning (while exiting `0`, and recording `freethreaded_sdist_warnings` in `manifest.json`) for any dependency that lacks compatible pure-Python or free-threaded (`cp315t` / `abi3t`) wheels.
+
 ## WebAssembly Plugin Sandboxes
 
 Run untrusted plugins or custom data transforms inside WASI WebAssembly sandboxes bounded by memory, fuel, and timeout limits:
