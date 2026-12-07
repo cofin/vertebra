@@ -6,7 +6,7 @@ title: "Add free-threaded 3.15t sdist C-extension warning and Docker recipe (#25
 description: "Detect sdist-only or non-free-threaded native wheel packages in uv.lock and pylock.toml when building for 3.14t/3.15t, emit actionable warnings in CLI/builder, and document a multi-stage 3.15t Docker recipe."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -23,18 +23,18 @@ tests:
 estimated_loc: 220
 plan_revision: 1
 plan_commit: 85e8cb98
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-07T15:12:00Z"
+last_verified_commit: 056610bf
+last_reviewed_commit: 056610bf
+verification_evidence: "ruff/mypy/pyright 0 errors + 14 test_standalone tests passed"
 created_at: "2026-12-07T14:25:00Z"
-updated_at: "2026-12-07T14:25:00Z"
+updated_at: "2026-12-07T15:12:00Z"
 commit: null
 sources:
   - id: primary

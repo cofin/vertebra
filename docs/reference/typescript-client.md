@@ -48,10 +48,16 @@ import {
   computeBackoffDelay,
   routeUrl,
   wsUrl,
+  createRoutes,
   interpolateRoutePath,
   type ClientConfig,
+  type CreateRoutesOptions,
+  type ExtractRouteParams,
   type RetryConfig,
   type RouteDefinition,
+  type RouteHelpers,
+  type RouteParamValue,
+  type RouteParamsInput,
   type RouteRegistry,
   type RouteResponse,
   type RouteUrlOptions,
@@ -68,6 +74,12 @@ import {
 | `RouteRegistry` | Type | Immutable mapping of route names to `RouteDefinition` entries. |
 | `RouteResponse` | Type | Typed response wrapper pairing HTTP status, headers, and decoded payload. |
 | `RouteUrlOptions` | Type | Path parameters, query parameters, and base URL options for `routeUrl` and `wsUrl`. |
+| `CreateRoutesOptions` | Type | Base URL and optional WebSocket route registry configuration for `createRoutes`. |
+| `RouteParamValue` | Type | Primitive route parameter value (`string`, `number`, or `boolean`). |
+| `ExtractRouteParams` | Type | Template-literal type extracting typed parameter records from a route path pattern. |
+| `RouteParamsInput` | Type | Parameter input record accepted by typed route helpers for a route path pattern. |
+| `RouteHelpers` | Type | Typed object returned by `createRoutes` bundling `routes`, `route`, and `wsUrl`. |
+| `createRoutes` | Function | Creates instance-bound, strictly typed `route` and `wsUrl` helpers anchored to an optional `baseUrl`. |
 | `routeUrl` | Function | Resolves a named route or path template into a formatted HTTP URL with interpolated parameters and query string. |
 | `wsUrl` | Function | Resolves a named route or path template into a `ws://` or `wss://` WebSocket URL. |
 | `interpolateRoutePath` | Function | Interpolates `{param}` placeholders in a route template with URL-encoded parameter values. |

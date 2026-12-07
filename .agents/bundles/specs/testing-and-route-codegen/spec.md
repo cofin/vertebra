@@ -11,12 +11,12 @@ planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 1
 plan_commit: 85e8cb98
-state_revision: 1
+state_revision: 2
 current_task: null
-last_verified_checkpoint: null
+last_verified_checkpoint: 8cab29af
 last_reviewed_commit: null
 created_at: "2026-12-07T14:25:00Z"
-updated_at: "2026-12-07T14:25:00Z"
+updated_at: "2026-12-07T15:12:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-07T14:25:00Z" }
 verified: []
 tags:
@@ -64,13 +64,13 @@ sources:
 
 ## 1. Implementation Plan
 
-- [ ] testing-and-route-codegen:t01 — Add public in-process vertebra.testing TestClient and AsyncTestClient (#254) (tasks/t01-in-process-test-client.md)
-- [ ] testing-and-route-codegen:t02 — Add Route name, include_in_schema, RouteNameCollisionError, route_reverse, and OpenAPI filtering (#281) (tasks/t02-route-name-reverse-openapi.md)
-- [ ] testing-and-route-codegen:t03 — Bind Request.url_for in vertebra-py with GC tracking and Worker batch binding (#281) (tasks/t03-request-url-for-pyo3.md)
-- [ ] testing-and-route-codegen:t04 — Add createRoutes, catch-all path params, and traversal rejection in @vertebra/client/router (#281) (tasks/t04-ts-client-router-create-routes.md)
-- [ ] testing-and-route-codegen:t05 — Add free-threaded 3.15t sdist C-extension warning and Docker recipe (#259) (tasks/t05-freethreaded-sdist-warning-and-docker.md)
-- [ ] testing-and-route-codegen:t06 — Emit typed route(), wsUrl(), createRoutes(), schema-hidden opt-in, and collision checks in codegen (#281) (tasks/t06-codegen-typed-routes-ts.md)
-- [ ] testing-and-route-codegen:t07 — Write 0.6 to 0.11 migration guide and wire into docs navigation (#253) (tasks/t07-migration-guide-06-to-011.md)
+- [x] [8cab29af] testing-and-route-codegen:t01 — Add public in-process vertebra.testing TestClient and AsyncTestClient (#254) (tasks/t01-in-process-test-client.md)
+- [x] [c4013ef1] testing-and-route-codegen:t02 — Add Route name, include_in_schema, RouteNameCollisionError, route_reverse, and OpenAPI filtering (#281) (tasks/t02-route-name-reverse-openapi.md)
+- [x] [a4adc64f] testing-and-route-codegen:t03 — Bind Request.url_for in vertebra-py with GC tracking and Worker batch binding (#281) (tasks/t03-request-url-for-pyo3.md)
+- [x] [36fa1fcc] testing-and-route-codegen:t04 — Add createRoutes, catch-all path params, and traversal rejection in @vertebra/client/router (#281) (tasks/t04-ts-client-router-create-routes.md)
+- [x] [056610bf] testing-and-route-codegen:t05 — Add free-threaded 3.15t sdist C-extension warning and Docker recipe (#259) (tasks/t05-freethreaded-sdist-warning-and-docker.md)
+- [x] [df7829b7] testing-and-route-codegen:t06 — Emit typed route(), wsUrl(), createRoutes(), schema-hidden opt-in, and collision checks in codegen (#281) (tasks/t06-codegen-typed-routes-ts.md)
+- [x] [5d4ffe00] testing-and-route-codegen:t07 — Write 0.6 to 0.11 migration guide and wire into docs navigation (#253) (tasks/t07-migration-guide-06-to-011.md)
 
 [^router]: `src/py/vertebra/framework/_router.py` — Route, Router, Controller, and route decorators.
 [^app]: `src/py/vertebra/framework/_app.py` — Vertebra application container and route registration.

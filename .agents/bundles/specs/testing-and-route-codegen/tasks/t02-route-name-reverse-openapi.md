@@ -6,7 +6,7 @@ title: "Add Route name, include_in_schema, RouteNameCollisionError, route_revers
 description: "Add name and include_in_schema to Route and all decorators, RouteNameCollisionError and NoRouteMatchFoundException, Vertebra.route_reverse with typed validation and traversal rejection, and OpenAPISpecBuilder filtering/operationId."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -32,18 +32,18 @@ tests:
 estimated_loc: 220
 plan_revision: 1
 plan_commit: 85e8cb98
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-07T15:12:00Z"
+last_verified_commit: c4013ef1
+last_reviewed_commit: c4013ef1
+verification_evidence: "ruff/mypy/pyright 0 errors + 234 framework routing/app/openapi tests passed"
 created_at: "2026-12-07T14:25:00Z"
-updated_at: "2026-12-07T14:25:00Z"
+updated_at: "2026-12-07T15:12:00Z"
 commit: null
 sources:
   - id: primary

@@ -7,6 +7,7 @@ Top-level application and routing primitives in `vertebra`, base `msgspec.Struct
 ::: vertebra.framework._app.Vertebra
     options:
       heading_level: 3
+      summary: false
 
 ::: vertebra.framework._app.HandlerInfo
     options:
@@ -17,14 +18,17 @@ Top-level application and routing primitives in `vertebra`, base `msgspec.Struct
 ::: vertebra.framework._router.Controller
     options:
       heading_level: 3
+      summary: false
 
 ::: vertebra.framework._router.Router
     options:
       heading_level: 3
+      summary: false
 
 ::: vertebra.framework._router.Route
     options:
       heading_level: 3
+      summary: false
 
 ## Configuration & Plugins
 
