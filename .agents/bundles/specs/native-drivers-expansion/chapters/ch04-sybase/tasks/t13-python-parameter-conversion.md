@@ -42,7 +42,7 @@ sources:
     resource: src/rs/vertebra-mssql/src/params.rs
     title: "Reference Python parameter conversion"
   - id: db-py-bytes
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t10-db-python-bytes-helpers.md
+    resource: src/rs/vertebra-db/src/py_bytes.rs
     title: "Hoisted vertebra_db::py_bytes copy_bytes_like and copy_contiguous_buffer contract"
 tags:
   - sybase
@@ -93,4 +93,4 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sybase --lib py_params:
 - [ ] `cargo test --lib py_params::` passes with all six matrix rows.
 
 [^mssql-params]: `src/rs/vertebra-mssql/src/params.rs` — Reference Python parameter conversion.
-[^db-py-bytes]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t10-db-python-bytes-helpers.md` — Hoisted `vertebra_db::py_bytes` `copy_bytes_like` and `copy_contiguous_buffer` contract.
+[^db-py-bytes]: `src/rs/vertebra-db/src/py_bytes.rs` — Hoisted `vertebra_db::py_bytes` `copy_bytes_like` and `copy_contiguous_buffer` contract.

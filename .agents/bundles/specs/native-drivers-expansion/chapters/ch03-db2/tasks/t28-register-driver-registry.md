@@ -42,7 +42,7 @@ sources:
     resource: src/py/vertebra/db/registry.py::REGISTERED_CONFIG_TYPES
     title: "URL scheme dispatch config tuple"
   - id: cleanup-test-layout
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch10-tests-data/tasks/t49-native-drivers-test-paths.md
+    resource: .agents/bundles/knowledge/testing/polyglot-test-matrix.md
     title: "Post-cleanup per-engine and db/driver test path layout"
 tags:
   - db2
@@ -89,4 +89,4 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/db2/test_config.py src/py/
 - The dialect tag assertion covers tags `1..15`.
 
 [^registry]: `src/py/vertebra/db/registry.py::REGISTERED_CONFIG_TYPES` — URL scheme dispatch config tuple.
-[^cleanup-test-layout]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch10-tests-data/tasks/t49-native-drivers-test-paths.md` — Post-cleanup per-engine and db/driver test path layout.
+[^cleanup-test-layout]: `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` — Post-cleanup per-engine and db/driver test path layout.

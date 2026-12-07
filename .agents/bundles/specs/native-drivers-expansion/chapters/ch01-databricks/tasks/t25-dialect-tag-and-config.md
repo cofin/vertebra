@@ -36,7 +36,7 @@ sources:
     resource: src/py/vertebra/db/adapters/bigquery/config.py
     title: "Reference BigQueryConfig"
   - id: cleanup-pa09
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch03-data-plane/tasks/t26-type-lease-seam-pa09.md
+    resource: .agents/bundles/knowledge/domains/data/broker-and-shm-leases.md
     title: "PA-09 typed broker lease seam"
 tags:
   - databricks
@@ -100,4 +100,4 @@ uv run --no-sync mypy src/py/vertebra/db/driver/_common.py src/py/vertebra/db/ad
 
 [^driver-common]: `src/py/vertebra/db/driver/_common.py::BaseDatabaseConfig` — Dialect tag constants and base struct.
 [^bigquery-config]: `src/py/vertebra/db/adapters/bigquery/config.py` — Reference config class.
-[^cleanup-pa09]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch03-data-plane/tasks/t26-type-lease-seam-pa09.md` — PA-09 typed broker lease seam.
+[^cleanup-pa09]: `.agents/bundles/knowledge/domains/data/broker-and-shm-leases.md` — PA-09 typed broker lease seam.

@@ -45,10 +45,10 @@ sources:
     resource: src/rs/vertebra-db/src/lease_guard.rs
     title: "Shared LeaseGuard and hoisted LeaseSlot single-release contract"
   - id: cleanup-py-bytes
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t10-db-python-bytes-helpers.md
+    resource: src/rs/vertebra-db/src/py_bytes.rs
     title: "Hoisted vertebra_db::py_bytes critical-section buffer helpers"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "R3 shared helpers and PA-22 mutex poison recovery policy"
 tags:
   - db2
@@ -106,5 +106,5 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-db2 --quiet -- -D war
 
 [^db-py-async]: `src/rs/vertebra-db/src/py_async.rs` — Shared PyO3 Tokio bridge and hoisted `run_sync_with_completion_queue`.
 [^lease-guard]: `src/rs/vertebra-db/src/lease_guard.rs` — Shared `LeaseGuard` and hoisted `LeaseSlot` single-release contract.
-[^cleanup-py-bytes]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t10-db-python-bytes-helpers.md` — Hoisted `vertebra_db::py_bytes` critical-section buffer helpers.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — R3 shared helpers and PA-22 mutex poison recovery policy.
+[^cleanup-py-bytes]: `src/rs/vertebra-db/src/py_bytes.rs` — Hoisted `vertebra_db::py_bytes` critical-section buffer helpers.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — R3 shared helpers and PA-22 mutex poison recovery policy.

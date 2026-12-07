@@ -37,7 +37,7 @@ sources:
     resource: src/py/vertebra/db/adapters/bigquery/_sync.py
     title: "Reference sync client and cursor protocols"
   - id: cleanup-base
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/spec.md
+    resource: .agents/bundles/knowledge/domains/data/database-drivers-and-dialers.md
     title: "R3 shared _base.py mixin contract for database adapter twins"
   - id: adr-006
     resource: .agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md
@@ -107,5 +107,5 @@ uv run --no-sync mypy src/py/vertebra/db/adapters/databricks/_base.py src/py/ver
 
 [^driver-sync]: `src/py/vertebra/db/driver/_sync.py` — `SyncDatabaseDriver` base contract.
 [^bigquery-sync]: `src/py/vertebra/db/adapters/bigquery/_sync.py` — Reference sync driver layout.
-[^cleanup-base]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/spec.md` — R3 shared `_base.py` mixin contract.
+[^cleanup-base]: `.agents/bundles/knowledge/domains/data/database-drivers-and-dialers.md` — R3 shared `_base.py` mixin contract.
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Lease and cursor rules.

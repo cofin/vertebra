@@ -45,7 +45,7 @@ created_at: "2026-12-05T19:41:06Z"
 updated_at: "2026-12-06T03:45:00Z"
 sources:
   - id: packaging-split
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md
+    resource: src/py/tests/unit/build/packaging/test_extension_wheels.py
     title: "Post-cleanup test_extension_wheels.py exact sibling stub exclude list check"
   - id: optional-wheel-tests
     resource: src/py/tests/unit/db/test_optional_driver_wheels.py
@@ -99,5 +99,5 @@ uv run --no-sync ruff check src/py/tests/unit/build/packaging/test_extension_whe
 - [ ] Both isolation tests cover `vertebra-mongodb` and pass in the same commit.
 - [ ] `ruff check` exits `0`.
 
-[^packaging-split]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md` — Post-cleanup `test_extension_wheels.py` exact exclude list assertion.
+[^packaging-split]: `src/py/tests/unit/build/packaging/test_extension_wheels.py` — Post-cleanup `test_extension_wheels.py` exact exclude list assertion.
 [^optional-wheel-tests]: `src/py/tests/unit/db/test_optional_driver_wheels.py` — Sibling wheel exclusion assertions.

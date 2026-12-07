@@ -44,7 +44,7 @@ sources:
     resource: src/rs/vertebra-mssql/src/lib.rs
     title: "Reference run_sync_with_completion_queue implementation"
   - id: cleanup-cursor-guard
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t12-db-cursor-executing-guard.md
+    resource: src/rs/vertebra-db/src/py_cursor.rs
     title: "Shared lock_state, BufferedExecutingGuard, CursorResultState, and AttachingExecutingGuard in vertebra-db"
   - id: adr-006
     resource: .agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md
@@ -136,5 +136,5 @@ None yet.
 [^db-py-cursor]: `src/rs/vertebra-db/src/py_cursor.rs` — Shared `BufferedCursorState`.
 [^bigquery-cursor]: `src/rs/vertebra-bigquery/src/cursor.rs` — Reference cursor wrapper.
 [^mssql-sync-queue]: `src/rs/vertebra-mssql/src/lib.rs` — Reference `run_sync_with_completion_queue` implementation.
-[^cleanup-cursor-guard]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t12-db-cursor-executing-guard.md` — Shared `lock_state`, `BufferedExecutingGuard`, `CursorResultState`, and `AttachingExecutingGuard` in `vertebra-db`.
+[^cleanup-cursor-guard]: `src/rs/vertebra-db/src/py_cursor.rs` — Shared `lock_state`, `BufferedExecutingGuard`, `CursorResultState`, and `AttachingExecutingGuard` in `vertebra-db`.
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Native cursor rules.

@@ -33,7 +33,7 @@ sources:
     resource: .agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md
     title: "Cursor and lease rules"
   - id: cleanup-tests
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch10-tests-data/spec.md
+    resource: .agents/bundles/knowledge/testing/polyglot-test-matrix.md
     title: "Mirrored unit/db/adapters/<engine>/ test layout"
 tags:
   - databricks
@@ -92,4 +92,4 @@ uv run --no-sync ruff check src/py/tests/unit/db/adapters/databricks/test_extens
 
 [^adr-004]: `.agents/bundles/knowledge/decisions/adr-004-optional-driver-wheels-and-shm-ownership.md` — `ShmCapsule` rules.
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Cursor and lease rules.
-[^cleanup-tests]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch10-tests-data/spec.md` — Mirrored `unit/db/adapters/<engine>/` test layout.
+[^cleanup-tests]: `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` — Mirrored `unit/db/adapters/<engine>/` test layout.

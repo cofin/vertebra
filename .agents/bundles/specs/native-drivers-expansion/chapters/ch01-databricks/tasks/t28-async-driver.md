@@ -37,7 +37,7 @@ sources:
     resource: src/py/vertebra/db/driver/_common.py::CommonDriverMixin
     title: "Async checkout broker lease helper"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "R1 no internal inspect.isawaitable probes, R3 shared base, R5 layout, R7 parametrized twin tests"
   - id: adr-006
     resource: .agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md
@@ -106,5 +106,5 @@ uv run --no-sync mypy src/py/vertebra/db/adapters/databricks/_async.py
 
 [^driver-async]: `src/py/vertebra/db/driver/_async.py` — `AsyncDatabaseDriver` base contract.
 [^driver-common]: `src/py/vertebra/db/driver/_common.py::CommonDriverMixin` — Async checkout lease helper.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — R1, R3, R5, and R7 rules.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — R1, R3, R5, and R7 rules.
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Lease and cursor rules.

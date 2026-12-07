@@ -42,7 +42,7 @@ sources:
     resource: src/rs/vertebra-mssql/src/codecs.rs
     title: "Reference cell to Python conversion"
   - id: cleanup-py-bytes
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t10-db-python-bytes-helpers.md
+    resource: src/rs/vertebra-db/src/py_bytes.rs
     title: "Hoisted vertebra_db::py_bytes critical-section buffer helpers"
 tags:
   - db2
@@ -99,4 +99,4 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-db2 --quiet -- -D war
 
 [^mssql-params]: `src/rs/vertebra-mssql/src/params.rs` — Reference Python parameter extraction.
 [^mssql-codecs]: `src/rs/vertebra-mssql/src/codecs.rs` — Reference cell to Python conversion.
-[^cleanup-py-bytes]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t10-db-python-bytes-helpers.md` — Hoisted `vertebra_db::py_bytes` critical-section buffer helpers.
+[^cleanup-py-bytes]: `src/rs/vertebra-db/src/py_bytes.rs` — Hoisted `vertebra_db::py_bytes` critical-section buffer helpers.

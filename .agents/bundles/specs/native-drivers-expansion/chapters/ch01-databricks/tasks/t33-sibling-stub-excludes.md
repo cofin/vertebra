@@ -45,7 +45,7 @@ sources:
     resource: src/rs/vertebra-bigquery/pyproject.toml
     title: "Sibling wheel manifest exclude list"
   - id: cleanup-packaging
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md
+    resource: src/py/tests/unit/build/packaging/test_extension_wheels.py
     title: "Post-cleanup packaging test location unit/build/packaging/test_extension_wheels.py"
   - id: wheel-tests
     resource: src/py/tests/unit/db/test_optional_driver_wheels.py::test_optional_wheel_pyproject_isolation_and_exclusions
@@ -97,5 +97,5 @@ uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py -k o
 - Both packaging tests pass for all 13 companions.
 
 [^bigquery-pyproject]: `src/rs/vertebra-bigquery/pyproject.toml` — Sibling manifest exclusion list.
-[^cleanup-packaging]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md` — Post-cleanup `test_extension_wheels.py` packaging test location.
+[^cleanup-packaging]: `src/py/tests/unit/build/packaging/test_extension_wheels.py` — Post-cleanup `test_extension_wheels.py` packaging test location.
 [^wheel-tests]: `src/py/tests/unit/db/test_optional_driver_wheels.py::test_optional_wheel_pyproject_isolation_and_exclusions` — Sibling manifest list and `sibling_stubs` exclusion check.

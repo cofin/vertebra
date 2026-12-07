@@ -70,7 +70,7 @@ sources:
     resource: tools/scripts/build_ci_wheels.py
     title: "CI wheel build and standalone archive isolation verifier"
   - id: packaging-test
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md
+    resource: src/py/tests/unit/build/packaging/test_extension_wheels.py
     title: "Post-cleanup packaging test split establishing unit/build/packaging/test_extension_wheels.py"
   - id: conformance
     resource: src/py/tests/integration/db/test_driver_conformance.py::EngineConformanceSpec
@@ -346,7 +346,7 @@ The `cargo tree` gate passes when no `ring v` line appears (`cargo tree -i` exit
 [^driver-common]: `src/py/vertebra/db/driver/_common.py::BaseDatabaseConfig` — Dialect tags and base config contract.
 [^registry]: `src/py/vertebra/db/registry.py::REGISTERED_CONFIG_TYPES` — Configuration tuple feeding URL scheme dispatch.
 [^wheel-builder]: `tools/scripts/build_ci_wheels.py` — CI wheel packaging and standalone archive verifier.
-[^packaging-test]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md` — Post-cleanup packaging test split establishing `unit/build/packaging/test_extension_wheels.py`.
+[^packaging-test]: `src/py/tests/unit/build/packaging/test_extension_wheels.py` — Post-cleanup packaging test split establishing `unit/build/packaging/test_extension_wheels.py`.
 [^conformance]: `src/py/tests/integration/db/test_driver_conformance.py::EngineConformanceSpec` — Cross-driver SQL conformance registry.
 [^conftest]: `src/py/tests/conftest.py` — Pytest database container plugin list.
 [^pytest-databases-sybase]: `https://github.com/litestar-org/pytest-databases/blob/main/pytest_databases/docker/sybase.py` — Sybase container service on port `5000` with a `300` s startup timeout.

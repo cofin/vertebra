@@ -29,13 +29,13 @@ sources:
     resource: .agents/bundles/specs/native-drivers-expansion/spec.md
     title: "Root multi-chapter specification for four native driver wheels"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "Pre-release debt cleanup specification establishing post-cleanup layout, typing, and lint contracts"
   - id: cleanup-wheels
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md
+    resource: tools/scripts/verify_wheels.py
     title: "Consolidated table-driven verify_wheels.py and Makefile WHEEL_PACKAGES contract"
   - id: cleanup-packaging
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md
+    resource: src/py/tests/unit/build/packaging/test_extension_wheels.py
     title: "Post-cleanup packaging test layout under unit/build/packaging/test_extension_wheels.py"
   - id: cargo-workspace
     resource: src/rs/Cargo.toml
@@ -303,9 +303,9 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/databricks/ -q --tb=short
 
 [^research-dossier]: `.agents/bundles/specs/native-drivers-expansion/research/native-drivers-for-remaining-engines_20261205.md` — Feasibility study for pure-Rust driver wheels.
 [^root-spec]: `.agents/bundles/specs/native-drivers-expansion/spec.md` — Root multi-chapter specification for four native driver wheels.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Pre-release debt cleanup specification and post-cleanup contracts.
-[^cleanup-wheels]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md` — Consolidated `verify_wheels.py` and `WHEEL_PACKAGES` contract.
-[^cleanup-packaging]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md` — Split packaging test layout under `test_extension_wheels.py`.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — Pre-release debt cleanup specification and post-cleanup contracts.
+[^cleanup-wheels]: `tools/scripts/verify_wheels.py` — Consolidated `verify_wheels.py` and `WHEEL_PACKAGES` contract.
+[^cleanup-packaging]: `src/py/tests/unit/build/packaging/test_extension_wheels.py` — Split packaging test layout under `test_extension_wheels.py`.
 [^cargo-workspace]: `src/rs/Cargo.toml` — Workspace members and pinned `reqwest`, `arrow-ipc`, `futures-util`, and `lz4_flex` dependencies.
 [^db-lib]: `src/rs/vertebra-db/src/lib.rs` — Process-default `aws-lc-rs` crypto provider installer and shared modules.
 [^db-py-cursor]: `src/rs/vertebra-db/src/py_cursor.rs` — `BufferedCursorState` and `build_description_7tuple`.

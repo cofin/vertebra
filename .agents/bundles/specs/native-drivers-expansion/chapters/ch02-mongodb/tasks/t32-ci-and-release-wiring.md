@@ -41,10 +41,10 @@ sources:
     resource: .github/workflows/release.yaml
     title: "Multi-package wheel build, smoke check, and PyPI OIDC release workflow"
   - id: ci-makefile-plan
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t18-ci-call-makefile-targets.md
+    resource: .github/workflows/ci.yml
     title: "Post-cleanup CI delegation to Makefile targets"
   - id: config-pins-removed
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t22-delete-config-pins-and-style-scanners.md
+    resource: .agents/bundles/knowledge/testing/polyglot-test-matrix.md
     title: "PA-26 removal of CI workflow config-pin tests"
 tags:
   - ci
@@ -104,5 +104,5 @@ uv run --no-sync python -c 'import json, pathlib, re, yaml; c = pathlib.Path(".g
 
 [^ci-workflow]: `.github/workflows/ci.yml` — Continuous integration workflow.
 [^release-workflow]: `.github/workflows/release.yaml` — PyPI release workflow.
-[^ci-makefile-plan]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t18-ci-call-makefile-targets.md` — Post-cleanup CI delegation to Makefile targets.
-[^config-pins-removed]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t22-delete-config-pins-and-style-scanners.md` — PA-26 removal of CI config-pin assertions.
+[^ci-makefile-plan]: `.github/workflows/ci.yml` — Post-cleanup CI delegation to Makefile targets.
+[^config-pins-removed]: `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` — PA-26 removal of CI config-pin assertions.

@@ -38,7 +38,7 @@ sources:
     resource: https://docs.databricks.com/api/workspace/statementexecution
     title: "Statement Execution API submit, get, and cancel"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "PA-22 mutex poison recovery policy"
 tags:
   - databricks
@@ -116,4 +116,4 @@ None yet.
 
 [^bigquery-wire-tests]: `src/rs/vertebra-bigquery/tests/bigquery_wire_tests.rs` — Reference loopback harness.
 [^statement-api]: https://docs.databricks.com/api/workspace/statementexecution — Statement Execution API reference.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — PA-22 mutex poison recovery policy.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — PA-22 mutex poison recovery policy.

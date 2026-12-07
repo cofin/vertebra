@@ -56,13 +56,13 @@ sources:
     resource: tools/scripts/build_ci_wheels.py
     title: "Companion package tuple and CI wheel verification CLI"
   - id: wheel-verifier-cleanup
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md
+    resource: tools/scripts/verify_wheels.py
     title: "Consolidated table-driven verify_wheels.py and WHEEL_PACKAGES pattern recipe"
   - id: makefile-cleanup
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t16-makefile-compose-lint-and-build.md
+    resource: Makefile
     title: "Variable-driven EXTENSIONS and STUBTEST_MODULES Makefile layout"
   - id: ci-cleanup
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t18-ci-call-makefile-targets.md
+    resource: .github/workflows/ci.yml
     title: "Post-cleanup CI Makefile delegation recipes"
   - id: makefile
     resource: Makefile
@@ -139,9 +139,9 @@ uv run --no-sync pytest src/py/tests/unit/tools/test_bench_infrastructure.py -k 
 - [ ] Both workflows parse; `ci.yml` filters `src/rs/vertebra-sybase/**`, covers `vertebra._sybase` in `stubtest`, and keeps the container row in the full lane; `release.yaml` builds, smoke-tests, packages, and publishes `vertebra-sybase`.
 
 [^wheel-builder]: `tools/scripts/build_ci_wheels.py` — Companion package tuple and CI wheel verification CLI.
-[^wheel-verifier-cleanup]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md` — Consolidated table-driven `verify_wheels.py` and `WHEEL_PACKAGES` pattern recipe.
-[^makefile-cleanup]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t16-makefile-compose-lint-and-build.md` — Variable-driven `EXTENSIONS` and `STUBTEST_MODULES` Makefile layout.
-[^ci-cleanup]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t18-ci-call-makefile-targets.md` — Post-cleanup CI Makefile delegation recipes.
+[^wheel-verifier-cleanup]: `tools/scripts/verify_wheels.py` — Consolidated table-driven `verify_wheels.py` and `WHEEL_PACKAGES` pattern recipe.
+[^makefile-cleanup]: `Makefile` — Variable-driven `EXTENSIONS` and `STUBTEST_MODULES` Makefile layout.
+[^ci-cleanup]: `.github/workflows/ci.yml` — Post-cleanup CI Makefile delegation recipes.
 [^makefile]: `Makefile` — `dev`, `dev-ext`, `stubtest`, `db-conformance`, `mssql-test`, and wheel-check targets.
 [^ci-workflow]: `.github/workflows/ci.yml` — Path filters, `db_matrix`, and stubtest checks.
 [^release-workflow]: `.github/workflows/release.yaml` — Per-package wheel build, smoke check, and PyPI publish matrix.

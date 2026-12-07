@@ -44,7 +44,7 @@ sources:
     resource: src/py/vertebra/db/registry.py::REGISTERED_CONFIG_TYPES
     title: "Registered config tuple and union types"
   - id: cleanup-tests
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch10-tests-data/spec.md
+    resource: .agents/bundles/knowledge/testing/polyglot-test-matrix.md
     title: "Post-cleanup unit/db/driver/test_contracts.py and unit/db/test_registry.py layout"
 tags:
   - databricks
@@ -102,4 +102,4 @@ uv run --no-sync mypy src/py/vertebra/db/adapters/databricks/ src/py/vertebra/db
 [^bigquery-driver]: `src/py/vertebra/db/adapters/bigquery/driver.py` — Reference re-export module.
 [^bigquery-init]: `src/py/vertebra/db/adapters/bigquery/__init__.py` — Reference `lazy_exports` package root.
 [^registry]: `src/py/vertebra/db/registry.py::REGISTERED_CONFIG_TYPES` — URL scheme dispatch registry.
-[^cleanup-tests]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch10-tests-data/spec.md` — Post-cleanup `test_contracts.py` and `test_registry.py` layout.
+[^cleanup-tests]: `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` — Post-cleanup `test_contracts.py` and `test_registry.py` layout.

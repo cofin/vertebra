@@ -47,7 +47,7 @@ sources:
     resource: src/py/vertebra/db/adapters/mssql/config.py
     title: "Reference BaseDatabaseConfig subclass"
   - id: shared-adapter-config
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t01-shared-tls-and-dialer-builder.md
+    resource: src/py/vertebra/db/driver/_common.py
     title: "Shared vertebra.db.adapters._config normalize_tls_profile contract"
 tags:
   - sybase
@@ -105,4 +105,4 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/sybase/test_config.py -q -
 
 [^driver-common]: `src/py/vertebra/db/driver/_common.py::BaseDatabaseConfig` — Dialect tags and base database configuration.
 [^mssql-py-config]: `src/py/vertebra/db/adapters/mssql/config.py` — Reference BaseDatabaseConfig subclass.
-[^shared-adapter-config]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t01-shared-tls-and-dialer-builder.md` — Shared `vertebra.db.adapters._config` `normalize_tls_profile` contract.
+[^shared-adapter-config]: `src/py/vertebra/db/driver/_common.py` — Shared `vertebra.db.adapters._config` `normalize_tls_profile` contract.

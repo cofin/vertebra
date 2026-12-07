@@ -42,7 +42,7 @@ sources:
     resource: .agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md
     title: "Single statement runner and connection-scoped broker leases"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "R3 cross-crate deduplication and PA-22 mutex poison recovery policy"
 tags:
   - databricks
@@ -134,4 +134,4 @@ None yet.
 
 [^db-lease-guard]: `src/rs/vertebra-db/src/lease_guard.rs` — RAII broker lease guard.
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Single runner and checkout lease rules.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — R3 cross-crate deduplication and PA-22 mutex poison recovery policy.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — R3 cross-crate deduplication and PA-22 mutex poison recovery policy.

@@ -34,7 +34,7 @@ sources:
     resource: src/py/vertebra/db/adapters/bigquery/core.py
     title: "Reference ensure_module native client helper"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "R1 typed native seams, R5 Python layout, and R8 lint rules"
 tags:
   - databricks
@@ -95,4 +95,4 @@ uv run --no-sync mypy src/py/vertebra/db/adapters/databricks/core.py
 - `pytest`, `ruff check`, and `mypy` exit `0`.
 
 [^bigquery-core]: `src/py/vertebra/db/adapters/bigquery/core.py` — Reference core helper.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — R1 typed native seams, R5 Python layout, and R8 lint rules.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — R1 typed native seams, R5 Python layout, and R8 lint rules.

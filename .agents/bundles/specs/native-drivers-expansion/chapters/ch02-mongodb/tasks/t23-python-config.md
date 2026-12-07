@@ -51,7 +51,7 @@ sources:
     resource: .agents/bundles/specs/native-drivers-expansion/spec.md
     title: "REQ-04 and REQ-23 config, dialect tag, TLS, and DocumentDB contracts"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "R1/PA-09 typed broker seam, R5 module layout, and R7 test layout"
 tags:
   - python
@@ -189,4 +189,4 @@ None.
 [^redis-config]: `src/py/vertebra/db/adapters/redis/config.py` — Frozen config subclass template.
 [^mysql-config]: `src/py/vertebra/db/adapters/mysql/config.py` — Bundled AWS RDS root CA helper import.
 [^root-spec]: `.agents/bundles/specs/native-drivers-expansion/spec.md` — REQ-04 and REQ-23 contracts.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — R1/PA-09, R5, R7, and R8 standards.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — R1/PA-09, R5, R7, and R8 standards.

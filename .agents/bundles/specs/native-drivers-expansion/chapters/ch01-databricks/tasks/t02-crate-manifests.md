@@ -43,7 +43,7 @@ sources:
     resource: pyproject.toml
     title: "bumpversion current_version used for the vertebra-core pin"
   - id: clippy-lints
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t27-clippy-workspace-lints.md
+    resource: src/rs/Cargo.toml
     title: "Workspace Clippy lint inheritance contract"
 tags:
   - databricks
@@ -114,4 +114,4 @@ uv run --no-sync python -c "import tomllib, pathlib; v = tomllib.loads(pathlib.P
 [^bigquery-pyproject]: `src/rs/vertebra-bigquery/pyproject.toml` — Reference companion maturin manifest.
 [^cargo-workspace]: `src/rs/Cargo.toml` — Workspace dependency pins.
 [^root-pyproject]: `pyproject.toml` — `[tool.bumpversion].current_version`.
-[^clippy-lints]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t27-clippy-workspace-lints.md` — Workspace Clippy lint inheritance contract.
+[^clippy-lints]: `src/rs/Cargo.toml` — Workspace Clippy lint inheritance contract.

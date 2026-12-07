@@ -47,7 +47,7 @@ sources:
     resource: src/py/vertebra/db/adapters/mssql/__init__.py
     title: "Reference lazy_exports package layout"
   - id: driver-base-pattern
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t05-mssql-driver-base-and-typed-client.md
+    resource: src/py/vertebra/db/adapters/mssql/_base.py
     title: "Shared _<Engine>DriverBase inheritance and typed native client rules"
 tags:
   - sybase
@@ -99,4 +99,4 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/sybase/test_driver.py -q -
 
 [^mssql-async-driver]: `src/py/vertebra/db/adapters/mssql/_async.py` — Reference AsyncDatabaseDriver with shielded rollback.
 [^mssql-init]: `src/py/vertebra/db/adapters/mssql/__init__.py` — Reference lazy_exports package layout.
-[^driver-base-pattern]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t05-mssql-driver-base-and-typed-client.md` — Shared `_<Engine>DriverBase` inheritance and typed native client rules.
+[^driver-base-pattern]: `src/py/vertebra/db/adapters/mssql/_base.py` — Shared `_<Engine>DriverBase` inheritance and typed native client rules.

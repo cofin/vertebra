@@ -46,10 +46,10 @@ sources:
     resource: src/py/vertebra/db/driver/_common.py::BaseDatabaseConfig
     title: "Dialect tags and base config contract"
   - id: cleanup-config
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t01-shared-tls-and-dialer-builder.md
+    resource: src/py/vertebra/db/driver/_common.py
     title: "Shared vertebra.db.adapters._config.normalize_tls_profile contract"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "R1 typed broker seam, R5 module layout, and R8 lint rules"
 tags:
   - db2
@@ -166,5 +166,5 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/db2/test_config.py -q --tb
 
 [^mssql-config]: `src/py/vertebra/db/adapters/mssql/config.py` — Reference frozen BaseDatabaseConfig struct.
 [^driver-common]: `src/py/vertebra/db/driver/_common.py::BaseDatabaseConfig` — Dialect tags and base config contract.
-[^cleanup-config]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t01-shared-tls-and-dialer-builder.md` — Shared `vertebra.db.adapters._config.normalize_tls_profile` contract.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — R1 typed broker seam, R5 module layout, and R8 lint rules.
+[^cleanup-config]: `src/py/vertebra/db/driver/_common.py` — Shared `vertebra.db.adapters._config.normalize_tls_profile` contract.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — R1 typed broker seam, R5 module layout, and R8 lint rules.

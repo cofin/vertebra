@@ -37,7 +37,7 @@ sources:
     resource: src/rs/vertebra-db/src/py_async.rs
     title: "construct_py_arrow_cursor, ShmCapsule wrapping, and run_sync_with_completion_queue"
   - id: cleanup-py-bytes
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t10-db-python-bytes-helpers.md
+    resource: src/rs/vertebra-db/src/py_bytes.rs
     title: "Shared vertebra_db::py_bytes copy_bytes_like and copy_contiguous_buffer helpers"
   - id: adr-006
     resource: .agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md
@@ -133,5 +133,5 @@ None yet.
 
 [^bigquery-lib]: `src/rs/vertebra-bigquery/src/lib.rs` — Reference PyO3 module entry point.
 [^db-py-async]: `src/rs/vertebra-db/src/py_async.rs` — Arrow cursor construction and sync completion queue helpers.
-[^cleanup-py-bytes]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t10-db-python-bytes-helpers.md` — Shared `vertebra_db::py_bytes` extraction helpers.
+[^cleanup-py-bytes]: `src/rs/vertebra-db/src/py_bytes.rs` — Shared `vertebra_db::py_bytes` extraction helpers.
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Single runner rules.

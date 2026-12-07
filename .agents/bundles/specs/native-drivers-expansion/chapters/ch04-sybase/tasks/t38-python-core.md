@@ -43,10 +43,10 @@ sources:
     resource: src/py/vertebra/db/adapters/mssql/core.py
     title: "Reference ensure_module loader and client factory"
   - id: shared-adapter-config
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t01-shared-tls-and-dialer-builder.md
+    resource: src/py/vertebra/db/driver/_common.py
     title: "Shared normalize_tls_profile contract"
   - id: driver-base-pattern
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t05-mssql-driver-base-and-typed-client.md
+    resource: src/py/vertebra/db/adapters/mssql/_base.py
     title: "Shared _<Engine>DriverBase(CommonDriverMixin) pattern"
   - id: check-extras
     resource: tools/scripts/check_extras.py
@@ -102,6 +102,6 @@ uv run --no-sync python tools/scripts/check_extras.py
 - [ ] `src/py/tests/unit/db/adapters/sybase/test_core.py` and `check_extras.py` pass.
 
 [^mssql-py-core]: `src/py/vertebra/db/adapters/mssql/core.py` — Reference ensure_module loader and client factory.
-[^shared-adapter-config]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t01-shared-tls-and-dialer-builder.md` — Shared `normalize_tls_profile` contract.
-[^driver-base-pattern]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t05-mssql-driver-base-and-typed-client.md` — Shared `_<Engine>DriverBase(CommonDriverMixin)` pattern.
+[^shared-adapter-config]: `src/py/vertebra/db/driver/_common.py` — Shared `normalize_tls_profile` contract.
+[^driver-base-pattern]: `src/py/vertebra/db/adapters/mssql/_base.py` — Shared `_<Engine>DriverBase(CommonDriverMixin)` pattern.
 [^check-extras]: `tools/scripts/check_extras.py` — Optional import and extras parity checker.

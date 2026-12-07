@@ -32,7 +32,7 @@ sources:
     resource: .agents/bundles/specs/native-drivers-expansion/chapters/ch01-databricks/spec.md
     title: "Rust crate layout, Rust token cache, and failure modes"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "PA-22 mutex poison recovery policy"
 tags:
   - databricks
@@ -98,4 +98,4 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-databricks --lib token:
 - CRLF header injection is rejected for every variant, and `token::` tests pass.
 
 [^chapter-spec]: `.agents/bundles/specs/native-drivers-expansion/chapters/ch01-databricks/spec.md` — Crate layout, Rust token cache, and failure modes.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — PA-22 mutex poison recovery policy.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — PA-22 mutex poison recovery policy.

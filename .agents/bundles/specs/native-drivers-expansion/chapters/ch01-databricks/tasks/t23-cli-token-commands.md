@@ -34,7 +34,7 @@ sources:
     resource: .agents/bundles/specs/native-drivers-expansion/spec.md
     title: "Requirement REQ-13 and the CLI subprocess failure mode"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "R5 Python layout, R7 mirrored tests, and R8 lint rules"
 tags:
   - databricks
@@ -97,4 +97,4 @@ uv run --no-sync mypy src/py/vertebra/db/adapters/databricks/_cli.py
 
 [^cloud-auth]: `src/py/vertebra/db/driver/_cloud_auth.py` — Cloud token provider conventions.
 [^root-spec]: `.agents/bundles/specs/native-drivers-expansion/spec.md` — Requirement REQ-13.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — R5 Python layout, R7 mirrored tests, and R8 lint rules.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — R5 Python layout, R7 mirrored tests, and R8 lint rules.

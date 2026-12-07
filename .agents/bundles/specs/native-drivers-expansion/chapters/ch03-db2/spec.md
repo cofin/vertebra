@@ -37,13 +37,13 @@ sources:
     resource: .agents/bundles/specs/native-drivers-expansion/research/native-drivers-for-remaining-engines_20261205.md
     title: "Feasibility study for pure-Rust driver wheels"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "Pre-release debt cleanup specification establishing shared helpers, lint rules, and test layout"
   - id: cleanup-wheels
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md
+    resource: tools/scripts/verify_wheels.py
     title: "Table-driven verify_wheels.py and WHEEL_PACKAGES pattern recipe"
   - id: cleanup-packaging
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md
+    resource: src/py/tests/unit/build/packaging/test_extension_wheels.py
     title: "Split packaging test layout housing test_extension_wheels.py"
   - id: mssql-crate
     resource: src/rs/vertebra-mssql/Cargo.toml
@@ -335,9 +335,9 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/db2/ -q
 
 [^root-spec]: `.agents/bundles/specs/native-drivers-expansion/spec.md` — Parent specification defining REQ-01 through REQ-06 and REQ-30 through REQ-34.
 [^research-dossier]: `.agents/bundles/specs/native-drivers-expansion/research/native-drivers-for-remaining-engines_20261205.md` — Feasibility study covering pure-Rust companion wheels and `justybase-db2`.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Pre-release debt cleanup specification establishing shared helpers, lint rules, and test layout.
-[^cleanup-wheels]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md` — Table-driven `verify_wheels.py` and `WHEEL_PACKAGES` pattern recipe.
-[^cleanup-packaging]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md` — Split packaging test layout housing `test_extension_wheels.py`.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — Pre-release debt cleanup specification establishing shared helpers, lint rules, and test layout.
+[^cleanup-wheels]: `tools/scripts/verify_wheels.py` — Table-driven `verify_wheels.py` and `WHEEL_PACKAGES` pattern recipe.
+[^cleanup-packaging]: `src/py/tests/unit/build/packaging/test_extension_wheels.py` — Split packaging test layout housing `test_extension_wheels.py`.
 [^mssql-crate]: `src/rs/vertebra-mssql/Cargo.toml` — Wire-protocol companion crate layout reference.
 [^oracle-crate]: `src/rs/vertebra-oracle/Cargo.toml` — Exact-version prerelease dependency pin precedent.
 [^wheel-verify]: `tools/scripts/_wheel_verify.py` — Shared archive and native linkage verification helpers.

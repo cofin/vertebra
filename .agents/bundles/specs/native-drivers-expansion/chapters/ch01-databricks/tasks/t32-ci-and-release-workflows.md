@@ -37,7 +37,7 @@ sources:
     resource: .github/workflows/release.yaml
     title: "Release wheel build, sdist, smoke install, and PyPI matrix"
   - id: cleanup-ci
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t18-ci-call-makefile-targets.md
+    resource: .github/workflows/ci.yml
     title: "Post-cleanup CI calling Makefile targets"
 tags:
   - databricks
@@ -94,4 +94,4 @@ grep -c "databricks" .github/workflows/ci.yml .github/workflows/release.yaml
 
 [^ci-workflow]: `.github/workflows/ci.yml` — CI workflow definition.
 [^release-workflow]: `.github/workflows/release.yaml` — Release workflow definition.
-[^cleanup-ci]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t18-ci-call-makefile-targets.md` — Post-cleanup CI calling Makefile targets.
+[^cleanup-ci]: `.github/workflows/ci.yml` — Post-cleanup CI calling Makefile targets.

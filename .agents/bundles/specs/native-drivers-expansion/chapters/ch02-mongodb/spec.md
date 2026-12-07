@@ -94,16 +94,16 @@ sources:
     resource: src/py/tests/unit/db/test_optional_driver_wheels.py
     title: "Sibling wheel manifest exclusion assertions"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "Post-cleanup R1-R8 standards, PA-09 typed broker, PA-22 poison recovery, and PA-26 test hygiene"
   - id: packaging-split
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md
+    resource: src/py/tests/unit/build/packaging/test_extension_wheels.py
     title: "Post-cleanup test_extension_wheels.py exact exclude list location"
   - id: contracts-move
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch10-tests-data/spec.md
+    resource: .agents/bundles/knowledge/testing/polyglot-test-matrix.md
     title: "Post-cleanup driver/test_contracts.py and test_registry.py locations"
   - id: wheel-verifier-plan
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md
+    resource: tools/scripts/verify_wheels.py
     title: "Consolidated tools/scripts/verify_wheels.py and Makefile %-wheel-check pattern"
   - id: conformance
     resource: src/py/tests/integration/db/test_driver_conformance.py::CacheConformanceSpec
@@ -376,10 +376,10 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/mongodb/ src/py/tests/unit
 [^check-extras]: `tools/scripts/check_extras.py` — Bidirectional extras parity checker.
 [^wheel-builder]: `tools/scripts/build_ci_wheels.py` — CI wheel build and isolation verifier script.
 [^optional-wheel-tests]: `src/py/tests/unit/db/test_optional_driver_wheels.py` — Optional driver wheel manifest tests.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Post-cleanup R1-R8 standards, PA-09, PA-22, and PA-26.
-[^packaging-split]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md` — Post-cleanup `test_extension_wheels.py` location.
-[^contracts-move]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch10-tests-data/spec.md` — Post-cleanup `driver/test_contracts.py` and `test_registry.py` locations.
-[^wheel-verifier-plan]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md` — Consolidated `verify_wheels.py` and `%-wheel-check` pattern.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — Post-cleanup R1-R8 standards, PA-09, PA-22, and PA-26.
+[^packaging-split]: `src/py/tests/unit/build/packaging/test_extension_wheels.py` — Post-cleanup `test_extension_wheels.py` location.
+[^contracts-move]: `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` — Post-cleanup `driver/test_contracts.py` and `test_registry.py` locations.
+[^wheel-verifier-plan]: `tools/scripts/verify_wheels.py` — Consolidated `verify_wheels.py` and `%-wheel-check` pattern.
 [^conformance]: `src/py/tests/integration/db/test_driver_conformance.py::CacheConformanceSpec` — Non-SQL conformance pattern.
 [^conftest]: `src/py/tests/conftest.py` — Candidate database fixture plugins.
 [^integration-conftest]: `src/py/tests/integration/conftest.py` — Integration fixture factories.
