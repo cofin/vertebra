@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pyo3::prelude::*;
@@ -11,7 +11,10 @@ use pyo3::types::{PyDict, PyList, PyMapping, PyString, PyTuple};
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, block_on_db, ready_ok, spawn_rust_db_task_with_attr,
 };
-use vertebra_db::py_cursor::{BufferedCursorState, build_description_7tuple};
+use vertebra_db::py_cursor::{
+    AttachingExecutingGuard, BufferedCursorState, CursorResultState, build_description_7tuple,
+    lock_state,
+};
 #[cfg(test)]
 use vertebra_db::py_errors::cursor_programming_err;
 pub(crate) use vertebra_db::py_errors::{cursor_interface_err, cursor_not_supported_err};
@@ -129,6 +132,12 @@ impl CursorState {
     pub(crate) fn close(&mut self) {
         self.buf.close();
         self.query_metadata = None;
+    }
+}
+
+impl CursorResultState for CursorState {
+    fn clear_result(&mut self) {
+        CursorState::clear_result(self);
     }
 }
 
@@ -305,10 +314,6 @@ fn encode_executemany_statements(
         statements.push(encode_sql_and_params(py, sql, Some(&item), encoder)?);
     }
     Ok(statements)
-}
-
-fn lock_state(state: &Mutex<CursorState>) -> MutexGuard<'_, CursorState> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 enum BigQueryCursorOutcome {
@@ -579,31 +584,6 @@ impl PySyncBigQueryCursor {
     }
 }
 
-struct ExecutingGuard {
-    state: Arc<Mutex<CursorState>>,
-    executing: Arc<AtomicBool>,
-    settled: bool,
-}
-
-impl ExecutingGuard {
-    fn settle_with<R>(mut self, apply: impl FnOnce(&mut CursorState) -> R) -> R {
-        let out = apply(&mut lock_state(&self.state));
-        self.settled = true;
-        out
-    }
-}
-
-impl Drop for ExecutingGuard {
-    fn drop(&mut self) {
-        if !self.settled {
-            Python::attach(|_| {
-                lock_state(&self.state).clear_result();
-            });
-        }
-        self.executing.store(false, Ordering::Release);
-    }
-}
-
 /// Asynchronous PEP 249 cursor backed by a Google Cloud BigQuery client.
 #[pyclass(
     name = "AsyncBigQueryCursor",
@@ -640,25 +620,14 @@ impl PyAsyncBigQueryCursor {
         lock_state(&self.state)
     }
 
-    fn begin_statement(&self, py: Python<'_>) -> PyResult<ExecutingGuard> {
+    fn begin_statement(&self, py: Python<'_>) -> PyResult<AttachingExecutingGuard<CursorState>> {
         self.state().ensure_open(py)?;
-        if self
-            .executing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(cursor_interface_err(py, "cursor is already executing"));
-        }
-        Ok(ExecutingGuard {
-            state: Arc::clone(&self.state),
-            executing: Arc::clone(&self.executing),
-            settled: false,
-        })
+        AttachingExecutingGuard::try_acquire(py, &self.state, &self.executing)
     }
 
     fn spawn_statement<Fut>(
         slf: &Bound<'_, Self>,
-        guard: ExecutingGuard,
+        guard: AttachingExecutingGuard<CursorState>,
         fut: Fut,
     ) -> PyResult<TaskAwaitable>
     where
@@ -675,7 +644,11 @@ impl PyAsyncBigQueryCursor {
                     Err(err) => Err((err, guard)),
                 }
             },
-            move |py, (outcome, guard): (BigQueryCursorOutcome, ExecutingGuard)| {
+            move |py,
+                  (outcome, guard): (
+                BigQueryCursorOutcome,
+                AttachingExecutingGuard<CursorState>,
+            )| {
                 let install_res = guard.settle_with(|state| {
                     if state.closed {
                         state.clear_result();
@@ -690,7 +663,7 @@ impl PyAsyncBigQueryCursor {
                 install_res?;
                 Ok(cursor.into_any())
             },
-            |py, (err, guard): (BigQueryError, ExecutingGuard)| {
+            |py, (err, guard): (BigQueryError, AttachingExecutingGuard<CursorState>)| {
                 guard.settle_with(CursorState::clear_result);
                 bigquery_error_to_py(py, err)
             },

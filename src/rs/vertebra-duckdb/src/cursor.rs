@@ -17,6 +17,7 @@ use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, ready_ok, spawn_rust_db_task_with_attr,
 };
+use vertebra_db::py_cursor::lock_state;
 
 use super::{
     CancelOnDropGuard, DUCKDB_COMPLETION_DRAINER_ATTR, DuckDBInner, StatementOutcome,
@@ -450,10 +451,6 @@ impl SyncDuckDBCursor {
     pub fn close(&self) {
         self.state().close();
     }
-}
-
-fn lock_state(state: &Mutex<CursorState>) -> MutexGuard<'_, CursorState> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// In-flight marker of one async cursor statement.

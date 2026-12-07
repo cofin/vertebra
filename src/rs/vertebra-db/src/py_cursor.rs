@@ -2,6 +2,8 @@
 //! for `vertebra-*` SQL PyO3 extensions.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
@@ -209,6 +211,151 @@ impl BufferedCursorState {
     }
 }
 
+/// Acquire a cursor state mutex, recovering the inner guard if a previous holder panicked.
+pub fn lock_state<S>(state: &Mutex<S>) -> MutexGuard<'_, S> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Cursor state that can clear its buffered result set and reset statement attributes.
+pub trait CursorResultState {
+    /// Clear any buffered result and reset statement attributes after a failed call or close.
+    fn clear_result(&mut self);
+}
+
+impl CursorResultState for BufferedCursorState {
+    fn clear_result(&mut self) {
+        BufferedCursorState::clear_result(self);
+    }
+}
+
+/// Non-attaching in-flight statement guard for async cursors whose guard can drop on a Tokio
+/// worker thread.
+///
+/// Clears buffered cursor state and releases `executing` without calling `Python::attach`,
+/// keeping Tokio worker threads free from GIL contention when an async statement is cancelled
+/// or fails before settling.
+pub struct BufferedExecutingGuard<S: CursorResultState = BufferedCursorState> {
+    state: Arc<Mutex<S>>,
+    executing: Arc<AtomicBool>,
+    settled: bool,
+}
+
+impl<S: CursorResultState> BufferedExecutingGuard<S> {
+    /// Claim the cursor's `executing` flag or return `InterfaceError` when another statement is
+    /// already in flight.
+    pub fn try_acquire(
+        py: Python<'_>,
+        state: &Arc<Mutex<S>>,
+        executing: &Arc<AtomicBool>,
+    ) -> PyResult<Self> {
+        if executing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(cursor_interface_err(py, "cursor is already executing"));
+        }
+        Ok(Self {
+            state: Arc::clone(state),
+            executing: Arc::clone(executing),
+            settled: false,
+        })
+    }
+
+    /// Inspect the guarded cursor state under its mutex without settling the guard.
+    pub fn with_state<R>(&self, inspect: impl FnOnce(&S) -> R) -> R {
+        inspect(&lock_state(&self.state))
+    }
+
+    /// Apply `apply` under the state mutex, clearing the result if `apply` returns `Err`, and
+    /// mark the guard settled before releasing `executing` on drop.
+    pub fn settle_with<F>(mut self, apply: F) -> PyResult<()>
+    where
+        F: FnOnce(&mut S) -> PyResult<()>,
+    {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let res = apply(&mut state);
+        if res.is_err() {
+            state.clear_result();
+        }
+        self.settled = true;
+        drop(state);
+        res
+    }
+
+    /// Clear the cursor result and mark the guard settled before releasing `executing` on drop.
+    pub fn clear_and_settle(mut self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.clear_result();
+        self.settled = true;
+    }
+}
+
+impl<S: CursorResultState> Drop for BufferedExecutingGuard<S> {
+    fn drop(&mut self) {
+        if !self.settled {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.clear_result();
+            self.settled = true;
+        }
+        self.executing.store(false, Ordering::Release);
+    }
+}
+
+/// In-flight statement guard for async cursors that clears unsettled state under `Python::attach`
+/// on drop.
+///
+/// # Threading Contract
+///
+/// `Drop` calls `Python::attach` whenever the guard is dropped unsettled. Never use this guard
+/// where it can be dropped on a Tokio worker thread; use [`BufferedExecutingGuard`] instead so
+/// worker threads never call `Python::attach`.
+pub struct AttachingExecutingGuard<S: CursorResultState> {
+    state: Arc<Mutex<S>>,
+    executing: Arc<AtomicBool>,
+    settled: bool,
+}
+
+impl<S: CursorResultState> AttachingExecutingGuard<S> {
+    /// Claim the cursor's `executing` flag or return `InterfaceError` when another statement is
+    /// already in flight.
+    pub fn try_acquire(
+        py: Python<'_>,
+        state: &Arc<Mutex<S>>,
+        executing: &Arc<AtomicBool>,
+    ) -> PyResult<Self> {
+        if executing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(cursor_interface_err(py, "cursor is already executing"));
+        }
+        Ok(Self {
+            state: Arc::clone(state),
+            executing: Arc::clone(executing),
+            settled: false,
+        })
+    }
+
+    /// Apply `apply` under the state mutex and mark the guard settled before releasing
+    /// `executing` on drop.
+    pub fn settle_with<R>(mut self, apply: impl FnOnce(&mut S) -> R) -> R {
+        let out = apply(&mut lock_state(&self.state));
+        self.settled = true;
+        out
+    }
+}
+
+impl<S: CursorResultState> Drop for AttachingExecutingGuard<S> {
+    fn drop(&mut self) {
+        if !self.settled {
+            Python::attach(|_| {
+                lock_state(&self.state).clear_result();
+            });
+        }
+        self.executing.store(false, Ordering::Release);
+    }
+}
+
 /// Build a PEP 249 `description` tuple of 7-tuples `(name, type_code, None, None, None, None, null_ok)`.
 pub fn build_description_7tuple<'py, I, S>(py: Python<'py>, columns: I) -> PyResult<Py<PyTuple>>
 where
@@ -238,4 +385,114 @@ where
         entries.push(entry);
     }
     Ok(PyTuple::new(py, entries)?.unbind())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use pyo3::exceptions::PyRuntimeError;
+    use pyo3::prelude::*;
+
+    use super::{
+        AttachingExecutingGuard, BufferedCursorState, BufferedExecutingGuard, CursorResultState,
+        lock_state,
+    };
+
+    #[derive(Default)]
+    struct DummyState {
+        value: i64,
+        cleared: bool,
+    }
+
+    impl CursorResultState for DummyState {
+        fn clear_result(&mut self) {
+            self.value = -1;
+            self.cleared = true;
+        }
+    }
+
+    #[test]
+    fn lock_state_recovers_from_poison() {
+        let mutex = Arc::new(Mutex::new(42_i64));
+        let poisoned = Arc::clone(&mutex);
+        let _ = std::thread::spawn(move || {
+            let mut guard = poisoned.lock().expect("initial lock");
+            *guard = 99;
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(mutex.is_poisoned());
+        assert_eq!(*lock_state(&mutex), 99);
+    }
+
+    #[test]
+    fn buffered_executing_guard_settle_error_and_unsettled_drop() {
+        Python::initialize();
+        Python::attach(|py| {
+            let state = Arc::new(Mutex::new(BufferedCursorState::new()));
+            let executing = Arc::new(AtomicBool::new(false));
+
+            lock_state(&state).store(None, Vec::new(), 5, None);
+            let guard =
+                BufferedExecutingGuard::try_acquire(py, &state, &executing).expect("first acquire");
+            assert!(executing.load(Ordering::Acquire));
+
+            let busy = BufferedExecutingGuard::try_acquire(py, &state, &executing);
+            assert!(busy.is_err());
+
+            let err = guard.settle_with(|_| Err(PyRuntimeError::new_err("boom")));
+            assert!(err.is_err());
+            assert!(!executing.load(Ordering::Acquire));
+            assert_eq!(lock_state(&state).rowcount, -1);
+
+            lock_state(&state).store(None, Vec::new(), 7, None);
+            let guard2 = BufferedExecutingGuard::try_acquire(py, &state, &executing)
+                .expect("second acquire");
+            guard2.clear_and_settle();
+            assert!(!executing.load(Ordering::Acquire));
+            assert_eq!(lock_state(&state).rowcount, -1);
+
+            lock_state(&state).store(None, Vec::new(), 9, None);
+            let guard3 =
+                BufferedExecutingGuard::try_acquire(py, &state, &executing).expect("third acquire");
+            assert!(guard3.with_state(|s| s.rowcount == 9));
+            let handle = std::thread::spawn(move || drop(guard3));
+            handle.join().expect("non-attaching drop without deadlock");
+            assert!(!executing.load(Ordering::Acquire));
+            assert_eq!(lock_state(&state).rowcount, -1);
+        });
+    }
+
+    #[test]
+    fn attaching_executing_guard_settle_and_unsettled_drop() {
+        Python::initialize();
+        Python::attach(|py| {
+            let state = Arc::new(Mutex::new(DummyState {
+                value: 10,
+                cleared: false,
+            }));
+            let executing = Arc::new(AtomicBool::new(false));
+
+            let guard = AttachingExecutingGuard::try_acquire(py, &state, &executing)
+                .expect("first acquire");
+            assert!(AttachingExecutingGuard::try_acquire(py, &state, &executing).is_err());
+
+            let out = guard.settle_with(|s| {
+                s.value = 20;
+                s.value
+            });
+            assert_eq!(out, 20);
+            assert!(!executing.load(Ordering::Acquire));
+            assert!(!lock_state(&state).cleared);
+
+            let guard2 = AttachingExecutingGuard::try_acquire(py, &state, &executing)
+                .expect("second acquire");
+            drop(guard2);
+            assert!(!executing.load(Ordering::Acquire));
+            assert!(lock_state(&state).cleared);
+            assert_eq!(lock_state(&state).value, -1);
+        });
+    }
 }

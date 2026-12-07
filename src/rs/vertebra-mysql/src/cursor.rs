@@ -2,7 +2,7 @@
 //! and PEP 249 cursor classes (`SyncMySQLCursor`, `AsyncMySQLCursor`) for `vertebra-mysql`.
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use mysql_async::Params;
@@ -16,7 +16,8 @@ use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, block_on_db, ready_ok, spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_cursor::{
-    BufferedCursorState, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache, build_description_7tuple,
+    BufferedCursorState, BufferedExecutingGuard, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache,
+    build_description_7tuple,
 };
 use vertebra_db::py_errors::{cursor_interface_err, cursor_programming_err};
 
@@ -732,63 +733,6 @@ impl SyncMySQLCursor {
     }
 }
 
-struct ExecutingGuard {
-    state: Arc<Mutex<BufferedCursorState>>,
-    executing: Arc<AtomicBool>,
-    settled: bool,
-}
-
-impl ExecutingGuard {
-    fn try_acquire(
-        py: Python<'_>,
-        state: &Arc<Mutex<BufferedCursorState>>,
-        executing: &Arc<AtomicBool>,
-    ) -> PyResult<Self> {
-        if executing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(cursor_interface_err(py, "cursor is already executing"));
-        }
-        Ok(Self {
-            state: Arc::clone(state),
-            executing: Arc::clone(executing),
-            settled: false,
-        })
-    }
-
-    fn settle_with<F>(mut self, apply: F) -> PyResult<()>
-    where
-        F: FnOnce(&mut BufferedCursorState) -> PyResult<()>,
-    {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let res = apply(&mut state);
-        if res.is_err() {
-            state.clear_result();
-        }
-        self.settled = true;
-        drop(state);
-        res
-    }
-
-    fn clear_and_settle(mut self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.clear_result();
-        self.settled = true;
-    }
-}
-
-impl Drop for ExecutingGuard {
-    fn drop(&mut self) {
-        if !self.settled {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.clear_result();
-            self.settled = true;
-        }
-        self.executing.store(false, Ordering::Release);
-    }
-}
-
 /// Asynchronous PEP 249 cursor backed by [`MySQLClientCore`] and `vertebra_db::py_async`.
 #[pyclass(module = "vertebra._mysql", frozen, immutable_type, weakref)]
 pub struct AsyncMySQLCursor {
@@ -861,7 +805,7 @@ impl AsyncMySQLCursor {
         let py = slf.py();
         let this = slf.get();
         this.ensure_open(py)?;
-        let guard = ExecutingGuard::try_acquire(py, &this.state, &this.executing)?;
+        let guard = BufferedExecutingGuard::try_acquire(py, &this.state, &this.executing)?;
         let (norm_sql, bound_params) = prepare_cursor_params(py, sql, params)?;
 
         let cursor_obj = slf.clone().into_any().unbind();
@@ -881,7 +825,7 @@ impl AsyncMySQLCursor {
                     Err(err) => Err((err, guard)),
                 }
             },
-            move |py, (rs, guard): (DecodedResultSet, ExecutingGuard)| {
+            move |py, (rs, guard): (DecodedResultSet, BufferedExecutingGuard)| {
                 guard.settle_with(|state| {
                     if state.closed {
                         state.clear_result();
@@ -892,7 +836,7 @@ impl AsyncMySQLCursor {
                 })?;
                 Ok(cursor_obj)
             },
-            |py, (err, guard): (MySQLError, ExecutingGuard)| {
+            |py, (err, guard): (MySQLError, BufferedExecutingGuard)| {
                 guard.clear_and_settle();
                 err.to_py_err(py)
             },
@@ -908,15 +852,19 @@ impl AsyncMySQLCursor {
         let py = slf.py();
         let this = slf.get();
         this.ensure_open(py)?;
-        let guard = ExecutingGuard::try_acquire(py, &this.state, &this.executing)?;
+        let guard = BufferedExecutingGuard::try_acquire(py, &this.state, &this.executing)?;
         let (norm_sql, compiled_sets) = prepare_cursor_many_params(py, sql, seq_of_params)?;
 
         let cursor_obj = slf.clone().into_any().unbind();
         if compiled_sets.is_empty() {
             return spawn_rust_db_task_with_attr(
                 py,
-                async move { Ok::<(u64, ExecutingGuard), (MySQLError, ExecutingGuard)>((0, guard)) },
-                move |_py, (total, guard): (u64, ExecutingGuard)| {
+                async move {
+                    Ok::<(u64, BufferedExecutingGuard), (MySQLError, BufferedExecutingGuard)>((
+                        0, guard,
+                    ))
+                },
+                move |_py, (total, guard): (u64, BufferedExecutingGuard)| {
                     guard.settle_with(|state| {
                         if state.closed {
                             state.clear_result();
@@ -928,7 +876,7 @@ impl AsyncMySQLCursor {
                     })?;
                     Ok(cursor_obj)
                 },
-                |py, (err, guard): (MySQLError, ExecutingGuard)| {
+                |py, (err, guard): (MySQLError, BufferedExecutingGuard)| {
                     guard.clear_and_settle();
                     err.to_py_err(py)
                 },
@@ -952,7 +900,7 @@ impl AsyncMySQLCursor {
                     Err(err) => Err((err, guard)),
                 }
             },
-            move |_py, (total, guard): (u64, ExecutingGuard)| {
+            move |_py, (total, guard): (u64, BufferedExecutingGuard)| {
                 guard.settle_with(|state| {
                     if state.closed {
                         state.clear_result();
@@ -964,7 +912,7 @@ impl AsyncMySQLCursor {
                 })?;
                 Ok(cursor_obj)
             },
-            |py, (err, guard): (MySQLError, ExecutingGuard)| {
+            |py, (err, guard): (MySQLError, BufferedExecutingGuard)| {
                 guard.clear_and_settle();
                 err.to_py_err(py)
             },

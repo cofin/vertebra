@@ -1,6 +1,6 @@
 //! Shared PEP 249 cursor state, statement kind cache, and sync/async cursor classes for `vertebra-spanner`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use pyo3::prelude::*;
@@ -9,7 +9,8 @@ use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, block_on_db, ready_ok, spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_cursor::{
-    BufferedCursorState, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache, build_description_7tuple,
+    AttachingExecutingGuard, BufferedCursorState, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache,
+    build_description_7tuple, lock_state,
 };
 #[cfg(test)]
 use vertebra_db::py_errors::cursor_programming_err;
@@ -383,10 +384,6 @@ fn encode_batch_dml_statements(
     Ok(statements)
 }
 
-fn lock_state(state: &Mutex<CursorState>) -> MutexGuard<'_, CursorState> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// Backing handle for a Spanner cursor: either an autocommit client or a read-write transaction.
 #[derive(Clone)]
 pub(crate) enum CursorSource {
@@ -714,31 +711,6 @@ impl PySyncSpannerCursor {
     }
 }
 
-struct ExecutingGuard {
-    state: Arc<Mutex<CursorState>>,
-    executing: Arc<AtomicBool>,
-    settled: bool,
-}
-
-impl ExecutingGuard {
-    fn settle_with<R>(mut self, apply: impl FnOnce(&mut CursorState) -> R) -> R {
-        let out = apply(&mut lock_state(&self.state));
-        self.settled = true;
-        out
-    }
-}
-
-impl Drop for ExecutingGuard {
-    fn drop(&mut self) {
-        if !self.settled {
-            Python::attach(|_| {
-                lock_state(&self.state).clear_result();
-            });
-        }
-        self.executing.store(false, Ordering::Release);
-    }
-}
-
 /// Asynchronous PEP 249 cursor backed by a Cloud Spanner client or read-write transaction.
 #[pyclass(
     name = "AsyncSpannerCursor",
@@ -774,25 +746,14 @@ impl PyAsyncSpannerCursor {
         lock_state(&self.state)
     }
 
-    fn begin_statement(&self, py: Python<'_>) -> PyResult<ExecutingGuard> {
+    fn begin_statement(&self, py: Python<'_>) -> PyResult<AttachingExecutingGuard<CursorState>> {
         self.state().ensure_open(py)?;
-        if self
-            .executing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(cursor_interface_err(py, "cursor is already executing"));
-        }
-        Ok(ExecutingGuard {
-            state: Arc::clone(&self.state),
-            executing: Arc::clone(&self.executing),
-            settled: false,
-        })
+        AttachingExecutingGuard::try_acquire(py, &self.state, &self.executing)
     }
 
     fn spawn_statement<Fut>(
         slf: &Bound<'_, Self>,
-        guard: ExecutingGuard,
+        guard: AttachingExecutingGuard<CursorState>,
         fut: Fut,
     ) -> PyResult<TaskAwaitable>
     where
@@ -809,7 +770,11 @@ impl PyAsyncSpannerCursor {
                     Err(err) => Err((err, guard)),
                 }
             },
-            move |py, (outcome, guard): (SpannerCursorOutcome, ExecutingGuard)| {
+            move |py,
+                  (outcome, guard): (
+                SpannerCursorOutcome,
+                AttachingExecutingGuard<CursorState>,
+            )| {
                 let install_res = guard.settle_with(|state| {
                     if state.closed {
                         state.clear_result();
@@ -824,7 +789,7 @@ impl PyAsyncSpannerCursor {
                 install_res?;
                 Ok(cursor.into_any())
             },
-            |py, (err, guard): (SpannerError, ExecutingGuard)| {
+            |py, (err, guard): (SpannerError, AttachingExecutingGuard<CursorState>)| {
                 guard.settle_with(CursorState::clear_result);
                 spanner_error_to_py(py, err)
             },

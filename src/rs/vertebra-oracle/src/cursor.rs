@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -14,7 +14,9 @@ use pyo3::types::{
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, ready_ok, spawn_rust_db_task_with_attr,
 };
-use vertebra_db::py_cursor::{BufferedCursorState, build_description_7tuple};
+use vertebra_db::py_cursor::{
+    BufferedCursorState, BufferedExecutingGuard, CursorResultState, build_description_7tuple,
+};
 use vertebra_db::py_errors::cursor_programming_err;
 pub(crate) use vertebra_db::py_errors::{cursor_interface_err, cursor_not_supported_err};
 use vertebra_db::py_errors::{instantiate_db_exc, resolve_db_exceptions};
@@ -259,6 +261,12 @@ impl CursorState {
         self.touches_session_context = false;
         self.out_binds = None;
         self.rowfactory = None;
+    }
+}
+
+impl CursorResultState for CursorState {
+    fn clear_result(&mut self) {
+        CursorState::clear_result(self);
     }
 }
 
@@ -2203,70 +2211,6 @@ impl SyncOracleCursor {
     }
 }
 
-struct ExecutingGuard {
-    state: Arc<Mutex<CursorState>>,
-    executing: Arc<AtomicBool>,
-    settled: bool,
-}
-
-impl ExecutingGuard {
-    fn try_acquire(
-        py: Python<'_>,
-        state: &Arc<Mutex<CursorState>>,
-        executing: &Arc<AtomicBool>,
-    ) -> PyResult<Self> {
-        if executing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(cursor_interface_err(py, "cursor is already executing"));
-        }
-        Ok(Self {
-            state: Arc::clone(state),
-            executing: Arc::clone(executing),
-            settled: false,
-        })
-    }
-
-    fn is_closed(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .closed
-    }
-
-    fn settle_with<F>(mut self, apply: F) -> PyResult<()>
-    where
-        F: FnOnce(&mut CursorState) -> PyResult<()>,
-    {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let res = apply(&mut state);
-        if res.is_err() {
-            state.clear_result();
-        }
-        self.settled = true;
-        drop(state);
-        res
-    }
-
-    fn clear_and_settle(mut self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.clear_result();
-        self.settled = true;
-    }
-}
-
-impl Drop for ExecutingGuard {
-    fn drop(&mut self) {
-        if !self.settled {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.clear_result();
-            self.settled = true;
-        }
-        self.executing.store(false, Ordering::Release);
-    }
-}
-
 /// Asynchronous PEP 249 cursor backed by [`OracleWorkerHandle`] and `vertebra_db::py_async`.
 #[pyclass(module = "vertebra._oracle", frozen, immutable_type, weakref)]
 pub struct AsyncOracleCursor {
@@ -2395,7 +2339,7 @@ impl AsyncOracleCursor {
             state.ensure_open(py)?;
             state.rowfactory = None;
         }
-        let guard = ExecutingGuard::try_acquire(py, &this.state, &this.executing)?;
+        let guard = BufferedExecutingGuard::try_acquire(py, &this.state, &this.executing)?;
         let PreparedExecute {
             cmd,
             facts,
@@ -2423,8 +2367,8 @@ impl AsyncOracleCursor {
                     Err(err) => Err((err, guard)),
                 }
             },
-            move |py, (reply, guard): (WorkerReply, ExecutingGuard)| {
-                if guard.is_closed() {
+            move |py, (reply, guard): (WorkerReply, BufferedExecutingGuard<CursorState>)| {
+                if guard.with_state(|s| s.closed) {
                     guard.clear_and_settle();
                     return Ok(cursor_obj);
                 }
@@ -2446,7 +2390,7 @@ impl AsyncOracleCursor {
                 })?;
                 Ok(cursor_obj)
             },
-            |py, (err, guard): (OracleError, ExecutingGuard)| {
+            |py, (err, guard): (OracleError, BufferedExecutingGuard<CursorState>)| {
                 guard.clear_and_settle();
                 err.to_py_err(py)
             },
@@ -2466,7 +2410,7 @@ impl AsyncOracleCursor {
             state.ensure_open(py)?;
             state.rowfactory = None;
         }
-        let guard = ExecutingGuard::try_acquire(py, &this.state, &this.executing)?;
+        let guard = BufferedExecutingGuard::try_acquire(py, &this.state, &this.executing)?;
         let params_seq = coerce_bind_seq(py, seq_of_params, this.options)?;
         let facts = statement_facts(sql);
         let cursor_obj = slf.clone().into_any().unbind();
@@ -2474,8 +2418,13 @@ impl AsyncOracleCursor {
         if params_seq.is_empty() {
             return spawn_rust_db_task_with_attr(
                 py,
-                async move { Ok::<(usize, ExecutingGuard), (OracleError, ExecutingGuard)>((0, guard)) },
-                move |_py, (total, guard): (usize, ExecutingGuard)| {
+                async move {
+                    Ok::<
+                        (usize, BufferedExecutingGuard<CursorState>),
+                        (OracleError, BufferedExecutingGuard<CursorState>),
+                    >((0, guard))
+                },
+                move |_py, (total, guard): (usize, BufferedExecutingGuard<CursorState>)| {
                     guard.settle_with(|state| {
                         if state.closed {
                             state.clear_result();
@@ -2488,7 +2437,7 @@ impl AsyncOracleCursor {
                     })?;
                     Ok(cursor_obj)
                 },
-                |py, (err, guard): (OracleError, ExecutingGuard)| {
+                |py, (err, guard): (OracleError, BufferedExecutingGuard<CursorState>)| {
                     guard.clear_and_settle();
                     err.to_py_err(py)
                 },
@@ -2519,7 +2468,7 @@ impl AsyncOracleCursor {
                     Err(err) => Err((err, guard)),
                 }
             },
-            move |_py, (reply, guard): (WorkerReply, ExecutingGuard)| {
+            move |_py, (reply, guard): (WorkerReply, BufferedExecutingGuard<CursorState>)| {
                 guard.settle_with(|state| {
                     if state.closed {
                         state.clear_result();
@@ -2535,7 +2484,7 @@ impl AsyncOracleCursor {
                 })?;
                 Ok(cursor_obj)
             },
-            |py, (err, guard): (OracleError, ExecutingGuard)| {
+            |py, (err, guard): (OracleError, BufferedExecutingGuard<CursorState>)| {
                 guard.clear_and_settle();
                 err.to_py_err(py)
             },
@@ -2556,7 +2505,7 @@ impl AsyncOracleCursor {
             state.ensure_open(py)?;
             state.rowfactory = None;
         }
-        let guard = ExecutingGuard::try_acquire(py, &self.state, &self.executing)?;
+        let guard = BufferedExecutingGuard::try_acquire(py, &self.state, &self.executing)?;
         let PreparedCallable {
             prepared:
                 PreparedExecute {
@@ -2595,9 +2544,9 @@ impl AsyncOracleCursor {
                     Err(err) => Err((err, guard)),
                 }
             },
-            move |py, (reply, guard): (WorkerReply, ExecutingGuard)| {
+            move |py, (reply, guard): (WorkerReply, BufferedExecutingGuard<CursorState>)| {
                 let mut out_binds_snapshot: Option<Py<PyAny>> = None;
-                if guard.is_closed() {
+                if guard.with_state(|s| s.closed) {
                     guard.clear_and_settle();
                 } else {
                     let built = match build_reply(
@@ -2625,7 +2574,7 @@ impl AsyncOracleCursor {
                         .into_any(),
                 )
             },
-            |py, (err, guard): (OracleError, ExecutingGuard)| {
+            |py, (err, guard): (OracleError, BufferedExecutingGuard<CursorState>)| {
                 guard.clear_and_settle();
                 err.to_py_err(py)
             },
@@ -2647,7 +2596,7 @@ impl AsyncOracleCursor {
             state.ensure_open(py)?;
             state.rowfactory = None;
         }
-        let guard = ExecutingGuard::try_acquire(py, &self.state, &self.executing)?;
+        let guard = BufferedExecutingGuard::try_acquire(py, &self.state, &self.executing)?;
         let PreparedCallable {
             prepared:
                 PreparedExecute {
@@ -2687,9 +2636,9 @@ impl AsyncOracleCursor {
                     Err(err) => Err((err, guard)),
                 }
             },
-            move |py, (reply, guard): (WorkerReply, ExecutingGuard)| {
+            move |py, (reply, guard): (WorkerReply, BufferedExecutingGuard<CursorState>)| {
                 let mut out_binds_snapshot: Option<Py<PyAny>> = None;
-                if guard.is_closed() {
+                if guard.with_state(|s| s.closed) {
                     guard.clear_and_settle();
                 } else {
                     let built = match build_reply(
@@ -2714,7 +2663,7 @@ impl AsyncOracleCursor {
                 }
                 build_callfunc_result(py, &ret_var, out_binds_snapshot.as_ref())
             },
-            |py, (err, guard): (OracleError, ExecutingGuard)| {
+            |py, (err, guard): (OracleError, BufferedExecutingGuard<CursorState>)| {
                 guard.clear_and_settle();
                 err.to_py_err(py)
             },
