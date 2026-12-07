@@ -686,7 +686,7 @@ class _SyncSpannerAsyncProxy:
 
     async def run_in_transaction(self, fn: Any, **kwargs: Any) -> Any:
         """Run a synchronous transaction callback on a worker thread."""
-        return await asyncio.to_thread(self._sync.run_in_transaction, fn, **kwargs)
+        return await asyncio.to_thread(cast("Any", self._sync.run_in_transaction), fn, **kwargs)
 
 
 class SpannerSyncConfig(SyncAdapterConfig[SpannerConfig, SpannerConnectionShim, SyncSpannerDriver, SpannerSyncDriver]):

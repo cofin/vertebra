@@ -201,7 +201,7 @@ async def test_oracle_26ai_dml_returning_into_single_roundtrip(
                 "RETURNING id, label INTO :out_id, :out_label",
                 {"id": 43, "label": "second-item"},
             )
-            assert raw_res.out_binds is not None
+            assert isinstance(raw_res.out_binds, dict)
             assert int(raw_res.out_binds["out_id"]) == 43
             assert raw_res.out_binds["out_label"] == "second-item"
         finally:
