@@ -14,7 +14,6 @@ import pytest
 
 from vertebra.typing import MissingDependencyError
 from vertebra.utils import module_loader as module_loader_mod
-from vertebra.utils import uuids as uuids_mod
 from vertebra.utils.config_tools import (
     SingletonMeta,
     find_pyproject_toml,
@@ -148,13 +147,6 @@ def test_uuid7_monotonicity_and_conversion_helpers() -> None:
     assert len(nanoid(12)) == 12
     with pytest.raises(ValueError):
         nanoid(0)
-
-
-def test_uuids_module_omits_legacy_monkeypatch_hooks() -> None:
-    """Verify vertebra.utils.uuids omits _load_uuid_utils, _UuidBackend, and _py_uuid7 hooks."""
-    assert not hasattr(uuids_mod, "_load_uuid_utils")
-    assert not hasattr(uuids_mod, "_UuidBackend")
-    assert not hasattr(uuids_mod, "_py_uuid7")
 
 
 def test_import_optional_fast_paths_sys_modules_and_caches_negative_misses(

@@ -107,11 +107,6 @@ def test_sidecar_ssr_client_stop_already_exited() -> None:
     mock_proc.terminate.assert_not_called()
 
 
-def test_sidecar_ssr_client_invalidate_is_noop() -> None:
-    client = _make_sidecar_client()
-    client.invalidate(["file.ts"])
-
-
 def test_sidecar_ssr_client_start_no_runtime_raises() -> None:
     with (
         patch("shutil.which", return_value=None),

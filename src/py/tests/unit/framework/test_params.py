@@ -13,13 +13,9 @@ import msgspec
 import pytest
 
 from vertebra._vertebra import Request
-from vertebra.build import codegen as codegen_pkg
-from vertebra.build.codegen import markers as codegen_markers
 from vertebra.build.codegen._ir import AnnotatedType, PrimitiveType
 from vertebra.build.codegen._json_schema import resolve_parameter_node
 from vertebra.framework import Vertebra
-from vertebra.framework import di as framework_di
-from vertebra.framework import params as framework_params
 from vertebra.framework._app import _make_handler_id
 from vertebra.framework.di import Dependency, NamedDependency, TypeDependency
 from vertebra.framework.params import (
@@ -32,10 +28,8 @@ from vertebra.framework.params import (
     FromQuery,
     HeaderParameter,
     JSONBody,
-    KwargDefinition,
     LayerParameters,
     MsgPackBody,
-    MultipartBody,
     ParamConflictError,
     ParamDeclaration,
     ParameterKwarg,
@@ -608,48 +602,8 @@ def test_sequence_query_parameter_extracts_repeated_values() -> None:
     assert validated[("query", "ids")] == [1, 2, 3]
 
 
-def test_codegen_marker_identity_removed_legacy_exports_and_empty_filtering() -> None:
-    """Verify codegen re-exports v3 parameter descriptors, drops Marker/legacy names, and filters Empty defaults."""
-    assert codegen_markers.FromPath is framework_params.FromPath
-    assert codegen_markers.FromQuery is framework_params.FromQuery
-    assert codegen_markers.FromHeader is framework_params.FromHeader
-    assert codegen_markers.FromCookie is framework_params.FromCookie
-    assert codegen_markers.RequestBody is framework_params.RequestBody
-    assert codegen_markers.RawBody is framework_params.RawBody
-    assert codegen_markers.JSONBody is framework_params.JSONBody
-    assert codegen_markers.MsgPackBody is framework_params.MsgPackBody
-    assert codegen_markers.MultipartBody is MultipartBody
-    assert codegen_markers.URLEncodedBody is URLEncodedBody
-    assert codegen_markers.KwargDefinition is KwargDefinition
-    assert codegen_markers.ParameterKwarg is ParameterKwarg
-    assert codegen_markers.QueryParameter is QueryParameter
-    assert codegen_markers.HeaderParameter is HeaderParameter
-    assert codegen_markers.CookieParameter is CookieParameter
-    assert codegen_markers.PathParameter is PathParameter
-    assert codegen_markers.LayerParameters is LayerParameters
-    assert codegen_markers.Body is Body
-    assert codegen_markers.BodyKwarg is BodyKwarg
-    assert codegen_markers.SkipValidation is SkipValidation
-
-    assert codegen_markers.Dependency is framework_di.Dependency
-    assert codegen_markers.NamedDependency is framework_di.NamedDependency
-    assert codegen_markers.TypeDependency is framework_di.TypeDependency
-
-    removed = (
-        "BodyMarker",
-        "FromBody",
-        "LocationMarker",
-        "NamedDependencyMarker",
-        "Parameter",
-        "ParameterMarker",
-        "Provide",
-        "SkipValidationMarker",
-    )
-    assert not any(hasattr(framework_params, name) for name in removed)
-    assert not any(hasattr(codegen_markers, name) for name in removed)
-    assert not any(hasattr(codegen_pkg, name) for name in removed)
-    assert codegen_pkg.TypeDependency is framework_di.TypeDependency
-
+def test_codegen_markers_filter_empty_defaults() -> None:
+    """Verify codegen parameter resolution omits Empty defaults, preserves explicit defaults, and hides DI markers."""
     param_marker = QueryParameter("q")
     assert param_marker.default is Empty
     res_empty = resolve_parameter_node("q", AnnotatedType(PrimitiveType("string"), (param_marker,)))

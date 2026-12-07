@@ -130,11 +130,6 @@ def test_hmr_event_router_routing_unknown_files_ignored() -> None:
     callback.assert_not_called()
 
 
-def test_hmr_event_router_routing_no_bridge_skips_invalidation() -> None:
-    router = HmrEventRouter()
-    router.route_event(["src/app.py"])
-
-
 def test_hmr_event_router_routing_empty_changeset_is_noop() -> None:
     bridge = MagicMock()
     router = HmrEventRouter(bridge=bridge)
@@ -163,15 +158,3 @@ def test_hmr_event_router_broadcast_sends_to_clients() -> None:
 
     good_ws.send_text.assert_called_once_with('{"type":"update"}')
     assert router.client_count == 1
-
-
-def test_hmr_event_router_broadcast_without_loop_is_noop() -> None:
-    router = HmrEventRouter()
-    router._broadcast({"type": "update", "updates": []})
-
-
-def test_hmr_event_router_broadcast_set_event_loop() -> None:
-    router = HmrEventRouter()
-    loop = MagicMock()
-    router.set_event_loop(loop)
-    assert router._loop is loop

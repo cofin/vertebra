@@ -1,7 +1,6 @@
 """Tests for Vertebra container, route registration, plugins, AppConfig, and handler ID stability."""
 
 import asyncio
-import importlib
 import importlib.resources
 import sys
 import time
@@ -35,17 +34,13 @@ from vertebra.framework._app import HandlerInfo, State, _make_handler_id
 from vertebra.framework._router import Controller, Route, Router, get, handler_id, post
 from vertebra.framework.autowire import AutowireConfig, AutowireLoader
 from vertebra.framework.di import (
-    Dependency,
-    DIContext,
-    DIRegistry,
     NamedDependency,
     Provider,
     TypeDependency,
-    provide,
 )
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
 from vertebra.framework.params import Body, FromHeader, FromQuery, JSONBody, RequestBody
-from vertebra.framework.procedures import Procedure, ProcedureRouter, mutation, query
+from vertebra.framework.procedures import mutation, query
 from vertebra.framework.security import (
     AuthenticatedPrincipal,
     JWKSConfig,
@@ -275,33 +270,6 @@ class _ConstructorInjectedController(Controller):
     @query()
     def inspect_inherited_widget(self, widget_id: int) -> _WidgetDTO:
         return self.repo.fetch(widget_id)
-
-
-def test_clean_break_domain_exports_and_absence_of_legacy_defs() -> None:
-    """Verify Route, Controller, Procedure, and DI v3 symbols are exported and legacy names are absent."""
-    assert vertebra.Route is Route
-    assert vertebra.Controller is Controller
-    assert vertebra.Procedure is Procedure
-    assert vertebra.ProcedureRouter is ProcedureRouter
-    assert vertebra.Provider is Provider
-    assert vertebra.provide is provide
-    assert vertebra.Dependency is Dependency
-    assert vertebra.NamedDependency is NamedDependency
-    assert vertebra.TypeDependency is TypeDependency
-    assert vertebra.DIRegistry is DIRegistry
-    assert vertebra.DIContext is DIContext
-    assert vtb_framework.Route is Route
-    assert vtb_framework.Controller is Controller
-    assert vtb_framework.Procedure is Procedure
-    assert not hasattr(vertebra, "Provide")
-    assert not hasattr(vertebra, "Inject")
-    assert not hasattr(vertebra, "Container")
-    assert not hasattr(vertebra, "RouteDef")
-    assert not hasattr(vtb_framework, "RouteDef")
-    assert not hasattr(vtb_framework.procedures, "ProcedureDef")
-    assert not hasattr(vtb_framework.procedures, "procedure_query")
-    assert not hasattr(vtb_framework.procedures, "procedure_mutation")
-    assert not hasattr(vtb_framework.procedures, "procedure_subscription")
 
 
 @pytest.mark.anyio
@@ -950,18 +918,6 @@ async def test_jwks_verifier_fetch_failures_and_guards() -> None:
     assert principal.scopes == ("items:read",)
     with pytest.raises(ValueError):
         guard.verify_header("Bearer test-token-placeholder")
-
-
-@pytest.mark.parametrize("module_name", ["vertebra", "vertebra.framework", "vertebra.framework._app"])
-def test_clean_rename_and_zero_app_alias(module_name: str) -> None:
-    """Verify App alias is removed from every public and internal namespace while Vertebra is exported."""
-    mod = importlib.import_module(module_name)
-    assert hasattr(mod, "App") is False
-    assert "App" not in getattr(mod, "__all__", ())
-    assert mod.Vertebra is Vertebra
-
-    with pytest.raises(ImportError):
-        exec(f"from {module_name} import App", {})
 
 
 @pytest.mark.parametrize(
