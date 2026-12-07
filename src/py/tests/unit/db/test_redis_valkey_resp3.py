@@ -21,7 +21,7 @@ import vertebra._valkey as native_valkey
 import vertebra.db.adapters.redis.core as redis_core_mod
 import vertebra.db.adapters.valkey.core as valkey_core_mod
 import vertebra.db.driver._resp as shared_resp_mod
-from tests.unit.db._doubles import RecordingBroker
+from tests.unit.db._doubles import RecordingBroker, settle
 from vertebra.db.adapters.redis import (
     AsyncRedisDriver,
     AsyncRedisNotificationSource,
@@ -55,7 +55,147 @@ from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import reset_dependency_cache
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from tests.unit.conftest import Resp3FakeServer
+
+
+class _FakeSyncValkeyListener:
+    """Fake synchronous Valkey notification listener for unit testing."""
+
+    def __init__(self, frames: list[dict[str, Any]]) -> None:
+        self.closed = False
+        self._frames = collections.deque(frames)
+        self.subscribed: list[list[str]] = []
+        self.psubscribed: list[list[str]] = []
+        self.ssubscribed: list[list[str]] = []
+
+    def subscribe(self, channels: list[str]) -> None:
+        """Record subscribed channels."""
+        self.subscribed.append(list(channels))
+
+    def psubscribe(self, patterns: list[str]) -> None:
+        """Record subscribed patterns."""
+        self.psubscribed.append(list(patterns))
+
+    def ssubscribe(self, shard_channels: list[str]) -> None:
+        """Record subscribed shard channels."""
+        self.ssubscribed.append(list(shard_channels))
+
+    def unsubscribe(self, channels: list[str]) -> None:
+        """No-op unsubscribe."""
+        _ = channels
+
+    def punsubscribe(self, patterns: list[str]) -> None:
+        """No-op pattern unsubscribe."""
+        _ = patterns
+
+    def sunsubscribe(self, shard_channels: list[str]) -> None:
+        """No-op shard unsubscribe."""
+        _ = shard_channels
+
+    def next_message(self, timeout_ms: int | None = None) -> dict[str, Any] | None:
+        """Pop the next scripted frame or close once exhausted."""
+        _ = timeout_ms
+        if not self._frames:
+            self.closed = True
+            return None
+        return self._frames.popleft()
+
+    def close(self) -> None:
+        """Mark the listener closed."""
+        self.closed = True
+
+
+class _FakeSyncValkeyClient:
+    """Fake synchronous Valkey client exposing publish, execute_command, and listener."""
+
+    def __init__(self, listener: _FakeSyncValkeyListener) -> None:
+        self._listener = listener
+        self.published: list[tuple[str, bytes | str]] = []
+        self.commands: list[tuple[Any, ...]] = []
+
+    def publish(self, channel: str, message: bytes | str) -> int:
+        """Record a publish call."""
+        self.published.append((channel, message))
+        return 1
+
+    def execute_command(self, *args: Any) -> int:
+        """Record a raw command call."""
+        self.commands.append(args)
+        return 1
+
+    def listener(self) -> _FakeSyncValkeyListener:
+        """Return the configured listener."""
+        return self._listener
+
+
+class _FakeAsyncValkeyListener:
+    """Fake asynchronous Valkey notification listener for unit testing."""
+
+    def __init__(self, frames: list[dict[str, Any]]) -> None:
+        self.closed = False
+        self._frames = collections.deque(frames)
+        self.ops: list[tuple[str, list[str]]] = []
+
+    async def subscribe(self, channels: list[str]) -> None:
+        """Record an async subscribe call."""
+        self.ops.append(("subscribe", list(channels)))
+
+    async def psubscribe(self, patterns: list[str]) -> None:
+        """Record an async pattern subscribe call."""
+        self.ops.append(("psubscribe", list(patterns)))
+
+    async def ssubscribe(self, shard_channels: list[str]) -> None:
+        """Record an async shard subscribe call."""
+        self.ops.append(("ssubscribe", list(shard_channels)))
+
+    async def unsubscribe(self, channels: list[str]) -> None:
+        """Record an async unsubscribe call."""
+        self.ops.append(("unsubscribe", list(channels)))
+
+    async def punsubscribe(self, patterns: list[str]) -> None:
+        """Record an async pattern unsubscribe call."""
+        self.ops.append(("punsubscribe", list(patterns)))
+
+    async def sunsubscribe(self, shard_channels: list[str]) -> None:
+        """Record an async shard unsubscribe call."""
+        self.ops.append(("sunsubscribe", list(shard_channels)))
+
+    async def next_message(self, timeout_ms: int | None = None) -> dict[str, Any] | None:
+        """Pop the next scripted frame asynchronously or close once exhausted."""
+        _ = timeout_ms
+        if not self._frames:
+            self.closed = True
+            return None
+        return self._frames.popleft()
+
+    async def close(self) -> None:
+        """Mark the async listener closed."""
+        self.closed = True
+
+
+class _FakeAsyncValkeyClient:
+    """Fake asynchronous Valkey client exposing publish, execute_command, and listener."""
+
+    def __init__(self, listener: _FakeAsyncValkeyListener) -> None:
+        self._listener = listener
+        self.published: list[tuple[str, bytes | str]] = []
+        self.commands: list[tuple[Any, ...]] = []
+
+    async def publish(self, channel: str, message: bytes | str) -> int:
+        """Record an async publish call."""
+        self.published.append((channel, message))
+        return 1
+
+    async def execute_command(self, *args: Any) -> int:
+        """Record an async raw command call."""
+        self.commands.append(args)
+        return 1
+
+    def listener(self) -> _FakeAsyncValkeyListener:
+        """Return the configured async listener."""
+        return self._listener
 
 
 def test_crc16_xmodem_and_hash_slot_vectors() -> None:
@@ -845,110 +985,6 @@ async def test_resp_notify_channel_guards_hydration_and_valkey_sources() -> None
         {"channel": "orders", "data_b64": base64.b64encode(b"feed-bytes").decode("ascii")},
     )
 
-    class _FakeSyncValkeyListener:
-        def __init__(self, frames: list[dict[str, Any]]) -> None:
-            self.closed = False
-            self._frames = collections.deque(frames)
-            self.subscribed: list[list[str]] = []
-            self.psubscribed: list[list[str]] = []
-            self.ssubscribed: list[list[str]] = []
-
-        def subscribe(self, channels: list[str]) -> None:
-            self.subscribed.append(list(channels))
-
-        def psubscribe(self, patterns: list[str]) -> None:
-            self.psubscribed.append(list(patterns))
-
-        def ssubscribe(self, shard_channels: list[str]) -> None:
-            self.ssubscribed.append(list(shard_channels))
-
-        def unsubscribe(self, channels: list[str]) -> None:
-            _ = channels
-
-        def punsubscribe(self, patterns: list[str]) -> None:
-            _ = patterns
-
-        def sunsubscribe(self, shard_channels: list[str]) -> None:
-            _ = shard_channels
-
-        def next_message(self, timeout_ms: int | None = None) -> dict[str, Any] | None:
-            _ = timeout_ms
-            if not self._frames:
-                self.closed = True
-                return None
-            return self._frames.popleft()
-
-        def close(self) -> None:
-            self.closed = True
-
-    class _FakeSyncValkeyClient:
-        def __init__(self, listener: _FakeSyncValkeyListener) -> None:
-            self._listener = listener
-            self.published: list[tuple[str, bytes | str]] = []
-            self.commands: list[tuple[Any, ...]] = []
-
-        def publish(self, channel: str, message: bytes | str) -> int:
-            self.published.append((channel, message))
-            return 1
-
-        def execute_command(self, *args: Any) -> int:
-            self.commands.append(args)
-            return 1
-
-        def listener(self) -> _FakeSyncValkeyListener:
-            return self._listener
-
-    class _FakeAsyncValkeyListener:
-        def __init__(self, frames: list[dict[str, Any]]) -> None:
-            self.closed = False
-            self._frames = collections.deque(frames)
-            self.ops: list[tuple[str, list[str]]] = []
-
-        async def subscribe(self, channels: list[str]) -> None:
-            self.ops.append(("subscribe", list(channels)))
-
-        async def psubscribe(self, patterns: list[str]) -> None:
-            self.ops.append(("psubscribe", list(patterns)))
-
-        async def ssubscribe(self, shard_channels: list[str]) -> None:
-            self.ops.append(("ssubscribe", list(shard_channels)))
-
-        async def unsubscribe(self, channels: list[str]) -> None:
-            self.ops.append(("unsubscribe", list(channels)))
-
-        async def punsubscribe(self, patterns: list[str]) -> None:
-            self.ops.append(("punsubscribe", list(patterns)))
-
-        async def sunsubscribe(self, shard_channels: list[str]) -> None:
-            self.ops.append(("sunsubscribe", list(shard_channels)))
-
-        async def next_message(self, timeout_ms: int | None = None) -> dict[str, Any] | None:
-            _ = timeout_ms
-            if not self._frames:
-                self.closed = True
-                return None
-            return self._frames.popleft()
-
-        async def close(self) -> None:
-            self.closed = True
-
-    class _FakeAsyncValkeyClient:
-        def __init__(self, listener: _FakeAsyncValkeyListener) -> None:
-            self._listener = listener
-            self.published: list[tuple[str, bytes | str]] = []
-            self.commands: list[tuple[Any, ...]] = []
-
-        async def publish(self, channel: str, message: bytes | str) -> int:
-            self.published.append((channel, message))
-            return 1
-
-        async def execute_command(self, *args: Any) -> int:
-            self.commands.append(args)
-            return 1
-
-        def listener(self) -> _FakeAsyncValkeyListener:
-            return self._listener
-
     sync_b64_listener = _FakeSyncValkeyListener(
         [
             {"type": "message", "channel": "orders", "data": b"b64:aGk=", "pattern": None},
@@ -1273,10 +1309,69 @@ async def _start_mock_cluster_nodes(
     return (srv1, srv2, srv3), (node1_port, node2_port, node3_port), node3_commands
 
 
-@pytest.mark.parametrize("backend", ["redis", "valkey"])
+@contextlib.contextmanager
+def _running_mock_cluster_nodes(
+    moved_key: str,
+    ask_key: str,
+) -> Iterator[tuple[tuple[int, int, int], list[list[str]]]]:
+    """Run the 3-node mock RESP3 cluster on a background event loop for sync or async clients."""
+    ready = threading.Event()
+    stop_event: asyncio.Event | None = None
+    loop_holder: list[asyncio.AbstractEventLoop] = []
+    ports_holder: list[tuple[int, int, int]] = []
+    node3_cmds_holder: list[list[list[str]]] = []
+
+    def run_servers() -> None:
+        async def main() -> None:
+            nonlocal stop_event
+            stop_event = asyncio.Event()
+            loop_holder.append(asyncio.get_running_loop())
+            servers, ports, node3_commands = await _start_mock_cluster_nodes(moved_key, ask_key)
+            ports_holder.append(ports)
+            node3_cmds_holder.append(node3_commands)
+            ready.set()
+            await stop_event.wait()
+            for srv in servers:
+                srv.close()
+                await srv.wait_closed()
+
+        asyncio.run(main())
+
+    thread = threading.Thread(target=run_servers, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=5.0)
+    try:
+        yield ports_holder[0], node3_cmds_holder[0]
+    finally:
+        if stop_event is not None and loop_holder:
+            loop_holder[0].call_soon_threadsafe(stop_event.set)
+        thread.join(timeout=5.0)
+
+
+_NATIVE_CLUSTER_CLIENTS: dict[tuple[Literal["redis", "valkey"], Literal["sync", "async"]], Any] = {
+    ("redis", "sync"): native_redis.SyncRedisClient,
+    ("redis", "async"): native_redis.AsyncRedisClient,
+    ("valkey", "sync"): native_valkey.SyncValkeyClient,
+    ("valkey", "async"): native_valkey.AsyncValkeyClient,
+}
+_CLUSTER_DRIVER_SPECS: dict[
+    tuple[Literal["redis", "valkey"], Literal["sync", "async"]], tuple[type[Any], type[Any]]
+] = {
+    ("redis", "sync"): (SyncRedisDriver, RedisConfig),
+    ("redis", "async"): (AsyncRedisDriver, RedisConfig),
+    ("valkey", "sync"): (SyncValkeyDriver, ValkeyConfig),
+    ("valkey", "async"): (AsyncValkeyDriver, ValkeyConfig),
+}
+
+
+@pytest.mark.parametrize("engine", ["redis", "valkey"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.anyio
-async def test_async_native_cluster_slot_map_and_moved_redirection(backend: str) -> None:
-    """AsyncRedisClient and AsyncValkeyClient expose non-blocking slot_map() updated on MOVED."""
+async def test_native_cluster_slot_map_and_moved_redirection(
+    engine: Literal["redis", "valkey"],
+    mode: Literal["sync", "async"],
+) -> None:
+    """Native Redis and Valkey clients expose slot_map() populated by CLUSTER SLOTS and updated on MOVED."""
     plain_key = "plain:{1}"
     moved_key = "order:{42}"
     ask_key = "cart:{99}"
@@ -1284,35 +1379,32 @@ async def test_async_native_cluster_slot_map_and_moved_redirection(backend: str)
     moved_slot = hash_slot(moved_key)
     ask_slot = hash_slot(ask_key)
 
-    servers, ports, node3_commands = await _start_mock_cluster_nodes(moved_key, ask_key)
-    node1_port, node2_port, _node3_port = ports
-
-    try:
-        if backend == "redis":
-            redis_client = native_redis.AsyncRedisClient(
+    with _running_mock_cluster_nodes(moved_key, ask_key) as (ports, node3_commands):
+        node1_port, node2_port, _node3_port = ports
+        client_cls = _NATIVE_CLUSTER_CLIENTS[engine, mode]
+        if engine == "redis":
+            client: Any = client_cls(
                 f"redis://127.0.0.1:{node1_port}/0",
                 topology="cluster",
                 cluster_nodes=[("127.0.0.1", node1_port)],
                 max_redirections=3,
             )
             try:
-                await redis_client.connect()
-                initial_slots = redis_client.slot_map()
+                await settle(mode, client.connect())
+                initial_slots = client.slot_map()
                 assert len(initial_slots) == 16384
                 assert initial_slots[plain_slot] == ("127.0.0.1", node1_port)
                 assert initial_slots[moved_slot] == ("127.0.0.1", node1_port)
 
-                assert await redis_client.get(plain_key) == b"node1"
-                assert await redis_client.get(moved_key) == b"from-node2"
-                after_moved = redis_client.slot_map()
-                assert after_moved[moved_slot] == ("127.0.0.1", node2_port)
+                assert await settle(mode, client.get(plain_key)) == b"node1"
+                assert await settle(mode, client.get(moved_key)) == b"from-node2"
+                assert client.slot_map()[moved_slot] == ("127.0.0.1", node2_port)
 
-                assert await redis_client.get(ask_key) == b"from-node3"
-                after_ask = redis_client.slot_map()
-                assert after_ask[ask_slot] == ("127.0.0.1", node1_port)
+                assert await settle(mode, client.get(ask_key)) == b"from-node3"
+                assert client.slot_map()[ask_slot] == ("127.0.0.1", node1_port)
                 assert ["ASKING"] in node3_commands
             finally:
-                redis_client.close()
+                client.close()
         else:
             cfg = native_valkey.ValkeyClientConfig(
                 url=f"valkey://127.0.0.1:{node1_port}/0",
@@ -1320,122 +1412,31 @@ async def test_async_native_cluster_slot_map_and_moved_redirection(backend: str)
                 cluster_nodes=[f"127.0.0.1:{node1_port}"],
                 max_redirections=3,
             )
-            valkey_client = native_valkey.AsyncValkeyClient(cfg)
+            client = client_cls(cfg)
             try:
-                assert await valkey_client.get(plain_key) == b"node1"
-                initial_slots = valkey_client.slot_map()
+                assert await settle(mode, client.get(plain_key)) == b"node1"
+                initial_slots = client.slot_map()
                 assert len(initial_slots) == 16384
                 assert initial_slots[plain_slot] == ("127.0.0.1", node1_port)
 
-                assert await valkey_client.get(moved_key) == b"from-node2"
-                after_moved = valkey_client.slot_map()
-                assert after_moved[moved_slot] == ("127.0.0.1", node2_port)
+                assert await settle(mode, client.get(moved_key)) == b"from-node2"
+                assert client.slot_map()[moved_slot] == ("127.0.0.1", node2_port)
 
-                assert await valkey_client.get(ask_key) == b"from-node3"
-                after_ask = valkey_client.slot_map()
-                assert after_ask[ask_slot] == ("127.0.0.1", node1_port)
+                assert await settle(mode, client.get(ask_key)) == b"from-node3"
+                assert client.slot_map()[ask_slot] == ("127.0.0.1", node1_port)
                 assert ["ASKING"] in node3_commands
             finally:
-                await valkey_client.close()
-    finally:
-        for srv in servers:
-            srv.close()
-            await srv.wait_closed()
+                await settle(mode, client.close())
 
 
-@pytest.mark.parametrize("backend", ["redis", "valkey"])
-def test_sync_native_cluster_slot_map_and_moved_redirection(backend: str) -> None:
-    """SyncRedisClient and SyncValkeyClient expose slot_map() populated by CLUSTER SLOTS and updated on MOVED."""
-    plain_key = "plain:{1}"
-    moved_key = "order:{42}"
-    ask_key = "cart:{99}"
-    plain_slot = hash_slot(plain_key)
-    moved_slot = hash_slot(moved_key)
-    ask_slot = hash_slot(ask_key)
-
-    ready = threading.Event()
-    stop_event: asyncio.Event | None = None
-    loop_holder: list[asyncio.AbstractEventLoop] = []
-    ports_holder: list[tuple[int, int, int]] = []
-    node3_cmds_holder: list[list[list[str]]] = []
-
-    def run_servers() -> None:
-        async def main() -> None:
-            nonlocal stop_event
-            stop_event = asyncio.Event()
-            loop_holder.append(asyncio.get_running_loop())
-            servers, ports, node3_commands = await _start_mock_cluster_nodes(moved_key, ask_key)
-            ports_holder.append(ports)
-            node3_cmds_holder.append(node3_commands)
-            ready.set()
-            await stop_event.wait()
-            for srv in servers:
-                srv.close()
-                await srv.wait_closed()
-
-        asyncio.run(main())
-
-    thread = threading.Thread(target=run_servers, daemon=True)
-    thread.start()
-    assert ready.wait(timeout=5.0)
-    node1_port, node2_port, _node3_port = ports_holder[0]
-    node3_commands = node3_cmds_holder[0]
-
-    try:
-        if backend == "redis":
-            redis_client = native_redis.SyncRedisClient(
-                f"redis://127.0.0.1:{node1_port}/0",
-                topology="cluster",
-                cluster_nodes=[("127.0.0.1", node1_port)],
-                max_redirections=3,
-            )
-            try:
-                redis_client.connect()
-                initial_slots = redis_client.slot_map()
-                assert len(initial_slots) == 16384
-                assert initial_slots[plain_slot] == ("127.0.0.1", node1_port)
-
-                assert redis_client.get(plain_key) == b"node1"
-                assert redis_client.get(moved_key) == b"from-node2"
-                assert redis_client.slot_map()[moved_slot] == ("127.0.0.1", node2_port)
-
-                assert redis_client.get(ask_key) == b"from-node3"
-                assert redis_client.slot_map()[ask_slot] == ("127.0.0.1", node1_port)
-                assert ["ASKING"] in node3_commands
-            finally:
-                redis_client.close()
-        else:
-            cfg = native_valkey.ValkeyClientConfig(
-                url=f"valkey://127.0.0.1:{node1_port}/0",
-                cluster_enabled=True,
-                cluster_nodes=[f"127.0.0.1:{node1_port}"],
-                max_redirections=3,
-            )
-            valkey_client = native_valkey.SyncValkeyClient(cfg)
-            try:
-                assert valkey_client.get(plain_key) == b"node1"
-                initial_slots = valkey_client.slot_map()
-                assert len(initial_slots) == 16384
-                assert initial_slots[plain_slot] == ("127.0.0.1", node1_port)
-
-                assert valkey_client.get(moved_key) == b"from-node2"
-                assert valkey_client.slot_map()[moved_slot] == ("127.0.0.1", node2_port)
-
-                assert valkey_client.get(ask_key) == b"from-node3"
-                assert valkey_client.slot_map()[ask_slot] == ("127.0.0.1", node1_port)
-                assert ["ASKING"] in node3_commands
-            finally:
-                valkey_client.close()
-    finally:
-        if stop_event is not None and loop_holder:
-            loop_holder[0].call_soon_threadsafe(stop_event.set)
-        thread.join(timeout=5.0)
-
-
-@pytest.mark.parametrize("backend", ["redis", "valkey"])
+@pytest.mark.parametrize("engine", ["redis", "valkey"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.anyio
-async def test_async_driver_slot_map_delegates_cluster_slots_and_moved(backend: str) -> None:
-    """AsyncRedisDriver and AsyncValkeyDriver expose live cluster slot_map updated on MOVED."""
+async def test_driver_slot_map_delegates_cluster_slots_and_moved(
+    engine: Literal["redis", "valkey"],
+    mode: Literal["sync", "async"],
+) -> None:
+    """Sync and Async Redis/Valkey drivers expose live cluster slot_map updated on MOVED."""
     plain_key = "plain:{1}"
     moved_key = "order:{42}"
     ask_key = "cart:{99}"
@@ -1443,124 +1444,29 @@ async def test_async_driver_slot_map_delegates_cluster_slots_and_moved(backend: 
     moved_slot = hash_slot(moved_key)
     ask_slot = hash_slot(ask_key)
 
-    servers, ports, node3_commands = await _start_mock_cluster_nodes(moved_key, ask_key)
-    node1_port, node2_port, _node3_port = ports
-
-    driver: AsyncRedisDriver | AsyncValkeyDriver
-    if backend == "redis":
-        driver = AsyncRedisDriver(
-            RedisConfig(
-                url=f"redis://127.0.0.1:{node1_port}/0",
+    with _running_mock_cluster_nodes(moved_key, ask_key) as (ports, node3_commands):
+        node1_port, node2_port, _node3_port = ports
+        driver_cls, config_cls = _CLUSTER_DRIVER_SPECS[engine, mode]
+        driver = driver_cls(
+            config_cls(
+                url=f"{engine}://127.0.0.1:{node1_port}/0",
                 topology="cluster",
                 cluster_enabled=True,
                 cluster_nodes=(("127.0.0.1", node1_port),),
                 max_redirections=3,
             )
         )
-    else:
-        driver = AsyncValkeyDriver(
-            ValkeyConfig(
-                url=f"valkey://127.0.0.1:{node1_port}/0",
-                topology="cluster",
-                cluster_enabled=True,
-                cluster_nodes=(("127.0.0.1", node1_port),),
-                max_redirections=3,
-            )
-        )
+        try:
+            assert await settle(mode, driver.get(plain_key)) == b"node1"
+            initial_slots = driver.slot_map
+            assert len(initial_slots) == 16384
+            assert initial_slots[plain_slot] == ("127.0.0.1", node1_port)
 
-    try:
-        assert await driver.get(plain_key) == b"node1"
-        initial_slots = driver.slot_map
-        assert len(initial_slots) == 16384
-        assert initial_slots[plain_slot] == ("127.0.0.1", node1_port)
+            assert await settle(mode, driver.get(moved_key)) == b"from-node2"
+            assert driver.slot_map[moved_slot] == ("127.0.0.1", node2_port)
 
-        assert await driver.get(moved_key) == b"from-node2"
-        assert driver.slot_map[moved_slot] == ("127.0.0.1", node2_port)
-
-        assert await driver.get(ask_key) == b"from-node3"
-        assert driver.slot_map[ask_slot] == ("127.0.0.1", node1_port)
-        assert ["ASKING"] in node3_commands
-    finally:
-        await driver.close()
-        for srv in servers:
-            srv.close()
-            await srv.wait_closed()
-
-
-@pytest.mark.parametrize("backend", ["redis", "valkey"])
-def test_sync_driver_slot_map_delegates_cluster_slots_and_moved(backend: str) -> None:
-    """SyncRedisDriver and SyncValkeyDriver expose live cluster slot_map updated on MOVED."""
-    plain_key = "plain:{1}"
-    moved_key = "order:{42}"
-    ask_key = "cart:{99}"
-    plain_slot = hash_slot(plain_key)
-    moved_slot = hash_slot(moved_key)
-    ask_slot = hash_slot(ask_key)
-
-    ready = threading.Event()
-    stop_event: asyncio.Event | None = None
-    loop_holder: list[asyncio.AbstractEventLoop] = []
-    ports_holder: list[tuple[int, int, int]] = []
-    node3_cmds_holder: list[list[list[str]]] = []
-
-    def run_servers() -> None:
-        async def main() -> None:
-            nonlocal stop_event
-            stop_event = asyncio.Event()
-            loop_holder.append(asyncio.get_running_loop())
-            servers, ports, node3_commands = await _start_mock_cluster_nodes(moved_key, ask_key)
-            ports_holder.append(ports)
-            node3_cmds_holder.append(node3_commands)
-            ready.set()
-            await stop_event.wait()
-            for srv in servers:
-                srv.close()
-                await srv.wait_closed()
-
-        asyncio.run(main())
-
-    thread = threading.Thread(target=run_servers, daemon=True)
-    thread.start()
-    assert ready.wait(timeout=5.0)
-    node1_port, node2_port, _node3_port = ports_holder[0]
-    node3_commands = node3_cmds_holder[0]
-
-    driver: SyncRedisDriver | SyncValkeyDriver
-    if backend == "redis":
-        driver = SyncRedisDriver(
-            RedisConfig(
-                url=f"redis://127.0.0.1:{node1_port}/0",
-                topology="cluster",
-                cluster_enabled=True,
-                cluster_nodes=(("127.0.0.1", node1_port),),
-                max_redirections=3,
-            )
-        )
-    else:
-        driver = SyncValkeyDriver(
-            ValkeyConfig(
-                url=f"valkey://127.0.0.1:{node1_port}/0",
-                topology="cluster",
-                cluster_enabled=True,
-                cluster_nodes=(("127.0.0.1", node1_port),),
-                max_redirections=3,
-            )
-        )
-
-    try:
-        assert driver.get(plain_key) == b"node1"
-        initial_slots = driver.slot_map
-        assert len(initial_slots) == 16384
-        assert initial_slots[plain_slot] == ("127.0.0.1", node1_port)
-
-        assert driver.get(moved_key) == b"from-node2"
-        assert driver.slot_map[moved_slot] == ("127.0.0.1", node2_port)
-
-        assert driver.get(ask_key) == b"from-node3"
-        assert driver.slot_map[ask_slot] == ("127.0.0.1", node1_port)
-        assert ["ASKING"] in node3_commands
-    finally:
-        driver.close()
-        if stop_event is not None and loop_holder:
-            loop_holder[0].call_soon_threadsafe(stop_event.set)
-        thread.join(timeout=5.0)
+            assert await settle(mode, driver.get(ask_key)) == b"from-node3"
+            assert driver.slot_map[ask_slot] == ("127.0.0.1", node1_port)
+            assert ["ASKING"] in node3_commands
+        finally:
+            await settle(mode, driver.close())

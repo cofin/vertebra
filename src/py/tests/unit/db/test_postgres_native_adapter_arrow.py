@@ -6,10 +6,12 @@ import contextlib
 import gc
 import os
 import uuid
+from typing import Any, Literal
 
 import pyarrow as pa
 import pytest
 
+from tests.unit.db._doubles import settle
 from tests.unit.db.postgres_ports import (
     FakeAsyncPostgresPool,
     FakePostgresCluster,
@@ -38,15 +40,28 @@ def _seed_metrics_table(cluster: FakePostgresCluster, rows: int = 10) -> None:
         )
 
 
-def test_sync_arrow_select_stream_and_load() -> None:
-    """Sync driver exposes inline/SHM ``ArrowCursor``, bounded portal streams, and Arrow COPY loads."""
+_POOL_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": FakeSyncPostgresPool,
+    "async": FakeAsyncPostgresPool,
+}
+_DRIVER_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": SyncPostgreSQLDriver,
+    "async": AsyncPostgreSQLDriver,
+}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_arrow_select_stream_and_load(mode: Literal["sync", "async"]) -> None:
+    """Sync and async drivers expose inline/SHM ArrowCursor, bounded portal streams, and Arrow COPY loads."""
     cluster = FakePostgresCluster()
     _seed_metrics_table(cluster, rows=10)
-    pool = FakeSyncPostgresPool(cluster, max_size=2)
-    drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
+    pool = _POOL_CLASSES[mode](cluster, max_size=2)
+    drv = _DRIVER_CLASSES[mode](PostgreSQLConfig(), pool=pool)
 
-    inline_cursor = drv.select_to_arrow(
-        "SELECT id, label FROM metrics WHERE id < $1 ORDER BY id", (3,), threshold_rows=256
+    inline_cursor = await settle(
+        mode,
+        drv.select_to_arrow("SELECT id, label FROM metrics WHERE id < $1 ORDER BY id", (3,), threshold_rows=256),
     )
     assert inline_cursor.used_shm is False
     assert inline_cursor.to_pylist() == [
@@ -55,65 +70,43 @@ def test_sync_arrow_select_stream_and_load() -> None:
         {"id": 2, "label": "metric-2"},
     ]
 
-    shm_cursor = drv.select_to_arrow("SELECT id, label FROM metrics ORDER BY id", threshold_rows=4)
+    shm_cursor = await settle(
+        mode,
+        drv.select_to_arrow("SELECT id, label FROM metrics ORDER BY id", threshold_rows=4),
+    )
     assert shm_cursor.used_shm is True
     assert len(shm_cursor) == 10
     assert shm_cursor.to_arrow_table().num_rows == 10
     assert shm_cursor.release() is True
 
-    streamed = drv.stream_arrow_batches("SELECT id, label FROM metrics ORDER BY id", batch_size=4)
-    first_chunk = next(streamed)
+    if mode == "sync":
+        streamed = drv.stream_arrow_batches("SELECT id, label FROM metrics ORDER BY id", batch_size=4)
+        first_chunk = next(streamed)
+        streamed.close()
+    else:
+        async with contextlib.aclosing(
+            drv.stream_arrow_batches("SELECT id, label FROM metrics ORDER BY id", batch_size=4)
+        ) as stream:
+            first_chunk = await anext(stream)
     assert isinstance(first_chunk, ArrowCursor)
     assert len(first_chunk) == 4
-    streamed.close()
     assert len(pool.active) == 0
 
-    incoming = pa.table({"id": [100, 101], "label": ["bulk-100", "bulk-101"]})
-    assert drv.load_from_arrow("metrics", incoming) == 2
-    assert drv.execute_tuples("SELECT COUNT(*) FROM metrics") == [(12,)]
+    incoming_table = pa.table({"id": [100, 101], "label": ["bulk-100", "bulk-101"]})
+    assert await settle(mode, drv.load_from_arrow("metrics", incoming_table)) == 2
+    assert await settle(mode, drv.execute_tuples("SELECT COUNT(*) FROM metrics")) == [(12,)]
 
-    with pytest.raises(ValueError):
-        drv.load_from_arrow("metrics; DROP TABLE metrics", incoming)
-
-    drv.close()
-
-
-@pytest.mark.anyio
-async def test_async_arrow_select_stream_and_load() -> None:
-    """Async driver streams Arrow IPC/SHM cursors, honors early stream exit, and COPY-ingests Tables."""
-    cluster = FakePostgresCluster()
-    _seed_metrics_table(cluster, rows=9)
-    pool = FakeAsyncPostgresPool(cluster, max_size=2)
-    drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
-
-    inline_cursor = await drv.select_to_arrow(
-        "SELECT id, label FROM metrics WHERE id < $1 ORDER BY id", (2,), threshold_rows=100
-    )
-    assert inline_cursor.used_shm is False
-    assert inline_cursor.to_pylist() == [{"id": 0, "label": "metric-0"}, {"id": 1, "label": "metric-1"}]
-
-    shm_cursor = await drv.select_to_arrow("SELECT id, label FROM metrics ORDER BY id", threshold_rows=5)
-    assert shm_cursor.used_shm is True
-    assert len(shm_cursor) == 9
-    assert shm_cursor.release() is True
-
-    batches: list[ArrowCursor] = []
-    async with contextlib.aclosing(
-        drv.stream_arrow_batches("SELECT id, label FROM metrics ORDER BY id", batch_size=4)
-    ) as stream:
-        async for chunk in stream:
-            batches.append(chunk)
-            break
-    assert len(batches) == 1
-    assert len(pool.active) == 0
-
-    incoming = ArrowCursor.from_rows([(200, "seq-200"), (201, "seq-201")], columns=["id", "label"])
-    assert await drv.load_from_arrow("metrics", incoming) == 2
-    assert await drv.execute_tuples("SELECT id, label FROM metrics WHERE id >= 200 ORDER BY id") == [
+    incoming_cursor = ArrowCursor.from_rows([(200, "seq-200"), (201, "seq-201")], columns=["id", "label"])
+    assert await settle(mode, drv.load_from_arrow("metrics", incoming_cursor)) == 2
+    assert await settle(mode, drv.execute_tuples("SELECT id, label FROM metrics WHERE id >= 200 ORDER BY id")) == [
         (200, "seq-200"),
         (201, "seq-201"),
     ]
-    await drv.close()
+
+    with pytest.raises(ValueError):
+        await settle(mode, drv.load_from_arrow("metrics; DROP TABLE metrics", incoming_table))
+
+    await settle(mode, drv.close())
 
 
 def _serialize_ipc_stream(batches: list[pa.RecordBatch], schema: pa.Schema) -> bytes:

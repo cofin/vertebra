@@ -10,10 +10,11 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 
+from tests.unit.db._doubles import settle
 from tests.unit.db.postgres_data_peers import (
     _bind_frame_stmt_params_and_formats,
     _parse_frame_stmt_and_sql,
@@ -452,14 +453,38 @@ class _FakeAsyncPostgresNotifySource:
         self.published.append((channel, payload))
 
 
-def test_sync_postgres_queue_store_lifecycle() -> None:
-    """Verify SyncPostgresQueueStore protocol conformance, queries, claims, fencing, and DLQ."""
-    drv = _FakeSyncPostgresDriver()
-    notify = _FakeSyncPostgresNotifySource()
-    store = SyncPostgresQueueStore(cast("Any", drv), notification_source=cast("Any", notify))
-    assert isinstance(store, SyncQueueStore)
+_QUEUE_DRIVER_FAKES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": _FakeSyncPostgresDriver,
+    "async": _FakeAsyncPostgresDriver,
+}
+_QUEUE_NOTIFY_FAKES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": _FakeSyncPostgresNotifySource,
+    "async": _FakeAsyncPostgresNotifySource,
+}
+_QUEUE_STORE_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": SyncPostgresQueueStore,
+    "async": AsyncPostgresQueueStore,
+}
+_QUEUE_STORE_PROTOCOLS: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": SyncQueueStore,
+    "async": AsyncQueueStore,
+}
+_QUEUE_RELEASE_PROTOCOLS: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": SyncQueueReleaseCapable,
+    "async": AsyncQueueReleaseCapable,
+}
 
-    store.ensure_schema()
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_postgres_queue_store_lifecycle(mode: Literal["sync", "async"]) -> None:
+    """Verify Sync/AsyncPostgresQueueStore protocol conformance, queries, claims, fencing, and DLQ."""
+    drv = _QUEUE_DRIVER_FAKES[mode]()
+    notify = _QUEUE_NOTIFY_FAKES[mode]()
+    store = _QUEUE_STORE_CLASSES[mode](cast("Any", drv), notification_source=cast("Any", notify))
+    assert isinstance(store, _QUEUE_STORE_PROTOCOLS[mode])
+
+    await settle(mode, store.ensure_schema())
     assert any("CREATE TABLE IF NOT EXISTS vertebra_queue_jobs" in call[0] for call in drv.executed)
 
     entry = QueueEntry(
@@ -469,7 +494,7 @@ def test_sync_postgres_queue_store_lifecycle() -> None:
         payload=b'{"a": 1}',
         headers={"x-trace": "trace-1"},
     )
-    assigned = store.enqueue(entry)
+    assigned = await settle(mode, store.enqueue(entry))
     assert assigned == "job-1"
     assert notify.published == [("vtb:queue:default", "wakeup:job-1")]
 
@@ -486,14 +511,14 @@ def test_sync_postgres_queue_store_lifecycle() -> None:
             "headers": '{"x-trace": "trace-1"}',
         }
     ]
-    claimed = store.claim(["default"], worker_id="worker-1", lease_seconds=30.0)
+    claimed = await settle(mode, store.claim(["default"], worker_id="worker-1", lease_seconds=30.0))
     assert len(claimed) == 1
     assert claimed[0].job_id == "job-1"
     assert claimed[0].headers == {"x-trace": "trace-1"}
     assert any("FOR UPDATE OF q SKIP LOCKED" in call[0] for call in drv.executed)
 
-    assert store.ack("job-1", attempt=1) is True
-    assert store.heartbeat(["job-1"], worker_id="worker-1", lease_seconds=15.0) == 1
+    assert await settle(mode, store.ack("job-1", attempt=1)) is True
+    assert await settle(mode, store.heartbeat(["job-1"], worker_id="worker-1", lease_seconds=15.0)) == 1
 
     drv.select_rows = [
         {
@@ -508,7 +533,7 @@ def test_sync_postgres_queue_store_lifecycle() -> None:
             "headers": "{}",
         }
     ]
-    assert store.nack("job-1", attempt=1, error="timeout", retry_delay_s=5.0) is True
+    assert await settle(mode, store.nack("job-1", attempt=1, error="timeout", retry_delay_s=5.0)) is True
 
     drv.select_rows = [
         {
@@ -523,60 +548,12 @@ def test_sync_postgres_queue_store_lifecycle() -> None:
             "headers": "{}",
         }
     ]
-    assert store.nack("job-1", attempt=3, error="fatal") is True
+    assert await settle(mode, store.nack("job-1", attempt=3, error="fatal")) is True
 
-    assert store.reserve_unique_key("key-1", ttl_seconds=60.0) is True
-    store.release_unique_key("key-1")
-    assert store.acquire_lease("lease-1", owner_id="worker-1", ttl_seconds=60.0) is True
-    store.release_lease("lease-1", owner_id="worker-1")
-
-
-@pytest.mark.anyio
-async def test_async_postgres_queue_store_lifecycle() -> None:
-    """Verify AsyncPostgresQueueStore protocol conformance, queries, claims, fencing, and DLQ."""
-    drv = _FakeAsyncPostgresDriver()
-    notify = _FakeAsyncPostgresNotifySource()
-    store = AsyncPostgresQueueStore(cast("Any", drv), notification_source=cast("Any", notify))
-    assert isinstance(store, AsyncQueueStore)
-
-    await store.ensure_schema()
-    assert any("CREATE TABLE IF NOT EXISTS vertebra_queue_jobs" in call[0] for call in drv.executed)
-
-    entry = QueueEntry(
-        job_id="job-async-1",
-        queue="high",
-        task_name="tasks.multiply",
-        payload=b'{"x": 2}',
-        headers={"tenant": "corp"},
-    )
-    assigned = await store.enqueue(entry)
-    assert assigned == "job-async-1"
-    assert notify.published == [("vtb:queue:high", "wakeup:job-async-1")]
-
-    drv.select_rows = [
-        {
-            "job_id": "job-async-1",
-            "queue": "high",
-            "task_name": "tasks.multiply",
-            "payload": b'{"x": 2}',
-            "attempt": 1,
-            "max_attempts": 3,
-            "lease_until_ms": 2000,
-            "scheduled_at_ms": None,
-            "headers": '{"tenant": "corp"}',
-        }
-    ]
-    claimed = await store.claim(["high"], worker_id="worker-async", lease_seconds=10.0)
-    assert len(claimed) == 1
-    assert claimed[0].job_id == "job-async-1"
-    assert any("FOR UPDATE OF q SKIP LOCKED" in call[0] for call in drv.executed)
-
-    assert await store.ack("job-async-1", attempt=1) is True
-    assert await store.heartbeat(["job-async-1"], worker_id="worker-async", lease_seconds=10.0) == 1
-    assert await store.reserve_unique_key("key-async", ttl_seconds=30.0) is True
-    await store.release_unique_key("key-async")
-    assert await store.acquire_lease("lease-async", owner_id="w1", ttl_seconds=30.0) is True
-    await store.release_lease("lease-async", owner_id="w1")
+    assert await settle(mode, store.reserve_unique_key("key-1", ttl_seconds=60.0)) is True
+    await settle(mode, store.release_unique_key("key-1"))
+    assert await settle(mode, store.acquire_lease("lease-1", owner_id="worker-1", ttl_seconds=60.0)) is True
+    await settle(mode, store.release_lease("lease-1", owner_id="worker-1"))
 
 
 @pytest.mark.anyio
@@ -918,21 +895,46 @@ def _make_sync_client(port: int) -> SyncPostgresClient:
     )
 
 
-def test_sync_cursor_lifecycle_and_constructor_guard() -> None:
-    """Verify cursor creation does no I/O, constructor is hidden, and closed/state errors match PEP 249."""
-    with pytest.raises(TypeError):
-        SyncPostgresCursor()
+def _make_async_client(port: int) -> AsyncPostgresClient:
+    """Create a loopback AsyncPostgresClient for tests."""
+    return AsyncPostgresClient(
+        user="postgres",
+        database="app",
+        host="127.0.0.1",
+        port=port,
+        sslmode="disable",
+    )
 
-    client = _make_sync_client(1)
+
+_CLIENT_FACTORIES: dict[Literal["sync", "async"], Callable[[int], Any]] = {
+    "sync": _make_sync_client,
+    "async": _make_async_client,
+}
+_CURSOR_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": SyncPostgresCursor,
+    "async": AsyncPostgresCursor,
+}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_cursor_lifecycle_and_constructor_guard(mode: Literal["sync", "async"]) -> None:
+    """Verify cursor creation does no I/O, constructor is hidden, and closed/state errors match PEP 249."""
+    cursor_cls = _CURSOR_CLASSES[mode]
+    with pytest.raises(TypeError):
+        cursor_cls()
+
+    client = _CLIENT_FACTORIES[mode](1)
     cur = client.cursor()
+    assert isinstance(cur, cursor_cls)
     assert cur.description is None
     assert cur.rowcount == -1
     assert cur.lastrowid is None
     assert cur.arraysize == 1
 
-    assert cur.fetchone() is None
-    assert cur.fetchmany() == []
-    assert cur.fetchall() == []
+    assert await settle(mode, cur.fetchone()) is None
+    assert await settle(mode, cur.fetchmany()) == []
+    assert await settle(mode, cur.fetchall()) == []
     with pytest.raises(ProgrammingError):
         cur.arraysize = 0
     with pytest.raises(ProgrammingError):
@@ -942,22 +944,24 @@ def test_sync_cursor_lifecycle_and_constructor_guard() -> None:
     cur.arraysize = 4
     assert cur.arraysize == 4
 
-    cur.close()
-    cur.close()
+    await settle(mode, cur.close())
+    await settle(mode, cur.close())
 
     with pytest.raises(InterfaceError):
         cur.execute("SELECT 1")
     with pytest.raises(InterfaceError):
         cur.executemany("INSERT INTO t VALUES (%s)", [(1,)])
     with pytest.raises(InterfaceError):
-        cur.fetchone()
+        await settle(mode, cur.fetchone())
     with pytest.raises(InterfaceError):
-        cur.fetchmany()
+        await settle(mode, cur.fetchmany())
     with pytest.raises(InterfaceError):
-        cur.fetchall()
+        await settle(mode, cur.fetchall())
 
 
-def test_sync_cursor_select_and_fetch_modes() -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_cursor_select_and_fetch_modes(mode: Literal["sync", "async"]) -> None:
     """Verify SELECT tuples, 7-item description, fetchone/fetchmany/fetchall, and row replacement."""
 
     def _serve(conn: socket.socket) -> None:
@@ -993,11 +997,11 @@ def test_sync_cursor_select_and_fetch_modes() -> None:
         _read_until_sync_or_query(conn)
 
     port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_sync_client(port)
-    client.connect()
+    client = _CLIENT_FACTORIES[mode](port)
+    await settle(mode, client.connect())
     try:
         cur = client.cursor()
-        returned = cur.execute("SELECT 1 AS a, 'x' AS b")
+        returned = await settle(mode, cur.execute("SELECT 1 AS a, 'x' AS b"))
         assert returned is cur
         assert cur.description == (
             ("a", 23, None, None, None, None, None),
@@ -1005,28 +1009,31 @@ def test_sync_cursor_select_and_fetch_modes() -> None:
         )
         assert cur.rowcount == 1
         assert cur.lastrowid is None
-        assert cur.fetchall() == [(1, "x")]
-        assert cur.fetchall() == []
-        assert cur.fetchone() is None
+        assert await settle(mode, cur.fetchall()) == [(1, "x")]
+        assert await settle(mode, cur.fetchall()) == []
+        assert await settle(mode, cur.fetchone()) is None
 
-        cur.execute("SELECT n FROM seq")
+        await settle(mode, cur.execute("SELECT n FROM seq"))
         assert cur.rowcount == 5
-        assert cur.fetchone() == (1,)
+        assert await settle(mode, cur.fetchone()) == (1,)
         cur.arraysize = 2
-        assert cur.fetchmany(0) == []
+        assert await settle(mode, cur.fetchmany(0)) == []
         with pytest.raises(ProgrammingError):
-            cur.fetchmany(-1)
-        assert cur.fetchmany() == [(2,), (3,)]
+            await settle(mode, cur.fetchmany(-1))
+        assert await settle(mode, cur.fetchmany()) == [(2,), (3,)]
+        assert await settle(mode, cur.fetchall()) == [(4,), (5,)]
 
-        cur.execute("SELECT 99 AS z")
+        await settle(mode, cur.execute("SELECT 99 AS z"))
         assert cur.rowcount == 1
-        assert cur.fetchall() == [(99,)]
+        assert await settle(mode, cur.fetchall()) == [(99,)]
     finally:
-        client.close()
+        await settle(mode, client.close())
         thread.join(timeout=5.0)
     assert not errors
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "cols", "rows", "tag", "expected_rowcount", "expect_desc", "expected_rows"),
     [
@@ -1044,7 +1051,8 @@ def test_sync_cursor_select_and_fetch_modes() -> None:
         ("SELECT 1 WHERE false", (("col", 23, 0),), [], b"SELECT 0", 0, True, []),
     ],
 )
-def test_sync_cursor_command_dml_returning_and_empty_set(
+async def test_cursor_command_dml_returning_and_empty_set(
+    mode: Literal["sync", "async"],
     sql: str,
     cols: tuple[tuple[str, int, int], ...],
     rows: list[tuple[bytes | None, ...]],
@@ -1064,20 +1072,21 @@ def test_sync_cursor_command_dml_returning_and_empty_set(
         _read_until_sync_or_query(conn)
 
     port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_sync_client(port)
-    client.connect()
+    client = _CLIENT_FACTORIES[mode](port)
+    await settle(mode, client.connect())
     try:
         cur = client.cursor()
-        cur.execute(sql)
+        await settle(mode, cur.execute(sql))
         assert cur.rowcount == expected_rowcount
         if expect_desc:
             assert cur.description is not None
-            assert cur.fetchall() == expected_rows
+            assert await settle(mode, cur.fetchall()) == expected_rows
         else:
             assert cur.description is None
-            assert cur.fetchall() == []
+            assert await settle(mode, cur.fetchall()) == []
+            assert cur.rowcount == expected_rowcount
     finally:
-        client.close()
+        await settle(mode, client.close())
         thread.join(timeout=5.0)
     assert not errors
 
@@ -1142,8 +1151,10 @@ def test_sync_cursor_named_format_and_normalized_parameters() -> None:
     assert seen_params[2] == [b"\\x616263"]
 
 
-def test_sync_cursor_executemany_counts_and_empty() -> None:
-    """Verify executemany sums row counts across parameter sets and sends nothing on empty input."""
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_cursor_executemany_counts_and_empty(mode: Literal["sync", "async"]) -> None:
+    """Verify executemany sums row counts across parameter sets, handles empty input, and rejects bad params."""
     exec_count = 0
 
     def _serve(conn: socket.socket) -> None:
@@ -1156,32 +1167,51 @@ def test_sync_cursor_executemany_counts_and_empty() -> None:
             if any(tag == b"X" for tag, _ in frames):
                 break
             has_parse = any(tag == b"P" for tag, _ in frames)
+            has_describe = any(tag == b"D" for tag, _ in frames)
             exec_count += 1
             assert _extract_sql_from_frames(frames, prepared) == "INSERT INTO t VALUES ($1)"
-            conn.sendall(_extended_ok((23,), (), [], b"INSERT 0 1", has_parse=has_parse))
+            conn.sendall(
+                _extended_ok(
+                    (23,),
+                    (),
+                    [],
+                    b"INSERT 0 1",
+                    has_parse=has_parse,
+                    has_describe=has_describe,
+                )
+            )
 
     port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_sync_client(port)
-    client.connect()
+    client = _CLIENT_FACTORIES[mode](port)
+    await settle(mode, client.connect())
     try:
         cur = client.cursor()
-        ret = cur.executemany("INSERT INTO t VALUES (%s)", [(1,), (2,), (3,)])
+        if mode == "async":
+            with pytest.raises(InterfaceError):
+                cur.execute("SELECT 1", timeout=cast("Any", "bad"))
+            with pytest.raises(InterfaceError):
+                cur.executemany("INSERT INTO t VALUES (%s)", cast("Any", 123))
+
+        ret = await settle(mode, cur.executemany("INSERT INTO t VALUES (%s)", [(1,), (2,), (3,)]))
         assert ret is cur
         assert cur.rowcount == 3
         assert cur.description is None
-        assert cur.fetchall() == []
+        assert await settle(mode, cur.fetchall()) == []
 
-        cur.executemany("INSERT INTO t VALUES (%s)", [])
+        ret_empty = await settle(mode, cur.executemany("INSERT INTO t VALUES (%s)", []))
+        assert ret_empty is cur
         assert cur.rowcount == 0
         assert cur.description is None
     finally:
-        client.close()
+        await settle(mode, client.close())
         thread.join(timeout=5.0)
     assert not errors
     assert exec_count == 3
 
 
-def test_sync_cursor_server_errors_and_result_clearing() -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_cursor_server_errors_and_result_clearing(mode: Literal["sync", "async"]) -> None:
     """Verify IntegrityError(23505) and ProgrammingError(42601) match dbapi classes and clear state."""
 
     def _serve(conn: socket.socket) -> None:
@@ -1203,31 +1233,31 @@ def test_sync_cursor_server_errors_and_result_clearing() -> None:
         _read_until_sync_or_query(conn)
 
     port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_sync_client(port)
-    client.connect()
+    client = _CLIENT_FACTORIES[mode](port)
+    await settle(mode, client.connect())
     try:
         cur = client.cursor()
-        cur.execute("SELECT 1 AS a")
+        await settle(mode, cur.execute("SELECT 1 AS a"))
         assert cur.description is not None
 
         with pytest.raises(IntegrityError) as exc_info:
-            cur.execute("INSERT INTO t VALUES (1)")
+            await settle(mode, cur.execute("INSERT INTO t VALUES (1)"))
         assert exc_info.value.sqlstate == "23505"
         assert dbapi.IntegrityError is IntegrityError
         assert type(exc_info.value) is dbapi.IntegrityError
         assert cur.description is None
         assert cur.rowcount == -1
-        assert cur.fetchone() is None
+        assert await settle(mode, cur.fetchone()) is None
 
-        cur.execute("SELECT 2 AS a")
+        await settle(mode, cur.execute("SELECT 2 AS a"))
         assert cur.description is not None
         with pytest.raises(ProgrammingError):
-            cur.execute("SELEC 1")
+            await settle(mode, cur.execute("SELEC 1"))
         assert cur.description is None
         assert cur.rowcount == -1
-        assert cur.fetchone() is None
+        assert await settle(mode, cur.fetchone()) is None
     finally:
-        client.close()
+        await settle(mode, client.close())
         thread.join(timeout=5.0)
     assert not errors
 
@@ -1269,7 +1299,9 @@ def test_sync_cursor_timeout_matches_client_query() -> None:
     assert issubclass(cursor_exc_type, OperationalError)
 
 
-def test_sync_cursor_lazy_begin_and_default_cursor() -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_cursor_lazy_begin_and_default_cursor(mode: Literal["sync", "async"]) -> None:
     """Verify lazy_begin opens transactions on demand, reopens after commit, clears on failed begin, and default opens none."""
     seen_commands: list[str] = []
 
@@ -1392,43 +1424,44 @@ def test_sync_cursor_lazy_begin_and_default_cursor() -> None:
                 )
 
     port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_sync_client(port)
-    client.connect()
+    client = _CLIENT_FACTORIES[mode](port)
+    await settle(mode, client.connect())
     try:
         default_cur = client.cursor()
-        default_cur.execute("INSERT INTO t VALUES (1)")
+        await settle(mode, default_cur.execute("INSERT INTO t VALUES (1)"))
         assert seen_commands == ["INSERT INTO t VALUES (1)"]
 
         lazy_cur = client.cursor(lazy_begin=True)
-        lazy_cur.execute("INSERT INTO t VALUES (2)")
-        lazy_cur.execute("SELECT COUNT(*) FROM t")
-        assert lazy_cur.fetchall() == [(2,)]
-        client.rollback()
+        await settle(mode, lazy_cur.execute("INSERT INTO t VALUES (2)"))
+        await settle(mode, lazy_cur.execute("SELECT COUNT(*) FROM t"))
+        assert await settle(mode, lazy_cur.fetchall()) == [(2,)]
+        await settle(mode, client.rollback())
 
-        default_cur.execute("SELECT COUNT(*) FROM t")
-        assert default_cur.fetchall() == [(1,)]
+        await settle(mode, default_cur.execute("SELECT COUNT(*) FROM t"))
+        assert await settle(mode, default_cur.fetchall()) == [(1,)]
 
-        lazy_cur.execute("INSERT INTO t VALUES (3)")
-        client.commit()
+        await settle(mode, lazy_cur.execute("INSERT INTO t VALUES (3)"))
+        await settle(mode, client.commit())
 
-        lazy_cur.execute("INSERT INTO t VALUES (4)")
-        client.commit()
+        await settle(mode, lazy_cur.executemany("INSERT INTO t VALUES (%s)", [(4,), (5,)]))
+        assert lazy_cur.rowcount == 2
+        await settle(mode, client.commit())
 
-        default_cur.execute("SELECT COUNT(*) FROM t")
-        assert default_cur.fetchall() == [(3,)]
+        await settle(mode, default_cur.execute("SELECT COUNT(*) FROM t"))
+        assert await settle(mode, default_cur.fetchall()) == [(4,)]
 
-        lazy_cur.execute("SELECT COUNT(*) FROM t")
+        await settle(mode, lazy_cur.execute("SELECT COUNT(*) FROM t"))
         assert lazy_cur.description is not None
-        client.rollback()
+        await settle(mode, client.rollback())
 
-        default_cur.execute("SELECT arm_fail_begin")
-        assert default_cur.fetchall() == [(1,)]
+        await settle(mode, default_cur.execute("SELECT arm_fail_begin"))
+        assert await settle(mode, default_cur.fetchall()) == [(1,)]
         with pytest.raises(OperationalError):
-            lazy_cur.execute("INSERT INTO t VALUES (5)")
+            await settle(mode, lazy_cur.execute("INSERT INTO t VALUES (6)"))
         assert lazy_cur.description is None
         assert lazy_cur.rowcount == -1
     finally:
-        client.close()
+        await settle(mode, client.close())
         thread.join(timeout=5.0)
 
     assert not errors
@@ -1436,15 +1469,17 @@ def test_sync_cursor_lazy_begin_and_default_cursor() -> None:
     assert begin_count == 5
 
 
-def test_sync_cursor_client_lease_attach_release_close_and_drop() -> None:
-    """Verify attach_lease, release_lease, close, and GC drop release semantics on SyncPostgresClient."""
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_cursor_client_lease_attach_release_close_and_drop(mode: Literal["sync", "async"]) -> None:
+    """Verify attach_lease, release_lease, close, and GC drop release semantics on sync and async clients."""
     calls_a = 0
 
     def _release_a() -> None:
         nonlocal calls_a
         calls_a += 1
 
-    client1 = _make_sync_client(1)
+    client1 = _CLIENT_FACTORIES[mode](1)
     client1.attach_lease(_release_a)
     client1.release_lease()
     client1.release_lease()
@@ -1456,7 +1491,7 @@ def test_sync_cursor_client_lease_attach_release_close_and_drop() -> None:
         nonlocal calls_b
         calls_b += 1
 
-    client2 = _make_sync_client(1)
+    client2 = _CLIENT_FACTORIES[mode](1)
     client2.attach_lease(_release_b)
     del client2
     gc.collect()
@@ -1473,263 +1508,14 @@ def test_sync_cursor_client_lease_attach_release_close_and_drop() -> None:
         nonlocal calls_d
         calls_d += 1
 
-    client3 = _make_sync_client(1)
+    client3 = _CLIENT_FACTORIES[mode](1)
     client3.attach_lease(_release_c)
     client3.attach_lease(_release_d)
     assert calls_c == 1
     assert calls_d == 0
-    client3.close()
-    client3.close()
+    await settle(mode, client3.close())
+    await settle(mode, client3.close())
     assert calls_d == 1
-
-
-def _make_async_client(port: int) -> AsyncPostgresClient:
-    """Create a loopback AsyncPostgresClient for tests."""
-    return AsyncPostgresClient(
-        user="postgres",
-        database="app",
-        host="127.0.0.1",
-        port=port,
-        sslmode="disable",
-    )
-
-
-@pytest.mark.anyio
-async def test_async_cursor_lifecycle_and_constructor_guard() -> None:
-    """Verify async cursor creation is plain with no I/O, constructor is hidden, and closed/state errors match PEP 249."""
-    with pytest.raises(TypeError):
-        AsyncPostgresCursor()
-
-    client = _make_async_client(1)
-    cur = client.cursor()
-    assert isinstance(cur, AsyncPostgresCursor)
-    assert cur.description is None
-    assert cur.rowcount == -1
-    assert cur.lastrowid is None
-    assert cur.arraysize == 1
-
-    assert await cur.fetchone() is None
-    assert await cur.fetchmany() == []
-    assert await cur.fetchall() == []
-    with pytest.raises(ProgrammingError):
-        cur.arraysize = 0
-    with pytest.raises(ProgrammingError):
-        cur.arraysize = -5
-    assert cur.arraysize == 1
-
-    cur.arraysize = 4
-    assert cur.arraysize == 4
-
-    await cur.close()
-    await cur.close()
-
-    with pytest.raises(InterfaceError):
-        cur.execute("SELECT 1")
-    with pytest.raises(InterfaceError):
-        cur.executemany("INSERT INTO t VALUES (%s)", [(1,)])
-    with pytest.raises(InterfaceError):
-        await cur.fetchone()
-    with pytest.raises(InterfaceError):
-        await cur.fetchmany()
-    with pytest.raises(InterfaceError):
-        await cur.fetchall()
-
-
-@pytest.mark.anyio
-async def test_async_cursor_select_attributes_and_fetch_modes() -> None:
-    """Verify SELECT tuples, plain attributes without await, and fetchone/fetchmany/fetchall modes."""
-
-    def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
-
-        f1 = _read_until_sync_or_query(conn)
-        assert _extract_sql_from_frames(f1) == "SELECT 1"
-        conn.sendall(_extended_ok((), (("col", 23, 0),), [(b"1",)], b"SELECT 1"))
-
-        f2 = _read_until_sync_or_query(conn)
-        assert _extract_sql_from_frames(f2) == "SELECT n FROM seq"
-        conn.sendall(
-            _extended_ok(
-                (),
-                (("n", 23, 0),),
-                [(b"1",), (b"2",), (b"3",), (b"4",), (b"5",)],
-                b"SELECT 5",
-            )
-        )
-
-        _read_until_sync_or_query(conn)
-
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_async_client(port)
-    await client.connect()
-    try:
-        cur = client.cursor()
-        returned = await cur.execute("SELECT 1")
-        assert returned is cur
-        assert cur.description == (("col", 23, None, None, None, None, None),)
-        assert cur.rowcount == 1
-        assert cur.lastrowid is None
-        assert await cur.fetchall() == [(1,)]
-        assert await cur.fetchall() == []
-        assert await cur.fetchone() is None
-
-        await cur.execute("SELECT n FROM seq")
-        assert cur.rowcount == 5
-        assert await cur.fetchone() == (1,)
-        cur.arraysize = 2
-        assert await cur.fetchmany(0) == []
-        with pytest.raises(ProgrammingError):
-            await cur.fetchmany(-1)
-        assert await cur.fetchmany() == [(2,), (3,)]
-        assert await cur.fetchall() == [(4,), (5,)]
-    finally:
-        await client.close()
-        thread.join(timeout=5.0)
-    assert not errors
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("sql", "cols", "rows", "tag", "expected_rowcount", "expect_desc", "expected_rows"),
-    [
-        ("CREATE TEMP TABLE t (id int)", (), [], b"CREATE TABLE", -1, False, None),
-        ("INSERT INTO t VALUES (1), (2), (3)", (), [], b"INSERT 0 3", 3, False, None),
-        (
-            "INSERT INTO t VALUES (10), (20) RETURNING id",
-            (("id", 23, 0),),
-            [(b"10",), (b"20",)],
-            b"INSERT 0 2",
-            2,
-            True,
-            [(10,), (20,)],
-        ),
-        ("SELECT 1 WHERE false", (("col", 23, 0),), [], b"SELECT 0", 0, True, []),
-    ],
-)
-async def test_async_cursor_command_ddl_and_empty_set(
-    sql: str,
-    cols: tuple[tuple[str, int, int], ...],
-    rows: list[tuple[bytes | None, ...]],
-    tag: bytes,
-    expected_rowcount: int,
-    expect_desc: bool,
-    expected_rows: list[tuple[Any, ...]] | None,
-) -> None:
-    """Verify DDL, DML, DML RETURNING, and empty SELECT metadata on AsyncPostgresCursor."""
-
-    def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
-        _read_until_sync_or_query(conn)
-        conn.sendall(_extended_ok((), cols, rows, tag))
-        _read_until_sync_or_query(conn)
-
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_async_client(port)
-    await client.connect()
-    try:
-        cur = client.cursor()
-        await cur.execute(sql)
-        assert cur.rowcount == expected_rowcount
-        if expect_desc:
-            assert cur.description is not None
-            assert await cur.fetchall() == expected_rows
-        else:
-            assert cur.description is None
-            assert await cur.fetchall() == []
-            assert cur.rowcount == expected_rowcount
-    finally:
-        await client.close()
-        thread.join(timeout=5.0)
-    assert not errors
-
-
-@pytest.mark.anyio
-async def test_async_cursor_executemany_and_call_time_param_errors() -> None:
-    """Verify executemany rowcount summation, empty batch handling, and call-time InterfaceError on bad params."""
-    seen_binds: list[list[bytes | None]] = []
-
-    def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
-        for _ in range(3):
-            frames = _read_until_sync_or_query(conn)
-            has_parse = any(tag == b"P" for tag, _ in frames)
-            has_describe = any(tag == b"D" for tag, _ in frames)
-            seen_binds.append(_extract_bind_params_from_frames(frames))
-            conn.sendall(
-                _extended_ok(
-                    (23,),
-                    (),
-                    [],
-                    b"INSERT 0 1",
-                    has_parse=has_parse,
-                    has_describe=has_describe,
-                )
-            )
-        _read_until_sync_or_query(conn)
-
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_async_client(port)
-    await client.connect()
-    try:
-        cur = client.cursor()
-        with pytest.raises(InterfaceError):
-            cur.execute("SELECT 1", timeout=cast("Any", "bad"))
-        with pytest.raises(InterfaceError):
-            cur.executemany("INSERT INTO t VALUES (%s)", cast("Any", 123))
-
-        returned = await cur.executemany("INSERT INTO t VALUES (%s)", [(1,), (2,), (3,)])
-        assert returned is cur
-        assert cur.rowcount == 3
-        assert cur.description is None
-
-        returned_empty = await cur.executemany("INSERT INTO t VALUES (%s)", [])
-        assert returned_empty is cur
-        assert cur.rowcount == 0
-        assert cur.description is None
-    finally:
-        await client.close()
-        thread.join(timeout=5.0)
-    assert not errors
-    assert len(seen_binds) == 3
-
-
-@pytest.mark.anyio
-async def test_async_cursor_error_class_integrity_and_clearing() -> None:
-    """Verify duplicate key SQLSTATE 23505 raises IntegrityError and clears prior cursor result."""
-
-    def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
-
-        _read_until_sync_or_query(conn)
-        conn.sendall(_extended_ok((), (("id", 23, 0),), [(b"1",)], b"SELECT 1"))
-
-        _read_until_sync_or_query(conn)
-        conn.sendall(_error_response("23505", "duplicate key value violates unique constraint") + _frame(b"Z", b"I"))
-
-        _read_until_sync_or_query(conn)
-
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_async_client(port)
-    await client.connect()
-    try:
-        cur = client.cursor()
-        await cur.execute("SELECT 1 AS id")
-        assert cur.description is not None
-        assert cur.rowcount == 1
-
-        with pytest.raises(IntegrityError) as exc_info:
-            await cur.execute("INSERT INTO t VALUES (1)")
-        assert getattr(exc_info.value, "sqlstate", None) == "23505"
-        assert cur.description is None
-        assert cur.rowcount == -1
-    finally:
-        await client.close()
-        thread.join(timeout=5.0)
-    assert not errors
 
 
 @pytest.mark.anyio
@@ -1856,223 +1642,6 @@ async def test_async_cursor_cancellation_cancels_server_and_recovers() -> None:
     assert cancel_payload == [struct.pack("!iiii", 16, 80877102, 101, 202)]
 
 
-@pytest.mark.anyio
-async def test_async_cursor_lazy_begin_and_default_cursor() -> None:
-    """Verify lazy_begin opens transactions on demand, reopens after commit, clears on failed begin, and default opens none."""
-    seen_commands: list[str] = []
-
-    def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
-        tx_status = b"I"
-        inserted_rows: list[int] = []
-        committed_rows: list[int] = []
-        fail_next_begin = False
-        prepared: dict[bytes, str] = {}
-
-        while True:
-            frames = _read_until_sync_or_query(conn)
-            if any(tag == b"X" for tag, _ in frames):
-                break
-            is_simple = any(tag == b"Q" for tag, _ in frames)
-            has_parse = any(tag == b"P" for tag, _ in frames)
-            has_describe = any(tag == b"D" for tag, _ in frames)
-            sql = _extract_sql_from_frames(frames, prepared)
-            seen_commands.append(sql)
-
-            if sql.upper() == "BEGIN":
-                if fail_next_begin:
-                    fail_next_begin = False
-                    conn.sendall(_error_response("40001", "begin failed") + _frame(b"Z", b"I"))
-                else:
-                    tx_status = b"T"
-                    conn.sendall(
-                        _extended_ok(
-                            (),
-                            (),
-                            [],
-                            b"BEGIN",
-                            tx_status,
-                            is_simple=is_simple,
-                            has_parse=has_parse,
-                            has_describe=has_describe,
-                        )
-                    )
-            elif sql.upper() == "ROLLBACK":
-                inserted_rows.clear()
-                tx_status = b"I"
-                conn.sendall(
-                    _extended_ok(
-                        (),
-                        (),
-                        [],
-                        b"ROLLBACK",
-                        tx_status,
-                        is_simple=is_simple,
-                        has_parse=has_parse,
-                        has_describe=has_describe,
-                    )
-                )
-            elif sql.upper() == "COMMIT":
-                committed_rows.extend(inserted_rows)
-                inserted_rows.clear()
-                tx_status = b"I"
-                conn.sendall(
-                    _extended_ok(
-                        (),
-                        (),
-                        [],
-                        b"COMMIT",
-                        tx_status,
-                        is_simple=is_simple,
-                        has_parse=has_parse,
-                        has_describe=has_describe,
-                    )
-                )
-            elif sql == "SELECT arm_fail_begin":
-                fail_next_begin = True
-                conn.sendall(
-                    _extended_ok(
-                        (),
-                        (("ok", 23, 0),),
-                        [(b"1",)],
-                        b"SELECT 1",
-                        tx_status,
-                        has_parse=has_parse,
-                        has_describe=has_describe,
-                    )
-                )
-            elif sql == "SELECT COUNT(*) FROM t":
-                total = len(committed_rows) + len(inserted_rows)
-                if has_parse:
-                    c_cols = (("c", 23, 0),)
-                    c_rows = [(str(total).encode(),)]
-                else:
-                    c_cols = (("c", 23, 1),)
-                    c_rows = [(struct.pack("!i", total),)]
-                conn.sendall(
-                    _extended_ok(
-                        (),
-                        c_cols,
-                        c_rows,
-                        b"SELECT 1",
-                        tx_status,
-                        has_parse=has_parse,
-                        has_describe=has_describe,
-                    )
-                )
-            else:
-                inserted_rows.append(1)
-                if tx_status == b"I":
-                    committed_rows.extend(inserted_rows)
-                    inserted_rows.clear()
-                param_oids = (23,) if "$1" in sql else ()
-                conn.sendall(
-                    _extended_ok(
-                        param_oids,
-                        (),
-                        [],
-                        b"INSERT 0 1",
-                        tx_status,
-                        has_parse=has_parse,
-                        has_describe=has_describe,
-                    )
-                )
-
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_async_client(port)
-    await client.connect()
-    try:
-        default_cur = client.cursor()
-        await default_cur.execute("INSERT INTO t VALUES (1)")
-        assert seen_commands == ["INSERT INTO t VALUES (1)"]
-
-        lazy_cur = client.cursor(lazy_begin=True)
-        await lazy_cur.execute("INSERT INTO t VALUES (2)")
-        await lazy_cur.execute("SELECT COUNT(*) FROM t")
-        assert await lazy_cur.fetchall() == [(2,)]
-        await client.rollback()
-
-        await default_cur.execute("SELECT COUNT(*) FROM t")
-        assert await default_cur.fetchall() == [(1,)]
-
-        await lazy_cur.execute("INSERT INTO t VALUES (3)")
-        await client.commit()
-
-        await lazy_cur.executemany("INSERT INTO t VALUES (%s)", [(4,), (5,)])
-        assert lazy_cur.rowcount == 2
-        await client.commit()
-
-        await default_cur.execute("SELECT COUNT(*) FROM t")
-        assert await default_cur.fetchall() == [(4,)]
-
-        await lazy_cur.execute("SELECT COUNT(*) FROM t")
-        assert lazy_cur.description is not None
-        await client.rollback()
-
-        await default_cur.execute("SELECT arm_fail_begin")
-        assert await default_cur.fetchall() == [(1,)]
-        with pytest.raises(OperationalError):
-            await lazy_cur.execute("INSERT INTO t VALUES (6)")
-        assert lazy_cur.description is None
-        assert lazy_cur.rowcount == -1
-    finally:
-        await client.close()
-        thread.join(timeout=5.0)
-
-    assert not errors
-    begin_count = sum(1 for cmd in seen_commands if cmd.upper() == "BEGIN")
-    assert begin_count == 5
-
-
-@pytest.mark.anyio
-async def test_async_cursor_client_lease_attach_release_close_and_drop() -> None:
-    """Verify attach_lease, release_lease, close, and GC drop release semantics on AsyncPostgresClient."""
-    calls_a = 0
-
-    def _release_a() -> None:
-        nonlocal calls_a
-        calls_a += 1
-
-    client1 = _make_async_client(1)
-    client1.attach_lease(_release_a)
-    client1.release_lease()
-    client1.release_lease()
-    assert calls_a == 1
-
-    calls_b = 0
-
-    def _release_b() -> None:
-        nonlocal calls_b
-        calls_b += 1
-
-    client2 = _make_async_client(1)
-    client2.attach_lease(_release_b)
-    del client2
-    gc.collect()
-    assert calls_b == 1
-
-    calls_c = 0
-    calls_d = 0
-
-    def _release_c() -> None:
-        nonlocal calls_c
-        calls_c += 1
-
-    def _release_d() -> None:
-        nonlocal calls_d
-        calls_d += 1
-
-    client3 = _make_async_client(1)
-    client3.attach_lease(_release_c)
-    client3.attach_lease(_release_d)
-    assert calls_c == 1
-    assert calls_d == 0
-    await client3.close()
-    await client3.close()
-    assert calls_d == 1
-
-
 def _reply_per_frame_extended(
     frames: Sequence[tuple[bytes, bytes]],
     param_oids: Sequence[int],
@@ -2130,7 +1699,9 @@ def _resolve_batch_sql(frames: Sequence[tuple[bytes, bytes]], prepared: dict[str
     return ""
 
 
-def test_sync_single_call_select_equality_dicts_and_null() -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_single_call_select_equality_dicts_and_null(mode: Literal["sync", "async"]) -> None:
     """Verify fetch_rows matches cursor output on cold and cached runs, fetch_dicts builds dicts, and fetch_value returns NULL as None."""
 
     def _serve(conn: socket.socket) -> None:
@@ -2176,32 +1747,34 @@ def test_sync_single_call_select_equality_dicts_and_null() -> None:
                 raise AssertionError(f"unexpected SQL: {sql!r}")
 
     port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_sync_client(port)
-    client.connect()
+    client = _CLIENT_FACTORIES[mode](port)
+    await settle(mode, client.connect())
     try:
         sql = "SELECT 1 AS a, 'x' AS b"
         cur = client.cursor()
-        cur.execute(sql)
-        cur_rows = cur.fetchall()
+        await settle(mode, cur.execute(sql))
+        cur_rows = await settle(mode, cur.fetchall())
         assert cur.description is not None
         cur_names = tuple(col[0] for col in cur.description)
-        cur.close()
+        await settle(mode, cur.close())
 
-        rows, names = client.fetch_rows(sql)
+        rows, names = await settle(mode, client.fetch_rows(sql))
         assert rows == cur_rows
         assert names == cur_names
 
-        assert client.fetch_dicts(sql) == [{"a": 1, "b": "x"}]
-        assert client.fetch_dicts("SELECT 1 AS dup, 2 AS dup") == [{"dup": 2}]
-        assert client.fetch_value("SELECT NULL") is None
+        assert await settle(mode, client.fetch_dicts(sql)) == [{"a": 1, "b": "x"}]
+        assert await settle(mode, client.fetch_dicts("SELECT 1 AS dup, 2 AS dup")) == [{"dup": 2}]
+        assert await settle(mode, client.fetch_value("SELECT NULL")) is None
     finally:
-        client.close()
+        await settle(mode, client.close())
         thread.join(timeout=5.0)
     assert not errors
 
 
-def test_sync_single_call_empty_result_no_result_set_dml_and_returning() -> None:
-    """Verify empty result sets, DDL without result set, DML counts, and INSERT RETURNING on SyncPostgresClient."""
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_single_call_empty_result_no_result_set_dml_and_returning(mode: Literal["sync", "async"]) -> None:
+    """Verify empty result sets, DDL without result set, DML counts, and INSERT RETURNING on sync and async clients."""
 
     def _serve(conn: socket.socket) -> None:
         _read_startup(conn)
@@ -2224,31 +1797,33 @@ def test_sync_single_call_empty_result_no_result_set_dml_and_returning() -> None
                 raise AssertionError(f"unexpected SQL: {sql!r}")
 
     port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_sync_client(port)
-    client.connect()
+    client = _CLIENT_FACTORIES[mode](port)
+    await settle(mode, client.connect())
     try:
-        assert client.fetch_rows("SELECT 1 AS a WHERE false") == ([], ("a",))
-        assert client.fetch_dicts("SELECT 1 AS a WHERE false") == []
+        assert await settle(mode, client.fetch_rows("SELECT 1 AS a WHERE false")) == ([], ("a",))
+        assert await settle(mode, client.fetch_dicts("SELECT 1 AS a WHERE false")) == []
         with pytest.raises(NotFoundError, match="Query returned no rows"):
-            client.fetch_value("SELECT 1 AS a WHERE false")
+            await settle(mode, client.fetch_value("SELECT 1 AS a WHERE false"))
 
-        assert client.fetch_rows("CREATE TABLE t (id int)") == ([], ())
-        assert client.fetch_dicts("CREATE TABLE t (id int)") == []
+        assert await settle(mode, client.fetch_rows("CREATE TABLE t (id int)")) == ([], ())
+        assert await settle(mode, client.fetch_dicts("CREATE TABLE t (id int)")) == []
         with pytest.raises(NotFoundError, match="Query returned no rows"):
-            client.fetch_value("CREATE TABLE t (id int)")
-        assert client.execute_dml("CREATE TABLE t (id int)") == (0, None)
+            await settle(mode, client.fetch_value("CREATE TABLE t (id int)"))
+        assert await settle(mode, client.execute_dml("CREATE TABLE t (id int)")) == (0, None)
 
-        assert client.execute_dml("UPDATE t SET v = 1") == (2, None)
+        assert await settle(mode, client.execute_dml("UPDATE t SET v = 1")) == (2, None)
 
-        assert client.fetch_rows("INSERT INTO t VALUES (1) RETURNING id") == ([(42,)], ("id",))
-        assert client.execute_dml("INSERT INTO t VALUES (1) RETURNING id") == (1, None)
+        assert await settle(mode, client.fetch_rows("INSERT INTO t VALUES (1) RETURNING id")) == ([(42,)], ("id",))
+        assert await settle(mode, client.execute_dml("INSERT INTO t VALUES (1) RETURNING id")) == (1, None)
     finally:
-        client.close()
+        await settle(mode, client.close())
         thread.join(timeout=5.0)
     assert not errors
 
 
-def test_sync_single_call_parameters_and_validation_errors() -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_single_call_parameters_and_validation_errors(mode: Literal["sync", "async"]) -> None:
     """Verify named params, empty params, mismatched positional params, and unsupported parameter errors."""
     seen_sql: list[str] = []
 
@@ -2270,24 +1845,28 @@ def test_sync_single_call_parameters_and_validation_errors() -> None:
                 raise AssertionError(f"unexpected SQL: {sql!r}")
 
     port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_sync_client(port)
-    client.connect()
+    client = _CLIENT_FACTORIES[mode](port)
+    await settle(mode, client.connect())
     try:
-        assert client.fetch_value("SELECT %(n)s::int", {"n": 7}) == 7
-        assert client.fetch_value("SELECT 1", ()) == 1
+        assert await settle(mode, client.fetch_value("SELECT %(n)s::int", {"n": 7})) == 7
+        assert await settle(mode, client.fetch_value("SELECT 1", ())) == 1
 
+        with pytest.raises(ProgrammingError):
+            client.fetch_rows("SELECT 1", (1,))
         with pytest.raises(ProgrammingError):
             client.fetch_value("SELECT 1", (1,))
         with pytest.raises(InterfaceError):
             client.fetch_value("SELECT %s", (PG_UNCHANGED_TOAST,))
     finally:
-        client.close()
+        await settle(mode, client.close())
         thread.join(timeout=5.0)
     assert not errors
     assert seen_sql == ["SELECT $1::int", "SELECT 1"]
 
 
-def test_sync_single_call_timeout_and_server_error() -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_single_call_timeout_and_server_error(mode: Literal["sync", "async"]) -> None:
     """Verify unique violation raises IntegrityError(23505) and timeout matches cursor exception class."""
 
     def _serve_unique(conn: socket.socket) -> None:
@@ -2298,18 +1877,18 @@ def test_sync_single_call_timeout_and_server_error() -> None:
         _read_until_sync_or_query(conn)
 
     port, thread, errors, _ = _run_loopback_pg(_serve_unique)
-    client = _make_sync_client(port)
-    client.connect()
+    client = _CLIENT_FACTORIES[mode](port)
+    await settle(mode, client.connect())
     try:
         with pytest.raises(IntegrityError) as exc_info:
-            client.execute_dml("INSERT INTO t VALUES (1)")
+            await settle(mode, client.execute_dml("INSERT INTO t VALUES (1)"))
         assert exc_info.value.sqlstate == "23505"
     finally:
-        client.close()
+        await settle(mode, client.close())
         thread.join(timeout=5.0)
     assert not errors
 
-    def _run_timeout(use_single_call: bool) -> type[BaseException]:
+    async def _run_timeout(use_single_call: bool) -> type[BaseException]:
         release = threading.Event()
 
         def _serve_delay(conn: socket.socket) -> None:
@@ -2319,29 +1898,31 @@ def test_sync_single_call_timeout_and_server_error() -> None:
             release.wait(timeout=5.0)
 
         t_port, t_thread, _t_errors, _ = _run_loopback_pg(_serve_delay)
-        t_client = _make_sync_client(t_port)
-        t_client.connect()
+        t_client = _CLIENT_FACTORIES[mode](t_port)
+        await settle(mode, t_client.connect())
         try:
             if use_single_call:
                 with pytest.raises(OperationalError) as exc_info:
-                    t_client.fetch_value("SELECT pg_sleep(1)", timeout=0.05)
+                    await settle(mode, t_client.fetch_value("SELECT pg_sleep(1)", timeout=0.05))
                 return type(exc_info.value)
             cur = t_client.cursor()
             with pytest.raises(OperationalError) as exc_info:
-                cur.execute("SELECT pg_sleep(1)", timeout=0.05)
+                await settle(mode, cur.execute("SELECT pg_sleep(1)", timeout=0.05))
             return type(exc_info.value)
         finally:
             release.set()
-            t_client.close()
+            await settle(mode, t_client.close())
             t_thread.join(timeout=5.0)
 
-    single_exc = _run_timeout(use_single_call=True)
-    cursor_exc = _run_timeout(use_single_call=False)
+    single_exc = await _run_timeout(use_single_call=True)
+    cursor_exc = await _run_timeout(use_single_call=False)
     assert single_exc is cursor_exc
     assert issubclass(single_exc, OperationalError)
 
 
-def test_sync_single_call_in_transaction_rollback() -> None:
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_single_call_in_transaction_rollback(mode: Literal["sync", "async"]) -> None:
     """Verify client single-call methods run inside an open transaction without starting one and respect rollback."""
     seen_commands: list[str] = []
 
@@ -2383,16 +1964,16 @@ def test_sync_single_call_in_transaction_rollback() -> None:
                 raise AssertionError(f"unexpected SQL: {sql!r}")
 
     port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_sync_client(port)
-    client.connect()
+    client = _CLIENT_FACTORIES[mode](port)
+    await settle(mode, client.connect())
     try:
-        client.begin()
-        assert client.execute_dml("INSERT INTO t VALUES (1)") == (1, None)
-        assert client.fetch_value("SELECT COUNT(*) FROM t") == 1
-        client.rollback()
-        assert client.fetch_value("SELECT COUNT(*) FROM t") == 0
+        await settle(mode, client.begin())
+        assert await settle(mode, client.execute_dml("INSERT INTO t VALUES (1)")) == (1, None)
+        assert await settle(mode, client.fetch_value("SELECT COUNT(*) FROM t")) == 1
+        await settle(mode, client.rollback())
+        assert await settle(mode, client.fetch_value("SELECT COUNT(*) FROM t")) == 0
     finally:
-        client.close()
+        await settle(mode, client.close())
         thread.join(timeout=5.0)
     assert not errors
     assert sum(1 for cmd in seen_commands if cmd.upper() == "BEGIN") == 1
@@ -2487,192 +2068,6 @@ async def test_async_cursor_fetch_ready_negative_size_error_on_await() -> None:
     assert type(aw).__name__ == "ReadyAwaitable"
     with pytest.raises(ProgrammingError):
         await aw
-
-
-@pytest.mark.anyio
-async def test_async_single_call_select_dicts_empty_dml_and_tx() -> None:
-    """Verify async client single-call methods match sync semantics across SELECT, dicts, NULL, empty, DDL, DML, RETURNING, params, and transactions."""
-    seen_commands: list[str] = []
-
-    def _serve(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
-        tx_status = b"I"
-        staged: list[int] = []
-        committed: list[int] = []
-        prepared: dict[str, str] = {}
-        while True:
-            frames = _read_until_sync_or_query(conn)
-            if any(tag == b"X" for tag, _ in frames):
-                break
-            sql = _resolve_batch_sql(frames, prepared)
-            seen_commands.append(sql)
-            upper = sql.upper()
-            if upper == "BEGIN":
-                tx_status = b"T"
-                staged = list(committed)
-                conn.sendall(_frame(b"C", b"BEGIN\x00") + _frame(b"Z", tx_status))
-            elif upper == "ROLLBACK":
-                tx_status = b"I"
-                staged = list(committed)
-                conn.sendall(_frame(b"C", b"ROLLBACK\x00") + _frame(b"Z", tx_status))
-            elif sql == "SELECT 1 AS a, 'x' AS b":
-                conn.sendall(
-                    _reply_per_frame_extended(
-                        frames,
-                        (),
-                        (("a", 23), ("b", 25)),
-                        [("1", "x")],
-                        "SELECT 1",
-                        tx_status,
-                    )
-                )
-            elif sql == "SELECT 1 AS dup, 2 AS dup":
-                conn.sendall(
-                    _reply_per_frame_extended(
-                        frames,
-                        (),
-                        (("dup", 23), ("dup", 23)),
-                        [("1", "2")],
-                        "SELECT 1",
-                        tx_status,
-                    )
-                )
-            elif sql == "SELECT NULL":
-                conn.sendall(_reply_per_frame_extended(frames, (), (("val", 25),), [(None,)], "SELECT 1", tx_status))
-            elif sql == "SELECT 1 AS a WHERE false":
-                conn.sendall(_reply_per_frame_extended(frames, (), (("a", 23),), [], "SELECT 0", tx_status))
-            elif sql == "CREATE TABLE t (id int)":
-                conn.sendall(_reply_per_frame_extended(frames, (), (), [], "CREATE TABLE", tx_status))
-            elif sql == "UPDATE t SET v = 1":
-                conn.sendall(_reply_per_frame_extended(frames, (), (), [], "UPDATE 2", tx_status))
-            elif sql == "INSERT INTO t VALUES (1) RETURNING id":
-                conn.sendall(_reply_per_frame_extended(frames, (), (("id", 23),), [("42",)], "INSERT 0 1", tx_status))
-            elif sql == "SELECT $1::int":
-                conn.sendall(_reply_per_frame_extended(frames, (23,), (("n", 23),), [("7",)], "SELECT 1", tx_status))
-            elif sql == "SELECT 1":
-                conn.sendall(_reply_per_frame_extended(frames, (), (("v", 23),), [("1",)], "SELECT 1", tx_status))
-            elif sql == "INSERT INTO t VALUES (1)":
-                if tx_status == b"T":
-                    staged.append(1)
-                else:
-                    committed.append(1)
-                    staged = list(committed)
-                conn.sendall(_reply_per_frame_extended(frames, (), (), [], "INSERT 0 1", tx_status))
-            elif sql == "SELECT COUNT(*) FROM t":
-                count = len(staged) if tx_status == b"T" else len(committed)
-                conn.sendall(
-                    _reply_per_frame_extended(frames, (), (("count", 23),), [(str(count),)], "SELECT 1", tx_status)
-                )
-            else:
-                raise AssertionError(f"unexpected SQL: {sql!r}")
-
-    port, thread, errors, _ = _run_loopback_pg(_serve)
-    client = _make_async_client(port)
-    await client.connect()
-    try:
-        sql = "SELECT 1 AS a, 'x' AS b"
-        cur = client.cursor()
-        await cur.execute(sql)
-        cur_rows = await cur.fetchall()
-        assert cur.description is not None
-        cur_names = tuple(col[0] for col in cur.description)
-        await cur.close()
-
-        rows, names = await client.fetch_rows(sql)
-        assert rows == cur_rows
-        assert names == cur_names
-        assert await client.fetch_dicts(sql) == [{"a": 1, "b": "x"}]
-        assert await client.fetch_dicts("SELECT 1 AS dup, 2 AS dup") == [{"dup": 2}]
-        assert await client.fetch_value("SELECT NULL") is None
-
-        assert await client.fetch_rows("SELECT 1 AS a WHERE false") == ([], ("a",))
-        assert await client.fetch_dicts("SELECT 1 AS a WHERE false") == []
-        with pytest.raises(NotFoundError, match="Query returned no rows"):
-            await client.fetch_value("SELECT 1 AS a WHERE false")
-
-        assert await client.fetch_rows("CREATE TABLE t (id int)") == ([], ())
-        assert await client.fetch_dicts("CREATE TABLE t (id int)") == []
-        with pytest.raises(NotFoundError, match="Query returned no rows"):
-            await client.fetch_value("CREATE TABLE t (id int)")
-        assert await client.execute_dml("CREATE TABLE t (id int)") == (0, None)
-
-        assert await client.execute_dml("UPDATE t SET v = 1") == (2, None)
-        assert await client.fetch_rows("INSERT INTO t VALUES (1) RETURNING id") == ([(42,)], ("id",))
-        assert await client.execute_dml("INSERT INTO t VALUES (1) RETURNING id") == (1, None)
-
-        assert await client.fetch_value("SELECT %(n)s::int", {"n": 7}) == 7
-        assert await client.fetch_value("SELECT 1", ()) == 1
-
-        await client.begin()
-        assert await client.execute_dml("INSERT INTO t VALUES (1)") == (1, None)
-        assert await client.fetch_value("SELECT COUNT(*) FROM t") == 1
-        await client.rollback()
-        assert await client.fetch_value("SELECT COUNT(*) FROM t") == 0
-    finally:
-        await client.close()
-        thread.join(timeout=5.0)
-    assert not errors
-    assert sum(1 for cmd in seen_commands if cmd.upper() == "BEGIN") == 1
-
-
-@pytest.mark.anyio
-async def test_async_single_call_errors_and_timeout() -> None:
-    """Verify call-time validation errors, server IntegrityError on await, and timeout matching AsyncPostgresCursor."""
-
-    def _serve_unique(conn: socket.socket) -> None:
-        _read_startup(conn)
-        conn.sendall(_auth_ok_and_ready())
-        _read_until_sync_or_query(conn)
-        conn.sendall(_error_response("23505", "duplicate key value violates unique constraint") + _frame(b"Z", b"I"))
-        _read_until_sync_or_query(conn)
-
-    port, thread, errors, _ = _run_loopback_pg(_serve_unique)
-    client = _make_async_client(port)
-    await client.connect()
-    try:
-        with pytest.raises(ProgrammingError):
-            client.fetch_rows("SELECT 1", (1,))
-        with pytest.raises(InterfaceError):
-            client.fetch_value("SELECT %s", (PG_UNCHANGED_TOAST,))
-        with pytest.raises(IntegrityError) as exc_info:
-            await client.execute_dml("INSERT INTO t VALUES (1)")
-        assert exc_info.value.sqlstate == "23505"
-    finally:
-        await client.close()
-        thread.join(timeout=5.0)
-    assert not errors
-
-    async def _run_timeout(use_single_call: bool) -> type[BaseException]:
-        release = threading.Event()
-
-        def _serve_delay(conn: socket.socket) -> None:
-            _read_startup(conn)
-            conn.sendall(_auth_ok_and_ready())
-            _read_until_sync_or_query(conn)
-            release.wait(timeout=5.0)
-
-        t_port, t_thread, _t_errors, _ = _run_loopback_pg(_serve_delay)
-        t_client = _make_async_client(t_port)
-        await t_client.connect()
-        try:
-            if use_single_call:
-                with pytest.raises(OperationalError) as exc_info:
-                    await t_client.fetch_value("SELECT pg_sleep(1)", timeout=0.05)
-                return type(exc_info.value)
-            cur = t_client.cursor()
-            with pytest.raises(OperationalError) as exc_info:
-                await cur.execute("SELECT pg_sleep(1)", timeout=0.05)
-            return type(exc_info.value)
-        finally:
-            release.set()
-            await t_client.close()
-            t_thread.join(timeout=5.0)
-
-    single_exc = await _run_timeout(use_single_call=True)
-    cursor_exc = await _run_timeout(use_single_call=False)
-    assert single_exc is cursor_exc
-    assert issubclass(single_exc, OperationalError)
 
 
 @pytest.mark.anyio
@@ -2848,13 +2243,15 @@ def test_postgres_queue_store_rejects_three_part_table_name() -> None:
         SyncPostgresQueueStore(cast("Any", _FakeSyncPostgresDriver()), table_name="a.b.c")
 
 
-def test_sync_postgres_queue_store_fences_ack_nack_and_release_on_worker_id() -> None:
-    """Verify SyncPostgresQueueStore binds worker_id on ack, nack, and release, and release keeps the attempt."""
-    drv = _FakeSyncPostgresDriver()
-    store = SyncPostgresQueueStore(cast("Any", drv), table_name="billing.jobs")
-    assert isinstance(store, SyncQueueReleaseCapable)
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_postgres_queue_store_fences_ack_nack_and_release_on_worker_id(mode: Literal["sync", "async"]) -> None:
+    """Verify Sync/AsyncPostgresQueueStore bind worker_id on ack, nack, and release, and release keeps the attempt."""
+    drv = _QUEUE_DRIVER_FAKES[mode]()
+    store = _QUEUE_STORE_CLASSES[mode](cast("Any", drv), table_name="billing.jobs")
+    assert isinstance(store, _QUEUE_RELEASE_PROTOCOLS[mode])
 
-    assert store.ack("j1", attempt=2, worker_id="w-1") is True
+    assert await settle(mode, store.ack("j1", attempt=2, worker_id="w-1")) is True
     ack_sql, ack_params = drv.executed[-1]
     assert "AND worker_id = $4" in ack_sql
     assert ack_params[-1] == "w-1"
@@ -2871,15 +2268,17 @@ def test_sync_postgres_queue_store_fences_ack_nack_and_release_on_worker_id() ->
             "worker_id": "w-1",
         }
     ]
-    assert store.nack("j1", attempt=2, error="stale", retry_delay_s=5.0, worker_id="w-other") is False
+    assert (
+        await settle(mode, store.nack("j1", attempt=2, error="stale", retry_delay_s=5.0, worker_id="w-other")) is False
+    )
     assert "UPDATE" not in drv.executed[-1][0]
 
-    assert store.nack("j1", attempt=2, error="boom", retry_delay_s=5.0, worker_id="w-1") is True
+    assert await settle(mode, store.nack("j1", attempt=2, error="boom", retry_delay_s=5.0, worker_id="w-1")) is True
     nack_sql, nack_params = drv.executed[-1]
     assert "AND worker_id = $6" in nack_sql
     assert nack_params[-1] == "w-1"
 
-    assert store.release("j1", attempt=2, worker_id="w-1", delay_seconds=2.0) is True
+    assert await settle(mode, store.release("j1", attempt=2, worker_id="w-1", delay_seconds=2.0)) is True
     release_sql, release_params = drv.executed[-1]
     assert "SET status = 'ready'" in release_sql
     assert "attempt = attempt + 1" not in release_sql
@@ -2887,20 +2286,4 @@ def test_sync_postgres_queue_store_fences_ack_nack_and_release_on_worker_id() ->
     assert release_params[-1] == "w-1"
 
     drv.affected_rows = 0
-    assert store.release("j1", attempt=2, worker_id="w-other") is False
-
-
-@pytest.mark.anyio
-async def test_async_postgres_queue_store_release_fences_on_worker_id() -> None:
-    """Verify AsyncPostgresQueueStore.release binds worker_id and reports a fenced release as False."""
-    drv = _FakeAsyncPostgresDriver()
-    store = AsyncPostgresQueueStore(cast("Any", drv), table_name="billing.jobs")
-    assert isinstance(store, AsyncQueueReleaseCapable)
-
-    assert await store.release("j2", attempt=1, worker_id="w-2") is True
-    release_sql, release_params = drv.executed[-1]
-    assert "AND worker_id = $5" in release_sql
-    assert release_params[-1] == "w-2"
-
-    drv.affected_rows = 0
-    assert await store.release("j2", attempt=1, worker_id="w-other") is False
+    assert await settle(mode, store.release("j1", attempt=2, worker_id="w-other")) is False

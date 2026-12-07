@@ -20,13 +20,14 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pyarrow as pa
 import pytest
 
 import vertebra._postgres as native_pg
 import vertebra._vertebra as native_vertebra
+from tests.unit.db._doubles import settle
 from tests.unit.db.postgres_data_peers import (
     _CUSTOM_ENUM_OID,
     _TEXT_OID,
@@ -220,6 +221,14 @@ def test_arrow_count_keeps_arrow_module_engine_agnostic() -> None:
     assert not any("postgres" in mod or "adapters" in mod for mod in imported)
 
 
+_CLIENT_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": SyncPostgresClient,
+    "async": AsyncPostgresClient,
+}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "params", "kwargs", "exc_types"),
     [
@@ -241,7 +250,8 @@ def test_arrow_count_keeps_arrow_module_engine_agnostic() -> None:
         ("SELECT 1\x00", None, {}, (ValueError, DataError)),
     ],
 )
-def test_sync_arrow_select_invalid_options_send_zero_frames(
+async def test_arrow_select_invalid_options_send_zero_frames(
+    mode: Literal["sync", "async"],
     sql: str,
     params: list[int] | None,
     kwargs: dict[str, Any],
@@ -249,7 +259,7 @@ def test_sync_arrow_select_invalid_options_send_zero_frames(
 ) -> None:
     """Verify select_to_arrow rejects invalid bounds, bools, timeouts, and parameter_oids before sending wire frames."""
     with _running_sync_arrow_peer() as (port, state):
-        client = SyncPostgresClient(
+        client = _CLIENT_CLASSES[mode](
             host="127.0.0.1",
             port=port,
             user="postgres",
@@ -257,16 +267,18 @@ def test_sync_arrow_select_invalid_options_send_zero_frames(
             sslmode="disable",
             channel_binding="disable",
         )
-        client.connect()
+        await settle(mode, client.connect())
         try:
             baseline = state.post_startup_frames
             with pytest.raises(exc_types):
-                client.select_to_arrow(sql, params, **kwargs)
+                await settle(mode, client.select_to_arrow(sql, params, **kwargs))
             assert state.post_startup_frames == baseline
         finally:
-            client.close()
+            await settle(mode, client.close())
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     ("sql", "params", "kwargs", "exc_types"),
     [
@@ -281,7 +293,8 @@ def test_sync_arrow_select_invalid_options_send_zero_frames(
         ("SELECT 1\x00", None, {}, (ValueError, DataError)),
     ],
 )
-def test_sync_arrow_stream_invalid_options_send_zero_frames(
+async def test_arrow_stream_invalid_options_send_zero_frames(
+    mode: Literal["sync", "async"],
     sql: str,
     params: list[int] | None,
     kwargs: dict[str, Any],
@@ -289,7 +302,7 @@ def test_sync_arrow_stream_invalid_options_send_zero_frames(
 ) -> None:
     """Verify stream_arrow_batches rejects invalid batch_size, bools, columns, and parameter_oids with zero wire frames."""
     with _running_sync_arrow_peer() as (port, state):
-        client = SyncPostgresClient(
+        client = _CLIENT_CLASSES[mode](
             host="127.0.0.1",
             port=port,
             user="postgres",
@@ -297,14 +310,14 @@ def test_sync_arrow_stream_invalid_options_send_zero_frames(
             sslmode="disable",
             channel_binding="disable",
         )
-        client.connect()
+        await settle(mode, client.connect())
         try:
             baseline = state.post_startup_frames
             with pytest.raises(exc_types):
                 client.stream_arrow_batches(sql, params, **kwargs)
             assert state.post_startup_frames == baseline
         finally:
-            client.close()
+            await settle(mode, client.close())
 
 
 @pytest.mark.parametrize(
@@ -795,101 +808,6 @@ def test_sync_arrow_stream_single_scope_begin_rollback_and_ambient_savepoint() -
     assert "Q:ROLLBACK" not in s_amb.events
     assert s_amb.events.count("Q:COMMIT") == 1
     assert s_amb.events.index(releases_sp[0]) < s_amb.events.index("Q:COMMIT")
-
-
-@pytest.mark.parametrize(
-    ("sql", "params", "kwargs", "exc_types"),
-    [
-        ("SELECT 1", None, {"threshold_rows": -1}, (ValueError, DataError)),
-        ("SELECT 1", None, {"threshold_rows": True}, (TypeError,)),
-        ("SELECT 1", None, {"threshold_rows": False}, (TypeError,)),
-        ("SELECT 1", None, {"max_result_bytes": 0}, (ValueError, DataError)),
-        ("SELECT 1", None, {"max_result_bytes": -8}, (ValueError, DataError)),
-        ("SELECT 1", None, {"max_result_bytes": True}, (TypeError,)),
-        ("SELECT 1", None, {"max_result_bytes": False}, (TypeError,)),
-        ("SELECT 1", None, {"timeout": 0.0}, (ValueError, InterfaceError)),
-        ("SELECT 1", None, {"timeout": -1.0}, (ValueError, InterfaceError)),
-        ("SELECT 1", None, {"timeout": float("nan")}, (ValueError, InterfaceError)),
-        ("SELECT 1", None, {"timeout": float("inf")}, (ValueError, InterfaceError)),
-        ("SELECT 1", None, {"timeout": True}, (TypeError,)),
-        ("SELECT $1", [1], {"parameter_oids": [True]}, (TypeError, DataError)),
-        ("SELECT $1", [1], {"parameter_oids": [-1]}, (ValueError, DataError, OverflowError)),
-        ("SELECT $1, $2", [1, 2], {"parameter_oids": [23]}, (ValueError, DataError)),
-        ("SELECT 1\x00", None, {}, (ValueError, DataError)),
-    ],
-)
-def test_async_arrow_select_invalid_options_send_zero_frames(
-    sql: str,
-    params: list[int] | None,
-    kwargs: dict[str, Any],
-    exc_types: tuple[type[BaseException], ...],
-) -> None:
-    """Verify AsyncPostgresClient.select_to_arrow rejects invalid bounds, bools, timeouts, and parameter_oids before sending wire frames."""
-
-    async def _run(port: int, state: _SyncArrowPeerState) -> None:
-        client = AsyncPostgresClient(
-            host="127.0.0.1",
-            port=port,
-            user="postgres",
-            database="appdb",
-            sslmode="disable",
-            channel_binding="disable",
-        )
-        await client.connect()
-        try:
-            baseline = state.post_startup_frames
-            with pytest.raises(exc_types):
-                await client.select_to_arrow(sql, params, **kwargs)
-            assert state.post_startup_frames == baseline
-        finally:
-            await client.close()
-
-    with _running_sync_arrow_peer() as (port, state):
-        asyncio.run(_run(port, state))
-
-
-@pytest.mark.parametrize(
-    ("sql", "params", "kwargs", "exc_types"),
-    [
-        ("SELECT 1", None, {"batch_size": 0}, (ValueError, DataError)),
-        ("SELECT 1", None, {"batch_size": -4}, (ValueError, DataError)),
-        ("SELECT 1", None, {"batch_size": True}, (TypeError,)),
-        ("SELECT 1", None, {"batch_size": False}, (TypeError,)),
-        ("SELECT 1", None, {"columns": "not_seq"}, (TypeError,)),
-        ("SELECT 1", None, {"columns": [123]}, (TypeError,)),
-        ("SELECT $1", [1], {"parameter_oids": [True]}, (TypeError, DataError)),
-        ("SELECT $1, $2", [1, 2], {"parameter_oids": [23]}, (ValueError, DataError)),
-        ("SELECT 1\x00", None, {}, (ValueError, DataError)),
-    ],
-)
-def test_async_arrow_stream_invalid_options_send_zero_frames(
-    sql: str,
-    params: list[int] | None,
-    kwargs: dict[str, Any],
-    exc_types: tuple[type[BaseException], ...],
-) -> None:
-    """Verify synchronous AsyncPostgresClient.stream_arrow_batches rejects invalid batch_size, bools, columns, and parameter_oids with zero frames."""
-
-    async def _run(port: int, state: _SyncArrowPeerState) -> None:
-        client = AsyncPostgresClient(
-            host="127.0.0.1",
-            port=port,
-            user="postgres",
-            database="appdb",
-            sslmode="disable",
-            channel_binding="disable",
-        )
-        await client.connect()
-        try:
-            baseline = state.post_startup_frames
-            with pytest.raises(exc_types):
-                client.stream_arrow_batches(sql, params, **kwargs)
-            assert state.post_startup_frames == baseline
-        finally:
-            await client.close()
-
-    with _running_sync_arrow_peer() as (port, state):
-        asyncio.run(_run(port, state))
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import functools
 import hashlib
 import importlib
 import os
@@ -13,7 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 
@@ -33,6 +34,7 @@ import vertebra.db.adapters.valkey.driver as valkey_driver_mod
 import vertebra.db.driver._resp_queue as resp_store_mod
 import vertebra.db.driver._resp_queue_scripts as resp_scripts_mod
 import vertebra.framework.queues._resp as resp_queue_mod
+from tests.unit.db._doubles import settle
 from vertebra.db import DatabaseError, DatabaseRegistry, ProgrammingError
 from vertebra.db.adapters.redis import (
     AsyncRedisDriver,
@@ -83,6 +85,188 @@ from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
     from tests.unit.conftest import Resp3FakeServer
+
+
+class _FakeValkeyClientConfig:
+    """Fake native ``ValkeyClientConfig`` capturing keyword arguments and URL."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.url: str = kwargs["url"]
+
+
+class _FakeRedisClient:
+    """Fake native ``SyncRedisClient`` recording construction, command execution, and close state."""
+
+    def __init__(self, *, _module: _FakeRedisModule | None = None, **kwargs: Any) -> None:
+        self._module = _module
+        self.kwargs = kwargs
+        self.url: str = kwargs.get("url", "")
+        self.closed = False
+        if _module is not None:
+            _module.constructed_clients.append(self)
+
+    def execute_command(self, cmd: Any) -> Any:
+        """Record a probe command and delegate to the module's configured handler."""
+        if self._module is not None:
+            self._module.probe_clients.append(self)
+            if self._module.on_execute is not None:
+                return self._module.on_execute(self, cmd)
+        return None
+
+    def close(self) -> None:
+        """Mark the fake client closed."""
+        self.closed = True
+
+
+class _FakeAsyncRedisClient(_FakeRedisClient):
+    """Fake native ``AsyncRedisClient`` supporting async command execution and reconnect."""
+
+    def __init__(
+        self,
+        *,
+        _module: _FakeRedisModule | None = None,
+        reconnected_passwords: list[str | None] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(_module=_module, **kwargs)
+        self.reconnected_passwords = reconnected_passwords if reconnected_passwords is not None else []
+
+    async def execute_command(self, cmd: Any) -> Any:
+        """Execute a probe command asynchronously."""
+        return super().execute_command(cmd)
+
+    async def reconnect(self, password: str | None = None) -> None:
+        """Yield once and record the rotated password passed to reconnect."""
+        await asyncio.sleep(0)
+        self.reconnected_passwords.append(password)
+
+
+class _FakeRedisModule:
+    """Fake native ``vertebra._redis`` module binding sync and async clients to per-test state."""
+
+    def __init__(
+        self,
+        *,
+        on_execute: Callable[[_FakeRedisClient, Any], Any] | None = None,
+    ) -> None:
+        self.constructed_clients: list[Any] = []
+        self.probe_clients: list[Any] = []
+        self.on_execute = on_execute
+        self.SyncRedisClient = functools.partial(_FakeRedisClient, _module=self)
+        self.AsyncRedisClient = functools.partial(_FakeAsyncRedisClient, _module=self)
+
+
+class _FakeValkeyClient:
+    """Fake native ``SyncValkeyClient`` validating ``ValkeyClientConfig`` and recording commands."""
+
+    def __init__(self, cfg: Any, *, _module: _FakeValkeyModule | None = None) -> None:
+        if not isinstance(cfg, _FakeValkeyClientConfig):
+            msg = f"Expected ValkeyClientConfig, got {type(cfg).__name__}"
+            raise TypeError(msg)
+        self._module = _module
+        self.cfg = cfg
+        self.url: str = cfg.url
+        self.closed = False
+        if _module is not None:
+            _module.constructed_clients.append(self)
+
+    def execute_command(self, *parts: Any) -> Any:
+        """Record a probe command and delegate to the module's configured handler."""
+        if self._module is not None:
+            self._module.probe_clients.append(self)
+            if self._module.on_execute is not None:
+                return self._module.on_execute(self, parts)
+        return None
+
+    def close(self) -> None:
+        """Mark the fake client closed."""
+        self.closed = True
+
+
+class _FakeAsyncValkeyClient:
+    """Fake native ``AsyncValkeyClient`` validating ``ValkeyClientConfig`` and recording async commands."""
+
+    def __init__(self, cfg: Any, *, _module: _FakeValkeyModule | None = None) -> None:
+        if not isinstance(cfg, _FakeValkeyClientConfig):
+            msg = f"Expected ValkeyClientConfig, got {type(cfg).__name__}"
+            raise TypeError(msg)
+        self._module = _module
+        self.cfg = cfg
+        self.url: str = cfg.url
+        self.closed = False
+        if _module is not None:
+            _module.constructed_clients.append(self)
+
+    async def execute_command(self, *parts: Any) -> Any:
+        """Record a probe command asynchronously and delegate to the module's configured handler."""
+        if self._module is not None:
+            self._module.probe_clients.append(self)
+            if self._module.on_execute is not None:
+                return self._module.on_execute(self, parts)
+        return None
+
+    async def close(self) -> None:
+        """Mark the fake async client closed."""
+        self.closed = True
+
+
+class _FakeValkeyModule:
+    """Fake native ``vertebra._valkey`` module binding sync and async clients to per-test state."""
+
+    ValkeyClientConfig = _FakeValkeyClientConfig
+
+    def __init__(
+        self,
+        *,
+        on_execute: Callable[[Any, tuple[Any, ...]], Any] | None = None,
+    ) -> None:
+        self.constructed_clients: list[Any] = []
+        self.probe_clients: list[Any] = []
+        self.on_execute = on_execute
+        self.SyncValkeyClient = functools.partial(_FakeValkeyClient, _module=self)
+        self.AsyncValkeyClient = functools.partial(_FakeAsyncValkeyClient, _module=self)
+
+
+class _DummyNotifyClient:
+    """Minimal notification client double for reader-detachment error handling tests."""
+
+    def publish(self, channel: str, message: bytes | str) -> Any:
+        """No-op publish."""
+        _ = (channel, message)
+        return None
+
+    def listener(self) -> Any:
+        """Return no listener."""
+        return None
+
+
+class _FailingRemoveReaderLoop:
+    """Event loop double whose ``remove_reader`` raises a configured exception."""
+
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    def remove_reader(self, fd: int) -> bool:
+        """Raise the configured exception on reader detachment."""
+        _ = fd
+        raise self._exc
+
+
+_REDIS_DRIVER_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": SyncRedisDriver,
+    "async": AsyncRedisDriver,
+}
+_VALKEY_DRIVER_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": SyncValkeyDriver,
+    "async": AsyncValkeyDriver,
+}
+_ENGINE_DRIVER_CLASSES: dict[tuple[Literal["redis", "valkey"], Literal["sync", "async"]], type[Any]] = {
+    ("redis", "sync"): SyncRedisDriver,
+    ("redis", "async"): AsyncRedisDriver,
+    ("valkey", "sync"): SyncValkeyDriver,
+    ("valkey", "async"): AsyncValkeyDriver,
+}
 
 
 def test_resp3_wire_parser_decodes_primitives_and_collections() -> None:
@@ -158,52 +342,45 @@ def test_encode_hello3_handshake_parameters() -> None:
     assert b"test-client" in raw
 
 
-def test_sync_redis_driver_store_operations(resp3_server: Resp3FakeServer) -> None:
-    """SyncRedisDriver over the RESP3 wire must support get, set, delete, pttl, flushdb, eval_script, and pipeline."""
-    driver = SyncRedisDriver(RedisConfig(url=resp3_server.redis_url))
-    driver.set("k1", "v1", ex=60)
-    assert driver.get("k1") == b"v1"
-    ttl = driver.pttl("k1")
-    assert 0 < ttl <= 60000
-
-    pipe_results = driver.execute_pipeline(
-        [
-            ("SET", "k2", "v2"),
-            ("GET", "k2"),
-            ("DEL", "k1"),
-        ]
-    )
-    assert pipe_results == ["OK", b"v2", 1]
-    assert driver.get("k1") is None
-    assert driver.get("k2") == b"v2"
-
-    script = "return redis.call('get', KEYS[1])"
-    res = driver.eval_script(script, keys=["k2"])
-    assert res == b"v2"
-
-    driver.flushdb()
-    assert driver.get("k2") is None
-    assert driver.pttl("k2") == -2
-    driver.close()
-
-
 @pytest.mark.anyio
-async def test_async_redis_driver_store_operations(resp3_server: Resp3FakeServer) -> None:
-    """AsyncRedisDriver over the RESP3 wire must support async get, set, delete, pttl, publish, flushdb, and eval_script."""
-    driver = AsyncRedisDriver(RedisConfig(url=resp3_server.redis_url))
-    await driver.set("k1", "v1", ex=10)
-    assert await driver.get("k1") == b"v1"
-    assert (await driver.pttl("k1")) > 0
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_redis_driver_store_operations(
+    mode: Literal["sync", "async"],
+    resp3_server: Resp3FakeServer,
+) -> None:
+    """Sync and Async Redis drivers over RESP3 support get, set, delete, pttl, publish, eval_script, pipeline, and flushdb."""
+    driver = _REDIS_DRIVER_CLASSES[mode](RedisConfig(url=resp3_server.redis_url))
+    try:
+        await settle(mode, driver.set("k1", "v1", ex=60))
+        assert await settle(mode, driver.get("k1")) == b"v1"
+        ttl = await settle(mode, driver.pttl("k1"))
+        assert 0 < ttl <= 60000
 
-    assert await driver.publish("news", "headline") == 0
+        pipe_results = await settle(
+            mode,
+            driver.execute_pipeline(
+                [
+                    ("SET", "k2", "v2"),
+                    ("GET", "k2"),
+                    ("DEL", "k1"),
+                ]
+            ),
+        )
+        assert pipe_results == ["OK", b"v2", 1]
+        assert await settle(mode, driver.get("k1")) is None
+        assert await settle(mode, driver.get("k2")) == b"v2"
 
-    res = await driver.eval_script("return ARGV[1]", args=["hello"])
-    assert res == b"hello"
-    assert [c[0] for c in resp3_server.commands if c[0] in (b"EVALSHA", b"EVAL")] == [b"EVALSHA", b"EVAL"]
+        assert await settle(mode, driver.publish("news", "headline")) == 0
 
-    await driver.flushdb()
-    assert await driver.get("k1") is None
-    await driver.close()
+        res = await settle(mode, driver.eval_script("return redis.call('get', KEYS[1])", keys=["k2"]))
+        assert res == b"v2"
+        assert [c[0] for c in resp3_server.commands if c[0] in (b"EVALSHA", b"EVAL")] == [b"EVALSHA", b"EVAL"]
+
+        await settle(mode, driver.flushdb())
+        assert await settle(mode, driver.get("k2")) is None
+        assert await settle(mode, driver.pttl("k2")) == -2
+    finally:
+        await settle(mode, driver.close())
 
 
 @pytest.mark.anyio
@@ -725,64 +902,39 @@ def test_redis_drivers_and_store_factories_reject_memory_url(factory: Callable[[
         factory()
 
 
-def test_sync_valkey_9_hash_field_expiration(resp3_server: Resp3FakeServer) -> None:
-    """SyncValkeyDriver executes Valkey 9.0 hash-field expiration commands."""
-    driver = SyncValkeyDriver(ValkeyConfig(url=resp3_server.valkey_url))
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_valkey_9_hash_field_expiration(
+    mode: Literal["sync", "async"],
+    resp3_server: Resp3FakeServer,
+) -> None:
+    """Sync and Async Valkey drivers execute Valkey 9.0 hash-field expiration commands."""
+    key = f"myhash_{mode}"
+    driver = _VALKEY_DRIVER_CLASSES[mode](ValkeyConfig(url=resp3_server.valkey_url))
     try:
-        driver.execute_command("HSET", "myhash", "f1", "v1", "f2", "v2", "f3", "v3")
+        await settle(mode, driver.execute_command("HSET", key, "f1", "v1", "f2", "v2", "f3", "v3"))
 
-        res = driver.hexpire("myhash", 60, "f1")
+        res = await settle(mode, driver.hexpire(key, 60, "f1"))
         assert res == [1]
-        assert driver.httl("myhash", "f1")[0] > 0
+        assert (await settle(mode, driver.httl(key, "f1")))[0] > 0
 
-        res = driver.hpexpire("myhash", 60000, "f2")
+        res = await settle(mode, driver.hpexpire(key, 60000, "f2"))
         assert res == [1]
-        assert driver.hpttl("myhash", "f2")[0] > 0
+        assert (await settle(mode, driver.hpttl(key, "f2")))[0] > 0
 
         target_time = int(time.time()) + 120
-        res = driver.hexpireat("myhash", target_time, "f1")
+        res = await settle(mode, driver.hexpireat(key, target_time, "f1"))
         assert res == [1]
 
         target_time_ms = int(time.time() * 1000) + 120000
-        res = driver.hpexpireat("myhash", target_time_ms, "f2")
+        res = await settle(mode, driver.hpexpireat(key, target_time_ms, "f2"))
         assert res == [1]
 
-        persist_res = driver.hpersist("myhash", "f1", "f2", "f3")
+        persist_res = await settle(mode, driver.hpersist(key, "f1", "f2", "f3"))
         assert persist_res == [1, 1, -1]
-        assert driver.httl("myhash", "f1") == [-1]
+        assert await settle(mode, driver.httl(key, "f1")) == [-1]
     finally:
-        driver.close()
-
-
-@pytest.mark.anyio
-async def test_async_valkey_9_hash_field_expiration(resp3_server: Resp3FakeServer) -> None:
-    """AsyncValkeyDriver executes Valkey 9.0 hash-field expiration commands."""
-    driver = AsyncValkeyDriver(ValkeyConfig(url=resp3_server.valkey_url))
-    try:
-        await driver.execute_command("HSET", "myhash_async", "f1", "v1", "f2", "v2")
-
-        res = await driver.hexpire("myhash_async", 100, "f1")
-        assert res == [1]
-        ttl = await driver.httl("myhash_async", "f1")
-        assert ttl[0] > 0
-
-        res_p = await driver.hpexpire("myhash_async", 100000, "f2")
-        assert res_p == [1]
-        pttl = await driver.hpttl("myhash_async", "f2")
-        assert pttl[0] > 0
-
-        now_sec = int(time.time()) + 300
-        res_at = await driver.hexpireat("myhash_async", now_sec, "f1")
-        assert res_at == [1]
-
-        now_ms = int(time.time() * 1000) + 300000
-        res_pat = await driver.hpexpireat("myhash_async", now_ms, "f2")
-        assert res_pat == [1]
-
-        persist_res = await driver.hpersist("myhash_async", "f1", "f2")
-        assert persist_res == [1, 1]
-    finally:
-        await driver.close()
+        await settle(mode, driver.close())
 
 
 def test_valkey_client_capa_negotiation(resp3_server: Resp3FakeServer) -> None:
@@ -802,16 +954,7 @@ def test_valkey_client_capa_negotiation(resp3_server: Resp3FakeServer) -> None:
 async def test_async_redis_driver_reconnect_awaits_native_client() -> None:
     """AsyncRedisDriver.reconnect awaits the native AsyncRedisClient.reconnect coroutine."""
     reconnected_passwords: list[str | None] = []
-
-    class _FakeAsyncRedisClient:
-        async def reconnect(self, password: str | None = None) -> None:
-            await asyncio.sleep(0)
-            reconnected_passwords.append(password)
-
-        def close(self) -> None:
-            return None
-
-    fake_client: Any = _FakeAsyncRedisClient()
+    fake_client: Any = _FakeAsyncRedisClient(reconnected_passwords=reconnected_passwords)
     driver = AsyncRedisDriver.__new__(AsyncRedisDriver)
     driver.config = RedisConfig()
     driver._active_listener = None
@@ -924,61 +1067,23 @@ async def test_async_redis_notification_source_nonblocking_notifier_fd(monkeypat
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_valkey_discover_sentinel_master_passes_valkey_client_config(
+    mode: Literal["sync", "async"],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """SyncValkeyDriver and AsyncValkeyDriver discover_sentinel_master pass ValkeyClientConfig instances."""
-    constructed_sync_configs: list[Any] = []
-    constructed_async_configs: list[Any] = []
+    expected_host, expected_port = ("10.0.0.9", 6380) if mode == "sync" else ("10.0.0.11", 6381)
 
-    class _FakeValkeyClientConfig:
-        def __init__(self, **kwargs: Any) -> None:
-            self.kwargs = kwargs
-            self.url = kwargs["url"]
+    def _on_execute(client: Any, parts: tuple[Any, ...]) -> list[bytes]:
+        assert parts[:2] == ("SENTINEL", "get-master-addr-by-name")
+        if "26379" in client.url:
+            raise ConnectionError("seed 1 down")
+        return [expected_host.encode("ascii"), str(expected_port).encode("ascii")]
 
-    class _FakeSyncValkeyClient:
-        def __init__(self, cfg: Any) -> None:
-            if not isinstance(cfg, _FakeValkeyClientConfig):
-                msg = f"Expected ValkeyClientConfig, got {type(cfg).__name__}"
-                raise TypeError(msg)
-            self.cfg = cfg
-            self.closed = False
-            constructed_sync_configs.append(cfg)
-
-        def execute_command(self, *parts: Any) -> Any:
-            assert parts[:2] == ("SENTINEL", "get-master-addr-by-name")
-            if "26379" in self.cfg.url:
-                raise ConnectionError("seed 1 down")
-            return [b"10.0.0.9", b"6380"]
-
-        def close(self) -> None:
-            self.closed = True
-
-    class _FakeAsyncValkeyClient:
-        def __init__(self, cfg: Any) -> None:
-            if not isinstance(cfg, _FakeValkeyClientConfig):
-                msg = f"Expected ValkeyClientConfig, got {type(cfg).__name__}"
-                raise TypeError(msg)
-            self.cfg = cfg
-            self.closed = False
-            constructed_async_configs.append(cfg)
-
-        async def execute_command(self, *parts: Any) -> Any:
-            assert parts[:2] == ("SENTINEL", "get-master-addr-by-name")
-            if "26379" in self.cfg.url:
-                raise ConnectionError("seed 1 down")
-            return [b"10.0.0.11", b"6381"]
-
-        async def close(self) -> None:
-            self.closed = True
-
-    class _FakeValkeyModule:
-        ValkeyClientConfig = _FakeValkeyClientConfig
-        SyncValkeyClient = _FakeSyncValkeyClient
-        AsyncValkeyClient = _FakeAsyncValkeyClient
-
-    monkeypatch.setattr(valkey_sync_mod, "ensure_module", lambda *_args, **_kwargs: _FakeValkeyModule)
-    monkeypatch.setattr(valkey_async_mod, "ensure_module", lambda *_args, **_kwargs: _FakeValkeyModule)
+    fake_valkey_mod = _FakeValkeyModule(on_execute=_on_execute)
+    monkeypatch.setattr(valkey_sync_mod, "ensure_module", lambda *_args, **_kwargs: fake_valkey_mod)
+    monkeypatch.setattr(valkey_async_mod, "ensure_module", lambda *_args, **_kwargs: fake_valkey_mod)
 
     valkey_cfg = ValkeyConfig(
         url="valkey://127.0.0.1:6379/0",
@@ -990,24 +1095,16 @@ async def test_valkey_discover_sentinel_master_passes_valkey_client_config(
         client_name="vtb-sentinel",
     )
 
-    sync_driver = SyncValkeyDriver(valkey_cfg)
-    initial_sync_client: Any = sync_driver._client
-    assert sync_driver.discover_sentinel_master() == ("10.0.0.9", 6380)
-    assert initial_sync_client.closed is True
-    assert constructed_sync_configs[-1].url == "valkey://10.0.0.9:6380/0"
-    assert constructed_sync_configs[-1].kwargs["username"] == "svc"
-    assert constructed_sync_configs[-1].kwargs["password"] == "secret"
-    sync_driver.close()
-
-    async_driver = AsyncValkeyDriver(valkey_cfg)
-    initial_async_client: Any = async_driver._client
-    assert await async_driver.discover_sentinel_master() == ("10.0.0.11", 6381)
-    assert initial_async_client.closed is True
-    active_async_client: Any = async_driver._client
-    assert active_async_client.cfg.url == "valkey://10.0.0.11:6381/0"
-    assert active_async_client.cfg.kwargs["username"] == "svc"
-    assert active_async_client.cfg.kwargs["password"] == "secret"
-    await async_driver.close()
+    driver = _VALKEY_DRIVER_CLASSES[mode](valkey_cfg)
+    initial_client: Any = driver._client
+    assert await settle(mode, driver.discover_sentinel_master()) == (expected_host, expected_port)
+    assert initial_client.closed is True
+    active_client: Any = driver._client
+    assert active_client is fake_valkey_mod.constructed_clients[-1]
+    assert active_client.cfg.url == f"valkey://{expected_host}:{expected_port}/0"
+    assert active_client.cfg.kwargs["username"] == "svc"
+    assert active_client.cfg.kwargs["password"] == "secret"
+    await settle(mode, driver.close())
 
 
 def test_shared_resp3_error_subclass_and_offset() -> None:
@@ -1128,104 +1225,40 @@ async def test_native_non_cluster_clients_return_empty_slot_map(
         await async_valkey.close()
 
 
-@pytest.mark.parametrize(
-    ("backend", "is_async"),
-    [
-        pytest.param("redis", False, id="redis-sync"),
-        pytest.param("redis", True, id="redis-async"),
-        pytest.param("valkey", False, id="valkey-sync"),
-        pytest.param("valkey", True, id="valkey-async"),
-    ],
-)
+@pytest.mark.parametrize("engine", ["redis", "valkey"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("use_tls", [False, True], ids=["plain", "tls"])
 @pytest.mark.anyio
 async def test_discover_sentinel_master_preserves_tls_tracking_and_iam(
     monkeypatch: pytest.MonkeyPatch,
-    backend: str,
-    is_async: bool,
+    engine: Literal["redis", "valkey"],
+    mode: Literal["sync", "async"],
     use_tls: bool,
 ) -> None:
     """discover_sentinel_master preserves TLS scheme, tracking, IAM, protocol, and pool size across reconnects."""
-    constructed_clients: list[Any] = []
-    probe_clients: list[Any] = []
 
     def token_provider() -> str:
         return "test-token-placeholder"
 
-    class _FakeRedisClient:
-        def __init__(self, **kwargs: Any) -> None:
-            self.kwargs = kwargs
-            self.url = kwargs["url"]
-            self.closed = False
-            constructed_clients.append(self)
+    def _on_redis_execute(client: _FakeRedisClient, cmd: Any) -> list[bytes]:
+        assert cmd[:2] == ["SENTINEL", "get-master-addr-by-name"]
+        if "26379" in client.url:
+            raise ConnectionError("seed 1 down")
+        return [b"10.0.0.21", b"6382"]
 
-        def execute_command(self, cmd: Any) -> Any:
-            probe_clients.append(self)
-            assert cmd[:2] == ["SENTINEL", "get-master-addr-by-name"]
-            if "26379" in self.url:
-                raise ConnectionError("seed 1 down")
-            return [b"10.0.0.21", b"6382"]
+    def _on_valkey_execute(client: Any, parts: tuple[Any, ...]) -> list[bytes]:
+        assert parts[:2] == ("SENTINEL", "get-master-addr-by-name")
+        if "26379" in client.url:
+            raise ConnectionError("seed 1 down")
+        return [b"10.0.0.22", b"6383"]
 
-        def close(self) -> None:
-            self.closed = True
-
-    class _FakeAsyncRedisClient(_FakeRedisClient):
-        async def execute_command(self, cmd: Any) -> Any:
-            return super().execute_command(cmd)
-
-    class _FakeRedisModule:
-        SyncRedisClient = _FakeRedisClient
-        AsyncRedisClient = _FakeAsyncRedisClient
-
-    class _FakeValkeyClientConfig:
-        def __init__(self, **kwargs: Any) -> None:
-            self.kwargs = kwargs
-            self.url = kwargs["url"]
-
-    class _FakeValkeyClient:
-        def __init__(self, cfg: Any) -> None:
-            self.cfg = cfg
-            self.url = cfg.url
-            self.closed = False
-            constructed_clients.append(self)
-
-        def execute_command(self, *parts: Any) -> Any:
-            probe_clients.append(self)
-            assert parts[:2] == ("SENTINEL", "get-master-addr-by-name")
-            if "26379" in self.url:
-                raise ConnectionError("seed 1 down")
-            return [b"10.0.0.22", b"6383"]
-
-        def close(self) -> None:
-            self.closed = True
-
-    class _FakeAsyncValkeyClient:
-        def __init__(self, cfg: Any) -> None:
-            self.cfg = cfg
-            self.url = cfg.url
-            self.closed = False
-            constructed_clients.append(self)
-
-        async def execute_command(self, *parts: Any) -> Any:
-            probe_clients.append(self)
-            assert parts[:2] == ("SENTINEL", "get-master-addr-by-name")
-            if "26379" in self.url:
-                raise ConnectionError("seed 1 down")
-            return [b"10.0.0.22", b"6383"]
-
-        async def close(self) -> None:
-            self.closed = True
-
-    class _FakeValkeyModule:
-        ValkeyClientConfig = _FakeValkeyClientConfig
-        SyncValkeyClient = _FakeValkeyClient
-        AsyncValkeyClient = _FakeAsyncValkeyClient
-
-    if backend == "redis":
-        monkeypatch.setattr(redis_sync_mod, "ensure_module", lambda *_a, **_kw: _FakeRedisModule)
-        monkeypatch.setattr(redis_async_mod, "ensure_module", lambda *_a, **_kw: _FakeRedisModule)
+    fake_mod: _FakeRedisModule | _FakeValkeyModule
+    if engine == "redis":
+        fake_mod = _FakeRedisModule(on_execute=_on_redis_execute)
+        monkeypatch.setattr(redis_sync_mod, "ensure_module", lambda *_a, **_kw: fake_mod)
+        monkeypatch.setattr(redis_async_mod, "ensure_module", lambda *_a, **_kw: fake_mod)
         scheme = "rediss" if use_tls else "redis"
-        redis_cfg = RedisConfig(
+        cfg: Any = RedisConfig(
             url=f"{scheme}://127.0.0.1:6379/2",
             username="svc",
             password="test-token-placeholder",
@@ -1242,12 +1275,12 @@ async def test_discover_sentinel_master_preserves_tls_tracking_and_iam(
             iam_token_provider=token_provider,
             max_connections=64,
         )
-        driver: Any = AsyncRedisDriver(redis_cfg) if is_async else SyncRedisDriver(redis_cfg)
     else:
-        monkeypatch.setattr(valkey_sync_mod, "ensure_module", lambda *_a, **_kw: _FakeValkeyModule)
-        monkeypatch.setattr(valkey_async_mod, "ensure_module", lambda *_a, **_kw: _FakeValkeyModule)
+        fake_mod = _FakeValkeyModule(on_execute=_on_valkey_execute)
+        monkeypatch.setattr(valkey_sync_mod, "ensure_module", lambda *_a, **_kw: fake_mod)
+        monkeypatch.setattr(valkey_async_mod, "ensure_module", lambda *_a, **_kw: fake_mod)
         scheme = "valkeys" if use_tls else "valkey"
-        valkey_cfg = ValkeyConfig(
+        cfg = ValkeyConfig(
             url=f"{scheme}://127.0.0.1:6379/2",
             username="svc",
             password="test-token-placeholder",
@@ -1264,22 +1297,22 @@ async def test_discover_sentinel_master_preserves_tls_tracking_and_iam(
             iam_token_provider=token_provider,
             max_connections=64,
         )
-        driver = AsyncValkeyDriver(valkey_cfg) if is_async else SyncValkeyDriver(valkey_cfg)
 
+    driver: Any = _ENGINE_DRIVER_CLASSES[engine, mode](cfg)
     initial_client = driver._client
-    discovered = await driver.discover_sentinel_master() if is_async else driver.discover_sentinel_master()
+    discovered = await settle(mode, driver.discover_sentinel_master())
 
-    expected_addr = ("10.0.0.21", 6382) if backend == "redis" else ("10.0.0.22", 6383)
+    expected_addr = ("10.0.0.21", 6382) if engine == "redis" else ("10.0.0.22", 6383)
     assert discovered == expected_addr
     assert initial_client.closed is True
-    assert all(probe.url.startswith(f"{scheme}://") for probe in probe_clients)
-    assert all(probe.closed is True for probe in probe_clients)
+    assert all(probe.url.startswith(f"{scheme}://") for probe in fake_mod.probe_clients)
+    assert all(probe.closed is True for probe in fake_mod.probe_clients)
     assert driver.config.url == f"{scheme}://{expected_addr[0]}:{expected_addr[1]}/2"
     assert driver.config.uses_tls is use_tls
 
-    active_client = constructed_clients[-1]
+    active_client = fake_mod.constructed_clients[-1]
     assert driver._client is active_client
-    if backend == "redis":
+    if engine == "redis":
         kwargs = active_client.kwargs
         assert kwargs["url"] == f"{scheme}://10.0.0.21:6382/2"
         assert kwargs["username"] == "svc"
@@ -1306,137 +1339,68 @@ async def test_discover_sentinel_master_preserves_tls_tracking_and_iam(
         assert kwargs["token_provider"] is token_provider
         assert kwargs["pool_max_size"] == 64
 
-    rediscovered = await driver.discover_sentinel_master() if is_async else driver.discover_sentinel_master()
+    rediscovered = await settle(mode, driver.discover_sentinel_master())
     assert rediscovered == expected_addr
-    if is_async:
-        await driver.close()
-    else:
-        driver.close()
+    await settle(mode, driver.close())
 
 
-@pytest.mark.parametrize(
-    ("backend", "is_async"),
-    [
-        pytest.param("redis", False, id="redis-sync"),
-        pytest.param("redis", True, id="redis-async"),
-        pytest.param("valkey", False, id="valkey-sync"),
-        pytest.param("valkey", True, id="valkey-async"),
-    ],
-)
+@pytest.mark.parametrize("engine", ["redis", "valkey"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("empty_nodes", [False, True], ids=["all-fail", "empty-nodes"])
 @pytest.mark.anyio
 async def test_discover_sentinel_master_raises_last_failure_and_preserves_client(
     monkeypatch: pytest.MonkeyPatch,
-    backend: str,
-    is_async: bool,
+    engine: Literal["redis", "valkey"],
+    mode: Literal["sync", "async"],
     empty_nodes: bool,
 ) -> None:
     """discover_sentinel_master chains ImproperConfigurationError from the last failure without closing _client."""
-    probe_clients: list[Any] = []
 
-    class _FailingRedisClient:
-        def __init__(self, **kwargs: Any) -> None:
-            self.url = kwargs["url"]
-            self.closed = False
-
-        def execute_command(self, _cmd: Any) -> Any:
-            probe_clients.append(self)
-            if "26379" in self.url:
-                raise ConnectionError("seed 1 down")
-            raise TimeoutError("seed 2 timed out")
-
-        def close(self) -> None:
-            self.closed = True
-
-    class _FailingAsyncRedisClient(_FailingRedisClient):
-        async def execute_command(self, cmd: Any) -> Any:
-            return super().execute_command(cmd)
-
-    class _FailingRedisModule:
-        SyncRedisClient = _FailingRedisClient
-        AsyncRedisClient = _FailingAsyncRedisClient
-
-    class _FakeValkeyClientConfig:
-        def __init__(self, **kwargs: Any) -> None:
-            self.url = kwargs["url"]
-
-    class _FailingValkeyClient:
-        def __init__(self, cfg: Any) -> None:
-            self.url = cfg.url
-            self.closed = False
-
-        def execute_command(self, *_parts: Any) -> Any:
-            probe_clients.append(self)
-            if "26379" in self.url:
-                raise ConnectionError("seed 1 down")
-            raise TimeoutError("seed 2 timed out")
-
-        def close(self) -> None:
-            self.closed = True
-
-    class _FailingAsyncValkeyClient:
-        def __init__(self, cfg: Any) -> None:
-            self.url = cfg.url
-            self.closed = False
-
-        async def execute_command(self, *_parts: Any) -> Any:
-            probe_clients.append(self)
-            if "26379" in self.url:
-                raise ConnectionError("seed 1 down")
-            raise TimeoutError("seed 2 timed out")
-
-        async def close(self) -> None:
-            self.closed = True
-
-    class _FailingValkeyModule:
-        ValkeyClientConfig = _FakeValkeyClientConfig
-        SyncValkeyClient = _FailingValkeyClient
-        AsyncValkeyClient = _FailingAsyncValkeyClient
+    def _on_fail(client: Any, _cmd: Any) -> Any:
+        if "26379" in client.url:
+            raise ConnectionError("seed 1 down")
+        raise TimeoutError("seed 2 timed out")
 
     nodes: tuple[tuple[str, int], ...] = () if empty_nodes else (("127.0.0.1", 26379), ("127.0.0.1", 26380))
-    if backend == "redis":
-        monkeypatch.setattr(redis_sync_mod, "ensure_module", lambda *_a, **_kw: _FailingRedisModule)
-        monkeypatch.setattr(redis_async_mod, "ensure_module", lambda *_a, **_kw: _FailingRedisModule)
-        redis_cfg = RedisConfig(
+    fake_mod: _FakeRedisModule | _FakeValkeyModule
+    if engine == "redis":
+        fake_mod = _FakeRedisModule(on_execute=_on_fail)
+        monkeypatch.setattr(redis_sync_mod, "ensure_module", lambda *_a, **_kw: fake_mod)
+        monkeypatch.setattr(redis_async_mod, "ensure_module", lambda *_a, **_kw: fake_mod)
+        cfg: Any = RedisConfig(
             url="rediss://127.0.0.1:6379/0",
             topology="sentinel",
             sentinel_master_name="mymaster",
             sentinel_nodes=nodes,
         )
-        driver: Any = AsyncRedisDriver(redis_cfg) if is_async else SyncRedisDriver(redis_cfg)
     else:
-        monkeypatch.setattr(valkey_sync_mod, "ensure_module", lambda *_a, **_kw: _FailingValkeyModule)
-        monkeypatch.setattr(valkey_async_mod, "ensure_module", lambda *_a, **_kw: _FailingValkeyModule)
-        valkey_cfg = ValkeyConfig(
+        fake_mod = _FakeValkeyModule(on_execute=_on_fail)
+        monkeypatch.setattr(valkey_sync_mod, "ensure_module", lambda *_a, **_kw: fake_mod)
+        monkeypatch.setattr(valkey_async_mod, "ensure_module", lambda *_a, **_kw: fake_mod)
+        cfg = ValkeyConfig(
             url="valkeys://127.0.0.1:6379/0",
             topology="sentinel",
             sentinel_master_name="mymaster",
             sentinel_nodes=nodes,
         )
-        driver = AsyncValkeyDriver(valkey_cfg) if is_async else SyncValkeyDriver(valkey_cfg)
 
+    driver: Any = _ENGINE_DRIVER_CLASSES[engine, mode](cfg)
     initial_client = driver._client
     with pytest.raises(ImproperConfigurationError, match="mymaster") as exc_info:
-        if is_async:
-            await driver.discover_sentinel_master()
-        else:
-            driver.discover_sentinel_master()
+        await settle(mode, driver.discover_sentinel_master())
 
     if empty_nodes:
         assert exc_info.value.__cause__ is None
-        assert not probe_clients
+        assert not fake_mod.probe_clients
     else:
         assert isinstance(exc_info.value.__cause__, TimeoutError)
         assert "seed 2 timed out" in str(exc_info.value.__cause__)
-        assert len(probe_clients) == 2
-        assert all(probe.closed is True for probe in probe_clients)
+        assert len(fake_mod.probe_clients) == 2
+        assert all(probe.closed is True for probe in fake_mod.probe_clients)
 
     assert initial_client.closed is False
     assert driver._client is initial_client
-    if is_async:
-        await driver.close()
-    else:
-        driver.close()
+    await settle(mode, driver.close())
 
 
 @pytest.mark.parametrize(
@@ -1530,11 +1494,11 @@ def test_redis_and_valkey_azure_entra_config_scope_redaction_and_conflict(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("backend", ["redis", "valkey"])
+@pytest.mark.parametrize("engine", ["redis", "valkey"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_redis_and_valkey_drivers_azure_entra_wire_auth_refresh_and_auth_retry(
-    backend: str,
-    mode: str,
+    engine: Literal["redis", "valkey"],
+    mode: Literal["sync", "async"],
 ) -> None:
     """Sync and Async Redis/Valkey drivers pass Entra bearer tokens on wire, refresh pre-expiry, and retry WRONGPASS."""
     now = [1000.0]
@@ -1607,7 +1571,7 @@ async def test_redis_and_valkey_drivers_azure_entra_wire_auth_refresh_and_auth_r
                             if auth_pass in revoked_tokens:
                                 conn.sendall(b"-WRONGPASS invalid or revoked Entra token\r\n")
                                 continue
-                        conn.sendall(f"%2\r\n+server\r\n+{backend}\r\n+proto\r\n:3\r\n".encode("ascii"))
+                        conn.sendall(f"%2\r\n+server\r\n+{engine}\r\n+proto\r\n:3\r\n".encode("ascii"))
                     elif cmd == "AUTH":
                         auth_user = parts[1] if len(parts) > 2 else "default"
                         auth_pass = parts[2] if len(parts) > 2 else parts[1]
@@ -1655,13 +1619,12 @@ async def test_redis_and_valkey_drivers_azure_entra_wire_auth_refresh_and_auth_r
     accept_thread.start()
 
     try:
-        if backend == "redis":
+        if engine == "redis":
             cfg: Any = RedisConfig(
                 url=f"redis://127.0.0.1:{port}/0",
                 username="oid-123",
                 token_provider=provider,
             )
-            driver: Any = AsyncRedisDriver(cfg) if mode == "async" else SyncRedisDriver(cfg)
         else:
             cfg = ValkeyConfig(
                 url=f"valkey://127.0.0.1:{port}/0",
@@ -1670,62 +1633,38 @@ async def test_redis_and_valkey_drivers_azure_entra_wire_auth_refresh_and_auth_r
                 enable_client_side_caching=False,
                 enable_client_tracking=False,
             )
-            driver = AsyncValkeyDriver(cfg) if mode == "async" else SyncValkeyDriver(cfg)
+        driver: Any = _ENGINE_DRIVER_CLASSES[engine, mode](cfg)
 
         try:
             assert driver.config.token_provider is not None
             assert driver.config.token_provider.scope == AZURE_REDIS_SCOPE
 
-            if mode == "sync":
-                driver.set("k1", "v1")
-                assert driver.get("k1") == b"v1"
-                assert issued == ["test-token-placeholder-1"]
-                assert auth_headers[-1] == ("oid-123", "test-token-placeholder-1")
+            await settle(mode, driver.set("k1", "v1"))
+            assert await settle(mode, driver.get("k1")) == b"v1"
+            assert issued == ["test-token-placeholder-1"]
+            assert auth_headers[-1] == ("oid-123", "test-token-placeholder-1")
 
-                now[0] = 1480.0
-                assert driver.get("k1") == b"v1"
-                assert len(issued) == 2
-                assert auth_headers[-1] == ("oid-123", "test-token-placeholder-2")
+            now[0] = 1480.0
+            assert await settle(mode, driver.get("k1")) == b"v1"
+            assert len(issued) == 2
+            assert auth_headers[-1] == ("oid-123", "test-token-placeholder-2")
 
-                now[0] = 1970.0
-                driver.reconnect()
-                assert len(issued) == 3
-                assert auth_headers[-1] == ("oid-123", "test-token-placeholder-3")
+            now[0] = 1970.0
+            await settle(mode, driver.reconnect())
+            assert len(issued) == 3
+            assert auth_headers[-1] == ("oid-123", "test-token-placeholder-3")
 
-                revoked_tokens.add("test-token-placeholder-3")
-                assert driver.get("k1") == b"v1"
-                assert len(issued) == 4
-                assert auth_headers[-1] == ("oid-123", "test-token-placeholder-4")
-            else:
-                await driver.set("k1", "v1")
-                assert await driver.get("k1") == b"v1"
-                assert issued == ["test-token-placeholder-1"]
-                assert auth_headers[-1] == ("oid-123", "test-token-placeholder-1")
-
-                now[0] = 1480.0
-                assert await driver.get("k1") == b"v1"
-                assert len(issued) == 2
-                assert auth_headers[-1] == ("oid-123", "test-token-placeholder-2")
-
-                now[0] = 1970.0
-                await driver.reconnect()
-                assert len(issued) == 3
-                assert auth_headers[-1] == ("oid-123", "test-token-placeholder-3")
-
-                revoked_tokens.add("test-token-placeholder-3")
-                assert await driver.get("k1") == b"v1"
-                assert len(issued) == 4
-                assert auth_headers[-1] == ("oid-123", "test-token-placeholder-4")
+            revoked_tokens.add("test-token-placeholder-3")
+            assert await settle(mode, driver.get("k1")) == b"v1"
+            assert len(issued) == 4
+            assert auth_headers[-1] == ("oid-123", "test-token-placeholder-4")
 
             assert seen_scopes == [AZURE_REDIS_SCOPE] * 4
             for tok in issued:
                 assert tok not in repr(driver.config)
             assert "test-client-secret-placeholder" not in repr(driver.config)
         finally:
-            if mode == "async":
-                await driver.close()
-            else:
-                driver.close()
+            await settle(mode, driver.close())
     finally:
         stop_event.set()
         srv.close()
@@ -1734,27 +1673,19 @@ async def test_redis_and_valkey_drivers_azure_entra_wire_auth_refresh_and_auth_r
         accept_thread.join(timeout=2.0)
 
 
-@pytest.mark.parametrize(
-    ("backend", "is_async"),
-    [
-        pytest.param("redis", False, id="redis-sync"),
-        pytest.param("redis", True, id="redis-async"),
-        pytest.param("valkey", False, id="valkey-sync"),
-        pytest.param("valkey", True, id="valkey-async"),
-    ],
-)
+@pytest.mark.parametrize("engine", ["redis", "valkey"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("use_tls", [False, True], ids=["plain", "tls"])
 @pytest.mark.anyio
 async def test_discover_sentinel_master_preserves_azure_entra_token_provider_and_refreshes(
     monkeypatch: pytest.MonkeyPatch,
-    backend: str,
-    is_async: bool,
+    engine: Literal["redis", "valkey"],
+    mode: Literal["sync", "async"],
     use_tls: bool,
 ) -> None:
     """discover_sentinel_master preserves Entra token_provider on config and passes refreshed bearer passwords."""
     now = [1000.0]
     issued: list[str] = []
-    constructed_clients: list[Any] = []
 
     def _sync_fetch(scope: str) -> dict[str, Any]:
         assert scope == AZURE_REDIS_SCOPE
@@ -1772,70 +1703,21 @@ async def test_discover_sentinel_master_preserves_azure_entra_token_provider_and
         client_secret="test-client-secret-placeholder",
         refresh_margin_seconds=120.0,
         clock=lambda: now[0],
-        fetcher=_async_fetch if is_async else _sync_fetch,
+        fetcher=_async_fetch if mode == "async" else _sync_fetch,
     )
 
-    class _FakeRedisClient:
-        def __init__(self, **kwargs: Any) -> None:
-            self.kwargs = kwargs
-            self.url = kwargs["url"]
-            self.closed = False
-            constructed_clients.append(self)
+    def _on_redis_execute(_client: _FakeRedisClient, cmd: Any) -> list[bytes]:
+        assert cmd[:2] == ["SENTINEL", "get-master-addr-by-name"]
+        return [b"10.0.0.41", b"6384"]
 
-        def execute_command(self, cmd: Any) -> Any:
-            assert cmd[:2] == ["SENTINEL", "get-master-addr-by-name"]
-            return [b"10.0.0.41", b"6384"]
+    def _on_valkey_execute(_client: Any, _parts: tuple[Any, ...]) -> list[bytes]:
+        return [b"10.0.0.42", b"6385"]
 
-        def close(self) -> None:
-            self.closed = True
-
-    class _FakeAsyncRedisClient(_FakeRedisClient):
-        async def execute_command(self, cmd: Any) -> Any:
-            return super().execute_command(cmd)
-
-    class _FakeRedisModule:
-        SyncRedisClient = _FakeRedisClient
-        AsyncRedisClient = _FakeAsyncRedisClient
-
-    class _FakeValkeyClientConfig:
-        def __init__(self, **kwargs: Any) -> None:
-            self.kwargs = kwargs
-            self.url = kwargs["url"]
-
-    class _FakeValkeyClient:
-        def __init__(self, cfg: Any) -> None:
-            self.cfg = cfg
-            self.url = cfg.url
-            self.closed = False
-            constructed_clients.append(self)
-
-        def execute_command(self, *_parts: Any) -> Any:
-            return [b"10.0.0.42", b"6385"]
-
-        def close(self) -> None:
-            self.closed = True
-
-    class _FakeAsyncValkeyClient:
-        def __init__(self, cfg: Any) -> None:
-            self.cfg = cfg
-            self.url = cfg.url
-            self.closed = False
-            constructed_clients.append(self)
-
-        async def execute_command(self, *_parts: Any) -> Any:
-            return [b"10.0.0.42", b"6385"]
-
-        async def close(self) -> None:
-            self.closed = True
-
-    class _FakeValkeyModule:
-        ValkeyClientConfig = _FakeValkeyClientConfig
-        SyncValkeyClient = _FakeValkeyClient
-        AsyncValkeyClient = _FakeAsyncValkeyClient
-
-    if backend == "redis":
-        monkeypatch.setattr(redis_sync_mod, "ensure_module", lambda *_a, **_kw: _FakeRedisModule)
-        monkeypatch.setattr(redis_async_mod, "ensure_module", lambda *_a, **_kw: _FakeRedisModule)
+    fake_mod: _FakeRedisModule | _FakeValkeyModule
+    if engine == "redis":
+        fake_mod = _FakeRedisModule(on_execute=_on_redis_execute)
+        monkeypatch.setattr(redis_sync_mod, "ensure_module", lambda *_a, **_kw: fake_mod)
+        monkeypatch.setattr(redis_async_mod, "ensure_module", lambda *_a, **_kw: fake_mod)
         scheme = "rediss" if use_tls else "redis"
         cfg: Any = RedisConfig(
             url=f"{scheme}://127.0.0.1:6379/2",
@@ -1845,10 +1727,10 @@ async def test_discover_sentinel_master_preserves_azure_entra_token_provider_and
             sentinel_nodes=(("127.0.0.1", 26379),),
             token_provider=provider,
         )
-        driver: Any = AsyncRedisDriver(cfg) if is_async else SyncRedisDriver(cfg)
     else:
-        monkeypatch.setattr(valkey_sync_mod, "ensure_module", lambda *_a, **_kw: _FakeValkeyModule)
-        monkeypatch.setattr(valkey_async_mod, "ensure_module", lambda *_a, **_kw: _FakeValkeyModule)
+        fake_mod = _FakeValkeyModule(on_execute=_on_valkey_execute)
+        monkeypatch.setattr(valkey_sync_mod, "ensure_module", lambda *_a, **_kw: fake_mod)
+        monkeypatch.setattr(valkey_async_mod, "ensure_module", lambda *_a, **_kw: fake_mod)
         scheme = "valkeys" if use_tls else "valkey"
         cfg = ValkeyConfig(
             url=f"{scheme}://127.0.0.1:6379/2",
@@ -1858,16 +1740,16 @@ async def test_discover_sentinel_master_preserves_azure_entra_token_provider_and
             sentinel_nodes=(("127.0.0.1", 26379),),
             token_provider=provider,
         )
-        driver = AsyncValkeyDriver(cfg) if is_async else SyncValkeyDriver(cfg)
 
-    discovered = await driver.discover_sentinel_master() if is_async else driver.discover_sentinel_master()
-    expected_addr = ("10.0.0.41", 6384) if backend == "redis" else ("10.0.0.42", 6385)
+    driver: Any = _ENGINE_DRIVER_CLASSES[engine, mode](cfg)
+    discovered = await settle(mode, driver.discover_sentinel_master())
+    expected_addr = ("10.0.0.41", 6384) if engine == "redis" else ("10.0.0.42", 6385)
     assert discovered == expected_addr
     assert isinstance(driver.config.token_provider, AzureEntraTokenProvider)
     assert driver.config.token_provider.scope == AZURE_REDIS_SCOPE
 
-    master_client = constructed_clients[-1]
-    if backend == "redis":
+    master_client = fake_mod.constructed_clients[-1]
+    if engine == "redis":
         assert master_client.kwargs["username"] == "oid-123"
         assert master_client.kwargs["password"] == "test-token-placeholder-1"
         assert master_client.kwargs["enable_gcp_iam_auth"] is False
@@ -1877,20 +1759,17 @@ async def test_discover_sentinel_master_preserves_azure_entra_token_provider_and
         assert master_client.cfg.kwargs["enable_gcp_memorystore_iam"] is False
 
     now[0] = 1480.0
-    rediscovered = await driver.discover_sentinel_master() if is_async else driver.discover_sentinel_master()
+    rediscovered = await settle(mode, driver.discover_sentinel_master())
     assert rediscovered == expected_addr
-    refreshed_client = constructed_clients[-1]
-    if backend == "redis":
+    refreshed_client = fake_mod.constructed_clients[-1]
+    if engine == "redis":
         assert refreshed_client.kwargs["username"] == "oid-123"
         assert refreshed_client.kwargs["password"] == "test-token-placeholder-2"
     else:
         assert refreshed_client.cfg.kwargs["username"] == "oid-123"
         assert refreshed_client.cfg.kwargs["password"] == "test-token-placeholder-2"
 
-    if is_async:
-        await driver.close()
-    else:
-        driver.close()
+    await settle(mode, driver.close())
 
 
 class _ValkeyInMemoryRESPDriver:
@@ -2326,111 +2205,85 @@ def test_valkey_queue_backend_scheme_validation_and_missing_dep(
         reset_dependency_cache("vertebra._valkey")
 
 
-def test_sync_valkey_queue_store_full_lifecycle() -> None:
-    """Verify SyncValkeyQueueStore exports and full SyncQueueStore lifecycle."""
-    assert SyncValkeyQueueStore is DirectSyncValkeyQueueStore
-    assert issubclass(SyncValkeyQueueStore, resp_store_mod.RESPQueueStoreBase)
-    fake_driver = _ValkeyInMemoryRESPDriver()
-    store = SyncValkeyQueueStore(cast("Any", fake_driver), key_prefix="test:valkey")
-    assert isinstance(store, SyncQueueStore)
-    store.ensure_schema()
-
-    assert store.reserve_identity("idem-v1", job_id="vj-1", task_name="sync_job") is None
-    contender = store.reserve_identity("idem-v1", job_id="vj-2", task_name="other")
-    assert isinstance(contender, QueueReservation)
-    assert contender.job_id == "vj-1"
-    assert store.reset_identity("idem-v1", expected_job_id="wrong") is False
-
-    store.enqueue_many(
-        [
-            QueueEntry(
-                job_id="vj-done",
-                queue="v-alpha",
-                task_name="t1",
-                payload=b"{}",
-                completed_at_ms=100,
-                headers={"key": "vk-done"},
-            ),
-            QueueEntry(
-                job_id="vj-overdue",
-                queue="v-beta",
-                task_name="t2",
-                payload=b"{}",
-                expires_at_ms=500,
-            ),
-            QueueEntry(
-                job_id="vj-active",
-                queue="v-beta",
-                task_name="t3",
-                payload=b"{}",
-            ),
-        ]
-    )
-    assert [e.job_id for e in store.list_entries(queue=None)] == ["vj-done", "vj-overdue", "vj-active"]
-    assert store.expire_overdue(now_ms=600) == 1
-    assert store.claim(["v-alpha"], limit=1, worker_id="vw-0")[0].job_id == "vj-done"
-    assert store.ack("vj-done", attempt=1) is True
-    assert store.cleanup_terminal(before_ms=200) == 1
-    assert store.get_entry("vj-done") is None
-    assert store.get_reservation("idem-v1") == contender
-
-    claimed = store.claim(["v-beta"], limit=1, worker_id="vw-1")
-    assert len(claimed) == 1
-    assert store.assign_worker("vj-active", worker_id="vw-2", attempt=1) is True
-    assert store.touch_heartbeats(["vj-active"], heartbeat_at_ms=777) == 1
-    assert store.null_heartbeats(["vj-active"]) == 1
-    assert store.interrupt_task("vj-active", error="stop") is True
-    assert store.reset_identity("idem-v1", expected_job_id="vj-1") is True
-    assert store.acquire_lease("vcron", owner_id="vowner", ttl_seconds=10.0) is True
-    assert store.release_lease("vcron", owner_id="vowner") is True
-    store.close()
-    assert fake_driver.closed is True
+_VALKEY_QUEUE_STORE_SPECS: dict[Literal["sync", "async"], tuple[type[Any], type[Any], type[Any], type[Any]]] = {
+    "sync": (SyncValkeyQueueStore, DirectSyncValkeyQueueStore, _ValkeyInMemoryRESPDriver, SyncQueueStore),
+    "async": (AsyncValkeyQueueStore, DirectAsyncValkeyQueueStore, _ValkeyInMemoryAsyncRESPDriver, AsyncQueueStore),
+}
 
 
 @pytest.mark.anyio
-async def test_async_valkey_queue_store_full_lifecycle() -> None:
-    """Verify AsyncValkeyQueueStore exports and full AsyncQueueStore lifecycle."""
-    assert AsyncValkeyQueueStore is DirectAsyncValkeyQueueStore
-    assert issubclass(AsyncValkeyQueueStore, resp_store_mod.RESPQueueStoreBase)
-    fake_driver = _ValkeyInMemoryAsyncRESPDriver()
-    store = AsyncValkeyQueueStore(cast("Any", fake_driver), key_prefix="test:avalkey")
-    assert isinstance(store, AsyncQueueStore)
-    await store.ensure_schema()
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_valkey_queue_store_full_lifecycle(mode: Literal["sync", "async"]) -> None:
+    """Verify Sync/AsyncValkeyQueueStore exports and full QueueStore lifecycle."""
+    store_cls, direct_cls, driver_cls, protocol_cls = _VALKEY_QUEUE_STORE_SPECS[mode]
+    assert store_cls is direct_cls
+    assert issubclass(store_cls, resp_store_mod.RESPQueueStoreBase)
+    fake_driver = driver_cls()
+    store = store_cls(cast("Any", fake_driver), key_prefix=f"test:{mode}:valkey")
+    assert isinstance(store, protocol_cls)
+    await settle(mode, store.ensure_schema())
 
-    assert await store.reserve_identity("idem-av1", job_id="avj-1", task_name="async_job") is None
-    contender = await store.reserve_identity("idem-av1", job_id="avj-2", task_name="other")
+    assert await settle(mode, store.reserve_identity("idem-v1", job_id="vj-1", task_name="job")) is None
+    contender = await settle(mode, store.reserve_identity("idem-v1", job_id="vj-2", task_name="other"))
     assert isinstance(contender, QueueReservation)
-    assert contender.job_id == "avj-1"
+    assert contender.job_id == "vj-1"
+    assert await settle(mode, store.reset_identity("idem-v1", expected_job_id="wrong")) is False
 
-    await store.enqueue(
-        QueueEntry(
-            job_id="avj-done",
-            queue="av-alpha",
-            task_name="t1",
-            payload=b"{}",
-            completed_at_ms=100,
-        )
+    await settle(
+        mode,
+        store.enqueue_many(
+            [
+                QueueEntry(
+                    job_id="vj-done",
+                    queue="v-alpha",
+                    task_name="t1",
+                    payload=b"{}",
+                    completed_at_ms=100,
+                    headers={"key": "vk-done"},
+                ),
+                QueueEntry(
+                    job_id="vj-overdue",
+                    queue="v-beta",
+                    task_name="t2",
+                    payload=b"{}",
+                    expires_at_ms=500,
+                ),
+                QueueEntry(
+                    job_id="vj-active",
+                    queue="v-beta",
+                    task_name="t3",
+                    payload=b"{}",
+                ),
+            ]
+        ),
     )
-    await store.enqueue(
-        QueueEntry(
-            job_id="avj-overdue",
-            queue="av-beta",
-            task_name="t2",
-            payload=b"{}",
-            expires_at_ms=500,
-        )
-    )
-    assert [e.job_id for e in await store.list_entries(queue=None)] == ["avj-done", "avj-overdue"]
-    assert await store.expire_overdue(now_ms=600) == 1
-    claimed = await store.claim(["av-alpha"], limit=1, worker_id="vw-1")
+    assert [e.job_id for e in await settle(mode, store.list_entries(queue=None))] == [
+        "vj-done",
+        "vj-overdue",
+        "vj-active",
+    ]
+    assert await settle(mode, store.expire_overdue(now_ms=600)) == 1
+    assert (await settle(mode, store.claim(["v-alpha"], limit=1, worker_id="vw-0")))[0].job_id == "vj-done"
+    assert await settle(mode, store.ack("vj-done", attempt=1)) is True
+    assert await settle(mode, store.cleanup_terminal(before_ms=200)) == 1
+    assert await settle(mode, store.get_entry("vj-done")) is None
+    assert await settle(mode, store.get_reservation("idem-v1")) == contender
+
+    claimed = await settle(mode, store.claim(["v-beta"], limit=1, worker_id="vw-1"))
     assert len(claimed) == 1
-    assert await store.ack("avj-done", attempt=1) is True
-    assert await store.cleanup_terminal(before_ms=200) == 1
-    assert await store.get_entry("avj-done") is None
-    assert await store.get_reservation("idem-av1") == contender
-    assert await store.reset_identity("idem-av1", expected_job_id="avj-1") is True
-    await store.aclose()
-    assert fake_driver._sync.closed is True
+    assert await settle(mode, store.assign_worker("vj-active", worker_id="vw-2", attempt=1)) is True
+    assert await settle(mode, store.touch_heartbeats(["vj-active"], heartbeat_at_ms=777)) == 1
+    assert await settle(mode, store.null_heartbeats(["vj-active"])) == 1
+    assert await settle(mode, store.interrupt_task("vj-active", error="stop")) is True
+    assert await settle(mode, store.reset_identity("idem-v1", expected_job_id="vj-1")) is True
+    assert await settle(mode, store.acquire_lease("vcron", owner_id="vowner", ttl_seconds=10.0)) is True
+    assert await settle(mode, store.release_lease("vcron", owner_id="vowner")) is True
+    if mode == "async":
+        await store.aclose()
+        assert fake_driver._sync.closed is True
+    else:
+        store.close()
+        assert fake_driver.closed is True
 
 
 @pytest.mark.parametrize(
@@ -2562,22 +2415,10 @@ def test_resp_adapters_forward_tls_profile_to_native_clients() -> None:
 )
 async def test_async_redis_notify_detach_reader_suppresses_expected_loop_errors(expected_exc: Exception) -> None:
     """AsyncRedisNotificationSource.aclose suppresses OSError, RuntimeError, and ValueError from remove_reader."""
-
-    class _DummyClient:
-        def publish(self, channel: str, message: bytes | str) -> Any:
-            return None
-
-        def listener(self) -> Any:
-            return None
-
-    class _FailingLoop:
-        def remove_reader(self, fd: int) -> bool:
-            raise expected_exc
-
-    source = AsyncRedisNotificationSource(client=cast("Any", _DummyClient()))
+    source = AsyncRedisNotificationSource(client=cast("Any", _DummyNotifyClient()))
     source._reader_registered = True
     source._notifier_fd = 99
-    source._loop = cast("Any", _FailingLoop())
+    source._loop = cast("Any", _FailingRemoveReaderLoop(expected_exc))
     await source.aclose()
     assert source._reader_registered is False
     assert source._notifier_fd == -1
@@ -2587,22 +2428,9 @@ async def test_async_redis_notify_detach_reader_suppresses_expected_loop_errors(
 @pytest.mark.anyio
 async def test_async_redis_notify_detach_reader_propagates_unexpected_errors() -> None:
     """AsyncRedisNotificationSource.aclose propagates unexpected errors outside OSError/RuntimeError/ValueError."""
-
-    class _DummyClient:
-        def publish(self, channel: str, message: bytes | str) -> Any:
-            return None
-
-        def listener(self) -> Any:
-            return None
-
-    class _BrokenLoop:
-        def remove_reader(self, fd: int) -> bool:
-            msg = "unexpected remove_reader bug"
-            raise TypeError(msg)
-
-    source = AsyncRedisNotificationSource(client=cast("Any", _DummyClient()))
+    source = AsyncRedisNotificationSource(client=cast("Any", _DummyNotifyClient()))
     source._reader_registered = True
     source._notifier_fd = 99
-    source._loop = cast("Any", _BrokenLoop())
+    source._loop = cast("Any", _FailingRemoveReaderLoop(TypeError("unexpected remove_reader bug")))
     with pytest.raises(TypeError, match="unexpected remove_reader bug"):
         await source.aclose()

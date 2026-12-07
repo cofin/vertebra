@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import msgspec
 import pytest
 
-from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker
+from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker, settle
 from tests.unit.db.postgres_ports import (
     CountingAsyncClient,
     CountingAsyncPool,
@@ -374,368 +375,6 @@ class _AuthRejectingOncePool(FakeSyncPostgresPool):
         return super().execute_dml(sql, params, parameter_oids=parameter_oids, timeout=timeout)
 
 
-class _ItemRow(msgspec.Struct, frozen=True):
-    """Typed row schema used to verify typed select hydration."""
-
-    id: int
-    name: str
-
-
-def test_sync_cursor_query_matrix_and_error_classes() -> None:
-    """Sync driver executes select, tuples, command, update rowcount, named params, execute_many, and errors."""
-    cluster = FakePostgresCluster()
-    _seed_items_table(cluster)
-    pool = FakeSyncPostgresPool(cluster, max_size=2)
-    drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
-
-    try:
-        assert drv.select("SELECT 1 AS a") == [{"a": 1}]
-        assert drv.execute_with_description("SELECT 1 AS a, 2 AS b") == ([(1, 2)], ("a", "b"))
-        assert drv.execute_with_description("SET search_path TO public") == ([], ())
-
-        inserted = drv.execute_many(
-            "INSERT INTO items (id, name) VALUES (%s, %s)",
-            [(1, "one"), (2, "two"), (3, "three")],
-        )
-        assert inserted == 3
-
-        updated = drv.execute("UPDATE items SET name = 'updated' WHERE id IN (1, 2)")
-        assert updated == 2
-
-        named = drv.select("SELECT id, name FROM items WHERE id = %(x)s", {"x": 3})
-        assert named == [{"id": 3, "name": "three"}]
-
-        with pytest.raises(IntegrityError):
-            drv.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (1, "duplicate"))
-    finally:
-        drv.close()
-
-    with pytest.raises(InterfaceError):
-        drv.select("SELECT 1 AS a")
-
-
-def test_sync_cursor_method_session_and_lazy_begin_contracts() -> None:
-    """``driver.cursor()`` selects pinned session or pool without taking a lease and rejects pooled lazy_begin."""
-    cluster = FakePostgresCluster()
-    _seed_items_table(cluster)
-    pool = FakeSyncPostgresPool(cluster, max_size=2)
-    broker = RecordingBroker()
-    drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=broker)
-
-    try:
-        pool_cur = drv.cursor()
-        pool_cur.execute("SELECT 1 AS a")
-        assert pool_cur.fetchall() == [(1,)]
-        assert len(broker.acquire_calls) == 0
-
-        with pytest.raises(InterfaceError, match="lazy_begin needs a session; this driver is pooled"):
-            drv.cursor(lazy_begin=True)
-        assert len(broker.acquire_calls) == 0
-
-        with drv.transaction():
-            assert len(broker.acquire_calls) == 1
-            tx_cur = drv.cursor(lazy_begin=True)
-            tx_cur.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (10, "tx"))
-            assert len(broker.acquire_calls) == 1
-        assert len(broker.release_calls) == 1
-
-        scope_cfg = TenantScopeConfig(setting_name="app.tenant_id")
-        with SyncTenantConnectionScope(drv, "tenant-cur", scope_cfg):
-            assert len(broker.acquire_calls) == 2
-            tenant_cur = drv.cursor(lazy_begin=True)
-            tenant_cur.execute("SELECT current_setting($1)", ("app.tenant_id",))
-            assert tenant_cur.fetchall() == [("tenant-cur",)]
-            assert len(broker.acquire_calls) == 2
-        assert len(broker.release_calls) == 2
-    finally:
-        drv.close()
-
-    with pytest.raises(InterfaceError):
-        drv.cursor()
-
-
-@pytest.mark.parametrize("mode", ["no_broker", "transaction", "autocommit", "error", "refused"])
-def test_sync_broker_checkout_lease_counts(mode: str) -> None:
-    """Broker leases are acquired once per checkout, released on error, skipped when absent, and refusals raise."""
-    cluster = FakePostgresCluster()
-    _seed_items_table(cluster)
-    pool = FakeSyncPostgresPool(cluster, max_size=2)
-
-    if mode == "no_broker":
-        unused_broker = RecordingBroker()
-        drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=None)
-        try:
-            for idx in range(10):
-                assert drv.select("SELECT $1 AS n", (idx,)) == [{"n": idx}]
-            assert len(unused_broker.acquire_calls) == 0
-            assert len(unused_broker.release_calls) == 0
-        finally:
-            drv.close()
-        return
-
-    broker = RecordingBroker(refuse=mode == "refused")
-    drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=broker)
-    try:
-        if mode == "transaction":
-            with drv.transaction():
-                for idx in range(5):
-                    drv.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (idx + 1, f"row-{idx}"))
-            assert len(broker.acquire_calls) == 1
-            assert len(broker.release_calls) == 1
-        elif mode == "autocommit":
-            for idx in range(3):
-                assert drv.select("SELECT $1 AS n", (idx,)) == [{"n": idx}]
-            assert len(broker.acquire_calls) == 3
-            assert len(broker.release_calls) == 3
-        elif mode == "error":
-            drv.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (1, "seed"))
-            with pytest.raises(IntegrityError):
-                drv.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (1, "dup"))
-            assert len(broker.acquire_calls) == 2
-            assert len(broker.release_calls) == 2
-        else:
-            with pytest.raises(PoolExhaustedError):
-                drv.select("SELECT 1 AS a")
-            assert len(broker.acquire_calls) == 1
-            assert len(broker.release_calls) == 0
-            broker.refuse = False
-            assert drv.select("SELECT 1 AS a") == [{"a": 1}]
-            assert len(broker.release_calls) == 1
-    finally:
-        drv.close()
-
-
-def test_sync_pool_auth_rejection_retries_once() -> None:
-    """A 28P01 authentication rejection on the pool refreshes the token provider and retries once."""
-    cluster = FakePostgresCluster()
-    pool = _AuthRejectingOncePool(cluster)
-    token_provider = _StubTokenProvider()
-    cfg = PostgreSQLConfig(token_provider=token_provider)
-    drv = SyncPostgreSQLDriver(cfg, pool=pool)
-    try:
-        assert drv.select("SELECT 1 AS a") == [{"a": 1}]
-        assert pool.execute_attempts == 2
-        assert token_provider.invalidate_calls == 1
-        assert token_provider.resolve_calls == [True]
-    finally:
-        drv.close()
-
-
-def test_sync_pool_auth_rejection_without_token_provider_propagates_once() -> None:
-    """A 28P01 authentication rejection without a token provider propagates after one attempt."""
-    cluster = FakePostgresCluster()
-    pool = _AuthRejectingOncePool(cluster)
-    drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
-    try:
-        with pytest.raises(OperationalError, match="28P01"):
-            drv.select("SELECT 1 AS a")
-        assert pool.execute_attempts == 1
-    finally:
-        drv.close()
-
-
-def test_sync_single_call_pool_route_counts_one_call_per_method() -> None:
-    """Each of the eight sync query methods makes exactly one native pool call with no cursor or acquire."""
-    cluster = FakePostgresCluster()
-    _seed_items_table(cluster)
-    pool = CountingSyncPool(cluster, max_size=2)
-    drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool).connect()
-
-    try:
-        assert drv.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (1, "alpha")) == 1
-        assert pool.calls == ["execute_dml"]
-
-        assert drv.execute_dml("INSERT INTO items (id, name) VALUES ($1, $2)", (2, "beta")) == (1, None)
-        assert pool.calls == ["execute_dml", "execute_dml"]
-
-        assert drv.execute_dml("UPDATE items SET name = 'updated' WHERE id IN (1, 2)") == (2, None)
-        assert pool.calls == ["execute_dml", "execute_dml", "execute_dml"]
-
-        pool.calls.clear()
-
-        assert drv.select("SELECT id, name FROM items ORDER BY id") == [
-            {"id": 1, "name": "updated"},
-            {"id": 2, "name": "updated"},
-        ]
-        assert drv.select_one("SELECT id, name FROM items WHERE id = $1", (1,)) == {"id": 1, "name": "updated"}
-        assert drv.select_one_or_none("SELECT id, name FROM items WHERE id = $1", (99,)) is None
-        assert drv.select_value("SELECT name FROM items WHERE id = $1", (2,)) == "updated"
-        assert drv.execute_with_description("SELECT id, name FROM items WHERE id = $1", (1,)) == (
-            [(1, "updated")],
-            ("id", "name"),
-        )
-        assert drv.execute_tuples("SELECT id FROM items ORDER BY id") == [(1,), (2,)]
-        assert drv.execute("UPDATE items SET name = $1 WHERE id = $2", ("one", 1)) == 1
-        assert drv.execute_dml("UPDATE items SET name = $1 WHERE id = $2", ("two", 2)) == (1, None)
-
-        assert pool.calls == [
-            "fetch_dicts",
-            "fetch_dicts",
-            "fetch_dicts",
-            "fetch_value",
-            "fetch_rows",
-            "fetch_rows",
-            "execute_dml",
-            "execute_dml",
-        ]
-        assert "cursor" not in pool.calls
-        assert "acquire" not in pool.calls
-
-        pool.calls.clear()
-        typed = drv.select("SELECT id, name FROM items ORDER BY id", schema_type=_ItemRow)
-        assert typed == [_ItemRow(id=1, name="one"), _ItemRow(id=2, name="two")]
-        assert pool.calls == ["fetch_rows"]
-    finally:
-        drv.close()
-
-
-def test_sync_single_call_pinned_transaction_and_tenant_routes() -> None:
-    """Pinned transaction and tenant scopes run statements directly on the pinned client with zero pool single-calls."""
-    cluster = FakePostgresCluster()
-    _seed_items_table(cluster)
-    pool = CountingSyncPool(cluster, max_size=2)
-    drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool).connect()
-
-    try:
-        drv.begin()
-        pinned_client = pool.active[0]
-        assert isinstance(pinned_client, CountingSyncClient)
-        assert drv.execute_dml("INSERT INTO items (id, name) VALUES ($1, $2)", (10, "tx-a")) == (1, None)
-        assert drv.select("SELECT id, name FROM items WHERE id = $1", (10,)) == [{"id": 10, "name": "tx-a"}]
-        assert drv.select_value("SELECT name FROM items WHERE id = $1", (10,)) == "tx-a"
-        drv.commit()
-
-        assert pool.calls == ["acquire"]
-        assert pinned_client.calls == ["execute_dml", "fetch_dicts", "fetch_value"]
-        assert "cursor" not in pinned_client.calls
-
-        pool.calls.clear()
-        pinned_client.calls.clear()
-        drv.begin()
-        tx_all_client = pool.active[0]
-        assert isinstance(tx_all_client, CountingSyncClient)
-        assert drv.select("SELECT id, name FROM items WHERE id = $1", (10,)) == [{"id": 10, "name": "tx-a"}]
-        assert drv.select_one("SELECT id, name FROM items WHERE id = $1", (10,)) == {"id": 10, "name": "tx-a"}
-        assert drv.select_one_or_none("SELECT id, name FROM items WHERE id = $1", (99,)) is None
-        assert drv.select_value("SELECT name FROM items WHERE id = $1", (10,)) == "tx-a"
-        assert drv.execute_with_description("SELECT id FROM items WHERE id = $1", (10,)) == ([(10,)], ("id",))
-        assert drv.execute_tuples("SELECT id FROM items WHERE id = $1", (10,)) == [(10,)]
-        assert drv.execute("UPDATE items SET name = $1 WHERE id = $2", ("tx-b", 10)) == 1
-        assert drv.execute_dml("UPDATE items SET name = $1 WHERE id = $2", ("tx-c", 10)) == (1, None)
-        drv.commit()
-
-        assert pool.calls == ["acquire"]
-        assert tx_all_client.calls == [
-            "fetch_dicts",
-            "fetch_dicts",
-            "fetch_dicts",
-            "fetch_value",
-            "fetch_rows",
-            "fetch_rows",
-            "execute_dml",
-            "execute_dml",
-        ]
-        assert "cursor" not in tx_all_client.calls
-
-        pool.calls.clear()
-        tx_all_client.calls.clear()
-        scope_cfg = TenantScopeConfig(setting_name="app.tenant_id")
-        with SyncTenantConnectionScope(drv, "tenant-z", scope_cfg):
-            tenant_client = pool.active[0]
-            assert isinstance(tenant_client, CountingSyncClient)
-            assert drv.select("SELECT id FROM items WHERE id = $1", (10,)) == [{"id": 10}]
-            assert drv.select_one("SELECT id FROM items WHERE id = $1", (10,)) == {"id": 10}
-            assert drv.select_one_or_none("SELECT id FROM items WHERE id = $1", (99,)) is None
-            assert drv.select_value("SELECT current_setting($1)", ("app.tenant_id",)) == "tenant-z"
-            assert drv.execute_with_description("SELECT id FROM items WHERE id = $1", (10,)) == ([(10,)], ("id",))
-            assert drv.execute_tuples("SELECT id FROM items WHERE id = $1", (10,)) == [(10,)]
-            assert drv.execute("UPDATE items SET name = $1 WHERE id = $2", ("tenant-1", 10)) == 1
-            assert drv.execute_dml("UPDATE items SET name = $1 WHERE id = $2", ("tenant-2", 10)) == (1, None)
-
-        assert pool.calls == ["acquire"]
-        assert tenant_client.calls == [
-            "execute_dml",
-            "fetch_dicts",
-            "fetch_dicts",
-            "fetch_dicts",
-            "fetch_value",
-            "fetch_rows",
-            "fetch_rows",
-            "execute_dml",
-            "execute_dml",
-            "execute_dml",
-        ]
-        assert "cursor" not in tenant_client.calls
-    finally:
-        drv.close()
-
-
-def test_sync_single_call_value_options_not_found_and_trace_comment() -> None:
-    """``select_value`` handles NotFoundError, value_type coercion, timeout/parameter_oids, and traceparent comments."""
-    cluster = FakePostgresCluster()
-    _seed_items_table(cluster)
-    pool = CountingSyncPool(cluster, max_size=2)
-    drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool).connect()
-
-    try:
-        with pytest.raises(NotFoundError, match="Query returned no rows"):
-            drv.select_value("SELECT id FROM items WHERE id = $1", (999,))
-
-        assert drv.select_value("SELECT '5'", value_type=int) == 5
-
-        assert drv.select_value("SELECT $1", (42,), timeout=1.5, parameter_oids=(23,)) == 42
-        last_method, _, _, last_oids, last_timeout = pool.recorded_calls[-1]
-        assert last_method == "fetch_value"
-        assert last_oids == (23,)
-        assert last_timeout == 1.5
-
-        ctx = TraceContext.generate()
-        prev_ctx = TraceContext.current()
-        TraceContext.set_current(ctx)
-        try:
-            assert drv.select_value("SELECT 7") == 7
-        finally:
-            TraceContext.set_current(prev_ctx)
-        traced_sql = pool.recorded_calls[-1][1]
-        assert traced_sql.endswith(f"/*traceparent='{ctx.format()}'*/")
-    finally:
-        drv.close()
-
-
-def test_sync_single_call_closed_and_reopen_uses_pool_route(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Closing clears ``_fast_pool`` so queries raise InterfaceError, and ``connect()`` restores the pool route."""
-    cluster = FakePostgresCluster()
-    created_pools: list[CountingSyncPool] = []
-
-    def _make_pool(**kwargs: Any) -> CountingSyncPool:
-        _ = kwargs
-        pool = CountingSyncPool(cluster, max_size=2)
-        created_pools.append(pool)
-        return pool
-
-    monkeypatch.setattr(
-        PostgreSQLCore,
-        "resolve_native_module",
-        staticmethod(lambda: SimpleNamespace(SyncPostgresPool=_make_pool)),
-    )
-
-    drv = SyncPostgreSQLDriver(PostgreSQLConfig()).connect()
-    assert drv.select("SELECT 1 AS a") == [{"a": 1}]
-    assert created_pools[0].calls == ["fetch_dicts"]
-
-    drv.close()
-    with pytest.raises(InterfaceError):
-        drv.select("SELECT 1 AS a")
-
-    drv.connect()
-    try:
-        assert drv.select("SELECT 2 AS b") == [{"b": 2}]
-        assert len(created_pools) == 2
-        assert created_pools[1].calls == ["fetch_dicts"]
-    finally:
-        drv.close()
-
-
 class _AsyncAuthRejectingOncePool(FakeAsyncPostgresPool):
     """Async pool double whose single-call methods raise a 28P01 auth rejection while configured."""
 
@@ -800,143 +439,215 @@ class _AsyncAuthRejectingOncePool(FakeAsyncPostgresPool):
         return await super().execute_dml(sql, params, parameter_oids=parameter_oids, timeout=timeout)
 
 
+class _ItemRow(msgspec.Struct, frozen=True):
+    """Typed row schema used to verify typed select hydration."""
+
+    id: int
+    name: str
+
+
+_DRIVER_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": SyncPostgreSQLDriver,
+    "async": AsyncPostgreSQLDriver,
+}
+_POOL_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": FakeSyncPostgresPool,
+    "async": FakeAsyncPostgresPool,
+}
+_COUNTING_POOL_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": CountingSyncPool,
+    "async": CountingAsyncPool,
+}
+_COUNTING_CLIENT_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": CountingSyncClient,
+    "async": CountingAsyncClient,
+}
+_BROKER_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": RecordingBroker,
+    "async": AsyncRecordingBroker,
+}
+_TENANT_SCOPE_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": SyncTenantConnectionScope,
+    "async": AsyncTenantConnectionScope,
+}
+_AUTH_REJECTING_POOL_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
+    "sync": _AuthRejectingOncePool,
+    "async": _AsyncAuthRejectingOncePool,
+}
+_NATIVE_POOL_ATTR_NAMES: dict[Literal["sync", "async"], str] = {
+    "sync": "SyncPostgresPool",
+    "async": "AsyncPostgresPool",
+}
+
+
+@contextlib.asynccontextmanager
+async def _enter_cm(mode: Literal["sync", "async"], cm: Any) -> AsyncIterator[Any]:
+    """Enter a sync or async context manager based strictly on ``mode``."""
+    if mode == "async":
+        async with cm as value:
+            yield value
+    else:
+        with cm as value:
+            yield value
+
+
 @pytest.mark.anyio
-async def test_async_cursor_query_matrix_and_error_classes() -> None:
-    """Async driver executes select, tuples, command, update rowcount, named params, execute_many, and errors."""
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_cursor_query_matrix_and_error_classes(mode: Literal["sync", "async"]) -> None:
+    """Sync and async drivers execute select, tuples, command, update rowcount, named params, execute_many, and errors."""
     cluster = FakePostgresCluster()
     _seed_items_table(cluster)
-    pool = FakeAsyncPostgresPool(cluster, max_size=2)
-    drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
+    pool = _POOL_CLASSES[mode](cluster, max_size=2)
+    drv = _DRIVER_CLASSES[mode](PostgreSQLConfig(), pool=pool)
 
     try:
-        assert await drv.select("SELECT 1 AS a") == [{"a": 1}]
-        assert await drv.execute_with_description("SELECT 1 AS a, 2 AS b") == ([(1, 2)], ("a", "b"))
-        assert await drv.execute_with_description("SET search_path TO public") == ([], ())
+        assert await settle(mode, drv.select("SELECT 1 AS a")) == [{"a": 1}]
+        assert await settle(mode, drv.execute_with_description("SELECT 1 AS a, 2 AS b")) == ([(1, 2)], ("a", "b"))
+        assert await settle(mode, drv.execute_with_description("SET search_path TO public")) == ([], ())
 
-        inserted = await drv.execute_many(
-            "INSERT INTO items (id, name) VALUES (%s, %s)",
-            [(1, "one"), (2, "two"), (3, "three")],
+        inserted = await settle(
+            mode,
+            drv.execute_many(
+                "INSERT INTO items (id, name) VALUES (%s, %s)",
+                [(1, "one"), (2, "two"), (3, "three")],
+            ),
         )
         assert inserted == 3
 
-        updated = await drv.execute("UPDATE items SET name = 'updated' WHERE id IN (1, 2)")
+        updated = await settle(mode, drv.execute("UPDATE items SET name = 'updated' WHERE id IN (1, 2)"))
         assert updated == 2
 
-        named = await drv.select("SELECT id, name FROM items WHERE id = %(x)s", {"x": 3})
+        named = await settle(mode, drv.select("SELECT id, name FROM items WHERE id = %(x)s", {"x": 3}))
         assert named == [{"id": 3, "name": "three"}]
 
         with pytest.raises(IntegrityError):
-            await drv.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (1, "duplicate"))
+            await settle(mode, drv.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (1, "duplicate")))
     finally:
-        await drv.close()
+        await settle(mode, drv.close())
 
     with pytest.raises(InterfaceError):
-        await drv.select("SELECT 1 AS a")
+        await settle(mode, drv.select("SELECT 1 AS a"))
 
 
 @pytest.mark.anyio
-async def test_async_cursor_method_session_and_lazy_begin_contracts() -> None:
-    """Async ``driver.cursor()`` selects pinned session or pool without taking a lease and rejects pooled lazy_begin."""
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_cursor_method_session_and_lazy_begin_contracts(mode: Literal["sync", "async"]) -> None:
+    """``driver.cursor()`` selects pinned session or pool without taking a lease and rejects pooled lazy_begin."""
     cluster = FakePostgresCluster()
     _seed_items_table(cluster)
-    pool = FakeAsyncPostgresPool(cluster, max_size=2)
-    broker = AsyncRecordingBroker()
-    drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=broker)
+    pool = _POOL_CLASSES[mode](cluster, max_size=2)
+    broker = _BROKER_CLASSES[mode]()
+    drv = _DRIVER_CLASSES[mode](PostgreSQLConfig(), pool=pool, broker=broker)
 
     try:
         pool_cur = drv.cursor()
-        await pool_cur.execute("SELECT 1 AS a")
-        assert await pool_cur.fetchall() == [(1,)]
+        await settle(mode, pool_cur.execute("SELECT 1 AS a"))
+        assert await settle(mode, pool_cur.fetchall()) == [(1,)]
         assert len(broker.acquire_calls) == 0
 
         with pytest.raises(InterfaceError, match="lazy_begin needs a session; this driver is pooled"):
             drv.cursor(lazy_begin=True)
         assert len(broker.acquire_calls) == 0
 
-        async with drv.transaction():
+        async with _enter_cm(mode, drv.transaction()):
             assert len(broker.acquire_calls) == 1
             tx_cur = drv.cursor(lazy_begin=True)
-            await tx_cur.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (10, "tx"))
+            await settle(mode, tx_cur.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (10, "tx")))
             assert len(broker.acquire_calls) == 1
         assert len(broker.release_calls) == 1
 
         scope_cfg = TenantScopeConfig(setting_name="app.tenant_id")
-        async with AsyncTenantConnectionScope(drv, "tenant-cur", scope_cfg):
+        async with _enter_cm(mode, _TENANT_SCOPE_CLASSES[mode](drv, "tenant-cur", scope_cfg)):
             assert len(broker.acquire_calls) == 2
             tenant_cur = drv.cursor(lazy_begin=True)
-            await tenant_cur.execute("SELECT current_setting($1)", ("app.tenant_id",))
-            assert await tenant_cur.fetchall() == [("tenant-cur",)]
+            await settle(mode, tenant_cur.execute("SELECT current_setting($1)", ("app.tenant_id",)))
+            assert await settle(mode, tenant_cur.fetchall()) == [("tenant-cur",)]
             assert len(broker.acquire_calls) == 2
         assert len(broker.release_calls) == 2
     finally:
-        await drv.close()
+        await settle(mode, drv.close())
 
     with pytest.raises(InterfaceError):
         drv.cursor()
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("mode", ["no_broker", "transaction", "autocommit", "error", "refused", "cancel"])
-async def test_async_broker_checkout_lease_counts(mode: str) -> None:
-    """Async broker leases are acquired once per checkout, released on cancel/error, skipped when absent; refusals raise."""
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("scenario", ["no_broker", "transaction", "autocommit", "error", "refused"])
+async def test_broker_checkout_lease_counts(mode: Literal["sync", "async"], scenario: str) -> None:
+    """Broker leases are acquired once per checkout, released on error, skipped when absent, and refusals raise."""
     cluster = FakePostgresCluster()
     _seed_items_table(cluster)
-    pool = FakeAsyncPostgresPool(cluster, max_size=2)
+    pool = _POOL_CLASSES[mode](cluster, max_size=2)
 
-    if mode == "no_broker":
-        unused_broker = AsyncRecordingBroker()
-        drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=None)
+    if scenario == "no_broker":
+        unused_broker = _BROKER_CLASSES[mode]()
+        drv = _DRIVER_CLASSES[mode](PostgreSQLConfig(), pool=pool, broker=None)
         try:
             for idx in range(10):
-                assert await drv.select("SELECT $1 AS n", (idx,)) == [{"n": idx}]
+                assert await settle(mode, drv.select("SELECT $1 AS n", (idx,))) == [{"n": idx}]
             assert len(unused_broker.acquire_calls) == 0
             assert len(unused_broker.release_calls) == 0
         finally:
-            await drv.close()
+            await settle(mode, drv.close())
         return
 
-    broker = AsyncRecordingBroker(refuse=mode == "refused")
-    drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=broker)
+    broker = _BROKER_CLASSES[mode](refuse=scenario == "refused")
+    drv = _DRIVER_CLASSES[mode](PostgreSQLConfig(), pool=pool, broker=broker)
     try:
-        if mode == "transaction":
-            async with drv.transaction():
+        if scenario == "transaction":
+            async with _enter_cm(mode, drv.transaction()):
                 for idx in range(5):
-                    await drv.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (idx + 1, f"row-{idx}"))
+                    await settle(
+                        mode, drv.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (idx + 1, f"row-{idx}"))
+                    )
             assert len(broker.acquire_calls) == 1
             assert len(broker.release_calls) == 1
-        elif mode == "autocommit":
+        elif scenario == "autocommit":
             for idx in range(3):
-                assert await drv.select("SELECT $1 AS n", (idx,)) == [{"n": idx}]
+                assert await settle(mode, drv.select("SELECT $1 AS n", (idx,))) == [{"n": idx}]
             assert len(broker.acquire_calls) == 3
             assert len(broker.release_calls) == 3
-        elif mode == "error":
-            await drv.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (1, "seed"))
+        elif scenario == "error":
+            await settle(mode, drv.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (1, "seed")))
             with pytest.raises(IntegrityError):
-                await drv.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (1, "dup"))
+                await settle(mode, drv.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (1, "dup")))
             assert len(broker.acquire_calls) == 2
             assert len(broker.release_calls) == 2
-        elif mode == "cancel":
-            cluster.query_started_event = asyncio.Event()
-            cluster.query_release_event = asyncio.Event()
-
-            async def _blocked_query() -> None:
-                await drv.select("SELECT 1 AS a")
-
-            task = asyncio.create_task(_blocked_query())
-            await cluster.query_started_event.wait()
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert len(broker.acquire_calls) == 1
-            assert len(broker.release_calls) == 1
         else:
             with pytest.raises(PoolExhaustedError):
-                await drv.select("SELECT 1 AS a")
+                await settle(mode, drv.select("SELECT 1 AS a"))
             assert len(broker.acquire_calls) == 1
             assert len(broker.release_calls) == 0
             broker.refuse = False
-            assert await drv.select("SELECT 1 AS a") == [{"a": 1}]
+            assert await settle(mode, drv.select("SELECT 1 AS a")) == [{"a": 1}]
             assert len(broker.release_calls) == 1
+    finally:
+        await settle(mode, drv.close())
+
+
+@pytest.mark.anyio
+async def test_async_broker_checkout_lease_cancel() -> None:
+    """Cancelling an in-flight async broker checkout releases the acquired lease."""
+    cluster = FakePostgresCluster()
+    _seed_items_table(cluster)
+    pool = FakeAsyncPostgresPool(cluster, max_size=2)
+    broker = AsyncRecordingBroker()
+    drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool, broker=broker)
+    try:
+        cluster.query_started_event = asyncio.Event()
+        cluster.query_release_event = asyncio.Event()
+
+        async def _blocked_query() -> None:
+            await drv.select("SELECT 1 AS a")
+
+        task = asyncio.create_task(_blocked_query())
+        await cluster.query_started_event.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(broker.acquire_calls) == 1
+        assert len(broker.release_calls) == 1
     finally:
         cluster.query_started_event = None
         cluster.query_release_event = None
@@ -944,84 +655,88 @@ async def test_async_broker_checkout_lease_counts(mode: str) -> None:
 
 
 @pytest.mark.anyio
-async def test_async_concurrent_select_tasks() -> None:
-    """Twenty concurrent tasks calling ``select`` on one async driver all succeed with their own rows."""
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_pool_auth_rejection_retries_once(mode: Literal["sync", "async"]) -> None:
+    """A 28P01 authentication rejection on the pool refreshes the token provider and retries once."""
     cluster = FakePostgresCluster()
-    pool = FakeAsyncPostgresPool(cluster, max_size=20)
-    drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
-    try:
-        results = await asyncio.gather(*(drv.select("SELECT $1 AS n", (idx,)) for idx in range(20)))
-        assert results == [[{"n": idx}] for idx in range(20)]
-    finally:
-        await drv.close()
-
-
-@pytest.mark.anyio
-async def test_async_pool_auth_rejection_retries_once() -> None:
-    """A 28P01 authentication rejection on the async pool refreshes the token provider and retries once."""
-    cluster = FakePostgresCluster()
-    pool = _AsyncAuthRejectingOncePool(cluster)
+    pool = _AUTH_REJECTING_POOL_CLASSES[mode](cluster)
     token_provider = _StubTokenProvider()
     cfg = PostgreSQLConfig(token_provider=token_provider)
-    drv = AsyncPostgreSQLDriver(cfg, pool=pool)
+    drv = _DRIVER_CLASSES[mode](cfg, pool=pool)
     try:
-        assert await drv.select("SELECT 1 AS a") == [{"a": 1}]
+        assert await settle(mode, drv.select("SELECT 1 AS a")) == [{"a": 1}]
         assert pool.execute_attempts == 2
         assert token_provider.invalidate_calls == 1
         assert token_provider.resolve_calls == [True]
     finally:
-        await drv.close()
+        await settle(mode, drv.close())
 
 
 @pytest.mark.anyio
-async def test_async_pool_auth_rejection_without_token_provider_propagates_once() -> None:
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_pool_auth_rejection_without_token_provider_propagates_once(mode: Literal["sync", "async"]) -> None:
     """A 28P01 authentication rejection without a token provider propagates after one attempt."""
     cluster = FakePostgresCluster()
-    pool = _AsyncAuthRejectingOncePool(cluster)
-    drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
+    pool = _AUTH_REJECTING_POOL_CLASSES[mode](cluster)
+    drv = _DRIVER_CLASSES[mode](PostgreSQLConfig(), pool=pool)
     try:
         with pytest.raises(OperationalError, match="28P01"):
-            await drv.select("SELECT 1 AS a")
+            await settle(mode, drv.select("SELECT 1 AS a"))
         assert pool.execute_attempts == 1
     finally:
-        await drv.close()
+        await settle(mode, drv.close())
 
 
 @pytest.mark.anyio
-async def test_async_single_call_pool_route_counts_one_await_per_method() -> None:
-    """Each of the eight async query methods awaits exactly one native pool awaitable with no cursor or acquire."""
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_single_call_pool_route_counts_one_call_per_method(mode: Literal["sync", "async"]) -> None:
+    """Each of the eight query methods makes one native pool call with no cursor or acquire."""
     cluster = FakePostgresCluster()
     _seed_items_table(cluster)
-    pool = CountingAsyncPool(cluster, max_size=2)
-    drv = await AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool).connect()
+    pool = _COUNTING_POOL_CLASSES[mode](cluster, max_size=2)
+    drv = await settle(mode, _DRIVER_CLASSES[mode](PostgreSQLConfig(), pool=pool).connect())
+
+    def _reset_pool_counts() -> None:
+        if mode == "async":
+            pool.reset_counts()
+        else:
+            pool.calls.clear()
 
     try:
-        assert await drv.select_value("SELECT 1") == 1
+        assert await settle(mode, drv.select_value("SELECT 1")) == 1
         assert pool.calls == ["fetch_value"]
-        assert pool.await_count == 1
+        if mode == "async":
+            assert pool.await_count == 1
 
-        pool.reset_counts()
-        assert await drv.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (1, "alpha")) == 1
-        assert await drv.execute_dml("INSERT INTO items (id, name) VALUES ($1, $2)", (2, "beta")) == (1, None)
-        assert await drv.execute_dml("UPDATE items SET name = 'updated' WHERE id IN (1, 2)") == (2, None)
+        _reset_pool_counts()
+        assert await settle(mode, drv.execute("INSERT INTO items (id, name) VALUES ($1, $2)", (1, "alpha"))) == 1
+        assert await settle(mode, drv.execute_dml("INSERT INTO items (id, name) VALUES ($1, $2)", (2, "beta"))) == (
+            1,
+            None,
+        )
+        assert await settle(mode, drv.execute_dml("UPDATE items SET name = 'updated' WHERE id IN (1, 2)")) == (2, None)
         assert pool.calls == ["execute_dml", "execute_dml", "execute_dml"]
-        assert pool.await_count == 3
+        if mode == "async":
+            assert pool.await_count == 3
 
-        pool.reset_counts()
-        assert await drv.select("SELECT id, name FROM items ORDER BY id") == [
+        _reset_pool_counts()
+        assert await settle(mode, drv.select("SELECT id, name FROM items ORDER BY id")) == [
             {"id": 1, "name": "updated"},
             {"id": 2, "name": "updated"},
         ]
-        assert await drv.select_one("SELECT id, name FROM items WHERE id = $1", (1,)) == {"id": 1, "name": "updated"}
-        assert await drv.select_one_or_none("SELECT id, name FROM items WHERE id = $1", (99,)) is None
-        assert await drv.select_value("SELECT name FROM items WHERE id = $1", (2,)) == "updated"
-        assert await drv.execute_with_description("SELECT id, name FROM items WHERE id = $1", (1,)) == (
+        assert await settle(mode, drv.select_one("SELECT id, name FROM items WHERE id = $1", (1,))) == {
+            "id": 1,
+            "name": "updated",
+        }
+        assert await settle(mode, drv.select_one_or_none("SELECT id, name FROM items WHERE id = $1", (99,))) is None
+        assert await settle(mode, drv.select_value("SELECT name FROM items WHERE id = $1", (2,))) == "updated"
+        assert await settle(mode, drv.execute_with_description("SELECT id, name FROM items WHERE id = $1", (1,))) == (
             [(1, "updated")],
             ("id", "name"),
         )
-        assert await drv.execute_tuples("SELECT id FROM items ORDER BY id") == [(1,), (2,)]
-        assert await drv.execute("UPDATE items SET name = $1 WHERE id = $2", ("one", 1)) == 1
-        assert await drv.execute_dml("UPDATE items SET name = $1 WHERE id = $2", ("two", 2)) == (1, None)
+        assert await settle(mode, drv.execute_tuples("SELECT id FROM items ORDER BY id")) == [(1,), (2,)]
+        assert await settle(mode, drv.execute("UPDATE items SET name = $1 WHERE id = $2", ("one", 1))) == 1
+        assert await settle(mode, drv.execute_dml("UPDATE items SET name = $1 WHERE id = $2", ("two", 2))) == (1, None)
 
         assert pool.calls == [
             "fetch_dicts",
@@ -1033,15 +748,225 @@ async def test_async_single_call_pool_route_counts_one_await_per_method() -> Non
             "execute_dml",
             "execute_dml",
         ]
-        assert pool.await_count == 8
+        if mode == "async":
+            assert pool.await_count == 8
         assert "cursor" not in pool.calls
         assert "acquire" not in pool.calls
 
-        pool.reset_counts()
-        typed = await drv.select("SELECT id, name FROM items ORDER BY id", schema_type=_ItemRow)
+        _reset_pool_counts()
+        typed = await settle(mode, drv.select("SELECT id, name FROM items ORDER BY id", schema_type=_ItemRow))
         assert typed == [_ItemRow(id=1, name="one"), _ItemRow(id=2, name="two")]
         assert pool.calls == ["fetch_rows"]
-        assert pool.await_count == 1
+        if mode == "async":
+            assert pool.await_count == 1
+    finally:
+        await settle(mode, drv.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_single_call_pinned_transaction_and_tenant_routes(mode: Literal["sync", "async"]) -> None:
+    """Pinned transaction and tenant scopes run statements directly on the pinned client with zero pool single-calls."""
+    cluster = FakePostgresCluster()
+    _seed_items_table(cluster)
+    pool = _COUNTING_POOL_CLASSES[mode](cluster, max_size=2)
+    client_cls = _COUNTING_CLIENT_CLASSES[mode]
+    drv = await settle(mode, _DRIVER_CLASSES[mode](PostgreSQLConfig(), pool=pool).connect())
+
+    def _reset_pool_counts() -> None:
+        if mode == "async":
+            pool.reset_counts()
+        else:
+            pool.calls.clear()
+
+    try:
+        await settle(mode, drv.begin())
+        pinned_client = pool.active[0]
+        assert isinstance(pinned_client, client_cls)
+        assert await settle(mode, drv.execute_dml("INSERT INTO items (id, name) VALUES ($1, $2)", (10, "tx-a"))) == (
+            1,
+            None,
+        )
+        assert await settle(mode, drv.select("SELECT id, name FROM items WHERE id = $1", (10,))) == [
+            {"id": 10, "name": "tx-a"}
+        ]
+        assert await settle(mode, drv.select_value("SELECT name FROM items WHERE id = $1", (10,))) == "tx-a"
+        await settle(mode, drv.commit())
+
+        assert pool.calls == ["acquire"]
+        assert pinned_client.calls == ["execute_dml", "fetch_dicts", "fetch_value"]
+        if mode == "async":
+            assert pool.await_count == 3
+        assert "cursor" not in pinned_client.calls
+
+        _reset_pool_counts()
+        pinned_client.calls.clear()
+        await settle(mode, drv.begin())
+        tx_all_client = pool.active[0]
+        assert isinstance(tx_all_client, client_cls)
+        assert await settle(mode, drv.select("SELECT id, name FROM items WHERE id = $1", (10,))) == [
+            {"id": 10, "name": "tx-a"}
+        ]
+        assert await settle(mode, drv.select_one("SELECT id, name FROM items WHERE id = $1", (10,))) == {
+            "id": 10,
+            "name": "tx-a",
+        }
+        assert await settle(mode, drv.select_one_or_none("SELECT id, name FROM items WHERE id = $1", (99,))) is None
+        assert await settle(mode, drv.select_value("SELECT name FROM items WHERE id = $1", (10,))) == "tx-a"
+        assert await settle(mode, drv.execute_with_description("SELECT id FROM items WHERE id = $1", (10,))) == (
+            [(10,)],
+            ("id",),
+        )
+        assert await settle(mode, drv.execute_tuples("SELECT id FROM items WHERE id = $1", (10,))) == [(10,)]
+        assert await settle(mode, drv.execute("UPDATE items SET name = $1 WHERE id = $2", ("tx-b", 10))) == 1
+        assert await settle(mode, drv.execute_dml("UPDATE items SET name = $1 WHERE id = $2", ("tx-c", 10))) == (
+            1,
+            None,
+        )
+        await settle(mode, drv.commit())
+
+        assert pool.calls == ["acquire"]
+        assert tx_all_client.calls == [
+            "fetch_dicts",
+            "fetch_dicts",
+            "fetch_dicts",
+            "fetch_value",
+            "fetch_rows",
+            "fetch_rows",
+            "execute_dml",
+            "execute_dml",
+        ]
+        if mode == "async":
+            assert pool.await_count == 8
+        assert "cursor" not in tx_all_client.calls
+
+        _reset_pool_counts()
+        tx_all_client.calls.clear()
+        scope_cfg = TenantScopeConfig(setting_name="app.tenant_id")
+        async with _enter_cm(mode, _TENANT_SCOPE_CLASSES[mode](drv, "tenant-z", scope_cfg)):
+            tenant_client = pool.active[0]
+            assert isinstance(tenant_client, client_cls)
+            assert await settle(mode, drv.select("SELECT id FROM items WHERE id = $1", (10,))) == [{"id": 10}]
+            assert await settle(mode, drv.select_one("SELECT id FROM items WHERE id = $1", (10,))) == {"id": 10}
+            assert await settle(mode, drv.select_one_or_none("SELECT id FROM items WHERE id = $1", (99,))) is None
+            assert await settle(mode, drv.select_value("SELECT current_setting($1)", ("app.tenant_id",))) == "tenant-z"
+            assert await settle(mode, drv.execute_with_description("SELECT id FROM items WHERE id = $1", (10,))) == (
+                [(10,)],
+                ("id",),
+            )
+            assert await settle(mode, drv.execute_tuples("SELECT id FROM items WHERE id = $1", (10,))) == [(10,)]
+            assert await settle(mode, drv.execute("UPDATE items SET name = $1 WHERE id = $2", ("tenant-1", 10))) == 1
+            assert await settle(
+                mode, drv.execute_dml("UPDATE items SET name = $1 WHERE id = $2", ("tenant-2", 10))
+            ) == (1, None)
+
+        assert pool.calls == ["acquire"]
+        assert tenant_client.calls == [
+            "execute_dml",
+            "fetch_dicts",
+            "fetch_dicts",
+            "fetch_dicts",
+            "fetch_value",
+            "fetch_rows",
+            "fetch_rows",
+            "execute_dml",
+            "execute_dml",
+            "execute_dml",
+        ]
+        if mode == "async":
+            assert pool.await_count == 10
+        assert "cursor" not in tenant_client.calls
+    finally:
+        await settle(mode, drv.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_single_call_value_options_not_found_and_trace_comment(mode: Literal["sync", "async"]) -> None:
+    """``select_value`` handles NotFoundError, value_type coercion, timeout/parameter_oids, and traceparent comments."""
+    cluster = FakePostgresCluster()
+    _seed_items_table(cluster)
+    pool = _COUNTING_POOL_CLASSES[mode](cluster, max_size=2)
+    drv = await settle(mode, _DRIVER_CLASSES[mode](PostgreSQLConfig(), pool=pool).connect())
+
+    try:
+        with pytest.raises(NotFoundError, match="Query returned no rows"):
+            await settle(mode, drv.select_value("SELECT id FROM items WHERE id = $1", (999,)))
+
+        assert await settle(mode, drv.select_value("SELECT '5'", value_type=int)) == 5
+
+        assert await settle(mode, drv.select_value("SELECT $1", (42,), timeout=1.5, parameter_oids=(23,))) == 42
+        last_method, _, _, last_oids, last_timeout = pool.recorded_calls[-1]
+        assert last_method == "fetch_value"
+        assert last_oids == (23,)
+        assert last_timeout == 1.5
+
+        ctx = TraceContext.generate()
+        prev_ctx = TraceContext.current()
+        TraceContext.set_current(ctx)
+        try:
+            assert await settle(mode, drv.select_value("SELECT 7")) == 7
+        finally:
+            TraceContext.set_current(prev_ctx)
+        traced_sql = pool.recorded_calls[-1][1]
+        assert traced_sql.endswith(f"/*traceparent='{ctx.format()}'*/")
+    finally:
+        await settle(mode, drv.close())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_single_call_closed_and_reopen_uses_pool_route(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing clears ``_fast_pool`` so queries raise InterfaceError, and ``connect()`` restores the pool route."""
+    cluster = FakePostgresCluster()
+    pool_cls = _COUNTING_POOL_CLASSES[mode]
+    created_pools: list[Any] = []
+
+    def _make_pool(**kwargs: Any) -> Any:
+        _ = kwargs
+        pool = pool_cls(cluster, max_size=2)
+        created_pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(
+        PostgreSQLCore,
+        "resolve_native_module",
+        staticmethod(lambda: SimpleNamespace(**{_NATIVE_POOL_ATTR_NAMES[mode]: _make_pool})),
+    )
+
+    drv = await settle(mode, _DRIVER_CLASSES[mode](PostgreSQLConfig()).connect())
+    assert await settle(mode, drv.select("SELECT 1 AS a")) == [{"a": 1}]
+    assert created_pools[0].calls == ["fetch_dicts"]
+    if mode == "async":
+        assert created_pools[0].await_count == 1
+
+    await settle(mode, drv.close())
+    with pytest.raises(InterfaceError):
+        await settle(mode, drv.select("SELECT 1 AS a"))
+
+    await settle(mode, drv.connect())
+    try:
+        assert await settle(mode, drv.select("SELECT 2 AS b")) == [{"b": 2}]
+        assert len(created_pools) == 2
+        assert created_pools[1].calls == ["fetch_dicts"]
+        if mode == "async":
+            assert created_pools[1].await_count == 1
+    finally:
+        await settle(mode, drv.close())
+
+
+@pytest.mark.anyio
+async def test_async_concurrent_select_tasks() -> None:
+    """Twenty concurrent tasks calling ``select`` on one async driver all succeed with their own rows."""
+    cluster = FakePostgresCluster()
+    pool = FakeAsyncPostgresPool(cluster, max_size=20)
+    drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
+    try:
+        results = await asyncio.gather(*(drv.select("SELECT $1 AS n", (idx,)) for idx in range(20)))
+        assert results == [[{"n": idx}] for idx in range(20)]
     finally:
         await drv.close()
 
@@ -1087,124 +1012,6 @@ async def test_async_single_call_direct_route_skips_helper_coroutines_and_return
 
 
 @pytest.mark.anyio
-async def test_async_single_call_pinned_transaction_and_tenant_routes() -> None:
-    """Pinned transaction and tenant scopes await one client awaitable per statement with zero pool single-calls."""
-    cluster = FakePostgresCluster()
-    _seed_items_table(cluster)
-    pool = CountingAsyncPool(cluster, max_size=2)
-    drv = await AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool).connect()
-
-    try:
-        await drv.begin()
-        pinned_client = pool.active[0]
-        assert isinstance(pinned_client, CountingAsyncClient)
-        assert await drv.execute_dml("INSERT INTO items (id, name) VALUES ($1, $2)", (10, "tx-a")) == (1, None)
-        assert await drv.select("SELECT id, name FROM items WHERE id = $1", (10,)) == [{"id": 10, "name": "tx-a"}]
-        assert await drv.select_value("SELECT name FROM items WHERE id = $1", (10,)) == "tx-a"
-        await drv.commit()
-
-        assert pool.calls == ["acquire"]
-        assert pinned_client.calls == ["execute_dml", "fetch_dicts", "fetch_value"]
-        assert pool.await_count == 3
-        assert "cursor" not in pinned_client.calls
-
-        pool.reset_counts()
-        pinned_client.calls.clear()
-        await drv.begin()
-        tx_all_client = pool.active[0]
-        assert isinstance(tx_all_client, CountingAsyncClient)
-        assert await drv.select("SELECT id, name FROM items WHERE id = $1", (10,)) == [{"id": 10, "name": "tx-a"}]
-        assert await drv.select_one("SELECT id, name FROM items WHERE id = $1", (10,)) == {"id": 10, "name": "tx-a"}
-        assert await drv.select_one_or_none("SELECT id, name FROM items WHERE id = $1", (99,)) is None
-        assert await drv.select_value("SELECT name FROM items WHERE id = $1", (10,)) == "tx-a"
-        assert await drv.execute_with_description("SELECT id FROM items WHERE id = $1", (10,)) == ([(10,)], ("id",))
-        assert await drv.execute_tuples("SELECT id FROM items WHERE id = $1", (10,)) == [(10,)]
-        assert await drv.execute("UPDATE items SET name = $1 WHERE id = $2", ("tx-b", 10)) == 1
-        assert await drv.execute_dml("UPDATE items SET name = $1 WHERE id = $2", ("tx-c", 10)) == (1, None)
-        await drv.commit()
-
-        assert pool.calls == ["acquire"]
-        assert tx_all_client.calls == [
-            "fetch_dicts",
-            "fetch_dicts",
-            "fetch_dicts",
-            "fetch_value",
-            "fetch_rows",
-            "fetch_rows",
-            "execute_dml",
-            "execute_dml",
-        ]
-        assert pool.await_count == 8
-        assert "cursor" not in tx_all_client.calls
-
-        pool.reset_counts()
-        tx_all_client.calls.clear()
-        scope_cfg = TenantScopeConfig(setting_name="app.tenant_id")
-        async with AsyncTenantConnectionScope(drv, "tenant-z", scope_cfg):
-            tenant_client = pool.active[0]
-            assert isinstance(tenant_client, CountingAsyncClient)
-            assert await drv.select("SELECT id FROM items WHERE id = $1", (10,)) == [{"id": 10}]
-            assert await drv.select_one("SELECT id FROM items WHERE id = $1", (10,)) == {"id": 10}
-            assert await drv.select_one_or_none("SELECT id FROM items WHERE id = $1", (99,)) is None
-            assert await drv.select_value("SELECT current_setting($1)", ("app.tenant_id",)) == "tenant-z"
-            assert await drv.execute_with_description("SELECT id FROM items WHERE id = $1", (10,)) == ([(10,)], ("id",))
-            assert await drv.execute_tuples("SELECT id FROM items WHERE id = $1", (10,)) == [(10,)]
-            assert await drv.execute("UPDATE items SET name = $1 WHERE id = $2", ("tenant-1", 10)) == 1
-            assert await drv.execute_dml("UPDATE items SET name = $1 WHERE id = $2", ("tenant-2", 10)) == (1, None)
-
-        assert pool.calls == ["acquire"]
-        assert tenant_client.calls == [
-            "execute_dml",
-            "fetch_dicts",
-            "fetch_dicts",
-            "fetch_dicts",
-            "fetch_value",
-            "fetch_rows",
-            "fetch_rows",
-            "execute_dml",
-            "execute_dml",
-            "execute_dml",
-        ]
-        assert pool.await_count == 10
-        assert "cursor" not in tenant_client.calls
-    finally:
-        await drv.close()
-
-
-@pytest.mark.anyio
-async def test_async_single_call_value_options_not_found_and_trace_comment() -> None:
-    """Async ``select_value`` handles NotFoundError, value_type coercion, options forwarding, and trace comments."""
-    cluster = FakePostgresCluster()
-    _seed_items_table(cluster)
-    pool = CountingAsyncPool(cluster, max_size=2)
-    drv = await AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool).connect()
-
-    try:
-        with pytest.raises(NotFoundError, match="Query returned no rows"):
-            await drv.select_value("SELECT id FROM items WHERE id = $1", (999,))
-
-        assert await drv.select_value("SELECT '5'", value_type=int) == 5
-
-        assert await drv.select_value("SELECT $1", (42,), timeout=1.5, parameter_oids=(23,)) == 42
-        last_method, _, _, last_oids, last_timeout = pool.recorded_calls[-1]
-        assert last_method == "fetch_value"
-        assert last_oids == (23,)
-        assert last_timeout == 1.5
-
-        ctx = TraceContext.generate()
-        prev_ctx = TraceContext.current()
-        TraceContext.set_current(ctx)
-        try:
-            assert await drv.select_value("SELECT 7") == 7
-        finally:
-            TraceContext.set_current(prev_ctx)
-        traced_sql = pool.recorded_calls[-1][1]
-        assert traced_sql.endswith(f"/*traceparent='{ctx.format()}'*/")
-    finally:
-        await drv.close()
-
-
-@pytest.mark.anyio
 async def test_async_single_call_cancel_on_leased_route_evicts_client_and_releases_lease() -> None:
     """Cancelling a statement on the leased route releases the broker lease and evicts the tainted client."""
     cluster = FakePostgresCluster()
@@ -1231,43 +1038,6 @@ async def test_async_single_call_cancel_on_leased_route_evicts_client_and_releas
     finally:
         cluster.query_started_event = None
         cluster.query_release_event = None
-        await drv.close()
-
-
-@pytest.mark.anyio
-async def test_async_single_call_closed_and_reopen_uses_pool_route(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Closing clears ``_fast_pool`` so queries raise InterfaceError, and ``connect()`` restores the pool route."""
-    cluster = FakePostgresCluster()
-    created_pools: list[CountingAsyncPool] = []
-
-    def _make_pool(**kwargs: Any) -> CountingAsyncPool:
-        _ = kwargs
-        pool = CountingAsyncPool(cluster, max_size=2)
-        created_pools.append(pool)
-        return pool
-
-    monkeypatch.setattr(
-        PostgreSQLCore,
-        "resolve_native_module",
-        staticmethod(lambda: SimpleNamespace(AsyncPostgresPool=_make_pool)),
-    )
-
-    drv = await AsyncPostgreSQLDriver(PostgreSQLConfig()).connect()
-    assert await drv.select("SELECT 1 AS a") == [{"a": 1}]
-    assert created_pools[0].calls == ["fetch_dicts"]
-    assert created_pools[0].await_count == 1
-
-    await drv.close()
-    with pytest.raises(InterfaceError):
-        await drv.select("SELECT 1 AS a")
-
-    await drv.connect()
-    try:
-        assert await drv.select("SELECT 2 AS b") == [{"b": 2}]
-        assert len(created_pools) == 2
-        assert created_pools[1].calls == ["fetch_dicts"]
-        assert created_pools[1].await_count == 1
-    finally:
         await drv.close()
 
 
