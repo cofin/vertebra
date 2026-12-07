@@ -1,6 +1,6 @@
 """Unit tests for MCPCore HTTP handling, ETag page caching, CORS origins, and host validation."""
 
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -232,7 +232,7 @@ def _catalog_core(tool_count: int = 3) -> tuple[MCPCore, list[str]]:
         projected.append(spec.name)
         return original(spec, apps_enabled=apps_enabled)
 
-    core.registry.project_mcp_tool = spy  # type: ignore[method-assign]
+    cast("Any", core.registry).project_mcp_tool = spy
     return core, projected
 
 
@@ -299,7 +299,7 @@ async def test_stateless_pages_share_bytes_across_owners_with_owner_scoped_etags
 async def test_session_tool_call_skips_registry_etag_and_session_list_answers_304() -> None:
     """Session-mode tools/call reads no registry ETag; tools/list with a matching ETag gets 304."""
     recording = _RecordingDigestCache()
-    core = MCPCore(registry=ToolRegistry(schema_cache=recording))  # type: ignore[arg-type]
+    core = MCPCore(registry=ToolRegistry(schema_cache=cast("Any", recording)))
     core.registry.register_tool(_registry_tool("echo"))
     init = await _post_mcp(
         core,
