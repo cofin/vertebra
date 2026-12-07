@@ -34,7 +34,9 @@ use crate::config::{NativeOracleConfig, RawOracleOptions};
 use crate::cursor::OracleOutBindVar;
 use crate::errors::OracleError;
 use crate::notify::{AsyncOracleListener, OracleNotification, SyncOracleListener};
-use crate::pool::{AsyncOraclePool, OraclePoolCore, OraclePoolOptions, SyncOraclePool};
+use crate::pool::{
+    AsyncOraclePool, OracleCheckoutRequest, OraclePoolCore, OraclePoolOptions, SyncOraclePool,
+};
 use crate::types::{OracleCellValue, OracleColumn, OracleQueryResult};
 
 pub use vertebra_db::py_broker::FREE_THREADED;
@@ -274,7 +276,7 @@ impl BrokerPoolBackend for OracleBrokerBackend {
             ));
         }
 
-        let worker = match pool.acquire_sync(None, None, None, None, None, None, None) {
+        let worker = match pool.acquire_sync(OracleCheckoutRequest::default()) {
             Ok(w) => w,
             Err(err) => return Ok(encode_oracle_err(req_id, &err)),
         };

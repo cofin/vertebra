@@ -368,12 +368,12 @@ impl QueryResult {
     }
 
     /// Convert this `QueryResult` into a Python list of dicts.
-    pub fn to_py_dicts(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    pub fn to_py_dicts(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let list = pyo3::types::PyList::empty(py);
-        for row in &self.rows {
+        for row in self.rows {
             let dict = pyo3::types::PyDict::new(py);
-            for (col, val) in self.columns.iter().zip(row.iter()) {
-                dict.set_item(col, val.clone().into_py(py))?;
+            for (col, val) in self.columns.iter().zip(row) {
+                dict.set_item(col, val.into_py(py))?;
             }
             list.append(dict)?;
         }

@@ -171,8 +171,7 @@ fn extract_arrow_ipc_bytes(arrow_ipc_bytes: &Bound<'_, PyAny>) -> PyResult<Bytes
     Ok(Bytes::from(bytes))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_bigquery_config(
+struct BigQueryClientInitArgs {
     project_id: String,
     dataset_id: Option<String>,
     location: Option<String>,
@@ -186,29 +185,206 @@ fn build_bigquery_config(
     pool_size: usize,
     ca_pem: Option<Vec<u8>>,
     token_cache: Option<SharedGcpTokenCacheHandle>,
-) -> BigQueryClientConfig {
-    let mut cfg = BigQueryClientConfig::new(project_id);
-    cfg.dataset_id = dataset_id.filter(|s| !s.trim().is_empty());
-    cfg.location = location.filter(|s| !s.trim().is_empty());
-    if let Some(ep) = rest_endpoint.filter(|s| !s.trim().is_empty()) {
+}
+
+fn build_bigquery_config(args: BigQueryClientInitArgs) -> BigQueryClientConfig {
+    let mut cfg = BigQueryClientConfig::new(args.project_id);
+    cfg.dataset_id = args.dataset_id.filter(|s| !s.trim().is_empty());
+    cfg.location = args.location.filter(|s| !s.trim().is_empty());
+    if let Some(ep) = args.rest_endpoint.filter(|s| !s.trim().is_empty()) {
         cfg.rest_endpoint = ep;
     }
-    if let Some(sep) = storage_endpoint.filter(|s| !s.trim().is_empty()) {
+    if let Some(sep) = args.storage_endpoint.filter(|s| !s.trim().is_empty()) {
         cfg.storage_endpoint = sep;
     }
-    cfg.maximum_bytes_billed = maximum_bytes_billed;
-    cfg.job_timeout_ms = job_timeout_ms;
-    cfg.priority = priority.filter(|s| !s.trim().is_empty());
-    if let Some(lbls) = labels {
+    cfg.maximum_bytes_billed = args.maximum_bytes_billed;
+    cfg.job_timeout_ms = args.job_timeout_ms;
+    cfg.priority = args.priority.filter(|s| !s.trim().is_empty());
+    if let Some(lbls) = args.labels {
         cfg.labels = lbls;
     }
-    if let Some(auth) = auth_options {
+    if let Some(auth) = args.auth_options {
         cfg.auth_options = auth;
     }
-    cfg.token_cache = token_cache;
-    cfg.pool_size = pool_size.max(1);
-    cfg.ca_pem = ca_pem;
+    cfg.token_cache = args.token_cache;
+    cfg.pool_size = args.pool_size.max(1);
+    cfg.ca_pem = args.ca_pem;
     cfg
+}
+
+macro_rules! impl_bigquery_client_pymethods {
+    (
+        $client:ident,
+        cursor = $cursor:ident,
+        extra = { $($extra:tt)* }
+    ) => {
+        impl $client {
+            pub fn inner(&self) -> &Arc<NativeBigQueryClient> {
+                &self.inner
+            }
+        }
+
+        #[pymethods]
+        impl $client {
+            #[new]
+            #[pyo3(signature = (
+                project_id,
+                dataset_id=None,
+                location=None,
+                rest_endpoint=None,
+                storage_endpoint=None,
+                maximum_bytes_billed=None,
+                job_timeout_ms=None,
+                priority=None,
+                labels=None,
+                auth_options=None,
+                pool_size=4,
+                ca_pem=None,
+                token_cache=None
+            ))]
+            #[allow(clippy::too_many_arguments)]
+            fn new(
+                py: Python<'_>,
+                project_id: String,
+                dataset_id: Option<String>,
+                location: Option<String>,
+                rest_endpoint: Option<String>,
+                storage_endpoint: Option<String>,
+                maximum_bytes_billed: Option<i64>,
+                job_timeout_ms: Option<u64>,
+                priority: Option<String>,
+                labels: Option<HashMap<String, String>>,
+                auth_options: Option<HashMap<String, String>>,
+                pool_size: usize,
+                ca_pem: Option<Vec<u8>>,
+                token_cache: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<Self> {
+                let resolved_cache = token_cache
+                    .map(|obj| extract_token_cache_handle(py, obj))
+                    .transpose()?;
+                let cfg = build_bigquery_config(BigQueryClientInitArgs {
+                    project_id,
+                    dataset_id,
+                    location,
+                    rest_endpoint,
+                    storage_endpoint,
+                    maximum_bytes_billed,
+                    job_timeout_ms,
+                    priority,
+                    labels,
+                    auth_options,
+                    pool_size,
+                    ca_pem,
+                    token_cache: resolved_cache,
+                });
+                let client = py
+                    .detach(|| NativeBigQueryClient::new(cfg))
+                    .map_err(|e| bigquery_error_to_py(py, e))?;
+                Ok(Self {
+                    inner: Arc::new(client),
+                })
+            }
+
+            #[getter]
+            fn project_id(&self) -> &str {
+                &self.inner.config().project_id
+            }
+
+            #[getter]
+            fn dataset_id(&self) -> Option<&str> {
+                self.inner.config().dataset_id.as_deref()
+            }
+
+            #[getter]
+            fn location(&self) -> Option<&str> {
+                self.inner.config().location.as_deref()
+            }
+
+            #[getter]
+            fn rest_endpoint(&self) -> &str {
+                self.inner.rest_endpoint()
+            }
+
+            #[getter]
+            fn storage_endpoint(&self) -> &str {
+                self.inner.storage_endpoint()
+            }
+
+            #[getter]
+            fn maximum_bytes_billed(&self) -> Option<i64> {
+                self.inner.config().maximum_bytes_billed
+            }
+
+            #[getter]
+            fn job_timeout_ms(&self) -> Option<u64> {
+                self.inner.config().job_timeout_ms
+            }
+
+            #[getter]
+            fn priority(&self) -> Option<&str> {
+                self.inner.config().priority.as_deref()
+            }
+
+            #[getter]
+            fn pool_size(&self) -> usize {
+                self.inner.config().pool_size
+            }
+
+            fn close(&self) {
+                self.inner.close();
+            }
+
+            #[pyo3(signature = (
+                *,
+                session_id=None,
+                destination_table=None,
+                write_disposition=None,
+                maximum_bytes_billed=None,
+                job_timeout_ms=None,
+                priority=None,
+                labels=None,
+                param_encoder=None,
+                lazy_begin=false,
+            ))]
+            #[allow(clippy::too_many_arguments)]
+            fn cursor(
+                &self,
+                py: Python<'_>,
+                session_id: Option<String>,
+                destination_table: Option<String>,
+                write_disposition: Option<String>,
+                maximum_bytes_billed: Option<i64>,
+                job_timeout_ms: Option<u64>,
+                priority: Option<String>,
+                labels: Option<&Bound<'_, PyAny>>,
+                param_encoder: Option<Py<PyAny>>,
+                lazy_begin: bool,
+            ) -> PyResult<$cursor> {
+                if lazy_begin {
+                    return Err(cursor_not_supported_err(
+                        py,
+                        "BigQuery client cursors require autocommit and do not support lazy_begin",
+                    ));
+                }
+                let options = CursorQueryOptions {
+                    destination_table,
+                    write_disposition,
+                    maximum_bytes_billed,
+                    job_timeout_ms,
+                    priority,
+                    labels: extract_labels(labels)?,
+                };
+                Ok($cursor::new(
+                    Arc::clone(&self.inner),
+                    session_id,
+                    options,
+                    param_encoder,
+                ))
+            }
+
+            $($extra)*
+        }
+    };
 }
 
 /// Synchronous pure-Rust Google Cloud BigQuery client exposed to Python (`vertebra._bigquery.SyncBigQueryClient`).
@@ -223,171 +399,11 @@ pub struct SyncBigQueryClient {
     inner: Arc<NativeBigQueryClient>,
 }
 
-impl SyncBigQueryClient {
-    pub fn inner(&self) -> &Arc<NativeBigQueryClient> {
-        &self.inner
-    }
-}
-
-#[pymethods]
-impl SyncBigQueryClient {
-    #[new]
-    #[pyo3(signature = (
-        project_id,
-        dataset_id=None,
-        location=None,
-        rest_endpoint=None,
-        storage_endpoint=None,
-        maximum_bytes_billed=None,
-        job_timeout_ms=None,
-        priority=None,
-        labels=None,
-        auth_options=None,
-        pool_size=4,
-        ca_pem=None,
-        token_cache=None
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        py: Python<'_>,
-        project_id: String,
-        dataset_id: Option<String>,
-        location: Option<String>,
-        rest_endpoint: Option<String>,
-        storage_endpoint: Option<String>,
-        maximum_bytes_billed: Option<i64>,
-        job_timeout_ms: Option<u64>,
-        priority: Option<String>,
-        labels: Option<HashMap<String, String>>,
-        auth_options: Option<HashMap<String, String>>,
-        pool_size: usize,
-        ca_pem: Option<Vec<u8>>,
-        token_cache: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let resolved_cache = token_cache
-            .map(|obj| extract_token_cache_handle(py, obj))
-            .transpose()?;
-        let cfg = build_bigquery_config(
-            project_id,
-            dataset_id,
-            location,
-            rest_endpoint,
-            storage_endpoint,
-            maximum_bytes_billed,
-            job_timeout_ms,
-            priority,
-            labels,
-            auth_options,
-            pool_size,
-            ca_pem,
-            resolved_cache,
-        );
-        let client = py
-            .detach(|| NativeBigQueryClient::new(cfg))
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        Ok(Self {
-            inner: Arc::new(client),
-        })
-    }
-
-    #[getter]
-    fn project_id(&self) -> &str {
-        &self.inner.config().project_id
-    }
-
-    #[getter]
-    fn dataset_id(&self) -> Option<&str> {
-        self.inner.config().dataset_id.as_deref()
-    }
-
-    #[getter]
-    fn location(&self) -> Option<&str> {
-        self.inner.config().location.as_deref()
-    }
-
-    #[getter]
-    fn rest_endpoint(&self) -> &str {
-        self.inner.rest_endpoint()
-    }
-
-    #[getter]
-    fn storage_endpoint(&self) -> &str {
-        self.inner.storage_endpoint()
-    }
-
-    #[getter]
-    fn maximum_bytes_billed(&self) -> Option<i64> {
-        self.inner.config().maximum_bytes_billed
-    }
-
-    #[getter]
-    fn job_timeout_ms(&self) -> Option<u64> {
-        self.inner.config().job_timeout_ms
-    }
-
-    #[getter]
-    fn priority(&self) -> Option<&str> {
-        self.inner.config().priority.as_deref()
-    }
-
-    #[getter]
-    fn pool_size(&self) -> usize {
-        self.inner.config().pool_size
-    }
-
-    fn close(&self) {
-        self.inner.close();
-    }
-
-    #[pyo3(signature = (
-        *,
-        session_id=None,
-        destination_table=None,
-        write_disposition=None,
-        maximum_bytes_billed=None,
-        job_timeout_ms=None,
-        priority=None,
-        labels=None,
-        param_encoder=None,
-        lazy_begin=false,
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn cursor(
-        &self,
-        py: Python<'_>,
-        session_id: Option<String>,
-        destination_table: Option<String>,
-        write_disposition: Option<String>,
-        maximum_bytes_billed: Option<i64>,
-        job_timeout_ms: Option<u64>,
-        priority: Option<String>,
-        labels: Option<&Bound<'_, PyAny>>,
-        param_encoder: Option<Py<PyAny>>,
-        lazy_begin: bool,
-    ) -> PyResult<SyncBigQueryCursor> {
-        if lazy_begin {
-            return Err(cursor_not_supported_err(
-                py,
-                "BigQuery client cursors require autocommit and do not support lazy_begin",
-            ));
-        }
-        let options = CursorQueryOptions {
-            destination_table,
-            write_disposition,
-            maximum_bytes_billed,
-            job_timeout_ms,
-            priority,
-            labels: extract_labels(labels)?,
-        };
-        Ok(SyncBigQueryCursor::new(
-            Arc::clone(&self.inner),
-            session_id,
-            options,
-            param_encoder,
-        ))
-    }
-
-    #[pyo3(signature = (
+impl_bigquery_client_pymethods!(
+    SyncBigQueryClient,
+    cursor = SyncBigQueryCursor,
+    extra = {
+        #[pyo3(signature = (
         sql,
         params_json=None,
         session_id=None,
@@ -399,58 +415,63 @@ impl SyncBigQueryClient {
         priority=None,
         labels=None
     ))]
-    #[allow(clippy::too_many_arguments)]
-    fn query(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params_json: Option<&str>,
-        session_id: Option<String>,
-        create_session: bool,
-        destination_table: Option<String>,
-        write_disposition: Option<String>,
-        maximum_bytes_billed: Option<i64>,
-        job_timeout_ms: Option<u64>,
-        priority: Option<String>,
-        labels: Option<HashMap<String, String>>,
-    ) -> PyResult<Py<PyAny>> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        let params =
-            parse_query_parameters_json(params_json).map_err(|e| bigquery_error_to_py(py, e))?;
-        let opts = BigQueryQueryOptions {
-            session_id,
-            create_session,
-            dry_run: false,
-            destination_table,
-            write_disposition,
-            maximum_bytes_billed,
-            job_timeout_ms,
-            max_results: None,
-            priority,
-            labels: labels.unwrap_or_default(),
-        };
-        let res = py
-            .detach(|| block_on_db(self.inner.query_with_options(sql, &params, &opts)))
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        query_result_to_py(py, res)
-    }
+        #[allow(clippy::too_many_arguments)]
+        fn query(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params_json: Option<&str>,
+            session_id: Option<String>,
+            create_session: bool,
+            destination_table: Option<String>,
+            write_disposition: Option<String>,
+            maximum_bytes_billed: Option<i64>,
+            job_timeout_ms: Option<u64>,
+            priority: Option<String>,
+            labels: Option<HashMap<String, String>>,
+        ) -> PyResult<Py<PyAny>> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let params = parse_query_parameters_json(params_json)
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let opts = BigQueryQueryOptions {
+                session_id,
+                create_session,
+                dry_run: false,
+                destination_table,
+                write_disposition,
+                maximum_bytes_billed,
+                job_timeout_ms,
+                max_results: None,
+                priority,
+                labels: labels.unwrap_or_default(),
+            };
+            let res = py
+                .detach(|| block_on_db(self.inner.query_with_options(sql, &params, &opts)))
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            query_result_to_py(py, res)
+        }
 
-    #[pyo3(signature = (sql, params_json=None))]
-    fn dry_run(&self, py: Python<'_>, sql: &str, params_json: Option<&str>) -> PyResult<Py<PyAny>> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        let params =
-            parse_query_parameters_json(params_json).map_err(|e| bigquery_error_to_py(py, e))?;
-        let res = py
-            .detach(|| block_on_db(self.inner.dry_run(sql, &params)))
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        dry_run_result_to_py(py, res)
-    }
+        #[pyo3(signature = (sql, params_json=None))]
+        fn dry_run(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params_json: Option<&str>,
+        ) -> PyResult<Py<PyAny>> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let params = parse_query_parameters_json(params_json)
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let res = py
+                .detach(|| block_on_db(self.inner.dry_run(sql, &params)))
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            dry_run_result_to_py(py, res)
+        }
 
-    #[pyo3(signature = (
+        #[pyo3(signature = (
         project_id,
         dataset_id,
         table_id,
@@ -459,73 +480,74 @@ impl SyncBigQueryClient {
         max_streams=4,
         compression="LZ4_FRAME"
     ))]
-    #[allow(clippy::too_many_arguments)]
-    fn read_table_arrow(
-        &self,
-        py: Python<'_>,
-        project_id: &str,
-        dataset_id: &str,
-        table_id: &str,
-        selected_fields: Option<Vec<String>>,
-        row_restriction: Option<String>,
-        max_streams: i32,
-        compression: &str,
-    ) -> PyResult<Py<PyAny>> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        let codec = BigQueryArrowCompression::from_str_opt(Some(compression));
-        let fields = selected_fields.unwrap_or_default();
-        let (shm_name, byte_len, row_count, region) = py
-            .detach(|| {
-                block_on_db(self.inner.read_table_to_shm_arrow_with_compression(
-                    project_id,
-                    dataset_id,
-                    table_id,
-                    &fields,
-                    row_restriction.as_deref(),
-                    max_streams,
-                    codec,
-                ))
-            })
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
-    }
-
-    #[pyo3(signature = (parent_table, arrow_ipc_bytes, mode="_default", *, columns=None))]
-    fn append_arrow(
-        &self,
-        py: Python<'_>,
-        parent_table: &str,
-        arrow_ipc_bytes: &Bound<'_, PyAny>,
-        mode: &str,
-        columns: Option<Vec<String>>,
-    ) -> PyResult<Py<PyAny>> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        let source = extract_arrow_append_source(py, arrow_ipc_bytes)?;
-        let res = py
-            .detach(|| match source {
-                BigQueryArrowSource::Ffi(ffi) => {
-                    block_on_db(
-                        self.inner
-                            .append_arrow_ffi(parent_table, ffi, columns, mode),
-                    )
-                }
-                BigQueryArrowSource::IpcBytes(payload) => {
-                    block_on_db(self.inner.append_arrow_stream_bytes_with_columns(
-                        parent_table,
-                        payload,
-                        columns.as_deref(),
-                        mode,
+        #[allow(clippy::too_many_arguments)]
+        fn read_table_arrow(
+            &self,
+            py: Python<'_>,
+            project_id: &str,
+            dataset_id: &str,
+            table_id: &str,
+            selected_fields: Option<Vec<String>>,
+            row_restriction: Option<String>,
+            max_streams: i32,
+            compression: &str,
+        ) -> PyResult<Py<PyAny>> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let codec = BigQueryArrowCompression::from_str_opt(Some(compression));
+            let fields = selected_fields.unwrap_or_default();
+            let (shm_name, byte_len, row_count, region) = py
+                .detach(|| {
+                    block_on_db(self.inner.read_table_to_shm_arrow_with_compression(
+                        project_id,
+                        dataset_id,
+                        table_id,
+                        &fields,
+                        row_restriction.as_deref(),
+                        max_streams,
+                        codec,
                     ))
-                }
-            })
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        append_result_to_py(py, res)
+                })
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
+        }
+
+        #[pyo3(signature = (parent_table, arrow_ipc_bytes, mode="_default", *, columns=None))]
+        fn append_arrow(
+            &self,
+            py: Python<'_>,
+            parent_table: &str,
+            arrow_ipc_bytes: &Bound<'_, PyAny>,
+            mode: &str,
+            columns: Option<Vec<String>>,
+        ) -> PyResult<Py<PyAny>> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let source = extract_arrow_append_source(py, arrow_ipc_bytes)?;
+            let res = py
+                .detach(|| match source {
+                    BigQueryArrowSource::Ffi(ffi) => {
+                        block_on_db(
+                            self.inner
+                                .append_arrow_ffi(parent_table, ffi, columns, mode),
+                        )
+                    }
+                    BigQueryArrowSource::IpcBytes(payload) => {
+                        block_on_db(self.inner.append_arrow_stream_bytes_with_columns(
+                            parent_table,
+                            payload,
+                            columns.as_deref(),
+                            mode,
+                        ))
+                    }
+                })
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            append_result_to_py(py, res)
+        }
     }
-}
+);
 
 /// Asynchronous pure-Rust Google Cloud BigQuery client exposed to Python (`vertebra._bigquery.AsyncBigQueryClient`).
 #[pyclass(
@@ -539,171 +561,11 @@ pub struct AsyncBigQueryClient {
     inner: Arc<NativeBigQueryClient>,
 }
 
-impl AsyncBigQueryClient {
-    pub fn inner(&self) -> &Arc<NativeBigQueryClient> {
-        &self.inner
-    }
-}
-
-#[pymethods]
-impl AsyncBigQueryClient {
-    #[new]
-    #[pyo3(signature = (
-        project_id,
-        dataset_id=None,
-        location=None,
-        rest_endpoint=None,
-        storage_endpoint=None,
-        maximum_bytes_billed=None,
-        job_timeout_ms=None,
-        priority=None,
-        labels=None,
-        auth_options=None,
-        pool_size=4,
-        ca_pem=None,
-        token_cache=None
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        py: Python<'_>,
-        project_id: String,
-        dataset_id: Option<String>,
-        location: Option<String>,
-        rest_endpoint: Option<String>,
-        storage_endpoint: Option<String>,
-        maximum_bytes_billed: Option<i64>,
-        job_timeout_ms: Option<u64>,
-        priority: Option<String>,
-        labels: Option<HashMap<String, String>>,
-        auth_options: Option<HashMap<String, String>>,
-        pool_size: usize,
-        ca_pem: Option<Vec<u8>>,
-        token_cache: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let resolved_cache = token_cache
-            .map(|obj| extract_token_cache_handle(py, obj))
-            .transpose()?;
-        let cfg = build_bigquery_config(
-            project_id,
-            dataset_id,
-            location,
-            rest_endpoint,
-            storage_endpoint,
-            maximum_bytes_billed,
-            job_timeout_ms,
-            priority,
-            labels,
-            auth_options,
-            pool_size,
-            ca_pem,
-            resolved_cache,
-        );
-        let client = py
-            .detach(|| NativeBigQueryClient::new(cfg))
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        Ok(Self {
-            inner: Arc::new(client),
-        })
-    }
-
-    #[getter]
-    fn project_id(&self) -> &str {
-        &self.inner.config().project_id
-    }
-
-    #[getter]
-    fn dataset_id(&self) -> Option<&str> {
-        self.inner.config().dataset_id.as_deref()
-    }
-
-    #[getter]
-    fn location(&self) -> Option<&str> {
-        self.inner.config().location.as_deref()
-    }
-
-    #[getter]
-    fn rest_endpoint(&self) -> &str {
-        self.inner.rest_endpoint()
-    }
-
-    #[getter]
-    fn storage_endpoint(&self) -> &str {
-        self.inner.storage_endpoint()
-    }
-
-    #[getter]
-    fn maximum_bytes_billed(&self) -> Option<i64> {
-        self.inner.config().maximum_bytes_billed
-    }
-
-    #[getter]
-    fn job_timeout_ms(&self) -> Option<u64> {
-        self.inner.config().job_timeout_ms
-    }
-
-    #[getter]
-    fn priority(&self) -> Option<&str> {
-        self.inner.config().priority.as_deref()
-    }
-
-    #[getter]
-    fn pool_size(&self) -> usize {
-        self.inner.config().pool_size
-    }
-
-    fn close(&self) {
-        self.inner.close();
-    }
-
-    #[pyo3(signature = (
-        *,
-        session_id=None,
-        destination_table=None,
-        write_disposition=None,
-        maximum_bytes_billed=None,
-        job_timeout_ms=None,
-        priority=None,
-        labels=None,
-        param_encoder=None,
-        lazy_begin=false,
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn cursor(
-        &self,
-        py: Python<'_>,
-        session_id: Option<String>,
-        destination_table: Option<String>,
-        write_disposition: Option<String>,
-        maximum_bytes_billed: Option<i64>,
-        job_timeout_ms: Option<u64>,
-        priority: Option<String>,
-        labels: Option<&Bound<'_, PyAny>>,
-        param_encoder: Option<Py<PyAny>>,
-        lazy_begin: bool,
-    ) -> PyResult<AsyncBigQueryCursor> {
-        if lazy_begin {
-            return Err(cursor_not_supported_err(
-                py,
-                "BigQuery client cursors require autocommit and do not support lazy_begin",
-            ));
-        }
-        let options = CursorQueryOptions {
-            destination_table,
-            write_disposition,
-            maximum_bytes_billed,
-            job_timeout_ms,
-            priority,
-            labels: extract_labels(labels)?,
-        };
-        Ok(AsyncBigQueryCursor::new(
-            Arc::clone(&self.inner),
-            session_id,
-            options,
-            param_encoder,
-        ))
-    }
-
-    #[pyo3(signature = (
+impl_bigquery_client_pymethods!(
+    AsyncBigQueryClient,
+    cursor = AsyncBigQueryCursor,
+    extra = {
+        #[pyo3(signature = (
         sql,
         params_json=None,
         session_id=None,
@@ -715,71 +577,71 @@ impl AsyncBigQueryClient {
         priority=None,
         labels=None
     ))]
-    #[allow(clippy::too_many_arguments)]
-    fn query(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        params_json: Option<String>,
-        session_id: Option<String>,
-        create_session: bool,
-        destination_table: Option<String>,
-        write_disposition: Option<String>,
-        maximum_bytes_billed: Option<i64>,
-        job_timeout_ms: Option<u64>,
-        priority: Option<String>,
-        labels: Option<HashMap<String, String>>,
-    ) -> PyResult<TaskAwaitable> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        let params = parse_query_parameters_json(params_json.as_deref())
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        let opts = BigQueryQueryOptions {
-            session_id,
-            create_session,
-            dry_run: false,
-            destination_table,
-            write_disposition,
-            maximum_bytes_billed,
-            job_timeout_ms,
-            max_results: None,
-            priority,
-            labels: labels.unwrap_or_default(),
-        };
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.query_with_options(&sql, &params, &opts).await },
-            query_result_to_py,
-            bigquery_error_to_py,
-            BIGQUERY_COMPLETION_DRAINER_ATTR,
-        )
-    }
+        #[allow(clippy::too_many_arguments)]
+        fn query(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_json: Option<String>,
+            session_id: Option<String>,
+            create_session: bool,
+            destination_table: Option<String>,
+            write_disposition: Option<String>,
+            maximum_bytes_billed: Option<i64>,
+            job_timeout_ms: Option<u64>,
+            priority: Option<String>,
+            labels: Option<HashMap<String, String>>,
+        ) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let params = parse_query_parameters_json(params_json.as_deref())
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let opts = BigQueryQueryOptions {
+                session_id,
+                create_session,
+                dry_run: false,
+                destination_table,
+                write_disposition,
+                maximum_bytes_billed,
+                job_timeout_ms,
+                max_results: None,
+                priority,
+                labels: labels.unwrap_or_default(),
+            };
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.query_with_options(&sql, &params, &opts).await },
+                query_result_to_py,
+                bigquery_error_to_py,
+                BIGQUERY_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[pyo3(signature = (sql, params_json=None))]
-    fn dry_run(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        params_json: Option<String>,
-    ) -> PyResult<TaskAwaitable> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        let params = parse_query_parameters_json(params_json.as_deref())
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.dry_run(&sql, &params).await },
-            dry_run_result_to_py,
-            bigquery_error_to_py,
-            BIGQUERY_COMPLETION_DRAINER_ATTR,
-        )
-    }
+        #[pyo3(signature = (sql, params_json=None))]
+        fn dry_run(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_json: Option<String>,
+        ) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let params = parse_query_parameters_json(params_json.as_deref())
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.dry_run(&sql, &params).await },
+                dry_run_result_to_py,
+                bigquery_error_to_py,
+                BIGQUERY_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[pyo3(signature = (
+        #[pyo3(signature = (
         project_id,
         dataset_id,
         table_id,
@@ -788,89 +650,90 @@ impl AsyncBigQueryClient {
         max_streams=4,
         compression="LZ4_FRAME"
     ))]
-    #[allow(clippy::too_many_arguments)]
-    fn read_table_arrow(
-        &self,
-        py: Python<'_>,
-        project_id: String,
-        dataset_id: String,
-        table_id: String,
-        selected_fields: Option<Vec<String>>,
-        row_restriction: Option<String>,
-        max_streams: i32,
-        compression: &str,
-    ) -> PyResult<TaskAwaitable> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        let codec = BigQueryArrowCompression::from_str_opt(Some(compression));
-        let fields = selected_fields.unwrap_or_default();
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                client
-                    .read_table_to_shm_arrow_with_compression(
-                        &project_id,
-                        &dataset_id,
-                        &table_id,
-                        &fields,
-                        row_restriction.as_deref(),
-                        max_streams,
-                        codec,
-                    )
-                    .await
-            },
-            |py, (shm_name, byte_len, row_count, region)| {
-                construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
-            },
-            bigquery_error_to_py,
-            BIGQUERY_COMPLETION_DRAINER_ATTR,
-        )
-    }
+        #[allow(clippy::too_many_arguments)]
+        fn read_table_arrow(
+            &self,
+            py: Python<'_>,
+            project_id: String,
+            dataset_id: String,
+            table_id: String,
+            selected_fields: Option<Vec<String>>,
+            row_restriction: Option<String>,
+            max_streams: i32,
+            compression: &str,
+        ) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let codec = BigQueryArrowCompression::from_str_opt(Some(compression));
+            let fields = selected_fields.unwrap_or_default();
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    client
+                        .read_table_to_shm_arrow_with_compression(
+                            &project_id,
+                            &dataset_id,
+                            &table_id,
+                            &fields,
+                            row_restriction.as_deref(),
+                            max_streams,
+                            codec,
+                        )
+                        .await
+                },
+                |py, (shm_name, byte_len, row_count, region)| {
+                    construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
+                },
+                bigquery_error_to_py,
+                BIGQUERY_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[pyo3(signature = (parent_table, arrow_ipc_bytes, mode="_default", *, columns=None))]
-    fn append_arrow(
-        &self,
-        py: Python<'_>,
-        parent_table: String,
-        arrow_ipc_bytes: &Bound<'_, PyAny>,
-        mode: &str,
-        columns: Option<Vec<String>>,
-    ) -> PyResult<TaskAwaitable> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| bigquery_error_to_py(py, e))?;
-        let source = extract_arrow_append_source(py, arrow_ipc_bytes)?;
-        let client = Arc::clone(&self.inner);
-        let mode_owned = mode.to_string();
-        spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                match source {
-                    BigQueryArrowSource::Ffi(ffi) => {
-                        client
-                            .append_arrow_ffi(&parent_table, ffi, columns, &mode_owned)
-                            .await
+        #[pyo3(signature = (parent_table, arrow_ipc_bytes, mode="_default", *, columns=None))]
+        fn append_arrow(
+            &self,
+            py: Python<'_>,
+            parent_table: String,
+            arrow_ipc_bytes: &Bound<'_, PyAny>,
+            mode: &str,
+            columns: Option<Vec<String>>,
+        ) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let source = extract_arrow_append_source(py, arrow_ipc_bytes)?;
+            let client = Arc::clone(&self.inner);
+            let mode_owned = mode.to_string();
+            spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    match source {
+                        BigQueryArrowSource::Ffi(ffi) => {
+                            client
+                                .append_arrow_ffi(&parent_table, ffi, columns, &mode_owned)
+                                .await
+                        }
+                        BigQueryArrowSource::IpcBytes(payload) => {
+                            client
+                                .append_arrow_stream_bytes_with_columns(
+                                    &parent_table,
+                                    payload,
+                                    columns.as_deref(),
+                                    &mode_owned,
+                                )
+                                .await
+                        }
                     }
-                    BigQueryArrowSource::IpcBytes(payload) => {
-                        client
-                            .append_arrow_stream_bytes_with_columns(
-                                &parent_table,
-                                payload,
-                                columns.as_deref(),
-                                &mode_owned,
-                            )
-                            .await
-                    }
-                }
-            },
-            append_result_to_py,
-            bigquery_error_to_py,
-            BIGQUERY_COMPLETION_DRAINER_ATTR,
-        )
+                },
+                append_result_to_py,
+                bigquery_error_to_py,
+                BIGQUERY_COMPLETION_DRAINER_ATTR,
+            )
+        }
     }
-}
+);
 
 #[pymodule(gil_used = false)]
 pub fn _bigquery(m: &Bound<'_, PyModule>) -> PyResult<()> {

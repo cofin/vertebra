@@ -2639,10 +2639,10 @@ fn extract_bulk_load_source(
     })
 }
 
-fn duck_value_to_py(py: Python<'_>, val: DuckValue) -> PyResult<Py<PyAny>> {
+fn duck_value_to_py(py: Python<'_>, val: &DuckValue) -> PyResult<Py<PyAny>> {
     match val {
         DuckValue::Null => Ok(py.None()),
-        DuckValue::Boolean(b) => Ok(PyBool::new(py, b).to_owned().into_any().unbind()),
+        DuckValue::Boolean(b) => Ok(PyBool::new(py, *b).to_owned().into_any().unbind()),
         DuckValue::TinyInt(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
         DuckValue::SmallInt(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
         DuckValue::Int(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
@@ -2652,7 +2652,7 @@ fn duck_value_to_py(py: Python<'_>, val: DuckValue) -> PyResult<Py<PyAny>> {
         DuckValue::USmallInt(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
         DuckValue::UInt(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
         DuckValue::UBigInt(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
-        DuckValue::Float(v) => Ok(f64::from(v).into_pyobject(py)?.into_any().unbind()),
+        DuckValue::Float(v) => Ok(f64::from(*v).into_pyobject(py)?.into_any().unbind()),
         DuckValue::Double(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
         DuckValue::Decimal(d) => {
             let dec_mod = py.import("decimal")?;
@@ -2660,10 +2660,10 @@ fn duck_value_to_py(py: Python<'_>, val: DuckValue) -> PyResult<Py<PyAny>> {
             Ok(dec_obj.unbind())
         }
         DuckValue::Text(s) | DuckValue::Enum(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
-        DuckValue::Blob(b) => Ok(PyBytes::new(py, &b).into_any().unbind()),
+        DuckValue::Blob(b) => Ok(PyBytes::new(py, b).into_any().unbind()),
         DuckValue::Date32(days) => {
             let dt_mod = py.import("datetime")?;
-            let ordinal = 719_163_i64 + i64::from(days);
+            let ordinal = 719_163_i64 + i64::from(*days);
             let date_obj = dt_mod
                 .getattr("date")?
                 .call_method1("fromordinal", (ordinal,))?;
@@ -2673,7 +2673,7 @@ fn duck_value_to_py(py: Python<'_>, val: DuckValue) -> PyResult<Py<PyAny>> {
             let micros = match unit {
                 DuckTimeUnit::Second => raw.saturating_mul(1_000_000),
                 DuckTimeUnit::Millisecond => raw.saturating_mul(1_000),
-                DuckTimeUnit::Microsecond => raw,
+                DuckTimeUnit::Microsecond => *raw,
                 DuckTimeUnit::Nanosecond => raw / 1_000,
             };
             let rem_day = micros.rem_euclid(86_400_000_000);
@@ -2689,7 +2689,7 @@ fn duck_value_to_py(py: Python<'_>, val: DuckValue) -> PyResult<Py<PyAny>> {
             let micros = match unit {
                 DuckTimeUnit::Second => raw.saturating_mul(1_000_000),
                 DuckTimeUnit::Millisecond => raw.saturating_mul(1_000),
-                DuckTimeUnit::Microsecond => raw,
+                DuckTimeUnit::Microsecond => *raw,
                 DuckTimeUnit::Nanosecond => raw / 1_000,
             };
             let dt_mod = py.import("datetime")?;
@@ -2709,7 +2709,7 @@ fn duck_value_to_py(py: Python<'_>, val: DuckValue) -> PyResult<Py<PyAny>> {
             nanos,
         } => {
             let dt_mod = py.import("datetime")?;
-            let total_days = i64::from(months) * 30 + i64::from(days);
+            let total_days = i64::from(*months) * 30 + i64::from(*days);
             let micros = nanos / 1_000;
             let delta = dt_mod
                 .getattr("timedelta")?
@@ -2726,20 +2726,20 @@ fn duck_value_to_py(py: Python<'_>, val: DuckValue) -> PyResult<Py<PyAny>> {
         DuckValue::Struct(fields) => {
             let py_dict = PyDict::new(py);
             for (k, v) in fields.iter() {
-                py_dict.set_item(k, duck_value_to_py(py, v.clone())?)?;
+                py_dict.set_item(k, duck_value_to_py(py, v)?)?;
             }
             Ok(py_dict.into_any().unbind())
         }
         DuckValue::Map(entries) => {
             let py_dict = PyDict::new(py);
             for (k, v) in entries.iter() {
-                let py_k = duck_value_to_py(py, k.clone())?;
-                let py_v = duck_value_to_py(py, v.clone())?;
+                let py_k = duck_value_to_py(py, k)?;
+                let py_v = duck_value_to_py(py, v)?;
                 py_dict.set_item(py_k, py_v)?;
             }
             Ok(py_dict.into_any().unbind())
         }
-        DuckValue::Union(inner) => duck_value_to_py(py, *inner),
+        DuckValue::Union(inner) => duck_value_to_py(py, inner),
         _ => Ok(format!("{val:?}").into_pyobject(py)?.into_any().unbind()),
     }
 }

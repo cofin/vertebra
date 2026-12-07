@@ -120,6 +120,18 @@ struct PoolState {
     opening: usize,
 }
 
+/// Checkout parameters for acquiring a connection from [`OraclePoolCore`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OracleCheckoutRequest {
+    pub timeout: Option<f64>,
+    pub connection_tag: Option<String>,
+    pub purity: Option<String>,
+    pub client_identifier: Option<String>,
+    pub module: Option<String>,
+    pub action: Option<String>,
+    pub ecid: Option<String>,
+}
+
 enum CheckoutSlot {
     Existing(Arc<OracleWorkerHandle>),
     ReservedOpening,
@@ -247,28 +259,19 @@ impl OraclePoolCore {
 
         if !guard.idle.is_empty() {
             let chosen = if purity == "SELF" {
-                if let Some(req_tag) = requested_tag {
-                    if let Some(pos) = guard
+                let matched_pos = requested_tag.and_then(|req_tag| {
+                    guard
                         .idle
                         .iter()
                         .position(|w| w.connection_tag().as_deref() == Some(req_tag))
-                    {
-                        let w = guard.idle.remove(pos).expect("valid index");
-                        w.set_tag_matched(true);
-                        w.set_purity("SELF".to_owned());
-                        w
-                    } else {
-                        let w = guard.idle.pop_front().expect("non-empty idle");
-                        w.set_tag_matched(false);
-                        w.set_purity("SELF".to_owned());
-                        w
-                    }
-                } else {
-                    let w = guard.idle.pop_front().expect("non-empty idle");
-                    w.set_tag_matched(false);
-                    w.set_purity("SELF".to_owned());
-                    w
-                }
+                });
+                let (w, tag_matched) = match matched_pos {
+                    Some(pos) => (guard.idle.remove(pos).expect("valid index"), true),
+                    None => (guard.idle.pop_front().expect("non-empty idle"), false),
+                };
+                w.set_tag_matched(tag_matched);
+                w.set_purity("SELF".to_owned());
+                w
             } else {
                 let w = guard.idle.pop_front().expect("non-empty idle");
                 w.reset_for_new_purity();
@@ -287,16 +290,11 @@ impl OraclePoolCore {
         Ok((CheckoutSlot::Wait, expired))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finalize_checkout(
         &self,
         slot: CheckoutSlot,
         purity: &str,
-        requested_tag: Option<String>,
-        client_identifier: Option<String>,
-        module: Option<String>,
-        action: Option<String>,
-        ecid: Option<String>,
+        request: &mut OracleCheckoutRequest,
     ) -> Result<Option<Arc<OracleWorkerHandle>>, OracleError> {
         match slot {
             CheckoutSlot::Existing(worker) => {
@@ -317,9 +315,14 @@ impl OraclePoolCore {
                     worker.touch_health_check();
                 }
                 worker.set_was_created(false);
-                worker.set_requested_tag(requested_tag);
+                worker.set_requested_tag(request.connection_tag.take());
                 worker.touch_last_used();
-                worker.stage_session_attrs(client_identifier, module, action, ecid);
+                worker.stage_session_attrs(
+                    request.client_identifier.take(),
+                    request.module.take(),
+                    request.action.take(),
+                    request.ecid.take(),
+                );
                 Ok(Some(worker))
             }
             CheckoutSlot::ReservedOpening => {
@@ -341,8 +344,13 @@ impl OraclePoolCore {
                 worker.set_purity(purity.to_owned());
                 worker.set_tag_matched(false);
                 worker.set_was_created(true);
-                worker.set_requested_tag(requested_tag);
-                worker.stage_session_attrs(client_identifier, module, action, ecid);
+                worker.set_requested_tag(request.connection_tag.take());
+                worker.stage_session_attrs(
+                    request.client_identifier.take(),
+                    request.module.take(),
+                    request.action.take(),
+                    request.ecid.take(),
+                );
 
                 if let Err(err) = worker.dispatch_sync(WorkerCommand::Connect) {
                     let _ = worker.close_sync();
@@ -369,21 +377,16 @@ impl OraclePoolCore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn acquire_sync(
         &self,
-        timeout: Option<f64>,
-        connection_tag: Option<String>,
-        purity: Option<&str>,
-        client_identifier: Option<String>,
-        module: Option<String>,
-        action: Option<String>,
-        ecid: Option<String>,
+        mut request: OracleCheckoutRequest,
     ) -> Result<Arc<OracleWorkerHandle>, OracleError> {
-        let effective_purity = self.normalize_purity(purity)?;
-        let wait_dur = self.resolve_timeout(timeout)?;
+        let effective_purity = self.normalize_purity(request.purity.as_deref())?;
+        let wait_dur = self.resolve_timeout(request.timeout)?;
         let deadline = Instant::now() + wait_dur;
-        let effective_tag = connection_tag.or_else(|| self.options.config.connection_tag.clone());
+        if request.connection_tag.is_none() {
+            request.connection_tag = self.options.config.connection_tag.clone();
+        }
 
         loop {
             let (slot, expired) = {
@@ -391,7 +394,7 @@ impl OraclePoolCore {
                 loop {
                     let (slot, expired) = self.sweep_and_try_checkout_locked(
                         &mut guard,
-                        effective_tag.as_deref(),
+                        request.connection_tag.as_deref(),
                         &effective_purity,
                     )?;
                     if !matches!(slot, CheckoutSlot::Wait) || !expired.is_empty() {
@@ -425,35 +428,22 @@ impl OraclePoolCore {
                 continue;
             }
 
-            if let Some(worker) = self.finalize_checkout(
-                slot,
-                &effective_purity,
-                effective_tag.clone(),
-                client_identifier.clone(),
-                module.clone(),
-                action.clone(),
-                ecid.clone(),
-            )? {
+            if let Some(worker) = self.finalize_checkout(slot, &effective_purity, &mut request)? {
                 return Ok(worker);
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn acquire_async(
         self: Arc<Self>,
-        timeout: Option<f64>,
-        connection_tag: Option<String>,
-        purity: Option<String>,
-        client_identifier: Option<String>,
-        module: Option<String>,
-        action: Option<String>,
-        ecid: Option<String>,
+        mut request: OracleCheckoutRequest,
     ) -> Result<Arc<OracleWorkerHandle>, OracleError> {
-        let effective_purity = self.normalize_purity(purity.as_deref())?;
-        let wait_dur = self.resolve_timeout(timeout)?;
+        let mut effective_purity = self.normalize_purity(request.purity.as_deref())?;
+        let wait_dur = self.resolve_timeout(request.timeout)?;
         let deadline = Instant::now() + wait_dur;
-        let effective_tag = connection_tag.or_else(|| self.options.config.connection_tag.clone());
+        if request.connection_tag.is_none() {
+            request.connection_tag = self.options.config.connection_tag.clone();
+        }
 
         loop {
             let notified = self.async_notify.notified();
@@ -464,7 +454,7 @@ impl OraclePoolCore {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 self.sweep_and_try_checkout_locked(
                     &mut guard,
-                    effective_tag.as_deref(),
+                    request.connection_tag.as_deref(),
                     &effective_purity,
                 )?
             };
@@ -475,31 +465,21 @@ impl OraclePoolCore {
 
             if !matches!(slot, CheckoutSlot::Wait) {
                 let core = Arc::clone(&self);
-                let purity_clone = effective_purity.clone();
-                let req_tag_clone = effective_tag.clone();
-                let cid_clone = client_identifier.clone();
-                let mod_clone = module.clone();
-                let act_clone = action.clone();
-                let ecid_clone = ecid.clone();
-                let finalized = tokio::task::spawn_blocking(move || {
-                    core.finalize_checkout(
-                        slot,
-                        &purity_clone,
-                        req_tag_clone,
-                        cid_clone,
-                        mod_clone,
-                        act_clone,
-                        ecid_clone,
-                    )
-                })
-                .await
-                .map_err(|e| {
-                    OracleError::Interface(format!("pool checkout task panicked: {e}"))
-                })??;
+                let (finalized, returned_purity, returned_request) =
+                    tokio::task::spawn_blocking(move || {
+                        let res = core.finalize_checkout(slot, &effective_purity, &mut request);
+                        (res, effective_purity, request)
+                    })
+                    .await
+                    .map_err(|e| {
+                        OracleError::Interface(format!("pool checkout task panicked: {e}"))
+                    })?;
 
-                if let Some(worker) = finalized {
+                if let Some(worker) = finalized? {
                     return Ok(worker);
                 }
+                effective_purity = returned_purity;
+                request = returned_request;
                 continue;
             }
 
@@ -729,6 +709,37 @@ fn build_stats_dict(py: Python<'_>, core: &OraclePoolCore) -> PyResult<Py<PyDict
     Ok(dict.unbind())
 }
 
+struct PoolSingleCallArgs<'a, 'py> {
+    sql: &'a str,
+    params: Option<&'a Bound<'py, PyAny>>,
+    out_binds: Option<&'a Bound<'py, PyAny>>,
+    enable_uuid_binary: bool,
+    fetch_decimals: bool,
+    vector_return_format: &'a str,
+    enable_lowercase_column_names: bool,
+}
+
+fn prepare_pool_single_call(
+    py: Python<'_>,
+    args: PoolSingleCallArgs<'_, '_>,
+) -> PyResult<PreparedExecute> {
+    let parsed_format =
+        VectorReturnFormat::parse(args.vector_return_format).map_err(|e| e.to_py_err(py))?;
+    let options = OracleValueOptions {
+        enable_uuid_binary: args.enable_uuid_binary,
+        fetch_decimals: args.fetch_decimals,
+        vector_return_format: parsed_format,
+    };
+    prepare_execute(
+        py,
+        args.sql,
+        args.params,
+        args.out_binds,
+        options,
+        args.enable_lowercase_column_names,
+    )
+}
+
 /// Bounded synchronous physical Oracle connection pool (`vertebra._oracle.SyncOraclePool`).
 #[pyclass(
     name = "SyncOraclePool",
@@ -742,26 +753,12 @@ pub struct SyncOraclePool {
 }
 
 impl SyncOraclePool {
-    #[allow(clippy::too_many_arguments)]
     fn single_call(
         &self,
         py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        out_binds: Option<&Bound<'_, PyAny>>,
-        enable_uuid_binary: bool,
-        fetch_decimals: bool,
-        vector_return_format: &str,
-        enable_lowercase_column_names: bool,
+        args: PoolSingleCallArgs<'_, '_>,
         shape: fn(Python<'_>, BuiltReply) -> PyResult<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let parsed_format =
-            VectorReturnFormat::parse(vector_return_format).map_err(|e| e.to_py_err(py))?;
-        let options = OracleValueOptions {
-            enable_uuid_binary,
-            fetch_decimals,
-            vector_return_format: parsed_format,
-        };
         let PreparedExecute {
             cmd,
             facts,
@@ -769,18 +766,11 @@ impl SyncOraclePool {
             out_vars,
             options,
             lowercase,
-        } = prepare_execute(
-            py,
-            sql,
-            params,
-            out_binds,
-            options,
-            enable_lowercase_column_names,
-        )?;
+        } = prepare_pool_single_call(py, args)?;
         let inner = Arc::clone(&self.inner);
         let reply = py
             .detach(|| {
-                let worker = inner.acquire_sync(None, None, None, None, None, None, None)?;
+                let worker = inner.acquire_sync(OracleCheckoutRequest::default())?;
                 let exec_res = worker.dispatch_sync(cmd);
                 let discard =
                     worker.is_closed() || exec_res.as_ref().is_err_and(is_fatal_transport);
@@ -1071,13 +1061,15 @@ macro_rules! impl_oracle_pool_pymethods {
                 ) -> PyResult<$single_ret> {
                     self.single_call(
                         py,
-                        sql,
-                        params,
-                        out_binds,
-                        enable_uuid_binary,
-                        fetch_decimals,
-                        vector_return_format,
-                        enable_lowercase_column_names,
+                        PoolSingleCallArgs {
+                            sql,
+                            params,
+                            out_binds,
+                            enable_uuid_binary,
+                            fetch_decimals,
+                            vector_return_format,
+                            enable_lowercase_column_names,
+                        },
                         $sc_shape,
                     )
                 }
@@ -1124,18 +1116,17 @@ impl_oracle_pool_pymethods!(
             ecid: Option<String>,
         ) -> PyResult<SyncOracleClient> {
             let inner = Arc::clone(&self.inner);
+            let request = OracleCheckoutRequest {
+                timeout,
+                connection_tag,
+                purity,
+                client_identifier,
+                module,
+                action,
+                ecid,
+            };
             let worker = py
-                .detach(|| {
-                    inner.acquire_sync(
-                        timeout,
-                        connection_tag,
-                        purity.as_deref(),
-                        client_identifier,
-                        module,
-                        action,
-                        ecid,
-                    )
-                })
+                .detach(|| inner.acquire_sync(request))
                 .map_err(|e| e.to_py_err(py))?;
             Ok(SyncOracleClient::from_worker(worker))
         }
@@ -1223,26 +1214,12 @@ pub struct AsyncOraclePool {
 }
 
 impl AsyncOraclePool {
-    #[allow(clippy::too_many_arguments)]
     fn single_call(
         &self,
         py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        out_binds: Option<&Bound<'_, PyAny>>,
-        enable_uuid_binary: bool,
-        fetch_decimals: bool,
-        vector_return_format: &str,
-        enable_lowercase_column_names: bool,
+        args: PoolSingleCallArgs<'_, '_>,
         shape: fn(Python<'_>, BuiltReply) -> PyResult<Py<PyAny>>,
     ) -> PyResult<TaskAwaitable> {
-        let parsed_format =
-            VectorReturnFormat::parse(vector_return_format).map_err(|e| e.to_py_err(py))?;
-        let options = OracleValueOptions {
-            enable_uuid_binary,
-            fetch_decimals,
-            vector_return_format: parsed_format,
-        };
         let PreparedExecute {
             cmd,
             facts,
@@ -1250,20 +1227,13 @@ impl AsyncOraclePool {
             out_vars,
             options,
             lowercase,
-        } = prepare_execute(
-            py,
-            sql,
-            params,
-            out_binds,
-            options,
-            enable_lowercase_column_names,
-        )?;
+        } = prepare_pool_single_call(py, args)?;
         let inner = Arc::clone(&self.inner);
         spawn_rust_db_task_with_attr(
             py,
             async move {
                 let worker = Arc::clone(&inner)
-                    .acquire_async(None, None, None, None, None, None, None)
+                    .acquire_async(OracleCheckoutRequest::default())
                     .await?;
                 let guard = AsyncPoolReleaseGuard::new(inner, worker);
                 let exec_res = guard.worker().dispatch_async_raw(cmd).await;
@@ -1334,21 +1304,18 @@ impl_oracle_pool_pymethods!(
             ecid: Option<String>,
         ) -> PyResult<TaskAwaitable> {
             let inner = Arc::clone(&self.inner);
+            let request = OracleCheckoutRequest {
+                timeout,
+                connection_tag,
+                purity,
+                client_identifier,
+                module,
+                action,
+                ecid,
+            };
             spawn_rust_db_task_with_attr(
                 py,
-                async move {
-                    inner
-                        .acquire_async(
-                            timeout,
-                            connection_tag,
-                            purity,
-                            client_identifier,
-                            module,
-                            action,
-                            ecid,
-                        )
-                        .await
-                },
+                async move { inner.acquire_async(request).await },
                 |py, worker| {
                     let client = AsyncOracleClient::from_worker(worker);
                     Ok(Py::new(py, client)?.into_any())

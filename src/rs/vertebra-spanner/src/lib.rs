@@ -171,12 +171,11 @@ fn batch_write_results_to_py(
     Ok(list.into_any().unbind())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_spanner_config(
+struct SpannerClientInitArgs<'a> {
     database: String,
     database_role: Option<String>,
     endpoint: Option<String>,
-    dialect: &str,
+    dialect: &'a str,
     pool_size: usize,
     route_to_leader_enabled: bool,
     max_commit_delay_ms: Option<u64>,
@@ -184,23 +183,233 @@ fn build_spanner_config(
     admin_endpoint: Option<String>,
     ca_pem: Option<Vec<u8>>,
     token_cache: Option<SharedGcpTokenCacheHandle>,
-) -> SpannerClientConfig {
-    let mut cfg = SpannerClientConfig::new(database);
-    cfg.database_role = database_role.filter(|s| !s.trim().is_empty());
-    if let Some(ep) = endpoint.filter(|s| !s.trim().is_empty()) {
+}
+
+fn build_spanner_config(args: SpannerClientInitArgs<'_>) -> SpannerClientConfig {
+    let mut cfg = SpannerClientConfig::new(args.database);
+    cfg.database_role = args.database_role.filter(|s| !s.trim().is_empty());
+    if let Some(ep) = args.endpoint.filter(|s| !s.trim().is_empty()) {
         cfg.endpoint = ep;
     }
-    cfg.dialect = SpannerDialect::from_str_opt(Some(dialect));
-    cfg.pool_size = pool_size.max(1);
-    cfg.route_to_leader_enabled = route_to_leader_enabled;
-    cfg.max_commit_delay_ms = max_commit_delay_ms;
-    if let Some(auth) = auth_options {
+    cfg.dialect = SpannerDialect::from_str_opt(Some(args.dialect));
+    cfg.pool_size = args.pool_size.max(1);
+    cfg.route_to_leader_enabled = args.route_to_leader_enabled;
+    cfg.max_commit_delay_ms = args.max_commit_delay_ms;
+    if let Some(auth) = args.auth_options {
         cfg.auth_options = auth;
     }
-    cfg.token_cache = token_cache;
-    cfg.admin_endpoint = admin_endpoint.filter(|s| !s.trim().is_empty());
-    cfg.ca_pem = ca_pem;
+    cfg.token_cache = args.token_cache;
+    cfg.admin_endpoint = args.admin_endpoint.filter(|s| !s.trim().is_empty());
+    cfg.ca_pem = args.ca_pem;
     cfg
+}
+
+fn build_spanner_cursor_options(
+    py: Python<'_>,
+    staleness_mode: &str,
+    staleness_value: i64,
+    request_tag: Option<String>,
+    transaction_tag: Option<String>,
+    lazy_begin: bool,
+) -> PyResult<CursorRpcOptions> {
+    if lazy_begin {
+        return Err(cursor_not_supported_err(
+            py,
+            "Spanner client cursors require autocommit and do not support lazy_begin",
+        ));
+    }
+    Ok(CursorRpcOptions {
+        staleness: parse_staleness(staleness_mode, staleness_value),
+        request_tag,
+        transaction_tag,
+    })
+}
+
+macro_rules! impl_spanner_client_pymethods {
+    (
+        $client:ident,
+        cursor = $cursor:ident,
+        extra = { $($extra:tt)* }
+    ) => {
+        impl $client {
+            pub fn inner(&self) -> &Arc<NativeSpannerClient> {
+                &self.inner
+            }
+        }
+
+        #[pymethods]
+        impl $client {
+            #[new]
+            #[pyo3(signature = (
+                database,
+                database_role=None,
+                endpoint=None,
+                dialect="googlesql",
+                pool_size=4,
+                route_to_leader_enabled=true,
+                max_commit_delay_ms=None,
+                auth_options=None,
+                admin_endpoint=None,
+                ca_pem=None,
+                token_cache=None
+            ))]
+            #[allow(clippy::too_many_arguments)]
+            fn new(
+                py: Python<'_>,
+                database: String,
+                database_role: Option<String>,
+                endpoint: Option<String>,
+                dialect: &str,
+                pool_size: usize,
+                route_to_leader_enabled: bool,
+                max_commit_delay_ms: Option<u64>,
+                auth_options: Option<HashMap<String, String>>,
+                admin_endpoint: Option<String>,
+                ca_pem: Option<Vec<u8>>,
+                token_cache: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<Self> {
+                let resolved_cache = token_cache
+                    .map(|obj| extract_token_cache_handle(py, obj))
+                    .transpose()?;
+                let cfg = build_spanner_config(SpannerClientInitArgs {
+                    database,
+                    database_role,
+                    endpoint,
+                    dialect,
+                    pool_size,
+                    route_to_leader_enabled,
+                    max_commit_delay_ms,
+                    auth_options,
+                    admin_endpoint,
+                    ca_pem,
+                    token_cache: resolved_cache,
+                });
+                let client = py
+                    .detach(|| NativeSpannerClient::new(cfg))
+                    .map_err(|e| spanner_error_to_py(py, e))?;
+                Ok(Self {
+                    inner: Arc::new(client),
+                })
+            }
+
+            #[getter]
+            fn database(&self) -> &str {
+                &self.inner.config().database
+            }
+
+            #[getter]
+            fn database_role(&self) -> Option<&str> {
+                self.inner.config().database_role.as_deref()
+            }
+
+            #[getter]
+            fn endpoint(&self) -> &str {
+                self.inner.effective_endpoint()
+            }
+
+            #[getter]
+            fn admin_endpoint(&self) -> Option<&str> {
+                self.inner.config().admin_endpoint.as_deref()
+            }
+
+            #[getter]
+            fn dialect(&self) -> &str {
+                self.inner.config().dialect.as_str()
+            }
+
+            #[getter]
+            fn pool_size(&self) -> usize {
+                self.inner.config().pool_size
+            }
+
+            #[getter]
+            fn route_to_leader_enabled(&self) -> bool {
+                self.inner.config().route_to_leader_enabled
+            }
+
+            #[getter]
+            fn max_commit_delay_ms(&self) -> Option<u64> {
+                self.inner.config().max_commit_delay_ms
+            }
+
+            fn close(&self) {
+                self.inner.close();
+            }
+
+            #[pyo3(signature = (
+                *,
+                staleness_mode="strong",
+                staleness_value=0,
+                request_tag=None,
+                transaction_tag=None,
+                param_encoder=None,
+                lazy_begin=false,
+            ))]
+            #[allow(clippy::too_many_arguments)]
+            fn cursor(
+                &self,
+                py: Python<'_>,
+                staleness_mode: &str,
+                staleness_value: i64,
+                request_tag: Option<String>,
+                transaction_tag: Option<String>,
+                param_encoder: Option<Py<PyAny>>,
+                lazy_begin: bool,
+            ) -> PyResult<$cursor> {
+                let options = build_spanner_cursor_options(
+                    py,
+                    staleness_mode,
+                    staleness_value,
+                    request_tag,
+                    transaction_tag,
+                    lazy_begin,
+                )?;
+                Ok($cursor::new(
+                    CursorSource::Client(Arc::clone(&self.inner)),
+                    options,
+                    param_encoder,
+                ))
+            }
+
+            $($extra)*
+        }
+    };
+}
+
+macro_rules! impl_spanner_rw_tx_pymethods {
+    (
+        $tx:ident,
+        cursor = $cursor:ident,
+        extra = { $($extra:tt)* }
+    ) => {
+        #[pymethods]
+        impl $tx {
+            #[getter]
+            fn transaction_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+                PyBytes::new(py, self.inner.transaction_id())
+            }
+
+            #[pyo3(signature = (*, request_tag=None, param_encoder=None))]
+            fn cursor(
+                &self,
+                request_tag: Option<String>,
+                param_encoder: Option<Py<PyAny>>,
+            ) -> $cursor {
+                let options = CursorRpcOptions {
+                    staleness: SpannerStaleness::Strong,
+                    request_tag,
+                    transaction_tag: None,
+                };
+                $cursor::new(
+                    CursorSource::ReadWriteTx(Box::new(self.inner.clone())),
+                    options,
+                    param_encoder,
+                )
+            }
+
+            $($extra)*
+        }
+    };
 }
 
 /// Synchronous pure-Rust Google Cloud Spanner v1 client exposed to Python (`vertebra._spanner.SyncSpannerClient`).
@@ -215,236 +424,135 @@ pub struct SyncSpannerClient {
     inner: Arc<NativeSpannerClient>,
 }
 
-impl SyncSpannerClient {
-    pub fn inner(&self) -> &Arc<NativeSpannerClient> {
-        &self.inner
-    }
-}
+impl_spanner_client_pymethods!(
+    SyncSpannerClient,
+    cursor = SyncSpannerCursor,
+    extra = {
+        #[pyo3(signature = (sql, params_json=None, staleness_mode="strong", staleness_ms=0))]
+        fn query(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params_json: Option<&str>,
+            staleness_mode: &str,
+            staleness_ms: i64,
+        ) -> PyResult<Py<PyAny>> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let params = parse_spanner_parameters_json(params_json)
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let staleness = parse_staleness(staleness_mode, staleness_ms);
+            let res = py
+                .detach(|| block_on_db(self.inner.query_owned(sql, params, staleness)))
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            query_result_to_py(py, res)
+        }
 
-#[pymethods]
-impl SyncSpannerClient {
-    #[new]
-    #[pyo3(signature = (
-        database,
-        database_role=None,
-        endpoint=None,
-        dialect="googlesql",
-        pool_size=4,
-        route_to_leader_enabled=true,
-        max_commit_delay_ms=None,
-        auth_options=None,
-        admin_endpoint=None,
-        ca_pem=None,
-        token_cache=None
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        py: Python<'_>,
-        database: String,
-        database_role: Option<String>,
-        endpoint: Option<String>,
-        dialect: &str,
-        pool_size: usize,
-        route_to_leader_enabled: bool,
-        max_commit_delay_ms: Option<u64>,
-        auth_options: Option<HashMap<String, String>>,
-        admin_endpoint: Option<String>,
-        ca_pem: Option<Vec<u8>>,
-        token_cache: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let resolved_cache = token_cache
-            .map(|obj| extract_token_cache_handle(py, obj))
-            .transpose()?;
-        let cfg = build_spanner_config(
-            database,
-            database_role,
-            endpoint,
-            dialect,
-            pool_size,
-            route_to_leader_enabled,
-            max_commit_delay_ms,
-            auth_options,
-            admin_endpoint,
-            ca_pem,
-            resolved_cache,
-        );
-        let client = py
-            .detach(|| NativeSpannerClient::new(cfg))
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        Ok(Self {
-            inner: Arc::new(client),
-        })
-    }
+        #[pyo3(signature = (sql, params_json=None, request_tag=None, transaction_tag=None))]
+        fn execute_dml(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params_json: Option<&str>,
+            request_tag: Option<String>,
+            transaction_tag: Option<String>,
+        ) -> PyResult<i64> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let params = parse_spanner_parameters_json(params_json)
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            py.detach(|| {
+                block_on_db(self.inner.execute_dml_owned(
+                    sql,
+                    params,
+                    request_tag.as_deref(),
+                    transaction_tag.as_deref(),
+                ))
+            })
+            .map_err(|e| spanner_error_to_py(py, e))
+        }
 
-    #[getter]
-    fn database(&self) -> &str {
-        &self.inner.config().database
-    }
+        #[pyo3(signature = (statements_json, request_tag=None, transaction_tag=None))]
+        fn execute_batch_dml(
+            &self,
+            py: Python<'_>,
+            statements_json: &str,
+            request_tag: Option<String>,
+            transaction_tag: Option<String>,
+        ) -> PyResult<Vec<i64>> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let stmts = parse_batch_dml_statements_json(statements_json)
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            py.detach(|| {
+                block_on_db(self.inner.execute_batch_dml_owned(
+                    stmts,
+                    request_tag.as_deref(),
+                    transaction_tag.as_deref(),
+                ))
+            })
+            .map_err(|e| spanner_error_to_py(py, e))
+        }
 
-    #[getter]
-    fn database_role(&self) -> Option<&str> {
-        self.inner.config().database_role.as_deref()
-    }
+        #[pyo3(signature = (sql, params_json=None, exclude_txn_from_change_streams=false))]
+        fn execute_partitioned_dml(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params_json: Option<&str>,
+            exclude_txn_from_change_streams: bool,
+        ) -> PyResult<i64> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let params = parse_spanner_parameters_json(params_json)
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            py.detach(|| {
+                block_on_db(self.inner.execute_partitioned_dml_owned(
+                    sql,
+                    params,
+                    exclude_txn_from_change_streams,
+                ))
+            })
+            .map_err(|e| spanner_error_to_py(py, e))
+        }
 
-    #[getter]
-    fn endpoint(&self) -> &str {
-        self.inner.effective_endpoint()
-    }
-
-    #[getter]
-    fn admin_endpoint(&self) -> Option<&str> {
-        self.inner.config().admin_endpoint.as_deref()
-    }
-
-    #[getter]
-    fn dialect(&self) -> &str {
-        self.inner.config().dialect.as_str()
-    }
-
-    #[getter]
-    fn pool_size(&self) -> usize {
-        self.inner.config().pool_size
-    }
-
-    #[getter]
-    fn route_to_leader_enabled(&self) -> bool {
-        self.inner.config().route_to_leader_enabled
-    }
-
-    #[getter]
-    fn max_commit_delay_ms(&self) -> Option<u64> {
-        self.inner.config().max_commit_delay_ms
-    }
-
-    fn close(&self) {
-        self.inner.close();
-    }
-
-    #[pyo3(signature = (sql, params_json=None, staleness_mode="strong", staleness_ms=0))]
-    fn query(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params_json: Option<&str>,
-        staleness_mode: &str,
-        staleness_ms: i64,
-    ) -> PyResult<Py<PyAny>> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let params =
-            parse_spanner_parameters_json(params_json).map_err(|e| spanner_error_to_py(py, e))?;
-        let staleness = parse_staleness(staleness_mode, staleness_ms);
-        let res = py
-            .detach(|| block_on_db(self.inner.query_owned(sql, params, staleness)))
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        query_result_to_py(py, res)
-    }
-
-    #[pyo3(signature = (sql, params_json=None, request_tag=None, transaction_tag=None))]
-    fn execute_dml(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params_json: Option<&str>,
-        request_tag: Option<String>,
-        transaction_tag: Option<String>,
-    ) -> PyResult<i64> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let params =
-            parse_spanner_parameters_json(params_json).map_err(|e| spanner_error_to_py(py, e))?;
-        py.detach(|| {
-            block_on_db(self.inner.execute_dml_owned(
-                sql,
-                params,
-                request_tag.as_deref(),
-                transaction_tag.as_deref(),
-            ))
-        })
-        .map_err(|e| spanner_error_to_py(py, e))
-    }
-
-    #[pyo3(signature = (statements_json, request_tag=None, transaction_tag=None))]
-    fn execute_batch_dml(
-        &self,
-        py: Python<'_>,
-        statements_json: &str,
-        request_tag: Option<String>,
-        transaction_tag: Option<String>,
-    ) -> PyResult<Vec<i64>> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let stmts = parse_batch_dml_statements_json(statements_json)
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        py.detach(|| {
-            block_on_db(self.inner.execute_batch_dml_owned(
-                stmts,
-                request_tag.as_deref(),
-                transaction_tag.as_deref(),
-            ))
-        })
-        .map_err(|e| spanner_error_to_py(py, e))
-    }
-
-    #[pyo3(signature = (sql, params_json=None, exclude_txn_from_change_streams=false))]
-    fn execute_partitioned_dml(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params_json: Option<&str>,
-        exclude_txn_from_change_streams: bool,
-    ) -> PyResult<i64> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let params =
-            parse_spanner_parameters_json(params_json).map_err(|e| spanner_error_to_py(py, e))?;
-        py.detach(|| {
-            block_on_db(self.inner.execute_partitioned_dml_owned(
-                sql,
-                params,
-                exclude_txn_from_change_streams,
-            ))
-        })
-        .map_err(|e| spanner_error_to_py(py, e))
-    }
-
-    #[pyo3(signature = (
+        #[pyo3(signature = (
         mutations_json,
         transaction_tag=None,
         exclude_txn_from_change_streams=false,
         max_commit_delay_ms=None
     ))]
-    fn apply_mutations(
-        &self,
-        py: Python<'_>,
-        mutations_json: &str,
-        transaction_tag: Option<String>,
-        exclude_txn_from_change_streams: bool,
-        max_commit_delay_ms: Option<u64>,
-    ) -> PyResult<Py<PyAny>> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let mutations =
-            parse_mutations_json(mutations_json).map_err(|e| spanner_error_to_py(py, e))?;
-        let res = py
-            .detach(|| {
-                block_on_db(self.inner.apply_mutations_owned(
-                    mutations,
-                    transaction_tag.as_deref(),
-                    exclude_txn_from_change_streams,
-                    max_commit_delay_ms,
-                ))
-            })
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        commit_result_to_py(py, res)
-    }
+        fn apply_mutations(
+            &self,
+            py: Python<'_>,
+            mutations_json: &str,
+            transaction_tag: Option<String>,
+            exclude_txn_from_change_streams: bool,
+            max_commit_delay_ms: Option<u64>,
+        ) -> PyResult<Py<PyAny>> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let mutations =
+                parse_mutations_json(mutations_json).map_err(|e| spanner_error_to_py(py, e))?;
+            let res = py
+                .detach(|| {
+                    block_on_db(self.inner.apply_mutations_owned(
+                        mutations,
+                        transaction_tag.as_deref(),
+                        exclude_txn_from_change_streams,
+                        max_commit_delay_ms,
+                    ))
+                })
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            commit_result_to_py(py, res)
+        }
 
-    #[pyo3(signature = (
+        #[pyo3(signature = (
         table,
         source,
         *,
@@ -454,68 +562,68 @@ impl SyncSpannerClient {
         exclude_txn_from_change_streams=false,
         max_commit_delay_ms=None
     ))]
-    #[allow(clippy::too_many_arguments)]
-    fn load_from_arrow(
-        &self,
-        py: Python<'_>,
-        table: &str,
-        source: &Bound<'_, PyAny>,
-        columns: Option<Vec<String>>,
-        mutation_mode: &str,
-        transaction_tag: Option<String>,
-        exclude_txn_from_change_streams: bool,
-        max_commit_delay_ms: Option<u64>,
-    ) -> PyResult<u64> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let input = extract_spanner_arrow_input(py, source)?;
-        py.detach(|| {
-            block_on_db(self.inner.load_from_arrow(
-                table,
-                input,
-                columns,
-                mutation_mode,
-                transaction_tag.as_deref(),
-                exclude_txn_from_change_streams,
-                max_commit_delay_ms,
-            ))
-        })
-        .map_err(|e| spanner_error_to_py(py, e))
-    }
-
-    #[pyo3(signature = (mutation_groups_json, exclude_txn_from_change_streams=false))]
-    fn batch_write(
-        &self,
-        py: Python<'_>,
-        mutation_groups_json: &str,
-        exclude_txn_from_change_streams: bool,
-    ) -> PyResult<Py<PyAny>> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let groups = parse_mutation_groups_json(mutation_groups_json)
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let res = py
-            .detach(|| {
-                block_on_db(
-                    self.inner
-                        .batch_write_owned(groups, exclude_txn_from_change_streams),
-                )
+        #[allow(clippy::too_many_arguments)]
+        fn load_from_arrow(
+            &self,
+            py: Python<'_>,
+            table: &str,
+            source: &Bound<'_, PyAny>,
+            columns: Option<Vec<String>>,
+            mutation_mode: &str,
+            transaction_tag: Option<String>,
+            exclude_txn_from_change_streams: bool,
+            max_commit_delay_ms: Option<u64>,
+        ) -> PyResult<u64> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let input = extract_spanner_arrow_input(py, source)?;
+            py.detach(|| {
+                block_on_db(self.inner.load_from_arrow(
+                    table,
+                    input,
+                    columns,
+                    mutation_mode,
+                    transaction_tag.as_deref(),
+                    exclude_txn_from_change_streams,
+                    max_commit_delay_ms,
+                ))
             })
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        batch_write_results_to_py(py, res)
-    }
-
-    fn update_ddl(&self, py: Python<'_>, statements: Vec<String>) -> PyResult<String> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        py.detach(|| block_on_db(self.inner.update_database_ddl(&statements)))
             .map_err(|e| spanner_error_to_py(py, e))
-    }
+        }
 
-    #[pyo3(signature = (
+        #[pyo3(signature = (mutation_groups_json, exclude_txn_from_change_streams=false))]
+        fn batch_write(
+            &self,
+            py: Python<'_>,
+            mutation_groups_json: &str,
+            exclude_txn_from_change_streams: bool,
+        ) -> PyResult<Py<PyAny>> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let groups = parse_mutation_groups_json(mutation_groups_json)
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let res = py
+                .detach(|| {
+                    block_on_db(
+                        self.inner
+                            .batch_write_owned(groups, exclude_txn_from_change_streams),
+                    )
+                })
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            batch_write_results_to_py(py, res)
+        }
+
+        fn update_ddl(&self, py: Python<'_>, statements: Vec<String>) -> PyResult<String> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            py.detach(|| block_on_db(self.inner.update_database_ddl(&statements)))
+                .map_err(|e| spanner_error_to_py(py, e))
+        }
+
+        #[pyo3(signature = (
         sql,
         params_json=None,
         max_partitions=4,
@@ -523,104 +631,67 @@ impl SyncSpannerClient {
         staleness_mode="strong",
         staleness_ms=0
     ))]
-    #[allow(clippy::too_many_arguments)]
-    fn partitioned_query(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params_json: Option<&str>,
-        max_partitions: i64,
-        data_boost_enabled: bool,
-        staleness_mode: &str,
-        staleness_ms: i64,
-    ) -> PyResult<Py<PyAny>> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let params =
-            parse_spanner_parameters_json(params_json).map_err(|e| spanner_error_to_py(py, e))?;
-        let staleness = parse_staleness(staleness_mode, staleness_ms);
-        let res = py
-            .detach(|| {
-                block_on_db(self.inner.partitioned_query_owned(
-                    sql,
-                    params,
-                    max_partitions,
-                    data_boost_enabled,
-                    staleness,
-                ))
-            })
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        query_result_to_py(py, res)
-    }
+        #[allow(clippy::too_many_arguments)]
+        fn partitioned_query(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params_json: Option<&str>,
+            max_partitions: i64,
+            data_boost_enabled: bool,
+            staleness_mode: &str,
+            staleness_ms: i64,
+        ) -> PyResult<Py<PyAny>> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let params = parse_spanner_parameters_json(params_json)
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let staleness = parse_staleness(staleness_mode, staleness_ms);
+            let res = py
+                .detach(|| {
+                    block_on_db(self.inner.partitioned_query_owned(
+                        sql,
+                        params,
+                        max_partitions,
+                        data_boost_enabled,
+                        staleness,
+                    ))
+                })
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            query_result_to_py(py, res)
+        }
 
-    #[pyo3(signature = (
+        #[pyo3(signature = (
         transaction_tag=None,
         previous_transaction_id=None,
         exclude_txn_from_change_streams=false,
         max_commit_delay_ms=None
     ))]
-    fn begin_read_write_transaction(
-        &self,
-        py: Python<'_>,
-        transaction_tag: Option<String>,
-        previous_transaction_id: Option<Vec<u8>>,
-        exclude_txn_from_change_streams: bool,
-        max_commit_delay_ms: Option<u64>,
-    ) -> PyResult<SyncSpannerReadWriteTransaction> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let options = SpannerBeginTransactionOptions {
-            transaction_tag,
-            previous_transaction_id,
-            exclude_txn_from_change_streams,
-            max_commit_delay_ms,
-        };
-        let tx = py
-            .detach(|| block_on_db(self.inner.begin_read_write_transaction(options)))
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        Ok(SyncSpannerReadWriteTransaction { inner: tx })
-    }
-
-    #[pyo3(signature = (
-        *,
-        staleness_mode="strong",
-        staleness_value=0,
-        request_tag=None,
-        transaction_tag=None,
-        param_encoder=None,
-        lazy_begin=false,
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn cursor(
-        &self,
-        py: Python<'_>,
-        staleness_mode: &str,
-        staleness_value: i64,
-        request_tag: Option<String>,
-        transaction_tag: Option<String>,
-        param_encoder: Option<Py<PyAny>>,
-        lazy_begin: bool,
-    ) -> PyResult<SyncSpannerCursor> {
-        if lazy_begin {
-            return Err(cursor_not_supported_err(
-                py,
-                "Spanner client cursors require autocommit and do not support lazy_begin",
-            ));
+        fn begin_read_write_transaction(
+            &self,
+            py: Python<'_>,
+            transaction_tag: Option<String>,
+            previous_transaction_id: Option<Vec<u8>>,
+            exclude_txn_from_change_streams: bool,
+            max_commit_delay_ms: Option<u64>,
+        ) -> PyResult<SyncSpannerReadWriteTransaction> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let options = SpannerBeginTransactionOptions {
+                transaction_tag,
+                previous_transaction_id,
+                exclude_txn_from_change_streams,
+                max_commit_delay_ms,
+            };
+            let tx = py
+                .detach(|| block_on_db(self.inner.begin_read_write_transaction(options)))
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            Ok(SyncSpannerReadWriteTransaction { inner: tx })
         }
-        let options = CursorRpcOptions {
-            staleness: parse_staleness(staleness_mode, staleness_value),
-            request_tag,
-            transaction_tag,
-        };
-        Ok(SyncSpannerCursor::new(
-            CursorSource::Client(Arc::clone(&self.inner)),
-            options,
-            param_encoder,
-        ))
     }
-}
+);
 
 /// Asynchronous pure-Rust Google Cloud Spanner v1 client exposed to Python (`vertebra._spanner.AsyncSpannerClient`).
 #[pyclass(
@@ -634,266 +705,169 @@ pub struct AsyncSpannerClient {
     inner: Arc<NativeSpannerClient>,
 }
 
-impl AsyncSpannerClient {
-    pub fn inner(&self) -> &Arc<NativeSpannerClient> {
-        &self.inner
-    }
-}
+impl_spanner_client_pymethods!(
+    AsyncSpannerClient,
+    cursor = AsyncSpannerCursor,
+    extra = {
+        #[pyo3(signature = (sql, params_json=None, staleness_mode="strong", staleness_ms=0))]
+        fn query(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_json: Option<String>,
+            staleness_mode: &str,
+            staleness_ms: i64,
+        ) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let params = parse_spanner_parameters_json(params_json.as_deref())
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let staleness = parse_staleness(staleness_mode, staleness_ms);
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.query_owned(&sql, params, staleness).await },
+                query_result_to_py,
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-#[pymethods]
-impl AsyncSpannerClient {
-    #[new]
-    #[pyo3(signature = (
-        database,
-        database_role=None,
-        endpoint=None,
-        dialect="googlesql",
-        pool_size=4,
-        route_to_leader_enabled=true,
-        max_commit_delay_ms=None,
-        auth_options=None,
-        admin_endpoint=None,
-        ca_pem=None,
-        token_cache=None
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        py: Python<'_>,
-        database: String,
-        database_role: Option<String>,
-        endpoint: Option<String>,
-        dialect: &str,
-        pool_size: usize,
-        route_to_leader_enabled: bool,
-        max_commit_delay_ms: Option<u64>,
-        auth_options: Option<HashMap<String, String>>,
-        admin_endpoint: Option<String>,
-        ca_pem: Option<Vec<u8>>,
-        token_cache: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let resolved_cache = token_cache
-            .map(|obj| extract_token_cache_handle(py, obj))
-            .transpose()?;
-        let cfg = build_spanner_config(
-            database,
-            database_role,
-            endpoint,
-            dialect,
-            pool_size,
-            route_to_leader_enabled,
-            max_commit_delay_ms,
-            auth_options,
-            admin_endpoint,
-            ca_pem,
-            resolved_cache,
-        );
-        let client = py
-            .detach(|| NativeSpannerClient::new(cfg))
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        Ok(Self {
-            inner: Arc::new(client),
-        })
-    }
+        #[pyo3(signature = (sql, params_json=None, request_tag=None, transaction_tag=None))]
+        fn execute_dml(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_json: Option<String>,
+            request_tag: Option<String>,
+            transaction_tag: Option<String>,
+        ) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let params = parse_spanner_parameters_json(params_json.as_deref())
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    client
+                        .execute_dml_owned(
+                            &sql,
+                            params,
+                            request_tag.as_deref(),
+                            transaction_tag.as_deref(),
+                        )
+                        .await
+                },
+                |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[getter]
-    fn database(&self) -> &str {
-        &self.inner.config().database
-    }
+        #[pyo3(signature = (statements_json, request_tag=None, transaction_tag=None))]
+        fn execute_batch_dml(
+            &self,
+            py: Python<'_>,
+            statements_json: String,
+            request_tag: Option<String>,
+            transaction_tag: Option<String>,
+        ) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let stmts = parse_batch_dml_statements_json(&statements_json)
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    client
+                        .execute_batch_dml_owned(
+                            stmts,
+                            request_tag.as_deref(),
+                            transaction_tag.as_deref(),
+                        )
+                        .await
+                },
+                |py, counts| Ok(counts.into_pyobject(py)?.into_any().unbind()),
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[getter]
-    fn database_role(&self) -> Option<&str> {
-        self.inner.config().database_role.as_deref()
-    }
+        #[pyo3(signature = (sql, params_json=None, exclude_txn_from_change_streams=false))]
+        fn execute_partitioned_dml(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_json: Option<String>,
+            exclude_txn_from_change_streams: bool,
+        ) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let params = parse_spanner_parameters_json(params_json.as_deref())
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    client
+                        .execute_partitioned_dml_owned(
+                            &sql,
+                            params,
+                            exclude_txn_from_change_streams,
+                        )
+                        .await
+                },
+                |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[getter]
-    fn endpoint(&self) -> &str {
-        self.inner.effective_endpoint()
-    }
-
-    #[getter]
-    fn admin_endpoint(&self) -> Option<&str> {
-        self.inner.config().admin_endpoint.as_deref()
-    }
-
-    #[getter]
-    fn dialect(&self) -> &str {
-        self.inner.config().dialect.as_str()
-    }
-
-    #[getter]
-    fn pool_size(&self) -> usize {
-        self.inner.config().pool_size
-    }
-
-    #[getter]
-    fn route_to_leader_enabled(&self) -> bool {
-        self.inner.config().route_to_leader_enabled
-    }
-
-    #[getter]
-    fn max_commit_delay_ms(&self) -> Option<u64> {
-        self.inner.config().max_commit_delay_ms
-    }
-
-    fn close(&self) {
-        self.inner.close();
-    }
-
-    #[pyo3(signature = (sql, params_json=None, staleness_mode="strong", staleness_ms=0))]
-    fn query(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        params_json: Option<String>,
-        staleness_mode: &str,
-        staleness_ms: i64,
-    ) -> PyResult<TaskAwaitable> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let params = parse_spanner_parameters_json(params_json.as_deref())
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let staleness = parse_staleness(staleness_mode, staleness_ms);
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.query_owned(&sql, params, staleness).await },
-            query_result_to_py,
-            spanner_error_to_py,
-            SPANNER_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    #[pyo3(signature = (sql, params_json=None, request_tag=None, transaction_tag=None))]
-    fn execute_dml(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        params_json: Option<String>,
-        request_tag: Option<String>,
-        transaction_tag: Option<String>,
-    ) -> PyResult<TaskAwaitable> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let params = parse_spanner_parameters_json(params_json.as_deref())
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                client
-                    .execute_dml_owned(
-                        &sql,
-                        params,
-                        request_tag.as_deref(),
-                        transaction_tag.as_deref(),
-                    )
-                    .await
-            },
-            |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
-            spanner_error_to_py,
-            SPANNER_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    #[pyo3(signature = (statements_json, request_tag=None, transaction_tag=None))]
-    fn execute_batch_dml(
-        &self,
-        py: Python<'_>,
-        statements_json: String,
-        request_tag: Option<String>,
-        transaction_tag: Option<String>,
-    ) -> PyResult<TaskAwaitable> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let stmts = parse_batch_dml_statements_json(&statements_json)
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                client
-                    .execute_batch_dml_owned(
-                        stmts,
-                        request_tag.as_deref(),
-                        transaction_tag.as_deref(),
-                    )
-                    .await
-            },
-            |py, counts| Ok(counts.into_pyobject(py)?.into_any().unbind()),
-            spanner_error_to_py,
-            SPANNER_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    #[pyo3(signature = (sql, params_json=None, exclude_txn_from_change_streams=false))]
-    fn execute_partitioned_dml(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        params_json: Option<String>,
-        exclude_txn_from_change_streams: bool,
-    ) -> PyResult<TaskAwaitable> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let params = parse_spanner_parameters_json(params_json.as_deref())
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                client
-                    .execute_partitioned_dml_owned(&sql, params, exclude_txn_from_change_streams)
-                    .await
-            },
-            |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
-            spanner_error_to_py,
-            SPANNER_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    #[pyo3(signature = (
+        #[pyo3(signature = (
         mutations_json,
         transaction_tag=None,
         exclude_txn_from_change_streams=false,
         max_commit_delay_ms=None
     ))]
-    fn apply_mutations(
-        &self,
-        py: Python<'_>,
-        mutations_json: String,
-        transaction_tag: Option<String>,
-        exclude_txn_from_change_streams: bool,
-        max_commit_delay_ms: Option<u64>,
-    ) -> PyResult<TaskAwaitable> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let mutations =
-            parse_mutations_json(&mutations_json).map_err(|e| spanner_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                client
-                    .apply_mutations_owned(
-                        mutations,
-                        transaction_tag.as_deref(),
-                        exclude_txn_from_change_streams,
-                        max_commit_delay_ms,
-                    )
-                    .await
-            },
-            commit_result_to_py,
-            spanner_error_to_py,
-            SPANNER_COMPLETION_DRAINER_ATTR,
-        )
-    }
+        fn apply_mutations(
+            &self,
+            py: Python<'_>,
+            mutations_json: String,
+            transaction_tag: Option<String>,
+            exclude_txn_from_change_streams: bool,
+            max_commit_delay_ms: Option<u64>,
+        ) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let mutations =
+                parse_mutations_json(&mutations_json).map_err(|e| spanner_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    client
+                        .apply_mutations_owned(
+                            mutations,
+                            transaction_tag.as_deref(),
+                            exclude_txn_from_change_streams,
+                            max_commit_delay_ms,
+                        )
+                        .await
+                },
+                commit_result_to_py,
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[pyo3(signature = (
+        #[pyo3(signature = (
         table,
         source,
         *,
@@ -903,86 +877,86 @@ impl AsyncSpannerClient {
         exclude_txn_from_change_streams=false,
         max_commit_delay_ms=None
     ))]
-    #[allow(clippy::too_many_arguments)]
-    fn load_from_arrow(
-        &self,
-        py: Python<'_>,
-        table: String,
-        source: &Bound<'_, PyAny>,
-        columns: Option<Vec<String>>,
-        mutation_mode: &str,
-        transaction_tag: Option<String>,
-        exclude_txn_from_change_streams: bool,
-        max_commit_delay_ms: Option<u64>,
-    ) -> PyResult<TaskAwaitable> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let input = extract_spanner_arrow_input(py, source)?;
-        let client = Arc::clone(&self.inner);
-        let mutation_mode = mutation_mode.to_string();
-        spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                client
-                    .load_from_arrow(
-                        &table,
-                        input,
-                        columns,
-                        &mutation_mode,
-                        transaction_tag.as_deref(),
-                        exclude_txn_from_change_streams,
-                        max_commit_delay_ms,
-                    )
-                    .await
-            },
-            |py, rows| Ok(rows.into_pyobject(py)?.into_any().unbind()),
-            spanner_error_to_py,
-            SPANNER_COMPLETION_DRAINER_ATTR,
-        )
-    }
+        #[allow(clippy::too_many_arguments)]
+        fn load_from_arrow(
+            &self,
+            py: Python<'_>,
+            table: String,
+            source: &Bound<'_, PyAny>,
+            columns: Option<Vec<String>>,
+            mutation_mode: &str,
+            transaction_tag: Option<String>,
+            exclude_txn_from_change_streams: bool,
+            max_commit_delay_ms: Option<u64>,
+        ) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let input = extract_spanner_arrow_input(py, source)?;
+            let client = Arc::clone(&self.inner);
+            let mutation_mode = mutation_mode.to_string();
+            spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    client
+                        .load_from_arrow(
+                            &table,
+                            input,
+                            columns,
+                            &mutation_mode,
+                            transaction_tag.as_deref(),
+                            exclude_txn_from_change_streams,
+                            max_commit_delay_ms,
+                        )
+                        .await
+                },
+                |py, rows| Ok(rows.into_pyobject(py)?.into_any().unbind()),
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[pyo3(signature = (mutation_groups_json, exclude_txn_from_change_streams=false))]
-    fn batch_write(
-        &self,
-        py: Python<'_>,
-        mutation_groups_json: String,
-        exclude_txn_from_change_streams: bool,
-    ) -> PyResult<TaskAwaitable> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let groups = parse_mutation_groups_json(&mutation_groups_json)
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                client
-                    .batch_write_owned(groups, exclude_txn_from_change_streams)
-                    .await
-            },
-            batch_write_results_to_py,
-            spanner_error_to_py,
-            SPANNER_COMPLETION_DRAINER_ATTR,
-        )
-    }
+        #[pyo3(signature = (mutation_groups_json, exclude_txn_from_change_streams=false))]
+        fn batch_write(
+            &self,
+            py: Python<'_>,
+            mutation_groups_json: String,
+            exclude_txn_from_change_streams: bool,
+        ) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let groups = parse_mutation_groups_json(&mutation_groups_json)
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    client
+                        .batch_write_owned(groups, exclude_txn_from_change_streams)
+                        .await
+                },
+                batch_write_results_to_py,
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    fn update_ddl(&self, py: Python<'_>, statements: Vec<String>) -> PyResult<TaskAwaitable> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.update_database_ddl(&statements).await },
-            |py, op_name| Ok(op_name.into_pyobject(py)?.into_any().unbind()),
-            spanner_error_to_py,
-            SPANNER_COMPLETION_DRAINER_ATTR,
-        )
-    }
+        fn update_ddl(&self, py: Python<'_>, statements: Vec<String>) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.update_database_ddl(&statements).await },
+                |py, op_name| Ok(op_name.into_pyobject(py)?.into_any().unbind()),
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[pyo3(signature = (
+        #[pyo3(signature = (
         sql,
         params_json=None,
         max_partitions=4,
@@ -990,117 +964,80 @@ impl AsyncSpannerClient {
         staleness_mode="strong",
         staleness_ms=0
     ))]
-    #[allow(clippy::too_many_arguments)]
-    fn partitioned_query(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        params_json: Option<String>,
-        max_partitions: i64,
-        data_boost_enabled: bool,
-        staleness_mode: &str,
-        staleness_ms: i64,
-    ) -> PyResult<TaskAwaitable> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let params = parse_spanner_parameters_json(params_json.as_deref())
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let staleness = parse_staleness(staleness_mode, staleness_ms);
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                client
-                    .partitioned_query_owned(
-                        &sql,
-                        params,
-                        max_partitions,
-                        data_boost_enabled,
-                        staleness,
-                    )
-                    .await
-            },
-            query_result_to_py,
-            spanner_error_to_py,
-            SPANNER_COMPLETION_DRAINER_ATTR,
-        )
-    }
+        #[allow(clippy::too_many_arguments)]
+        fn partitioned_query(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_json: Option<String>,
+            max_partitions: i64,
+            data_boost_enabled: bool,
+            staleness_mode: &str,
+            staleness_ms: i64,
+        ) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let params = parse_spanner_parameters_json(params_json.as_deref())
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let staleness = parse_staleness(staleness_mode, staleness_ms);
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    client
+                        .partitioned_query_owned(
+                            &sql,
+                            params,
+                            max_partitions,
+                            data_boost_enabled,
+                            staleness,
+                        )
+                        .await
+                },
+                query_result_to_py,
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[pyo3(signature = (
+        #[pyo3(signature = (
         transaction_tag=None,
         previous_transaction_id=None,
         exclude_txn_from_change_streams=false,
         max_commit_delay_ms=None
     ))]
-    fn begin_read_write_transaction(
-        &self,
-        py: Python<'_>,
-        transaction_tag: Option<String>,
-        previous_transaction_id: Option<Vec<u8>>,
-        exclude_txn_from_change_streams: bool,
-        max_commit_delay_ms: Option<u64>,
-    ) -> PyResult<TaskAwaitable> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let options = SpannerBeginTransactionOptions {
-            transaction_tag,
-            previous_transaction_id,
-            exclude_txn_from_change_streams,
-            max_commit_delay_ms,
-        };
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.begin_read_write_transaction(options).await },
-            |py, tx| {
-                let handle = Py::new(py, AsyncSpannerReadWriteTransaction { inner: tx })?;
-                Ok(handle.into_any())
-            },
-            spanner_error_to_py,
-            SPANNER_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    #[pyo3(signature = (
-        *,
-        staleness_mode="strong",
-        staleness_value=0,
-        request_tag=None,
-        transaction_tag=None,
-        param_encoder=None,
-        lazy_begin=false,
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn cursor(
-        &self,
-        py: Python<'_>,
-        staleness_mode: &str,
-        staleness_value: i64,
-        request_tag: Option<String>,
-        transaction_tag: Option<String>,
-        param_encoder: Option<Py<PyAny>>,
-        lazy_begin: bool,
-    ) -> PyResult<AsyncSpannerCursor> {
-        if lazy_begin {
-            return Err(cursor_not_supported_err(
+        fn begin_read_write_transaction(
+            &self,
+            py: Python<'_>,
+            transaction_tag: Option<String>,
+            previous_transaction_id: Option<Vec<u8>>,
+            exclude_txn_from_change_streams: bool,
+            max_commit_delay_ms: Option<u64>,
+        ) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let options = SpannerBeginTransactionOptions {
+                transaction_tag,
+                previous_transaction_id,
+                exclude_txn_from_change_streams,
+                max_commit_delay_ms,
+            };
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
                 py,
-                "Spanner client cursors require autocommit and do not support lazy_begin",
-            ));
+                async move { client.begin_read_write_transaction(options).await },
+                |py, tx| {
+                    let handle = Py::new(py, AsyncSpannerReadWriteTransaction { inner: tx })?;
+                    Ok(handle.into_any())
+                },
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )
         }
-        let options = CursorRpcOptions {
-            staleness: parse_staleness(staleness_mode, staleness_value),
-            request_tag,
-            transaction_tag,
-        };
-        Ok(AsyncSpannerCursor::new(
-            CursorSource::Client(Arc::clone(&self.inner)),
-            options,
-            param_encoder,
-        ))
     }
-}
+);
 
 /// Stateful synchronous interactive Cloud Spanner `ReadWrite` transaction handle.
 #[pyclass(
@@ -1113,91 +1050,71 @@ pub struct SyncSpannerReadWriteTransaction {
     inner: SpannerReadWriteTx,
 }
 
-#[pymethods]
-impl SyncSpannerReadWriteTransaction {
-    #[getter]
-    fn transaction_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, self.inner.transaction_id())
-    }
+impl_spanner_rw_tx_pymethods!(
+    SyncSpannerReadWriteTransaction,
+    cursor = SyncSpannerCursor,
+    extra = {
+        #[pyo3(signature = (sql, params_json=None, request_tag=None))]
+        fn query(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params_json: Option<&str>,
+            request_tag: Option<String>,
+        ) -> PyResult<Py<PyAny>> {
+            let params = parse_spanner_parameters_json(params_json)
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let res = py
+                .detach(|| block_on_db(self.inner.query(sql, &params, request_tag.as_deref())))
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            query_result_to_py(py, res)
+        }
 
-    #[pyo3(signature = (sql, params_json=None, request_tag=None))]
-    fn query(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params_json: Option<&str>,
-        request_tag: Option<String>,
-    ) -> PyResult<Py<PyAny>> {
-        let params =
-            parse_spanner_parameters_json(params_json).map_err(|e| spanner_error_to_py(py, e))?;
-        let res = py
-            .detach(|| block_on_db(self.inner.query(sql, &params, request_tag.as_deref())))
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        query_result_to_py(py, res)
-    }
+        #[pyo3(signature = (sql, params_json=None, request_tag=None))]
+        fn execute_dml(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params_json: Option<&str>,
+            request_tag: Option<String>,
+        ) -> PyResult<i64> {
+            let params = parse_spanner_parameters_json(params_json)
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            py.detach(|| block_on_db(self.inner.execute_dml(sql, &params, request_tag.as_deref())))
+                .map_err(|e| spanner_error_to_py(py, e))
+        }
 
-    #[pyo3(signature = (sql, params_json=None, request_tag=None))]
-    fn execute_dml(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params_json: Option<&str>,
-        request_tag: Option<String>,
-    ) -> PyResult<i64> {
-        let params =
-            parse_spanner_parameters_json(params_json).map_err(|e| spanner_error_to_py(py, e))?;
-        py.detach(|| block_on_db(self.inner.execute_dml(sql, &params, request_tag.as_deref())))
-            .map_err(|e| spanner_error_to_py(py, e))
-    }
+        #[pyo3(signature = (statements_json, request_tag=None))]
+        fn execute_batch_dml(
+            &self,
+            py: Python<'_>,
+            statements_json: &str,
+            request_tag: Option<String>,
+        ) -> PyResult<Vec<i64>> {
+            let stmts = parse_batch_dml_statements_json(statements_json)
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            py.detach(|| block_on_db(self.inner.execute_batch_dml(&stmts, request_tag.as_deref())))
+                .map_err(|e| spanner_error_to_py(py, e))
+        }
 
-    #[pyo3(signature = (statements_json, request_tag=None))]
-    fn execute_batch_dml(
-        &self,
-        py: Python<'_>,
-        statements_json: &str,
-        request_tag: Option<String>,
-    ) -> PyResult<Vec<i64>> {
-        let stmts = parse_batch_dml_statements_json(statements_json)
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        py.detach(|| block_on_db(self.inner.execute_batch_dml(&stmts, request_tag.as_deref())))
-            .map_err(|e| spanner_error_to_py(py, e))
-    }
+        #[pyo3(signature = (mutations_json=None))]
+        fn commit(&self, py: Python<'_>, mutations_json: Option<&str>) -> PyResult<Py<PyAny>> {
+            let mutations = match mutations_json {
+                Some(json) => parse_mutations_json(json).map_err(|e| spanner_error_to_py(py, e))?,
+                None => Vec::new(),
+            };
+            let res = py
+                .detach(|| block_on_db(self.inner.commit(&mutations)))
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            commit_result_to_py(py, res)
+        }
 
-    #[pyo3(signature = (mutations_json=None))]
-    fn commit(&self, py: Python<'_>, mutations_json: Option<&str>) -> PyResult<Py<PyAny>> {
-        let mutations = match mutations_json {
-            Some(json) => parse_mutations_json(json).map_err(|e| spanner_error_to_py(py, e))?,
-            None => Vec::new(),
-        };
-        let res = py
-            .detach(|| block_on_db(self.inner.commit(&mutations)))
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        commit_result_to_py(py, res)
+        fn rollback(&self, py: Python<'_>) -> PyResult<()> {
+            py.detach(|| block_on_db(self.inner.rollback()))
+                .map_err(|e| spanner_error_to_py(py, e))
+        }
     }
-
-    fn rollback(&self, py: Python<'_>) -> PyResult<()> {
-        py.detach(|| block_on_db(self.inner.rollback()))
-            .map_err(|e| spanner_error_to_py(py, e))
-    }
-
-    #[pyo3(signature = (*, request_tag=None, param_encoder=None))]
-    fn cursor(
-        &self,
-        request_tag: Option<String>,
-        param_encoder: Option<Py<PyAny>>,
-    ) -> SyncSpannerCursor {
-        let options = CursorRpcOptions {
-            staleness: SpannerStaleness::Strong,
-            request_tag,
-            transaction_tag: None,
-        };
-        SyncSpannerCursor::new(
-            CursorSource::ReadWriteTx(Box::new(self.inner.clone())),
-            options,
-            param_encoder,
-        )
-    }
-}
+);
 
 /// Stateful asynchronous interactive Cloud Spanner `ReadWrite` transaction handle.
 #[pyclass(
@@ -1210,117 +1127,101 @@ pub struct AsyncSpannerReadWriteTransaction {
     inner: SpannerReadWriteTx,
 }
 
-#[pymethods]
-impl AsyncSpannerReadWriteTransaction {
-    #[getter]
-    fn transaction_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, self.inner.transaction_id())
-    }
+impl_spanner_rw_tx_pymethods!(
+    AsyncSpannerReadWriteTransaction,
+    cursor = AsyncSpannerCursor,
+    extra = {
+        #[pyo3(signature = (sql, params_json=None, request_tag=None))]
+        fn query(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_json: Option<String>,
+            request_tag: Option<String>,
+        ) -> PyResult<TaskAwaitable> {
+            let params = parse_spanner_parameters_json(params_json.as_deref())
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let tx = self.inner.clone();
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { tx.query(&sql, &params, request_tag.as_deref()).await },
+                query_result_to_py,
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[pyo3(signature = (sql, params_json=None, request_tag=None))]
-    fn query(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        params_json: Option<String>,
-        request_tag: Option<String>,
-    ) -> PyResult<TaskAwaitable> {
-        let params = parse_spanner_parameters_json(params_json.as_deref())
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let tx = self.inner.clone();
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { tx.query(&sql, &params, request_tag.as_deref()).await },
-            query_result_to_py,
-            spanner_error_to_py,
-            SPANNER_COMPLETION_DRAINER_ATTR,
-        )
-    }
+        #[pyo3(signature = (sql, params_json=None, request_tag=None))]
+        fn execute_dml(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_json: Option<String>,
+            request_tag: Option<String>,
+        ) -> PyResult<TaskAwaitable> {
+            let params = parse_spanner_parameters_json(params_json.as_deref())
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let tx = self.inner.clone();
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { tx.execute_dml(&sql, &params, request_tag.as_deref()).await },
+                |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[pyo3(signature = (sql, params_json=None, request_tag=None))]
-    fn execute_dml(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        params_json: Option<String>,
-        request_tag: Option<String>,
-    ) -> PyResult<TaskAwaitable> {
-        let params = parse_spanner_parameters_json(params_json.as_deref())
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let tx = self.inner.clone();
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { tx.execute_dml(&sql, &params, request_tag.as_deref()).await },
-            |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
-            spanner_error_to_py,
-            SPANNER_COMPLETION_DRAINER_ATTR,
-        )
-    }
+        #[pyo3(signature = (statements_json, request_tag=None))]
+        fn execute_batch_dml(
+            &self,
+            py: Python<'_>,
+            statements_json: String,
+            request_tag: Option<String>,
+        ) -> PyResult<TaskAwaitable> {
+            let stmts = parse_batch_dml_statements_json(&statements_json)
+                .map_err(|e| spanner_error_to_py(py, e))?;
+            let tx = self.inner.clone();
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { tx.execute_batch_dml(&stmts, request_tag.as_deref()).await },
+                |py, counts| Ok(counts.into_pyobject(py)?.into_any().unbind()),
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[pyo3(signature = (statements_json, request_tag=None))]
-    fn execute_batch_dml(
-        &self,
-        py: Python<'_>,
-        statements_json: String,
-        request_tag: Option<String>,
-    ) -> PyResult<TaskAwaitable> {
-        let stmts = parse_batch_dml_statements_json(&statements_json)
-            .map_err(|e| spanner_error_to_py(py, e))?;
-        let tx = self.inner.clone();
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { tx.execute_batch_dml(&stmts, request_tag.as_deref()).await },
-            |py, counts| Ok(counts.into_pyobject(py)?.into_any().unbind()),
-            spanner_error_to_py,
-            SPANNER_COMPLETION_DRAINER_ATTR,
-        )
-    }
+        #[pyo3(signature = (mutations_json=None))]
+        fn commit(
+            &self,
+            py: Python<'_>,
+            mutations_json: Option<String>,
+        ) -> PyResult<TaskAwaitable> {
+            let mutations = match mutations_json.as_deref() {
+                Some(json) => parse_mutations_json(json).map_err(|e| spanner_error_to_py(py, e))?,
+                None => Vec::new(),
+            };
+            let tx = self.inner.clone();
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { tx.commit(&mutations).await },
+                commit_result_to_py,
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[pyo3(signature = (mutations_json=None))]
-    fn commit(&self, py: Python<'_>, mutations_json: Option<String>) -> PyResult<TaskAwaitable> {
-        let mutations = match mutations_json.as_deref() {
-            Some(json) => parse_mutations_json(json).map_err(|e| spanner_error_to_py(py, e))?,
-            None => Vec::new(),
-        };
-        let tx = self.inner.clone();
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { tx.commit(&mutations).await },
-            commit_result_to_py,
-            spanner_error_to_py,
-            SPANNER_COMPLETION_DRAINER_ATTR,
-        )
+        fn rollback(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+            let tx = self.inner.clone();
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { tx.rollback().await },
+                |py, ()| Ok(py.None()),
+                spanner_error_to_py,
+                SPANNER_COMPLETION_DRAINER_ATTR,
+            )
+        }
     }
-
-    fn rollback(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let tx = self.inner.clone();
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { tx.rollback().await },
-            |py, ()| Ok(py.None()),
-            spanner_error_to_py,
-            SPANNER_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    #[pyo3(signature = (*, request_tag=None, param_encoder=None))]
-    fn cursor(
-        &self,
-        request_tag: Option<String>,
-        param_encoder: Option<Py<PyAny>>,
-    ) -> AsyncSpannerCursor {
-        let options = CursorRpcOptions {
-            staleness: SpannerStaleness::Strong,
-            request_tag,
-            transaction_tag: None,
-        };
-        AsyncSpannerCursor::new(
-            CursorSource::ReadWriteTx(Box::new(self.inner.clone())),
-            options,
-            param_encoder,
-        )
-    }
-}
+);
 
 #[pymodule(gil_used = false)]
 pub fn _spanner(m: &Bound<'_, PyModule>) -> PyResult<()> {
