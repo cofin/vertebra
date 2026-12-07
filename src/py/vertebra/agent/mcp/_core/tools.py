@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import inspect
+import logging
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Final, NoReturn
 
@@ -23,7 +24,6 @@ from vertebra.agent.mcp._core.base import (
     PERMISSION_DENIED,
     RATE_LIMITED,
     CoreBase,
-    logger,
 )
 from vertebra.agent.mcp.models import (
     MCP_PROTOCOL_VERSION,
@@ -49,6 +49,8 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.extensions import ExtensionBinding
 
 __all__ = ("ToolHandlers",)
+
+logger = logging.getLogger("vertebra.agent.mcp.service")
 
 
 class ToolHandlers(CoreBase):

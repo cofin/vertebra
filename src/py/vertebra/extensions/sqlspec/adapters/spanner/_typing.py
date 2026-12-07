@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
@@ -38,6 +39,8 @@ __all__ = (
     "SpannerSyncConnectionContext",
     "SpannerSyncSessionContext",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class SpannerConnectionParams(TypedDict):
@@ -338,6 +341,7 @@ class SpannerSyncSessionContext:
             try:
                 self.__exit__(type(exc), exc, exc.__traceback__)
             except BaseException as cleanup_exc:
+                _logger.debug("Spanner session enter cleanup failed", exc_info=True)
                 if cleanup_exc is not exc:
                     exc.add_note(f"Spanner session enter cleanup failed: {cleanup_exc!r}")
             raise
@@ -364,6 +368,7 @@ class SpannerSyncSessionContext:
                     try:
                         close_streams_fn(error=exc_type is not None)
                     except BaseException as close_exc:
+                        _logger.debug("Spanner stream close failed", exc_info=True)
                         primary_exc = _record_exit_exception(primary_exc, close_exc, "Spanner stream close failed")
             reset_on_release = bool(self._config.driver_features.get("reset_session_on_release"))
             pooled_state = bool(
@@ -388,6 +393,7 @@ class SpannerSyncSessionContext:
                             if callable(commit_fn):
                                 commit_fn()
                     except BaseException as tx_exc:
+                        _logger.debug("Spanner transaction exit failed", exc_info=True)
                         label = (
                             "Spanner transaction rollback failed"
                             if is_error_exit
@@ -400,6 +406,7 @@ class SpannerSyncSessionContext:
                     try:
                         driver.rollback()
                     except BaseException as rb_exc:
+                        _logger.debug("Spanner session rollback failed", exc_info=True)
                         primary_exc = _record_exit_exception(primary_exc, rb_exc, "Spanner session rollback failed")
                     finally:
                         _clear_driver_tx_state(driver)
@@ -410,6 +417,7 @@ class SpannerSyncSessionContext:
                 try:
                     snap_ctx.__exit__(rel_type, rel_val, rel_tb)
                 except BaseException as snap_exc:
+                    _logger.debug("Spanner snapshot close failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, snap_exc, "Spanner snapshot close failed")
             if conn_ctx is not None:
                 rel_type = type(primary_exc) if primary_exc is not None else exc_type
@@ -418,6 +426,7 @@ class SpannerSyncSessionContext:
                 try:
                     suppressed = conn_ctx.__exit__(rel_type, rel_val, rel_tb)
                 except BaseException as rel_exc:
+                    _logger.debug("Spanner connection context exit failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, rel_exc, "Spanner connection context exit failed")
         finally:
             self._snapshot_ctx = None
@@ -536,6 +545,7 @@ class SpannerAsyncSessionContext:
             try:
                 await self.__aexit__(type(exc), exc, exc.__traceback__)
             except BaseException as cleanup_exc:
+                _logger.debug("Spanner async session enter cleanup failed", exc_info=True)
                 if cleanup_exc is not exc:
                     exc.add_note(f"Spanner async session enter cleanup failed: {cleanup_exc!r}")
             raise
@@ -565,6 +575,7 @@ class SpannerAsyncSessionContext:
                         if inspect.isawaitable(res):
                             await res
                     except BaseException as close_exc:
+                        _logger.debug("Spanner async stream close failed", exc_info=True)
                         primary_exc = _record_exit_exception(
                             primary_exc, close_exc, "Spanner async stream close failed"
                         )
@@ -593,6 +604,7 @@ class SpannerAsyncSessionContext:
                                 if inspect.isawaitable(cm_res):
                                     await cm_res
                     except BaseException as tx_exc:
+                        _logger.debug("Spanner async transaction exit failed", exc_info=True)
                         label = (
                             "Spanner async transaction rollback failed"
                             if is_error_exit
@@ -606,6 +618,7 @@ class SpannerAsyncSessionContext:
                         with CancelScope(shield=True):
                             await driver.rollback()
                     except BaseException as rb_exc:
+                        _logger.debug("Spanner async session rollback failed", exc_info=True)
                         primary_exc = _record_exit_exception(
                             primary_exc, rb_exc, "Spanner async session rollback failed"
                         )
@@ -622,6 +635,7 @@ class SpannerAsyncSessionContext:
                     else:
                         snap_ctx.__exit__(rel_type, rel_val, rel_tb)
                 except BaseException as snap_exc:
+                    _logger.debug("Spanner async snapshot close failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, snap_exc, "Spanner async snapshot close failed")
             if conn_ctx is not None:
                 rel_type = type(primary_exc) if primary_exc is not None else exc_type
@@ -630,6 +644,7 @@ class SpannerAsyncSessionContext:
                 try:
                     suppressed = await conn_ctx.__aexit__(rel_type, rel_val, rel_tb)
                 except BaseException as rel_exc:
+                    _logger.debug("Spanner async connection context exit failed", exc_info=True)
                     primary_exc = _record_exit_exception(
                         primary_exc, rel_exc, "Spanner async connection context exit failed"
                     )

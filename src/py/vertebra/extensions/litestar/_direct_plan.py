@@ -78,7 +78,7 @@ def compile_direct_signature_plan(
 
     try:
         hints = get_type_hints(fn, include_extras=True)
-    except Exception:
+    except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
         hints = {}
 
     ret_hint = hints.get("return", sig.return_annotation)
@@ -331,7 +331,7 @@ def _extract_json_body_annotation(ann: Any) -> tuple[bool, Any]:
                 try:
                     if bool(meta == meta_cls()):
                         return True, args[0]
-                except Exception:
+                except (TypeError, ValueError, AttributeError):
                     return False, None
     origin = get_origin(ann)
     if origin is not None and getattr(origin, "__name__", "") == "JSONBody":
@@ -363,7 +363,7 @@ def _unwrap_direct_param_annotation(ann: Any, expected_marker_cls: str) -> tuple
         return False, None
     try:
         is_default = bool(meta == meta_cls())
-    except Exception:
+    except (TypeError, ValueError, AttributeError):
         return False, None
     if not is_default:
         return False, None

@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import logging
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
@@ -19,6 +20,8 @@ __all__ = (
     "detect_interface",
     "is_rsgi_app",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class RsgiAdapter:
@@ -65,6 +68,7 @@ class RsgiAdapter:
                 await res
             return protocol.take_response()
         except Exception:
+            _logger.exception("RSGI application raised an unhandled exception")
             return Response(
                 500,
                 b"Internal Server Error",

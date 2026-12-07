@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import logging
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
@@ -61,6 +62,7 @@ __all__ = (
     "shutdown_worker_executor",
 )
 
+_logger = logging.getLogger(__name__)
 _MOUNT_HANDLER_MASK = 0xFFFF_0000_0000_0000
 _MOUNT_INDEX_MASK = 0xFFFF
 _ZPAGES_HANDLER_ID: int = 0xFFFE_0000_0000_0001
@@ -194,6 +196,7 @@ def dispatch_batch(
                     else:
                         append_raw((req_id, status, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT))
                 except Exception as exc:
+                    _logger.debug("Sync native batch handler raised exception", exc_info=True)
                     _submit_exception(exc, request, effective_ctx, active_submit, scheduler)
         else:
             for _idx, request, spec in partitioned.sync_native:
@@ -237,6 +240,7 @@ def dispatch_batch(
                             on_complete=direct_complete,
                         )
                 except Exception as exc:
+                    _logger.debug("Sync native handler raised exception", exc_info=True)
                     _submit_exception(exc, request, effective_ctx, active_submit, scheduler)
 
     if partitioned.sync_thread:
@@ -280,6 +284,7 @@ def dispatch_batch(
                             on_complete=direct_complete,
                         )
                 except Exception as exc:
+                    _logger.debug("Sync threaded handler raised exception", exc_info=True)
                     _submit_exception(exc, req, ctx, active_submit, scheduler)
 
             active_exec.submit(_dispatch_sync_item)
@@ -314,6 +319,7 @@ def dispatch_batch(
             try:
                 coro = spec.invoker(request)
             except Exception as exc:
+                _logger.debug("Async handler invocation raised exception", exc_info=True)
                 _submit_exception(exc, request, effective_ctx, active_submit, scheduler)
                 continue
             has_custom_pipeline = effective_ctx.has_custom_pipeline
@@ -376,6 +382,7 @@ def dispatch_batch(
                                 raw = await a.run_single(req)
                                 _submit_coerced(raw, req.request_id, active_submit, active_submit_raw)
                             except Exception as exc:
+                                _logger.debug("RSGI mount handler raised exception", exc_info=True)
                                 active_submit(
                                     await handle_exception_async(
                                         exc, req, dispatch_ctx, coerce_response=_coerce_response
@@ -396,6 +403,7 @@ def dispatch_batch(
                                 resp = a(req)
                                 active_submit(resp)
                             except Exception as exc:
+                                _logger.debug("WSGI threaded mount handler raised exception", exc_info=True)
                                 active_submit(
                                     handle_exception_sync(exc, req, dispatch_ctx, coerce_response=_coerce_response)
                                 )
@@ -407,6 +415,7 @@ def dispatch_batch(
                             resp = adapter(request)
                             active_submit(resp)
                         except Exception as exc:
+                            _logger.debug("WSGI mount handler raised exception", exc_info=True)
                             active_submit(
                                 handle_exception_sync(exc, request, dispatch_ctx, coerce_response=_coerce_response)
                             )

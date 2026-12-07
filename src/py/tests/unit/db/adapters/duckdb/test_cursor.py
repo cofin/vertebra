@@ -8,6 +8,7 @@ import decimal
 import threading
 import uuid
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from types import MappingProxyType
 from typing import Any
 
@@ -298,22 +299,15 @@ def test_duckdb_native_cursor_two_threads_share_one_cursor() -> None:
         cursor = client.cursor()
         barrier = threading.Barrier(2)
         returned: list[Any] = []
-        errors: list[BaseException] = []
 
         def worker(key: str) -> None:
-            try:
-                barrier.wait(timeout=10)
-                returned.append(cursor.execute(statements[key][0]))
-            except BaseException as exc:
-                errors.append(exc)
+            barrier.wait(timeout=10)
+            returned.append(cursor.execute(statements[key][0]))
 
-        threads = [threading.Thread(target=worker, args=(key,)) for key in statements]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=30)
-        assert all(not thread.is_alive() for thread in threads)
-        assert errors == []
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(worker, key) for key in statements]
+            for fut in futures:
+                fut.result(timeout=30)
         assert len(returned) == 2
         assert all(item is cursor for item in returned)
         names = _native_cursor_names(cursor)

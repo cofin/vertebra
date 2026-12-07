@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import logging
 import threading
 import time
 import uuid
@@ -50,6 +51,8 @@ __all__ = (
     "PostgresEventQueueStore",
     "PostgresSyncEventsBackend",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class PostgresEventQueueStore(BaseEventQueueStore["PostgresSyncConfig | PostgresAsyncConfig"]):
@@ -417,6 +420,7 @@ class PostgresSyncEventsBackend(SyncEventBackendProtocol):
                     self._raw_queues[ev_ch].append(event)
                     self._cond.notify_all()
         except BaseException as exc:
+            _logger.debug("PostgreSQL sync event pump raised exception", exc_info=True)
             with self._cond:
                 self._pump_error = exc
                 self._cond.notify_all()
@@ -670,6 +674,7 @@ class PostgresAsyncEventsBackend(AsyncEventBackendProtocol):
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
+            _logger.debug("PostgreSQL async event pump raised exception", exc_info=True)
             self._pump_error = exc
 
 

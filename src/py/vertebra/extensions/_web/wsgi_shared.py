@@ -52,7 +52,7 @@ def build_openapi_operation(
     """Build OpenAPI 3.1.0 path-item operations map from a Python view callable."""
     try:
         hints = get_type_hints(view_func)
-    except Exception:
+    except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
         hints = {}
     try:
         sig = inspect.signature(view_func)

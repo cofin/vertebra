@@ -482,7 +482,7 @@ class SyncBrokerPool(Pool):
                 return
             entry.close()
         except Exception as exc:
-            logger.debug("Ignored entry close failure while closing broker pool entry: %s", exc)
+            logger.debug("Ignored entry close failure while closing broker pool entry: %s", exc, exc_info=True)
 
     def _handle_invalidate(
         self,

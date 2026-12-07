@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import secrets
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
@@ -14,7 +15,7 @@ from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext, ProgressReporter, bind_agent_context, reset_agent_context
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPCError, JSONRPCException
 from vertebra.agent.core.sse import SseFrame
-from vertebra.agent.mcp._core.base import CoreBase, logger
+from vertebra.agent.mcp._core.base import CoreBase
 from vertebra.agent.mcp.models import (
     MCP_PROTOCOL_VERSION,
     SESSION_CAPACITY_EXHAUSTED,
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.sessions import MCPSession
 
 __all__ = ("PendingServerRequest", "StreamHandlers")
+
+logger = logging.getLogger("vertebra.agent.mcp.service")
 
 
 class StreamHandlers(CoreBase):

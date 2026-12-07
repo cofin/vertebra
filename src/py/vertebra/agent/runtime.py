@@ -814,6 +814,7 @@ class AgentRuntime:
                 try:
                     result = await operation()
                 except Exception as exc:
+                    _LOGGER.debug("Agent runtime operation raised exception", exc_info=True)
                     failure = exc
                 finally:
                     group.cancel_scope.cancel()

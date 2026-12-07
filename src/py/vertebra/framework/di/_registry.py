@@ -895,7 +895,7 @@ def _defaults_equal(left: Any, right: Any) -> bool:
         return False
     try:
         return bool(left == right)
-    except Exception:
+    except (TypeError, ValueError, AttributeError):
         return False
 
 

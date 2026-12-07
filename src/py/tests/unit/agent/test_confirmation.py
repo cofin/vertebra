@@ -5,6 +5,7 @@ import dataclasses
 import sys
 import threading
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import msgspec
@@ -528,22 +529,15 @@ def test_confirmation_gate_max_tickets_pruning_and_capacity_error(prune_kind: st
 def _run_gate_threads(worker: Any, thread_count: int = 8) -> None:
     """Run ``worker(index)`` on ``thread_count`` threads released together by one barrier."""
     barrier = threading.Barrier(thread_count)
-    errors: list[BaseException] = []
 
     def run(index: int) -> None:
-        try:
-            barrier.wait(timeout=10)
-            worker(index)
-        except BaseException as exc:
-            errors.append(exc)
+        barrier.wait(timeout=10)
+        worker(index)
 
-    threads = [threading.Thread(target=run, args=(index,)) for index in range(thread_count)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=30)
-    assert not any(thread.is_alive() for thread in threads)
-    assert errors == []
+    with ThreadPoolExecutor(max_workers=thread_count) as executor:
+        futures = [executor.submit(run, index) for index in range(thread_count)]
+        for fut in futures:
+            fut.result(timeout=30)
 
 
 @pytest.mark.parametrize("method", ["consume", "consume_call_approval"])

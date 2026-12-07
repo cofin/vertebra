@@ -8,6 +8,7 @@ import socket
 import struct
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -335,23 +336,14 @@ def test_sync_client_worker_thread_cancel_sends_16_byte_packet_and_raises_57014(
         client.cancel()
         assert srv.cancel_packets == []
 
-        caught: list[BaseException] = []
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            fut = executor.submit(client.query, "SELECT pg_sleep(10)")
+            assert srv.slow_started.wait(timeout=2.0)
+            client.cancel()
+            with pytest.raises(QueryCancelledError) as exc_info:
+                fut.result(timeout=2.0)
 
-        def _run_slow() -> None:
-            try:
-                client.query("SELECT pg_sleep(10)")
-            except BaseException as exc:
-                caught.append(exc)
-
-        worker = threading.Thread(target=_run_slow)
-        worker.start()
-        assert srv.slow_started.wait(timeout=2.0)
-        client.cancel()
-        worker.join(timeout=2.0)
-
-        assert len(caught) == 1
-        err = caught[0]
-        assert isinstance(err, QueryCancelledError)
+        err = exc_info.value
         assert err.sqlstate == "57014"
         assert client.closed
 
@@ -516,24 +508,16 @@ def test_ambient_begin_cancel_on_query_and_pipeline_blocks_until_rollback() -> N
         sync_client.begin()
         scope_id = sync_client.pipeline_begin()
         srv.slow_started.clear()
-        caught: list[Any] = []
-
-        def _slow_pipe() -> None:
-            try:
-                sync_client.pipeline_results(
-                    scope_id,
-                    (PostgresPipelineOperation(sql="SELECT pg_sleep(10)", parameters=(), kind="select"),),
-                )
-            except BaseException as exc:
-                caught.append(exc)
-
-        t = threading.Thread(target=_slow_pipe)
-        t.start()
-        assert srv.slow_started.wait(timeout=2.0)
-        sync_client.cancel()
-        t.join(timeout=2.0)
-        assert len(caught) == 1
-        assert isinstance(caught[0], QueryCancelledError)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            fut = executor.submit(
+                sync_client.pipeline_results,
+                scope_id,
+                (PostgresPipelineOperation(sql="SELECT pg_sleep(10)", parameters=(), kind="select"),),
+            )
+            assert srv.slow_started.wait(timeout=2.0)
+            sync_client.cancel()
+            with pytest.raises(QueryCancelledError):
+                fut.result(timeout=2.0)
 
         sync_client.pipeline_finish(scope_id, False)
         with pytest.raises(InterfaceError):

@@ -1098,7 +1098,7 @@ def _safe_get_type_hints(target: Any) -> dict[str, Any]:
         localns.update(inspect.getclosurevars(unwrapped).nonlocals)
     try:
         return typing.get_type_hints(unwrapped, globalns=localns, localns=localns, include_extras=True)
-    except Exception:
+    except (NameError, TypeError, AttributeError, ValueError, SyntaxError, KeyError):
         frame = inspect.currentframe()
         try:
             caller = frame.f_back if frame is not None else None
@@ -1115,14 +1115,14 @@ def _safe_get_type_hints(target: Any) -> dict[str, Any]:
             del frame
         try:
             return typing.get_type_hints(unwrapped, globalns=localns, localns=localns, include_extras=True)
-        except Exception:
+        except (NameError, TypeError, AttributeError, ValueError, SyntaxError, KeyError):
             raw_annotations = dict(getattr(unwrapped, "__annotations__", getattr(target, "__annotations__", {})) or {})
             resolved: dict[str, Any] = {}
             for key, val in raw_annotations.items():
                 if isinstance(val, str):
                     try:
                         resolved[key] = eval(val, localns, localns)
-                    except Exception:
+                    except (NameError, TypeError, AttributeError, ValueError, SyntaxError, KeyError):
                         resolved[key] = val
                 else:
                     resolved[key] = val

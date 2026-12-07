@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -19,6 +20,8 @@ __all__ = (
     "PostgresReplicationDriver",
     "SyncPostgresNotificationDriver",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class AsyncPostgresNotificationDriver(Protocol):
@@ -149,6 +152,7 @@ class EventSessionRegistry:
             try:
                 await self._close_entry(handle, client)
             except BaseException as exc:
+                _logger.debug("PostgreSQL event handle close failed", exc_info=True)
                 if first_error is None:
                     first_error = exc
         if first_error is not None:
@@ -183,6 +187,7 @@ class EventSessionRegistry:
                 if callable(close):
                     await EventSessionRegistry._close_awaitable(close)
         except BaseException as exc:
+            _logger.debug("PostgreSQL event session handle close failed", exc_info=True)
             handle_error = exc
         finally:
             client_error: BaseException | None = None
@@ -195,6 +200,7 @@ class EventSessionRegistry:
                     if callable(client_aclose):
                         await EventSessionRegistry._close_awaitable(client_aclose)
             except BaseException as exc:
+                _logger.debug("PostgreSQL event session client close failed", exc_info=True)
                 client_error = exc
             if handle_error is not None:
                 raise handle_error

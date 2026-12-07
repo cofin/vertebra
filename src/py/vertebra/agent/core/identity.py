@@ -299,7 +299,7 @@ class IapIdentitySource:
                 options={"require": required_claims},
             )
         except Exception as exc:
-            logger.warning("IAP assertion verification failed (%s)", type(exc).__name__)
+            logger.warning("IAP assertion verification failed (%s)", type(exc).__name__, exc_info=True)
             return None
 
         if not isinstance(claims, Mapping):
@@ -360,6 +360,7 @@ class IapIdentitySource:
                 resolved = self.audience(request)
                 return validate_strict_audiences(resolved, label="IAP audience")
             except Exception:
+                logger.debug("IAP audience resolver failed", exc_info=True)
                 return None
         if isinstance(self.audience, str):
             return (self.audience,)
@@ -386,7 +387,9 @@ class IapIdentitySource:
             try:
                 fetched = self._fetch_jwks()
             except Exception as exc:
-                logger.warning("Failed to fetch IAP JWK set from %s (%s)", self.key_url, type(exc).__name__)
+                logger.warning(
+                    "Failed to fetch IAP JWK set from %s (%s)", self.key_url, type(exc).__name__, exc_info=True
+                )
                 return self._cached_jwks.get(kid) if is_fresh else None
             self._cached_jwks = self._index_jwks(fetched)
             self._cached_at = now
@@ -586,7 +589,7 @@ class JwksIdentitySource:
         try:
             principal = self.verifier.verify_token_sync(token)
         except Exception as exc:
-            logger.warning("JWKS bearer verification failed (%s)", type(exc).__name__)
+            logger.warning("JWKS bearer verification failed (%s)", type(exc).__name__, exc_info=True)
             return None
         return caller_identity_from_principal(
             principal,
@@ -602,7 +605,7 @@ class JwksIdentitySource:
         try:
             principal = await self.verifier.verify_token(token)
         except Exception as exc:
-            logger.warning("JWKS bearer verification failed (%s)", type(exc).__name__)
+            logger.warning("JWKS bearer verification failed (%s)", type(exc).__name__, exc_info=True)
             return None
         return caller_identity_from_principal(
             principal,

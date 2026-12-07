@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import socket
 import struct
 import threading
@@ -28,6 +29,8 @@ __all__ = (
     "row_desc",
     "run_loopback_pg",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 def frame(tag: bytes, body: bytes) -> bytes:
@@ -163,6 +166,7 @@ def run_loopback_pg(
             with conn:
                 handler(conn)
         except BaseException as exc:
+            _logger.debug("Loopback PostgreSQL server handler raised exception", exc_info=True)
             errors.append(exc)
         finally:
             srv.close()

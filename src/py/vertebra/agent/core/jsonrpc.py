@@ -296,7 +296,7 @@ class JSONRPCRouter:
 
         try:
             parsed = decode_json(raw_bytes)
-        except Exception:
+        except msgspec.DecodeError:
             error_resp = {
                 "jsonrpc": "2.0",
                 "id": None,

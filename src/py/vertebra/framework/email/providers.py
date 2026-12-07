@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import hashlib
 import hmac
 import time
@@ -163,7 +164,7 @@ class WebhookVerifier:
         clean_secret = secret[6:] if secret.startswith("whsec_") else secret
         try:
             key_bytes = base64.b64decode(clean_secret)
-        except Exception:
+        except (binascii.Error, ValueError):
             key_bytes = clean_secret.encode("utf-8")
 
         expected_sig = base64.b64encode(hmac.new(key_bytes, signed_content, hashlib.sha256).digest()).decode("ascii")

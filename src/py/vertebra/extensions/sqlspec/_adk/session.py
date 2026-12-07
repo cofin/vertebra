@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -41,6 +42,8 @@ __all__ = (
     "AdapterSyncADKStore",
     "merge_scoped_state",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class _ADKSessionStoreCore(_ADKAdapterHooksMixin):
@@ -399,6 +402,7 @@ class AdapterSyncADKStore(_ADKSessionStoreCore, BaseSyncADKStore[Any]):
                 try:
                     driver.rollback()
                 except Exception as rb_exc:
+                    _logger.debug("Sync ADK session rollback failed", exc_info=True)
                     exc.add_note(f"rollback failed: {rb_exc!r}")
                 raise exc
             self._commit_sync(driver)
@@ -766,6 +770,7 @@ class AdapterAsyncADKStore(_ADKSessionStoreCore, BaseAsyncADKStore[Any]):
                 try:
                     await driver.rollback()
                 except Exception as rb_exc:
+                    _logger.debug("Async ADK session rollback failed", exc_info=True)
                     exc.add_note(f"rollback failed: {rb_exc!r}")
                 raise exc
             await self._commit_async(driver)

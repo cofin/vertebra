@@ -890,7 +890,7 @@ def _may_return_type(handler: Callable[..., Any], target_cls: type) -> bool:
     try:
         annotation = get_type_hints(handler, include_extras=True).get("return", Any)
         return _annotation_admits_type(annotation, target_cls)
-    except Exception:
+    except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
         return True
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import logging
 import threading
 import time
 import uuid
@@ -54,6 +55,8 @@ __all__ = (
     "OracleEventQueueStore",
     "OracleSyncEventsBackend",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class OracleEventQueueStore(BaseEventQueueStore["OracleSyncConfig | OracleAsyncConfig"]):
@@ -721,6 +724,7 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
                     self._raw_queues[ev_ch].append(raw_ev)
                     self._cond.notify_all()
         except BaseException as exc:
+            _logger.debug("Oracle sync event pump raised exception", exc_info=True)
             with self._cond:
                 self._pump_error = exc
                 self._cond.notify_all()
@@ -956,6 +960,7 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
+            _logger.debug("Oracle async event pump raised exception", exc_info=True)
             self._pump_error = exc
 
     async def _claim_table_row_async(self, table_ref: str, norm_channel: str) -> tuple[Any, str] | None:

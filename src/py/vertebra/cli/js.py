@@ -125,7 +125,7 @@ def install() -> None:
         if client_dir is not None:
             console.success(f"Synced wheel-bundled @vertebra/client to {client_dir}")
     except Exception as exc:
-        raise CLIError(f"Failed to resolve dependencies: {exc}") from None
+        raise CLIError(f"Failed to resolve dependencies: {exc}") from exc
 
 
 @js.command()
@@ -155,7 +155,7 @@ def build(target: str, entry: str | None, api_base_url: str | None, asset_base_u
         else:
             console.info("No frontend entry point configured — nothing to build")
     except Exception as exc:
-        raise CLIError(f"Build failed: {exc}") from None
+        raise CLIError(f"Build failed: {exc}") from exc
 
 
 @js.command(name="generate-types")
@@ -178,7 +178,7 @@ def generate_types(output: Path | None, targets: tuple[str, ...]) -> None:
             out = orchestrator.codegen_only(output_dir=output, targets=targets or None)
         console.success(f"Types generated in {out}")
     except Exception as exc:
-        raise CLIError(f"Type generation failed: {exc}") from None
+        raise CLIError(f"Type generation failed: {exc}") from exc
 
 
 @js.command(name="exec")

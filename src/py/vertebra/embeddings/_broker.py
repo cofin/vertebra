@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import sys
 import threading
@@ -29,6 +30,7 @@ __all__ = (
 )
 
 BackendInferenceCallable = Callable[[list[str], int], list[list[float]]]
+_logger = logging.getLogger(__name__)
 
 
 class EmbeddingBrokerConfig(msgspec.Struct, frozen=True, gc=False):
@@ -442,6 +444,7 @@ class EmbeddingBroker:
                 if not item.future.done():
                     item.future.set_result(batch_view[idx])
         except Exception as exc:
+            _logger.debug("Embedding batch execution failed; propagating to futures", exc_info=True)
             for item in batch_items:
                 if not item.future.done():
                     item.future.set_exception(exc)
@@ -610,6 +613,7 @@ def _run_sidecar_worker_main() -> None:
                 error=None,
             )
         except Exception as exc:
+            _logger.debug("Embedding subprocess RPC handler raised exception", exc_info=True)
             resp = _SubprocessRpcResponse(
                 shm_name="",
                 count=0,

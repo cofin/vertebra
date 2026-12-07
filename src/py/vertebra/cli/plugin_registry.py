@@ -281,6 +281,7 @@ def discover_entry_point_commands(
     try:
         eps = importlib.metadata.entry_points(group=group)
     except Exception:
+        logger.debug("Failed to query entry points for group %r", group, exc_info=True)
         return registered
 
     for ep in eps:

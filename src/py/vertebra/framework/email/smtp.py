@@ -143,8 +143,8 @@ class SMTPEmailTransport:
             conn = self._pool.popleft()
             try:
                 await asyncio.to_thread(conn.quit)
-            except Exception:
-                with contextlib.suppress(Exception):
+            except (smtplib.SMTPException, OSError):
+                with contextlib.suppress(smtplib.SMTPException, OSError):
                     await asyncio.to_thread(conn.close)
 
     def _validate_header_injection(self, field_name: str, value: str) -> None:

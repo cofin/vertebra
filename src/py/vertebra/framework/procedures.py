@@ -187,7 +187,7 @@ class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             ret_ann: Any = inspect.Parameter.empty
             try:
                 ret_ann = typing.get_type_hints(fn, include_extras=True).get("return", inspect.Parameter.empty)
-            except Exception:
+            except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
                 try:
                     ret_ann = inspect.signature(fn).return_annotation
                 except (TypeError, ValueError):

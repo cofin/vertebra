@@ -11,6 +11,7 @@ import base64
 import contextlib
 import functools
 import hashlib
+import logging
 import re
 import secrets
 from collections import OrderedDict
@@ -102,6 +103,8 @@ __all__ = (
     "A2ATaskStore",
     "get_owner_key",
 )
+
+_logger = logging.getLogger(__name__)
 
 PUSH_NOTIFICATION_NOT_SUPPORTED: int = -32003
 CONTENT_TYPE_NOT_SUPPORTED: int = -32005
@@ -1296,6 +1299,7 @@ class A2AService(StreamHostMixin):
                 return current
             status, artifacts = TaskStatus(state="failed"), ()
         except Exception:
+            _logger.debug("A2A task execution failed", exc_info=True)
             status, artifacts = TaskStatus(state="failed"), ()
         finally:
             reset_agent_context(token)

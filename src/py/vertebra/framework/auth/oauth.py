@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import ipaddress
+import logging
 import math
 import re
 import secrets
@@ -52,6 +53,8 @@ __all__ = (
     "OAuthTransactionBinding",
     "OAuthTransactionStore",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class OAuthError(ValueError):
@@ -790,6 +793,7 @@ class OAuthClient[T]:
             try:
                 secret = config.client_secret() if callable(config.client_secret) else config.client_secret
             except Exception:
+                _logger.debug("OAuth client_secret provider failed", exc_info=True)
                 raise OAuthError from None
             if not _nonempty(secret):
                 raise OAuthError

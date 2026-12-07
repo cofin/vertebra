@@ -1,6 +1,7 @@
 """Banner renderer for Vertebra startup and shutdown."""
 
 import importlib.metadata
+import logging
 import shutil
 import sys
 from collections.abc import Sized
@@ -29,6 +30,7 @@ from vertebra.utils.module_loader import import_optional
 __all__ = ("StartupSummary", "inspect_app_summary", "render_banner", "render_shutdown", "render_startup_summary")
 
 _QUIET_LOG_LEVELS = frozenset({"warning", "warn", "error", "critical"})
+logger = logging.getLogger(__name__)
 
 
 class StartupSummary(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -181,7 +183,7 @@ def _detect_rust_server() -> bool:
         if sup_mod is None:
             return False
         sup_mod.find_server_binary()
-    except (SystemExit, Exception):
+    except (SystemExit, FileNotFoundError, OSError, RuntimeError):
         return False
     return True
 
@@ -192,4 +194,5 @@ def _detect_frontend() -> bool:
         config = BuildConfig.load(Path.cwd())
         return bool(config.entry)
     except Exception:
+        logger.debug("Frontend build config detection failed", exc_info=True)
         return False

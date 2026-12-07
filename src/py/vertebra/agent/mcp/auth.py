@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import logging
 import math
 import re
 import threading
@@ -42,6 +43,8 @@ __all__ = [
     "OAuthServerMetadata",
     "discover_mcp_oauth_metadata",
 ]
+
+_logger = logging.getLogger(__name__)
 
 OAUTH_CLIENT_CREDENTIALS: Final = "io.modelcontextprotocol/oauth-client-credentials"
 ENTERPRISE_MANAGED_AUTHORIZATION: Final = "io.modelcontextprotocol/enterprise-managed-authorization"
@@ -373,6 +376,7 @@ class OAuthClientRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
                 )
                 header = _jwt_header(assertion)
             except Exception:
+                _logger.debug("OAuth client assertion generation failed", exc_info=True)
                 raise MCPAuthError("OAuth client credentials could not be obtained") from None
             if header.get("alg") != self.signing_algorithm:
                 raise MCPAuthError("OAuth client credentials could not be obtained")
@@ -383,6 +387,7 @@ class OAuthClientRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
         try:
             secret: object = await maybe_await(self.secret_provider())
         except Exception:
+            _logger.debug("OAuth client secret provider failed", exc_info=True)
             raise MCPAuthError("OAuth client credentials could not be obtained") from None
         if not isinstance(secret, str) or not secret:
             raise MCPAuthError("OAuth client credentials could not be obtained")
@@ -512,6 +517,7 @@ class MCPTokenProvider:
             try:
                 raw_assertion: object = await maybe_await(enterprise.identity_assertion())
             except Exception:
+                _logger.debug("Enterprise identity assertion provider failed", exc_info=True)
                 raise MCPAuthError("Enterprise identity assertion is unavailable") from None
             if not isinstance(raw_assertion, str) or not raw_assertion:
                 raise MCPAuthError("Enterprise identity assertion is unavailable")
@@ -657,12 +663,13 @@ class MCPTokenProvider:
         try:
             response = await self._client.request("POST", endpoint, headers=headers, body=urlencode(data).encode())
         except Exception:
+            _logger.debug("OAuth token endpoint request failed", exc_info=True)
             raise MCPAuthError("OAuth token endpoint returned an invalid response") from None
         if response.status != 200:
             raise MCPAuthError("OAuth token endpoint returned an invalid response")
         try:
             document = decode_json(response.content)
-        except Exception:
+        except msgspec.DecodeError:
             raise MCPAuthError("OAuth token endpoint returned an invalid response") from None
         if not isinstance(document, Mapping):
             raise MCPAuthError("OAuth token endpoint returned an invalid response")
@@ -758,6 +765,7 @@ async def _verified(
     try:
         principal = await maybe_await(verify(token))
     except Exception:
+        _logger.debug("OAuth token verification failed", exc_info=True)
         raise MCPAuthError("OAuth token verification failed") from None
     if not isinstance(principal, AuthenticatedPrincipal):
         raise MCPAuthError("OAuth token verification failed")
@@ -786,6 +794,7 @@ async def _get_metadata(client: AsyncHttpRequester, *urls: str) -> Mapping[str, 
         try:
             response = await client.request("GET", url, headers={"Accept": "application/json"})
         except Exception:
+            _logger.debug("OAuth metadata endpoint request failed", exc_info=True)
             raise MCPAuthError("OAuth metadata endpoint returned an invalid response") from None
         if response.status in (404, 410):
             continue
@@ -793,7 +802,7 @@ async def _get_metadata(client: AsyncHttpRequester, *urls: str) -> Mapping[str, 
             raise MCPAuthError("OAuth metadata endpoint returned an invalid response")
         try:
             document = decode_json(response.content)
-        except Exception:
+        except msgspec.DecodeError:
             raise MCPAuthError("OAuth metadata endpoint returned an invalid response") from None
         if not isinstance(document, Mapping):
             raise MCPAuthError("OAuth metadata endpoint returned an invalid response")

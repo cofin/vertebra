@@ -3,6 +3,7 @@
 import asyncio
 import threading
 from collections.abc import AsyncIterator, Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -585,19 +586,14 @@ def test_engine_notifies_from_two_event_loops(owner: AgentContext, caplog: pytes
     def run(run_id: str) -> None:
         context = AgentContext(identity=owner.identity)
         start.wait(timeout=30)
-        try:
-            results[run_id] = asyncio.run(
-                engine.run_plan(plan, actions=actions, store=store, context=context, run_id=run_id)
-            )
-        except BaseException as exc:
-            results[run_id] = exc
+        results[run_id] = asyncio.run(
+            engine.run_plan(plan, actions=actions, store=store, context=context, run_id=run_id)
+        )
 
-    threads = [threading.Thread(target=run, args=(run_id,)) for run_id in ("first", "second")]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=120)
-    assert not any(thread.is_alive() for thread in threads)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(run, run_id) for run_id in ("first", "second")]
+        for fut in futures:
+            fut.result(timeout=120)
     for run_id in ("first", "second"):
         result = results[run_id]
         assert isinstance(result, WorkflowPlanCheckpoint), result

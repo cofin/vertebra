@@ -268,6 +268,7 @@ class HmrEventRouter:
             try:
                 await client.send_text(payload)
             except Exception:
+                logger.debug("Failed to deliver HMR payload to client; marking stale", exc_info=True)
                 stale.append(client)
         if stale:
             with self._lock:

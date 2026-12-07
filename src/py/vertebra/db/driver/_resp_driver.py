@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import logging
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
 from urllib.parse import urlparse
 
@@ -21,6 +22,8 @@ __all__ = (
     "_RESPDriverBase",
     "_SyncRESPDriverBase",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class _RESPClientShape(Protocol):
@@ -342,6 +345,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
                     resolved_master = parsed_master
                     break
             except Exception as exc:
+                _logger.debug("Sync Sentinel seed node query failed", exc_info=True)
                 last_exc = exc
             finally:
                 if sentinel_client is not None:
@@ -543,6 +547,7 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
                     resolved_master = parsed_master
                     break
             except Exception as exc:
+                _logger.debug("Async Sentinel seed node query failed", exc_info=True)
                 last_exc = exc
             finally:
                 if sentinel_client is not None:

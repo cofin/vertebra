@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
-from sqlspec.utils.logging import get_logger
 from sqlspec.utils.serializers import from_json, to_json
 
 from vertebra.extensions.sqlspec._adk import (
@@ -44,7 +44,7 @@ __all__ = (
     "DuckDBSyncADKMemoryStore",
 )
 
-logger = get_logger("vertebra.extensions.sqlspec.adapters.duckdb.adk")
+logger = logging.getLogger("vertebra.extensions.sqlspec.adapters.duckdb.adk")
 
 
 class _DuckDBADKMemorySQLMixin:
@@ -441,6 +441,7 @@ class DuckDBSyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterSyncADKMemorySto
                 try:
                     driver.rollback()
                 except Exception as rb_exc:
+                    logger.debug("Sync DuckDB ADK memory rollback failed", exc_info=True)
                     exc.add_note(f"rollback failed: {rb_exc!r}")
                 raise
             if self._use_fts and inserted > 0:
@@ -492,7 +493,7 @@ class DuckDBSyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterSyncADKMemorySto
         try:
             driver.execute("LOAD fts")
         except Exception as exc:
-            logger.debug("DuckDB FTS extension unavailable: %s", exc)
+            logger.debug("DuckDB FTS extension unavailable: %s", exc, exc_info=True)
             return False
         return True
 
@@ -503,7 +504,7 @@ class DuckDBSyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterSyncADKMemorySto
             driver.execute(self._fts_index_ddl(overwrite=overwrite))
             driver.commit()
         except Exception as exc:
-            logger.debug("DuckDB FTS index build skipped: %s", exc)
+            logger.debug("DuckDB FTS index build skipped: %s", exc, exc_info=True)
 
     def _fts_index_exists(self, driver: Any) -> bool:
         sql, params = self._fts_index_exists_sql_and_params()
@@ -562,6 +563,7 @@ class DuckDBAsyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterAsyncADKMemoryS
                 try:
                     await driver.rollback()
                 except Exception as rb_exc:
+                    logger.debug("Async DuckDB ADK memory rollback failed", exc_info=True)
                     exc.add_note(f"rollback failed: {rb_exc!r}")
                 raise
             if self._use_fts and inserted > 0:
@@ -613,7 +615,7 @@ class DuckDBAsyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterAsyncADKMemoryS
         try:
             await driver.execute("LOAD fts")
         except Exception as exc:
-            logger.debug("DuckDB FTS extension unavailable: %s", exc)
+            logger.debug("DuckDB FTS extension unavailable: %s", exc, exc_info=True)
             return False
         return True
 
@@ -624,7 +626,7 @@ class DuckDBAsyncADKMemoryStore(_DuckDBADKMemorySQLMixin, AdapterAsyncADKMemoryS
             await driver.execute(self._fts_index_ddl(overwrite=overwrite))
             await driver.commit()
         except Exception as exc:
-            logger.debug("DuckDB FTS index build skipped: %s", exc)
+            logger.debug("DuckDB FTS index build skipped: %s", exc, exc_info=True)
 
     async def _fts_index_exists(self, driver: Any) -> bool:
         sql, params = self._fts_index_exists_sql_and_params()

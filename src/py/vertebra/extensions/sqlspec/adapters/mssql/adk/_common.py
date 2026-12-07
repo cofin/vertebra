@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any, Final
 
 from sqlspec.utils.serializers import from_json, to_json
@@ -33,6 +34,7 @@ __all__ = (
 )
 
 JSON_FALLBACK_TYPE: Final[str] = "NVARCHAR(MAX)"
+_logger = logging.getLogger(__name__)
 MSSQL_ADK_EXTENSION_OPTIONS: Final[frozenset[str]] = frozenset(
     {
         "json_type",
@@ -92,6 +94,7 @@ def existing_index_names_sync(driver: Any, index_specs: list[tuple[str, str, str
         try:
             rows = dd.get_indexes(driver, schema=schema_name)
         except Exception:
+            _logger.debug("Sync MSSQL index inspection failed for schema %r", schema_name, exc_info=True)
             rows = []
         _collect_index_names(rows, existing)
     return existing
@@ -107,6 +110,7 @@ async def existing_index_names_async(driver: Any, index_specs: list[tuple[str, s
         try:
             rows = await dd.get_indexes(driver, schema=schema_name)
         except Exception:
+            _logger.debug("Async MSSQL index inspection failed for schema %r", schema_name, exc_info=True)
             rows = []
         _collect_index_names(rows, existing)
     return existing
@@ -123,6 +127,7 @@ def detect_json_type_sync(driver: Any, native_json: bool | None) -> str:
     try:
         version_info = dd.get_version(driver)
     except Exception:
+        _logger.debug("Sync MSSQL version detection failed", exc_info=True)
         return JSON_FALLBACK_TYPE
     return _json_type_from_version(version_info)
 
@@ -138,6 +143,7 @@ async def detect_json_type_async(driver: Any, native_json: bool | None) -> str:
     try:
         version_info = await dd.get_version(driver)
     except Exception:
+        _logger.debug("Async MSSQL version detection failed", exc_info=True)
         return JSON_FALLBACK_TYPE
     return _json_type_from_version(version_info)
 

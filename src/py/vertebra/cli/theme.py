@@ -4,6 +4,7 @@ Single source of truth for colors, symbols, and styled console output.
 All CLI output should go through the ``console`` singleton or ``Console``.
 """
 
+import logging
 import os
 from collections.abc import Callable
 from contextlib import AbstractContextManager
@@ -35,6 +36,8 @@ __all__ = (
     "render_shutdown_blocks",
     "render_startup_blocks",
 )
+
+logger = logging.getLogger(__name__)
 
 ACCENT = "cyan"
 SUCCESS = "green"
@@ -167,6 +170,7 @@ def render_startup_blocks(vc: Console | None = None) -> None:
                 target.info(name)
                 target.raw(f"    {content}")
         except Exception:
+            logger.debug("Startup block %r failed to render", name, exc_info=True)
             target.step(f"{name}: failed to render")
 
 
@@ -179,6 +183,7 @@ def render_shutdown_blocks(vc: Console | None = None) -> None:
             if content:
                 target.step(f"{name}: {content}")
         except Exception:
+            logger.debug("Shutdown block %r failed to render", name, exc_info=True)
             target.step(f"{name}: failed to render")
 
 

@@ -17,9 +17,9 @@ import signal
 import struct
 import subprocess
 import sys
-import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal
 
 import pyarrow as pa
@@ -516,29 +516,19 @@ def test_sync_arrow_stream_portal_suspended_barrier_text_fidelity_and_pool_pinni
                 with pytest.raises(OperationalError):
                     pool.acquire()
 
-                worker_out: list[Any] = []
-                worker_err: list[BaseException] = []
                 active_stream = stream
 
-                def _fetch_batch2() -> None:
-                    try:
-                        worker_out.append(next(active_stream))
-                    except BaseException as exc:
-                        worker_err.append(exc)
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    fut_batch2 = executor.submit(next, active_stream)
+                    assert state.batch2_waiting.wait(timeout=2.0)
 
-                t_batch2 = threading.Thread(target=_fetch_batch2)
-                t_batch2.start()
-                assert state.batch2_waiting.wait(timeout=2.0)
+                    with pytest.raises(InterfaceError):
+                        next(stream)
+                    with pytest.raises(InterfaceError):
+                        stream.close()
 
-                with pytest.raises(InterfaceError):
-                    next(stream)
-                with pytest.raises(InterfaceError):
-                    stream.close()
-
-                state.allow_batch2.set()
-                t_batch2.join(timeout=2.0)
-                assert not worker_err
-                cur2 = worker_out[0]
+                    state.allow_batch2.set()
+                    cur2 = fut_batch2.result(timeout=2.0)
                 assert isinstance(cur2, native_vertebra.ArrowCursor)
                 assert cur2.row_count == 1
 
@@ -2003,8 +1993,6 @@ def test_arrow_cursor_mutated_ipc_never_panics_in_process(
             attr()
     except _ARROW_FUZZ_ALLOWED_ERRORS:
         pass
-    except BaseException as exc:
-        pytest.fail(f"{entry_point} on {source} cursor raised {type(exc).__name__}: {exc}")
     finally:
         if cursor is not None:
             cursor.release()

@@ -295,6 +295,7 @@ class DatabaseRegistry:
                     if inspect.isawaitable(result):
                         await result
                 except Exception as exc:
+                    _logger.debug("Registry driver close raised exception", exc_info=True)
                     if first_error is None:
                         first_error = exc
         if first_error is not None:

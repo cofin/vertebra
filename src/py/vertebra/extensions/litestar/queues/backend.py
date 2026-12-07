@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect as _inspect
+import logging
 import os
 import threading
 from datetime import UTC, datetime, timedelta
@@ -79,6 +80,7 @@ __all__ = (
     "StoreQueueBackendConfig",
 )
 
+_logger = logging.getLogger(__name__)
 _TASK_REQUEST_SEEDS: Final[tuple[str, ...]] = ("task", "record", "context", "task_id")
 _STORE_STATUS_ORDER: Final[tuple[str, ...]] = (
     "ready",
@@ -976,6 +978,7 @@ class DITaskDependencyProvider:
             try:
                 await ctx.aclose()
             except BaseException as exc:
+                _logger.debug("DITaskDependencyProvider context close raised exception", exc_info=True)
                 if first_exc is None:
                     first_exc = exc
         if first_exc is not None:

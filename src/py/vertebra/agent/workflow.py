@@ -897,6 +897,7 @@ class _PlanRun:
                     prepared = await self._prepare(current, step)
                     batch.append(prepared)
             except Exception as exc:
+                _LOGGER.debug("Workflow step preparation raised exception", exc_info=True)
                 error = exc
             except BaseException:
                 self._reject_proposals(batch)
@@ -1187,6 +1188,7 @@ class _PlanRun:
                 )
             raise
         except Exception as exc:
+            _LOGGER.debug("Workflow step execution failed", exc_info=True)
             outcome = "uncertain" if ambiguous_on_failure else "failed"
             error = type(exc).__name__
         with anyio.CancelScope(shield=True):
@@ -1207,6 +1209,7 @@ class _PlanRun:
             try:
                 output = await tool.call(arguments, context=context)
             except Exception as exc:
+                _LOGGER.debug("Workflow tool invocation raised exception", exc_info=True)
                 failure = exc
             finally:
                 group.cancel_scope.cancel()
@@ -1256,7 +1259,7 @@ class _PlanRun:
             if scope.cancelled_caught:
                 _LOGGER.warning("Workflow progress notification exceeded its timeout")
         except Exception as exc:
-            _LOGGER.warning("Workflow progress notification failed (%s)", type(exc).__name__)
+            _LOGGER.warning("Workflow progress notification failed (%s)", type(exc).__name__, exc_info=True)
 
 
 def _ordered(value: Any) -> Any:

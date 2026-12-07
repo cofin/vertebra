@@ -701,7 +701,7 @@ def _hydrate_rows_with_schema(
                 tuple_rows = [tuple(r.get(c) for c in col_tuple) for r in rows]
                 return plan.hydrate_rows(tuple_rows, col_tuple)
             return plan.hydrate_rows(rows, columns)
-        except Exception:
+        except (TypeError, ValueError, KeyError, AttributeError, RuntimeError):
             pass
     dict_rows = (
         [dict(r) for r in rows]

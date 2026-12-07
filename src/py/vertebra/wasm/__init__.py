@@ -342,7 +342,7 @@ def _has_runtime_attr(target: Any, attr: str, *, instantiate_if_missing: bool = 
     if instantiate_if_missing and callable(target):
         try:
             return hasattr(target(), attr)
-        except Exception:
+        except (TypeError, ValueError, AttributeError, RuntimeError):
             return False
     return False
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
+import logging
 import os
 import threading
 from collections.abc import Awaitable, Callable, Sequence
@@ -36,6 +37,8 @@ __all__ = (
     "GrpcTransportCallable",
     "VertexEmbedder",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class GcpTokenCachePort(Protocol):
@@ -225,6 +228,7 @@ class _GoogleEmbedder(Embedder):
                             item.future.cancel()
                     raise
                 except Exception as exc:
+                    _logger.debug("Google embedding batch failed; propagating to futures", exc_info=True)
                     for item in current_chunk:
                         if not item.future.done():
                             item.future.set_exception(exc)

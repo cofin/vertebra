@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -50,6 +51,8 @@ if TYPE_CHECKING:
     from vertebra.db.cdc import ChangeFeed
 
 __all__ = ("AsyncPostgreSQLDriver",)
+
+_logger = logging.getLogger(__name__)
 
 
 class AsyncPostgreSQLDriver(
@@ -267,11 +270,13 @@ class AsyncPostgreSQLDriver(
                 try:
                     await self.rollback()
                 except BaseException as exc:
+                    _logger.debug("Async PostgreSQL close rollback failed", exc_info=True)
                     tx_error = exc
             await self._evict_pinned_connections()
             try:
                 await self._events.close_all()
             except BaseException as exc:
+                _logger.debug("Async PostgreSQL event registry close failed", exc_info=True)
                 events_error = exc
             pool = self._pool
             if pool is not None:
@@ -279,6 +284,7 @@ class AsyncPostgreSQLDriver(
                     if not getattr(pool, "closed", False):
                         await _maybe_await(pool.close())
                 except BaseException as exc:
+                    _logger.debug("Async PostgreSQL pool close failed", exc_info=True)
                     pool_error = exc
                 finally:
                     if self._owns_pool:

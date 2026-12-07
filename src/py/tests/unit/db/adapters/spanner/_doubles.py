@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import msgspec
 import pytest
 
 from vertebra._vertebra import InterfaceError, ProgrammingError
@@ -951,7 +952,7 @@ class FakeSpannerClient:
         if isinstance(val, str) and len(val) >= 2 and val[0] == "[" and val[-1] == "]":
             try:
                 return decode_json(val)
-            except Exception:
+            except msgspec.DecodeError:
                 return val
         return val
 

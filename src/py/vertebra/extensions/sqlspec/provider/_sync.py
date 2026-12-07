@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from collections.abc import Callable, Mapping
 from typing import Any, ClassVar
 
@@ -26,6 +27,8 @@ from vertebra.extensions.sqlspec.provider.rpc import BrokerRpcRequest, BrokerRpc
 from vertebra.typing import VertebraError
 
 __all__ = ("SQLSpecSyncProvider",)
+
+_logger = logging.getLogger(__name__)
 
 
 class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
@@ -84,6 +87,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         try:
             return handler(self, request, key)
         except Exception as exc:
+            _logger.debug("SQLSpecSyncProvider RPC handler raised exception", exc_info=True)
             return self._error_response(request, key, exc)
 
     def handle_raw_frame(self, frame: bytes | bytearray | memoryview) -> bytes:
@@ -336,12 +340,14 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
             if session is not None and was_in_tx:
                 self._exec_rollback(session, key)
         except BaseException as exc:
+            _logger.debug("SQLSpecSyncProvider rollback cleanup failed", exc_info=True)
             cleanup_exc = exc
         finally:
             if ctx_mgr is not None:
                 try:
                     ctx_mgr.__exit__(None, None, None)
                 except BaseException as exit_exc:
+                    _logger.debug("SQLSpecSyncProvider context exit cleanup failed", exc_info=True)
                     if cleanup_exc is None:
                         cleanup_exc = exit_exc
 

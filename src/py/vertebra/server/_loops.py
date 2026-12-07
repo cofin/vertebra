@@ -931,6 +931,7 @@ def _bind_future_task[T](
     try:
         task = loop.create_task(coro, name=name) if name is not None else loop.create_task(coro)
     except Exception as exc:
+        logger.debug("Failed to schedule coroutine on event loop", exc_info=True)
         if not fut.done():
             fut.set_exception(exc)
         return
@@ -947,6 +948,7 @@ def _bind_future_task[T](
             else:
                 fut.set_result(t.result())
         except Exception as exc2:
+            logger.debug("Failed to transfer task completion to future", exc_info=True)
             if not fut.done():
                 fut.set_exception(exc2)
 
@@ -1010,6 +1012,7 @@ def _format_task_call_graph(task: asyncio.Task[Any]) -> str:
         try:
             formatted = format_cg(task)
         except Exception:
+            logger.debug("Failed to format task call graph", exc_info=True)
             formatted = ""
         if isinstance(formatted, str) and formatted.strip():
             return formatted.rstrip()
@@ -1022,6 +1025,7 @@ def _format_task_call_graph(task: asyncio.Task[Any]) -> str:
     try:
         frames = task.get_stack(limit=8)
     except Exception:
+        logger.debug("Failed to inspect task stack frames", exc_info=True)
         frames = []
 
     lines = [f"* Task(name={task.get_name()!r})"]

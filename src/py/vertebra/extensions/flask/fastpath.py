@@ -171,7 +171,7 @@ def _compile_single_view(
     sig = inspect.signature(view_func)
     try:
         hints = get_type_hints(view_func)
-    except Exception:
+    except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
         hints = {}
 
     path_param_names = {name for name, _ in param_converters}

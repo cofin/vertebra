@@ -343,7 +343,7 @@ class ChannelBus:
         if payload.startswith(_ENVELOPE_PREFIX):
             try:
                 env = decode_msgpack(payload[len(_ENVELOPE_PREFIX) :], type=ChannelEnvelope)
-            except Exception:
+            except (msgspec.DecodeError, msgspec.ValidationError):
                 pass
             else:
                 if self._node_id is not None and env.origin_node_id == self._node_id:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
@@ -24,6 +25,8 @@ __all__ = (
     "JWTIdentityResolver",
     "create_jwt_authentication_mechanism",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class BearerTokenSlot:
@@ -115,6 +118,7 @@ class JWTAuthenticator:
                 return sec_mod.VerificationUnavailable()
             return sec_mod.InvalidCredentials("Invalid or expired JWT")
         except Exception:
+            _logger.debug("JWT verification failed", exc_info=True)
             return sec_mod.InvalidCredentials("Invalid or expired JWT")
 
         expires_at: datetime | None = None

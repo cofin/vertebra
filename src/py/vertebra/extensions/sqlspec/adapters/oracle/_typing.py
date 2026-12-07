@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
@@ -65,6 +66,8 @@ __all__ = (
     "OracleTransactionPriority",
     "OracleVectorReturnFormat",
 )
+
+_logger = logging.getLogger(__name__)
 
 type OracleAccessToken = str | tuple[str, str] | Callable[..., str | tuple[str, str]]
 type OracleAppContext = tuple[str, str, str]
@@ -348,11 +351,13 @@ class OracleSyncConnectionContext(_SyncConnectionBase):
             try:
                 reset_fn()
             except BaseException as exc:
+                _logger.debug("Oracle session reset failed", exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, "Oracle session reset failed")
         for sql, params in sql_ops:
             try:
                 OracleSyncConnectionContext._exec_sync(conn, sql, params)
             except BaseException as exc:
+                _logger.debug("Oracle release operation failed", exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, "Oracle release operation failed")
         if primary_exc is not None:
             raise primary_exc
@@ -452,12 +457,14 @@ class OracleAsyncConnectionContext(_AsyncConnectionBase):
                     if inspect.isawaitable(res):
                         await res
             except BaseException as exc:
+                _logger.debug("Oracle async session reset failed", exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, "Oracle async session reset failed")
         for sql, params in sql_ops:
             try:
                 with CancelScope(shield=True):
                     await OracleAsyncConnectionContext._exec_async(conn, sql, params)
             except BaseException as exc:
+                _logger.debug("Oracle async release operation failed", exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, "Oracle async release operation failed")
         if primary_exc is not None:
             raise primary_exc
@@ -571,6 +578,7 @@ class OracleSyncSessionlessTransactionContext:
                 else:
                     self._driver.suspend_sessionless_transaction()
             except BaseException as cleanup_error:
+                _logger.debug("Oracle sessionless transaction cleanup failed", exc_info=True)
                 if exc_val is not None:
                     exc_val.add_note(f"Oracle sessionless transaction cleanup failed: {cleanup_error}")
         return False
@@ -638,6 +646,7 @@ class OracleAsyncSessionlessTransactionContext:
                 else:
                     await self._driver.suspend_sessionless_transaction()
             except BaseException as cleanup_error:
+                _logger.debug("Oracle sessionless transaction cleanup failed", exc_info=True)
                 if exc_val is not None:
                     exc_val.add_note(f"Oracle sessionless transaction cleanup failed: {cleanup_error}")
         return False

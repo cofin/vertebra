@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from typing import Any, Final
 
@@ -20,6 +21,7 @@ __all__ = (
     "plsql_ignore_missing",
 )
 
+_logger = logging.getLogger(__name__)
 ORACLE_ADK_EXTENSION_OPTIONS: Final[frozenset[str]] = frozenset(
     {
         "app_state_table_options",
@@ -81,6 +83,7 @@ def detect_storage_mode_sync(config: Any, override: str | None) -> str:
             cache.set(version_info)
         return oracle_resolve_json_storage_mode(version_info)
     except Exception:
+        _logger.debug("Oracle JSON storage mode detection failed", exc_info=True)
         return oracle_resolve_json_storage_mode(None)
 
 
@@ -97,6 +100,7 @@ async def detect_storage_mode_async(config: Any, override: str | None) -> str:
             cache.set(version_info)
         return oracle_resolve_json_storage_mode(version_info)
     except Exception:
+        _logger.debug("Oracle JSON storage mode detection failed", exc_info=True)
         return oracle_resolve_json_storage_mode(None)
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import types
 from collections.abc import Mapping, Sequence
@@ -29,6 +30,8 @@ __all__ = (
     "bind_named_args",
     "translate_format_placeholders",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class BackendPoolerConfig(msgspec.Struct, frozen=True, gc=False):
@@ -310,6 +313,7 @@ class DatabaseWrapperMixin:
             with self.connection.cursor() as cur:
                 cur.execute(self.ping_sql)
         except Exception:
+            _logger.debug("Django database usability ping failed", exc_info=True)
             return False
         else:
             return True

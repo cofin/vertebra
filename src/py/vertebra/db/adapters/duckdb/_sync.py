@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import logging
 import time
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -29,6 +30,8 @@ if TYPE_CHECKING:
     from vertebra._duckdb import SyncDuckDBClient, SyncDuckDBCursor
 
 __all__ = ("SyncDuckDBDriver",)
+
+_logger = logging.getLogger(__name__)
 
 
 class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
@@ -466,6 +469,7 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         try:
             self._refresh_dynamic_secrets(force=True)
         except Exception as refresh_exc:
+            _logger.debug("DuckDB sync secret refresh after credential rejection failed", exc_info=True)
             exc.add_note(f"DuckDB secret refresh after credential rejection failed: {refresh_exc}")
 
     def _refresh_dynamic_secrets(self, *, force: bool = False) -> None:

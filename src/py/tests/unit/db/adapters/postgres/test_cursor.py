@@ -8,6 +8,7 @@ import socket
 import struct
 import threading
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal, cast
 
 import pytest
@@ -775,7 +776,6 @@ async def test_async_cursor_cancellation_cancels_server_and_recovers() -> None:
     sleep_started = threading.Event()
     cancel_received = threading.Event()
     cancel_payload: list[bytes] = []
-    errors: list[BaseException] = []
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -813,42 +813,39 @@ async def test_async_cursor_cancellation_cancels_server_and_recovers() -> None:
                 cancel_received.set()
 
             main_thread.join(timeout=5.0)
-        except BaseException as exc:
-            errors.append(exc)
         finally:
             srv.close()
 
-    thread = threading.Thread(target=_runner, daemon=True)
-    thread.start()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        server_future = executor.submit(_runner)
 
-    client = make_async_client(port)
-    await client.connect()
-    try:
-        cur = client.cursor()
-        await cur.execute("SELECT 10")
-        before_cancel_desc = cur.description
-        assert before_cancel_desc is not None
+        client = make_async_client(port)
+        await client.connect()
+        try:
+            cur = client.cursor()
+            await cur.execute("SELECT 10")
+            before_cancel_desc = cur.description
+            assert before_cancel_desc is not None
 
-        async def _run_sleep() -> AsyncPostgresCursor:
-            return await cur.execute("SELECT pg_sleep(5)")
+            async def _run_sleep() -> AsyncPostgresCursor:
+                return await cur.execute("SELECT pg_sleep(5)")
 
-        task = asyncio.create_task(_run_sleep())
-        assert await asyncio.to_thread(sleep_started.wait, 5.0)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+            task = asyncio.create_task(_run_sleep())
+            assert await asyncio.to_thread(sleep_started.wait, 5.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
 
-        assert cur.description is None
-        assert cur.rowcount == -1
+            assert cur.description is None
+            assert cur.rowcount == -1
 
-        with pytest.raises(InterfaceError, match="session is not connected"):
-            await cur.execute("SELECT 1")
-        assert client.closed
-    finally:
-        await client.close()
-        thread.join(timeout=5.0)
+            with pytest.raises(InterfaceError, match="session is not connected"):
+                await cur.execute("SELECT 1")
+            assert client.closed
+        finally:
+            await client.close()
+        server_future.result(timeout=5.0)
 
-    assert not errors
     assert cancel_payload == [struct.pack("!iiii", 16, 80877102, 101, 202)]
 
 

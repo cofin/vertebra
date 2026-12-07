@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from email.message import MIMEPart
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -1283,18 +1284,9 @@ async def test_django_channel_layer_capacity_binary_separator_subscribe_and_flus
         assert (await layer.receive("room.1"))["type"] == "m2"
         assert sub_calls == 1
 
-        err_box: list[BaseException] = []
-
-        def _bg_publish() -> None:
-            try:
-                layer.publish_sync("room.1", {"type": "from.thread", "raw": b"\xab\xcd"})
-            except BaseException as exc:
-                err_box.append(exc)
-
-        thread = threading.Thread(target=_bg_publish)
-        thread.start()
-        thread.join(timeout=5)
-        assert err_box == []
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            fut = executor.submit(layer.publish_sync, "room.1", {"type": "from.thread", "raw": b"\xab\xcd"})
+            fut.result(timeout=5)
         thread_msg = await asyncio.wait_for(layer.receive("room.1"), timeout=2.0)
         assert thread_msg == {"type": "from.thread", "raw": b"\xab\xcd"}
 

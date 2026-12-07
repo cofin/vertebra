@@ -287,7 +287,7 @@ class SchemaBuilder:
         globalns.setdefault("msgspec", msgspec)
         try:
             hints = dict(get_type_hints(target, globalns=globalns, include_extras=True))
-        except Exception:
+        except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
             hints = {}
             raw_annotations = getattr(target, "__annotations__", None) or {}
             for name, val in raw_annotations.items():
@@ -414,7 +414,7 @@ class SchemaBuilder:
                 (normalized,),
                 schema_hook=self._fallback_schema_hook,
             )
-        except Exception:
+        except (TypeError, ValueError, AttributeError, msgspec.EncodeError, RecursionError):
             return None
 
         schema_dict = dict(root_schema)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -48,6 +49,8 @@ __all__ = (
     "rows_affected",
     "validate_event_scope",
 )
+
+_logger = logging.getLogger(__name__)
 
 type ADKParams = Sequence[Any] | Mapping[str, Any]
 
@@ -211,6 +214,7 @@ def explicit_write_tx_sync(driver: Any, commit: Callable[[Any], None]) -> Genera
         try:
             driver.rollback()
         except Exception as rb_exc:
+            _logger.debug("Sync ADK write rollback failed", exc_info=True)
             exc.add_note(f"rollback failed: {rb_exc!r}")
         raise
 
@@ -226,6 +230,7 @@ async def explicit_write_tx_async(driver: Any, commit: Callable[[Any], Awaitable
         try:
             await driver.rollback()
         except Exception as rb_exc:
+            _logger.debug("Async ADK write rollback failed", exc_info=True)
             exc.add_note(f"rollback failed: {rb_exc!r}")
         raise
 

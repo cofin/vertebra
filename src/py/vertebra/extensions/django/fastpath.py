@@ -278,7 +278,7 @@ def _compile_single_callback(
     sig = inspect.signature(target_fn)
     try:
         hints = get_type_hints(target_fn)
-    except Exception:
+    except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
         hints = {}
 
     path_param_names = {p_name for p_name, _ in param_converters}

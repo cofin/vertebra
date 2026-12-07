@@ -301,7 +301,7 @@ def compile_dependant_plan(dependant: Any, *, path_param_names: set[str] | None 
             sig = inspect.signature(call)
             try:
                 hints = get_type_hints(call, include_extras=True)
-            except Exception:
+            except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
                 hints = {}
             for p_name, param in sig.parameters.items():
                 if p_name in sub_name_set or p_name == req_param:

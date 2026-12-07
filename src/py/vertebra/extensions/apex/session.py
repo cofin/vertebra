@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import re
@@ -145,7 +146,7 @@ class ApexSessionAuth:
             raw_bytes = base64.urlsafe_b64decode(encoded_payload + padding)
             decoded = decode_json(raw_bytes)
             claims = msgspec.convert(decoded, type=ApexHandoffClaims)
-        except Exception:
+        except (binascii.Error, ValueError, TypeError, msgspec.DecodeError, msgspec.ValidationError):
             return None
         current_epoch = int(time.time()) if now_epoch is None else now_epoch
         if claims.exp <= current_epoch:

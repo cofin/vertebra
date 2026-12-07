@@ -40,6 +40,7 @@ All notable changes to Vertebra are documented on this page.
 - Hardened `vertebra.utils.validation.FrozenDict` against `__init__` re-initialization and attribute mutation, and enforced canonical authority matching in `validate_https_url` (rejecting mixed-case hostnames, trailing empty colons, and leading-zero ports).
 - Removed brittle `Makefile`, `pyproject.toml`, and docs-config text pins and style source scanners from the core and tooling unit test suites while keeping release, CI cache/status-check, and relocatable-server contract guards.
 - `make py-test` now runs `pytest` directly against already-built native extensions without rebuilding extensions or running `stubtest` (run `make dev` after Rust changes), and `make check` composes `dev lint rs-test ts-test coverage` so `stubtest` and `pytest` each run once.
+- Enabled Ruff `BLE001`, `S110`, and `S112` repo-wide in `pyproject.toml`, narrowing broad exception handlers across Python source and tests and ensuring every remaining boundary or cleanup handler logs with traceback context or re-raises.
 
 ### Removed
 

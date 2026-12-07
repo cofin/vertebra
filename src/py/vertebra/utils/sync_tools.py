@@ -7,6 +7,7 @@ import concurrent.futures
 import contextlib
 import contextvars
 import functools
+import logging
 import os
 import sys
 import threading
@@ -28,6 +29,9 @@ __all__ = (
     "async_",
     "run_",
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class SyncLoopShardedResource[T]:
@@ -155,6 +159,7 @@ class SyncPool:
             try:
                 res = ctx.run(fn, *args, **kwargs)
             except BaseException as exc:
+                logger.debug("SyncPool task raised exception forwarded to future", exc_info=True)
                 queue.complete(fut, None, exc)
             else:
                 queue.complete(fut, res, None)

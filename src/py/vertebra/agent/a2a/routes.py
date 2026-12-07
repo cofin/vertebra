@@ -1168,6 +1168,7 @@ class _PrimedStream(AsyncIterator[bytes]):
             await self.aclose()
             raise
         except Exception as exc:
+            _logger.debug("A2A stream source raised exception", exc_info=True)
             await self.aclose()
             return self._encode_error(exc)
 

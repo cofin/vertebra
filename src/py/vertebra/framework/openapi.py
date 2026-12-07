@@ -488,7 +488,7 @@ class OpenAPISpecBuilder:
         try:
             type_hints = typing.get_type_hints(handler, include_extras=True)
             resp_schema = type_hints.get("return")
-        except Exception:
+        except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
             sig = inspect.signature(handler)
             if sig.return_annotation is not inspect.Signature.empty and not isinstance(sig.return_annotation, str):
                 resp_schema = sig.return_annotation

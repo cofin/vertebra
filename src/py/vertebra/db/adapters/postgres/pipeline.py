@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import date, datetime, time
@@ -36,6 +37,8 @@ __all__ = (
     "SyncPipelineClientProtocol",
     "SyncPostgresPipeline",
 )
+
+_logger = logging.getLogger(__name__)
 
 type PostgresPipelineParameters = (
     Sequence[PostgresValue | PgParameter] | Mapping[str, PostgresValue | PgParameter] | None
@@ -238,6 +241,7 @@ class SyncPostgresPipeline(_PostgresPipelineBase[SyncPipelineClientProtocol, Cal
             try:
                 self._run_release_once()
             except Exception as release_err:
+                _logger.debug("Sync pipeline enter release cleanup failed", exc_info=True)
                 exc.add_note(f"pipeline release cleanup failed: {release_err!r}")
             raise
         return self
@@ -274,6 +278,7 @@ class SyncPostgresPipeline(_PostgresPipelineBase[SyncPipelineClientProtocol, Cal
                 try:
                     self.results()
                 except BaseException as err:
+                    _logger.debug("Sync pipeline exit flush failed", exc_info=True)
                     self._failed = True
                     flush_err = err
         else:
@@ -291,6 +296,7 @@ class SyncPostgresPipeline(_PostgresPipelineBase[SyncPipelineClientProtocol, Cal
             try:
                 self._client.pipeline_finish(scope_id, commit_ok)
             except Exception as err:
+                _logger.debug("Sync pipeline_finish cleanup failed", exc_info=True)
                 if active_exc is not None:
                     active_exc.add_note(f"pipeline_finish cleanup failed: {err!r}")
                 else:
@@ -299,6 +305,7 @@ class SyncPostgresPipeline(_PostgresPipelineBase[SyncPipelineClientProtocol, Cal
         try:
             self._run_release_once()
         except Exception as err:
+            _logger.debug("Sync pipeline release cleanup failed", exc_info=True)
             if active_exc is not None:
                 active_exc.add_note(f"pipeline release cleanup failed: {err!r}")
             else:
@@ -333,6 +340,7 @@ class AsyncPostgresPipeline(_PostgresPipelineBase[AsyncPipelineClientProtocol, C
             try:
                 await self._run_release_once()
             except Exception as release_err:
+                _logger.debug("Async pipeline enter release cleanup failed", exc_info=True)
                 exc.add_note(f"pipeline release cleanup failed: {release_err!r}")
             raise
         return self
@@ -369,6 +377,7 @@ class AsyncPostgresPipeline(_PostgresPipelineBase[AsyncPipelineClientProtocol, C
                 try:
                     await self.results()
                 except BaseException as err:
+                    _logger.debug("Async pipeline exit flush failed", exc_info=True)
                     self._failed = True
                     flush_err = err
         else:
@@ -390,6 +399,7 @@ class AsyncPostgresPipeline(_PostgresPipelineBase[AsyncPipelineClientProtocol, C
                     with CancelScope(shield=True):
                         await self._client.pipeline_finish(scope_id, False)
             except Exception as err:
+                _logger.debug("Async pipeline_finish cleanup failed", exc_info=True)
                 if active_exc is not None:
                     active_exc.add_note(f"pipeline_finish cleanup failed: {err!r}")
                 else:
@@ -402,6 +412,7 @@ class AsyncPostgresPipeline(_PostgresPipelineBase[AsyncPipelineClientProtocol, C
                 with CancelScope(shield=True):
                     await self._run_release_once()
         except Exception as err:
+            _logger.debug("Async pipeline release cleanup failed", exc_info=True)
             if active_exc is not None:
                 active_exc.add_note(f"pipeline release cleanup failed: {err!r}")
             else:

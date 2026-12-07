@@ -139,7 +139,7 @@ def read_pyproject_section(
     try:
         with pyproject_path.open("rb") as fh:
             data = tomllib.load(fh)
-    except Exception:
+    except (OSError, tomllib.TOMLDecodeError):
         return {}
 
     tool_section = data.get("tool")

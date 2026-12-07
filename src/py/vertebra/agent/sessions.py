@@ -7,6 +7,7 @@ ObjectStoreSessionStore, serializing conversation history via vertebra.utils.ser
 
 from __future__ import annotations
 
+import logging
 import time
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable, Sequence
@@ -40,6 +41,7 @@ __all__ = [
 ]
 
 ANONYMOUS_OWNER = "anonymous"
+_logger = logging.getLogger(__name__)
 
 
 @runtime_checkable
@@ -216,6 +218,7 @@ class SQLSpecSessionStore:
             try:
                 await self.driver.execute(insert_query, params)
             except Exception:
+                _logger.debug("SQLSpec session insert failed; falling back to update", exc_info=True)
                 await self.driver.execute(update_query, params)
 
     async def delete(self, owner: str, session_id: str) -> None:
@@ -284,6 +287,7 @@ class AlchemySessionStore:
                 try:
                     await session.execute(insert_query, params)
                 except Exception:
+                    _logger.debug("SQLAlchemy session insert failed; falling back to update", exc_info=True)
                     await session.execute(update_query, params)
             await session.commit()
 

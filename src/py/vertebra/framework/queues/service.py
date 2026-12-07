@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import logging
 import threading
 import time
 import urllib.parse
@@ -37,6 +38,8 @@ if TYPE_CHECKING:
     from vertebra.framework.queues.scheduler import CronScheduler
 
 __all__ = ("QueueService",)
+
+_logger = logging.getLogger(__name__)
 
 
 class QueueService:
@@ -463,6 +466,7 @@ class QueueService:
                 try:
                     await ctx.aclose()
                 except BaseException as exc:
+                    _logger.debug("QueueService DI context close raised exception", exc_info=True)
                     if first_exc is None:
                         first_exc = exc
         finally:

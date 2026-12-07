@@ -626,7 +626,7 @@ class HttpHandlers(CoreBase):
             try:
                 normalized_actual = dict(actual_val) if isinstance(actual_val, Mapping) else actual_val
                 return ConfirmationGate.arguments_equal(decoded_header_val, normalized_actual)
-            except Exception:
+            except (TypeError, ValueError, msgspec.EncodeError):
                 return False
         return str(actual_val) == decoded_expected
 

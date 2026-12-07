@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import threading
 import weakref
 from contextlib import AbstractContextManager
@@ -16,6 +17,8 @@ if TYPE_CHECKING:
     from sqlspec.core import StatementConfig
 
 __all__ = ("InitializedConnections",)
+
+_logger = logging.getLogger(__name__)
 
 
 class InitializedConnections:
@@ -158,6 +161,7 @@ class _AdapterSyncConnectionContext[ConnectionT]:
                 try:
                     self._rollback_conn(conn)
                 except BaseException as rb_exc:
+                    _logger.debug("%s connection rollback failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
                         primary_exc, rb_exc, f"{self._engine_label} connection rollback failed"
                     )
@@ -165,6 +169,7 @@ class _AdapterSyncConnectionContext[ConnectionT]:
                     try:
                         self._reset_conn(conn)
                     except BaseException as reset_exc:
+                        _logger.debug("%s session reset failed", self._engine_label, exc_info=True)
                         primary_exc = _record_exit_exception(
                             primary_exc, reset_exc, f"{self._engine_label} session reset failed"
                         )
@@ -175,6 +180,7 @@ class _AdapterSyncConnectionContext[ConnectionT]:
                 try:
                     self._tenant_lease.release(exc_type=rel_type, exc_val=rel_val, exc_tb=rel_tb)
                 except BaseException as rel_exc:
+                    _logger.debug("%s tenant lease release failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
                         primary_exc, rel_exc, f"{self._engine_label} tenant lease release failed"
                     )
@@ -182,6 +188,7 @@ class _AdapterSyncConnectionContext[ConnectionT]:
                 try:
                     suppressed = cast("bool | None", self._conn_ctx.__exit__(rel_type, rel_val, rel_tb))
                 except BaseException as ctx_exc:
+                    _logger.debug("%s connection release failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
                         primary_exc, ctx_exc, f"{self._engine_label} connection release failed"
                     )
@@ -189,6 +196,7 @@ class _AdapterSyncConnectionContext[ConnectionT]:
                 try:
                     self._acquired_pool.release(conn)
                 except BaseException as pool_exc:
+                    _logger.debug("%s pool connection release failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
                         primary_exc, pool_exc, f"{self._engine_label} pool connection release failed"
                     )
@@ -257,6 +265,7 @@ class _AdapterSyncConnectionContext[ConnectionT]:
         try:
             self.__exit__(type(exc), exc, exc.__traceback__)
         except BaseException as cleanup_exc:
+            _logger.debug("%s connection enter cleanup failed", self._engine_label, exc_info=True)
             if cleanup_exc is not exc:
                 exc.add_note(f"{self._engine_label} connection enter cleanup failed: {cleanup_exc!r}")
         if created_unshared and conn is not None:
@@ -265,6 +274,7 @@ class _AdapterSyncConnectionContext[ConnectionT]:
                 try:
                     close_fn()
                 except BaseException as close_exc:
+                    _logger.debug("%s connection close failed", self._engine_label, exc_info=True)
                     if close_exc is not exc:
                         exc.add_note(f"{self._engine_label} connection close failed: {close_exc!r}")
             if self._config.connection_instance is conn:
@@ -315,6 +325,7 @@ class _AdapterSyncSessionContext[DriverT]:
             try:
                 self.__exit__(type(exc), exc, exc.__traceback__)
             except BaseException as cleanup_exc:
+                _logger.debug("%s session enter cleanup failed", self._engine_label, exc_info=True)
                 if cleanup_exc is not exc:
                     exc.add_note(f"{self._engine_label} session enter cleanup failed: {cleanup_exc!r}")
             raise
@@ -337,6 +348,7 @@ class _AdapterSyncSessionContext[DriverT]:
                     try:
                         close_streams_fn(error=exc_type is not None)
                     except BaseException as close_exc:
+                        _logger.debug("%s stream close failed", self._engine_label, exc_info=True)
                         primary_exc = _record_exit_exception(
                             primary_exc, close_exc, f"{self._engine_label} stream close failed"
                         )
@@ -360,6 +372,7 @@ class _AdapterSyncSessionContext[DriverT]:
                 try:
                     driver.rollback()
                 except BaseException as rb_exc:
+                    _logger.debug("%s session rollback failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
                         primary_exc, rb_exc, f"{self._engine_label} session rollback failed"
                     )
@@ -370,6 +383,7 @@ class _AdapterSyncSessionContext[DriverT]:
                 try:
                     suppressed = conn_ctx.__exit__(rel_type, rel_val, rel_tb)
                 except BaseException as rel_exc:
+                    _logger.debug("%s connection context exit failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
                         primary_exc, rel_exc, f"{self._engine_label} connection context exit failed"
                     )
@@ -485,6 +499,7 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
                 try:
                     await self._rollback_conn(conn)
                 except BaseException as rb_exc:
+                    _logger.debug("%s async connection rollback failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
                         primary_exc, rb_exc, f"{self._engine_label} async connection rollback failed"
                     )
@@ -492,6 +507,7 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
                     try:
                         await self._reset_conn(conn)
                     except BaseException as reset_exc:
+                        _logger.debug("%s async session reset failed", self._engine_label, exc_info=True)
                         primary_exc = _record_exit_exception(
                             primary_exc, reset_exc, f"{self._engine_label} async session reset failed"
                         )
@@ -503,6 +519,7 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
                     with CancelScope(shield=True):
                         await self._tenant_lease.release(exc_type=rel_type, exc_val=rel_val, exc_tb=rel_tb)
                 except BaseException as rel_exc:
+                    _logger.debug("%s async tenant lease release failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
                         primary_exc, rel_exc, f"{self._engine_label} async tenant lease release failed"
                     )
@@ -511,6 +528,7 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
                     with CancelScope(shield=True):
                         suppressed = cast("bool | None", await self._conn_ctx.__aexit__(rel_type, rel_val, rel_tb))
                 except BaseException as ctx_exc:
+                    _logger.debug("%s async connection release failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
                         primary_exc, ctx_exc, f"{self._engine_label} async connection release failed"
                     )
@@ -521,6 +539,7 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
                         if inspect.isawaitable(rel_res):
                             await rel_res
                 except BaseException as pool_exc:
+                    _logger.debug("%s async pool connection release failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
                         primary_exc, pool_exc, f"{self._engine_label} async pool connection release failed"
                     )
@@ -597,6 +616,7 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
         try:
             await self.__aexit__(type(exc), exc, exc.__traceback__)
         except BaseException as cleanup_exc:
+            _logger.debug("%s async connection enter cleanup failed", self._engine_label, exc_info=True)
             if cleanup_exc is not exc:
                 exc.add_note(f"{self._engine_label} async connection enter cleanup failed: {cleanup_exc!r}")
         if created_unshared and conn is not None:
@@ -608,6 +628,7 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
                         if inspect.isawaitable(res):
                             await res
                 except BaseException as close_exc:
+                    _logger.debug("%s async connection close failed", self._engine_label, exc_info=True)
                     if close_exc is not exc:
                         exc.add_note(f"{self._engine_label} async connection close failed: {close_exc!r}")
             if self._config.connection_instance is conn:
@@ -658,6 +679,7 @@ class _AdapterAsyncSessionContext[DriverT]:
             try:
                 await self.__aexit__(type(exc), exc, exc.__traceback__)
             except BaseException as cleanup_exc:
+                _logger.debug("%s async session enter cleanup failed", self._engine_label, exc_info=True)
                 if cleanup_exc is not exc:
                     exc.add_note(f"{self._engine_label} async session enter cleanup failed: {cleanup_exc!r}")
             raise
@@ -682,6 +704,7 @@ class _AdapterAsyncSessionContext[DriverT]:
                         if inspect.isawaitable(res):
                             await res
                     except BaseException as close_exc:
+                        _logger.debug("%s async stream close failed", self._engine_label, exc_info=True)
                         primary_exc = _record_exit_exception(
                             primary_exc, close_exc, f"{self._engine_label} async stream close failed"
                         )
@@ -708,6 +731,7 @@ class _AdapterAsyncSessionContext[DriverT]:
                         if inspect.isawaitable(res):
                             await res
                 except BaseException as rb_exc:
+                    _logger.debug("%s async session rollback failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
                         primary_exc, rb_exc, f"{self._engine_label} async session rollback failed"
                     )
@@ -718,6 +742,7 @@ class _AdapterAsyncSessionContext[DriverT]:
                 try:
                     suppressed = await conn_ctx.__aexit__(rel_type, rel_val, rel_tb)
                 except BaseException as rel_exc:
+                    _logger.debug("%s async connection context exit failed", self._engine_label, exc_info=True)
                     primary_exc = _record_exit_exception(
                         primary_exc, rel_exc, f"{self._engine_label} async connection context exit failed"
                     )

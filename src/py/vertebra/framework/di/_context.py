@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import functools
 import inspect
+import logging
 import threading
 import weakref
 from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Generator, Mapping
@@ -34,6 +35,8 @@ if TYPE_CHECKING:
     from vertebra.framework.params import ParamKey
 
 __all__ = ("DIContext", "PreparedDIContext")
+
+_logger = logging.getLogger(__name__)
 
 
 class PreparedDIContext:
@@ -1149,6 +1152,7 @@ def _step_sync_teardown(
             return active_exc
         return None
     except BaseException as err:
+        _logger.debug("Sync DI generator teardown raised exception", exc_info=True)
         return err
     with contextlib.suppress(RuntimeError):
         gen.close()
@@ -1170,6 +1174,7 @@ async def _step_async_teardown(
             return active_exc
         return None
     except BaseException as err:
+        _logger.debug("Async DI generator teardown raised exception", exc_info=True)
         return err
     with contextlib.suppress(RuntimeError):
         await agen.aclose()

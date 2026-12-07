@@ -126,7 +126,7 @@ class TypeExtractor:
         localns.update(closure.nonlocals)
         try:
             hints = typing.get_type_hints(handler, globalns=handler.__globals__, localns=localns, include_extras=True)
-        except Exception:
+        except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
             hints = getattr(handler, "__annotations__", {})
 
         params: dict[str, TypeNode] = {}

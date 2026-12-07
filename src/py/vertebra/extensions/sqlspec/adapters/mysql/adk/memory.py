@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
@@ -45,6 +46,8 @@ __all__ = (
     "MySQLAsyncADKMemoryStore",
     "MySQLSyncADKMemoryStore",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class _MySQLADKMemorySQLMixin:
@@ -456,6 +459,7 @@ class MySQLSyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterSyncADKMemoryStore
         try:
             raw_version = driver.select_value_or_none("SELECT VERSION()")
         except Exception:
+            _logger.debug("Sync MySQL VERSION() probe failed", exc_info=True)
             raw_version = None
         return self._record_probed_vector_support(raw_version)
 
@@ -529,6 +533,7 @@ class MySQLAsyncADKMemoryStore(_MySQLADKMemorySQLMixin, AdapterAsyncADKMemorySto
         try:
             raw_version = await driver.select_value_or_none("SELECT VERSION()")
         except Exception:
+            _logger.debug("Async MySQL VERSION() probe failed", exc_info=True)
             raw_version = None
         return self._record_probed_vector_support(raw_version)
 

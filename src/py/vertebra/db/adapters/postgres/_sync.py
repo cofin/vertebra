@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from operator import attrgetter
@@ -42,6 +43,8 @@ if TYPE_CHECKING:
     from vertebra.db.cdc import ChangeFeed
 
 __all__ = ("SyncPostgreSQLDriver",)
+
+_logger = logging.getLogger(__name__)
 
 
 class SyncPostgreSQLDriver(
@@ -251,11 +254,13 @@ class SyncPostgreSQLDriver(
             try:
                 self.rollback()
             except BaseException as exc:
+                _logger.debug("Sync PostgreSQL close rollback failed", exc_info=True)
                 tx_error = exc
         self._evict_pinned_connections()
         try:
             self._close_events()
         except BaseException as exc:
+            _logger.debug("Sync PostgreSQL event close failed", exc_info=True)
             events_error = exc
         pool = self._pool
         if pool is not None:
@@ -263,6 +268,7 @@ class SyncPostgreSQLDriver(
                 if not getattr(pool, "closed", False):
                     pool.close()
             except BaseException as exc:
+                _logger.debug("Sync PostgreSQL pool close failed", exc_info=True)
                 pool_error = exc
             finally:
                 if self._owns_pool:
