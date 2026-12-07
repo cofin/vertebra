@@ -122,7 +122,8 @@ def test_app_exposes_published_documents_with_ingress_attribute_shapes() -> None
     assert isinstance(document.body, bytes)
     assert isinstance(document.content_type, str)
     assert isinstance(document.etag, str)
-    for pairs in (document.headers, document.preflight_headers):
+    header_groups: tuple[object, ...] = (document.headers, document.preflight_headers)
+    for pairs in header_groups:
         assert isinstance(pairs, tuple)
         assert all(isinstance(name, str) and isinstance(value, str) for name, value in pairs)
 

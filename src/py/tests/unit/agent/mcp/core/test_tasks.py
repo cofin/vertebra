@@ -126,7 +126,8 @@ async def test_mcp_task_cancel_stops_execution() -> None:
         context=AgentContext(identity=CallerIdentity(user_id="other")),
     )
     assert denied is not None and "error" in decode_json(denied)
-    assert not contexts[0].cancellation_token.is_cancelled
+    cancelled_before = contexts[0].cancellation_token.is_cancelled
+    assert not cancelled_before
     anonymous_list = await core.handle_payload(encode_json_bytes({"jsonrpc": "2.0", "id": 5, "method": "tasks/list"}))
     assert anonymous_list is not None
     assert decode_json(anonymous_list)["result"]["tasks"] == []

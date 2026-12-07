@@ -74,7 +74,7 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
                 listener(invalidations)
         return len(invalidations)
 
-    async def delete(self, key: str) -> bool:
+    async def delete(self, key: str | Sequence[str]) -> bool:
         """Delete key from Redis, returning True if key was removed."""
         keys_arg = [key] if isinstance(key, str) else list(key)
         return bool(await self._run_with_client(lambda client: client.delete(keys_arg)))

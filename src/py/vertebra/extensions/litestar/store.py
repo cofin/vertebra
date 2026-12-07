@@ -544,7 +544,7 @@ class _ObjectStoreLitestarStoreImpl:
         return entry
 
 
-def _resolve_object_store(store: AsyncObjectStore | StorageConfig | str) -> AsyncObjectStore:
+def _resolve_object_store(store: AsyncObjectStore | StorageConfig | str | None) -> AsyncObjectStore:
     """Resolve an explicit backend without silently selecting a default."""
     if store is None or store == "":
         raise ImproperConfigurationError("An explicit object store configuration is required")

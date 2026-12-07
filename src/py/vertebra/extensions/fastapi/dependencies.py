@@ -263,7 +263,9 @@ def compile_dependant_plan(dependant: Any, *, path_param_names: set[str] | None 
 
         raw_key = getattr(dep, "cache_key", None)
         base_key: tuple[Any, tuple[str, ...]] = (
-            raw_key if (isinstance(raw_key, tuple) and len(raw_key) == 2) else (call, ())
+            (raw_key[0], raw_key[1] if isinstance(raw_key[1], tuple) else ())
+            if (isinstance(raw_key, tuple) and len(raw_key) == 2)
+            else (call, ())
         )
         use_cache = bool(getattr(dep, "use_cache", True))
 
@@ -281,8 +283,7 @@ def compile_dependant_plan(dependant: Any, *, path_param_names: set[str] | None 
             slot_key = base_key
         else:
             uncached_seq += 1
-            raw_scopes = base_key[1] if isinstance(base_key[1], tuple) else ()
-            slot_key = (base_key[0], (*raw_scopes, f"__uncached_{uncached_seq}__"))
+            slot_key = (base_key[0], (*base_key[1], f"__uncached_{uncached_seq}__"))
 
         is_async_gen = is_async_generator_callable(call)
         is_sync_gen = is_generator_callable(call)

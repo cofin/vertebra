@@ -188,18 +188,21 @@ class CancellationToken:
             cancelled_exc = anyio.get_cancelled_exc_class()
             raise cancelled_exc()
 
+    def _read_cancelled(self) -> bool:
+        return self._cancelled
+
     async def wait_cancelled(self) -> None:
         """Wait asynchronously until cancellation is signalled.
 
         The event is published before the flag is read again, so a ``cancel`` that lands
         between the two either sees the event and sets it or is seen here.
         """
-        if self._cancelled:
+        if self._read_cancelled():
             return
         event = self._event
         if event is None:
             event = self._event = anyio.Event()
-            if self._cancelled:
+            if self._read_cancelled():
                 return
         await event.wait()
 
@@ -465,7 +468,7 @@ def bind_agent_context(ctx: AgentContext) -> contextvars.Token[AgentContext | No
     return _CURRENT_AGENT_CONTEXT.set(ctx)
 
 
-def sanitize_user_snapshot(mapping: Mapping[str, Any]) -> dict[str, Any]:
+def sanitize_user_snapshot(mapping: Mapping[Any, Any]) -> dict[str, Any]:
     """Return a shallow mapping copy with ``__``-prefixed keys removed."""
     return {str(key): value for key, value in mapping.items() if not (isinstance(key, str) and key.startswith("__"))}
 

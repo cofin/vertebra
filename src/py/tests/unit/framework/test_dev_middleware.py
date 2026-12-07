@@ -148,13 +148,7 @@ async def test_dev_middleware_injects_hmr_script_into_welcome_page(type_bridge: 
 
     async def asgi_welcome_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
         del scope, receive
-        raw_headers = [
-            (
-                k if isinstance(k, bytes) else k.encode("latin-1"),
-                v if isinstance(v, bytes) else v.encode("latin-1"),
-            )
-            for k, v in welcome_resp.headers
-        ]
+        raw_headers = list(welcome_resp.headers)
         await send({"type": "http.response.start", "status": welcome_resp.status, "headers": raw_headers})
         await send({"type": "http.response.body", "body": bytes(welcome_resp.body), "more_body": False})
 

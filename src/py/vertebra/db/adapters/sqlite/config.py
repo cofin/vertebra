@@ -47,7 +47,8 @@ class SQLiteConfig(BaseDatabaseConfig, frozen=True, gc=False):
     """When True, use SQLite 3.45+ binary `JSONB` functions when available."""
 
     def __post_init__(self) -> None:
-        if isinstance(self.path, str) and unquote(self.path) == ":memory:":
+        raw_path: object = self.path
+        if isinstance(raw_path, str) and unquote(raw_path) == ":memory:":
             msgspec.structs.force_setattr(self, "path", ":memory:")
         if isinstance(self.database, str) and unquote(self.database) == ":memory:":
             msgspec.structs.force_setattr(self, "database", ":memory:")

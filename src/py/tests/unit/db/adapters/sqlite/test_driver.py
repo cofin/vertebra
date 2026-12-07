@@ -188,17 +188,21 @@ async def test_sqlite_driver_cursor_backed_query_results(mode: Literal["sync", "
             mode,
             driver.execute_with_description("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)"),
         ) == ([], ())
-        assert driver.lastrowid is None
+        initial_rowid = driver.lastrowid
+        assert initial_rowid is None
 
         assert await settle(mode, driver.execute_dml("INSERT INTO items (label) VALUES (?)", ("a",))) == (1, 1)
-        assert driver.lastrowid == 1
+        insert_rowid = driver.lastrowid
+        assert insert_rowid == 1
         assert await settle(mode, driver.execute_dml("UPDATE items SET label = ?", ("b",))) == (1, None)
-        assert driver.lastrowid is None
+        update_rowid = driver.lastrowid
+        assert update_rowid is None
 
         assert await settle(
             mode, driver.execute_tuples("INSERT INTO items (label) VALUES (?) RETURNING id", ("c",))
         ) == [(2,)]
-        assert driver.lastrowid == 2
+        returning_rowid = driver.lastrowid
+        assert returning_rowid == 2
         assert await settle(mode, driver.execute_with_description("SELECT id, label FROM items ORDER BY id")) == (
             [(1, "b"), (2, "c")],
             ("id", "label"),
@@ -255,11 +259,14 @@ async def test_sqlite_driver_cursor_lazy_begin_opens_transaction(mode: Literal["
     driver = driver_cls()
     try:
         await settle(mode, driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)"))
-        assert driver.in_transaction is False
+        in_tx_initial = driver.in_transaction
+        assert in_tx_initial is False
         await settle(mode, driver.cursor(lazy_begin=True).execute("INSERT INTO items VALUES (?, ?)", (1, "a")))
-        assert driver.in_transaction is True
+        in_tx_after_insert = driver.in_transaction
+        assert in_tx_after_insert is True
         await settle(mode, driver.rollback())
-        assert driver.in_transaction is False
+        in_tx_after_rollback = driver.in_transaction
+        assert in_tx_after_rollback is False
         assert await settle(mode, driver.execute_tuples("SELECT count(*) FROM items")) == [(0,)]
 
         await settle(mode, driver.execute("INSERT INTO items VALUES (?, ?)", (2, "b")))
@@ -325,9 +332,11 @@ async def test_execute_tuples_returning_respects_explicit_transaction(
     try:
         await settle(mode, driver.execute("CREATE TABLE items (value INTEGER)"))
         await settle(mode, driver.begin())
-        assert driver.in_transaction is True
+        in_tx_after_begin = driver.in_transaction
+        assert in_tx_after_begin is True
         assert await settle(mode, driver.execute_tuples("INSERT INTO items VALUES (?) RETURNING value", (7,))) == [(7,)]
-        assert driver.in_transaction is True
+        in_tx_after_insert = driver.in_transaction
+        assert in_tx_after_insert is True
         assert await settle(mode, observer.execute_tuples("SELECT value FROM items")) == []
         if commit_transaction:
             await settle(mode, driver.commit())
@@ -439,7 +448,8 @@ async def test_sqlite_driver_value_type_not_found_and_lastrowid(mode: Literal["s
     driver_cls: Any = {"sync": SyncSQLiteDriver, "async": AsyncSQLiteDriver}[mode]
     driver = driver_cls()
     try:
-        assert driver.lastrowid is None
+        initial_rowid = driver.lastrowid
+        assert initial_rowid is None
         assert await settle(mode, driver.select("SELECT 1 AS a", schema_type=dict)) == [{"a": 1}]
         assert await settle(mode, driver.select_value("SELECT 1", value_type=str)) == "1"
 
@@ -459,17 +469,21 @@ async def test_sqlite_driver_value_type_not_found_and_lastrowid(mode: Literal["s
 
         await settle(mode, driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)"))
         assert await settle(mode, driver.execute("INSERT INTO items (label) VALUES (?)", ("first",))) == 1
-        assert driver.lastrowid == 1
+        rowid_after_insert = driver.lastrowid
+        assert rowid_after_insert == 1
         assert (
             await settle(mode, driver.execute_many("INSERT INTO items (label) VALUES (?)", [("second",), ("third",)]))
             == 2
         )
-        assert driver.lastrowid == 1
+        rowid_after_many = driver.lastrowid
+        assert rowid_after_many == 1
         await settle(mode, driver.cursor().execute("INSERT INTO items (label) VALUES (?)", ("via_cursor",)))
-        assert driver.lastrowid == 1
+        rowid_after_cursor = driver.lastrowid
+        assert rowid_after_cursor == 1
         with pytest.raises(ProgrammingError):
             await settle(mode, driver.execute("SELEC 1"))
-        assert driver.lastrowid == 1
+        rowid_after_error = driver.lastrowid
+        assert rowid_after_error == 1
 
         await settle(mode, driver.close())
         assert driver.lastrowid is None
@@ -640,7 +654,7 @@ class _MockStatementCache:
         self.hits: int = 0
         self.misses: int = 0
 
-    def lookup(self, dialect_tag: int, raw_sql: bytes) -> _MockStatementEntry | None:
+    def lookup(self, dialect_tag: int, raw_sql: object) -> _MockStatementEntry | None:
         if not isinstance(raw_sql, bytes):
             msg = "raw_sql must be bytes"
             raise TypeError(msg)
@@ -654,7 +668,7 @@ class _MockStatementCache:
     def insert(
         self,
         dialect_tag: int,
-        raw_sql: bytes,
+        raw_sql: object,
         param_count: int,
         compiled_sql: bytes,
         param_plan: bytes,

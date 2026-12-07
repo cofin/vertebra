@@ -574,7 +574,9 @@ def test_telemetry_package_lazy_exports_resolve_without_eager_optional_imports(
     try:
         fresh_pkg = importlib.import_module("vertebra.telemetry")
         assert expected_submodule not in sys.modules
-        assert sys.modules["opentelemetry"] is None
+        assert "opentelemetry" in sys.modules
+        otel_entry: object = sys.modules["opentelemetry"]
+        assert otel_entry is None
         assert export_name in fresh_pkg.__all__
         assert export_name in dir(fresh_pkg)
 

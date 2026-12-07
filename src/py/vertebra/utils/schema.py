@@ -111,10 +111,11 @@ def to_value_type[T](value: Any, value_type: type[T]) -> T:
     if is_typed_dict(value_type):
         return cast("T", dict(value) if isinstance(value, Mapping) else value)
 
-    if isinstance(value_type, type) and not is_typed_dict(value_type):
+    runtime_type: object = value_type
+    if isinstance(runtime_type, type):
         try:
-            if isinstance(value, value_type):
-                return value
+            if isinstance(value, runtime_type):
+                return cast("T", value)
         except TypeError:
             pass
 

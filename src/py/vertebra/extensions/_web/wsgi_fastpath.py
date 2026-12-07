@@ -149,14 +149,7 @@ class WsgiFastPathBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRouteBa
         resp = dispatched if isinstance(dispatched, Response) else await dispatched
         if resp is None:
             return None
-        encoded_headers = [
-            (
-                k if isinstance(k, bytes) else str(k).encode("latin-1"),
-                v if isinstance(v, bytes) else str(v).encode("latin-1"),
-            )
-            for k, v in resp.headers
-        ]
-        return int(resp.status), encoded_headers, bytes(resp.body)
+        return int(resp.status), list(resp.headers), bytes(resp.body)
 
     def dispatch_wsgi(
         self,
@@ -179,13 +172,7 @@ class WsgiFastPathBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRouteBa
         if callable(raw_send):
             return cast("list[bytes]", raw_send(int(dispatched.status), dispatched.headers, bytes(dispatched.body)))
         status_line = http_status_line(int(dispatched.status))
-        hdrs = [
-            (
-                k.decode("latin-1") if isinstance(k, bytes) else str(k),
-                v.decode("latin-1") if isinstance(v, bytes) else str(v),
-            )
-            for k, v in dispatched.headers
-        ]
+        hdrs = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in dispatched.headers]
         start_response(status_line, hdrs)
         return [bytes(dispatched.body)]
 

@@ -94,7 +94,7 @@ class StateDeltaFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, array
     def encode(self) -> bytes:
         """Encode this StateDeltaFrame into a compact positional MessagePack array the TypeScript client decodes."""
         op = int(self.opcode)
-        if self.opcode in (StateOpcode.FIELD_SET, StateOpcode.OBJECT_REPLACE):
+        if op in (StateOpcode.FIELD_SET, StateOpcode.OBJECT_REPLACE):
             payload: list[Any] = [
                 op,
                 self.state_id,
@@ -102,17 +102,17 @@ class StateDeltaFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, array
                 self.timestamp_ns,
                 self.value,
             ]
-        elif self.opcode == StateOpcode.FIELD_DELETE:
+        elif op == StateOpcode.FIELD_DELETE:
             payload = [op, self.state_id, self.field_id, self.timestamp_ns]
-        elif self.opcode == StateOpcode.SYNC_REQUEST:
+        elif op == StateOpcode.SYNC_REQUEST:
             payload = [op, self.state_id]
-        elif self.opcode == StateOpcode.SYNC_RESPONSE:
+        elif op == StateOpcode.SYNC_RESPONSE:
             payload = [op, self.state_id, self.value]
-        elif self.opcode == StateOpcode.ACTION_CALL:
+        elif op == StateOpcode.ACTION_CALL:
             payload = [op, self.state_id, self.field_id, self.call_id, self.value]
-        elif self.opcode == StateOpcode.ACTION_RESULT:
+        elif op == StateOpcode.ACTION_RESULT:
             payload = [op, self.state_id, self.call_id, self.value]
-        elif self.opcode == StateOpcode.BATCH_PATCH:
+        elif op == StateOpcode.BATCH_PATCH:
             payload = [op, self.state_id, self.timestamp_ns, self.value]
         else:
             msg = f"Unsupported state opcode: {self.opcode}"

@@ -188,7 +188,8 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
 
     def __post_init__(self) -> None:
         cls_name = type(self).__name__
-        normalized_profile = self.tls_profile.strip().lower() if isinstance(self.tls_profile, str) else ""
+        raw_profile: object = self.tls_profile
+        normalized_profile = raw_profile.strip().lower() if isinstance(raw_profile, str) else ""
         if normalized_profile not in {"compatible", "strict"}:
             raise ImproperConfigurationError(
                 f"invalid TLS profile {self.tls_profile!r}: expected `compatible` or `strict`"
@@ -374,24 +375,27 @@ type _RespNativeModuleName = Literal["vertebra._redis", "vertebra._valkey"]
 _RESP_NATIVE_MODULES: Final[tuple[_RespNativeModuleName, ...]] = ("vertebra._valkey", "vertebra._redis")
 
 
-def _resolve_resp_native(native_module: _RespNativeModuleName | None) -> tuple[_RespNativeModuleName, Any]:
+def _resolve_resp_native(native_module: str | None) -> tuple[_RespNativeModuleName, Any]:
     """Return `(module_name, module)` for the requested or installed RESP companion extension."""
     if native_module is not None:
+        resolved_module: _RespNativeModuleName
         if native_module == "vertebra._redis":
+            resolved_module = "vertebra._redis"
             extra = "redis"
         elif native_module == "vertebra._valkey":
+            resolved_module = "vertebra._valkey"
             extra = "valkey"
         else:
             msg = f"Unsupported RESP native module {native_module!r}; expected 'vertebra._redis' or 'vertebra._valkey'"
             raise ValueError(msg)
-        native = import_optional(native_module)
+        native = import_optional(resolved_module)
         if native is None:
             raise MissingDependencyError(
                 f"vertebra-core[{extra}]",
                 install_package=f"vertebra-core[{extra}]",
                 extra=extra,
             )
-        return native_module, native
+        return resolved_module, native
 
     for candidate in _RESP_NATIVE_MODULES:
         native = import_optional(candidate)

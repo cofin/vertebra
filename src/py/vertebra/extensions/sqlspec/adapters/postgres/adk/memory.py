@@ -250,7 +250,7 @@ class _PostgresADKMemorySQLMixin:
         use_fts: bool,
         enable_bm25: bool,
         vector_index_type: str,
-        scann_num_leaves: int,
+        scann_num_leaves: object,
         scann_quantizer: str,
     ) -> list[str]:
         """Build companion index DDL statements for the PostgreSQL ADK memory table."""
@@ -305,7 +305,7 @@ class _PostgresADKMemorySQLMixin:
         *,
         vector_dimensions: int,
         vector_index_type: str,
-        scann_num_leaves: int,
+        scann_num_leaves: object,
         scann_quantizer: str,
         enable_bm25: bool,
         use_fts: bool,

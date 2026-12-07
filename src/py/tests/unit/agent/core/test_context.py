@@ -151,7 +151,8 @@ async def test_enter_request_task_returns_at_once_inside_a_task() -> None:
 async def test_cancellation_token_wakes_waiters_and_returns_after_cancel() -> None:
     """A waiter wakes on ``cancel``, and a wait after ``cancel`` returns at once."""
     token = CancellationToken()
-    assert not token.is_cancelled
+    cancelled_before = token.is_cancelled
+    assert not cancelled_before
     token.raise_if_cancelled()
     async with anyio.create_task_group() as tg:
         tg.start_soon(token.wait_cancelled)

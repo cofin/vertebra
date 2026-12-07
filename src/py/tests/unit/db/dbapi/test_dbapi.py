@@ -298,19 +298,23 @@ def test_sync_dbapi_sqlite_comment_prefixed_insert_captures_and_clears_lastrowid
     try:
         cur = conn.cursor()
         cur.execute("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")
-        assert cur.lastrowid is None
+        initial_rowid = cur.lastrowid
+        assert initial_rowid is None
 
         cur.execute("/* lead */ INSERT INTO items (name) VALUES (?)", ("alice",))
         assert cur.rowcount == 1
-        assert cur.lastrowid == 1
+        first_rowid = cur.lastrowid
+        assert first_rowid == 1
 
         cur.execute("-- second insert\nINSERT INTO items (name) VALUES (?)", ("bob",))
         assert cur.rowcount == 1
-        assert cur.lastrowid == 2
+        second_rowid = cur.lastrowid
+        assert second_rowid == 2
 
         cur.execute("UPDATE items SET name = ? WHERE id = ?", ("carol", 1))
         assert cur.rowcount == 1
-        assert cur.lastrowid is None
+        update_rowid = cur.lastrowid
+        assert update_rowid is None
 
         cur.execute("SELECT id, name FROM items ORDER BY id")
         assert cur.fetchall() == [(1, "carol"), (2, "bob")]
@@ -452,7 +456,7 @@ def test_sync_dbapi_sqlite_uses_native_driver_and_has_no_sqlite_conn() -> None:
     """Verify SyncDBAPIConnection operates over SyncSQLiteDriver and returns SyncSQLiteCursor."""
     conn = SyncDBAPIConnection("sqlite+vtb:///:memory:", share_pool=False)
     try:
-        assert isinstance(conn.driver, SyncSQLiteDriver)
+        assert isinstance(cast("object", conn.driver), SyncSQLiteDriver)
         cur = conn.cursor()
         assert isinstance(cur, SyncSQLiteCursor)
         cur.execute("SELECT 100")
@@ -835,7 +839,8 @@ async def test_dbapi_native_cursor_dml_rowcount_lastrowid_and_description(mode: 
         cur = conn.cursor()
         await settle(mode, cur.execute("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)"))
         await settle(mode, cur.execute("INSERT INTO items (name) VALUES (?)", ("first",)))
-        assert cur.description is None
+        dml_desc = cur.description
+        assert dml_desc is None
         assert cur.rowcount == 1
         assert cur.lastrowid == 1
 
@@ -864,7 +869,8 @@ def test_sync_dbapi_native_cursor_reused_after_commit_starts_new_transaction(url
 
         cur.execute("INSERT INTO items (id, name) VALUES (2, 'undone')")
         driver_any: Any = conn.driver
-        assert driver_any.in_transaction is True
+        in_tx_before = driver_any.in_transaction
+        assert in_tx_before is True
 
         conn.rollback()
         assert driver_any.in_transaction is False
@@ -1505,7 +1511,8 @@ async def test_dbapi_close_ownership_of_supplied_driver(mode: str) -> None:
         driver = SyncSQLiteDriver()
         conn = SyncDBAPIConnection(driver=driver, share_pool=False)
         assert cast("object", conn.driver) is driver
-        assert driver.closed is False
+        driver_closed_before = driver.closed
+        assert driver_closed_before is False
         conn.close()
         assert conn.closed is True
         assert driver.closed is True
@@ -1514,7 +1521,8 @@ async def test_dbapi_close_ownership_of_supplied_driver(mode: str) -> None:
     async_driver = AsyncSQLiteDriver()
     async_conn = AsyncDBAPIConnection(driver=async_driver, share_pool=False)
     assert cast("object", async_conn.driver) is async_driver
-    assert async_driver.closed is False
+    async_driver_closed_before = async_driver.closed
+    assert async_driver_closed_before is False
     await async_conn.close()
     assert async_conn.closed is True
     assert async_driver.closed is True
@@ -1532,16 +1540,19 @@ async def test_dbapi_close_ownership_of_built_driver(
     url = f"sqlite:///{tmp_path / f'ownership_{mode}_{share_pool}.sqlite3'}"
     if mode == "sync":
         conn = SyncDBAPIConnection(url, share_pool=share_pool)
-        driver = conn.driver
+        driver: object = conn.driver
         assert isinstance(driver, SyncSQLiteDriver)
         assert conn.config is not None
         try:
             if share_pool:
                 assert driver is DatabaseRegistry.default().get_shared_sync_driver(conn.config)
-            assert driver.closed is False
+            driver_closed_before = driver.closed
+            assert driver_closed_before is False
             conn.close()
-            assert conn.closed is True
-            assert driver.closed is (not share_pool)
+            conn_closed_after = conn.closed
+            assert conn_closed_after is True
+            driver_closed_after = driver.closed
+            assert driver_closed_after is (not share_pool)
             if share_pool:
                 assert driver.select_value("SELECT 1") == 1
         finally:
@@ -1552,16 +1563,19 @@ async def test_dbapi_close_ownership_of_built_driver(
         return
 
     async_conn = AsyncDBAPIConnection(url, share_pool=share_pool)
-    async_driver = async_conn.driver
+    async_driver: object = async_conn.driver
     assert isinstance(async_driver, AsyncSQLiteDriver)
     assert async_conn.config is not None
     try:
         if share_pool:
             assert async_driver is DatabaseRegistry.default().get_shared_driver(async_conn.config)
-        assert async_driver.closed is False
+        async_driver_closed_before = async_driver.closed
+        assert async_driver_closed_before is False
         await async_conn.close()
-        assert async_conn.closed is True
-        assert async_driver.closed is (not share_pool)
+        async_conn_closed_after = async_conn.closed
+        assert async_conn_closed_after is True
+        async_driver_closed_after = async_driver.closed
+        assert async_driver_closed_after is (not share_pool)
         if share_pool:
             assert await async_driver.select_value("SELECT 1") == 1
     finally:

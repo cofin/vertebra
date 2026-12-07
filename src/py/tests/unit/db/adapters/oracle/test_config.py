@@ -231,29 +231,37 @@ def test_oracle_config_relay_native_construct(enable_reset_relay: bool) -> None:
     )
     client_kw = cfg.to_client_kwargs()
     sync_client = _oracle.SyncOracleClient(**client_kw)
-    assert sync_client.closed is False
+    is_closed = sync_client.closed
+    assert is_closed is False
     sync_client.close()
-    assert sync_client.closed is True
+    is_closed = sync_client.closed
+    assert is_closed is True
 
     async_client = _oracle.AsyncOracleClient(**client_kw)
-    assert async_client.closed is False
+    is_closed = async_client.closed
+    assert is_closed is False
 
     async def _close_async(obj: Any) -> None:
         await obj.close()
 
     asyncio.run(_close_async(async_client))
-    assert async_client.closed is True
+    is_closed = async_client.closed
+    assert is_closed is True
 
     _, pool_kw = OracleConfig.resolve_pool_kwargs(cfg, {})
     sync_pool = _oracle.SyncOraclePool(**pool_kw)
-    assert sync_pool.closed is False
+    is_closed = sync_pool.closed
+    assert is_closed is False
     sync_pool.close()
-    assert sync_pool.closed is True
+    is_closed = sync_pool.closed
+    assert is_closed is True
 
     async_pool = _oracle.AsyncOraclePool(**pool_kw)
-    assert async_pool.closed is False
+    is_closed = async_pool.closed
+    assert is_closed is False
     asyncio.run(_close_async(async_pool))
-    assert async_pool.closed is True
+    is_closed = async_pool.closed
+    assert is_closed is True
 
 
 @pytest.mark.parametrize("enable_reset_relay", [True, False])

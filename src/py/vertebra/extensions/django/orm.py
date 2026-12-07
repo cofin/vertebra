@@ -22,14 +22,14 @@ def model_to_struct[T](instance: Any, struct_type: type[T], *, fields: Sequence[
     field_names = tuple(fields) if fields is not None else _struct_fields(struct_type)
     if isinstance(instance, Mapping):
         row = tuple(instance.get(name) for name in field_names)
-        if isinstance(struct_type, type) and issubclass(struct_type, msgspec.Struct):
+        if issubclass(struct_type, msgspec.Struct):
             return cast("T", hydrate_rows_vectorcall(struct_type, [row], field_names)[0])
         data = dict(zip(field_names, row, strict=False))
         validate_fn = getattr(struct_type, "model_validate", None)
         if callable(validate_fn):
             return cast("T", validate_fn(data))
         return struct_type(**data)
-    if isinstance(struct_type, type) and issubclass(struct_type, msgspec.Struct):
+    if issubclass(struct_type, msgspec.Struct):
         return cast("T", orm_to_struct_vectorcall(struct_type, instance, field_names))
     data = {name: getattr(instance, name) for name in field_names}
     validate_fn = getattr(struct_type, "model_validate", None)
@@ -64,7 +64,7 @@ def rows_to_structs[T](
         tuple_rows = [tuple(cast("Mapping[str, Any]", r).get(col) for col in field_names) for r in rows]
     else:
         tuple_rows = [tuple(r) for r in rows]
-    if isinstance(struct_type, type) and issubclass(struct_type, msgspec.Struct):
+    if issubclass(struct_type, msgspec.Struct):
         return list(hydrate_rows_vectorcall(struct_type, tuple_rows, field_names))
     validate_fn = getattr(struct_type, "model_validate", None)
     if callable(validate_fn):

@@ -95,12 +95,11 @@ def mount_mcp_routes(
 
         if resolved_config.expose_well_known and resolved_config.well_known_path not in existing_paths:
             skill_names = [s.name for s in resolved_skills.list_skills()] if resolved_skills is not None else None
-            raw_well_known = render_well_known_mcp_json(
+            well_known_bytes = render_well_known_mcp_json(
                 resolved_config,
                 resolved_registry,
                 skill_names=skill_names,
             )
-            well_known_bytes = raw_well_known if isinstance(raw_well_known, bytes) else raw_well_known.encode("utf-8")
 
             async def _serve_well_known(_request: Any) -> Any:
                 return responses_mod.Response(content=well_known_bytes, media_type="application/json")
@@ -119,8 +118,7 @@ def mount_mcp_routes(
             and resolved_webmcp.enabled
             and resolved_webmcp.manifest_path not in existing_paths
         ):
-            raw_manifest = render_webmcp_manifest_json(resolved_registry, config=resolved_webmcp)
-            manifest_bytes = raw_manifest if isinstance(raw_manifest, bytes) else raw_manifest.encode("utf-8")
+            manifest_bytes = render_webmcp_manifest_json(resolved_registry, config=resolved_webmcp).encode("utf-8")
 
             async def _serve_webmcp(_request: Any) -> Any:
                 return responses_mod.Response(content=manifest_bytes, media_type="application/json")

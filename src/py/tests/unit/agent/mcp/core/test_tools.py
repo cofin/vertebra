@@ -107,10 +107,10 @@ async def test_mcp_service_tools_list_and_call() -> None:
     blob = BlobContent(data="YmluYXJ5")
     arg = PromptArgument(name="topic")
     msg = PromptMessage(role="user", content=txt)
-    assert isinstance(txt, FrozenBaseStruct) and isinstance(hash(txt), int)
-    assert isinstance(blob, FrozenBaseStruct) and isinstance(hash(blob), int)
-    assert isinstance(arg, FrozenBaseStruct) and isinstance(hash(arg), int)
-    assert isinstance(msg, FrozenBaseStruct) and isinstance(hash(msg), int)
+    frozen_items: tuple[object, ...] = (txt, blob, arg, msg)
+    for item in frozen_items:
+        assert isinstance(item, FrozenBaseStruct)
+        assert isinstance(hash(item), int)
 
 
 @pytest.mark.anyio

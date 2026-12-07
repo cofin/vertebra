@@ -177,7 +177,7 @@ class RemoteEmbedder(Embedder):
                     return (resp.status, resp_headers, resp.read())
             except urllib.error.HTTPError as exc:
                 try:
-                    resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers is not None else {}
+                    resp_headers = {k.lower(): v for k, v in exc.headers.items()}
                     return (exc.code, resp_headers, exc.read())
                 finally:
                     exc.close()

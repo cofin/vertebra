@@ -644,8 +644,9 @@ class DIRegistry:
             raise DIRegistrationError(msg)
         seen: set[str] = set()
         for name in scope_tuple:
-            if not isinstance(name, str) or not name:
-                msg = f"Each scope name must be a non-empty string, got {name!r}"
+            raw_name: object = name
+            if not isinstance(raw_name, str) or not raw_name:
+                msg = f"Each scope name must be a non-empty string, got {raw_name!r}"
                 raise DIRegistrationError(msg)
             if name in seen:
                 msg = f"Duplicate scope name {name!r} in scopes {scope_tuple!r}"
@@ -689,15 +690,16 @@ class DIRegistry:
             raise DIRegistrationError(msg)
 
         _validate_dependency_key(key_or_provider)
-        if isinstance(provider, Provider):
-            return _rekey_provider(key_or_provider, provider, scope=scope)
-        if callable(provider):
+        raw_provider: object = provider
+        if isinstance(raw_provider, Provider):
+            return _rekey_provider(key_or_provider, raw_provider, scope=scope)
+        if callable(raw_provider):
             return Provider(
-                fn=provider,
+                fn=raw_provider,
                 key=key_or_provider,
                 scope=scope if scope is not None else "handler",
             )
-        msg = f"Provider for key {format_dependency_key(key_or_provider)} must be a Provider or callable, got {provider!r}"
+        msg = f"Provider for key {format_dependency_key(key_or_provider)} must be a Provider or callable, got {raw_provider!r}"
         raise DIRegistrationError(msg)
 
     @staticmethod
@@ -793,9 +795,10 @@ def coerce_dependencies(
     if dependencies is None:
         return {}
 
+    raw_dependencies: object = dependencies
     result: dict[DependencyKey, Provider] = {}
-    if isinstance(dependencies, Mapping):
-        for key, value in dependencies.items():
+    if isinstance(raw_dependencies, Mapping):
+        for key, value in raw_dependencies.items():
             _validate_dependency_key(key)
             if isinstance(value, Provider):
                 resolved = _rekey_provider(key, value)
@@ -807,15 +810,15 @@ def coerce_dependencies(
             result[resolved.resolved_key] = resolved
         return result
 
-    if isinstance(dependencies, Sequence) and not isinstance(dependencies, (str, bytes, bytearray)):
-        for item in dependencies:
+    if isinstance(raw_dependencies, Sequence) and not isinstance(raw_dependencies, (str, bytes, bytearray)):
+        for item in raw_dependencies:
             if not isinstance(item, Provider):
                 msg = f"Sequence dependency entries must be Provider instances, got {item!r}"
                 raise DIRegistrationError(msg)
             result[item.resolved_key] = item
         return result
 
-    msg = f"Dependencies must be a mapping or sequence of Provider instances, got {type(dependencies).__name__}"
+    msg = f"Dependencies must be a mapping or sequence of Provider instances, got {type(raw_dependencies).__name__}"
     raise DIRegistrationError(msg)
 
 

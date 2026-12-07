@@ -355,7 +355,7 @@ class HttpHandlers(CoreBase):
                 "ETag": current_etag,
                 "MCP-Protocol-Version": negotiated.version,
             }
-            if not negotiated.stateless and session is not None:
+            if session is not None:
                 not_mod_headers["Mcp-Session-Id"] = session.session_id
             return MCPHttpResponse(status=304, headers=not_mod_headers, body=b"")
 
@@ -575,7 +575,7 @@ class HttpHandlers(CoreBase):
 
         if frame_method in ("tools/call", "prompts/get"):
             raw_args = params.get("arguments")
-            target_params: Mapping[str, Any] = raw_args if isinstance(raw_args, Mapping) else {}
+            target_params: Mapping[Any, Any] = raw_args if isinstance(raw_args, Mapping) else {}
         else:
             target_params = {k: v for k, v in params.items() if k != "_meta"}
 

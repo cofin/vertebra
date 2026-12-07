@@ -524,7 +524,7 @@ def verified_files(context: AgentContext) -> Mapping[str, bytes]:
 
 def yield_download(context: AgentContext, file: DownloadFile) -> None:
     """Attach an explicit download to a file-enabled tool result."""
-    if not isinstance(file.data, bytes) or not file.mime_type:
+    if not file.mime_type:
         msg = "Downloads require bytes and a MIME type"
         raise ValueError(msg)
     context.metadata.setdefault(_DOWNLOAD_CONTEXT, []).append(file)

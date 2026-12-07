@@ -264,7 +264,7 @@ class PostgreSQLCore:
         return setting_name
 
     @staticmethod
-    def validate_savepoint_token(token: int | None, allocator: Callable[[], int]) -> int:
+    def validate_savepoint_token(token: object, allocator: Callable[[], int]) -> int:
         """Validate or allocate a numeric savepoint token."""
         if token is None:
             return allocator()

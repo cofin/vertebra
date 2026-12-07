@@ -152,12 +152,15 @@ async def test_memory_transport_idempotency_and_recipient_lookup() -> None:
     receipt1_dup = await transport.send(msg1)
 
     assert receipt1.message_id == receipt1_dup.message_id
-    assert len(transport.outbox) == 1
-    assert len(transport.receipts) == 1
+    outbox_after_first = transport.outbox
+    receipts_after_first = transport.receipts
+    assert len(outbox_after_first) == 1
+    assert len(receipts_after_first) == 1
 
     receipt2 = await transport.send(msg2)
     assert receipt2.message_id != receipt1.message_id
-    assert len(transport.outbox) == 2
+    outbox_after_second = transport.outbox
+    assert len(outbox_after_second) == 2
 
     user1_msgs = transport.find_by_recipient("user1@example.com")
     assert len(user1_msgs) == 1
@@ -668,7 +671,8 @@ async def test_email_service_enqueue_and_enqueue_batch_via_queue_service(backend
     assert env1.lane == "io"
     assert len(envs) == 2
 
-    assert len(email_service.outbox) == 0
+    outbox_before_drain = email_service.outbox
+    assert len(outbox_before_drain) == 0
 
     drained = await q_service.drain_once(lanes=("io",))
     assert len(drained) == 3

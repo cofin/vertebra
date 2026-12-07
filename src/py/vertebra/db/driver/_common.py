@@ -8,7 +8,7 @@ import functools
 import os
 import sys
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self, cast
 
 from vertebra._vertebra import InterfaceError, LeaseBroker, PoolExhaustedError
 from vertebra.db.arrow import (
@@ -323,8 +323,10 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
             async_transport_cls = getattr(transport_mod, "AsyncSHMBrokerTransport", None)
             if async_transport_cls is not None and isinstance(broker, async_transport_cls):
                 return _BROKER_ASYNC_TRANSPORT
-        if isinstance(broker, _BrokerLeaseSourceShape) and callable(broker.acquire) and callable(broker.quarantine):
-            if is_coroutine_callable(broker.acquire):
+        acquire = getattr(broker, "acquire", None)
+        quarantine = getattr(broker, "quarantine", None)
+        if callable(acquire) and callable(quarantine):
+            if is_coroutine_callable(acquire):
                 return _BROKER_ASYNC_SOURCE
             return _BROKER_SYNC_SOURCE
         msg = (
@@ -425,22 +427,6 @@ class _DialerConfig(Protocol):
         """Return a cloud dialer config when enabled, else ``None``."""
 
 
-@runtime_checkable
-class _SyncTeardownLease(Protocol):
-    """Lease handle exposing synchronous teardown via ``release_sync()``."""
-
-    def release_sync(self) -> Any:
-        """Release the lease synchronously."""
-
-
-@runtime_checkable
-class _ReleasableLease(Protocol):
-    """Lease handle exposing a ``release()`` method."""
-
-    def release(self) -> Any:
-        """Release the lease."""
-
-
 class _SyncTransportShape(Protocol):
     """Structural shape of ``SyncSHMBrokerTransport``."""
 
@@ -463,7 +449,6 @@ class _AsyncTransportShape(Protocol):
         ...
 
 
-@runtime_checkable
 class _BrokerLeaseSourceShape(Protocol):
     """Structural shape shared by ``SyncBrokerLeaseSource`` and ``AsyncBrokerLeaseSource``."""
 
@@ -482,13 +467,15 @@ def _release_lease(broker: DriverBroker | None, lease: Any) -> None:
         with contextlib.suppress(RuntimeError):
             broker.release(lease.slot_index, lease.generation)
         return
-    if isinstance(lease, _SyncTeardownLease) and callable(lease.release_sync):
+    release_sync = getattr(lease, "release_sync", None)
+    if callable(release_sync):
         with contextlib.suppress(RuntimeError):
-            lease.release_sync()
+            release_sync()
         return
-    if isinstance(lease, _ReleasableLease) and callable(lease.release) and not is_coroutine_callable(lease.release):
+    release = getattr(lease, "release", None)
+    if callable(release) and not is_coroutine_callable(release):
         with contextlib.suppress(RuntimeError):
-            lease.release()
+            release()
 
 
 def _lease_releaser(broker: DriverBroker | None, lease: Any) -> Callable[[], None]:

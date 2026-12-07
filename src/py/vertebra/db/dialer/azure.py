@@ -79,7 +79,8 @@ class _BaseAzureEntraDialer(_BaseTokenDialerMixin):
     ) -> None:
         if port is not None:
             validate_dialer_port(port)
-        if token_provider is not None and not isinstance(token_provider, DatabaseTokenProvider):
+        raw_provider: object = token_provider
+        if raw_provider is not None and not isinstance(raw_provider, DatabaseTokenProvider):
             msg = "token_provider must implement DatabaseTokenProvider"
             raise ImproperConfigurationError(msg)
 

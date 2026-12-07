@@ -334,11 +334,13 @@ def test_sync_cursor_session_params_encoder_options_errors_and_executemany() -> 
 
         err_cur = client.cursor()
         err_cur.execute("SELECT 1 AS a, 'x' AS b")
-        assert err_cur.description is not None
+        err_desc = err_cur.description
+        assert err_desc is not None
         with pytest.raises(BigQueryError) as excinfo:
             err_cur.execute("SELEC 1")
         assert excinfo.value.code == 3
-        assert err_cur.description is None
+        err_desc = err_cur.description
+        assert err_desc is None
         assert err_cur.rowcount == -1
         assert err_cur.query_metadata is None
 
@@ -793,22 +795,27 @@ async def test_bigquery_driver_native_cursor_matrix(mode: Literal["sync", "async
             assert opt_body.get("labels") == {"team": "x"}
             assert str(opt_body.get("maximumBytesBilled")) == "10"
 
-            assert driver.in_transaction is False
+            in_tx = driver.in_transaction
+            assert in_tx is False
             await settle(mode, driver.begin())
-            assert driver.in_transaction is True
+            in_tx = driver.in_transaction
+            assert in_tx is True
             session_id = driver.session_id
             assert session_id == "bq-drv-session-1"
             req_start = len(server.requests)
             await settle(mode, driver.execute("UPDATE t SET a = 2"))
             await settle(mode, driver.commit())
-            assert driver.in_transaction is False
+            in_tx = driver.in_transaction
+            assert in_tx is False
             assert _extract_request_session_id(server.requests[req_start]) == session_id
             assert _extract_request_session_id(server.requests[req_start + 1]) == session_id
 
             await settle(mode, driver.begin())
-            assert driver.in_transaction is True
+            in_tx = driver.in_transaction
+            assert in_tx is True
             await settle(mode, driver.rollback())
-            assert driver.in_transaction is False
+            in_tx = driver.in_transaction
+            assert in_tx is False
             assert _extract_request_session_id(server.requests[-2]) == session_id
             assert _extract_request_session_id(server.requests[-1]) == session_id
 

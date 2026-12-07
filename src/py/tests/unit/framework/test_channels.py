@@ -325,8 +325,10 @@ async def test_channel_bus_pumps_propagate_failure_and_cancellation() -> None:
 
     class FailingSource(ConformingNotificationSource):
         async def listen(self) -> AsyncIterator[NotificationEvent]:
+            empty_events: tuple[NotificationEvent, ...] = ()
+            for event in empty_events:
+                yield event
             raise RuntimeError("notification reader failed")
-            yield
 
     class BlockingSource:
         def __init__(self) -> None:

@@ -127,36 +127,49 @@ class AsgiLifespan:
         """Return True if the application completed lifespan.startup.complete."""
         return self._supported
 
-    async def startup(self) -> dict[str, Any]:
-        """Execute the ASGI lifespan.startup handshake on the active event loop."""
-        loop = asyncio.get_running_loop()
-        self._receive_queue = asyncio.Queue()
-        self._startup_complete = asyncio.Event()
-        self._shutdown_complete = asyncio.Event()
+    def _reset_lifespan_state(
+        self,
+        receive_queue: asyncio.Queue[dict[str, Any]],
+        startup_complete: asyncio.Event,
+        shutdown_complete: asyncio.Event,
+    ) -> None:
+        self._receive_queue = receive_queue
+        self._startup_complete = startup_complete
+        self._shutdown_complete = shutdown_complete
         self._received_startup = False
         self._startup_error = None
         self._supported = False
 
-        await self._receive_queue.put({"type": "lifespan.startup"})
-        self._task = loop.create_task(self._run_app())
+    async def startup(self) -> dict[str, Any]:
+        """Execute the ASGI lifespan.startup handshake on the active event loop."""
+        loop = asyncio.get_running_loop()
+        receive_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        startup_complete = asyncio.Event()
+        shutdown_complete = asyncio.Event()
+        self._reset_lifespan_state(receive_queue, startup_complete, shutdown_complete)
+
+        await receive_queue.put({"type": "lifespan.startup"})
+        task = loop.create_task(self._run_app())
+        self._task = task
         try:
-            await asyncio.wait_for(self._startup_complete.wait(), timeout=self._timeout)
+            await asyncio.wait_for(startup_complete.wait(), timeout=self._timeout)
         except BaseException:
-            if self._task is not None and not self._task.done():
-                self._task.cancel()
+            if not task.done():
+                task.cancel()
                 with contextlib.suppress(BaseException):
-                    await self._task
+                    await task
             raise
-        if self._startup_error is not None:
-            if self._task is not None and not self._task.done():
-                self._task.cancel()
+        startup_error = self._startup_error
+        if startup_error is not None:
+            if not task.done():
+                task.cancel()
                 with contextlib.suppress(BaseException):
-                    await self._task
-            raise self._startup_error
-        if not self._supported and self._task is not None and not self._task.done():
-            self._task.cancel()
+                    await task
+            raise startup_error
+        if not self._supported and not task.done():
+            task.cancel()
             with contextlib.suppress(BaseException):
-                await self._task
+                await task
         return self._state
 
     async def shutdown(self) -> None:
@@ -378,7 +391,7 @@ class AsgiRunner:
                 )
             return AsgiResponse(
                 status=500,
-                headers=send.response.headers if send.started else [],
+                headers=send.response.headers,
                 body=b"",
                 request_id=request_id,
             )
@@ -583,13 +596,7 @@ class AsgiRunner:
     def _emit_trailers(self, resp: AsgiResponse, request_id: int) -> None:
         """Submit trailing HTTP headers via ``submit_raw_response``."""
         req_id = resp.request_id or request_id
-        trailer_pairs = [
-            (
-                k.decode("latin-1") if isinstance(k, bytes) else str(k),
-                v.decode("latin-1") if isinstance(v, bytes) else str(v),
-            )
-            for k, v in resp.trailers
-        ]
+        trailer_pairs = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in resp.trailers]
         _native_submit_raw_response(
             req_id,
             resp.status,

@@ -1671,7 +1671,8 @@ def test_native_from_ipc_bytes_rich_types_schema_rejection_and_corrupt_streams(
         assert native_cur.to_pylist() == expected
 
         wrapper = ArrowCursor(ipc_bytes)
-        assert wrapper._native_ipc_cursor is None
+        initial_ipc_cursor = wrapper._native_ipc_cursor
+        assert initial_ipc_cursor is None
         assert wrapper.to_pylist() == expected
         assert wrapper._native_ipc_cursor is not None
 

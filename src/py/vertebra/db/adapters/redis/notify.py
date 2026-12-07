@@ -142,17 +142,17 @@ class AsyncRedisNotificationSource(
 
             if reader_attached:
                 poll_timeout_s = max(0.005, self._config.timeout_ms / 1000.0)
-                while not self._closed and not listener.closed:
+                while not self._is_stopped(listener):
                     self._drain_listener_queues()
                     while self._message_queue:
                         kind, ch, payload, pattern = self._message_queue.popleft()
                         yield self._build_notification_event(kind, ch, payload, pattern)
-                    if self._closed or listener.closed:
+                    if self._is_stopped(listener):
                         break
                     assert self._message_event is not None
                     self._message_event.clear()
                     self._drain_listener_queues()
-                    if self._message_queue or self._closed or listener.closed:
+                    if self._message_queue or self._is_stopped(listener):
                         continue
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(self._message_event.wait(), timeout=poll_timeout_s)
@@ -193,9 +193,13 @@ class AsyncRedisNotificationSource(
         """Submit a Redis pub/sub mutation through notifier_fd completions or thread fallback."""
         await self._run_listener_op(listener, f"submit_{op_name}", op_name, items)
 
+    def _is_stopped(self, listener: AsyncRedisListener) -> bool:
+        """Return whether the notification source or underlying listener has closed."""
+        return self._closed or listener.closed
+
     def _attach_reader(self, listener: AsyncRedisListener) -> bool:
         """Register event-loop fd wakeup reader when listener exposes notifier_fd."""
-        notifier_fn: Callable[[], int] | None = getattr(listener, "notifier_fd", None)
+        notifier_fn: Callable[[], object] | None = getattr(listener, "notifier_fd", None)
         drain_comp_fn: Callable[[], Any] | None = getattr(listener, "drain_completions", None)
         drain_msg_fn: Callable[[], Any] | None = getattr(listener, "drain_messages", None)
         if not (callable(notifier_fn) and callable(drain_comp_fn) and callable(drain_msg_fn)):

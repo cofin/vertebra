@@ -177,8 +177,8 @@ class AsyncRESPStreamClient(Protocol):
         """Set key with optional NX and PX options."""
         ...
 
-    async def get(self, key: str) -> str | None:
-        """Get string value by key."""
+    async def get(self, key: str) -> str | bytes | None:
+        """Get string or byte value by key."""
         ...
 
     async def aclose(self) -> None:
@@ -215,8 +215,8 @@ class SyncRESPStreamClient(Protocol):
         """Set key with optional NX and PX options."""
         ...
 
-    def get(self, key: str) -> str | None:
-        """Get string value by key."""
+    def get(self, key: str) -> str | bytes | None:
+        """Get string or byte value by key."""
         ...
 
     def publish(self, channel: str, message: Any) -> int:
@@ -647,8 +647,6 @@ class RESPStreamQueueBackend:
         sync_cli = getattr(self._client, "sync_client", None)
         if sync_cli is not None:
             return cast("SyncRESPStreamClient", sync_cli)
-        if isinstance(self._client, SyncRESPStreamClient):
-            return self._client
         self._sync_client = self._build_sync_client(self._config)
         return self._sync_client
 

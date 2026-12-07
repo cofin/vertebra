@@ -468,7 +468,7 @@ def _inject_cli_args(
     except (TypeError, ValueError):
         return func
 
-    click_param_names = {p.name for p in (command_params or ()) if p.name is not None}
+    click_param_names = {p.name for p in (command_params or ())}
     needs_app = "app" in sig.parameters and "app" not in click_param_names
     needs_env = "env" in sig.parameters and "env" not in click_param_names
     needs_ctx = "ctx" in sig.parameters and "ctx" not in click_param_names

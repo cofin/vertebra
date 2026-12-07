@@ -197,7 +197,7 @@ def is_transient_connector_error(error: BaseException) -> bool:
     return default_verdict
 
 
-def validate_dialer_port(port: int) -> int:
+def validate_dialer_port(port: object) -> int:
     """Validate that a TCP port is a non-boolean integer within 1..65535."""
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
         msg = f"port must be an integer between 1 and 65535, got {port!r}"
@@ -686,7 +686,7 @@ def _classify_connector_error(error: BaseException) -> bool | None:
     ):
         return False
     if isinstance(error, urllib.error.HTTPError):
-        status = error.code
+        status: object = error.code
         return isinstance(status, int) and not isinstance(status, bool) and status in _TRANSIENT_HTTP_STATUS_CODES
     if isinstance(error, (TimeoutError, ConnectionError, asyncio.IncompleteReadError)):
         return True

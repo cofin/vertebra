@@ -198,7 +198,7 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         **kwargs: Any,
     ) -> ArrowCursor:
         """Execute a query and return an ArrowCursor via zero-copy ShmRegion Arrow IPC."""
-        native = self._require_client().select_to_arrow(sql, parameters)
+        native: object = self._require_client().select_to_arrow(sql, parameters)
         return native if isinstance(native, ArrowCursor) else ArrowCursor(native)
 
     def stream_arrow_batches(

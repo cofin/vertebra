@@ -244,8 +244,8 @@ def _resolve_ambient_aws_region() -> str:
 
 def _validate_timing_bounds(
     region: str | None,
-    token_ttl_seconds: int,
-    refresh_margin_seconds: float,
+    token_ttl_seconds: object,
+    refresh_margin_seconds: object,
     *,
     max_ttl_seconds: int,
 ) -> str:

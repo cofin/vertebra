@@ -476,7 +476,7 @@ class SchemaBuilder:
         return _factory
 
     @staticmethod
-    def _fallback_schema_hook(tp: type) -> dict[str, Any]:
+    def _fallback_schema_hook(tp: Any) -> dict[str, Any]:
         if isinstance(tp, type) and issubclass(tp, (bytes, bytearray, memoryview)):
             return {"type": "string"}
         name = getattr(tp, "__name__", "Object")
@@ -798,7 +798,7 @@ class Tool:
         predicate: ConfirmationPredicate,
         arguments: dict[str, Any],
         context: Any,
-    ) -> bool | Awaitable[bool]:
+    ) -> Any:
         """Invoke a 1-arg ``(arguments)`` or 2-arg ``(arguments, context)`` confirmation predicate."""
         try:
             sig = inspect.signature(predicate)
@@ -977,14 +977,12 @@ def validate_tool_descriptions(
             description = entry.description
             input_schema = entry.input_schema
             output_schema = entry.output_schema
-        elif isinstance(entry, Mapping):
+        else:
             name = str(entry.get("name", ""))
             raw_desc = entry.get("description", "")
             description = raw_desc if isinstance(raw_desc, str) else ""
             input_schema = entry.get("inputSchema") if "inputSchema" in entry else entry.get("input_schema")
             output_schema = entry.get("outputSchema") if "outputSchema" in entry else entry.get("output_schema")
-        else:
-            continue
 
         if len(description) > max_tool_description:
             violations.append(

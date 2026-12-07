@@ -108,12 +108,14 @@ def export_static_spa(
     return output
 
 
-def _asset_base(value: str) -> str:
+def _asset_base(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Asset base URL must be ./ or an absolute path on the static host")
     if value in (".", "./"):
         return "./"
     if value == "/":
         return value
-    if not isinstance(value, str) or not value.startswith("/") or any(char in value for char in "?#\\"):
+    if not value.startswith("/") or any(char in value for char in "?#\\"):
         raise ValueError("Asset base URL must be ./ or an absolute path on the static host")
     parts = [unquote(part, errors="strict") for part in value.removeprefix("/").removesuffix("/").split("/")]
     if any(part in ("", ".", "..") or any(char in part for char in "/\\") or _has_control(part) for part in parts):
@@ -121,17 +123,13 @@ def _asset_base(value: str) -> str:
     return "/" + "/".join(quote(part, safe="-._~") for part in parts) + "/"
 
 
-def _api_base(value: str) -> str:
+def _api_base(value: object) -> str:
+    error = "API base URL must be an HTTP(S) endpoint or a same-origin path with no credentials, query or fragment"
+    if not isinstance(value, str):
+        raise ValueError(error)
     if value == "":
         return value
-    error = "API base URL must be an HTTP(S) endpoint or a same-origin path with no credentials, query or fragment"
-    if (
-        not isinstance(value, str)
-        or value != value.strip()
-        or _has_control(value)
-        or "\\" in value
-        or value.startswith("//")
-    ):
+    if value != value.strip() or _has_control(value) or "\\" in value or value.startswith("//"):
         raise ValueError(error)
     try:
         parts = urlsplit(value)

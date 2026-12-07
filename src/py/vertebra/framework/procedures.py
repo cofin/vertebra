@@ -89,13 +89,15 @@ class Procedure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def __post_init__(self) -> None:
         """Normalize declared dependencies and metadata dictionaries."""
-        if self.dependencies:
-            msgspec.structs.force_setattr(self, "dependencies", coerce_dependencies(self.dependencies))
-        elif not isinstance(self.dependencies, dict):
+        raw_deps: Any = self.dependencies
+        if raw_deps:
+            msgspec.structs.force_setattr(self, "dependencies", coerce_dependencies(raw_deps))
+        elif not isinstance(raw_deps, dict):
             msgspec.structs.force_setattr(self, "dependencies", {})
-        if self.opt:
-            msgspec.structs.force_setattr(self, "opt", dict(self.opt))
-        elif not isinstance(self.opt, dict):
+        raw_opt: Any = self.opt
+        if raw_opt:
+            msgspec.structs.force_setattr(self, "opt", dict(raw_opt))
+        elif not isinstance(raw_opt, dict):
             msgspec.structs.force_setattr(self, "opt", {})
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:

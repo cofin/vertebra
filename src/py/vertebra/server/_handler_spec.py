@@ -113,7 +113,7 @@ def compile_handler_spec(
 
 
 def compile_handler_table(
-    handlers: Mapping[int, Callable[..., Any]],
+    handlers: Mapping[int, Callable[..., Any] | HandlerSpec],
     *,
     exception_context: ExceptionDispatchContext | None = None,
 ) -> dict[int, HandlerSpec]:

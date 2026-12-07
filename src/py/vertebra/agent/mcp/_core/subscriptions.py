@@ -79,7 +79,7 @@ class SubscriptionHandlers(CoreBase):
             self._emit_list_changed("notifications/prompts/list_changed", kind="prompts")
 
     async def _authorize_subscription(self, uri: str, context: AgentContext) -> None:
-        if not isinstance(uri, str) or not uri:
+        if not uri:
             raise JSONRPCException(
                 JSONRPCError(code=PERMISSION_DENIED, message="Subscription denied for invalid resource URI")
             )

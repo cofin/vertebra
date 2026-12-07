@@ -381,7 +381,7 @@ class OAuthClientRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
         if self.secret_provider is None:
             raise MCPAuthError("OAuth client credentials could not be obtained")
         try:
-            secret = await maybe_await(self.secret_provider())
+            secret: object = await maybe_await(self.secret_provider())
         except Exception:
             raise MCPAuthError("OAuth client credentials could not be obtained") from None
         if not isinstance(secret, str) or not secret:
@@ -510,11 +510,12 @@ class MCPTokenProvider:
         key: bytes | None = None
         if enterprise is not None:
             try:
-                assertion = await maybe_await(enterprise.identity_assertion())
+                raw_assertion: object = await maybe_await(enterprise.identity_assertion())
             except Exception:
                 raise MCPAuthError("Enterprise identity assertion is unavailable") from None
-            if not isinstance(assertion, str) or not assertion:
+            if not isinstance(raw_assertion, str) or not raw_assertion:
                 raise MCPAuthError("Enterprise identity assertion is unavailable")
+            assertion = raw_assertion
             key = hashlib.sha256(assertion.encode()).digest()
         token = self._cached_token(key)
         if token is not None:

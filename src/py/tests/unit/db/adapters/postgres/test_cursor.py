@@ -444,19 +444,22 @@ async def test_cursor_server_errors_and_result_clearing(mode: Literal["sync", "a
     try:
         cur = client.cursor()
         await settle(mode, cur.execute("SELECT 1 AS a"))
-        assert cur.description is not None
+        first_desc = cur.description
+        assert first_desc is not None
 
         with pytest.raises(IntegrityError) as exc_info:
             await settle(mode, cur.execute("INSERT INTO t VALUES (1)"))
         assert exc_info.value.sqlstate == "23505"
         assert dbapi.IntegrityError is IntegrityError
         assert type(exc_info.value) is dbapi.IntegrityError
-        assert cur.description is None
+        after_integrity_desc = cur.description
+        assert after_integrity_desc is None
         assert cur.rowcount == -1
         assert await settle(mode, cur.fetchone()) is None
 
         await settle(mode, cur.execute("SELECT 2 AS a"))
-        assert cur.description is not None
+        second_desc = cur.description
+        assert second_desc is not None
         with pytest.raises(ProgrammingError):
             await settle(mode, cur.execute("SELEC 1"))
         assert cur.description is None
@@ -823,7 +826,8 @@ async def test_async_cursor_cancellation_cancels_server_and_recovers() -> None:
     try:
         cur = client.cursor()
         await cur.execute("SELECT 10")
-        assert cur.description is not None
+        before_cancel_desc = cur.description
+        assert before_cancel_desc is not None
 
         async def _run_sleep() -> AsyncPostgresCursor:
             return await cur.execute("SELECT pg_sleep(5)")

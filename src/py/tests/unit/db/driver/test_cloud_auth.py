@@ -610,7 +610,7 @@ def test_aws_rds_root_ca_pem_loads_into_ssl_context() -> None:
             for rdn in subject:
                 if isinstance(rdn, tuple):
                     for pair in rdn:
-                        if isinstance(pair, tuple) and len(pair) == 2 and pair[0] == "commonName":
+                        if isinstance(pair, tuple) and pair[0] == "commonName":
                             common_names.add(str(pair[1]))
     assert any("2019" in cn or "Root CA" in cn for cn in common_names)
     assert any("RSA2048 G1" in cn for cn in common_names)

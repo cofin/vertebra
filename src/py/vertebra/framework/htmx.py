@@ -51,13 +51,17 @@ class HTMXRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     trigger_name: str | None = None
 
     @classmethod
-    def from_headers(cls, headers: Mapping[str, str] | Sequence[tuple[bytes, bytes]]) -> HTMXRequest:
+    def from_headers(
+        cls,
+        headers: Mapping[str, str] | Sequence[tuple[str | bytes | bytearray, str | bytes | bytearray]],
+    ) -> HTMXRequest:
         """Construct an HTMXRequest from case-insensitive HTTP request headers or raw wire tuples."""
         if not isinstance(headers, Mapping):
             raw_map: dict[str, str] = {}
             for item in headers:
-                if isinstance(item, tuple) and len(item) == 2:
-                    k_raw, v_raw = item
+                raw_item: object = item
+                if isinstance(raw_item, tuple) and len(raw_item) == 2:
+                    k_raw, v_raw = raw_item
                     k_str = k_raw.decode("latin1") if isinstance(k_raw, bytes | bytearray) else str(k_raw)
                     v_str = v_raw.decode("latin1") if isinstance(v_raw, bytes | bytearray) else str(v_raw)
                     raw_map[k_str.lower()] = v_str

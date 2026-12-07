@@ -53,9 +53,9 @@ def validate_broker_lease_source(broker: object) -> BrokerLeaseSource:
     if isinstance(broker, (SyncSHMBrokerTransport, AsyncSHMBrokerTransport)):
         return broker
     if (
-        isinstance(broker, (SyncBrokerLeaseSource, AsyncBrokerLeaseSource))
-        and callable(broker.acquire)
-        and callable(broker.quarantine)
+        callable(getattr(broker, "acquire", None))
+        and callable(getattr(broker, "quarantine", None))
+        and isinstance(broker, (SyncBrokerLeaseSource, AsyncBrokerLeaseSource))
     ):
         return broker
     msg = (

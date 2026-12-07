@@ -604,7 +604,8 @@ class EventLoopRecorder:
         slow_callback_ms: float = 100.0,
     ) -> bool:
         """Attach native zuvloop OpenTelemetry and slow-callback hooks when supported on Python 3.14+."""
-        if loop is None or sys.version_info < (3, 14):
+        py_version: tuple[int, ...] = tuple(sys.version_info[:2])
+        if loop is None or py_version < (3, 14):
             return False
 
         loop_module = getattr(type(loop), "__module__", "") or ""

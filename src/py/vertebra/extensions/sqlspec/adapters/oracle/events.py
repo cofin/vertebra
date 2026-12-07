@@ -741,7 +741,7 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
                 driver.rollback()
                 return None
             ev_id = str(oracle_row_value(row, "event_id", 0))
-            res = driver.execute(
+            res: object = driver.execute(
                 f"UPDATE {table_ref} SET status = 'leased', attempts = attempts + 1 "
                 "WHERE event_id = :event_id AND status = 'pending'",
                 {"event_id": ev_id},
@@ -970,7 +970,7 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
                 await driver.rollback()
                 return None
             ev_id = str(oracle_row_value(row, "event_id", 0))
-            res = await driver.execute(
+            res: object = await driver.execute(
                 f"UPDATE {table_ref} SET status = 'leased', attempts = attempts + 1 "
                 "WHERE event_id = :event_id AND status = 'pending'",
                 {"event_id": ev_id},
@@ -1007,8 +1007,7 @@ def _encode_aq_frame(event_id: str, payload: dict[str, Any], metadata: dict[str,
     try:
         return encode_notify_payload(event_id, payload, metadata)
     except (SQLSpecError, TypeError, ValueError):
-        raw = encode_json({"event_id": event_id, "payload": payload, "metadata": metadata})
-        return raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        return encode_json({"event_id": event_id, "payload": payload, "metadata": metadata})
 
 
 def _decode_aq_event(event_channel: str, raw_payload: Any) -> EventMessage:

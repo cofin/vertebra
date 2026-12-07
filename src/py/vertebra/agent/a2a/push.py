@@ -171,8 +171,6 @@ class PushNotificationDispatcher:
         validated_ips: list[str] = []
         for info in addr_infos:
             sockaddr = info[4]
-            if not sockaddr:
-                continue
             raw_ip = str(sockaddr[0]).split("%", 1)[0]
             try:
                 ip = ipaddress.ip_address(raw_ip)

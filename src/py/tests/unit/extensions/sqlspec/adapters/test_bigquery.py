@@ -1203,14 +1203,18 @@ def test_bigquery_sessions_create_distinct_drivers_and_mark_closed() -> None:
     )
 
     with sync_cfg.provide_session(statement_config=default_statement_config()) as driver_one:
-        assert driver_one.connection is sync_native
-    assert not driver_one.connection
+        active_conn_one: object = driver_one.connection
+        assert active_conn_one is sync_native
+    closed_conn_one: object = driver_one.connection
+    assert not closed_conn_one
     assert repr(driver_one.connection) == "<ClosedConnection>"
 
     with sync_cfg.provide_session() as driver_two:
         assert driver_two is not driver_one
-        assert driver_two.connection is sync_native
-    assert not driver_two.connection
+        active_conn_two: object = driver_two.connection
+        assert active_conn_two is sync_native
+    closed_conn_two: object = driver_two.connection
+    assert not closed_conn_two
     assert repr(driver_two.connection) == "<ClosedConnection>"
     assert sync_native.calls == []
 
@@ -1227,14 +1231,18 @@ def test_bigquery_sessions_create_distinct_drivers_and_mark_closed() -> None:
 
     async def _verify_async() -> None:
         async with async_cfg.provide_session(statement_config=default_statement_config()) as a_one:
-            assert a_one.connection is async_native
-        assert not a_one.connection
+            active_a_one: object = a_one.connection
+            assert active_a_one is async_native
+        closed_a_one: object = a_one.connection
+        assert not closed_a_one
         assert repr(a_one.connection) == "<ClosedConnection>"
 
         async with async_cfg.provide_session() as a_two:
             assert a_two is not a_one
-            assert a_two.connection is async_native
-        assert not a_two.connection
+            active_a_two: object = a_two.connection
+            assert active_a_two is async_native
+        closed_a_two: object = a_two.connection
+        assert not closed_a_two
         assert repr(a_two.connection) == "<ClosedConnection>"
         assert async_native.calls == []
 
@@ -1258,8 +1266,10 @@ def test_bigquery_reset_session_on_release_clears_active_session() -> None:
     )
     with sync_cfg.provide_session():
         pass
-    assert sync_native._session_id is None
-    assert sync_native._in_transaction is False
+    session_id_after: str | None = sync_native._session_id
+    in_tx_after: bool = sync_native._in_transaction
+    assert session_id_after is None
+    assert in_tx_after is False
     assert any("ABORT_SESSION" in call[1][0] for call in sync_native.calls if call[0] == "execute")
 
 

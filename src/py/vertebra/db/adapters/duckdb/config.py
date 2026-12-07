@@ -109,7 +109,7 @@ class DuckDBSecretConfig(FrozenBaseStruct, frozen=True, gc=True):
             return float(self.refresh_interval_seconds)
         return 1800.0
 
-    def to_create_secret_sql(self, dynamic_values: Mapping[str, Any] | None = None) -> str:
+    def to_create_secret_sql(self, dynamic_values: object = None) -> str:
         """Render a DuckDB `CREATE [OR REPLACE] {PERSISTENT|TEMPORARY} SECRET` DDL statement."""
         secret_name = self._validate_identifier(self.name, "secret.name")
         secret_type = self._validate_identifier(self.secret_type, "secret.secret_type")

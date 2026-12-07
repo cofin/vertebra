@@ -63,7 +63,8 @@ def test_worker_sigterm_enters_lame_duck_and_validates_shm_policy() -> None:
         zpages=zpages,
         stop_event=stop_event,
     )
-    assert not lame_duck.is_lame_duck
+    lame_duck_before = lame_duck.is_lame_duck
+    assert not lame_duck_before
     code_before, _ = zpages.handle_zpage("/healthz")
     assert code_before == 200
 

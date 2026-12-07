@@ -100,7 +100,7 @@ class _PostgresADKArtifactSQLMixin:
             user_id,
             session_id or "",
             filename,
-            int(reference.version) if reference.version is not None else 0,
+            int(reference.version),
             reference.content_type,
             reference.uri,
             meta_raw,

@@ -357,7 +357,7 @@ def _empty_schema_ipc(pa: Any, inferred_schema: Any) -> bytes:
     )
 
 
-def _validate_limits(max_rows: int, max_bytes: int) -> None:
+def _validate_limits(max_rows: object, max_bytes: object) -> None:
     """Validate positive integer row and byte bounds before touching Arrow streams."""
     if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
         msg = f"max_rows must be an integer >= 1, got {max_rows!r}"

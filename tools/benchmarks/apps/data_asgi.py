@@ -111,7 +111,6 @@ def create_asgi_data_app(
                 elif msg_type == "lifespan.shutdown":
                     await send({"type": "lifespan.shutdown.complete"})
                     return
-            return
 
         if scope_type != "http":
             return

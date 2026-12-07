@@ -439,7 +439,8 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
             assert isinstance(d1, SQLSpecOracleSyncDriver)
             d1._open_streams.append(stream)
             d1.begin()
-            assert conn.in_transaction is True
+            in_tx_before = conn.in_transaction
+            assert in_tx_before is True
             if raise_on_exit:
                 raise RuntimeError("oracle session error")
 
@@ -481,7 +482,8 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
             assert isinstance(a1, SQLSpecOracleAsyncDriver)
             a1._open_streams.append(async_stream)
             await a1.begin()
-            assert async_conn.in_transaction is True
+            async_in_tx_before = async_conn.in_transaction
+            assert async_in_tx_before is True
             if raise_on_exit:
                 raise RuntimeError("async oracle session error")
 
@@ -610,7 +612,8 @@ async def test_oracle_26ai_sessionless_transaction_priority_and_unsupported_erro
 
         with driver.sessionless_transaction("tx-order-1", timeout=30) as txid:
             assert txid == b"tx-order-1"
-            assert driver.sessionless_transaction_id == b"tx-order-1"
+            active_txid = driver.sessionless_transaction_id
+            assert active_txid == b"tx-order-1"
             driver.execute("INSERT INTO orders VALUES (:id)", id=1)
         assert driver.sessionless_transaction_id is None
         assert [op for op, _ in conn.sessionless_calls] == ["begin", "suspend"]
@@ -651,7 +654,8 @@ async def test_oracle_26ai_sessionless_transaction_priority_and_unsupported_erro
 
     async with async_driver.sessionless_transaction("async-tx-1", timeout=30) as txid:
         assert txid == b"async-tx-1"
-        assert async_driver.sessionless_transaction_id == b"async-tx-1"
+        active_async_txid = async_driver.sessionless_transaction_id
+        assert active_async_txid == b"async-tx-1"
         await async_driver.execute("INSERT INTO orders VALUES (:id)", id=2)
     assert async_driver.sessionless_transaction_id is None
     assert [op for op, _ in async_conn.sessionless_calls] == ["begin", "suspend"]

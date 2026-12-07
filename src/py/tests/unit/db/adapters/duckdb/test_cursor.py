@@ -248,19 +248,25 @@ def test_duckdb_native_cursor_lazy_begin_opens_and_reopens_transactions() -> Non
     with SyncDuckDBClient(":memory:") as client:
         client.execute("CREATE TABLE nc_lazy (id INTEGER)")
         cursor = client.cursor(lazy_begin=True)
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         cursor.execute("INSERT INTO nc_lazy VALUES (1)")
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         client.rollback()
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         assert client.cursor().execute("SELECT count(*) FROM nc_lazy").fetchall() == [(0,)]
 
         cursor.execute("INSERT INTO nc_lazy VALUES (2)")
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         client.commit()
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         cursor.execute("INSERT INTO nc_lazy VALUES (3)")
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         client.rollback()
         assert client.cursor().execute("SELECT id FROM nc_lazy").fetchall() == [(2,)]
 
@@ -611,19 +617,25 @@ async def test_duckdb_async_native_cursor_lazy_begin_opens_and_reopens_transacti
     async with AsyncDuckDBClient(":memory:") as client:
         await client.execute("CREATE TABLE anc_lazy (id INTEGER)")
         cursor = client.cursor(lazy_begin=True)
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         await cursor.execute("INSERT INTO anc_lazy VALUES (1)")
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         await client.rollback()
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         assert await (await client.cursor().execute("SELECT count(*) FROM anc_lazy")).fetchall() == [(0,)]
 
         await cursor.execute("INSERT INTO anc_lazy VALUES (2)")
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         await client.commit()
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         await cursor.execute("INSERT INTO anc_lazy VALUES (3)")
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         await client.rollback()
         assert await (await client.cursor().execute("SELECT id FROM anc_lazy")).fetchall() == [(2,)]
 

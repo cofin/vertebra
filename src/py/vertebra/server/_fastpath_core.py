@@ -142,13 +142,7 @@ def serialize_buffered_response(
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
     """Serialize an exact-type buffered response or native ``Response`` without loading host frameworks."""
     if isinstance(response, NativeResponse):
-        native_headers: list[tuple[bytes, bytes]] = [
-            (
-                k.encode("latin-1") if isinstance(k, str) else bytes(k),
-                v.encode("latin-1") if isinstance(v, str) else bytes(v),
-            )
-            for k, v in response.headers
-        ]
+        native_headers: list[tuple[bytes, bytes]] = list(response.headers)
         return int(response.status), native_headers, bytes(response.body)
     allowed_types = buffered_types if buffered_types is not None else _loaded_buffered_response_types()
     if type(response) not in allowed_types:

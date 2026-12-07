@@ -140,7 +140,7 @@ class _MockStatementCache:
         self.hits: int = 0
         self.misses: int = 0
 
-    def lookup(self, dialect_tag: int, raw_sql: bytes) -> _MockStatementEntry | None:
+    def lookup(self, dialect_tag: int, raw_sql: object) -> _MockStatementEntry | None:
         if not isinstance(raw_sql, bytes):
             msg = "raw_sql must be bytes"
             raise TypeError(msg)
@@ -154,7 +154,7 @@ class _MockStatementCache:
     def insert(
         self,
         dialect_tag: int,
-        raw_sql: bytes,
+        raw_sql: object,
         param_count: int,
         compiled_sql: bytes,
         param_plan: bytes,

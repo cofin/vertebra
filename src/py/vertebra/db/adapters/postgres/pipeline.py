@@ -189,14 +189,11 @@ class _PostgresPipelineBase[ClientT, ReleaseT]:
         return sql, tuple(parameters)
 
     @staticmethod
-    def _build_queued_operation(
-        prepare: PreparePostgresQuery,
-        kind: Literal["execute", "select"],
-        sql: str,
-        parameters: PostgresPipelineParameters,
-    ) -> PostgresPipelineOperation:
-        """Compile and deep-snapshot one queued pipeline operation at enqueue time."""
-        prepared_sql, prepared_params = prepare(sql, parameters)
+    def _validate_prepared_query(
+        prepared_sql: object,
+        prepared_params: object,
+    ) -> tuple[str, Sequence[object]]:
+        """Validate that a prepare callback returned ``(str, non-string Sequence)``."""
         if not isinstance(prepared_sql, str):
             msg = "prepare callback must return (str, tuple[...])"
             raise InterfaceError(msg)
@@ -206,6 +203,18 @@ class _PostgresPipelineBase[ClientT, ReleaseT]:
         ):
             msg = "prepare callback parameters must be a non-string Sequence"
             raise InterfaceError(msg)
+        return prepared_sql, prepared_params
+
+    @staticmethod
+    def _build_queued_operation(
+        prepare: PreparePostgresQuery,
+        kind: Literal["execute", "select"],
+        sql: str,
+        parameters: PostgresPipelineParameters,
+    ) -> PostgresPipelineOperation:
+        """Compile and deep-snapshot one queued pipeline operation at enqueue time."""
+        raw_sql, raw_params = prepare(sql, parameters)
+        prepared_sql, prepared_params = _PostgresPipelineBase._validate_prepared_query(raw_sql, raw_params)
         snap_params = tuple(_snapshot_outer_parameter(p) for p in prepared_params)
         return PostgresPipelineOperation(sql=prepared_sql, parameters=snap_params, kind=kind)
 

@@ -350,11 +350,14 @@ class SyncBrokerPool(Pool):
             max_overflow=max_overflow if isinstance(max_overflow, int) and not isinstance(max_overflow, bool) else None,
         )
 
+    def _is_partition_registered(self) -> bool:
+        return self._partition_registered
+
     def _ensure_partition_registered(self, target: PoolBrokerTransport) -> None:
-        if self._partition_registered:
+        if self._is_partition_registered():
             return
         with self._register_lock:
-            if self._partition_registered:
+            if self._is_partition_registered():
                 return
             self._register_partition(target)
             self._partition_registered = True
@@ -662,7 +665,11 @@ def _resolve_pool_broker_target(broker: object) -> PoolBrokerTransport:
         return broker.transport
     if isinstance(broker, (SyncSHMBrokerTransport, AsyncSHMBrokerTransport)):
         return broker
-    if isinstance(broker, SyncBrokerLeaseSource) and callable(broker.acquire) and callable(broker.quarantine):
+    if (
+        callable(getattr(broker, "acquire", None))
+        and callable(getattr(broker, "quarantine", None))
+        and isinstance(broker, SyncBrokerLeaseSource)
+    ):
         return cast("PoolBrokerTransport", broker)
     msg = (
         f"Unsupported broker type {type(broker).__name__!r}: expected "
@@ -672,7 +679,7 @@ def _resolve_pool_broker_target(broker: object) -> PoolBrokerTransport:
     raise TypeError(msg)
 
 
-def _validate_pool_bounds(pool_size: int | None, max_overflow: int | None) -> tuple[int, int]:
+def _validate_pool_bounds(pool_size: object, max_overflow: object) -> tuple[int, int]:
     resolved_size = _DEFAULT_POOL_SIZE if pool_size is None else pool_size
     resolved_overflow = _DEFAULT_MAX_OVERFLOW if max_overflow is None else max_overflow
     if isinstance(resolved_size, bool) or not isinstance(resolved_size, int) or resolved_size < 0:

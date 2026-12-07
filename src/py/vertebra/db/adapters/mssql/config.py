@@ -350,7 +350,7 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
             raise ImproperConfigurationError(msg)
 
     @staticmethod
-    def _validate_pem_bytes(pem: bytes | None, field_name: str) -> None:
+    def _validate_pem_bytes(pem: object, field_name: str) -> None:
         """Validate that optional PEM bytes contain PEM header and footer markers."""
         if pem is None:
             return

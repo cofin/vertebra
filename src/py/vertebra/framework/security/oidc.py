@@ -51,14 +51,16 @@ class OidcInvokerGuard:
         """Initialize the OIDC invoker guard with validated audiences, allowed emails, and issuers."""
         self._audiences = validate_strict_audiences(audience, label="OidcInvokerGuard.audience")
         normalized_emails = frozenset(emails)
-        if not normalized_emails or any(
-            not isinstance(item, str) or not item or contains_control_or_whitespace(item) for item in normalized_emails
+        raw_emails: frozenset[object] = normalized_emails
+        if not raw_emails or any(
+            not isinstance(item, str) or not item or contains_control_or_whitespace(item) for item in raw_emails
         ):
             msg = "OidcInvokerGuard.emails must be a non-empty set of valid email strings"
             raise ValueError(msg)
         normalized_issuers = tuple(dict.fromkeys(issuers))
-        if not normalized_issuers or any(
-            not isinstance(item, str) or not item or contains_control_or_whitespace(item) for item in normalized_issuers
+        raw_issuers: tuple[object, ...] = normalized_issuers
+        if not raw_issuers or any(
+            not isinstance(item, str) or not item or contains_control_or_whitespace(item) for item in raw_issuers
         ):
             msg = "OidcInvokerGuard.issuers must contain at least one non-empty issuer string"
             raise ValueError(msg)

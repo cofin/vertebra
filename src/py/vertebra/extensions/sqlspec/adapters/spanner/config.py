@@ -679,10 +679,11 @@ class SpannerSyncConfig(
 
     def _resolve_core_driver(self) -> Any:
         """Return the active synchronous native Spanner driver, instantiating one lazily when needed."""
-        if self.connection_instance is not None:
-            if isinstance(self.connection_instance, SpannerConnectionShim):
-                return self.connection_instance.driver
-            return self.connection_instance
+        conn: object = self.connection_instance
+        if conn is not None:
+            if isinstance(conn, SpannerConnectionShim):
+                return conn.driver
+            return conn
         if self._cached_core is None:
             self._cached_core = SyncSpannerDriver(self.resolve_spanner_config())
         return self._cached_core
@@ -806,10 +807,11 @@ class SpannerAsyncConfig(
 
     def _resolve_sync_core_driver(self) -> Any:
         """Return a synchronous native Spanner driver for SQLSpec tooling requiring sync DB-API access."""
-        if isinstance(self.connection_instance, SyncSpannerDriver):
-            return self.connection_instance
-        if isinstance(self.connection_instance, SpannerConnectionShim):
-            return self.connection_instance.driver
+        conn: object = self.connection_instance
+        if isinstance(conn, SyncSpannerDriver):
+            return conn
+        if isinstance(conn, SpannerConnectionShim):
+            return conn.driver
         if self._cached_sync_core is None:
             self._cached_sync_core = SyncSpannerDriver(self.resolve_spanner_config())
         return self._cached_sync_core

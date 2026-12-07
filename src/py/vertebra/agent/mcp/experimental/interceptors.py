@@ -64,7 +64,7 @@ class InterceptorsBinding:
         submit_observation: Callable[[Observation], None] | None = None,
         timeout_ms: int = 5000,
     ) -> None:
-        if not interceptors or not callable(authorize) or timeout_ms <= 0:
+        if not interceptors or timeout_ms <= 0:
             msg = "Interceptors requires provider declarations, authorization, and a positive timeout"
             raise ValueError(msg)
         self._interceptors: dict[str, Interceptor] = {}
@@ -210,7 +210,7 @@ class InterceptorsBinding:
         target = envelope["payload"]["name"]
         try:
             with anyio.fail_after(timeout_ms / 1000):
-                result = await maybe_await(item.invoke(envelope, context))
+                result: object = await maybe_await(item.invoke(envelope, context))
         except TimeoutError as exc:
             raise JSONRPCException(JSONRPCError(code=-32000, message="Interceptor timed out")) from exc
         except Exception as exc:

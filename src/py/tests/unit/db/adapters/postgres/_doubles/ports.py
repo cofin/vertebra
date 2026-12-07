@@ -1384,12 +1384,10 @@ class FakeAsyncPostgresReplication:
     async def next(self) -> PostgresReplicationRecord | None:
         if self.closed:
             return None
-        while not self.closed:
-            with self._cluster._lock:
-                if self._cluster.replication_records:
-                    return self._cluster.replication_records.popleft()
-            await asyncio.sleep(0)
-            return None
+        with self._cluster._lock:
+            if self._cluster.replication_records:
+                return self._cluster.replication_records.popleft()
+        await asyncio.sleep(0)
         return None
 
     def __aiter__(self) -> FakeAsyncPostgresReplication:

@@ -556,10 +556,11 @@ async def test_embedding_broker_sidecar_shm_cleanup_and_crash_recovery(monkeypat
         assert _current_pid_shm_entries() == []
 
         state = healthy._state_for_loop()
-        assert state.subprocess is not None
-        first_pid = state.subprocess.pid
-        state.subprocess.kill()
-        await state.subprocess.wait()
+        initial_proc = state.subprocess
+        assert initial_proc is not None
+        first_pid = initial_proc.pid
+        initial_proc.kill()
+        await initial_proc.wait()
         recovered = await healthy.submit_batch_in_subprocess(["recovered-item"])
         assert recovered.count == 1
         assert state.subprocess is not None and state.subprocess.pid != first_pid

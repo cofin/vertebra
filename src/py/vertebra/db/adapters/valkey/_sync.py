@@ -98,7 +98,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
     def eval_script(
         self,
         script: str,
-        keys: Sequence[str] = (),
+        keys: Sequence[str | bytes] = (),
         args: Sequence[bytes | str | int | float] = (),
     ) -> Any:
         """Execute a Lua script via EVALSHA with automatic EVAL fallback."""

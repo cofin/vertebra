@@ -152,7 +152,7 @@ class FakeRedisStreamClient:
             )
             zset, promoted = self._zsets[scheduled_key], 0
             for raw_json, _ in [(m, s) for m, s in sorted(zset.items(), key=lambda p: p[1]) if s <= now_ts][:limit]:
-                decoded = decode_json(raw_json.encode("utf-8") if isinstance(raw_json, str) else raw_json)
+                decoded = decode_json(raw_json.encode("utf-8"))
                 if isinstance(decoded, dict):
                     lane, task_name = decoded.get("lane"), str(decoded.get("task_name") or "")
                 elif isinstance(decoded, list) and len(decoded) >= 3:

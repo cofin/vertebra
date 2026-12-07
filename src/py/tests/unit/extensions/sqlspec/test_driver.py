@@ -178,7 +178,8 @@ def test_base_drivers_inherit_template_dispatch_and_with_cursor_cache_contract()
     assert isinstance(sync_adapter, SyncDriverAdapterBase)
     with sync_adapter.with_cursor(sync_native) as cursor:
         assert isinstance(cursor, RecordingSyncCursor)
-        assert cursor.closed is False
+        closed_in_ctx = cursor.closed
+        assert closed_in_ctx is False
     assert cursor.closed is True
 
     empty_res = sync_adapter.execute("SELECT id, name FROM users WHERE id = ?", 99)
@@ -195,7 +196,8 @@ async def test_base_async_driver_preserves_zero_row_columns_and_cursor_contract(
     assert isinstance(async_adapter, AsyncDriverAdapterBase)
     async with async_adapter.with_cursor(async_native) as cursor:
         assert isinstance(cursor, RecordingAsyncCursor)
-        assert cursor.closed is False
+        closed_in_ctx = cursor.closed
+        assert closed_in_ctx is False
     assert cursor.closed is True
 
     empty_res = await async_adapter.execute("SELECT alpha, beta FROM items WHERE 1 = 0")
@@ -271,7 +273,8 @@ async def test_shared_pool_refcounted_close_defers_until_final_release(tmp_path:
     adapter_one = SampleSyncAdapter(sync_native, shared_pool=True)
     adapter_two = SampleSyncAdapter(sync_native, shared_pool=True)
     adapter_one.close()
-    assert sync_native.closed is False
+    closed_after_first = sync_native.closed
+    assert closed_after_first is False
     assert SyncAdapterConfig._shared_native_refcount(sync_native) == 1
 
     adapter_two.close()
@@ -300,7 +303,8 @@ async def test_shared_pool_refcounted_close_defers_until_final_release(tmp_path:
         assert AsyncAdapterConfig._shared_native_refcount(a1) == 2
 
         await AsyncAdapterConfig._release_shared_native_driver_async(a1)
-        assert a1._closed is False
+        a1_closed_before = a1._closed
+        assert a1_closed_before is False
         assert AsyncAdapterConfig._shared_native_refcount(a1) == 1
 
         await AsyncAdapterConfig._release_shared_native_driver_async(a2)

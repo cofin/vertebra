@@ -186,7 +186,7 @@ def encode_typed_spanner_value(value: Any) -> Any:
     """Convert SQLSpec ``TypedParameter`` or native Python values into Rust Spanner JSON descriptors."""
     if isinstance(value, TypedParameter):
         inner = value.value
-        semantic = str(value.semantic_name or value.original_type or "").strip().upper()
+        semantic = str(value.semantic_name or value.original_type).strip().upper()
         if not semantic:
             return encode_typed_spanner_value(inner)
         if semantic.startswith("ARRAY<") and semantic.endswith(">"):
@@ -674,7 +674,7 @@ def resolve_spanner_config(
     return _apply_spanner_overrides(config, dsn, dialect, overrides)
 
 
-def resolve_storage_backend(backend: ObjectStoreBackend | str | None) -> ObjectStoreBackend | None:
+def resolve_storage_backend(backend: object) -> ObjectStoreBackend | None:
     """Resolve a storage backend instance or URI string into an ``ObjectStoreBackend``."""
     if backend is None:
         return None

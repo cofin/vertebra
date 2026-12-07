@@ -45,8 +45,6 @@ from vertebra._vertebra import (
     DatabaseError,
     GoogleCloudAuthError,
     GoogleCloudError,
-    InterfaceError,
-    InternalError,
     NotSupportedError,
     PoolExhaustedError,
     ProgrammingError,
@@ -299,9 +297,6 @@ def map_native_database_exception(exc: BaseException) -> Exception | None:
     ):
         return SQLParsingError(message)
 
-    if isinstance(exc, (InterfaceError, InternalError, DatabaseError, GoogleCloudError)):
-        return OperationalError(message)
-
     return OperationalError(message)
 
 
@@ -413,8 +408,7 @@ def oracle_json_dumps(value: Any, *, serializer: Any = None) -> str:
     if serializer is not None:
         encoded = serializer(value)
         return encoded.decode("utf-8") if isinstance(encoded, (bytes, bytearray)) else str(encoded)
-    encoded = encode_json(value)
-    return encoded.decode("utf-8") if isinstance(encoded, (bytes, bytearray)) else str(encoded)
+    return encode_json(value)
 
 
 def oracle_json_loads(value: Any, *, deserializer: Any = None) -> Any:
@@ -540,7 +534,8 @@ class OracleSessionContextConfig:
         if isinstance(resolved_contexts, Mapping):
             for ns, attrs in resolved_contexts.items():
                 oracle_identifier(ns, "context namespace")
-                if not isinstance(attrs, Mapping):
+                raw_attrs: object = attrs
+                if not isinstance(raw_attrs, Mapping):
                     msg = f"Oracle context attributes for namespace {ns!r} must be a mapping"
                     raise ImproperConfigurationError(msg)
                 for attr_name in attrs:
@@ -633,11 +628,11 @@ class OracleSessionContextConfig:
 
 
 def validate_sessionless_transaction_args(
-    transaction_id: str | bytes | None,
+    transaction_id: object,
     *,
-    timeout: int,
+    timeout: object,
     is_resume: bool = False,
-    defer_round_trip: bool = True,
+    defer_round_trip: object = True,
 ) -> bytes | None:
     """Validate optional global transaction ID and timeout for Oracle 26ai sessionless transactions."""
     if (
@@ -662,8 +657,8 @@ def validate_sessionless_transaction_args(
 
 def validate_sessionless_execution_options(
     *,
-    suspend_on_success: bool = False,
-    batch_size: int | None = None,
+    suspend_on_success: object = False,
+    batch_size: object = None,
 ) -> None:
     """Validate sessionless suspension and batch-size options prior to SQL execution."""
     if (
@@ -924,7 +919,7 @@ def _unwrap_typed_parameter(value: TypedParameter) -> Any:
 
 def _extract_ora_code(exc: BaseException) -> int | None:
     """Extract numeric Oracle `ORA-XXXXX` code from exception attributes or text."""
-    for candidate in (exc, *(exc.args if isinstance(exc.args, tuple) else ())):
+    for candidate in (exc, *exc.args):
         code = getattr(candidate, "code", None)
         if isinstance(code, int):
             return code

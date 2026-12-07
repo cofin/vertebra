@@ -214,7 +214,8 @@ async def test_fastapi_plugin_compiled_dependant_and_zero_copy_fastpath() -> Non
 
     assert app.router.default_response_class is MsgspecJSONResponse
     assert plugin.offload_plan is not None
-    assert plugin.offload_plan.openapi is None
+    initial_openapi = plugin.offload_plan.openapi
+    assert initial_openapi is None
     plugin.ensure_finalized(app)
     assert plugin.offload_plan is not None
     assert plugin.offload_plan.openapi is not None
@@ -741,7 +742,8 @@ def test_alchemy_config_preserves_explicit_pool_settings_with_broker(is_async: b
             )
         )
         assert cfg.engine_config.pool_pre_ping is False
-        assert cfg.engine_config.pool_recycle is None
+        pool_recycle: object = cfg.engine_config.pool_recycle
+        assert pool_recycle is None
         assert cfg.engine_config.poolclass is NullPool
     finally:
         if isinstance(broker, AsyncSHMBrokerTransport):

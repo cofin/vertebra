@@ -489,8 +489,8 @@ def _serialize_body_validation_error(exc: Exception) -> tuple[int, list[tuple[by
         except TypeError:
             raw_errors = errors_fn()
         return _build_422_response(_sanitize_pydantic_errors(raw_errors))
-    if isinstance(exc, (msgspec.ValidationError, msgspec.DecodeError)):
-        err_type = "json_invalid" if isinstance(exc, msgspec.DecodeError) else "value_error"
+    if isinstance(exc, msgspec.DecodeError):
+        err_type = "value_error" if isinstance(exc, msgspec.ValidationError) else "json_invalid"
         return _build_422_response([{"type": err_type, "loc": ["body"], "msg": str(exc)}])
     if isinstance(exc, ValueError):
         return _build_422_response([{"type": "value_error", "loc": ["body"], "msg": str(exc)}])

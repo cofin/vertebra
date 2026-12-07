@@ -502,8 +502,9 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
 
     def __post_init__(self) -> None:
         """Validate provider configuration and precompute resolved key, kind, and callable flags."""
-        if not isinstance(self.scope, str) or not self.scope:
-            msg = f"Provider scope must be a non-empty string, got {self.scope!r}"
+        scope: object = self.scope
+        if not isinstance(scope, str) or not scope:
+            msg = f"Provider scope must be a non-empty string, got {scope!r}"
             raise DIRegistrationError(msg)
 
         normalized_kind = Dependency._validate_key_and_kind(self.key, self.kind, subject="Provider")
@@ -529,7 +530,7 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
             msgspec.structs.force_setattr(self, "is_async_generator", False)
             return
 
-        dep = self.fn
+        dep: object = self.fn
         if not callable(dep):
             msg = f"Provider fn must be callable, got {dep!r}"
             raise DIRegistrationError(msg)
@@ -682,9 +683,10 @@ def provide(
     signature: inspect.Signature | None = None,
 ) -> Callable[[Callable[..., Any]], Provider]:
     """Return a decorator wrapping a callable or class in a ``Provider`` descriptor."""
-    if not isinstance(scope, str) or not scope:
+    scope_val: object = scope
+    if not isinstance(scope_val, str) or not scope_val:
         msg = (
-            f"provide() expects a non-empty scope string as its first argument, got {scope!r}; "
+            f"provide() expects a non-empty scope string as its first argument, got {scope_val!r}; "
             "use @provide() with parentheses or Provider(fn, ...)"
         )
         raise DIRegistrationError(msg)

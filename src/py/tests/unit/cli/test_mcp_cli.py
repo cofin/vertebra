@@ -668,8 +668,6 @@ def test_vtb_mcp_bridge_audience_and_mutual_exclusion(monkeypatch: pytest.Monkey
 
 def test_oidc_token_source_real_cache_audience_validation() -> None:
     """Verify OidcTokenSource rejects invalid empty/whitespace audiences using AsyncGcpIdTokenCache."""
-    cache = AsyncGcpIdTokenCache({"access_token": "ignored"}, allow_ambient_adc=False) if False else None
-    _ = (json, cache)
     with pytest.raises(ValueError):
         OidcTokenSource("   ", cache=AsyncGcpIdTokenCache(allow_ambient_adc=False))
 

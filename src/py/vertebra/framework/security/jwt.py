@@ -78,10 +78,11 @@ class JWTAuthGuard:
         ``issuer`` and ``audience`` set the expected values for this call and
         default to the ones the guard was constructed with.
         """
-        if not isinstance(token, str) or not token.strip():
+        raw_token: object = token
+        if not isinstance(raw_token, str) or not raw_token.strip():
             msg = "JWT token must be a non-empty string"
             raise ValueError(msg)
-        payload_json = self._guard.validate(token.strip())
+        payload_json = self._guard.validate(raw_token.strip())
         try:
             claims = decode_json(payload_json)
         except msgspec.DecodeError as exc:
@@ -289,10 +290,11 @@ class JWKSVerifier:
         return (now - self._last_refresh_attempt) >= self._config.min_refresh_interval_seconds
 
     def _prepare_token_lookup(self, token: str) -> tuple[str, str | None, Any]:
-        if not isinstance(token, str) or not token.strip():
+        raw_token: object = token
+        if not isinstance(raw_token, str) or not raw_token.strip():
             msg = "JWT token must be a non-empty string"
             raise ValueError(msg)
-        alg, kid = self._parse_unverified_header(token)
+        alg, kid = self._parse_unverified_header(raw_token)
         now = self._clock()
         signing_key = self._lookup_key(kid) if self._is_cache_valid(now) else None
         return alg, kid, signing_key

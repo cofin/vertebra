@@ -614,7 +614,8 @@ async def test_postgres_autocommit_isolation_and_bind_casts(asynchronous: bool) 
                 raw_conn = proxied.dbapi_connection
                 assert raw_conn is not None
                 assert async_engine.dialect.detect_autocommit_setting(raw_conn) is True
-                assert async_raw.autocommit is True
+                async_autocommit_before = async_raw.autocommit
+                assert async_autocommit_before is True
                 assert not any("SET SESSION CHARACTERISTICS" in q for q in async_driver.queries)
                 await async_conn.run_sync(_set_read_committed)
                 assert async_raw.autocommit is False
@@ -638,7 +639,8 @@ async def test_postgres_autocommit_isolation_and_bind_casts(asynchronous: bool) 
             raw_conn = sync_conn.connection.dbapi_connection
             assert raw_conn is not None
             assert sync_engine.dialect.detect_autocommit_setting(raw_conn) is True
-            assert sync_raw.autocommit is True
+            sync_autocommit_before = sync_raw.autocommit
+            assert sync_autocommit_before is True
             assert not any("SET SESSION CHARACTERISTICS" in q for q in sync_driver.queries)
             sync_engine.dialect.set_isolation_level(raw_conn, "READ COMMITTED")
             assert sync_raw.autocommit is False

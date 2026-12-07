@@ -16,7 +16,7 @@ import struct
 import threading
 import weakref
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Generator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any, Final, NamedTuple, NoReturn
 
 from vertebra._vertebra import (
@@ -384,11 +384,9 @@ class HubStreamBroker(SseStreamBroker):
         """Hub streams have no worker-side queue."""
         self._pull_unsupported()
 
-    @contextlib.contextmanager
-    def replay_subscription(self, session_id: str, last_event_id: str = "") -> Generator[NoReturn]:
+    def replay_subscription(self, session_id: str, last_event_id: str = "") -> NoReturn:
         """Hub streams have no worker-side queue."""
         self._pull_unsupported()
-        yield  # pragma: no cover
 
     def replay_after(self, session_id: str, last_event_id: str) -> NoReturn:
         """Hub replay runs in the ingress."""

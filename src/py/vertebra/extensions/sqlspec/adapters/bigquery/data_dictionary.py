@@ -58,7 +58,7 @@ class BigQueryMetadataScope(_UpstreamBigQueryMetadataScope):
         )
 
     @staticmethod
-    def _validate_scope_part(value: str | None, *, name: str, pattern: re.Pattern[str]) -> str | None:
+    def _validate_scope_part(value: object, *, name: str, pattern: re.Pattern[str]) -> str | None:
         if value is None:
             return None
         if not isinstance(value, str):

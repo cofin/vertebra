@@ -57,14 +57,15 @@ def test_sync_dbapi_connection_driver_ownership_and_broker_isolation() -> None:
     """Shared registry drivers survive connection close while dedicated and custom-broker drivers close."""
     url = "postgresql+vtb://localhost:5432/ownership_sync_db"
     shared_conn = SyncDBAPIConnection(url, share_pool=True)
-    shared_driver = shared_conn.driver
+    shared_driver: object = shared_conn.driver
     assert isinstance(shared_driver, SyncPostgreSQLDriver)
+    assert shared_conn.config is not None
     assert shared_driver is DatabaseRegistry.default().get_shared_sync_driver(shared_conn.config)
     shared_conn.close()
     assert shared_driver._closed is False
 
     owned_conn = SyncDBAPIConnection(url, share_pool=False)
-    owned_driver = owned_conn.driver
+    owned_driver: object = owned_conn.driver
     assert isinstance(owned_driver, SyncPostgreSQLDriver)
     assert owned_driver is not shared_driver
     owned_conn.close()
@@ -73,7 +74,7 @@ def test_sync_dbapi_connection_driver_ownership_and_broker_isolation() -> None:
 
     custom_broker = LeaseBroker(pool_size=4, max_overflow=2)
     broker_conn = SyncDBAPIConnection(url, broker=custom_broker, share_pool=True)
-    broker_driver = broker_conn.driver
+    broker_driver: object = broker_conn.driver
     assert isinstance(broker_driver, SyncPostgreSQLDriver)
     assert broker_driver is not shared_driver
     assert broker_driver.config.broker is custom_broker
@@ -89,14 +90,15 @@ async def test_async_dbapi_connection_driver_ownership_broker_isolation_and_clos
     """Async DBAPI connections keep shared drivers open, isolate custom brokers, and settle active transactions."""
     url = "postgresql+vtb_async://localhost:5432/ownership_async_db"
     shared_conn = AsyncDBAPIConnection(url, share_pool=True)
-    shared_driver = shared_conn.driver
+    shared_driver: object = shared_conn.driver
     assert isinstance(shared_driver, AsyncPostgreSQLDriver)
+    assert shared_conn.config is not None
     assert shared_driver is DatabaseRegistry.default().get_shared_driver(shared_conn.config)
     await shared_conn.close()
     assert shared_driver._closed is False
 
     owned_conn = AsyncDBAPIConnection(url, share_pool=False)
-    owned_driver = owned_conn.driver
+    owned_driver: object = owned_conn.driver
     assert isinstance(owned_driver, AsyncPostgreSQLDriver)
     assert owned_driver is not shared_driver
     await owned_conn.close()
@@ -105,7 +107,7 @@ async def test_async_dbapi_connection_driver_ownership_broker_isolation_and_clos
 
     custom_broker = LeaseBroker(pool_size=4, max_overflow=2)
     broker_conn = AsyncDBAPIConnection(url, broker=custom_broker, share_pool=True)
-    broker_driver = broker_conn.driver
+    broker_driver: object = broker_conn.driver
     assert isinstance(broker_driver, AsyncPostgreSQLDriver)
     assert broker_driver is not shared_driver
     assert broker_driver.config.broker is custom_broker
@@ -115,13 +117,15 @@ async def test_async_dbapi_connection_driver_ownership_broker_isolation_and_clos
 
     sqlite_url = f"sqlite+vtb_async:///{tmp_path / 'close_tx.db'}"
     setup_conn = AsyncDBAPIConnection(sqlite_url, share_pool=True)
-    sqlite_drv = setup_conn.driver
+    sqlite_drv: object = setup_conn.driver
+    assert isinstance(sqlite_drv, AsyncSQLiteDriver)
     await setup_conn.cursor().execute("CREATE TABLE close_tx_items (id INTEGER)")
     await setup_conn.commit()
     await setup_conn.close()
 
     tx_conn = AsyncDBAPIConnection(sqlite_url, share_pool=True)
-    assert tx_conn.driver is sqlite_drv
+    tx_driver: object = tx_conn.driver
+    assert tx_driver is sqlite_drv
     await tx_conn.cursor().execute("INSERT INTO close_tx_items VALUES (?)", (1,))
     await tx_conn.close()
     assert sqlite_drv._sync._closed is False
@@ -490,13 +494,17 @@ def test_broker_pool_shared_contention_dispose_creator_failure_bind_class_and_no
         idle_conn = dispose_pool.connect()
         idle_dbapi = idle_conn.dbapi_connection
         idle_conn.close()
-        assert idle_dbapi is not None and idle_dbapi.closed is False
+        assert idle_dbapi is not None
+        idle_closed_before = idle_dbapi.closed
+        assert idle_closed_before is False
         dispose_pool.dispose()
         assert idle_dbapi.closed is True
         assert dispose_t.quarantined_count() == 0
         assert dispose_t.metrics().active_leases == 1
         active_dbapi = active_conn.dbapi_connection
-        assert active_dbapi is not None and active_dbapi.closed is False
+        assert active_dbapi is not None
+        active_closed_before = active_dbapi.closed
+        assert active_closed_before is False
         active_conn.close()
         assert active_dbapi.closed is True
         assert dispose_t.metrics().active_leases == 0
@@ -619,12 +627,16 @@ async def test_async_broker_pool_shared_contention_dispose_and_real_rollback_fai
         conn_b = await greenlet_spawn(fake_pool.connect)
         b_dbapi = conn_b.dbapi_connection
         await greenlet_spawn(conn_b.close)
-        assert b_dbapi is not None and b_dbapi.closed is False
+        assert b_dbapi is not None
+        b_closed_before = b_dbapi.closed
+        assert b_closed_before is False
         await greenlet_spawn(fake_pool.dispose)
         assert b_dbapi.closed is True
         assert fake_broker.quarantined == []
         a_dbapi = conn_a.dbapi_connection
-        assert a_dbapi is not None and a_dbapi.closed is False
+        assert a_dbapi is not None
+        a_closed_before = a_dbapi.closed
+        assert a_closed_before is False
         await greenlet_spawn(conn_a.close)
         assert a_dbapi.closed is True
     finally:
@@ -667,6 +679,7 @@ async def test_async_broker_pool_shared_contention_dispose_and_real_rollback_fai
         try:
             bad_conn = await greenlet_spawn(rollback_pool.connect)
             lease = bad_conn.info["vtb_broker_lease"]
+            assert bad_conn.driver_connection is not None
             bad_driver_conn = bad_conn.driver_connection._connection
             await greenlet_spawn(bad_conn.close)
             assert bad_driver_conn is not None and bad_driver_conn.closed is True
@@ -676,6 +689,7 @@ async def test_async_broker_pool_shared_contention_dispose_and_real_rollback_fai
             should_fail = False
             await rollback_t.dispose_quarantined(lease.slot_index, lease.generation)
             ok_conn = await greenlet_spawn(rollback_pool.connect)
+            assert ok_conn.driver_connection is not None
             assert ok_conn.driver_connection._connection is not bad_driver_conn
             await greenlet_spawn(ok_conn.close)
         finally:
@@ -878,7 +892,8 @@ def test_broker_pool_single_reset_on_return_and_quarantine(tmp_path: Path) -> No
         c1 = pool.connect()
         c1.close()
         assert rollback_calls == 1
-        assert created[0].closed is False
+        first_closed_before = created[0].closed
+        assert first_closed_before is False
 
         c2 = pool.connect()
         lease = c2.info["vtb_broker_lease"]
@@ -912,11 +927,13 @@ def test_broker_pool_dispose_keeps_checked_out_and_closes_idle(tmp_path: Path) -
         assert raw_a is not None and raw_b is not None
 
         conn_b.close()
-        assert raw_b.closed is False
+        raw_b_closed_before = raw_b.closed
+        assert raw_b_closed_before is False
 
         pool.dispose()
         assert raw_b.closed is True
-        assert raw_a.closed is False
+        raw_a_closed_before = raw_a.closed
+        assert raw_a_closed_before is False
         assert transport.metrics().active_leases == 1
 
         cur_a = conn_a.cursor()

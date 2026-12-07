@@ -1487,7 +1487,8 @@ async def test_async_writer_flush_and_aclose_return_put_result() -> None:
     await wf.write(b"abcdef")
     await wf.flush()
     assert wf.tell() == 6
-    assert wf.result is None
+    initial_result = wf.result
+    assert initial_result is None
     result = await wf.aclose()
     assert isinstance(result, PutResult)
     assert result is wf.result

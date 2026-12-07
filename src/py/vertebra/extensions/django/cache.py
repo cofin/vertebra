@@ -353,7 +353,7 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(msg)
 
 
-def _normalize_location(server: str | Sequence[str]) -> str:
+def _normalize_location(server: object) -> str:
     """Normalize a string or sequence ``CACHES[alias]['LOCATION']`` into a primary URL string."""
     if isinstance(server, str):
         return server.strip()

@@ -61,8 +61,6 @@ class GilAuditReport(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         """Return the set of currently loaded native C/Rust extension module names in sys.modules."""
         loaded: set[str] = set()
         for name, mod in list(sys.modules.items()):
-            if mod is None:
-                continue
             file_attr = getattr(mod, "__file__", None)
             if isinstance(file_attr, str) and file_attr.endswith(_NATIVE_SUFFIXES):
                 loaded.add(name)

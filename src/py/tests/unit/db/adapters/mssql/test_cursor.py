@@ -42,7 +42,8 @@ def test_sync_cursor_matrix_and_fetch_semantics() -> None:
     try:
         cur = client.cursor()
         assert isinstance(cur, mssql_native.SyncMSSQLCursor)
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
         assert cur.rowcount == -1
         assert cur.lastrowid is None
         assert cur.arraysize == 1
@@ -51,7 +52,8 @@ def test_sync_cursor_matrix_and_fetch_semantics() -> None:
         assert cur.fetchall() == []
 
         assert cur.execute("SELECT 1 AS a, N'x' AS b") is cur
-        assert cur.description == (
+        desc = cur.description
+        assert desc == (
             ("a", "int", None, None, None, None, None),
             ("b", "nvarchar", None, None, None, None, None),
         )
@@ -60,25 +62,30 @@ def test_sync_cursor_matrix_and_fetch_semantics() -> None:
         assert cur.fetchone() is None
 
         cur.execute("CREATE TABLE #t (id INT)")
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
         assert cur.fetchone() is None
         assert cur.fetchall() == []
 
         cur.execute("INSERT INTO #three (v) VALUES (1), (2), (3)")
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
         assert cur.rowcount == 3
 
         cur.execute("INSERT INTO #t (id) OUTPUT inserted.id VALUES (101), (102)")
-        assert cur.description == (("id", "int", None, None, None, None, None),)
+        desc = cur.description
+        assert desc == (("id", "int", None, None, None, None, None),)
         assert cur.rowcount == 2
         assert cur.fetchall() == [(101,), (102,)]
 
         cur.execute("SELECT 'output' AS output")
-        assert cur.description == (("output", "nvarchar", None, None, None, None, None),)
+        desc = cur.description
+        assert desc == (("output", "nvarchar", None, None, None, None, None),)
         assert cur.fetchall() == [("output",)]
 
         cur.execute("SELECT 1 WHERE 1 = 0")
-        assert cur.description is not None
+        desc = cur.description
+        assert desc is not None
         assert cur.rowcount == 0
         assert cur.fetchall() == []
 
@@ -93,7 +100,8 @@ def test_sync_cursor_matrix_and_fetch_semantics() -> None:
         assert cur.fetchall() == [(3,)]
 
         cur.execute("SELECT_MULTI")
-        assert cur.description == (("first_id", "int", None, None, None, None, None),)
+        desc = cur.description
+        assert desc == (("first_id", "int", None, None, None, None, None),)
         assert cur.rowcount == 2
         cur.arraysize = 1
         assert cur.fetchmany(0) == []
@@ -106,21 +114,25 @@ def test_sync_cursor_matrix_and_fetch_semantics() -> None:
             cur.fetchmany(-1)
 
         assert cur.executemany("INSERT INTO #lazy_t VALUES (?)", [(1,), (2,), (TypedParameter(3),)]) is cur
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
         assert cur.rowcount == 3
 
         cur.execute("SELECT 1 AS a, N'x' AS b")
-        assert cur.description is not None
+        desc = cur.description
+        assert desc is not None
         with pytest.raises(IntegrityError):
             cur.execute("RAISE_DUP")
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
         assert cur.rowcount == -1
         assert cur.lastrowid is None
 
         cur.execute("SELECT 1 AS a, N'x' AS b")
         with pytest.raises(ProgrammingError):
             cur.execute("SELEC 1")
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
         assert cur.rowcount == -1
 
         cur.close()
@@ -152,37 +164,46 @@ def test_sync_cursor_lazy_begin_and_rollback_commit() -> None:
     try:
         default_cur = client.cursor()
         default_cur.execute("INSERT INTO #lazy_t VALUES (1)")
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         assert server.received_tx_requests == []
         default_cur.close()
 
         lazy_cur = client.cursor(lazy_begin=True)
         lazy_cur.execute("INSERT INTO #lazy_t VALUES (2)")
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         assert server.received_tx_requests == [5]
         assert lazy_cur.execute("SELECT COUNT(*) AS cnt FROM #lazy_t").fetchone() == (2,)
         client.rollback()
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         assert client.cursor().execute("SELECT COUNT(*) AS cnt FROM #lazy_t").fetchone() == (1,)
 
         lazy_cur.execute("INSERT INTO #lazy_t VALUES (3)")
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         client.commit()
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
 
         lazy_cur.executemany("INSERT INTO #lazy_t VALUES (?)", [(4,), (5,)])
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         client.commit()
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         assert server.received_tx_requests.count(5) == 3
 
         lazy_cur.execute("SELECT 1 AS a, N'x' AS b")
-        assert lazy_cur.description is not None
+        lazy_desc = lazy_cur.description
+        assert lazy_desc is not None
         client.commit()
         server.fail_begin = True
         with pytest.raises(DatabaseError):
             lazy_cur.execute("INSERT INTO #lazy_t VALUES (6)")
-        assert lazy_cur.description is None
+        lazy_desc = lazy_cur.description
+        assert lazy_desc is None
         assert lazy_cur.rowcount == -1
         lazy_cur.close()
     finally:
@@ -226,7 +247,8 @@ def test_async_cursor_matrix_and_concurrent_guard() -> None:
         try:
             cur = client.cursor()
             assert isinstance(cur, mssql_native.AsyncMSSQLCursor)
-            assert cur.description is None
+            desc = cur.description
+            assert desc is None
             assert cur.rowcount == -1
             assert cur.lastrowid is None
             assert cur.arraysize == 1
@@ -235,7 +257,8 @@ def test_async_cursor_matrix_and_concurrent_guard() -> None:
             assert await cur.fetchall() == []
 
             assert await cur.execute("SELECT 1 AS a, N'x' AS b") is cur
-            assert cur.description == (
+            desc = cur.description
+            assert desc == (
                 ("a", "int", None, None, None, None, None),
                 ("b", "nvarchar", None, None, None, None, None),
             )
@@ -244,23 +267,28 @@ def test_async_cursor_matrix_and_concurrent_guard() -> None:
             assert await cur.fetchone() is None
 
             await cur.execute("CREATE TABLE #t (id INT)")
-            assert cur.description is None
+            desc = cur.description
+            assert desc is None
 
             await cur.execute("INSERT INTO #three (v) VALUES (1), (2), (3)")
-            assert cur.description is None
+            desc = cur.description
+            assert desc is None
             assert cur.rowcount == 3
 
             await cur.execute("INSERT INTO #t (id) OUTPUT inserted.id VALUES (101), (102)")
-            assert cur.description == (("id", "int", None, None, None, None, None),)
+            desc = cur.description
+            assert desc == (("id", "int", None, None, None, None, None),)
             assert cur.rowcount == 2
             assert await cur.fetchall() == [(101,), (102,)]
 
             await cur.execute("SELECT 'output' AS output")
-            assert cur.description == (("output", "nvarchar", None, None, None, None, None),)
+            desc = cur.description
+            assert desc == (("output", "nvarchar", None, None, None, None, None),)
             assert await cur.fetchall() == [("output",)]
 
             await cur.execute("SELECT 1 WHERE 1 = 0")
-            assert cur.description is not None
+            desc = cur.description
+            assert desc is not None
             assert cur.rowcount == 0
             assert await cur.fetchall() == []
 
@@ -271,7 +299,8 @@ def test_async_cursor_matrix_and_concurrent_guard() -> None:
             assert await cur.fetchall() == [(3,)]
 
             await cur.execute("SELECT_MULTI")
-            assert cur.description == (("first_id", "int", None, None, None, None, None),)
+            desc = cur.description
+            assert desc == (("first_id", "int", None, None, None, None, None),)
             assert cur.rowcount == 2
             assert await cur.fetchmany(0) == []
             assert await cur.fetchmany(1) == [(10,)]
@@ -283,19 +312,22 @@ def test_async_cursor_matrix_and_concurrent_guard() -> None:
                 await cur.fetchmany(-1)
 
             assert await cur.executemany("INSERT INTO #lazy_t VALUES (?)", [(1,), (2,), (3,)]) is cur
-            assert cur.description is None
+            desc = cur.description
+            assert desc is None
             assert cur.rowcount == 3
 
             await cur.execute("SELECT 1 AS a, N'x' AS b")
             with pytest.raises(IntegrityError):
                 await cur.execute("RAISE_DUP")
-            assert cur.description is None
+            desc = cur.description
+            assert desc is None
             assert cur.rowcount == -1
 
             await cur.execute("SELECT 1 AS a, N'x' AS b")
             with pytest.raises(ProgrammingError):
                 await cur.execute("SELEC 1")
-            assert cur.description is None
+            desc = cur.description
+            assert desc is None
             assert cur.rowcount == -1
 
             inflight_task = cur.execute("SLOW_CURSOR_HOLD")
@@ -396,28 +428,35 @@ def test_async_cursor_lazy_begin_and_lease_lifecycle() -> None:
         try:
             default_cur = client.cursor()
             await default_cur.execute("INSERT INTO #lazy_t VALUES (1)")
-            assert client.in_transaction is False
+            in_tx = client.in_transaction
+            assert in_tx is False
             await default_cur.close()
 
             lazy_cur = client.cursor(lazy_begin=True)
             await lazy_cur.execute("INSERT INTO #lazy_t VALUES (2)")
-            assert client.in_transaction is True
+            in_tx = client.in_transaction
+            assert in_tx is True
             await client.rollback()
-            assert client.in_transaction is False
+            in_tx = client.in_transaction
+            assert in_tx is False
             check_cur = client.cursor()
             await check_cur.execute("SELECT COUNT(*) AS cnt FROM #lazy_t")
             assert await check_cur.fetchone() == (1,)
             await check_cur.close()
 
             await lazy_cur.execute("INSERT INTO #lazy_t VALUES (3)")
-            assert client.in_transaction is True
+            in_tx = client.in_transaction
+            assert in_tx is True
             await client.commit()
-            assert client.in_transaction is False
+            in_tx = client.in_transaction
+            assert in_tx is False
 
             await lazy_cur.executemany("INSERT INTO #lazy_t VALUES (?)", [(4,), (5,)])
-            assert client.in_transaction is True
+            in_tx = client.in_transaction
+            assert in_tx is True
             await client.commit()
-            assert client.in_transaction is False
+            in_tx = client.in_transaction
+            assert in_tx is False
 
             await lazy_cur.execute("SELECT 1 AS a, N'x' AS b")
             await client.commit()
@@ -468,9 +507,11 @@ async def test_mssql_driver_native_cursor_query_matrix(mode: Literal["sync", "as
 
         lazy_cur = driver.cursor(lazy_begin=True)
         await settle(mode, lazy_cur.execute("INSERT INTO #lazy_t VALUES (1)"))
-        assert driver.in_transaction is True
+        in_tx = driver.in_transaction
+        assert in_tx is True
         await settle(mode, driver.rollback())
-        assert driver.in_transaction is False
+        in_tx = driver.in_transaction
+        assert in_tx is False
         await settle(mode, lazy_cur.close())
 
         assert await settle(mode, driver.select("SELECT 1 AS a")) == [{"a": 1}]

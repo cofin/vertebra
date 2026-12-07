@@ -528,8 +528,7 @@ class AsgiMCPApp:
                 async def _pump_stream() -> None:
                     try:
                         async for chunk in stream:
-                            data = chunk if isinstance(chunk, bytes) else bytes(chunk)
-                            await send({"type": "http.response.body", "body": data, "more_body": True})
+                            await send({"type": "http.response.body", "body": chunk, "more_body": True})
                         await send({"type": "http.response.body", "body": b"", "more_body": False})
                     finally:
                         tg.cancel_scope.cancel()
@@ -817,4 +816,4 @@ class _WsgiStreamIterator:
             chunk = await self._stream.__anext__()
         except StopAsyncIteration:
             return None
-        return chunk if isinstance(chunk, bytes) else bytes(chunk)
+        return chunk

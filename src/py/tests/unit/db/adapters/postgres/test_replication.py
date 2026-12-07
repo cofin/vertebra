@@ -964,7 +964,8 @@ def test_replication_stream_records_toast_bytes_async_iter_and_acknowledge() -> 
                     reconnect=False,
                 ) as stream:
                     assert isinstance(stream, AsyncPostgresReplication)
-                    assert stream.closed is False
+                    stream_closed_before = stream.closed
+                    assert stream_closed_before is False
 
                     with pytest.raises(TypeError):
                         stream.acknowledge(True)

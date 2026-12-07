@@ -102,7 +102,7 @@ class SkillsBinding:
         files = (await self._visible(index, context)).files
         return [_resource_entry(path, *files[path]) for path in sorted(files)]
 
-    async def can_read_resource(self, uri: str, context: AgentContext) -> bool:
+    async def can_read_resource(self, uri: object, context: AgentContext) -> bool:
         """Check the same file boundary for subscriptions and delivery."""
         if not isinstance(uri, str):
             return False
@@ -112,7 +112,7 @@ class SkillsBinding:
             return False
         return path in (await self._visible(self._index(), context)).files
 
-    async def can_read_slug_resource(self, uri: str, context: AgentContext) -> bool:
+    async def can_read_slug_resource(self, uri: object, context: AgentContext) -> bool:
         """Authorize a slug-addressed resource without changing its wire shape."""
         if not isinstance(uri, str) or not uri.startswith(SKILL_URI_PREFIX):
             return False
@@ -411,9 +411,7 @@ def _resource_entry(path: _Path, package: _Package, descriptor: SkillFile) -> Re
 
 
 def _namespaced_meta(skill: Skill) -> dict[str, Any] | None:
-    projected = {
-        key: value for key, value in skill.meta.items() if isinstance(key, str) and key.startswith(_META_PREFIX)
-    }
+    projected = {key: value for key, value in skill.meta.items() if key.startswith(_META_PREFIX)}
     return projected if projected and is_json_skill_metadata(projected) else None
 
 

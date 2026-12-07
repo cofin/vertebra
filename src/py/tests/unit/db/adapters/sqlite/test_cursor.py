@@ -76,7 +76,7 @@ def test_sync_cursor_execute_outcome(
         else:
             assert description is not None
             assert [entry[0] for entry in description] == names
-            assert all(len(entry) == 7 and entry[1:] == (None,) * 6 for entry in description)
+            assert all(entry[1:] == (None,) * 6 for entry in description)
             assert cursor.description is description
             assert cursor.fetchall() == rows
         assert cursor.rowcount == rowcount
@@ -130,7 +130,8 @@ async def test_cursor_lazy_begin_opens_transactions(mode: Literal["sync", "async
     try:
         lazy = client.cursor(lazy_begin=True)
         await settle(mode, lazy.execute("INSERT INTO items VALUES (?, ?)", (1, "a")))
-        assert client.in_transaction is True
+        in_tx_first = client.in_transaction
+        assert in_tx_first is True
         await settle(mode, client.rollback())
         check = await settle(mode, client.cursor().execute("SELECT count(*) FROM items"))
         assert await settle(mode, check.fetchall()) == [(0,)]
@@ -138,13 +139,15 @@ async def test_cursor_lazy_begin_opens_transactions(mode: Literal["sync", "async
         await settle(mode, lazy.execute("INSERT INTO items VALUES (?, ?)", (1, "a")))
         await settle(mode, client.commit())
         await settle(mode, lazy.executemany("INSERT INTO items VALUES (?, ?)", [(2, "b")]))
-        assert client.in_transaction is True
+        in_tx_second = client.in_transaction
+        assert in_tx_second is True
         await settle(mode, client.rollback())
         check_id = await settle(mode, client.cursor().execute("SELECT id FROM items"))
         assert await settle(mode, check_id.fetchall()) == [(1,)]
 
         await settle(mode, lazy.executemany("INSERT INTO items VALUES (?, ?)", []))
-        assert client.in_transaction is False
+        in_tx_empty = client.in_transaction
+        assert in_tx_empty is False
 
         default = client.cursor()
         await settle(mode, default.execute("INSERT INTO items VALUES (?, ?)", (3, "c")))
@@ -295,7 +298,8 @@ async def test_async_cursor_execute_outcome(
     client = await _seeded_async_cursor_client()
     try:
         cursor = client.cursor()
-        assert cursor.description is None
+        initial_desc = cursor.description
+        assert initial_desc is None
         assert (cursor.rowcount, cursor.lastrowid, cursor.arraysize) == (-1, None, 1)
         assert await cursor.execute(sql, params) is cursor
         description = cursor.description
@@ -305,7 +309,7 @@ async def test_async_cursor_execute_outcome(
         else:
             assert description is not None
             assert [entry[0] for entry in description] == names
-            assert all(len(entry) == 7 and entry[1:] == (None,) * 6 for entry in description)
+            assert all(entry[1:] == (None,) * 6 for entry in description)
             assert cursor.description is description
             assert await cursor.fetchall() == rows
         assert cursor.rowcount == rowcount
@@ -408,7 +412,8 @@ async def test_async_cursor_failed_statement_clears_result(
         await client.execute("INSERT INTO items VALUES (?, ?)", (1, "a"))
         cursor = client.cursor()
         await cursor.execute("SELECT id FROM items")
-        assert cursor.description is not None
+        select_desc = cursor.description
+        assert select_desc is not None
         if at_call:
             with pytest.raises(error):
                 getattr(cursor, method)(sql, params)
@@ -531,7 +536,8 @@ def test_sync_cursor_rejects_generator_params_and_clears_result() -> None:
     try:
         cursor = client.cursor()
         cursor.execute("SELECT 1 AS a")
-        assert cursor.description is not None
+        select_desc = cursor.description
+        assert select_desc is not None
         bad_params: Any = (x for x in [1])
         with pytest.raises(InterfaceError, match="parameters must be a sequence or mapping"):
             cursor.execute("SELECT ?", bad_params)
@@ -633,7 +639,8 @@ def test_sync_last_statement_rowid_lifecycle_and_isolation() -> None:
     """Track only single-call statements in `last_statement_rowid` and preserve it across failures and cursor calls."""
     client = _seeded_cursor_client()
     try:
-        assert client.last_statement_rowid is None
+        initial_rowid = client.last_statement_rowid
+        assert initial_rowid is None
         async_view = client.to_async()
         sync_view = async_view.to_sync()
         assert sync_view.last_statement_rowid is None
@@ -641,10 +648,12 @@ def test_sync_last_statement_rowid_lifecycle_and_isolation() -> None:
         changes, first_rowid = client.execute_dml("INSERT INTO items (label) VALUES (?)", ("first",))
         assert changes == 1
         assert first_rowid == 1
-        assert client.last_statement_rowid == first_rowid
+        rowid_after_first = client.last_statement_rowid
+        assert rowid_after_first == first_rowid
 
         assert client.fetch_rows("SELECT id FROM items") == ([(1,)], ("id",))
-        assert client.last_statement_rowid is None
+        rowid_after_select = client.last_statement_rowid
+        assert rowid_after_select is None
 
         rows, names = client.fetch_rows("INSERT INTO items (label) VALUES (?) RETURNING id", ("second",))
         assert rows == [(2,)]
@@ -893,7 +902,8 @@ async def test_async_last_statement_rowid_lifecycle_and_isolation() -> None:
     """Update last_statement_rowid on completion, isolate it from sync/cursor calls, and preserve on failure."""
     client = await _seeded_async_cursor_client()
     try:
-        assert client.last_statement_rowid is None
+        initial_rowid = client.last_statement_rowid
+        assert initial_rowid is None
 
         sync_peer = _seeded_cursor_client()
         try:
@@ -907,10 +917,12 @@ async def test_async_last_statement_rowid_lifecycle_and_isolation() -> None:
         changes, first_rowid = await client.execute_dml("INSERT INTO items (label) VALUES (?)", ("first",))
         assert changes == 1
         assert first_rowid == 1
-        assert client.last_statement_rowid == first_rowid
+        rowid_after_first = client.last_statement_rowid
+        assert rowid_after_first == first_rowid
 
         assert await client.fetch_rows("SELECT id FROM items") == ([(1,)], ("id",))
-        assert client.last_statement_rowid is None
+        rowid_after_select = client.last_statement_rowid
+        assert rowid_after_select is None
 
         rows, names = await client.fetch_rows("INSERT INTO items (label) VALUES (?) RETURNING id", ("second",))
         assert rows == [(2,)]
@@ -1038,14 +1050,17 @@ async def test_sync_and_async_cursor_lazy_begin_skips_read_only_select() -> None
         sync_cur = sync_driver.cursor(lazy_begin=True)
         sync_cur.execute("SELECT id, created_at, updated_at, deleted_at FROM audit_items WHERE id = ?", (1,))
         assert sync_cur.fetchall() == [(1, "2026-01-01", "2026-01-02", None)]
-        assert sync_driver.in_transaction is False
+        in_tx_first_select = sync_driver.in_transaction
+        assert in_tx_first_select is False
         sync_cur.execute("/* trace */ SELECT id FROM audit_items WHERE id = ?", (1,))
         assert sync_cur.fetchall() == [(1,)]
-        assert sync_driver.in_transaction is False
+        in_tx_second_select = sync_driver.in_transaction
+        assert in_tx_second_select is False
         sync_driver.begin()
         sync_cur.execute("SELECT id FROM audit_items WHERE id = ?", (1,))
         assert sync_cur.fetchall() == [(1,)]
-        assert sync_driver.in_transaction is True
+        in_tx_after_begin = sync_driver.in_transaction
+        assert in_tx_after_begin is True
         sync_driver.rollback()
         assert sync_driver.in_transaction is False
     finally:
@@ -1078,16 +1093,20 @@ async def test_lazy_begin_read_then_write_opens_rollbackable_tx() -> None:
         cur = driver.cursor(lazy_begin=True)
         await cur.execute("SELECT val FROM items WHERE id = ?", (1,))
         assert await cur.fetchall() == [(10,)]
-        assert driver.in_transaction is False
+        in_tx_after_select = driver.in_transaction
+        assert in_tx_after_select is False
 
         await cur.execute("UPDATE items SET val = ? WHERE id = ?", (20, 1))
-        assert driver.in_transaction is True
+        in_tx_after_update = driver.in_transaction
+        assert in_tx_after_update is True
         await driver.rollback()
-        assert driver.in_transaction is False
+        in_tx_after_first_rollback = driver.in_transaction
+        assert in_tx_after_first_rollback is False
         assert await driver.execute_tuples("SELECT val FROM items WHERE id = ?", (1,)) == [(10,)]
 
         await cur.execute("WITH src AS (SELECT 1 AS id, 30 AS val) REPLACE INTO items SELECT id, val FROM src")
-        assert driver.in_transaction is True
+        in_tx_after_replace = driver.in_transaction
+        assert in_tx_after_replace is True
         await driver.rollback()
         assert driver.in_transaction is False
         assert await driver.execute_tuples("SELECT val FROM items WHERE id = ?", (1,)) == [(10,)]
@@ -1103,14 +1122,18 @@ async def test_lazy_begin_raw_sql_transaction_control_syncs_in_transaction() -> 
         await driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER)")
         cur = driver.cursor(lazy_begin=True)
         await cur.execute("BEGIN")
-        assert driver.in_transaction is True
+        in_tx_after_begin = driver.in_transaction
+        assert in_tx_after_begin is True
         await cur.execute("INSERT INTO items VALUES (?, ?)", (1, 100))
-        assert driver.in_transaction is True
+        in_tx_after_first_insert = driver.in_transaction
+        assert in_tx_after_first_insert is True
         await cur.execute("COMMIT")
-        assert driver.in_transaction is False
+        in_tx_after_commit = driver.in_transaction
+        assert in_tx_after_commit is False
 
         await cur.execute("INSERT INTO items VALUES (?, ?)", (2, 200))
-        assert driver.in_transaction is True
+        in_tx_after_second_insert = driver.in_transaction
+        assert in_tx_after_second_insert is True
         await driver.rollback()
         assert driver.in_transaction is False
         assert await driver.execute_tuples("SELECT id, val FROM items ORDER BY id") == [(1, 100)]

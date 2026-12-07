@@ -307,7 +307,8 @@ async def test_multi_statement_transaction_pinning_sync_and_async(tmp_path: Path
             assert initial_gen > 0
 
             driver.begin()
-            assert driver.in_transaction is True
+            in_tx_before = driver.in_transaction
+            assert in_tx_before is True
             assert provider.is_in_transaction(initial_slot, initial_gen) is True
 
             driver.execute("INSERT INTO items (id, name) VALUES (?, ?)", 1, "tx-committed")
@@ -440,7 +441,8 @@ async def test_alchemy_plugin_and_shm_session_broker_proxied_sessions() -> None:
 
     assert session_broker.in_use == 0
     assert transport.metrics().active_leases == 0
-    assert created_sync[-1].rolled_back is False
+    first_sync_rolled_back = created_sync[-1].rolled_back
+    assert first_sync_rolled_back is False
     assert created_sync[-1].closed is True
 
     with pytest.raises(ValueError, match="sync failure"), session_broker.provide_session(sync_cfg) as sess:
@@ -460,7 +462,8 @@ async def test_alchemy_plugin_and_shm_session_broker_proxied_sessions() -> None:
 
     assert async_session_broker.in_use == 0
     assert transport.metrics().active_leases == 0
-    assert created_async[-1].rolled_back is False
+    first_async_rolled_back = created_async[-1].rolled_back
+    assert first_async_rolled_back is False
     assert created_async[-1].closed is True
 
     with pytest.raises(RuntimeError, match="async failure"):
@@ -477,6 +480,7 @@ async def test_alchemy_plugin_and_shm_session_broker_proxied_sessions() -> None:
     if sa_mod is not None:
         engine = sa_mod.create_engine("sqlite:///:memory:")
         broker_plugin = BrokerPlugin(BrokerConfig(pool_size=4, max_overflow=1))
+        assert isinstance(broker_plugin.transport, SyncSHMBrokerTransport)
         sa_session_broker = SyncSHMSessionBroker(transport=broker_plugin.transport, bind_key="sa_engine")
         sa_session_broker.attach_to_engine(engine)
 

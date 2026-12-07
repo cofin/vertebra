@@ -40,16 +40,19 @@ class LayerParameters:
 
     def __init__(self, parameters: Sequence[ParameterKwarg] = ()) -> None:
         """Validate sequence-only parameter items, require explicit names, and reject duplicates."""
-        if isinstance(parameters, (Mapping, str, bytes, bytearray)):
+        raw_parameters: object = parameters
+        if isinstance(raw_parameters, (Mapping, str, bytes, bytearray)):
             msg = "Layer parameters must be provided as a sequence of ParameterKwarg instances, not a mapping or string"
             raise TypeError(msg)
-        if not isinstance(parameters, Sequence):
-            msg = f"Layer parameters must be a sequence of ParameterKwarg instances, got {type(parameters).__name__}"
+        if not isinstance(raw_parameters, Sequence):
+            msg = (
+                f"Layer parameters must be a sequence of ParameterKwarg instances, got {type(raw_parameters).__name__}"
+            )
             raise TypeError(msg)
 
         by_key: dict[ParamKey, ParameterKwarg] = {}
         items: list[ParameterKwarg] = []
-        for item in parameters:
+        for item in raw_parameters:
             if not isinstance(item, ParameterKwarg):
                 msg = f"Layer parameter entries must be ParameterKwarg instances, got {item!r}"
                 raise TypeError(msg)
@@ -150,7 +153,12 @@ def coerce_layer_parameters(
         return _EMPTY_LAYER_PARAMETERS
     if isinstance(parameters, LayerParameters):
         return parameters
-    if not parameters and isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes, bytearray)):
+    raw_parameters: object = parameters
+    if (
+        not raw_parameters
+        and isinstance(raw_parameters, Sequence)
+        and not isinstance(raw_parameters, (str, bytes, bytearray))
+    ):
         return _EMPTY_LAYER_PARAMETERS
     return LayerParameters(parameters)
 

@@ -282,8 +282,13 @@ class AsgiSend:
             if self._complete:
                 msg = "Received 'http.response.body' after response was already complete"
                 raise AsgiProtocolError(msg)
-            chunk: Buffer = message.get("body", b"")
-            raw = bytes(chunk) if chunk else b""
+            chunk: Buffer | None = message.get("body", b"")
+            if chunk is None:
+                raw = b""
+            elif isinstance(chunk, bytes):
+                raw = chunk
+            else:
+                raw = bytes(chunk)
             more_body: bool = bool(message.get("more_body", False))
             if raw and self._on_chunk is not None:
                 self._on_chunk(self._request_id, raw)
@@ -403,7 +408,7 @@ class AsgiSend:
             for pair in headers:
                 k, v = pair
                 if isinstance(k, bytes) and isinstance(v, bytes):
-                    raw_pairs.append(cast("tuple[bytes, bytes]", pair) if isinstance(pair, tuple) else (k, v))
+                    raw_pairs.append(cast("tuple[bytes, bytes]", pair))
                 else:
                     kb = k if isinstance(k, bytes) else str(k).encode("latin-1")
                     vb = v if isinstance(v, bytes) else str(v).encode("latin-1")
@@ -411,13 +416,14 @@ class AsgiSend:
             self._raw_headers = raw_pairs
         else:
             self._raw_headers = []
-        if body:
-            if isinstance(body, memoryview):
+        if isinstance(body, memoryview):
+            if body.nbytes > 0:
                 self._zero_copy_buffers.append(body)
                 if self._on_chunk is not None:
                     self._on_chunk(self._request_id, bytes(body))
-            else:
-                raw = body if isinstance(body, bytes) else bytes(body)
+        else:
+            raw = body if isinstance(body, bytes) else bytes(body)
+            if raw:
                 self._body_chunks.append(raw)
                 if self._on_chunk is not None:
                     self._on_chunk(self._request_id, raw)

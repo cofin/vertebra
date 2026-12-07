@@ -75,7 +75,7 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
                 listener(invalidations)
         return len(invalidations)
 
-    def delete(self, key: str) -> bool:
+    def delete(self, key: str | Sequence[str]) -> bool:
         """Delete key from Redis, returning True if key was removed."""
         keys_arg = [key] if isinstance(key, str) else list(key)
         return bool(self._run_with_client(lambda client: client.delete(keys_arg)))

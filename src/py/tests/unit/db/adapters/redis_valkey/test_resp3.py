@@ -1497,7 +1497,8 @@ async def test_valkey_resp3_client_tracking_and_litestar_integration(resp3_serve
     )
     vdriver = AsyncValkeyDriver(mem_vcfg)
     await vdriver.set("user:1", b"alice")
-    assert vdriver.cached_keys == ("user:1",)
+    initial_cached = vdriver.cached_keys
+    assert initial_cached == ("user:1",)
     assert await vdriver.get("user:1") == b"alice"
     evicted = vdriver.handle_invalidation_push(["user:1"])
     assert evicted == 1

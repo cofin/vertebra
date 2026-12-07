@@ -100,14 +100,15 @@ class _PostgresNotificationSourceBase[
         if queue_capacity < 1:
             msg = f"queue_capacity must be >= 1 (got {queue_capacity})"
             raise ValueError(msg)
-        if not isinstance(reconnect, bool):
+        reconnect_obj: object = reconnect
+        if not isinstance(reconnect_obj, bool):
             msg = "reconnect must be a bool"
             raise TypeError(msg)
         self._driver: DriverT = driver
         self._config = config or PostgresNotifyConfig()
         self._change_feed = change_feed
         self._queue_capacity = queue_capacity
-        self._reconnect = reconnect
+        self._reconnect = reconnect_obj
         self._subscribed_channels: dict[str, None] = {}
         self._listener: ListenerT | None = None
         self._listening = False
@@ -158,7 +159,7 @@ class _PostgresNotificationSourceBase[
             )
             raise ImproperConfigurationError(msg)
 
-    def _encode_wire_payload(self, channel: str, payload: bytes | str) -> tuple[str, str]:
+    def _encode_wire_payload(self, channel: str, payload: object) -> tuple[str, str]:
         """Validate channel and payload, returning the validated channel and encoded wire string."""
         validated = _validate_channel(channel)
         if not isinstance(payload, (str, Buffer)):
@@ -455,6 +456,7 @@ class _PostgresNotificationStream(AsyncIterator[NotificationEvent]):
             self._started = True
             self._source._listening = True
             stale = False
+            initial_channels: tuple[str, ...] = ()
             try:
                 await self._source._drain_pending_closes()
                 async with self._source._subscription_lock:

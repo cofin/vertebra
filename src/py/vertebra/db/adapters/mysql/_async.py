@@ -377,7 +377,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         self._ensure_open()
         compiled_sql, params = MySQLCore.compile_for_driver(sql, parameters)
         bound = params or None
-        native_cursor = await self._run_with_client(
+        native_cursor: object = await self._run_with_client(
             lambda client: client.select_to_arrow(compiled_sql, bound, batch_size=batch_size)
         )
         if isinstance(native_cursor, ArrowCursor):
@@ -396,7 +396,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         self._ensure_open()
         compiled_sql, params = MySQLCore.compile_for_driver(sql, parameters)
         bound = params or None
-        batches = await self._run_with_client(
+        batches: Sequence[object] = await self._run_with_client(
             lambda client: client.stream_arrow_batches(compiled_sql, bound, batch_size=batch_size)
         )
         for batch in batches:

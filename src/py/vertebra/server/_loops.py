@@ -195,10 +195,15 @@ def create_event_loop(
 
 def configure_worker_affinity(worker_index: int, *, enable_pinning: bool = False) -> bool:
     """Pin the calling worker process or thread to an allowed CPU core on Linux."""
-    if not enable_pinning or sys.platform != "linux":
+    platform_name: str = sys.platform
+    if not enable_pinning or platform_name != "linux":
+        return False
+    get_affinity = getattr(os, "sched_getaffinity", None)
+    set_affinity = getattr(os, "sched_setaffinity", None)
+    if get_affinity is None or set_affinity is None:
         return False
     try:
-        allowed_cpus = sorted(os.sched_getaffinity(0))
+        allowed_cpus = sorted(get_affinity(0))
     except OSError:
         allowed_cpus = []
     if allowed_cpus:
@@ -207,7 +212,7 @@ def configure_worker_affinity(worker_index: int, *, enable_pinning: bool = False
         cpu_count = os.cpu_count() or 1
         target_core = abs(worker_index) % cpu_count
     try:
-        os.sched_setaffinity(0, {target_core})
+        set_affinity(0, {target_core})
     except OSError:
         return False
     return True
@@ -445,7 +450,8 @@ class EventLoopPool:
         loop = self._loops[idx]
         if name is None:
             return asyncio.run_coroutine_threadsafe(coro, loop)
-        if not asyncio.iscoroutine(coro):
+        candidate: object = coro
+        if not asyncio.iscoroutine(candidate):
             msg = "A coroutine object is required"
             raise TypeError(msg)
         fut: concurrent.futures.Future[T] = concurrent.futures.Future()

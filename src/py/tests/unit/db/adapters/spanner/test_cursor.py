@@ -46,7 +46,8 @@ def test_sync_cursor_select_stale_dml_ddl_and_fetch_controls() -> None:
         try:
             with client.cursor() as cur:
                 assert isinstance(cur, SyncSpannerCursor)
-                assert cur.description is None
+                initial_desc = cur.description
+                assert initial_desc is None
                 assert cur.rowcount == -1
                 assert cur.lastrowid is None
                 assert cur.arraysize == 1
@@ -75,7 +76,8 @@ def test_sync_cursor_select_stale_dml_ddl_and_fetch_controls() -> None:
                     cur.fetchmany(-1)
 
                 cur.execute("SELECT a FROM t WHERE EMPTY_ROWS")
-                assert cur.description is not None
+                empty_desc = cur.description
+                assert empty_desc is not None
                 assert cur.fetchall() == []
 
                 cur.execute("UPDATE t SET v = 1 WHERE true")
@@ -182,7 +184,8 @@ def test_sync_cursor_parameters_executemany_tx_ddl_lazy_begin_and_errors() -> No
             assert tx_cur.fetchall() == [(5, "x")]
             tx_cur.execute("UPDATE t SET v = 1 WHERE true")
             assert tx_cur.rowcount == 2
-            assert tx_cur.description is None
+            update_desc = tx_cur.description
+            assert update_desc is None
             tx_cur.execute("INSERT INTO t (id) VALUES (1) THEN RETURN id")
             assert tx_cur.description is not None
             assert tx_cur.fetchall() == [(1,)]

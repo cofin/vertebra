@@ -179,22 +179,14 @@ class IapIdentitySource:
             self.audience: str | tuple[str, ...] | _AudienceResolver = audience
         elif isinstance(audience, str):
             self.audience = _validate_iap_audience(audience)
-        elif isinstance(audience, Sequence) and not isinstance(audience, (bytes, bytearray)):
+        else:
             validated_list = tuple(dict.fromkeys(_validate_iap_audience(item) for item in audience))
             if not validated_list:
                 msg = f"Invalid IAP audience {audience!r}; expected at least one entry"
                 raise ValueError(msg)
             self.audience = validated_list
-        else:
-            msg = f"Invalid IAP audience {audience!r}; expected '/projects/<number>/...', 'https://...', or callable"
-            raise ValueError(msg)
 
-        if (
-            not isinstance(header_name, str)
-            or not header_name
-            or not header_name.isascii()
-            or contains_control_or_whitespace(header_name)
-        ):
+        if not header_name or not header_name.isascii() or contains_control_or_whitespace(header_name):
             msg = "header_name must be a non-empty ASCII token without whitespace or control characters"
             raise ValueError(msg)
 
@@ -216,7 +208,7 @@ class IapIdentitySource:
         if max_lifetime_seconds is not None and max_lifetime_seconds <= 0:
             msg = "max_lifetime_seconds must be positive when configured"
             raise ValueError(msg)
-        allowed_algs = tuple(alg for alg in algorithms if isinstance(alg, str) and alg.strip().lower() != "none")
+        allowed_algs = tuple(alg for alg in algorithms if alg.strip().lower() != "none")
         if not allowed_algs:
             msg = "algorithms must include at least one non-'none' signing algorithm"
             raise ValueError(msg)

@@ -709,7 +709,8 @@ async def test_lease_release_preserves_state_on_failure_and_retries(
 
     with pytest.raises(exc_cls, match=error_message):
         await settle(mode, lease.release())
-    assert lease.is_released is False
+    released_before = lease.is_released
+    assert released_before is False
     assert transport.metrics().active_leases == 1
 
     await settle(mode, lease.release())
@@ -741,7 +742,8 @@ async def test_async_lease_release_sync_preserves_state_on_failure_and_retries(
 
     with pytest.raises(exc_cls, match="simulated release_sync failure"):
         lease.release_sync()
-    assert lease.is_released is False
+    released_before = lease.is_released
+    assert released_before is False
     assert transport.metrics().active_leases == 1
 
     lease.release_sync()

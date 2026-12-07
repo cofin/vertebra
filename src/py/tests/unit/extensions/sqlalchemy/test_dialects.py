@@ -1368,7 +1368,8 @@ def test_sqlite_vtb_engine_cursor_is_native_cursor() -> None:
         try:
             raw_cur = raw_conn.cursor()
             try:
-                assert isinstance(raw_cur, SyncSQLiteCursor)
+                cur_obj: object = raw_cur
+                assert isinstance(cur_obj, SyncSQLiteCursor)
             finally:
                 raw_cur.close()
         finally:
@@ -1559,7 +1560,7 @@ class _MockStatementCache:
         self.hits: int = 0
         self.misses: int = 0
 
-    def lookup(self, dialect_tag: int, raw_sql: bytes) -> _MockStatementEntry | None:
+    def lookup(self, dialect_tag: int, raw_sql: object) -> _MockStatementEntry | None:
         if not isinstance(raw_sql, bytes):
             msg = "raw_sql must be bytes"
             raise TypeError(msg)
@@ -1573,7 +1574,7 @@ class _MockStatementCache:
     def insert(
         self,
         dialect_tag: int,
-        raw_sql: bytes,
+        raw_sql: object,
         param_count: int,
         compiled_sql: bytes,
         param_plan: bytes,

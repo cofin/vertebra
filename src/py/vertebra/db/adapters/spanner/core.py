@@ -206,7 +206,7 @@ class SpannerCore:
                 param_key = f"p{clean_key}" if is_spangres and clean_key.isdigit() else clean_key
                 encoded[param_key] = cls._encode_param_entry(val)
             return encoded
-        if isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes, bytearray)):
+        if not isinstance(parameters, (str, bytes, bytearray)):
             if not parameters:
                 return None
             return {f"p{idx + 1}": cls._encode_param_entry(v) for idx, v in enumerate(parameters)}

@@ -392,7 +392,7 @@ class EmbeddingBroker:
                 state.wakeup_event = wakeup
             if self._config.coalesce_window_ms > 0.0 and not state.closed:
                 wakeup.clear()
-                if not state.closed and len(state.pending) < self._config.max_batch_requests:
+                if len(state.pending) < self._config.max_batch_requests:
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(
                             wakeup.wait(),

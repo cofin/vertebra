@@ -369,7 +369,7 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         self._ensure_open()
         compiled_sql, params = MySQLCore.compile_for_driver(sql, parameters)
         bound = params or None
-        native_cursor = self._run_with_client(
+        native_cursor: object = self._run_with_client(
             lambda client: client.select_to_arrow(compiled_sql, bound, batch_size=batch_size)
         )
         if isinstance(native_cursor, ArrowCursor):
@@ -388,7 +388,7 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         self._ensure_open()
         compiled_sql, params = MySQLCore.compile_for_driver(sql, parameters)
         bound = params or None
-        batches = self._run_with_client(
+        batches: Sequence[object] = self._run_with_client(
             lambda client: client.stream_arrow_batches(compiled_sql, bound, batch_size=batch_size)
         )
         for batch in batches:

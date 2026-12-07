@@ -36,14 +36,14 @@ class CursorPage[T](msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 def encode_cursor(offset: int) -> str:
     """Encode a non-negative integer item offset into a canonical URL-safe cursor string."""
-    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 or offset > sys.maxsize:
+    if isinstance(offset, bool) or offset < 0 or offset > sys.maxsize:
         msg = f"Offset must be an integer between 0 and {sys.maxsize}: {offset!r}"
         raise ValueError(msg)
     raw = f"offset:{offset}".encode("ascii")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def decode_cursor(cursor: str) -> int:
+def decode_cursor(cursor: object) -> int:
     """Decode a canonical opaque cursor string into a non-negative integer offset.
 
     Enforces ``len(cursor) <= 64``, strict ASCII URL-safe Base64 without stray characters or
@@ -106,7 +106,7 @@ def paginate_sequence[T](
     Returns:
         A CursorPage containing the current slice, next_cursor, and total_count.
     """
-    if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
+    if isinstance(page_size, bool) or page_size < 1:
         msg = f"Page size must be at least 1: {page_size!r}"
         raise ValueError(msg)
 

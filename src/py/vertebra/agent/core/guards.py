@@ -157,7 +157,7 @@ class BearerAuthGuard:
         """Validate either an HTTP connection or an ``AgentContext`` carrying request headers."""
         if isinstance(connection_or_ctx, AgentContext):
             ctx = connection_or_ctx
-            raw_headers = ctx.metadata.get("headers") if isinstance(ctx.metadata, Mapping) else None
+            raw_headers = ctx.metadata.get("headers")
             if raw_headers is not None:
                 identity = await self.verify_headers(raw_headers)
                 ctx.identity = identity

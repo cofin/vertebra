@@ -615,10 +615,12 @@ def test_grpc_response_stream_reports_closed_peer(stream_capture: StreamCapture)
 def test_grpc_response_stream_closed_after_sink_reports_close(stream_capture: StreamCapture) -> None:
     """``closed`` probes the ingress only after headers went out, then caches the result."""
     stream = GrpcResponseStream(14)
-    assert not stream.closed
+    closed_initial = stream.closed
+    assert not closed_initial
     assert stream_capture.frames == []
     stream.send(b"x")
-    assert not stream.closed
+    closed_after_send = stream.closed
+    assert not closed_after_send
     assert stream_capture.frames[-1] == (14, 200, STREAM_FLAG_STREAMING, {}, b"")
     stream_capture.accept = False
     assert stream.closed

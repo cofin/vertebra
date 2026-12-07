@@ -192,7 +192,7 @@ class MRTRManager:
             raise _invalid("This MCP method cannot request additional input")
         if not requested.input_requests and requested.state is None:
             raise _invalid("MCP input_required needs input requests or continuation state")
-        if not all(isinstance(name, str) and name for name in requested.input_requests):
+        if any(not name for name in requested.input_requests):
             raise _invalid("MCP input request names must be nonempty strings")
         for request in requested.input_requests.values():
             check_request(request, capabilities)

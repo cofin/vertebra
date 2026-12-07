@@ -155,18 +155,15 @@ class ExtensionBinding(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             if name in _CORE_METHODS:
                 msg = f"MCP extension {self.identifier!r} cannot override core method {name!r}"
                 raise ValueError(msg)
-            if not isinstance(name, str) or not _METHOD_NAME.fullmatch(name) or not callable(handler):
+            if not _METHOD_NAME.fullmatch(name) or not callable(handler):
                 msg = f"MCP extension {self.identifier!r} has invalid method {name!r}"
                 raise ValueError(msg)
         for name, field in routing.items():
-            if name not in methods or not isinstance(field, str) or not field.strip():
+            if name not in methods or not field.strip():
                 msg = f"MCP extension {self.identifier!r} has invalid routing target for {name!r}"
                 raise ValueError(msg)
         if self.parameter_headers is not None and (not routing or not callable(self.parameter_headers)):
             msg = f"MCP extension {self.identifier!r} requires routing targets for parameter headers"
-            raise ValueError(msg)
-        if self.before_tool_call is not None and not callable(self.before_tool_call):
-            msg = f"MCP extension {self.identifier!r} before_tool_call must be callable"
             raise ValueError(msg)
         hooks = (self.prepare_tool_call, self.project_tool, self.project_tool_result, self.catalog_scope)
         if any(hook is not None and not callable(hook) for hook in hooks):
@@ -177,9 +174,6 @@ class ExtensionBinding(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             self.identifier != "io.modelcontextprotocol/tasks" or not callable(self.format_task)
         ):
             msg = "Only the MCP Tasks extension can define a task result formatter"
-            raise ValueError(msg)
-        if self.peer_validator is not None and not callable(self.peer_validator):
-            msg = f"MCP extension {self.identifier!r} peer_validator must be callable"
             raise ValueError(msg)
         if not (implemented or self.capability_only):
             msg = f"MCP extension {self.identifier!r} requires an implementation"

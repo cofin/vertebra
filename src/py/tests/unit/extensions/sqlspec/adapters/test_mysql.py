@@ -381,14 +381,16 @@ async def test_mysql_reset_session_on_release_and_connection_hooks() -> None:
     )
     with sync_cfg.provide_session() as drv:
         drv.begin()
-        assert sync_conn.in_transaction is True
+        in_tx_before = sync_conn.in_transaction
+        assert in_tx_before is True
     assert len(sync_hooks) == 1
     assert sync_hooks[0] is sync_conn
     assert sync_conn.in_transaction is False
     assert "rollback" in sync_conn.tx_events
     assert ("execute", "RESET CONNECTION", None) in sync_conn.calls
     with sync_cfg.provide_connection() as conn:
-        assert conn is sync_conn
+        leased_conn: object = conn
+        assert leased_conn is sync_conn
     assert len(sync_hooks) == 1
     assert sync_conn.calls.count(("execute", "RESET CONNECTION", None)) == 2
 
@@ -403,14 +405,16 @@ async def test_mysql_reset_session_on_release_and_connection_hooks() -> None:
     )
     async with async_cfg.provide_session() as adrv:
         await adrv.begin()
-        assert async_conn.in_transaction is True
+        async_in_tx_before = async_conn.in_transaction
+        assert async_in_tx_before is True
     assert len(async_hooks) == 1
     assert async_hooks[0] is async_conn
     assert async_conn.in_transaction is False
     assert "rollback" in async_conn.tx_events
     assert ("execute", "RESET CONNECTION", None) in async_conn.calls
     async with async_cfg.provide_connection() as aconn:
-        assert aconn is async_conn
+        leased_aconn: object = aconn
+        assert leased_aconn is async_conn
     assert len(async_hooks) == 1
     assert async_conn.calls.count(("execute", "RESET CONNECTION", None)) == 2
 

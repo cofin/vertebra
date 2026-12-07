@@ -79,16 +79,17 @@ class SyncStorageRegistry:
         default: bool = False,
     ) -> None:
         """Register a named ``SyncObjectStore`` backend under ``name``."""
-        if isinstance(store, SyncObjectStore):
-            sync_store = store
-        elif isinstance(store, AsyncObjectStore):
-            sync_store = store.to_sync()
-        elif isinstance(store, _STORAGE_CONFIGS):
-            sync_store = SyncObjectStore.from_config(store)
-        elif isinstance(store, str):
-            sync_store = SyncObjectStore(store)
+        raw_store: object = store
+        if isinstance(raw_store, SyncObjectStore):
+            sync_store = raw_store
+        elif isinstance(raw_store, AsyncObjectStore):
+            sync_store = raw_store.to_sync()
+        elif isinstance(raw_store, _STORAGE_CONFIGS):
+            sync_store = SyncObjectStore.from_config(raw_store)
+        elif isinstance(raw_store, str):
+            sync_store = SyncObjectStore(raw_store)
         else:
-            msg = f"Expected SyncObjectStore, AsyncObjectStore, StorageConfig or URI, got {type(store)!r}"
+            msg = f"Expected SyncObjectStore, AsyncObjectStore, StorageConfig or URI, got {type(raw_store)!r}"
             raise TypeError(msg)
 
         self._stores[name] = sync_store
@@ -156,16 +157,17 @@ class AsyncStorageRegistry:
         default: bool = False,
     ) -> None:
         """Register a named ``AsyncObjectStore`` backend under ``name``."""
-        if isinstance(store, AsyncObjectStore):
-            async_store = store
-        elif isinstance(store, SyncObjectStore):
-            async_store = store.to_async()
-        elif isinstance(store, _STORAGE_CONFIGS):
-            async_store = AsyncObjectStore.from_config(store)
-        elif isinstance(store, str):
-            async_store = AsyncObjectStore(store)
+        raw_store: object = store
+        if isinstance(raw_store, AsyncObjectStore):
+            async_store = raw_store
+        elif isinstance(raw_store, SyncObjectStore):
+            async_store = raw_store.to_async()
+        elif isinstance(raw_store, _STORAGE_CONFIGS):
+            async_store = AsyncObjectStore.from_config(raw_store)
+        elif isinstance(raw_store, str):
+            async_store = AsyncObjectStore(raw_store)
         else:
-            msg = f"Expected AsyncObjectStore, SyncObjectStore, StorageConfig or URI, got {type(store)!r}"
+            msg = f"Expected AsyncObjectStore, SyncObjectStore, StorageConfig or URI, got {type(raw_store)!r}"
             raise TypeError(msg)
 
         self._stores[name] = async_store

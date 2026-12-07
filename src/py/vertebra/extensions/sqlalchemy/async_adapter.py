@@ -116,7 +116,8 @@ class AsyncAdapt_vertebra_cursor(AsyncAdapt_dbapi_cursor):
             else:
                 result = await self._cursor.execute(operation, parameters)
             if not self.server_side:
-                if self._cursor.description is not None:
+                description: object = self._cursor.description
+                if description is not None:
                     self._rows = collections.deque(await self._cursor.fetchall())
                 else:
                     self._rows.clear()
@@ -130,7 +131,8 @@ class AsyncAdapt_vertebra_cursor(AsyncAdapt_dbapi_cursor):
         async with self._adapt_connection._execute_mutex:
             result = await self._cursor.executemany(operation, seq_of_parameters)
             if not self.server_side:
-                if self._cursor.description is not None:
+                description: object = self._cursor.description
+                if description is not None:
                     self._rows = collections.deque(await self._cursor.fetchall())
                 else:
                     self._rows.clear()

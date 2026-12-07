@@ -412,6 +412,8 @@ reportUnusedVariable = "warning"
 [tool.mypy]
 python_version = "3.12"
 strict = true
+warn_unreachable = true
+enable_error_code = ["redundant-expr", "truthy-bool", "redundant-self"]
 mypy_path = ["src/py"]
 files = [
     "src/py/vertebra",

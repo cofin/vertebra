@@ -245,7 +245,8 @@ def test_context_init_validation_and_prevalidated_scope_index() -> None:
     unfrozen = DIRegistry()
     auto_ctx = DIContext(unfrozen, "app")
     assert unfrozen.is_frozen is True
-    assert auto_ctx.closed is False
+    closed_before = auto_ctx.closed
+    assert closed_before is False
     auto_ctx.close()
     assert auto_ctx.closed is True
 
@@ -699,13 +700,14 @@ async def test_double_yield_generator_raises_di_exception(mode: str) -> None:
 async def test_empty_generator_without_yield_raises_di_exception(is_async: bool) -> None:
     """Verify a generator provider returning without yielding raises DIException."""
 
+    empty_values: tuple[int, ...] = ()
+
     def empty_sync() -> Generator[int, None, None]:
-        if False:
-            yield 1
+        yield from empty_values
 
     async def empty_async() -> AsyncGenerator[int, None]:
-        if False:
-            yield 1
+        for value in empty_values:
+            yield value
 
     registry = DIRegistry([Provider(empty_async if is_async else empty_sync, key="empty", scope="request")]).freeze()
 

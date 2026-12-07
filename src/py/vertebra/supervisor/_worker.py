@@ -176,18 +176,11 @@ def _build_app_asgi_adapter(app: Vertebra) -> Callable[..., Any]:
         if inspect.isawaitable(result):
             result = await result
         coerced = _coerce_response(result, 0)
-        raw_headers = [
-            (
-                k if isinstance(k, bytes) else k.encode("latin-1"),
-                v if isinstance(v, bytes) else v.encode("latin-1"),
-            )
-            for k, v in coerced.headers
-        ]
         await send(
             {
                 "type": "http.response.start",
                 "status": coerced.status,
-                "headers": raw_headers,
+                "headers": coerced.headers,
             }
         )
         await send({"type": "http.response.body", "body": coerced.body, "more_body": False})

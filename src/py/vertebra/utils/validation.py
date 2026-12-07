@@ -94,7 +94,7 @@ def contains_control_or_whitespace(value: str) -> bool:
 
 
 def validate_https_url(
-    url: str,
+    url: object,
     *,
     origin_only: bool = False,
     allow_loopback_http: bool = False,
@@ -164,7 +164,7 @@ def validate_https_url(
 
 
 def validate_strict_audiences(
-    audiences: str | Sequence[str],
+    audiences: object,
     *,
     label: str = "audience",
 ) -> tuple[str, ...]:
@@ -181,8 +181,9 @@ def validate_strict_audiences(
         ValueError: When no audiences are given or any entry is empty or contains
             control or whitespace characters.
     """
+    raw_items: Sequence[object]
     if isinstance(audiences, str):
-        raw_items: Sequence[str] = (audiences,)
+        raw_items = (audiences,)
     elif isinstance(audiences, (bytes, bytearray)) or not isinstance(audiences, Sequence):
         msg = f"{label} must be a string or sequence of strings"
         raise ValueError(msg)

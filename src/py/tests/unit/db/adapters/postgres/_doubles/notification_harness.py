@@ -362,11 +362,13 @@ class _ServerSession:
                 self._prepared = {k: v for k, v in self._prepared.items() if not k}
             qcount = len(self._queries)
             if self._query_waiters:
-                self._query_waiters = [
-                    (loop, target, ev)
-                    for loop, target, ev in self._query_waiters
-                    if not (qcount >= target and (loop.call_soon_threadsafe(ev.set) or True))
-                ]
+                remaining_waiters: list[tuple[asyncio.AbstractEventLoop, int, asyncio.Event]] = []
+                for loop, target, ev in self._query_waiters:
+                    if qcount >= target:
+                        loop.call_soon_threadsafe(ev.set)
+                    else:
+                        remaining_waiters.append((loop, target, ev))
+                self._query_waiters = remaining_waiters
 
     def _mark_closed(self) -> None:
         """Mark the session socket terminated."""
@@ -430,11 +432,13 @@ class _ScriptedNotificationServer:
         """Notify Condition and async waiters under self._cond."""
         self._cond.notify_all()
         if self._accept_waiters:
-            self._accept_waiters = [
-                (loop, target, ev)
-                for loop, target, ev in self._accept_waiters
-                if not (self._accept_count >= target and (loop.call_soon_threadsafe(ev.set) or True))
-            ]
+            remaining_waiters: list[tuple[asyncio.AbstractEventLoop, int, asyncio.Event]] = []
+            for loop, target, ev in self._accept_waiters:
+                if self._accept_count >= target:
+                    loop.call_soon_threadsafe(ev.set)
+                else:
+                    remaining_waiters.append((loop, target, ev))
+            self._accept_waiters = remaining_waiters
 
     def _on_session_closed(self) -> None:
         """Wake Condition waiters when a session closes."""

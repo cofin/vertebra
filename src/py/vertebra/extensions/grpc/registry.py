@@ -393,7 +393,7 @@ class GrpcServiceRegistry:
         return msg_cls in self._proto_codecs or _is_protobuf_type(msg_cls)
 
     @staticmethod
-    def _supports_msgpack(msg_cls: type[Any]) -> bool:
+    def _supports_msgpack(msg_cls: object) -> bool:
         return isinstance(msg_cls, type) and issubclass(msg_cls, msgspec.Struct)
 
     def _resolve_codec(

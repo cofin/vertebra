@@ -409,14 +409,14 @@ class ToolHandlers(CoreBase):
     @staticmethod
     def _arguments_digest(arguments: Mapping[str, Any]) -> str:
         raw = encode_json_sorted(dict(arguments))
-        return hashlib.sha256(raw if isinstance(raw, bytes) else raw.encode("utf-8")).hexdigest()
+        return hashlib.sha256(raw).hexdigest()
 
     @staticmethod
     def _build_confirmation_input_request(tool_name: str, arguments: Mapping[str, Any]) -> MCPInputRequest:
         summary = f"Confirm execution of tool '{tool_name}'"
         if arguments:
             encoded_args = encode_json_sorted(dict(arguments))
-            args_text = encoded_args.decode("utf-8") if isinstance(encoded_args, bytes) else str(encoded_args)
+            args_text = encoded_args.decode("utf-8")
             summary = f"{summary} with arguments {args_text}"
         return MCPInputRequest(
             method="elicitation/create",
@@ -636,10 +636,7 @@ class ToolHandlers(CoreBase):
             if (
                 not effective_error
                 and raw_result.structuredContent is not None
-                and not (
-                    isinstance(raw_result.structuredContent, Mapping)
-                    and self._is_raw_content_block(raw_result.structuredContent)
-                )
+                and not self._is_raw_content_block(raw_result.structuredContent)
             ):
                 output["structuredContent"] = raw_result.structuredContent
             return output

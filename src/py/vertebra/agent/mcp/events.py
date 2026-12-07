@@ -205,7 +205,7 @@ class EventsBinding:
         page_size: int = 50,
         max_events: int = 100,
     ) -> None:
-        if not sources or not callable(authorize) or page_size <= 0 or max_events <= 0:
+        if not sources or page_size <= 0 or max_events <= 0:
             msg = "Events require poll sources, authorization, and positive result bounds"
             raise ValueError(msg)
         if cursor_secret is not None and len(cursor_secret) < 32:

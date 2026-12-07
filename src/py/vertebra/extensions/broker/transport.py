@@ -333,9 +333,7 @@ class _BaseSHMBrokerTransport:
             return self._request_seq
 
     def _attach_unix_socket(self, socket_path: str) -> LeaseBroker:
-        if self._config.attach_secret is None or (
-            isinstance(self._config.attach_secret, (bytes, str)) and len(self._config.attach_secret) == 0
-        ):
+        if not self._config.attach_secret:
             raise BrokerAuthenticationError("attach_secret is required when attaching over Unix domain socket")
         raw_fd, shm_size = BrokerAttachClient.attach(
             socket_path,

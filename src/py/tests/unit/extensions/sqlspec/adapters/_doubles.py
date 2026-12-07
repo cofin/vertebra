@@ -300,7 +300,7 @@ class RecordingSyncConn:
         if self.scalar is not None:
             return [(self.scalar,)], (self.columns or ["val"])
         cols = self.columns or (list(self.rows[0].keys()) if self.rows else [])
-        tuple_rows = [tuple(row[col] for col in cols) if isinstance(row, dict) else tuple(row) for row in self.rows]
+        tuple_rows = [tuple(row[col] for col in cols) for row in self.rows]
         return tuple_rows, cols
 
     def select(self, sql: str, parameters: Any = None, **kwargs: Any) -> list[dict[str, Any]]:
@@ -390,7 +390,7 @@ class RecordingAsyncConn:
         _ = kwargs
         self.calls.append(("execute_with_description", sql, parameters))
         cols = self.columns or (list(self.rows[0].keys()) if self.rows else [])
-        tuple_rows = [tuple(row[col] for col in cols) if isinstance(row, dict) else tuple(row) for row in self.rows]
+        tuple_rows = [tuple(row[col] for col in cols) for row in self.rows]
         return tuple_rows, cols
 
     async def select(self, sql: str, parameters: Any = None, **kwargs: Any) -> list[dict[str, Any]]:

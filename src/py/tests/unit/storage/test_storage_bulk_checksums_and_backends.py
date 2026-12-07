@@ -1479,12 +1479,14 @@ def test_sqlspec_object_store_backend_signing_and_registry_alias() -> None:
         ),
     )
     assert signed_backend.supports_signing is True
-    single_url = signed_backend.sign_sync("exports/data.parquet", expires_in=300)
-    assert isinstance(single_url, str) and "X-Amz-Signature=" in single_url
-    batch_urls = asyncio.run(
+    single_url: object = signed_backend.sign_sync("exports/data.parquet", expires_in=300)
+    assert isinstance(single_url, str)
+    assert "X-Amz-Signature=" in single_url
+    batch_urls: object = asyncio.run(
         signed_backend.sign_async(["exports/a.parquet", "exports/b.parquet"], expires_in=300, for_upload=True)
     )
-    assert isinstance(batch_urls, list) and len(batch_urls) == 2
+    assert isinstance(batch_urls, list)
+    assert len(batch_urls) == 2
 
     registry = ObjectStoreRegistry()
     assert isinstance(registry, StorageRegistry)

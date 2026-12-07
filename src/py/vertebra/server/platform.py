@@ -754,7 +754,7 @@ class HealthProbeServer:
             raw_backlog = self._metrics_provider()
             if inspect.isawaitable(raw_backlog):
                 raw_backlog = await raw_backlog
-            if isinstance(raw_backlog, collections.abc.Mapping) and raw_backlog:
+            if raw_backlog:
                 lines.extend(
                     (
                         "# HELP vertebra_worker_queue_backlog Pending queued task count per queue.",
