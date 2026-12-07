@@ -50,6 +50,7 @@ from vertebra.db.adapters.valkey import (
 from vertebra.db.cdc import ChangeFeed
 from vertebra.db.driver import AsyncNotificationSource, NotificationEvent, SyncNotificationSource
 from vertebra.db.driver._resp_notify import _hydrate_payload
+from vertebra.extensions.litestar import ChannelsBackend, MemoryStore
 from vertebra.server._channels import ChannelBus
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import reset_dependency_cache
@@ -1472,3 +1473,45 @@ async def test_driver_slot_map_delegates_cluster_slots_and_moved(
             assert ["ASKING"] in node3_commands
         finally:
             await settle(mode, driver.close())
+
+
+@pytest.mark.anyio
+async def test_valkey_resp3_client_tracking_and_litestar_integration(resp3_server: Resp3FakeServer) -> None:
+    """Verify Valkey RESP3 handshake, client-side cache invalidation push, and Litestar Store/Channels."""
+    vcfg = ValkeyConfig(
+        url="valkeys://cache.internal:6379/0",
+        enable_client_side_caching=True,
+        client_tracking_prefixes=("user:", "session:"),
+    )
+    assert vcfg.uses_tls is True
+    cmds = vcfg.build_handshake_commands()
+    assert len(cmds) == 2
+    assert b"HELLO" in cmds[0]
+    assert b"TRACKING" in cmds[1]
+    assert b"BCAST" in cmds[1]
+
+    mem_vcfg = ValkeyConfig(
+        url=resp3_server.valkey_url,
+        enable_client_side_caching=True,
+        client_tracking_prefixes=("user:", "session:"),
+    )
+    vdriver = AsyncValkeyDriver(mem_vcfg)
+    await vdriver.set("user:1", b"alice")
+    assert vdriver.cached_keys == ("user:1",)
+    assert await vdriver.get("user:1") == b"alice"
+    evicted = vdriver.handle_invalidation_push(["user:1"])
+    assert evicted == 1
+    assert not vdriver.cached_keys
+    await vdriver.close()
+
+    store = MemoryStore.from_valkey(resp3_server.valkey_url)
+    await store.set("k1", "v1", expires_in=60)
+    assert await store.get("k1") == b"v1"
+    if store.driver is not None:
+        await store.driver.close()
+
+    channels = ChannelsBackend(history=5)
+    await channels.on_startup()
+    await channels.publish(b"hello", ["topic-a"])
+    assert await channels.get_history("topic-a") == [b"hello"]
+    await channels.on_shutdown()

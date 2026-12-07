@@ -1,19 +1,22 @@
-"""Unit tests for unified SQL database driver contracts and cloud DB-API semantics."""
+"""Unit tests for unified SQL database driver contracts, transaction rollbacks, and optional dependencies."""
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import decimal
-import gc
-import importlib.util
+import importlib
 import re
 import sqlite3
+import sys
+import threading
 import uuid
-import weakref
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, Literal, cast
 
+import msgspec
 import pytest
+from anyio import Event, create_task_group
 
 from tests.unit.db.adapters.postgres._doubles.ports import (
     FakeAsyncPostgresPool,
@@ -21,20 +24,32 @@ from tests.unit.db.adapters.postgres._doubles.ports import (
     FakeSyncPostgresPool,
 )
 from vertebra._mysql import MySQLWireTestServer
-from vertebra._vertebra import LeaseBroker
+from vertebra._vertebra import ProgrammingError
 from vertebra.db import (
     ArrowCursor,
     DatabaseError,
+    DatabaseRegistry,
     IntegrityError,
     NotFoundError,
+    NotSupportedError,
     OperationalError,
-    PoolExhaustedError,
-    ProgrammingError,
 )
 from vertebra.db.adapters.bigquery import AsyncBigQueryDriver, BigQueryConfig, SyncBigQueryDriver
-from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
+from vertebra.db.adapters.duckdb import (
+    AsyncDuckDBDriver,
+    DuckDBConfig,
+    DuckDBSecretConfig,
+    SyncDuckDBDriver,
+)
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
+from vertebra.db.adapters.oracle import (
+    AsyncOracleDriver,
+    OracleConfig,
+    OracleDriverFeatures,
+    OracleTopologyConfig,
+    SyncOracleDriver,
+)
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig, SyncPostgreSQLDriver
 from vertebra.db.adapters.spanner import (
     AsyncSpannerDriver,
@@ -46,32 +61,37 @@ from vertebra.db.adapters.spanner import (
 )
 from vertebra.db.adapters.spanner.change_stream import AsyncSpannerChangeStreamSource, SyncSpannerChangeStreamSource
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
-from vertebra.db.dbapi import AsyncDBAPIConnection, NotSupportedError, SyncDBAPIConnection
+from vertebra.db.dbapi import (
+    AsyncDBAPIConnection,
+    InterfaceError,
+    SyncDBAPIConnection,
+)
 from vertebra.db.driver._common import (
     SPANGRES_DIALECT_TAG,
-    BaseDatabaseConfig,
-    CommonDriverMixin,
 )
 from vertebra.db.driver.capabilities import AsyncChangeSource, SyncChangeSource
 from vertebra.db.registry import REGISTERED_CONFIG_TYPES
-from vertebra.extensions.broker import (
-    AsyncSHMBrokerTransport,
-    BrokerConfig,
-    SyncBrokerLeaseSource,
-    SyncSHMBrokerTransport,
-)
 from vertebra.extensions.sqlalchemy import dialects
 from vertebra.extensions.sqlalchemy.async_adapter import AsyncAdapt_vertebra_connection, SQLAlchemyAsyncDBAPI
+from vertebra.extensions.sqlspec.adapters import (
+    MSSQLSyncConfig,
+    OracleSyncConfig,
+    PostgresSyncConfig,
+)
+from vertebra.typing import (
+    ImproperConfigurationError,
+    MissingDependencyError,
+    reset_dependency_cache,
+)
 from vertebra.utils.serializers import (
     decode_json,
     encode_json,
 )
-
-if TYPE_CHECKING:
-    pass
-
+from vertebra.utils.sync_tools import SyncPool
 
 _DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
+
+
 _HAS_SQLALCHEMY_GCP = (
     importlib.util.find_spec("sqlalchemy_bigquery") is not None
     and importlib.util.find_spec("google.cloud") is not None
@@ -1219,232 +1239,380 @@ async def test_dialect_tag_uniqueness_deterministic_file_urls_and_spanner_cdc_pr
     assert [ev async for ev in async_source.stream()] == []
 
 
-class _LeaseTestConfig(BaseDatabaseConfig, frozen=True, gc=False):
-    """Minimal database config struct for lease helper contract tests."""
+class _MockLeaseGrant:
+    __slots__ = ("_broker", "generation", "slot_index")
 
-
-class _LeaseTestDriver(CommonDriverMixin[_LeaseTestConfig]):
-    """Minimal driver subclass exposing CommonDriverMixin lease helpers."""
-
-    __slots__ = ("__weakref__",)
-
-
-class _SelfReleasingLease:
-    """Lease double exposing a synchronous release() method."""
-
-    __slots__ = ("releases",)
-
-    def __init__(self) -> None:
-        self.releases = 0
+    def __init__(self, broker: _MockBroker | None = None, slot_index: int = 0, generation: int = 1) -> None:
+        self._broker = broker
+        self.slot_index = slot_index
+        self.generation = generation
 
     def release(self) -> None:
-        self.releases += 1
+        if self._broker is not None:
+            self._broker.release(self.slot_index, self.generation)
 
 
-class _RecordingLeaseSource:
-    """Protocol-conforming SyncBrokerLeaseSource double recording acquire and quarantine calls."""
+class _MockStatementEntry:
+    __slots__ = ("compiled_sql", "param_count", "param_plan")
 
-    def __init__(self, *, fail_acquire: bool = False, lease: Any = None) -> None:
-        self.fail_acquire = fail_acquire
-        self.lease = lease if lease is not None else _SelfReleasingLease()
-        self.acquired: list[tuple[str | None, int | None]] = []
-        self.quarantined: list[Any] = []
-
-    def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> Any:
-        self.acquired.append((bind_key, worker_id))
-        if self.fail_acquire:
-            return None
-        return self.lease
-
-    def quarantine(self, lease: Any) -> None:
-        self.quarantined.append(lease)
+    def __init__(self, param_count: int, compiled_sql: bytes, param_plan: bytes) -> None:
+        self.param_count = param_count
+        self.compiled_sql = compiled_sql
+        self.param_plan = param_plan
 
 
-class _RecordingLeaseClient:
-    """Native client double recording attach_lease calls."""
-
+class _MockStatementCache:
     def __init__(self) -> None:
-        self.attached: list[Any] = []
+        self.entries: dict[tuple[int, bytes], _MockStatementEntry] = {}
+        self.hits: int = 0
+        self.misses: int = 0
 
-    def attach_lease(self, releaser: Any) -> None:
-        self.attached.append(releaser)
+    def lookup(self, dialect_tag: int, raw_sql: bytes) -> _MockStatementEntry | None:
+        if not isinstance(raw_sql, bytes):
+            msg = "raw_sql must be bytes"
+            raise TypeError(msg)
+        key = (dialect_tag, raw_sql)
+        if key in self.entries:
+            self.hits += 1
+            return self.entries[key]
+        self.misses += 1
+        return None
 
-
-def _direct_and_arg_referents(obj: Any) -> list[Any]:
-    """Return direct gc referents and elements of any referent tuples."""
-    referents = gc.get_referents(obj)
-    expanded: list[Any] = list(referents)
-    for item in referents:
-        if isinstance(item, tuple):
-            expanded.extend(item)
-    return expanded
-
-
-@pytest.mark.parametrize("shape", ["native_broker", "sync_transport", "self_releasing"])
-def test_driver_releases_broker_lease_for_each_broker_shape(shape: str) -> None:
-    """Public driver checkout and commit acquire and release one lease for every typed broker shape."""
-    cfg = PostgreSQLConfig(dsn="postgresql://localhost/test")
-    pool = FakeSyncPostgresPool(FakePostgresCluster())
-    if shape == "native_broker":
-        broker = LeaseBroker(pool_size=1, max_overflow=0)
-        driver = SyncPostgreSQLDriver(cfg, pool=pool, broker=broker)
-        try:
-            driver.begin()
-            assert broker.stats().active_leases == 1
-            driver.commit()
-            assert broker.stats().active_leases == 0
-            assert broker.stats().total_released == 1
-        finally:
-            driver.close()
-    elif shape == "sync_transport":
-        transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
-        driver = SyncPostgreSQLDriver(cfg, pool=pool, broker=transport)
-        try:
-            driver.begin()
-            assert transport.metrics().active_leases == 1
-            driver.commit()
-            assert transport.metrics().active_leases == 0
-            assert transport.metrics().total_released == 1
-        finally:
-            driver.close()
-    else:
-        self_lease = _SelfReleasingLease()
-        source = _RecordingLeaseSource(lease=self_lease)
-        assert isinstance(source, SyncBrokerLeaseSource)
-        driver = SyncPostgreSQLDriver(cfg, pool=pool, broker=source)
-        try:
-            driver.begin()
-            assert len(source.acquired) == 1
-            assert self_lease.releases == 0
-            driver.commit()
-            assert self_lease.releases == 1
-        finally:
-            driver.close()
+    def insert(
+        self,
+        dialect_tag: int,
+        raw_sql: bytes,
+        param_count: int,
+        compiled_sql: bytes,
+        param_plan: bytes,
+    ) -> bool:
+        if not isinstance(raw_sql, bytes):
+            msg = "raw_sql must be bytes"
+            raise TypeError(msg)
+        self.entries[(dialect_tag, raw_sql)] = _MockStatementEntry(param_count, compiled_sql, param_plan)
+        return True
 
 
-def test_lease_releaser_holds_no_driver_reference() -> None:
-    """_lease_releaser references only the broker and lease, allowing driver collection."""
-    broker = LeaseBroker(pool_size=1, max_overflow=0)
-    driver = _LeaseTestDriver(_LeaseTestConfig(), broker=broker)
-    client = _RecordingLeaseClient()
-    assert driver._attach_checkout_lease(client) is True
-    assert len(client.attached) == 1
-    assert broker.stats().active_leases == 1
-    releaser = client.attached[0]
+class _MockBroker:
+    def __init__(self) -> None:
+        self.acquired: int = 0
+        self.released: int = 0
+        self._statement_cache = _MockStatementCache()
 
-    referents = _direct_and_arg_referents(releaser)
-    assert any(ref is broker for ref in referents)
-    assert all(ref is not driver for ref in referents)
+    def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> _MockLeaseGrant:
+        _ = (bind_key, worker_id)
+        self.acquired += 1
+        return _MockLeaseGrant(self, slot_index=0, generation=self.acquired)
 
-    driver_ref = weakref.ref(driver)
-    del driver
-    gc.collect()
-    assert driver_ref() is None
+    def release(self, slot_index: int, generation: int) -> bool:
+        _ = (slot_index, generation)
+        self.released += 1
+        return True
 
-    releaser()
-    assert broker.stats().active_leases == 0
-    assert broker.stats().total_released == 1
+    def quarantine(self, lease: Any, /) -> None:
+        _ = lease
 
-
-@pytest.mark.parametrize(
-    ("broker_mode", "expected_attached"),
-    [
-        ("none", False),
-        ("native", True),
-        ("sync_source", True),
-    ],
-)
-def test_attach_checkout_lease_behavior(broker_mode: str, expected_attached: bool) -> None:
-    """_attach_checkout_lease attaches a callable on granted acquire and skips when no broker is attached."""
-    client = _RecordingLeaseClient()
-    if broker_mode == "none":
-        driver = _LeaseTestDriver(_LeaseTestConfig(), broker=None)
-        assert driver._attach_checkout_lease(client, timeout_ms=250) is expected_attached
-        assert client.attached == []
-    elif broker_mode == "native":
-        native = LeaseBroker(pool_size=1, max_overflow=0)
-        driver = _LeaseTestDriver(_LeaseTestConfig(), broker=native)
-        assert driver._attach_checkout_lease(client, timeout_ms=250) is expected_attached
-        assert native.stats().active_leases == 1
-        assert len(client.attached) == 1
-        assert callable(client.attached[0])
-        client.attached[0]()
-        assert native.stats().active_leases == 0
-    else:
-        self_lease = _SelfReleasingLease()
-        source = _RecordingLeaseSource(lease=self_lease)
-        driver = _LeaseTestDriver(_LeaseTestConfig(), broker=source)
-        assert driver._attach_checkout_lease(client, timeout_ms=250) is expected_attached
-        assert len(source.acquired) == 1
-        assert len(client.attached) == 1
-        client.attached[0]()
-        assert self_lease.releases == 1
+    def statement_cache(self) -> _MockStatementCache:
+        return self._statement_cache
 
 
-def test_attach_checkout_lease_raises_when_the_broker_refuses() -> None:
-    """A refused checkout lease raises ``PoolExhaustedError`` and attaches nothing."""
-    client = _RecordingLeaseClient()
-    source = _RecordingLeaseSource(fail_acquire=True)
-    driver = _LeaseTestDriver(_LeaseTestConfig(), broker=source)
+class _LedgerRow(msgspec.Struct, frozen=True, gc=False):
+    """Typed row schema for verifying C-API vectorcall hydration across database drivers."""
 
-    with pytest.raises(PoolExhaustedError, match=r"within 0\.25s"):
-        driver._attach_checkout_lease(client, timeout_ms=250)
-
-    assert len(source.acquired) == 1
-    assert client.attached == []
+    id: int
+    label: str
 
 
-def test_lease_wait_defaults_to_thirty_seconds_without_an_acquire_timeout() -> None:
-    """A config without ``acquire_timeout`` waits 30 seconds for a lease, matching the native pools."""
-    broker = LeaseBroker(pool_size=1, max_overflow=0)
-    driver = _LeaseTestDriver(_LeaseTestConfig(), broker=broker)
+def test_driver_schema_hydration_load_from_arrow_and_topologies() -> None:
+    """Verify schema_type C-API hydration, load_from_arrow, derive_direct_config, OracleTopologyConfig, and DuckDBSecretConfig."""
+    pg_cfg = PostgreSQLConfig(
+        dsn="postgresql://localhost:6432/app",
+        direct_dsn="postgresql://localhost:5432/app",
+        pooler_mode="transaction",
+        pgbouncer=True,
+    )
+    assert pg_cfg.effective_statement_cache_size == 0
+    direct_pg = pg_cfg.derive_direct_config()
+    assert direct_pg.dsn == "postgresql://localhost:5432/app"
+    assert direct_pg.pooler_mode == "session"
+    assert direct_pg.pgbouncer is False
 
-    assert driver._lease_timeout_ms() == 30_000
+    with pytest.raises(ImproperConfigurationError):
+        PostgreSQLConfig(
+            cloud_sql_instance="p:r:i",
+            alloydb_instance_uri="projects/p/locations/r/clusters/c/instances/i",
+        )
+
+    pg_sync_adapter = PostgresSyncConfig(pg_cfg)
+    direct_sync_adapter = pg_sync_adapter.derive_direct_config()
+    assert direct_sync_adapter.driver_config.pooler_mode == "session"
+
+    topo = OracleTopologyConfig(
+        hosts=("rac1.internal", "rac2.internal"),
+        port=1521,
+        service_name="PROD_SVC",
+        load_balance=True,
+        failover=True,
+    )
+    tns_topo = topo.to_tns_descriptor()
+    assert "(LOAD_BALANCE=ON)" in tns_topo
+    assert "(FAILOVER=ON)" in tns_topo
+    assert "(HOST=rac1.internal)" in tns_topo
+    assert "(HOST=rac2.internal)" in tns_topo
+
+    ora_cfg = OracleConfig(
+        topology=topo,
+        driver_features=OracleDriverFeatures(enable_lowercase_column_names=True),
+    )
+    derived_ora = ora_cfg.derive_pool(service_name="REPORT_SVC", edition="V2")
+    assert derived_ora.service_name == "REPORT_SVC"
+    assert derived_ora.edition == "V2"
+
+    secret = DuckDBSecretConfig(
+        name="s3_prod",
+        secret_type="s3",
+        value={
+            "key_id": "key1",
+            "secret": "sec1",
+            "region": "us-west-2",
+            "endpoint": "127.0.0.1:9000",
+        },
+    )
+    duck_cfg = DuckDBConfig(secrets=(secret,))
+    stmts = duck_cfg.bootstrap_statements()
+    assert any("CREATE OR REPLACE TEMPORARY SECRET s3_prod" in s for s in stmts)
+
+    sqlite_drv = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
+    sqlite_drv.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+    inserted = sqlite_drv.load_from_arrow(
+        "items",
+        [{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}],
+    )
+    assert inserted == 2
+    hydrated = sqlite_drv.select(
+        "SELECT id, label FROM items ORDER BY id",
+        schema_type=_LedgerRow,
+    )
+    assert hydrated == [_LedgerRow(id=1, label="alpha"), _LedgerRow(id=2, label="beta")]
+    assert sqlite_drv.select_one(
+        "SELECT id, label FROM items WHERE id = ?",
+        (1,),
+        schema_type=_LedgerRow,
+    ) == _LedgerRow(id=1, label="alpha")
+    sqlite_drv.close()
 
 
-def test_acquire_broker_lease_supports_native_transport_and_custom_source() -> None:
-    """_acquire_broker_lease works with LeaseBroker, SyncSHMBrokerTransport, and SyncBrokerLeaseSource."""
-    native = LeaseBroker(pool_size=1, max_overflow=0)
-    native_driver = _LeaseTestDriver(_LeaseTestConfig(), broker=native)
-    grant = native_driver._acquire_broker_lease(timeout_ms=125)
-    assert grant is not None
-    assert native.stats().active_leases == 1
-    native_driver._release_pid_lease(grant)
-    assert native.stats().active_leases == 0
+@pytest.mark.parametrize("engine", ["oracle", "mssql"])
+def test_enterprise_drivers_raise_missing_dependency_when_native_module_absent(
+    engine: Literal["oracle", "mssql"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oracle and MSSQL sync/async drivers, registry, SQLSpec sync session, and DB-API raise MissingDependencyError."""
+    spec: dict[str, Any] = {
+        "oracle": {
+            "module": "vertebra._oracle",
+            "extra": "oracle",
+            "sync_driver": SyncOracleDriver,
+            "async_driver": AsyncOracleDriver,
+            "config_cls": OracleConfig,
+            "driver_url": "oracle://u:p@db:1521/svc",
+            "registry_url": "oracle://scott:tiger@localhost:1521/FREEPDB1",
+            "sync_config_cls": OracleSyncConfig,
+            "dbapi_url": "oracle+vtb://localhost:1521/FREEPDB1",
+        },
+        "mssql": {
+            "module": "vertebra._mssql",
+            "extra": "mssql",
+            "sync_driver": SyncMSSQLDriver,
+            "async_driver": AsyncMSSQLDriver,
+            "config_cls": MSSQLConfig,
+            "driver_url": "mssql://sa:secret@localhost:1433/master",
+            "registry_url": "sqlserver://sa:secret@localhost:1433/master",
+            "sync_config_cls": MSSQLSyncConfig,
+            "dbapi_url": "mssql+vtb://localhost:1433/master",
+        },
+    }[engine]
+    module_name: str = spec["module"]
+    extra: str = spec["extra"]
+    pkg_pattern = rf"vertebra-core\[{extra}\]"
+    monkeypatch.setitem(sys.modules, module_name, None)
+    reset_dependency_cache(module_name)
+    try:
+        with pytest.raises(MissingDependencyError) as exc_info:
+            spec["sync_driver"](spec["config_cls"].from_url(spec["driver_url"]))
+        assert exc_info.value.package == f"vertebra-core[{extra}]"
+        assert exc_info.value.hint == f"Install it with: uv add vertebra-core[{extra}]"
+        assert isinstance(exc_info.value, ImportError)
 
-    transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
-    transport_driver = _LeaseTestDriver(_LeaseTestConfig(), broker=transport)
-    sync_lease = transport_driver._acquire_broker_lease(timeout_ms=125)
-    assert transport.metrics().active_leases == 1
-    transport_driver._release_pid_lease(sync_lease)
-    assert transport.metrics().active_leases == 0
+        with pytest.raises(MissingDependencyError, match=pkg_pattern):
+            spec["async_driver"]()
 
-    self_lease = _SelfReleasingLease()
-    source = _RecordingLeaseSource(lease=self_lease)
-    source_driver = _LeaseTestDriver(_LeaseTestConfig(), broker=source)
-    acquired = source_driver._acquire_broker_lease(timeout_ms=125)
-    assert acquired is self_lease
-    assert len(source.acquired) == 1
-    source_driver._release_pid_lease(acquired)
-    assert self_lease.releases == 1
+        with pytest.raises(MissingDependencyError, match=pkg_pattern):
+            DatabaseRegistry().get_shared_driver(spec["config_cls"]())
+
+        with pytest.raises(MissingDependencyError, match=pkg_pattern):
+            DatabaseRegistry().get_shared_sync_driver(spec["registry_url"])
+
+        cfg = spec["sync_config_cls"]()
+        assert cfg.is_async is False
+        with pytest.raises(MissingDependencyError, match=pkg_pattern), cfg.provide_session():
+            pass
+
+        with pytest.raises(InterfaceError, match=pkg_pattern) as dbapi_exc:
+            SyncDBAPIConnection(spec["dbapi_url"], broker=_MockBroker())
+        assert isinstance(dbapi_exc.value.__cause__, MissingDependencyError)
+    finally:
+        reset_dependency_cache(module_name)
 
 
-def test_driver_rejects_non_conforming_broker_without_quarantine() -> None:
-    """CommonDriverMixin rejects duck-typed brokers lacking quarantine() with TypeError."""
+def test_sync_transaction_rolls_back_base_exception() -> None:
+    """An interrupted transaction discards its writes and permits the next transaction."""
+    with SyncSQLiteDriver() as driver:
+        driver.execute("CREATE TABLE interrupted (value INTEGER)")
+        with pytest.raises(KeyboardInterrupt), driver.transaction():
+            driver.execute("INSERT INTO interrupted VALUES (?)", (1,))
+            raise KeyboardInterrupt
+        assert driver.select_value("SELECT COUNT(*) FROM interrupted") == 0
+        with driver.transaction():
+            driver.execute("INSERT INTO interrupted VALUES (?)", (2,))
+        assert driver.execute_tuples("SELECT value FROM interrupted") == [(2,)]
 
-    class _AcquireReleaseOnlyBroker:
-        def acquire(self, pid: int, timeout_ms: int = 5000) -> object:
-            _ = (pid, timeout_ms)
-            return object()
 
-        def release(self, slot_index: int, generation: int) -> None:
-            _ = (slot_index, generation)
+@pytest.mark.anyio
+async def test_async_transaction_rolls_back_cancelled_task() -> None:
+    """Cancelling a task rolls back its transaction before another task reuses the driver."""
+    async with AsyncSQLiteDriver() as driver:
+        await driver.execute("CREATE TABLE interrupted (value INTEGER)")
+        inserted = asyncio.Event()
 
-    with pytest.raises(TypeError, match=r"SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
-        _LeaseTestDriver(_LeaseTestConfig(), broker=cast("Any", _AcquireReleaseOnlyBroker()))
-    with pytest.raises(TypeError, match=r"SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
-        _LeaseTestDriver(_LeaseTestConfig(), broker=cast("Any", object()))
+        async def insert_until_cancelled() -> None:
+            async with driver.transaction():
+                await driver.execute("INSERT INTO interrupted VALUES (?)", (1,))
+                inserted.set()
+                await asyncio.Event().wait()
 
-    async_transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
-    async_driver = _LeaseTestDriver(_LeaseTestConfig(), broker=async_transport)
-    assert async_driver.broker is async_transport
+        task = asyncio.create_task(insert_until_cancelled())
+        await inserted.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await driver.select_value("SELECT COUNT(*) FROM interrupted") == 0
+        async with driver.transaction():
+            await driver.execute("INSERT INTO interrupted VALUES (?)", (2,))
+        assert await driver.execute_tuples("SELECT value FROM interrupted") == [(2,)]
+
+
+@pytest.mark.anyio
+async def test_async_transaction_rolls_back_anyio_cancel_scope() -> None:
+    """Level cancellation cannot interrupt rollback before another transaction starts."""
+    async with AsyncSQLiteDriver() as driver:
+        await driver.execute("CREATE TABLE interrupted (value INTEGER)")
+        inserted = Event()
+
+        async def insert_until_cancelled() -> None:
+            async with driver.transaction():
+                await driver.execute("INSERT INTO interrupted VALUES (?)", (1,))
+                inserted.set()
+                await Event().wait()
+
+        async with create_task_group() as group:
+            group.start_soon(insert_until_cancelled)
+            await inserted.wait()
+            group.cancel_scope.cancel()
+        assert await driver.select_value("SELECT COUNT(*) FROM interrupted") == 0
+        async with driver.transaction():
+            await driver.execute("INSERT INTO interrupted VALUES (?)", (2,))
+        assert await driver.execute_tuples("SELECT value FROM interrupted") == [(2,)]
+
+
+@pytest.mark.anyio
+async def test_sync_pool_submit_async_coalesced_loop_wakeups() -> None:
+    """Verify SyncPool.submit_async coalesces concurrent worker thread completions via a per-loop completion queue."""
+    pool = SyncPool(max_workers=8)
+    loop = asyncio.get_running_loop()
+    orig_csts = loop.call_soon_threadsafe
+    csts_calls = 0
+
+    first_wave = threading.Barrier(2, timeout=2.0)
+    coalesce_gate = threading.Event()
+    completed = 0
+    completed_lock = threading.Lock()
+
+    def gated_csts(callback: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal csts_calls
+        csts_calls += 1
+        if csts_calls == 1:
+
+            def _gated_callback(*cb_args: Any, **cb_kwargs: Any) -> Any:
+                assert coalesce_gate.wait(timeout=2.0)
+                return callback(*cb_args, **cb_kwargs)
+
+            return orig_csts(_gated_callback, *args, **kwargs)
+        return orig_csts(callback, *args, **kwargs)
+
+    def _work(idx: int) -> int:
+        nonlocal completed
+        if idx < 2:
+            first_wave.wait()
+        with completed_lock:
+            completed += 1
+            if completed >= 32:
+                coalesce_gate.set()
+        return idx * 2
+
+    csts_attr = "call_soon_threadsafe"
+    setattr(loop, csts_attr, gated_csts)
+    try:
+        results = await asyncio.gather(*(pool.submit_async(_work, i) for i in range(64)))
+        assert results == [i * 2 for i in range(64)]
+    finally:
+        setattr(loop, csts_attr, orig_csts)
+        pool.shutdown()
+
+    assert csts_calls < 32
+
+
+def test_standalone_gcp_driver_modules_and_vertebra_clean_break() -> None:
+    """Verify vertebra._bigquery and vertebra._spanner expose free-threaded native clients."""
+    bq_mod = importlib.import_module("vertebra._bigquery")
+    spanner_mod = importlib.import_module("vertebra._spanner")
+
+    assert bq_mod.GIL_USED is False
+    assert hasattr(bq_mod, "SyncBigQueryClient")
+    assert hasattr(bq_mod, "AsyncBigQueryClient")
+
+    assert spanner_mod.GIL_USED is False
+    assert hasattr(spanner_mod, "SyncSpannerClient")
+    assert hasattr(spanner_mod, "AsyncSpannerClient")
+
+
+def test_bigquery_and_spanner_drivers_raise_missing_dependency_when_wheel_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Sync/Async BigQuery and Spanner drivers raise MissingDependencyError naming extras when wheel absent."""
+    monkeypatch.setitem(sys.modules, "vertebra._bigquery", None)
+    monkeypatch.setitem(sys.modules, "vertebra._spanner", None)
+    reset_dependency_cache("vertebra._bigquery")
+    reset_dependency_cache("vertebra._spanner")
+    try:
+        sync_bq = SyncBigQueryDriver(project_id="test-proj")
+        async_bq = AsyncBigQueryDriver(project_id="test-proj")
+        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[bigquery\]"):
+            sync_bq._ensure_client()
+        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[bigquery\]"):
+            async_bq._ensure_client()
+
+        sync_spanner = SyncSpannerDriver(project_id="test-proj", instance_id="test-inst", database_id="test-db")
+        async_spanner = AsyncSpannerDriver(project_id="test-proj", instance_id="test-inst", database_id="test-db")
+        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[spanner\]"):
+            sync_spanner._ensure_client()
+        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[spanner\]"):
+            async_spanner._ensure_client()
+    finally:
+        reset_dependency_cache("vertebra._bigquery")
+        reset_dependency_cache("vertebra._spanner")

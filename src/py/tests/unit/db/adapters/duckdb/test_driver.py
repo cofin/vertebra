@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import sys
 import uuid
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -31,6 +32,11 @@ from vertebra.db.adapters.duckdb import (
     DuckDBConfig,
     DuckDBSecretConfig,
     SyncDuckDBDriver,
+    duckdb_bootstrap_statements,
+)
+from vertebra.typing import (
+    MissingDependencyError,
+    reset_dependency_cache,
 )
 
 
@@ -1274,3 +1280,189 @@ async def test_duckdb_secret_bound_arrow_rejection_refreshes_once_with_note_on_f
         ]
     finally:
         await async_driver.close()
+
+
+_DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
+
+
+class _MockLeaseGrant:
+    __slots__ = ("_broker", "generation", "slot_index")
+
+    def __init__(self, broker: _MockBroker | None = None, slot_index: int = 0, generation: int = 1) -> None:
+        self._broker = broker
+        self.slot_index = slot_index
+        self.generation = generation
+
+    def release(self) -> None:
+        if self._broker is not None:
+            self._broker.release(self.slot_index, self.generation)
+
+
+class _MockStatementEntry:
+    __slots__ = ("compiled_sql", "param_count", "param_plan")
+
+    def __init__(self, param_count: int, compiled_sql: bytes, param_plan: bytes) -> None:
+        self.param_count = param_count
+        self.compiled_sql = compiled_sql
+        self.param_plan = param_plan
+
+
+class _MockStatementCache:
+    def __init__(self) -> None:
+        self.entries: dict[tuple[int, bytes], _MockStatementEntry] = {}
+        self.hits: int = 0
+        self.misses: int = 0
+
+    def lookup(self, dialect_tag: int, raw_sql: bytes) -> _MockStatementEntry | None:
+        if not isinstance(raw_sql, bytes):
+            msg = "raw_sql must be bytes"
+            raise TypeError(msg)
+        key = (dialect_tag, raw_sql)
+        if key in self.entries:
+            self.hits += 1
+            return self.entries[key]
+        self.misses += 1
+        return None
+
+    def insert(
+        self,
+        dialect_tag: int,
+        raw_sql: bytes,
+        param_count: int,
+        compiled_sql: bytes,
+        param_plan: bytes,
+    ) -> bool:
+        if not isinstance(raw_sql, bytes):
+            msg = "raw_sql must be bytes"
+            raise TypeError(msg)
+        self.entries[(dialect_tag, raw_sql)] = _MockStatementEntry(param_count, compiled_sql, param_plan)
+        return True
+
+
+class _MockBroker:
+    def __init__(self) -> None:
+        self.acquired: int = 0
+        self.released: int = 0
+        self._statement_cache = _MockStatementCache()
+
+    def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> _MockLeaseGrant:
+        _ = (bind_key, worker_id)
+        self.acquired += 1
+        return _MockLeaseGrant(self, slot_index=0, generation=self.acquired)
+
+    def release(self, slot_index: int, generation: int) -> bool:
+        _ = (slot_index, generation)
+        self.released += 1
+        return True
+
+    def quarantine(self, lease: Any, /) -> None:
+        _ = lease
+
+    def statement_cache(self) -> _MockStatementCache:
+        return self._statement_cache
+
+
+@pytest.mark.anyio
+async def test_duckdb_execute_many_reports_affected_rows() -> None:
+    """Batch counts reflect matching rows for sync and async UPDATE and DELETE."""
+    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    sync_driver = SyncDuckDBDriver()
+    async_driver = AsyncDuckDBDriver()
+    try:
+        sync_driver.execute("CREATE TABLE affected_rows (value INTEGER)")
+        sync_driver.execute_many("INSERT INTO affected_rows VALUES (?)", [(1,), (2,), (3,)])
+        await async_driver.execute("CREATE TABLE affected_rows (value INTEGER)")
+        await async_driver.execute_many("INSERT INTO affected_rows VALUES (?)", [(1,), (2,), (3,)])
+        assert (
+            sync_driver.execute_many("UPDATE affected_rows SET value = value + 1 WHERE value >= ?", [(0,), (0,)]) == 6
+        )
+        assert (
+            await async_driver.execute_many("UPDATE affected_rows SET value = value + 1 WHERE value >= ?", [(0,), (0,)])
+            == 6
+        )
+        assert sync_driver.execute_many("DELETE FROM affected_rows WHERE value >= ?", [(99,)]) == 0
+        assert await async_driver.execute_many("DELETE FROM affected_rows WHERE value >= ?", [(99,)]) == 0
+        assert sync_driver.execute_many("DELETE FROM affected_rows WHERE value >= ?", [(0,), (0,)]) == 3
+        assert await async_driver.execute_many("DELETE FROM affected_rows WHERE value >= ?", [(0,), (0,)]) == 3
+    finally:
+        sync_driver.close()
+        await async_driver.close()
+
+
+def test_duckdb_post_init_bootstrap_and_arrow_shm_streaming() -> None:
+    """Verify DuckDB post-init SET statements (`parquet_metadata_cache`) and zero-copy Arrow SHM streaming."""
+    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    cfg = DuckDBConfig(
+        path=":memory:",
+        memory_limit_mb=1024,
+        threads=4,
+        parquet_metadata_cache=True,
+        httpfs_connection_caching=True,
+        enable_http_metadata_cache=True,
+    )
+    stmts = duckdb_bootstrap_statements(cfg)
+    assert "SET memory_limit = '1024MB'" in stmts
+    assert "SET threads = 4" in stmts
+    assert "SET parquet_metadata_cache = true" in stmts
+    assert "SET http_keep_alive = true" in stmts
+    assert "SET enable_http_metadata_cache = true" in stmts
+
+    broker = _MockBroker()
+    driver = SyncDuckDBDriver(cfg, broker=broker)
+    assert "SET parquet_metadata_cache = true" in driver.executed_bootstrap_statements
+    driver.execute("CREATE TABLE metrics (id INTEGER, score DOUBLE)")
+    driver.execute("INSERT INTO metrics VALUES (1, 98.5), (2, 87.25)")
+    arrow_cur = driver.select_to_arrow("SELECT id, score FROM metrics ORDER BY id", threshold_rows=1)
+    assert arrow_cur.shm_region is not None
+    assert arrow_cur.to_pylist() == [{"id": 1, "score": 98.5}, {"id": 2, "score": 87.25}]
+    driver.close()
+
+
+def test_duckdb_drivers_raise_missing_dependency_when_duckdb_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SyncDuckDBDriver and AsyncDuckDBDriver raise MissingDependencyError naming vertebra-core[duckdb] when absent."""
+    monkeypatch.setitem(sys.modules, "vertebra._duckdb", None)
+    reset_dependency_cache("vertebra._duckdb")
+    try:
+        with pytest.raises(MissingDependencyError) as exc_info:
+            SyncDuckDBDriver()
+        assert exc_info.value.package == "vertebra-core[duckdb]"
+        assert exc_info.value.install_package == "vertebra-core[duckdb]"
+        assert exc_info.value.hint == "Install it with: uv add vertebra-core[duckdb]"
+
+        with pytest.raises(MissingDependencyError) as async_exc:
+            AsyncDuckDBDriver(DuckDBConfig(path=":memory:"))
+        assert async_exc.value.package == "vertebra-core[duckdb]"
+    finally:
+        reset_dependency_cache("vertebra._duckdb")
+
+
+def test_duckdb_driver_executes_on_duckdb_engine() -> None:
+    """SyncDuckDBDriver executes DuckDB-specific SQL and honors explicit transaction commit/rollback."""
+    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    driver = SyncDuckDBDriver()
+    try:
+        assert driver.select("SELECT list_value(1, 2, 3) AS xs") == [{"xs": [1, 2, 3]}]
+        assert driver.execute("CREATE TABLE tx_items (v INTEGER)") == 0
+        assert driver.execute("INSERT INTO tx_items VALUES (1), (2)") == 2
+
+        driver.begin()
+        assert driver.execute("INSERT INTO tx_items VALUES (?)", [7]) == 1
+        driver.rollback()
+        assert driver.execute_tuples("SELECT count(*) FROM tx_items") == [(2,)]
+
+        driver.begin()
+        assert driver.execute("INSERT INTO tx_items VALUES (?)", [9]) == 1
+        driver.commit()
+        assert driver.execute_tuples("SELECT max(v) FROM tx_items") == [(9,)]
+
+        driver.commit()
+        driver.rollback()
+    finally:
+        driver.close()

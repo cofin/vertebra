@@ -1,49 +1,21 @@
-"""Unit tests for driver capability protocols and registry URL parsing."""
+"""Unit tests for database driver capability protocols and record structs."""
 
 from __future__ import annotations
 
 import gc
-import importlib
-import sys
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Self
 
 import pytest
 
-import vertebra
-import vertebra._vertebra as vertebra_native
-import vertebra.db.dbapi as vertebra_dbapi
 from tests.unit.db._doubles import ConformingAsyncChangeSource, ConformingNotificationSource
 from vertebra._vertebra import VectorBatchView, VectorView
 from vertebra.db import (
-    AlloyDBConfig,
-    AsyncAlloyDBDialer,
-    AsyncCloudSQLDialer,
     ChangeEvent,
-    CloudSQLConfig,
-    DatabaseRegistry,
-    OperationalError,
-    ProgrammingError,
-    SyncAlloyDBDialer,
-    SyncCloudSQLDialer,
-    provide_driver,
-)
-from vertebra.db.adapters.bigquery import BigQueryConfig
-from vertebra.db.adapters.datafusion import DataFusionConfig, DataFusionEngine
-from vertebra.db.adapters.duckdb import DuckDBConfig
-from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
-from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
-from vertebra.db.adapters.oracle import OracleConfig
-from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig, SyncPostgreSQLDriver
-from vertebra.db.adapters.redis import RedisConfig
-from vertebra.db.adapters.spanner import (
-    SpannerConfig,
 )
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
-from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver, ValkeyConfig
 from vertebra.db.driver.capabilities import (
     AsyncChangeSource,
     AsyncNotificationSource,
@@ -60,7 +32,6 @@ from vertebra.db.driver.capabilities import (
     SyncPipelineCapable,
     SyncQueueStore,
 )
-from vertebra.typing import reset_dependency_cache
 from vertebra.utils.serializers import (
     decode_json,
     decode_msgpack,
@@ -700,43 +671,6 @@ def test_capability_protocols_runtime_isinstance_and_sqlite_negative_checks(
 
 
 @pytest.mark.anyio
-async def test_sqlspec_bases_reuse_one_exception_handler() -> None:
-    """Verify BaseSyncDriver and BaseAsyncDriver reuse a single exception handler instance across calls."""
-    pytest.importorskip("sqlspec")
-    from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
-
-    sync_native = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-    async_native = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
-    try:
-        sync_driver = BaseSyncDriver(sync_native)
-        async_driver = BaseAsyncDriver(async_native)
-        assert sync_driver.handle_database_exceptions() is sync_driver.handle_database_exceptions()
-        assert async_driver.handle_database_exceptions() is async_driver.handle_database_exceptions()
-    finally:
-        sync_native.close()
-        await async_native.close()
-
-
-@pytest.mark.parametrize(
-    ("dbapi_name", "native_name"),
-    [
-        ("Error", "DatabaseError"),
-        ("DatabaseError", "DatabaseError"),
-        ("InterfaceError", "InterfaceError"),
-        ("DataError", "DataError"),
-        ("OperationalError", "OperationalError"),
-        ("IntegrityError", "IntegrityError"),
-        ("InternalError", "InternalError"),
-        ("ProgrammingError", "ProgrammingError"),
-        ("NotSupportedError", "NotSupportedError"),
-    ],
-)
-def test_dbapi_exception_names_are_native_classes(dbapi_name: str, native_name: str) -> None:
-    """Verify each PEP 249 error name on vertebra.db.dbapi binds directly to the native vertebra._vertebra class."""
-    assert getattr(vertebra_dbapi, dbapi_name) is getattr(vertebra_native, native_name)
-
-
-@pytest.mark.anyio
 async def test_capability_protocols_static_subtyping_and_end_to_end_behavior() -> None:
     """Verify static structural typing and end-to-end execution across all capability protocols."""
     sync_capable: SyncPipelineCapable = _ConformingSyncPipelineDriver()
@@ -816,262 +750,3 @@ async def test_capability_protocols_static_subtyping_and_end_to_end_behavior() -
     assert query_vec.dimensions == 4
     hits = await pushdown.similarity_search(query_vec, table="docs", top_k=5)
     assert hits[0]["table"] == "docs" and hits[0]["dimensions"] == 4
-
-
-@pytest.mark.parametrize(
-    ("url", "expected_cls"),
-    [
-        ("postgresql://localhost:5432/appdb", PostgreSQLConfig),
-        ("postgres://localhost:5432/appdb", PostgreSQLConfig),
-        ("postgresql+vtb://localhost:5432/appdb", PostgreSQLConfig),
-        ("mysql://localhost:3306/appdb", MySQLConfig),
-        ("mariadb://localhost:3306/appdb", MySQLConfig),
-        ("sqlite:///tmp.db", SQLiteConfig),
-        ("oracle://scott:tiger@localhost:1521/FREEPDB1", OracleConfig),
-        ("mssql://sa:secret@localhost:1433/master", MSSQLConfig),
-        ("sqlserver://sa:secret@localhost:1433/master", MSSQLConfig),
-        ("duckdb:///tmp.duckdb", DuckDBConfig),
-        ("bigquery://proj/ds", BigQueryConfig),
-        ("bq://proj/ds", BigQueryConfig),
-        ("bigquery+vtb://proj/ds", BigQueryConfig),
-        ("spanner://projects/p/instances/i/databases/d", SpannerConfig),
-        ("spangres://projects/p/instances/i/databases/d", SpannerConfig),
-        ("spanner+googlesql://projects/p/instances/i/databases/d", SpannerConfig),
-        ("spanner+spangres://projects/p/instances/i/databases/d", SpannerConfig),
-        ("spanner+vtb://projects/p/instances/i/databases/d", SpannerConfig),
-        ("spangres+vertebra://projects/p/instances/i/databases/d", SpannerConfig),
-        ("redis://localhost:6379/0", RedisConfig),
-        ("rediss://localhost:6379/0", RedisConfig),
-        ("valkey://localhost:6379/0", ValkeyConfig),
-        ("valkeys://localhost:6379/0", ValkeyConfig),
-        ("datafusion://in_process?target_partitions=4", DataFusionConfig),
-        ("cloudsql://proj:us-central1:inst", CloudSQLConfig),
-        ("alloydb:///projects/p/locations/l/clusters/c/instances/i", AlloyDBConfig),
-    ],
-)
-def test_polymorphic_registry_parse_url_roundtrip(url: str, expected_cls: type[Any]) -> None:
-    """Verify every supported database, cache, analytics, and dialer URL scheme round-trips via from_url."""
-    parsed = DatabaseRegistry.parse_url(url)
-    assert isinstance(parsed, expected_cls)
-    assert parsed == expected_cls.from_url(url)
-
-
-def test_registry_parse_url_rejects_memory_scheme() -> None:
-    """DatabaseRegistry.parse_url rejects the memory:// scheme."""
-    with pytest.raises(ValueError, match="Unsupported database URL scheme: 'memory'"):
-        DatabaseRegistry.parse_url("memory://")
-
-
-def test_registry_parse_url_executes_zero_eager_driver_imports() -> None:
-    """Verify importing DatabaseRegistry and calling parse_url imports zero adapter driver modules."""
-    sample_urls = (
-        "postgresql://localhost:5432/appdb",
-        "mysql://localhost:3306/appdb",
-        "sqlite:///tmp.db",
-        "oracle://scott:tiger@localhost:1521/FREEPDB1",
-        "mssql://sa:secret@localhost:1433/master",
-        "duckdb:///tmp.duckdb",
-        "bigquery://proj/ds",
-        "spanner://projects/p/instances/i/databases/d",
-        "redis://localhost:6379/0",
-        "valkey://localhost:6379/0",
-        "datafusion://in_process",
-        "cloudsql://proj:us-central1:inst",
-        "alloydb:///projects/p/locations/l/clusters/c/instances/i",
-    )
-    saved = {
-        name: sys.modules.pop(name)
-        for name in list(sys.modules)
-        if name == "vertebra.db" or name.startswith("vertebra.db.")
-    }
-    reset_dependency_cache()
-    try:
-        reg_mod = importlib.import_module("vertebra.db.registry")
-        driver_mods_on_import = [
-            name for name in sys.modules if name.startswith("vertebra.db.adapters.") and name.endswith(".driver")
-        ]
-        assert driver_mods_on_import == []
-
-        parsed_configs = [reg_mod.DatabaseRegistry.parse_url(u) for u in sample_urls]
-        driver_mods_after_parse = [
-            name for name in sys.modules if name.startswith("vertebra.db.adapters.") and name.endswith(".driver")
-        ]
-        assert driver_mods_after_parse == []
-
-        sqlite_cfg = parsed_configs[2]
-        sync_cls, async_cls = sqlite_cfg.resolve_driver_classes()
-        assert sync_cls.__name__ == "SyncSQLiteDriver"
-        assert async_cls.__name__ == "AsyncSQLiteDriver"
-        assert "vertebra.db.adapters.sqlite.driver" in sys.modules
-        assert "vertebra.db.adapters.postgres.driver" not in sys.modules
-        assert "vertebra.db.adapters.bigquery.driver" not in sys.modules
-    finally:
-        for name in list(sys.modules):
-            if name == "vertebra.db" or name.startswith("vertebra.db."):
-                sys.modules.pop(name, None)
-        sys.modules.update(saved)
-        if "vertebra.db" in saved:
-            vertebra.__dict__["db"] = saved["vertebra.db"]
-        reset_dependency_cache()
-
-
-@pytest.mark.anyio
-async def test_pool_key_memory_isolation_and_provide_driver_resolution(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify pool_key returns None for isolated memory DBs and provide_driver resolves drivers."""
-    monkeypatch.chdir(tmp_path)
-    assert SQLiteConfig(path=":memory:").pool_key() is None
-    assert SQLiteConfig(path="file:memdb1?mode=memory").pool_key() is None
-    assert SQLiteConfig(path="file:memdb1?mode=memory&cache=shared").pool_key() is not None
-    file_db = tmp_path / "shared_pool.db"
-    assert SQLiteConfig(path=str(file_db)).pool_key() is not None
-
-    assert DuckDBConfig(database=":memory:").pool_key() is None
-    assert DuckDBConfig(path="/tmp/x.duckdb").pool_key() == ("duckdb", "/tmp/x.duckdb", False)
-
-    assert RedisConfig(url="redis://localhost:6379/0").pool_key() == ("redis", "redis://localhost:6379/0")
-    assert ValkeyConfig(url="valkey://localhost:6379/0").pool_key() == ("valkey", "valkey://localhost:6379/0")
-    assert DataFusionConfig(target_partitions=2).pool_key() is not None
-    assert CloudSQLConfig(instance_connection_name="p:r:i").pool_key() == ("cloudsql", "p:r:i")
-    assert AlloyDBConfig(instance_uri="/projects/p/locations/l/clusters/c/instances/i").pool_key() == (
-        "alloydb",
-        "/projects/p/locations/l/clusters/c/instances/i",
-    )
-
-    assert DatabaseRegistry.pool_fingerprint("sqlite:///:memory:") is None
-    assert DatabaseRegistry.pool_fingerprint("duckdb:///:memory:") is None
-
-    reg = DatabaseRegistry()
-    m1: SyncSQLiteDriver | None = None
-    m2: SyncSQLiteDriver | None = None
-    am1: AsyncSQLiteDriver | None = None
-    am2: AsyncSQLiteDriver | None = None
-    s1: SyncSQLiteDriver | None = None
-    sm1: SyncSQLiteDriver | None = None
-    named_sync: SyncSQLiteDriver | None = None
-    named_async: AsyncSQLiteDriver | None = None
-    vk_sync: SyncValkeyDriver | None = None
-    vk_async: AsyncValkeyDriver | None = None
-    try:
-        m1 = provide_driver("sqlite:///:memory:", sync=True, registry=reg)
-        m2 = provide_driver("sqlite:///:memory:", sync=True, registry=reg)
-        assert isinstance(m1, SyncSQLiteDriver)
-        assert isinstance(m2, SyncSQLiteDriver)
-        assert m1 is not m2
-        m1.execute("CREATE TABLE iso_check (id INTEGER PRIMARY KEY)")
-        with pytest.raises((OperationalError, ProgrammingError)):
-            m2.select("SELECT id FROM iso_check")
-
-        am1 = provide_driver("sqlite:///:memory:", sync=False, registry=reg)
-        am2 = provide_driver("sqlite:///:memory:", sync=False, registry=reg)
-        assert isinstance(am1, AsyncSQLiteDriver)
-        assert isinstance(am2, AsyncSQLiteDriver)
-        assert am1 is not am2
-
-        s1 = provide_driver(SQLiteConfig(path=str(file_db)), sync=True, registry=reg)
-        s2 = provide_driver(SQLiteConfig(path=str(file_db)), sync=True, registry=reg)
-        assert s1 is s2
-
-        shared_mem_cfg = SQLiteConfig(path="file:memdb_shared_t06?mode=memory&cache=shared")
-        sm1 = provide_driver(shared_mem_cfg, sync=True, registry=reg)
-        sm2 = provide_driver(shared_mem_cfg, sync=True, registry=reg)
-        assert sm1 is sm2
-
-        reg.register("sqlite_named", SQLiteConfig(path=str(tmp_path / "named.db")))
-        named_sync = provide_driver("sqlite_named", sync=True, registry=reg)
-        named_async = provide_driver("sqlite_named", sync=False, registry=reg)
-        assert isinstance(named_sync, SyncSQLiteDriver)
-        assert isinstance(named_async, AsyncSQLiteDriver)
-        assert provide_driver("sqlite_named", sync=True, registry=reg) is named_sync
-        assert provide_driver("sqlite_named", sync=False, registry=reg) is named_async
-
-        df_cfg = DataFusionConfig(target_partitions=2)
-        df_sync = provide_driver(df_cfg, sync=True, registry=reg)
-        df_async = provide_driver(df_cfg, sync=False, registry=reg)
-        assert isinstance(df_sync, DataFusionEngine)
-        assert isinstance(df_async, DataFusionEngine)
-        assert provide_driver("datafusion://in_process?target_partitions=2", sync=True, registry=reg) is df_sync
-
-        vk_sync = provide_driver("valkey://localhost:6379/0", sync=True, registry=reg)
-        vk_async = provide_driver("valkey://localhost:6379/0", sync=False, registry=reg)
-        assert isinstance(vk_sync, SyncValkeyDriver)
-        assert isinstance(vk_async, AsyncValkeyDriver)
-    finally:
-        for sync_drv in (m1, m2, s1, sm1, named_sync, vk_sync):
-            if sync_drv is not None:
-                sync_drv.close()
-        for async_drv in (am1, am2, named_async, vk_async):
-            if async_drv is not None:
-                await async_drv.close()
-
-
-def test_registry_get_dialer_sync_async_caching_mssql_wiring_and_provide_driver_type_error() -> None:
-    """Verify get_dialer caches sync/async dialers separately, wires PG/MySQL/MSSQL, and provide_driver rejects dialers."""
-    reg = DatabaseRegistry()
-    csql_cfg = CloudSQLConfig(instance_connection_name="proj:us-central1:inst")
-    alloy_cfg = AlloyDBConfig(instance_uri="/projects/p/locations/us-central1/clusters/c/instances/i")
-
-    sync_csql = reg.get_dialer(csql_cfg, sync=True)
-    async_csql = reg.get_dialer(csql_cfg, sync=False)
-    assert isinstance(sync_csql, SyncCloudSQLDialer)
-    assert isinstance(async_csql, AsyncCloudSQLDialer)
-    assert reg.get_dialer(csql_cfg, sync=True) is sync_csql
-    assert reg.get_dialer(csql_cfg) is async_csql
-    assert cast("object", sync_csql) is not cast("object", async_csql)
-
-    sync_alloy = reg.get_dialer(alloy_cfg, sync=True)
-    async_alloy = reg.get_dialer(alloy_cfg, sync=False)
-    assert isinstance(sync_alloy, SyncAlloyDBDialer)
-    assert isinstance(async_alloy, AsyncAlloyDBDialer)
-    assert reg.get_dialer(alloy_cfg, sync=True) is sync_alloy
-    assert reg.get_dialer(alloy_cfg) is async_alloy
-    assert cast("object", sync_alloy) is not cast("object", async_alloy)
-
-    assert reg.get_shared_driver(csql_cfg) is async_csql
-    assert reg.get_shared_sync_driver(csql_cfg) is sync_csql
-    assert reg.get_shared_driver(alloy_cfg) is async_alloy
-    assert reg.get_shared_sync_driver(alloy_cfg) is sync_alloy
-
-    pg_cfg = PostgreSQLConfig(dsn="postgresql://localhost:5432/appdb", cloud_sql_instance="proj:us-central1:inst")
-    my_cfg = MySQLConfig(dsn="mysql://localhost:3306/appdb", cloud_sql_instance="proj:us-central1:inst")
-    ms_cfg = MSSQLConfig(host="localhost", port=1433, database="master", cloud_sql_instance="proj:us-central1:inst")
-    assert (
-        MSSQLConfig.from_url(
-            "mssql://localhost:1433/master?cloud_sql_instance=proj:us-central1:inst"
-        ).cloud_sql_instance
-        == "proj:us-central1:inst"
-    )
-    assert (
-        MSSQLConfig.from_url("mssql://localhost:1433/master?cloudsql_instance=proj:us-central1:inst").cloud_sql_instance
-        == "proj:us-central1:inst"
-    )
-
-    pg_sync = cast("SyncPostgreSQLDriver", reg.get_shared_sync_driver(pg_cfg))
-    pg_async = cast("AsyncPostgreSQLDriver", reg.get_shared_driver(pg_cfg))
-    my_sync = cast("SyncMySQLDriver", reg.get_shared_sync_driver(my_cfg))
-    my_async = cast("AsyncMySQLDriver", reg.get_shared_driver(my_cfg))
-    ms_sync = cast("SyncMSSQLDriver", reg.get_shared_sync_driver(ms_cfg))
-    ms_async = cast("AsyncMSSQLDriver", reg.get_shared_driver(ms_cfg))
-
-    assert pg_sync.dialer is sync_csql
-    assert pg_async.dialer is async_csql
-    assert my_sync.dialer is sync_csql
-    assert my_async.dialer is async_csql
-    assert ms_sync.dialer is sync_csql
-    assert ms_async.dialer is async_csql
-
-    reg.register("dialer_only", csql_cfg)
-    bad_targets: tuple[Any, ...] = (
-        csql_cfg,
-        alloy_cfg,
-        "cloudsql://proj:us-central1:inst",
-        "alloydb:///projects/p/locations/us-central1/clusters/c/instances/i",
-        "dialer_only",
-    )
-    for bad_target in bad_targets:
-        with pytest.raises(TypeError, match="get_dialer"):
-            provide_driver(bad_target, sync=False, registry=reg)
-        with pytest.raises(TypeError, match="get_dialer"):
-            provide_driver(bad_target, sync=True, registry=reg)

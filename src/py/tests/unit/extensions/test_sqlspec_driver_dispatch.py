@@ -10,7 +10,7 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, ClassVar, Literal, assert_type, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, assert_type, cast
 
 import pyarrow as pa
 import pytest
@@ -123,17 +123,28 @@ from vertebra._vertebra import DataError as NativeDataError
 from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra._vertebra import InterfaceError as NativeInterfaceError
 from vertebra._vertebra import OperationalError as NativeOperationalError
-from vertebra.db import dbapi
-from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
+from vertebra.db import ARROW_SHM_THRESHOLD_ROWS, dbapi
+from vertebra.db.adapters.duckdb import (
+    AsyncDuckDBDriver,
+    DuckDBConfig,
+    SyncDuckDBDriver,
+)
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, SyncMSSQLDriver
 from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, SyncMySQLDriver
 from vertebra.db.adapters.mysql.config import MySQLConfig
+from vertebra.db.adapters.oracle import (
+    OracleConfig,
+)
+from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver, ThreadOffloadAsyncDatabaseDriver
+from vertebra.db.driver.capabilities import (
+    NotificationEvent,
+)
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.sqlspec._driver import (
     AsyncAdapterConfig,
@@ -146,6 +157,7 @@ from vertebra.extensions.sqlspec._driver import (
     _AdapterLifecycleMixin,
     _AdapterSyncConnectionContext,
 )
+from vertebra.extensions.sqlspec.adapters import DuckDBAsyncConfig, DuckDBSyncConfig
 from vertebra.extensions.sqlspec.adapters.bigquery._typing import (
     BigQueryAsyncConnectionContext,
     BigQueryAsyncSessionContext,
@@ -211,7 +223,16 @@ from vertebra.extensions.sqlspec.adapters.sqlite import (
 )
 from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteAsyncDriver, SQLiteSyncDriver
 from vertebra.extensions.sqlspec.events import ChangeFeedAsyncEventBackend, ChangeFeedSyncEventBackend
-from vertebra.typing import ImproperConfigurationError
+from vertebra.typing import (
+    ImproperConfigurationError,
+    MissingDependencyError,
+    module_available,
+    reset_dependency_cache,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+    from pathlib import Path
 
 
 class _RecordingSyncNativeDriver(SyncDatabaseDriver[Any]):
@@ -1739,14 +1760,12 @@ class _LoopbackSyncNotify:
     """In-memory SyncNotificationSource double for ChangeFeed event backend testing."""
 
     def __init__(self, initial_frames: list[tuple[str, bytes]] | None = None) -> None:
-        from vertebra.db.driver.capabilities import NotificationEvent
 
         self.published: list[tuple[str, bytes]] = []
         self.subscribed: list[str] = []
         self._frames = [NotificationEvent(channel=ch, payload=data) for ch, data in (initial_frames or [])]
 
     def publish(self, channel: str, payload: bytes | str) -> None:
-        from vertebra.db.driver.capabilities import NotificationEvent
 
         raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
         self.published.append((channel, raw))
@@ -1769,14 +1788,12 @@ class _LoopbackAsyncNotify:
     """In-memory AsyncNotificationSource double for ChangeFeed event backend testing."""
 
     def __init__(self, initial_frames: list[tuple[str, bytes]] | None = None) -> None:
-        from vertebra.db.driver.capabilities import NotificationEvent
 
         self.published: list[tuple[str, bytes]] = []
         self.subscribed: list[str] = []
         self._frames = [NotificationEvent(channel=ch, payload=data) for ch, data in (initial_frames or [])]
 
     async def publish(self, channel: str, payload: bytes | str) -> None:
-        from vertebra.db.driver.capabilities import NotificationEvent
 
         raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
         self.published.append((channel, raw))
@@ -2864,22 +2881,27 @@ async def test_cache_hit_on_real_embedded_engines(mode: Literal["sync", "async"]
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_base_execute_dml_runs_one_cursor_statement(mode: Literal["sync", "async"]) -> None:
     """Sync and async DatabaseDriver.execute_dml execute once on a cursor, normalize empty params, and close the cursor."""
-    recording_cls = _RECORDING_NATIVE_BY_MODE[mode]
+    recording_cls: Any = _RECORDING_NATIVE_BY_MODE[mode]
     native = recording_cls()
     result = await settle(mode, native.execute_dml("UPDATE t SET a = 2"))
     assert result == (1, None)
     assert native.calls == [("execute", "UPDATE t SET a = 2", ())]
 
-    class _CapturingCursorNative(recording_cls):
-        def __init__(self) -> None:
-            super().__init__()
-            self.last_cursor: RecordingSyncCursor | RecordingAsyncCursor | None = None
+    def _capturing_init(self: Any) -> None:
+        recording_cls.__init__(self)
+        self.last_cursor = None
 
-        def cursor(self, *, lazy_begin: bool = False) -> RecordingSyncCursor | RecordingAsyncCursor:
-            self.last_cursor = super().cursor(lazy_begin=lazy_begin)
-            return self.last_cursor
+    def _capturing_cursor(self: Any, *, lazy_begin: bool = False) -> RecordingSyncCursor | RecordingAsyncCursor:
+        cursor = recording_cls.cursor(self, lazy_begin=lazy_begin)
+        self.last_cursor = cursor
+        return cast("RecordingSyncCursor | RecordingAsyncCursor", cursor)
 
-    capturing = _CapturingCursorNative()
+    capturing_cls = type(
+        "_CapturingCursorNative",
+        (recording_cls,),
+        {"__init__": _capturing_init, "cursor": _capturing_cursor},
+    )
+    capturing = capturing_cls()
     assert await settle(mode, capturing.execute_dml("UPDATE t SET a = 2")) == (1, None)
     assert capturing.last_cursor is not None
     assert capturing.last_cursor.closed is True
@@ -2964,19 +2986,23 @@ async def test_subclass_overriding_watched_hook_declines_executor(
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_subclass_resolve_last_inserted_id_controls_cached_insert(mode: Literal["sync", "async"]) -> None:
     """Overriding resolve_last_inserted_id declines the executor and applies custom IDs on cached INSERT."""
-    base_cls: dict[Literal["sync", "async"], type[Any]] = {
+    base_cls: Any = {
         "sync": SQLiteSyncDriver,
         "async": SQLiteAsyncDriver,
-    }
+    }[mode]
     expected_id = f"custom-{mode}-id"
 
-    class _CustomLastIdDriver(base_cls[mode]):
-        def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
-            _ = cursor
-            return expected_id
+    def _resolve_last_inserted_id(self: Any, cursor: Any) -> int | str | None:
+        _ = (self, cursor)
+        return expected_id
 
+    custom_driver_cls = type(
+        "_CustomLastIdDriver",
+        (base_cls,),
+        {"resolve_last_inserted_id": _resolve_last_inserted_id},
+    )
     native = _SINGLE_CALL_NATIVE_BY_MODE[mode](rowcount=1, lastrowid=99, with_client=True)
-    driver = _CustomLastIdDriver(native)
+    driver = custom_driver_cls(native)
     sql = "INSERT INTO items (name) VALUES (1)"
     await settle(mode, driver.execute(sql))
     cached_res = await settle(mode, driver.execute(sql))
@@ -4117,3 +4143,108 @@ async def test_sqlite_and_adapter_contexts_surface_rollback_reset_and_release_fa
     assert any("Adapter async session reset failed" in note for note in async_reset_notes)
     assert any("Adapter async pool connection release failed" in note for note in async_reset_notes)
     assert async_pool.released == 1
+
+
+_DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
+
+
+@pytest.mark.parametrize(
+    ("sync_cfg_cls", "async_cfg_cls", "async_drv_cls"),
+    [
+        (PostgresSyncConfig, PostgresAsyncConfig, AsyncPostgreSQLDriver),
+        (MySQLSyncConfig, MySQLAsyncConfig, AsyncMySQLDriver),
+        (SQLiteSyncConfig, SQLiteAsyncConfig, AsyncSQLiteDriver),
+        (MSSQLSyncConfig, MSSQLAsyncConfig, AsyncMSSQLDriver),
+        pytest.param(
+            DuckDBSyncConfig,
+            DuckDBAsyncConfig,
+            AsyncDuckDBDriver,
+            marks=pytest.mark.skipif(not module_available("vertebra._duckdb"), reason=_DUCKDB_SKIP_REASON),
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_sqlspec_adapter_config_flags_and_async_driver_close(
+    sync_cfg_cls: type[Any],
+    async_cfg_cls: type[Any],
+    async_drv_cls: type[Any],
+) -> None:
+    """Verify Sync and Async SQLSpec adapter flags and async driver teardown."""
+    scfg = sync_cfg_cls()
+    assert scfg.is_async is False
+    assert scfg.arrow_threshold_rows == ARROW_SHM_THRESHOLD_ROWS
+    acfg = async_cfg_cls()
+    assert acfg.is_async is True
+    async_drv = async_drv_cls()
+    await async_drv.close()
+
+
+@pytest.mark.anyio
+async def test_sqlspec_adapters_and_async_drivers() -> None:
+    """Verify DatabaseRegistry resolution and SQLite/DuckDB SQLSpec session round trips."""
+    reg = DatabaseRegistry()
+    assert isinstance(reg.parse_url("postgres://localhost/db"), PostgreSQLConfig)
+    assert isinstance(reg.parse_url("mysql://localhost/db"), MySQLConfig)
+    assert isinstance(reg.parse_url("sqlite:///:memory:"), SQLiteConfig)
+    assert isinstance(reg.parse_url("oracle://localhost:1521/FREEPDB1"), OracleConfig)
+    assert isinstance(reg.parse_url("mssql://localhost:1433/master"), MSSQLConfig)
+    assert isinstance(reg.parse_url("duckdb:///:memory:"), DuckDBConfig)
+
+    sqlite_sync = SQLiteSyncConfig(path=":memory:")
+    with sqlite_sync.provide_session() as session:
+        session.execute("CREATE TABLE t_sync (k INTEGER PRIMARY KEY, v TEXT)")
+        session.execute("INSERT INTO t_sync (k, v) VALUES (?, ?)", (1, "one"))
+        assert session.select_one("SELECT k, v FROM t_sync WHERE k = ?", (1,)) == {"k": 1, "v": "one"}
+        assert session.select_value("SELECT v FROM t_sync WHERE k = ?", (1,)) == "one"
+    sqlite_sync.close()
+
+    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    duck_async = DuckDBAsyncConfig(path=":memory:")
+    async with duck_async.provide_session() as asession:
+        await asession.execute("CREATE TABLE t_async (k INTEGER, v TEXT)")
+        await asession.execute("INSERT INTO t_async VALUES (42, 'answer')")
+        assert await asession.select_value("SELECT v FROM t_async WHERE k = 42") == "answer"
+        arrow_res = await asession.select_to_arrow("SELECT k, v FROM t_async", threshold_rows=1)
+        assert arrow_res.data.to_pylist() == [{"k": 42, "v": "answer"}]
+    await duck_async.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", ["oracle", "mssql"])
+async def test_enterprise_async_sqlspec_session_raises_missing_dependency(
+    engine: Literal["oracle", "mssql"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oracle and MSSQL async SQLSpec configs raise MissingDependencyError when the native module is absent."""
+    module_name, extra, async_config_cls = {
+        "oracle": ("vertebra._oracle", "oracle", OracleAsyncConfig),
+        "mssql": ("vertebra._mssql", "mssql", MSSQLAsyncConfig),
+    }[engine]
+    monkeypatch.setitem(sys.modules, module_name, None)
+    reset_dependency_cache(module_name)
+    try:
+        cfg: Any = async_config_cls()
+        assert cfg.is_async is True
+        with pytest.raises(MissingDependencyError, match=rf"vertebra-core\[{extra}\]"):
+            async with cfg.provide_session():
+                pass
+    finally:
+        reset_dependency_cache(module_name)
+
+
+@pytest.mark.anyio
+async def test_sqlspec_bases_reuse_one_exception_handler() -> None:
+    """Verify BaseSyncDriver and BaseAsyncDriver reuse a single exception handler instance across calls."""
+    pytest.importorskip("sqlspec")
+    from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
+
+    sync_native = SyncSQLiteDriver(SQLiteConfig(path=":memory:"))
+    async_native = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
+    try:
+        sync_driver = BaseSyncDriver(sync_native)
+        async_driver = BaseAsyncDriver(async_native)
+        assert sync_driver.handle_database_exceptions() is sync_driver.handle_database_exceptions()
+        assert async_driver.handle_database_exceptions() is async_driver.handle_database_exceptions()
+    finally:
+        sync_native.close()
+        await async_native.close()

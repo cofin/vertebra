@@ -14,9 +14,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
 from tests.unit.db._doubles import settle
 from tests.unit.shm_test_support import unique_shm_name
 from vertebra import InitPlugin, Vertebra
@@ -59,6 +56,9 @@ from vertebra.framework.di import DIContext, Provider
 from vertebra.server.platform import ZPagesConfig, ZPagesPlugin, ZPagesRegistry
 from vertebra.telemetry.otel import DbPoolRecorder
 from vertebra.utils.serializers import decode_json
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def test_shm_broker_transport_sync_lifecycle() -> None:
@@ -703,7 +703,7 @@ async def test_lease_release_preserves_state_on_failure_and_retries(
         attempts += 1
         if attempts == 1:
             raise exc_cls(error_message)
-        return original_release_impl(lease_id)
+        return bool(original_release_impl(lease_id))
 
     monkeypatch.setattr(transport, "_release_impl", _flaky_release)
 

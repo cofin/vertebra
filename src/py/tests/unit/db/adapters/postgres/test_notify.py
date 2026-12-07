@@ -14,6 +14,7 @@ import time
 from collections.abc import Awaitable, Sequence
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 from urllib.parse import urlparse
 
 import pytest
@@ -45,15 +46,7 @@ from vertebra._postgres import (
     SyncPostgresClient,
     SyncPostgresPool,
 )
-from vertebra.db import (
-    CDCConfig,
-    ChangeFeed,
-    ConnectionFailure,
-    DatabaseError,
-    DataError,
-    InterfaceError,
-    OperationalError,
-)
+from vertebra.db import CDCConfig, ChangeFeed, ConnectionFailure, DatabaseError, InterfaceError, OperationalError
 from vertebra.db.adapters.postgres._async import AsyncPostgreSQLDriver
 from vertebra.db.adapters.postgres._sync import SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.change_stream import MemoryPostgresCheckpointStore, PostgresChangeConfig
@@ -64,8 +57,9 @@ from vertebra.db.adapters.postgres.notify import (
     PostgresNotifyConfig,
 )
 from vertebra.db.adapters.postgres.types import PostgresReplicationRecord
-from vertebra.db.driver import AsyncNotificationSource, NotificationEvent
+from vertebra.db.driver import AsyncNotificationSource, DataError, NotificationEvent, NotSupportedError
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import decode_json
 
 
 def test_pooled_mode_without_direct_dsn_rejects_event_streams() -> None:
@@ -1609,3 +1603,145 @@ def test_notification_source_startup_reconciliation_and_concurrent_subscriptions
 
         asyncio.run(_run())
         assert srv.wait_for_live_connections(0, timeout=2.0)
+
+
+@pytest.mark.parametrize("transactional", [True, False])
+@pytest.mark.parametrize("payload", ['{"id":1}', b'{"id":1}'])
+def test_postgres_notify_sql_builders(payload: str | bytes, transactional: bool) -> None:
+    """PostgreSQL SQL builders retain payloads as bound values."""
+    assert AsyncPostgresNotificationSource.build_emit_message_sql("orders", payload, transactional=transactional) == (
+        "SELECT pg_logical_emit_message($1, $2, $3)",
+        (transactional, "orders", b'{"id":1}'),
+    )
+    assert AsyncPostgresNotificationSource.build_notify_sql("orders", "'quoted'") == (
+        "SELECT pg_notify($1, $2)",
+        ("orders", "'quoted'"),
+    )
+
+
+@pytest.mark.parametrize("field", ["channel", "spill_table", "replication_slot_name", "publication_name"])
+@pytest.mark.parametrize("invalid", ["bad; DROP TABLE orders", "bad.name", "", "has space"])
+def test_postgres_notify_config_rejects_invalid_identifiers(field: str, invalid: str) -> None:
+    """PostgreSQL configuration accepts single SQL identifiers only."""
+    kwargs: dict[str, Any] = {field: invalid}
+    with pytest.raises(ValueError, match=field):
+        PostgresNotifyConfig(**kwargs)
+
+
+@pytest.mark.parametrize("driver_type", [SyncPostgreSQLDriver, AsyncPostgreSQLDriver])
+@pytest.mark.parametrize("payload,expected", [("hello", "hello"), (b"\x00\xff", "b64:AP8=")])
+@pytest.mark.parametrize("with_feed", [False, True])
+@pytest.mark.anyio
+async def test_postgres_notify_publish(
+    driver_type: type[SyncPostgreSQLDriver] | type[AsyncPostgreSQLDriver],
+    payload: str | bytes,
+    expected: str,
+    with_feed: bool,
+) -> None:
+    """Both driver variants publish raw payloads or hydratable canonical CDC envelopes."""
+    loop_thread_id = threading.get_ident()
+    executed_threads: list[int] = []
+
+    def _record_sync_thread(*_args: Any, **_kwargs: Any) -> int:
+        executed_threads.append(threading.get_ident())
+        return 1
+
+    driver = MagicMock(spec=driver_type)
+    driver._publish_notification.side_effect = driver_type._publish_notification.__get__(driver, driver_type)
+    if driver_type is SyncPostgreSQLDriver:
+        driver.execute.side_effect = _record_sync_thread
+    feed = ChangeFeed(CDCConfig(spill_threshold_bytes=16)) if with_feed else None
+    source = AsyncPostgresNotificationSource(driver, change_feed=feed)
+    assert isinstance(source, AsyncNotificationSource)
+    assert source.change_feed is feed
+    assert source.subscribed_channels == []
+    await source.publish("orders", payload)
+    driver._publish_notification.assert_awaited_once()
+    sql, parameters = driver.execute.call_args.args
+    assert sql == "SELECT pg_notify($1, $2)"
+    assert parameters[0] == "orders"
+    if feed is None:
+        assert parameters[1] == expected
+    else:
+        event = feed.hydrate_notification(parameters[1])
+        assert event.operation == "PUBLISH"
+        assert event.payload == {"channel": "orders", "data_b64": "aGVsbG8=" if payload == "hello" else "AP8="}
+        assert decode_json(parameters[1])["spilled"] is True
+        assert feed.replay_since(0) == [event]
+    if driver_type is AsyncPostgreSQLDriver:
+        driver.execute.assert_awaited_once()
+    else:
+        assert len(executed_threads) == 1
+        assert executed_threads[0] != loop_thread_id
+
+
+@pytest.mark.parametrize("action", ["publish", "subscribe", "unsubscribe"])
+@pytest.mark.parametrize("channel", ["bad;sql", "bad.name", "", "a" * 64, "\u00e9" * 32])
+@pytest.mark.anyio
+async def test_postgres_notify_rejects_invalid_channels(action: str, channel: str) -> None:
+    """Every notification entry point rejects invalid or >63-UTF-8-byte channels before driver I/O."""
+    driver = MagicMock(spec=SyncPostgreSQLDriver)
+    source = AsyncPostgresNotificationSource(driver)
+    with pytest.raises(ValueError, match="channel"):
+        if action == "publish":
+            await source.publish(channel, "data")
+        else:
+            await getattr(source, action)([channel])
+    driver._publish_notification.assert_not_called()
+    driver.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("with_stream_support", [False, True])
+@pytest.mark.anyio
+async def test_postgres_notify_listen_native_and_unsupported_stream(with_stream_support: bool) -> None:
+    """Drivers without _open_notification_listener raise NotSupportedError; native drivers stream frames."""
+    if not with_stream_support:
+
+        class _NoListenerDriver:
+            async def _publish_notification(self, channel: str, payload: str) -> None:
+                _ = (channel, payload)
+
+        no_listener: Any = _NoListenerDriver()
+        source = AsyncPostgresNotificationSource(no_listener)
+        with pytest.raises(NotSupportedError, match="Live PostgreSQL LISTEN streaming requires"):
+            await anext(source.listen())
+        return
+
+    cluster = FakePostgresCluster()
+    driver = SyncPostgreSQLDriver(
+        pool=FakeSyncPostgresPool(cluster),
+        client_factory=FakeDirectClientFactory(cluster),
+    )
+    source = AsyncPostgresNotificationSource(driver)
+    await source.subscribe(["orders"])
+    stream = source.listen()
+
+    async def _next_event() -> Any:
+        return await anext(stream)
+
+    next_task = asyncio.create_task(_next_event())
+    while not cluster.listeners:
+        await asyncio.sleep(0)
+    cluster.publish_notification("orders", "hello-native", pid=42)
+    event = await next_task
+    assert event.channel == "orders"
+    assert event.payload == b"hello-native"
+    await source.aclose()
+    driver.close()
+
+
+@pytest.mark.anyio
+async def test_postgres_sync_notify_binds_with_native_dollar_pool() -> None:
+    """NOTIFY publication keeps quotes and percent signs cleanly bound with $1/$2 placeholders."""
+    cluster = FakePostgresCluster()
+    driver = SyncPostgreSQLDriver(
+        pool=FakeSyncPostgresPool(cluster),
+        client_factory=FakeDirectClientFactory(cluster),
+    )
+    try:
+        await AsyncPostgresNotificationSource(driver).publish("orders", "quote ' and % payload")
+        assert [(sql, params) for sql, params, _ in cluster.recorded_queries] == [
+            ("SELECT pg_notify($1, $2)", ("orders", "quote ' and % payload"))
+        ]
+    finally:
+        driver.close()

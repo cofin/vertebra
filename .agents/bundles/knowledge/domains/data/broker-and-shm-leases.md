@@ -81,12 +81,21 @@ sources:
   - id: src-utils-sync-tools-py
     resource: src/py/vertebra/utils/sync_tools.py
     title: "Python implementation module (src/py/vertebra/utils/sync_tools.py)"
-  - id: src-tests-unit-db-test-db-capabilities-and-purity-gates-py
-    resource: src/py/tests/unit/db/test_db_capabilities_and_purity_gates.py
-    title: "Driver capability protocols, pool_key isolation, provide_driver, and AST purity gates"
-  - id: src-tests-unit-db-test-db-drivers-channels-and-dialers-py
-    resource: src/py/tests/unit/db/test_db_drivers_channels_and_dialers.py
-    title: "Native database drivers, Cloud SQL and AlloyDB dialers, ChannelBus, and ArrowCursor tests"
+  - id: src-tests-unit-db-test-registry-py
+    resource: src/py/tests/unit/db/test_registry.py
+    title: "DatabaseRegistry pool_key isolation, provide_driver, and shared SHM broker resolution"
+  - id: src-tests-unit-db-driver-test-lease-py
+    resource: src/py/tests/unit/db/driver/test_lease.py
+    title: "Sync and async driver broker lease acquisition, attachment, and release tests"
+  - id: src-tests-unit-extensions-broker-test-transport-py
+    resource: src/py/tests/unit/extensions/broker/test_transport.py
+    title: "SHM broker transport, DBRPC stream, and BrokerPlugin tests"
+  - id: src-tests-unit-extensions-broker-test-shm-broker-py
+    resource: src/py/tests/unit/extensions/broker/test_shm_broker.py
+    title: "SHM broker co-located cache, channel ring, capsule discovery, and BrokerHost tests"
+  - id: src-tests-unit-extensions-broker-test-lease-broker-py
+    resource: src/py/tests/unit/extensions/broker/test_lease_broker.py
+    title: "Native LeaseBroker cross-process reclamation, waiter queue, and session broker tests"
 ---
 
 # Shared-Memory Connection Broker & Statement Cache
@@ -132,7 +141,7 @@ Key modules: [`transport.py`](../../../../../src/py/vertebra/extensions/broker/t
 - **Shared Pool Registry**: [`DatabaseRegistry`](../../../../../src/py/vertebra/db/registry.py)[^src-db-registry-py] deduplicates pools by `BaseDatabaseConfig.pool_key()` (`None` isolates `:memory:` SQLite/DuckDB). `DatabaseRegistry.default()`, `default_broker()`, and `provide_driver()` let Django, Litestar/SQLSpec, SQLAlchemy `+vtb`, and native apps share the same underlying pools, cloud dialers, and SHM `LeaseBroker` unless `share_pool=False`.
 - **Thread Pools & Loop-Sharded Resources**: [`SyncPool`](../../../../../src/py/vertebra/utils/sync_tools.py)[^src-utils-sync-tools-py] runs a `ThreadPoolExecutor` (`cpu_count * 2` default), propagates `contextvars`, recreates after `fork`, and coalesces `submit_async` completions per event loop via `_AsyncCompletionQueue`. `SyncLoopShardedResource[T]` / `AsyncLoopShardedResource[T]` shard non-thread-safe primitives per event-loop thread.
 
-Provenance sources: [^src-vertebra-py-src-lib-rs], [^src-tests-unit-db-test-db-capabilities-and-purity-gates-py], [^src-tests-unit-db-test-db-drivers-channels-and-dialers-py].
+Provenance sources: [^src-vertebra-py-src-lib-rs], [^src-tests-unit-db-test-registry-py], [^src-tests-unit-db-driver-test-lease-py], [^src-tests-unit-extensions-broker-test-transport-py], [^src-tests-unit-extensions-broker-test-shm-broker-py], [^src-tests-unit-extensions-broker-test-lease-broker-py].
 
 [^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker/mod.rs` — Rust broker module root, lease table, and statement cache exports (src/rs/vertebra-core/src/broker/mod.rs).
 [^src-vertebra-py-src-lib-rs]: `src/rs/vertebra-py/src/lib.rs` — Rust implementation module (src/rs/vertebra-py/src/lib.rs).
@@ -149,5 +158,8 @@ Provenance sources: [^src-vertebra-py-src-lib-rs], [^src-tests-unit-db-test-db-c
 [^src-db-registry-py]: `src/py/vertebra/db/registry.py` — Python implementation module (src/py/vertebra/db/registry.py).
 [^src-db-driver-common-py]: `src/py/vertebra/db/driver/_common.py` — Python implementation module (src/py/vertebra/db/driver/_common.py).
 [^src-utils-sync-tools-py]: `src/py/vertebra/utils/sync_tools.py` — Python implementation module (src/py/vertebra/utils/sync_tools.py).
-[^src-tests-unit-db-test-db-capabilities-and-purity-gates-py]: `src/py/tests/unit/db/test_db_capabilities_and_purity_gates.py` — Driver capability protocols, `pool_key` isolation, `provide_driver`, and AST purity gates.
-[^src-tests-unit-db-test-db-drivers-channels-and-dialers-py]: `src/py/tests/unit/db/test_db_drivers_channels_and_dialers.py` — Native database drivers, Cloud SQL and AlloyDB dialers, `ChannelBus`, and `ArrowCursor` tests.
+[^src-tests-unit-db-test-registry-py]: `src/py/tests/unit/db/test_registry.py` — `DatabaseRegistry` `pool_key` isolation, `provide_driver`, and shared SHM broker resolution.
+[^src-tests-unit-db-driver-test-lease-py]: `src/py/tests/unit/db/driver/test_lease.py` — Sync and async driver broker lease acquisition, attachment, and release tests.
+[^src-tests-unit-extensions-broker-test-transport-py]: `src/py/tests/unit/extensions/broker/test_transport.py` — SHM broker transport, DBRPC stream, and `BrokerPlugin` tests.
+[^src-tests-unit-extensions-broker-test-shm-broker-py]: `src/py/tests/unit/extensions/broker/test_shm_broker.py` — SHM broker co-located cache, channel ring, capsule discovery, and `BrokerHost` tests.
+[^src-tests-unit-extensions-broker-test-lease-broker-py]: `src/py/tests/unit/extensions/broker/test_lease_broker.py` — Native `LeaseBroker` cross-process reclamation, waiter queue, and session broker tests.

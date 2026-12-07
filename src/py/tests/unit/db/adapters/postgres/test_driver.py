@@ -12,7 +12,7 @@ import threading
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -45,16 +45,24 @@ from vertebra._vertebra import (
     LeaseBroker,
 )
 from vertebra.db import (
+    ArrowCursor,
     AsyncAlloyDBDialer,
     AsyncCloudSQLDialer,
     DatabaseRegistry,
+    OperationalError,
     SyncAlloyDBDialer,
     SyncCloudSQLDialer,
+)
+from vertebra.db.adapters.mysql import (
+    AsyncMySQLDriver,
+    MySQLConfig,
+    SyncMySQLDriver,
 )
 from vertebra.db.adapters.postgres import (
     PGCOPY_BINARY_SIGNATURE,
     AsyncPostgreSQLDriver,
     PostgreSQLConfig,
+    PostgreSQLCore,
     SyncPostgreSQLDriver,
 )
 from vertebra.db.adapters.postgres.options import build_native_client_options
@@ -64,7 +72,17 @@ from vertebra.db.adapters.postgres.types import (
     PostgresQueryResult,
     _project_public_row,
 )
-from vertebra.typing import ImproperConfigurationError, MissingDependencyError, reset_dependency_cache
+from vertebra.db.adapters.redis import RedisConfig, SyncRedisDriver
+from vertebra.db.adapters.valkey import SyncValkeyDriver, ValkeyConfig
+from vertebra.db.arrow import read_arrow_shm, write_arrow_shm
+from vertebra.typing import (
+    ImproperConfigurationError,
+    MissingDependencyError,
+    reset_dependency_cache,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.mark.anyio
@@ -1303,3 +1321,85 @@ def test_jiff_session_timezone_fold_resolution_and_wire_text_rebind_refusal() ->
     finally:
         client.close()
     bg.join(timeout=5.0)
+
+
+def test_postgres_jsonb_pgcopy_and_arrow_shm_cursor() -> None:
+    """Verify PostgreSQL JSONB wire helpers, PGCOPY binary framing, and zero-copy Arrow SHM cursor."""
+    encoded_jsonb = PostgreSQLCore.encode_jsonb({"tenant": "acme", "active": True})
+    assert encoded_jsonb[:1] == b"\x01"
+    stripped = PostgreSQLCore.strip_jsonb_header(memoryview(encoded_jsonb))
+    assert bytes(stripped).startswith(b"{")
+
+    rows = [(1, "alpha", b"\x00\xff"), (2, None, "beta")]
+    copy_buf = PostgreSQLCore.encode_pgcopy_rows(rows)
+    decoded_rows = PostgreSQLCore.decode_pgcopy_rows(copy_buf)
+    assert len(decoded_rows) == 2
+    assert decoded_rows[0][0] == b"1"
+    assert decoded_rows[0][1] == b"alpha"
+    assert decoded_rows[1][1] is None
+
+    dict_rows = [{"id": idx, "name": f"row-{idx}"} for idx in range(10)]
+    region_view = write_arrow_shm(dict_rows)
+    cursor = read_arrow_shm(region_view, len(region_view))
+    assert isinstance(cursor, ArrowCursor)
+    assert len(cursor) == 10
+    assert len(cursor.buffer_view()) == len(region_view)
+    assert cursor.to_pylist() == dict_rows
+
+
+def test_postgres_pooler_modes_and_jsonb_strip() -> None:
+    """Verify PgBouncer/PgCat/pgdog pooler modes, direct_dsn fallback, and binary JSONB stripping."""
+    pg_cfg = PostgreSQLConfig(
+        dsn="postgresql://app:secret@pgbouncer:6432/prod",
+        direct_dsn="postgresql://app:secret@pg-primary:5432/prod",
+        pooler_mode="transaction",
+    )
+    assert pg_cfg.effective_statement_cache_size == 0
+    assert pg_cfg.effective_direct_dsn == "postgresql://app:secret@pg-primary:5432/prod"
+    assert bytes(SyncPostgreSQLDriver.strip_jsonb_header(b'\x01{"ok":true}')) == b'{"ok":true}'
+    assert (
+        PostgreSQLConfig.compute_worker_pool_budget(
+            100, replica_count=3, workers_per_replica=3, reserved_admin_connections=10
+        )
+        == 10
+    )
+    with pytest.raises((MissingDependencyError, Exception)):
+        SyncPostgreSQLDriver().execute_tuples("SELECT 1")
+    with pytest.raises((MissingDependencyError, Exception)):
+        SyncMySQLDriver().execute_tuples("SELECT 1")
+    with pytest.raises((MissingDependencyError, OSError, OperationalError)):
+        SyncRedisDriver(RedisConfig(url="redis://127.0.0.1:1/0")).get("k")
+    with pytest.raises((MissingDependencyError, OSError, OperationalError)):
+        SyncValkeyDriver(ValkeyConfig(url="valkey://127.0.0.1:1/0")).set("k", "v")
+    with pytest.raises((MissingDependencyError, OSError, OperationalError)):
+        SyncRedisDriver(RedisConfig(url="redis://127.0.0.1:1/0")).publish("chan", b"msg")
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        pytest.param(lambda: SyncPostgreSQLDriver(PostgreSQLConfig(dsn="memory://")), id="sync-postgres"),
+        pytest.param(lambda: AsyncPostgreSQLDriver(PostgreSQLConfig(dsn="MEMORY://")), id="async-postgres"),
+        pytest.param(lambda: SyncMySQLDriver(MySQLConfig(dsn="memory://")), id="sync-mysql"),
+        pytest.param(lambda: AsyncMySQLDriver(MySQLConfig(dsn="memory://")), id="async-mysql"),
+    ],
+)
+def test_postgres_and_mysql_drivers_reject_memory_dsn(factory: Callable[[], object]) -> None:
+    """PostgreSQL and MySQL sync and async drivers reject memory:// DSNs at construction."""
+    with pytest.raises(ImproperConfigurationError, match="memory://"):
+        factory()
+
+
+def test_postgres_pool_without_execution_surface_raises() -> None:
+    """SyncPostgreSQLDriver raises ImproperConfigurationError when its pool exposes no execution method."""
+    driver = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=object())
+    with pytest.raises(ImproperConfigurationError, match="pool must provide"):
+        driver.execute_with_description("SELECT 1")
+
+
+@pytest.mark.anyio
+async def test_async_postgres_pool_without_execution_surface_raises() -> None:
+    """AsyncPostgreSQLDriver raises ImproperConfigurationError when its pool exposes no execution method."""
+    driver = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=object())
+    with pytest.raises(ImproperConfigurationError, match="pool must provide"):
+        await driver.execute_with_description("SELECT 1")

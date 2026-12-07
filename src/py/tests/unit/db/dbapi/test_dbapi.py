@@ -14,7 +14,9 @@ from typing import Any, Literal, cast
 import pytest
 
 import vertebra._vertebra as native_module
+import vertebra._vertebra as vertebra_native
 import vertebra.db.dbapi as dbapi_pkg
+import vertebra.db.dbapi as vertebra_dbapi
 import vertebra.db.dbapi._sync as dbapi_sync
 import vertebra.db.driver._common as driver_common
 from tests.unit.db._doubles import settle
@@ -1502,7 +1504,7 @@ async def test_dbapi_close_ownership_of_supplied_driver(mode: str) -> None:
     if mode == "sync":
         driver = SyncSQLiteDriver()
         conn = SyncDBAPIConnection(driver=driver, share_pool=False)
-        assert conn.driver is cast("Any", driver)
+        assert cast("object", conn.driver) is driver
         assert driver.closed is False
         conn.close()
         assert conn.closed is True
@@ -1511,7 +1513,7 @@ async def test_dbapi_close_ownership_of_supplied_driver(mode: str) -> None:
 
     async_driver = AsyncSQLiteDriver()
     async_conn = AsyncDBAPIConnection(driver=async_driver, share_pool=False)
-    assert async_conn.driver is cast("Any", async_driver)
+    assert cast("object", async_conn.driver) is async_driver
     assert async_driver.closed is False
     await async_conn.close()
     assert async_conn.closed is True
@@ -1567,3 +1569,22 @@ async def test_dbapi_close_ownership_of_built_driver(
             await async_conn.close()
         if share_pool and not async_driver.closed:
             await async_driver.close()
+
+
+@pytest.mark.parametrize(
+    ("dbapi_name", "native_name"),
+    [
+        ("Error", "DatabaseError"),
+        ("DatabaseError", "DatabaseError"),
+        ("InterfaceError", "InterfaceError"),
+        ("DataError", "DataError"),
+        ("OperationalError", "OperationalError"),
+        ("IntegrityError", "IntegrityError"),
+        ("InternalError", "InternalError"),
+        ("ProgrammingError", "ProgrammingError"),
+        ("NotSupportedError", "NotSupportedError"),
+    ],
+)
+def test_dbapi_package_exception_names_are_native_classes(dbapi_name: str, native_name: str) -> None:
+    """Verify each PEP 249 error name on vertebra.db.dbapi binds directly to the native vertebra._vertebra class."""
+    assert getattr(vertebra_dbapi, dbapi_name) is getattr(vertebra_native, native_name)

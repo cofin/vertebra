@@ -640,3 +640,17 @@ async def test_mssql_driver_aad_token_refresh_and_invalidate_probe_parity() -> N
 
     assert sync_tokens == ["sync-no-inv-tok-1", "sync-no-inv-tok-2"]
     assert async_tokens == ["async-no-inv-tok-1", "async-no-inv-tok-2"]
+
+
+def test_mssql_tds_framing_and_placeholder_rewriter() -> None:
+    """Verify single-pass @P1 placeholder rewriting skips string literals, quoted identifiers, and comments."""
+    sql = (
+        "SELECT 'a?b''$1', \"col?name\", [col$2?], * FROM t "
+        "WHERE a = ? AND b = $2 -- ? $3 comment\n AND /* ? $4 */ c = ?"
+    )
+    rewritten, count = rewrite_mssql_placeholders(sql)
+    assert rewritten == (
+        "SELECT 'a?b''$1', \"col?name\", [col$2?], * FROM t "
+        "WHERE a = @P1 AND b = @P2 -- ? $3 comment\n AND /* ? $4 */ c = @P3"
+    )
+    assert count == 3

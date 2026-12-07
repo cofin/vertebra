@@ -5,29 +5,41 @@ from __future__ import annotations
 import asyncio
 import gc
 import importlib
+import io
 import sys
 import time
+import zipfile
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pyarrow as pa
 import pytest
+from sqlspec import StatementStack
+from sqlspec.core.parameters import ParameterStyle
 
 import vertebra._oracle as _oracle
 from tests.unit.db._doubles import AsyncRecordingBroker, CountingAwaitable, RecordingBroker, settle
 from tests.unit.db.adapters.oracle._doubles import (
+    _AsyncDriverDouble,
     _EmployeeRow,
     _reserve_closed_local_port,
     _StubAsyncOracleClient,
     _StubAsyncOraclePool,
     _StubSyncOracleClient,
     _StubSyncOraclePool,
+    _SyncDriverDouble,
 )
 from vertebra.db.adapters.oracle import (
+    OSON_MAGIC,
     AsyncOracleDriver,
     AsyncOraclePool,
+    OracleConnectDescriptor,
+    OracleEmbeddingPushdown,
+    OracleWallet,
     SyncOracleDriver,
     SyncOraclePool,
+    parse_tnsnames_ora,
+    resolve_tns_alias,
 )
 from vertebra.db.adapters.oracle.config import (
     OracleConfig,
@@ -45,21 +57,20 @@ from vertebra.db.driver import (
     PoolExhaustedError,
     ProgrammingError,
 )
-from vertebra.extensions.sqlspec.adapters.oracle import OracleAsyncConfig, OracleSyncConfig
-from vertebra.typing import ImproperConfigurationError
+from vertebra.db.rls import AsyncTenantConnectionScope, SyncTenantConnectionScope, TenantPredicate, TenantScopeConfig
+from vertebra.extensions.sqlspec.adapters.oracle import (
+    OracleAsyncConfig,
+    OracleAsyncDriver,
+    OracleSyncConfig,
+    OracleSyncDriver,
+)
+from vertebra.typing import (
+    ImproperConfigurationError,
+    VertebraError,
+)
 
 if TYPE_CHECKING:
-    pass
-
-from sqlspec import StatementStack
-from sqlspec.core.parameters import ParameterStyle
-
-from tests.unit.db.adapters.oracle._doubles import (
-    _AsyncDriverDouble,
-    _SyncDriverDouble,
-)
-from vertebra.db.rls import AsyncTenantConnectionScope, SyncTenantConnectionScope, TenantPredicate, TenantScopeConfig
-from vertebra.extensions.sqlspec.adapters.oracle import OracleAsyncDriver, OracleSyncDriver
+    from pathlib import Path
 
 
 @pytest.mark.parametrize(
@@ -2447,3 +2458,150 @@ async def test_sqlspec_oracle_apply_tenant_predicate_and_driver_scope_dispatches
         assert ("APP_CTX", "tenant_id") not in async_trusted._session_context
         async_execs = [payload for kind, payload in trusted_async_stub.calls if kind == "execute"]
         assert async_execs[2]["sql"] == "BEGIN SEC_PKG.CLEAR_CTX(:namespace, :attribute); END;"
+
+
+def test_oracle_tns_descriptor_and_wallet_extraction(tmp_path: Path) -> None:
+    """Verify Oracle TNS connect descriptor formatting, tnsnames.ora parsing, and in-memory Wallet zip loading."""
+    desc = OracleConnectDescriptor(
+        host="adb.us-ashburn-1.oraclecloud.com",
+        port=1522,
+        service_name="g12345_mydb_high.adb.oraclecloud.com",
+        security_cert_dn="CN=adb.us-ashburn-1.oraclecloud.com",
+        retry_count=3,
+        retry_delay=2,
+        transport_connect_timeout=5,
+        protocol="TCPS",
+    )
+    tns_str = desc.to_tns_descriptor()
+    assert "(PROTOCOL=TCPS)" in tns_str
+    assert "(HOST=adb.us-ashburn-1.oraclecloud.com)" in tns_str
+    assert "(PORT=1522)" in tns_str
+    assert "(SERVICE_NAME=g12345_mydb_high.adb.oraclecloud.com)" in tns_str
+    assert '(SSL_SERVER_CERT_DN="CN=adb.us-ashburn-1.oraclecloud.com")' in tns_str
+
+    tnsnames_content = f"""
+    mydb_high = {tns_str}
+    mydb_low = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=10.0.0.5)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=low_svc)))
+    """
+    parsed = parse_tnsnames_ora(tnsnames_content)
+    assert "MYDB_HIGH" in parsed
+    assert "MYDB_LOW" in parsed
+
+    resolved_high = resolve_tns_alias(tnsnames_content, "mydb_high")
+    assert resolved_high is not None
+    assert resolved_high.host == "adb.us-ashburn-1.oraclecloud.com"
+    assert resolved_high.port == 1522
+    assert resolved_high.protocol == "TCPS"
+    assert resolved_high.security_cert_dn == "CN=adb.us-ashburn-1.oraclecloud.com"
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        zf.writestr("tnsnames.ora", tnsnames_content)
+        zf.writestr("sqlnet.ora", "WALLET_LOCATION = (SOURCE = (METHOD = file))")
+        zf.writestr("ewallet.pem", b"-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----")
+        zf.writestr("cwallet.sso", b"SSO_BINARY_BYTES")
+
+    wallet_zip_bytes = zip_buf.getvalue()
+    wallet = OracleWallet.from_zip_bytes(wallet_zip_bytes)
+    assert b"BEGIN CERTIFICATE" in wallet.ewallet_pem
+    assert wallet.cwallet_sso == b"SSO_BINARY_BYTES"
+    wallet_desc = wallet.resolve_alias("mydb_low")
+    assert wallet_desc is not None
+    assert wallet_desc.host == "10.0.0.5"
+    assert wallet_desc.service_name == "low_svc"
+
+    zip_file = tmp_path / "Wallet_mydb.zip"
+    zip_file.write_bytes(wallet_zip_bytes)
+    ora_cfg = OracleConfig(wallet_path=str(zip_file), tns_alias="mydb_high", user="admin", password="pw")
+    assert ora_cfg.connect_descriptor().host == "adb.us-ashburn-1.oraclecloud.com"
+
+    with pytest.raises(ImproperConfigurationError):
+        OracleWallet.from_zip_bytes(b"not-a-zip")
+
+
+def test_oracle_26ai_vector_oson_and_ttc_piggyback_codecs() -> None:
+    """Verify Oracle 26ai VECTOR (FLOAT32/FLOAT64/INT8/BINARY), OSON, TNS packets, and TTC session piggybacking."""
+    vec_f32 = [0.25, -0.5, 1.0, 3.5]
+    enc_f32 = OracleCore.encode_vector_f32(vec_f32)
+    assert OracleCore.decode_vector_f32(enc_f32) == pytest.approx(vec_f32)
+
+    vec_f64 = [1.125, -2.5, 42.0]
+    enc_f64 = OracleCore.encode_vector_f64(vec_f64)
+    assert OracleCore.decode_vector_f64(enc_f64) == pytest.approx(vec_f64)
+
+    vec_i8 = [-128, -1, 0, 1, 127]
+    enc_i8 = OracleCore.encode_vector_i8(vec_i8)
+    assert OracleCore.decode_vector_i8(enc_i8) == vec_i8
+
+    vec_bin = bytes([0b1010_0101, 0b1111_0000])
+    enc_bin = OracleCore.encode_vector_binary(vec_bin)
+    assert OracleCore.decode_vector_binary(enc_bin) == vec_bin
+
+    with pytest.raises(VertebraError):
+        OracleCore.decode_vector_f32(b"\x00\x01\x02\x00\x00\x00\x00\x01\x00\x00\x00\x00")
+
+    payload_obj = {"doc_id": 101, "title": "Oracle 26ai Duality View", "tags": ["json", "oson"]}
+    oson_bytes = OracleCore.encode_oson(payload_obj)
+    assert oson_bytes[:3] == OSON_MAGIC
+    assert OracleCore.decode_oson(oson_bytes) == payload_obj
+
+    with pytest.raises(VertebraError):
+        OracleCore.decode_oson(b"invalid")
+
+    tns_desc = "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=localhost)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=FREEPDB1)))"
+    connect_pkt = OracleCore.encode_tns_connect_packet(tns_desc)
+    pkt_type, flags, pkt_body = OracleCore.decode_tns_packet(connect_pkt)
+    assert pkt_type == 1
+    assert flags == 0
+    assert pkt_body == tns_desc.encode("utf-8")
+
+    data_pkt = OracleCore.encode_tns_data_packet(0x0040, b"TTC_QUERY")
+    d_type, d_flags, d_body = OracleCore.decode_tns_packet(data_pkt)
+    assert d_type == 6
+    assert d_flags == 0x0040
+    assert d_body == b"TTC_QUERY"
+
+    ttc_frame = OracleCore.encode_ttc_session_attrs(
+        client_identifier="user-42",
+        module="vertebra-api",
+        action="GET /orders",
+        ecid="00af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+    )
+    assert ttc_frame[:3] == b"\x11\x6e\x04"
+    decoded_attrs = OracleCore.decode_ttc_session_attrs(ttc_frame)
+    assert decoded_attrs["client_identifier"] == "user-42"
+    assert decoded_attrs["module"] == "vertebra-api"
+    assert decoded_attrs["action"] == "GET /orders"
+    assert decoded_attrs["ecid"] == "00af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+
+
+@pytest.mark.anyio
+async def test_oracle_embedding_pushdown_batches_via_utl_to_embeddings() -> None:
+    """OracleEmbeddingPushdown batches multi-text calls into a single DBMS_VECTOR.UTL_TO_EMBEDDINGS query."""
+
+    class BatchOraclePort:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def select(self, sql: str, parameters: dict[str, Any]) -> list[dict[str, Any]]:
+            self.calls.append((sql, dict(parameters)))
+            return [
+                {"embedding": OracleCore.encode_vector_f32([3.0, 4.0, 0.0, 0.0])},
+                {"embedding": OracleCore.encode_vector_f32([0.0, 5.0, 12.0, 0.0])},
+                {"embedding": OracleCore.encode_vector_f32([8.0, 0.0, 15.0, 0.0])},
+            ]
+
+        def execute(self, sql: str, parameters: dict[str, Any]) -> None:
+            self.calls.append((sql, dict(parameters)))
+
+    port = BatchOraclePort()
+    pushdown = OracleEmbeddingPushdown(port, provider="local", dimensions=4, normalize=True)
+    batch = await pushdown.embed_batch(["doc-1", "doc-2", "doc-3"])
+    assert batch.count == 3
+    assert len(port.calls) == 1
+    sql, params = port.calls[0]
+    assert "DBMS_VECTOR.UTL_TO_EMBEDDINGS" in sql
+    assert "doc-1" in params["texts"]
+    assert batch[0].to_list() == pytest.approx([0.6, 0.8, 0.0, 0.0])
+    assert batch[1].to_list() == pytest.approx([0.0, 5.0 / 13.0, 12.0 / 13.0, 0.0])
+    assert batch[2].to_list() == pytest.approx([8.0 / 17.0, 0.0, 15.0 / 17.0, 0.0])

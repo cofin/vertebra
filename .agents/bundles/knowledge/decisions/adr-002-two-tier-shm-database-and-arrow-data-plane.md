@@ -37,8 +37,14 @@ sources:
   resource: src/py/vertebra/db/registry.py
   title: Declarative adapter configuration registration and lazy driver resolution
 - id: src-db-boundary-tests
-  resource: src/py/tests/unit/db/test_db_capabilities_and_purity_gates.py
-  title: Driver capability protocols, pool_key isolation, and AST import boundary regressions
+  resource: src/py/tests/unit/db/test_import_boundaries.py
+  title: AST upward import boundary and engine purity gates
+- id: src-db-capabilities-tests
+  resource: src/py/tests/unit/db/driver/test_capabilities.py
+  title: Driver capability protocols and record struct contracts
+- id: src-db-registry-tests
+  resource: src/py/tests/unit/db/test_registry.py
+  title: DatabaseRegistry URL parsing, pool_key isolation, and provide_driver resolution
 - id: src-agent-tools
   resource: src/py/vertebra/agent/tools/__init__.py
   title: Generic typed ToolProvider adaptation and caller-bound confirmation
@@ -90,9 +96,9 @@ Multi-worker Python servers traditionally maintain isolated connection pools per
 
 ## Python Ownership Boundaries
 
-`vertebra.db` owns generic driver/capability contracts, registry resolution, Arrow cursors, and engine-neutral change-feed/tenant primitives. Engine configuration, SQL and native operations live in `db/adapters/<engine>/`, including PostgreSQL notifications, Spanner change streams, and database embedding pushdown. SQLSpec wrappers consume those contracts from `extensions/sqlspec`. Native `BigQueryToolProvider` and `SpannerToolProvider` classes live in their adapters and expose bound operations through neutral `vertebra.typing.ToolProvider`[^src-tool-typing-facade]; they raise neutral `ToolPolicyError` for execution-policy denials. `agent/tools.build_tools` consumes that contract generically, preserving typed invocation and caller-bound confirmation without vendor imports or engine dispatch. A generic DB operation never imports agent, framework, extension, server, or embedding implementations.[^src-db-contracts][^src-db-registry][^src-db-boundary-tests][^src-tool-contracts][^src-bigquery-provider][^src-spanner-provider][^src-agent-tools]
+`vertebra.db` owns generic driver/capability contracts, registry resolution, Arrow cursors, and engine-neutral change-feed/tenant primitives. Engine configuration, SQL and native operations live in `db/adapters/<engine>/`, including PostgreSQL notifications, Spanner change streams, and database embedding pushdown. SQLSpec wrappers consume those contracts from `extensions/sqlspec`. Native `BigQueryToolProvider` and `SpannerToolProvider` classes live in their adapters and expose bound operations through neutral `vertebra.typing.ToolProvider`[^src-tool-typing-facade]; they raise neutral `ToolPolicyError` for execution-policy denials. `agent/tools.build_tools` consumes that contract generically, preserving typed invocation and caller-bound confirmation without vendor imports or engine dispatch. A generic DB operation never imports agent, framework, extension, server, or embedding implementations.[^src-db-contracts][^src-db-registry][^src-db-boundary-tests][^src-db-capabilities-tests][^src-db-registry-tests][^src-tool-contracts][^src-bigquery-provider][^src-spanner-provider][^src-agent-tools]
 
-The registry's declarative config registration and annotation-only driver imports are composition metadata. They do not authorize concrete driver imports or engine-class dispatch inside generic modules; construction still delegates polymorphically to the owning config. Broker dialect integers likewise identify protocol/cache domains; keep their numeric identities rather than treating every engine name as executable coupling.[^src-db-registry][^src-db-contracts][^src-db-boundary-tests]
+The registry's declarative config registration and annotation-only driver imports are composition metadata. They do not authorize concrete driver imports or engine-class dispatch inside generic modules; construction still delegates polymorphically to the owning config. Broker dialect integers likewise identify protocol/cache domains; keep their numeric identities rather than treating every engine name as executable coupling.[^src-db-registry][^src-db-contracts][^src-db-boundary-tests][^src-db-registry-tests]
 
 `server/_channels.py::ChannelBus` supplies engine-neutral fan-out and replay to framework and extension consumers. Its optional notification/change-source bridges consume DB capability protocols; SQL, transport setup, and engine-specific configuration live on adapters. This preserves a downward dependency from application integration to DB contracts.[^src-channel-bus]
 
@@ -121,7 +127,9 @@ Provenance sources: [^src-vertebra-core-src-broker-rs], [^src-vertebra-db-src-li
 
 [^src-db-contracts]: `src/py/vertebra/db/driver/_common.py` — Generic configuration contract and broker dialect identifiers.
 [^src-db-registry]: `src/py/vertebra/db/registry.py` — Declarative adapter configuration registration and lazy driver resolution.
-[^src-db-boundary-tests]: `src/py/tests/unit/db/test_db_capabilities_and_purity_gates.py` — Driver capability protocols, `pool_key` isolation, and AST import boundary regressions.
+[^src-db-boundary-tests]: `src/py/tests/unit/db/test_import_boundaries.py` — AST upward import boundary and engine purity gates.
+[^src-db-capabilities-tests]: `src/py/tests/unit/db/driver/test_capabilities.py` — Driver capability protocols and record struct contracts.
+[^src-db-registry-tests]: `src/py/tests/unit/db/test_registry.py` — `DatabaseRegistry` URL parsing, `pool_key` isolation, and `provide_driver` resolution.
 [^src-agent-tools]: `src/py/vertebra/agent/tools/__init__.py` — Generic typed ToolProvider adaptation and caller-bound confirmation.
 [^src-tool-contracts]: `src/py/vertebra/_typing.py` — Neutral ToolProvider and ToolPolicyError contracts exported through vertebra.typing.
 [^src-tool-typing-facade]: `src/py/vertebra/typing.py` — Public neutral provider contract exports.

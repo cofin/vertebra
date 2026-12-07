@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import importlib
+from typing import Literal
 
 import msgspec
 import pytest
 
+from tests.unit.db._pipeline_contract import (
+    PIPELINE_EXIT_SCENARIOS,
+    PipelineExitScenario,
+    PipelineSql,
+    run_async_pipeline_exit,
+    run_sync_pipeline_exit,
+)
 from vertebra.db import (
     AsyncPipelineCapable,
     InterfaceError,
@@ -17,6 +25,7 @@ from vertebra.db import (
 from vertebra.db.adapters.duckdb import (
     AsyncDuckDBDriver,
     AsyncDuckDBPipeline,
+    DuckDBConfig,
     DuckDBSecretConfig,
     SyncDuckDBDriver,
     SyncDuckDBPipeline,
@@ -264,3 +273,35 @@ def test_duckdb_driver_and_pipeline_resolution_identity(
     mod = importlib.import_module(target_module)
     exp_mod = importlib.import_module(expected_module)
     assert getattr(mod, symbol_name) is getattr(exp_mod, symbol_name)
+
+
+_DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("scenario", PIPELINE_EXIT_SCENARIOS)
+async def test_duckdb_pipeline_exit_contract(
+    mode: Literal["sync", "async"],
+    scenario: PipelineExitScenario,
+) -> None:
+    """DuckDB pipelines honor flush, commit, discard, and caller transaction ownership."""
+    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    sql = PipelineSql(
+        create="CREATE TABLE pipeline_exit (id INTEGER PRIMARY KEY, label VARCHAR)",
+        insert="INSERT INTO pipeline_exit VALUES (?, ?)",
+        select="SELECT id, label FROM pipeline_exit ORDER BY id",
+    )
+    config = DuckDBConfig(path=":memory:")
+    if mode == "sync":
+        driver = SyncDuckDBDriver(config)
+        try:
+            run_sync_pipeline_exit(driver, scenario, sql)
+        finally:
+            driver.close()
+        return
+    async_driver = AsyncDuckDBDriver(config)
+    try:
+        await run_async_pipeline_exit(async_driver, scenario, sql)
+    finally:
+        await async_driver.close()

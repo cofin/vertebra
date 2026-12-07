@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 import pyarrow as pa
@@ -21,8 +21,15 @@ from vertebra._vertebra import (
     NotFoundError,
     ProgrammingError,
 )
-from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
+from vertebra.db.adapters.sqlite import (
+    AsyncSQLiteDriver,
+    SQLiteConfig,
+    SyncSQLiteDriver,
+)
 from vertebra.db.arrow import ArrowCursor
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.mark.anyio
@@ -604,3 +611,135 @@ def test_sqlite_driver_base_mro_slots_and_direct_bound_methods() -> None:
     finally:
         sync_driver.close()
         asyncio.run(async_driver.close())
+
+
+class _MockLeaseGrant:
+    __slots__ = ("_broker", "generation", "slot_index")
+
+    def __init__(self, broker: _MockBroker | None = None, slot_index: int = 0, generation: int = 1) -> None:
+        self._broker = broker
+        self.slot_index = slot_index
+        self.generation = generation
+
+    def release(self) -> None:
+        if self._broker is not None:
+            self._broker.release(self.slot_index, self.generation)
+
+
+class _MockStatementEntry:
+    __slots__ = ("compiled_sql", "param_count", "param_plan")
+
+    def __init__(self, param_count: int, compiled_sql: bytes, param_plan: bytes) -> None:
+        self.param_count = param_count
+        self.compiled_sql = compiled_sql
+        self.param_plan = param_plan
+
+
+class _MockStatementCache:
+    def __init__(self) -> None:
+        self.entries: dict[tuple[int, bytes], _MockStatementEntry] = {}
+        self.hits: int = 0
+        self.misses: int = 0
+
+    def lookup(self, dialect_tag: int, raw_sql: bytes) -> _MockStatementEntry | None:
+        if not isinstance(raw_sql, bytes):
+            msg = "raw_sql must be bytes"
+            raise TypeError(msg)
+        key = (dialect_tag, raw_sql)
+        if key in self.entries:
+            self.hits += 1
+            return self.entries[key]
+        self.misses += 1
+        return None
+
+    def insert(
+        self,
+        dialect_tag: int,
+        raw_sql: bytes,
+        param_count: int,
+        compiled_sql: bytes,
+        param_plan: bytes,
+    ) -> bool:
+        if not isinstance(raw_sql, bytes):
+            msg = "raw_sql must be bytes"
+            raise TypeError(msg)
+        self.entries[(dialect_tag, raw_sql)] = _MockStatementEntry(param_count, compiled_sql, param_plan)
+        return True
+
+
+class _MockBroker:
+    def __init__(self) -> None:
+        self.acquired: int = 0
+        self.released: int = 0
+        self._statement_cache = _MockStatementCache()
+
+    def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> _MockLeaseGrant:
+        _ = (bind_key, worker_id)
+        self.acquired += 1
+        return _MockLeaseGrant(self, slot_index=0, generation=self.acquired)
+
+    def release(self, slot_index: int, generation: int) -> bool:
+        _ = (slot_index, generation)
+        self.released += 1
+        return True
+
+    def quarantine(self, lease: Any, /) -> None:
+        _ = lease
+
+    def statement_cache(self) -> _MockStatementCache:
+        return self._statement_cache
+
+
+def test_sqlite_initialization_pragmas_and_no_broker_lease(tmp_path: Path) -> None:
+    """Verify SQLite WAL initialization pragmas, zero broker leases on the query path, and the Arrow SHM threshold."""
+    db_file = tmp_path / "test_shm.sqlite3"
+    cfg = SQLiteConfig(path=str(db_file), mmap_size=67_108_864, busy_timeout_ms=3000)
+    pragmas = cfg.initialization_pragmas()
+    assert "PRAGMA journal_mode = WAL" in pragmas
+    assert "PRAGMA synchronous = NORMAL" in pragmas
+    assert "PRAGMA foreign_keys = ON" in pragmas
+    assert "PRAGMA busy_timeout = 3000" in pragmas
+    assert "PRAGMA mmap_size = 67108864" in pragmas
+
+    broker = _MockBroker()
+    driver = SyncSQLiteDriver(cfg, broker=broker)
+    driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+    driver.execute("INSERT INTO items (id, label) VALUES (?, ?)", (1, "first"))
+    driver.execute("INSERT INTO items (id, label) VALUES (?, ?)", (2, "second"))
+
+    rows = driver.select("SELECT id, label FROM items ORDER BY id")
+    assert rows == [{"id": 1, "label": "first"}, {"id": 2, "label": "second"}]
+    assert broker.acquired == 0
+    assert broker.released == 0
+
+    arrow_cur = driver.select_to_arrow("SELECT id, label FROM items ORDER BY id", threshold_rows=1)
+    assert arrow_cur.shm_region is not None
+    assert arrow_cur.to_pylist() == rows
+    assert broker.acquired == 0
+    assert broker.released == 0
+    driver.close()
+
+
+@pytest.mark.anyio
+async def test_sqlite_plain_tuple_fetching_for_sqlalchemy_21() -> None:
+    """Verify SQLite WAL configuration, explicit commit/rollback, and plain-tuple row fetching."""
+    with pytest.raises(ValueError, match="Invalid synchronous mode"):
+        SQLiteConfig(synchronous=cast("Any", "INVALID"))
+
+    driver = AsyncSQLiteDriver(SQLiteConfig(database=":memory:"))
+    await driver.execute_tuples("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+    await driver.begin()
+    await driver.execute_tuples("INSERT INTO items (id, name) VALUES (?, ?)", (1, "alpha"))
+    await driver.commit()
+    await driver.begin()
+    await driver.execute_tuples("INSERT INTO items (id, name) VALUES (?, ?)", (2, "rolled_back"))
+    await driver.rollback()
+    rows = await driver.execute_tuples("SELECT id, name FROM items")
+    assert rows == [(1, "alpha")]
+    assert type(rows[0]) is tuple
+    await driver.close()

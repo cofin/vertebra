@@ -10,8 +10,9 @@ import subprocess
 import sys
 import warnings
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
+import msgspec
 import pytest
 from advanced_alchemy.base import UUIDAuditBase
 from advanced_alchemy.repository import SQLAlchemyAsyncRepository
@@ -29,8 +30,9 @@ from sqlalchemy import Uuid as SAUuid
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.dialects import oracle as sa_oracle
 from sqlalchemy.dialects import postgresql as sa_postgresql
+from sqlalchemy.dialects import registry
 from sqlalchemy.dialects import sqlite as sa_sqlite
-from sqlalchemy.engine.url import make_url
+from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.pool import StaticPool
@@ -39,14 +41,33 @@ from sqlalchemy.util.concurrency import greenlet_spawn
 
 import vertebra._oracle as _oracle_native
 from tests.unit.db.adapters.oracle._doubles import _StubAsyncOracleClient, _StubSyncOracleClient
-from tests.unit.db.adapters.postgres._doubles.ports import FakePostgresCluster, FakeSyncPostgresPool
+from tests.unit.db.adapters.postgres._doubles.ports import (
+    FakePostgresCluster,
+    FakeSyncPostgresPool,
+)
 from tests.unit.extensions.sqlspec._doubles import NativeBindConnection
 from vertebra._sqlite import AsyncSQLiteCursor, SyncSQLiteCursor
-from vertebra.db import DatabaseRegistry
-from vertebra.db.adapters.mysql import MySQLConfig, SyncMySQLDriver
-from vertebra.db.adapters.oracle import AsyncOracleDriver, OracleConfig, SyncOracleDriver
-from vertebra.db.adapters.postgres import PostgreSQLConfig, SyncPostgreSQLDriver
-from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
+from vertebra.db import (
+    DatabaseRegistry,
+)
+from vertebra.db.adapters.mysql import (
+    MySQLConfig,
+    SyncMySQLDriver,
+)
+from vertebra.db.adapters.oracle import (
+    AsyncOracleDriver,
+    OracleConfig,
+    SyncOracleDriver,
+)
+from vertebra.db.adapters.postgres import (
+    PostgreSQLConfig,
+    SyncPostgreSQLDriver,
+)
+from vertebra.db.adapters.sqlite import (
+    AsyncSQLiteDriver,
+    SQLiteConfig,
+    SyncSQLiteDriver,
+)
 from vertebra.db.dbapi import (
     BFILE,
     BLOB,
@@ -99,15 +120,26 @@ from vertebra.extensions.sqlalchemy.async_adapter import (
     SQLAlchemyAsyncDBAPI,
 )
 from vertebra.extensions.sqlalchemy.dialects import (
+    ALL_DIALECT_SCHEMES,
     AsyncMSSQLDialect,
     AsyncMySQLDialect,
     AsyncOracleDialect,
     AsyncPostgreSQLDialect,
     AsyncSQLiteDialect,
+    NullPool,
     SyncMSSQLDialect,
 )
+from vertebra.extensions.sqlalchemy.dialects.mssql import MSExecutionContext_vtb
 from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool
 from vertebra.storage import SyncObjectStore
+from vertebra.typing import (
+    MissingDependencyError,
+    reset_dependency_cache,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
 
 _HAS_DUCKDB_ENGINE = importlib.util.find_spec("duckdb_engine") is not None
 _HAS_SQLALCHEMY_GCP = (
@@ -2344,3 +2376,632 @@ async def test_sqlite_sqlalchemy_begin_nested_savepoint_and_outer_rollback(tmp_p
             assert count == 0
     finally:
         await async_engine.dispose()
+
+
+AsyncDuckDBDialect: Any = None
+if _HAS_DUCKDB_ENGINE:
+    from vertebra.extensions.sqlalchemy.dialects import AsyncDuckDBDialect as _AsyncDuckDBDialect
+
+    AsyncDuckDBDialect = _AsyncDuckDBDialect
+
+
+_DUCKDB_SKIP_REASON = "vertebra._duckdb native extension is not built"
+
+
+class _MockLeaseGrant:
+    __slots__ = ("_broker", "generation", "slot_index")
+
+    def __init__(self, broker: _MockBroker | None = None, slot_index: int = 0, generation: int = 1) -> None:
+        self._broker = broker
+        self.slot_index = slot_index
+        self.generation = generation
+
+    def release(self) -> None:
+        if self._broker is not None:
+            self._broker.release(self.slot_index, self.generation)
+
+
+class _MockStatementEntry:
+    __slots__ = ("compiled_sql", "param_count", "param_plan")
+
+    def __init__(self, param_count: int, compiled_sql: bytes, param_plan: bytes) -> None:
+        self.param_count = param_count
+        self.compiled_sql = compiled_sql
+        self.param_plan = param_plan
+
+
+class _MockStatementCache:
+    def __init__(self) -> None:
+        self.entries: dict[tuple[int, bytes], _MockStatementEntry] = {}
+        self.hits: int = 0
+        self.misses: int = 0
+
+    def lookup(self, dialect_tag: int, raw_sql: bytes) -> _MockStatementEntry | None:
+        if not isinstance(raw_sql, bytes):
+            msg = "raw_sql must be bytes"
+            raise TypeError(msg)
+        key = (dialect_tag, raw_sql)
+        if key in self.entries:
+            self.hits += 1
+            return self.entries[key]
+        self.misses += 1
+        return None
+
+    def insert(
+        self,
+        dialect_tag: int,
+        raw_sql: bytes,
+        param_count: int,
+        compiled_sql: bytes,
+        param_plan: bytes,
+    ) -> bool:
+        if not isinstance(raw_sql, bytes):
+            msg = "raw_sql must be bytes"
+            raise TypeError(msg)
+        self.entries[(dialect_tag, raw_sql)] = _MockStatementEntry(param_count, compiled_sql, param_plan)
+        return True
+
+
+class _MockBroker:
+    def __init__(self) -> None:
+        self.acquired: int = 0
+        self.released: int = 0
+        self._statement_cache = _MockStatementCache()
+
+    def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> _MockLeaseGrant:
+        _ = (bind_key, worker_id)
+        self.acquired += 1
+        return _MockLeaseGrant(self, slot_index=0, generation=self.acquired)
+
+    def release(self, slot_index: int, generation: int) -> bool:
+        _ = (slot_index, generation)
+        self.released += 1
+        return True
+
+    def quarantine(self, lease: Any, /) -> None:
+        _ = lease
+
+    def statement_cache(self) -> _MockStatementCache:
+        return self._statement_cache
+
+
+@pytest.mark.parametrize(
+    "dialect_name",
+    [
+        "postgresql.vtb",
+        "mysql.vtb",
+        "sqlite.vtb",
+        "oracle.vtb",
+        "mssql.vtb",
+        "duckdb.vtb",
+    ],
+)
+def test_sqlalchemy_vtb_dialect_nullpool_selection(dialect_name: str) -> None:
+    """Verify SQLAlchemy +vtb dialects select NullPool when shm_broker=true is enabled."""
+    if dialect_name == "duckdb.vtb" and not _HAS_DUCKDB_ENGINE:
+        pytest.skip("duckdb-engine is only installed on Python < 3.14")
+    assert len(ALL_DIALECT_SCHEMES) == 36
+    assert registry.load("mssql.vtb") is SyncMSSQLDialect
+    if _HAS_DUCKDB_ENGINE:
+        assert registry.load("duckdb.vtb") is SyncDuckDBDialect
+    dialect_cls = registry.load(dialect_name)
+    broker_url = URL.create(dialect_name.replace(".", "+"), host="localhost", query={"shm_broker": "true"})
+    assert dialect_cls.get_pool_class(broker_url) is NullPool
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "sqlite+vtb:///:memory:",
+        "duckdb+vtb:///:memory:",
+    ],
+)
+def test_sqlalchemy_dbapi_embedded_engines_take_no_broker_lease(url: str) -> None:
+    """Verify embedded DB-API connections run statements on the native cursor and take no broker lease."""
+    if url.startswith("duckdb"):
+        pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    broker = _MockBroker()
+    conn = SyncDBAPIConnection(url, broker=broker)
+    cur = conn.cursor()
+    cur.execute("CREATE TABLE items (id INTEGER, name TEXT)")
+    cur.execute("INSERT INTO items VALUES (1, 'vtb')")
+    cur.execute("SELECT id, name FROM items")
+    assert cur.fetchone() == (1, "vtb")
+    cur.close()
+    conn.close()
+    assert broker.acquired == 0
+    assert broker.released == 0
+
+
+class _FakeMSSQLProtocolError(Exception):
+    """Error double carrying sqlstate and vendor_code for dialect tests."""
+
+    def __init__(self, message: str, *, sqlstate: str | None = None, vendor_code: int | None = None) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+        self.vendor_code = vendor_code
+
+
+class _FakeMSSQLProtocolCursor:
+    """Minimal PEP 249 sync cursor backed by _FakeMSSQLSyncProtocolDriver."""
+
+    def __init__(self, driver: _FakeMSSQLSyncProtocolDriver) -> None:
+        self._driver = driver
+        self._rows: list[tuple[Any, ...]] = []
+        self._pos = 0
+        self.description: tuple[tuple[Any, ...], ...] | None = None
+        self.rowcount = -1
+        self.arraysize = 1
+
+    def execute(self, sql: str, parameters: Any = ()) -> _FakeMSSQLProtocolCursor:
+        self._rows, self.description = self._driver.execute_with_description(sql, parameters)
+        self._pos = 0
+        self.rowcount = len(self._rows)
+        return self
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        if self._pos >= len(self._rows):
+            return None
+        row = self._rows[self._pos]
+        self._pos += 1
+        return row
+
+    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+        n = self.arraysize if size is None else size
+        batch = self._rows[self._pos : self._pos + n]
+        self._pos += len(batch)
+        return batch
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        rest = self._rows[self._pos :]
+        self._pos = len(self._rows)
+        return rest
+
+    def nextset(self) -> bool | None:
+        result = self._driver.nextset()
+        if isinstance(result, tuple):
+            self._rows, self.description = result
+            self._pos = 0
+            self.rowcount = len(self._rows)
+            return True
+        if result:
+            return True
+        self._rows = []
+        self.description = None
+        self._pos = 0
+        self.rowcount = -1
+        return None
+
+    def close(self) -> None:
+        self._rows = []
+
+
+class _FakeMSSQLAsyncProtocolCursor:
+    """Minimal PEP 249 async cursor backed by _FakeMSSQLAsyncProtocolDriver."""
+
+    def __init__(self, sync_cursor: _FakeMSSQLProtocolCursor) -> None:
+        self._sync = sync_cursor
+
+    @property
+    def description(self) -> tuple[tuple[Any, ...], ...] | None:
+        return self._sync.description
+
+    @property
+    def rowcount(self) -> int:
+        return self._sync.rowcount
+
+    async def execute(self, sql: str, parameters: Any = ()) -> _FakeMSSQLAsyncProtocolCursor:
+        self._sync.execute(sql, parameters)
+        return self
+
+    async def fetchone(self) -> tuple[Any, ...] | None:
+        return self._sync.fetchone()
+
+    async def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+        return self._sync.fetchmany(size)
+
+    async def fetchall(self) -> list[tuple[Any, ...]]:
+        return self._sync.fetchall()
+
+    async def nextset(self) -> bool | None:
+        return self._sync.nextset()
+
+    async def close(self) -> None:
+        self._sync.close()
+
+
+class _FakeMSSQLSyncProtocolDriver:
+    """Protocol-fake sync SQL Server driver supporting metadata, OUTPUT, and nextset()."""
+
+    def __init__(
+        self,
+        *,
+        fail_serverproperty: bool = False,
+        server_version_info: tuple[int, ...] | None = None,
+        leading_empty_sets: int = 0,
+        spin_forever: bool = False,
+    ) -> None:
+        self.fail_serverproperty = fail_serverproperty
+        if server_version_info is not None:
+            self.server_version_info = server_version_info
+        self.leading_empty_sets = leading_empty_sets
+        self.spin_forever = spin_forever
+        self.nextset_calls = 0
+        self._pending_sets: list[tuple[list[tuple[Any, ...]], tuple[tuple[Any, ...], ...] | None]] = []
+        self.queries: list[str] = []
+
+    def cursor(self, *, lazy_begin: bool = False) -> _FakeMSSQLProtocolCursor:
+        _ = lazy_begin
+        return _FakeMSSQLProtocolCursor(self)
+
+    def begin(self, isolation_level: str | None = None) -> None:
+        _ = isolation_level
+
+    def commit(self) -> None:
+        return None
+
+    def rollback(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    def nextset(self) -> Any:
+        self.nextset_calls += 1
+        if self.spin_forever:
+            return ([], None)
+        if not self._pending_sets:
+            return False
+        return self._pending_sets.pop(0)
+
+    def execute_with_description(
+        self,
+        sql: str,
+        parameters: Any = (),
+    ) -> tuple[list[tuple[Any, ...]], tuple[tuple[Any, ...], ...] | None]:
+        _ = parameters
+        self.queries.append(sql)
+        upper = sql.upper()
+        if "SERVERPROPERTY" in upper:
+            if self.fail_serverproperty:
+                raise ProgrammingError("SERVERPROPERTY unsupported")
+            return [("16.0.1000.6",)], (("version", None, None, None, None, None, None),)
+        if "@@VERSION" in upper:
+            return (
+                [("Microsoft SQL Server 2022 (RTM-CU12) - 16.0.4115.5 (X64)",)],
+                (("version", None, None, None, None, None, None),),
+            )
+        if "CAST('TEST MAX SUPPORT'" in upper:
+            return [("test max support",)], (("val", None, None, None, None, None, None),)
+        if "FN_LISTEXTENDEDPROPERTY" in upper:
+            return [(1,)], (("val", None, None, None, None, None, None),)
+        if "SCHEMA_NAME()" in upper:
+            return [("dbo",)], (("schema_name", None, None, None, None, None, None),)
+        if "OUTPUT INSERTED." in upper or "OUTPUT DELETED." in upper:
+            output_set = ([(42,)], (("id", None, None, None, None, None, None),))
+            if self.spin_forever:
+                return [], None
+            if self.leading_empty_sets > 0:
+                self._pending_sets = [([], None) for _ in range(self.leading_empty_sets - 1)]
+                self._pending_sets.append(output_set)
+                return [], None
+            return output_set
+        return [], None
+
+
+class _FakeMSSQLAsyncProtocolDriver:
+    """Protocol-fake async SQL Server driver delegating to _FakeMSSQLSyncProtocolDriver."""
+
+    def __init__(self, sync_driver: _FakeMSSQLSyncProtocolDriver) -> None:
+        self._sync = sync_driver
+        if hasattr(sync_driver, "server_version_info"):
+            self.server_version_info = sync_driver.server_version_info
+
+    def cursor(self, *, lazy_begin: bool = False) -> _FakeMSSQLAsyncProtocolCursor:
+        _ = lazy_begin
+        return _FakeMSSQLAsyncProtocolCursor(_FakeMSSQLProtocolCursor(self._sync))
+
+    async def begin(self, isolation_level: str | None = None) -> None:
+        self._sync.begin(isolation_level)
+
+    async def commit(self) -> None:
+        self._sync.commit()
+
+    async def rollback(self) -> None:
+        self._sync.rollback()
+
+    async def close(self) -> None:
+        self._sync.close()
+
+    async def nextset(self) -> Any:
+        return self._sync.nextset()
+
+    async def execute_with_description(
+        self,
+        sql: str,
+        parameters: Any = (),
+    ) -> tuple[list[tuple[Any, ...]], tuple[tuple[Any, ...], ...] | None]:
+        return self._sync.execute_with_description(sql, parameters)
+
+
+@pytest.mark.parametrize(
+    ("fail_serverproperty", "preset_version", "expected_version"),
+    [
+        (False, None, (16, 0, 1000, 6)),
+        (True, None, (16, 0, 4115, 5)),
+        (False, (15, 0, 2000, 5), (15, 0, 2000, 5)),
+    ],
+)
+@pytest.mark.anyio
+async def test_mssql_get_server_version_info_queries_and_falls_back_to_version(
+    fail_serverproperty: bool,
+    preset_version: tuple[int, ...] | None,
+    expected_version: tuple[int, ...],
+) -> None:
+    """Verify SERVERPROPERTY parsing, @@VERSION fallback, and raw server_version_info on sync and async MSSQL."""
+    sync_driver = _FakeMSSQLSyncProtocolDriver(
+        fail_serverproperty=fail_serverproperty,
+        server_version_info=preset_version,
+    )
+    sync_engine = create_engine(
+        "mssql+vtb://localhost:1433/master",
+        creator=lambda: SyncDBAPIConnection(
+            "mssql+vtb://localhost:1433/master",
+            driver=sync_driver,
+            share_pool=False,
+        ),
+    )
+    try:
+        with sync_engine.connect():
+            assert sync_engine.dialect.server_version_info == expected_version
+            assert sync_engine.dialect.execution_ctx_cls is MSExecutionContext_vtb
+    finally:
+        sync_engine.dispose()
+
+    async_inner = _FakeMSSQLSyncProtocolDriver(
+        fail_serverproperty=fail_serverproperty,
+        server_version_info=preset_version,
+    )
+    async_driver = _FakeMSSQLAsyncProtocolDriver(async_inner)
+    async_engine = create_async_engine(
+        "mssql+vtb_async://localhost:1433/master",
+        async_creator=lambda: AsyncDBAPIConnection(
+            "mssql+vtb_async://localhost:1433/master",
+            driver=async_driver,
+            share_pool=False,
+        ),
+    )
+    try:
+        async with async_engine.connect():
+            assert async_engine.dialect.server_version_info == expected_version
+            assert async_engine.dialect.execution_ctx_cls is MSExecutionContext_vtb
+    finally:
+        await async_engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_mssql_execution_context_output_and_nextset() -> None:
+    """Verify OUTPUT inserted/deleted advance cursor.nextset() across sync and async MSSQL engines."""
+    metadata = MetaData()
+    tbl = Table(
+        "mssql_items",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("name", String(64)),
+    )
+
+    sync_driver = _FakeMSSQLSyncProtocolDriver(leading_empty_sets=2)
+    sync_engine = create_engine(
+        "mssql+vtb://localhost:1433/master",
+        creator=lambda: SyncDBAPIConnection(
+            "mssql+vtb://localhost:1433/master",
+            driver=sync_driver,
+            share_pool=False,
+        ),
+    )
+    try:
+        with sync_engine.begin() as conn:
+            inserted_rows = conn.execute(insert(tbl).values(name="alpha").returning(tbl.c.id)).fetchall()
+            assert inserted_rows == [(42,)]
+            deleted_rows = conn.execute(delete(tbl).where(tbl.c.id == 42).returning(tbl.c.id)).fetchall()
+            assert deleted_rows == [(42,)]
+    finally:
+        sync_engine.dispose()
+
+    async_driver = _FakeMSSQLAsyncProtocolDriver(_FakeMSSQLSyncProtocolDriver(leading_empty_sets=2))
+    async_engine = create_async_engine(
+        "mssql+vtb_async://localhost:1433/master",
+        async_creator=lambda: AsyncDBAPIConnection(
+            "mssql+vtb_async://localhost:1433/master",
+            driver=async_driver,
+            share_pool=False,
+        ),
+    )
+    try:
+        async with async_engine.begin() as aconn:
+            inserted_rows = (await aconn.execute(insert(tbl).values(name="beta").returning(tbl.c.id))).fetchall()
+            assert inserted_rows == [(42,)]
+            deleted_rows = (await aconn.execute(delete(tbl).where(tbl.c.id == 42).returning(tbl.c.id))).fetchall()
+            assert deleted_rows == [(42,)]
+    finally:
+        await async_engine.dispose()
+
+    spinning_driver = _FakeMSSQLSyncProtocolDriver(spin_forever=True)
+    spinning_engine = create_engine(
+        "mssql+vtb://localhost:1433/master",
+        creator=lambda: SyncDBAPIConnection(
+            "mssql+vtb://localhost:1433/master",
+            driver=spinning_driver,
+            share_pool=False,
+        ),
+    )
+    try:
+        with spinning_engine.begin() as conn:
+            res = conn.execute(insert(tbl).values(name="spin").returning(tbl.c.id))
+            assert res.returns_rows is False
+            assert 1 <= spinning_driver.nextset_calls <= 32
+    finally:
+        spinning_engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "dialect_cls",
+    [SyncMSSQLDialect, AsyncMSSQLDialect],
+)
+@pytest.mark.parametrize(
+    ("sqlstate", "vendor_code", "expected"),
+    [
+        ("08S01", None, True),
+        ("08001", None, True),
+        ("HYT00", None, True),
+        ("HY010", None, True),
+        (None, 10054, True),
+        ("23505", None, False),
+        ("40001", None, False),
+        (None, 2627, False),
+    ],
+)
+def test_mssql_is_disconnect_codes(
+    dialect_cls: type[SyncMSSQLDialect | AsyncMSSQLDialect],
+    sqlstate: str | None,
+    vendor_code: int | None,
+    expected: bool,
+) -> None:
+    """Verify SyncMSSQLDialect and AsyncMSSQLDialect classify SQLSTATE and vendor disconnect codes."""
+    dialect = dialect_cls()
+    err = _FakeMSSQLProtocolError("mssql failure", sqlstate=sqlstate, vendor_code=vendor_code)
+    assert dialect.is_disconnect(err) is expected
+
+
+@pytest.mark.skipif(not _HAS_DUCKDB_ENGINE, reason="duckdb-engine is only installed on Python < 3.14")
+@pytest.mark.anyio
+async def test_duckdb_sqlalchemy21_real_execution(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify live sync and async DuckDB engines run DDL, DML, and json_serializer on vertebra._duckdb."""
+    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
+    serializer = msgspec.json.encode
+    deserializer = msgspec.json.decode
+
+    duckdb_engine = pytest.importorskip(
+        "duckdb_engine",
+        reason="duckdb-engine is only installed on Python < 3.14",
+    )
+
+    orig_init = duckdb_engine.Dialect.__init__
+
+    def _reject_json_kwargs(self: Any, *args: Any, **kwargs: Any) -> None:
+        if "json_serializer" in kwargs or "json_deserializer" in kwargs:
+            msg = "unexpected keyword argument 'json_serializer'"
+            raise TypeError(msg)
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(duckdb_engine.Dialect, "__init__", _reject_json_kwargs)
+    guarded_dialect = SyncDuckDBDialect(json_serializer=serializer, json_deserializer=deserializer)
+    assert guarded_dialect._json_serializer is serializer
+    assert guarded_dialect._json_deserializer is deserializer
+    monkeypatch.undo()
+
+    sync_engine = create_engine(
+        "duckdb+vtb:///:memory:",
+        json_serializer=serializer,
+        json_deserializer=deserializer,
+    )
+    metadata = MetaData()
+    sync_items = Table(
+        "duck_sync_items",
+        metadata,
+        Column("id", Integer, primary_key=True, autoincrement=False),
+        Column("name", String(64)),
+    )
+    try:
+        assert sync_engine.dialect._json_serializer is serializer
+        assert sync_engine.dialect._json_deserializer is deserializer
+        with sync_engine.begin() as conn:
+            metadata.create_all(conn)
+            conn.execute(insert(sync_items).values(id=1, name="alpha"))
+            rows = conn.execute(select(sync_items)).fetchall()
+            assert rows == [(1, "alpha")]
+            assert sync_engine.dialect.server_version_info == (8, 0)
+            dbapi_conn = conn.connection.dbapi_connection
+            assert dbapi_conn is not None
+            assert sync_engine.dialect.do_ping(dbapi_conn) is True
+    finally:
+        sync_engine.dispose()
+
+    async_items = Table(
+        "duck_async_items",
+        MetaData(),
+        Column("id", Integer, primary_key=True, autoincrement=False),
+        Column("name", String(64)),
+    )
+    async_engine = create_async_engine("duckdb+vtb_async:///:memory:")
+    try:
+        async with async_engine.begin() as aconn:
+            await aconn.run_sync(async_items.metadata.create_all)
+            await aconn.execute(insert(async_items).values(id=2, name="beta"))
+            rows = (await aconn.execute(select(async_items))).fetchall()
+            assert rows == [(2, "beta")]
+            assert async_engine.dialect.server_version_info == (8, 0)
+            ping_ok = await aconn.run_sync(
+                lambda sc: (
+                    sc.connection.dbapi_connection is not None
+                    and async_engine.dialect.do_ping(sc.connection.dbapi_connection)
+                )
+            )
+            assert ping_ok is True
+    finally:
+        await async_engine.dispose()
+
+
+@pytest.mark.skipif(not _HAS_DUCKDB_ENGINE, reason="duckdb-engine is only installed on Python < 3.14")
+def test_duckdb_missing_dependency_error_when_uninstalled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify importing vertebra.extensions.sqlalchemy.dialects.duckdb without duckdb_engine names duckdb-engine."""
+    import vertebra.extensions.sqlalchemy.dialects.duckdb as duckdb_mod
+
+    monkeypatch.setitem(sys.modules, "duckdb_engine", None)
+    reset_dependency_cache("duckdb_engine")
+    try:
+        with pytest.raises(MissingDependencyError, match=r"duckdb-engine"):
+            importlib.reload(duckdb_mod)
+    finally:
+        monkeypatch.undo()
+        reset_dependency_cache("duckdb_engine")
+        importlib.reload(duckdb_mod)
+
+
+@pytest.mark.skipif(not _HAS_DUCKDB_ENGINE, reason="duckdb-engine is only installed on Python < 3.14")
+@pytest.mark.parametrize(
+    "dialect_cls",
+    [SyncDuckDBDialect, AsyncDuckDBDialect],
+)
+@pytest.mark.parametrize(
+    ("sqlstate", "message", "closed", "expected"),
+    [
+        ("08006", "socket error", False, True),
+        ("08S01", "comm link failure", False, True),
+        (None, "database operation failed", True, True),
+        (None, "connection closed unexpectedly", False, True),
+        ("40001", "serialization failure", False, False),
+        ("23505", "unique violation", False, False),
+    ],
+)
+def test_duckdb_is_disconnect_codes(
+    dialect_cls: type[SyncDuckDBDialect | AsyncDuckDBDialect],
+    sqlstate: str | None,
+    message: str,
+    closed: bool,
+    expected: bool,
+) -> None:
+    """Verify DuckDB dialects classify SQLSTATE 08*, closed connections, and non-disconnect codes."""
+
+    class _ConnStub:
+        def __init__(self, is_closed: bool) -> None:
+            self.closed = is_closed
+
+    dialect = dialect_cls()
+    err = _FakeMSSQLProtocolError(message, sqlstate=sqlstate)
+    assert dialect.is_disconnect(err, _ConnStub(closed)) is expected
