@@ -1,0 +1,53 @@
+---
+type: Task
+id: "hotfix-v011-bugs:t09"
+flow_id: hotfix-v011-bugs
+title: "Reset QuickJS SSRPool slot on unsettled Promises and runtime errors"
+description: "Inspect __ssr_render return values as Value, settle microtask Promises via Promise::finish(), reject unsettled Promises (WouldBlock), and reset the slot on any render error or pending job."
+worksheet_format: compact
+status: stable
+state: pending
+priority: P0
+verification_strategy: regression_tdd
+depends_on: []
+read_set:
+  - "src/rs/vertebra-bundler/src/ssr.rs"
+files:
+  - "src/rs/vertebra-bundler/src/ssr.rs"
+tests:
+  - "src/rs/vertebra-bundler/src/ssr.rs"
+estimated_loc: 120
+plan_revision: 1
+plan_commit: 0e518262
+state_revision: 1
+claimed_by: null
+claimed_at: null
+blocked_reason: null
+unblock_condition: null
+next_step: null
+last_verified_at: null
+last_verified_commit: null
+last_reviewed_commit: null
+verification_evidence: null
+created_at: "2026-12-07T12:40:00Z"
+updated_at: "2026-12-07T12:40:00Z"
+commit: null
+sources:
+  - id: primary
+    resource: src/rs/vertebra-bundler/src/ssr.rs
+    title: "Primary implementation target"
+tags:
+  - hotfix
+---
+
+# Reset QuickJS SSRPool slot on unsettled Promises and runtime errors
+
+## Objective & Scope Boundary
+
+Inspect __ssr_render return values as Value, settle microtask Promises via Promise::finish(), reject unsettled Promises (WouldBlock), and reset the slot on any render error or pending job. [^primary].
+
+## Acceptance Criteria
+
+- Behavior fixed with targeted negative and regression unit tests passing cleanly under strict Ruff, Mypy, Pyright, and Clippy.
+
+[^primary]: `src/rs/vertebra-bundler/src/ssr.rs` — Primary implementation target.
