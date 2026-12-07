@@ -6,7 +6,7 @@ title: "Rewrite MCP and A2A tests through public entry points"
 description: "Replace private MCPCore handler calls and the A2A _handle_rest patch with calls through handle_payload and real HTTP+JSON requests."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -25,19 +25,19 @@ tests:
 estimated_loc: 180
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T08:15:41Z"
+last_verified_commit: dfe6b8a7
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Fast Chapter Gate green (ruff, strict mypy 442/442 files, 15,999 collected, 374 passed, review_setup validate)"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T08:15:41Z"
+commit: dfe6b8a7
 sources:
   - id: scout-tests-other
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-tests-other.md

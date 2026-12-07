@@ -6,7 +6,7 @@ title: "Delete config text pins and style source scanners"
 description: "Delete brittle Makefile, pyproject, zensical, CSS, and style source-scanner pins while keeping the four high-signal release/CI/relocatable-server contract tests."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: static_validation
 depends_on:
@@ -48,19 +48,19 @@ tests:
 estimated_loc: 650
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T08:15:41Z"
+last_verified_commit: 6e490652
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Fast Chapter Gate green (ruff, strict mypy 442/442 files, 15,999 collected, 374 passed, review_setup validate)"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T08:15:41Z"
+commit: 6e490652
 sources:
   - id: scout-tests-other
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-tests-other.md

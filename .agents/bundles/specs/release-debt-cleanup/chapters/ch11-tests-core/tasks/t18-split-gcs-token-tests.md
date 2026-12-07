@@ -6,7 +6,7 @@ title: "Move DuckDB and embedder tests out of GCS token tests"
 description: "Move the DuckDB driver and Google embedder tests out of storage/test_gcs_token_refresh.py into unit/db/adapters/duckdb and unit/embeddings."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -27,19 +27,19 @@ tests:
 estimated_loc: 600
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T08:15:41Z"
+last_verified_commit: e46aba4d
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Fast Chapter Gate green (ruff, strict mypy 442/442 files, 15,999 collected, 374 passed, review_setup validate)"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T08:15:41Z"
+commit: e46aba4d
 sources:
   - id: scout-tests-other
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-tests-other.md
