@@ -47,7 +47,7 @@ sources:
     resource: .agents/bundles/knowledge/testing/polyglot-test-matrix.md
     title: "Polyglot test matrix and test file references"
   - id: review-setup
-    resource: tools/scripts/review_setup.py
+    resource: tools/scripts/review_setup/validator.py
     title: "Review setup validator and private-typing allowlist"
   - id: ci
     resource: .github/workflows/ci.yml
@@ -106,7 +106,7 @@ Path references outside tests that a move must update:
 
 | Reference | Old path |
 | --- | --- |
-| `tools/scripts/review_setup.py::ReviewSetup._check_python_imports` (`allowed_private_typing`) | `unit/framework/test_typing.py` [^review-setup] |
+| `tools/scripts/review_setup/validator.py::ReviewSetup._check_python_imports` (`allowed_private_typing`) | `unit/framework/test_typing.py` [^review-setup] |
 | `.pre-commit-config.yaml` `review-setup` hook `files:` | `unit/test_review_setup.py` [^pre-commit] |
 | `Makefile` `redis-test` and `valkey-test` recipes | `unit/framework/test_queue_backends_and_channels.py` (not moved) |
 | About 50 lines in `.agents/bundles/knowledge/**`, 15 of them in `testing/polyglot-test-matrix.md` | catch-all and misplaced files [^test-matrix] |
@@ -278,7 +278,7 @@ All 22 tasks are completed and dual-reviewed at `5883c08c` (`22` completed, `0` 
 [^scout-tests-other]: `.agents/bundles/specs/release-debt-cleanup/research/scout-tests-other.md` — Scout audit: Core, Agent, and Integration Tests.
 [^test-strength]: `.agents/skills/review-core/references/test-strength.md` — Strong and weak test criteria and canonical test layout.
 [^test-matrix]: `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` — Polyglot test matrix and test file references.
-[^review-setup]: `tools/scripts/review_setup.py` — Review setup validator and private-typing allowlist.
+[^review-setup]: `tools/scripts/review_setup/validator.py` — Review setup validator and private-typing allowlist.
 [^ci]: `.github/workflows/ci.yml` — CI lint, mypy, check_extras, and pytest jobs.
 [^pre-commit]: `.pre-commit-config.yaml` — Pre-commit review-setup hook file filter.
 [^pyproject]: `pyproject.toml` — Pytest and Ruff configuration.

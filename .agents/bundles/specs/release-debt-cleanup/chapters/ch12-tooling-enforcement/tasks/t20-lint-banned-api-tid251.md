@@ -12,12 +12,12 @@ verification_strategy: static_validation
 depends_on: []
 read_set:
   - "pyproject.toml"
-  - "tools/scripts/review_setup.py::ReviewSetupValidator._check_python_imports"
+  - "tools/scripts/review_setup/validator.py::ReviewSetupValidator._check_python_imports"
   - "src/py/tests/unit/test_import_boundaries.py"
   - "src/py/tests/unit/tools/test_review_setup.py"
 files:
   - "pyproject.toml"
-  - "tools/scripts/review_setup.py"
+  - "tools/scripts/review_setup/validator.py"
   - "src/py/tests/unit/tools/test_review_setup.py"
   - "src/py/tests/unit/test_import_boundaries.py"
 tests:
@@ -50,7 +50,7 @@ sources:
     resource: pyproject.toml
     title: "Ruff, Mypy, and Pyright configuration"
   - id: review-setup
-    resource: tools/scripts/review_setup.py
+    resource: tools/scripts/review_setup/validator.py
     title: "Agentic review setup validator"
   - id: ch11-handoff
     resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/spec.md
@@ -121,6 +121,6 @@ uv run --no-sync ruff check src/py/vertebra src/py/tests tools docs/examples && 
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md` — Scout audit: TypeScript Client, Tools, and Lint Enforcement.
 [^scout-tests]: `.agents/bundles/specs/release-debt-cleanup/research/scout-tests-other.md` — Scout audit: source-scanner inventory.
 [^pyproject]: `pyproject.toml` — Ruff, Mypy, and Pyright configuration.
-[^review-setup]: `tools/scripts/review_setup.py` — Agentic review setup validator.
+[^review-setup]: `tools/scripts/review_setup/validator.py` — Agentic review setup validator.
 [^ch11-handoff]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/spec.md` — Scanner hand-off table and post-ch11 test layout.
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec, requirements, acceptance line, and Cross-Chapter Ordering.

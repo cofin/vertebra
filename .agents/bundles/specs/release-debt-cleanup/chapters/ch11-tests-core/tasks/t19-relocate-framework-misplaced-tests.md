@@ -18,7 +18,7 @@ read_set:
   - src/py/tests/unit/framework/
   - src/py/tests/unit/codegen/
   - src/py/tests/unit/cli/test_realtime_offload.py
-  - tools/scripts/review_setup.py
+  - tools/scripts/review_setup/validator.py
   - .pre-commit-config.yaml
   - .agents/bundles/knowledge/architecture/frontend/codegen-and-inertia.md
   - .agents/bundles/knowledge/domains/framework/framework-extension-limitations.md
@@ -43,7 +43,7 @@ files:
   - src/py/tests/unit/build/
   - src/py/tests/unit/cache/
   - src/py/tests/unit/test_typing.py
-  - tools/scripts/review_setup.py
+  - tools/scripts/review_setup/validator.py
   - .agents/bundles/knowledge/architecture/frontend/codegen-and-inertia.md
   - .agents/bundles/knowledge/domains/framework/framework-extension-limitations.md
   - .agents/skills/review-python-framework/references/layout-and-serializers.md
@@ -73,7 +73,7 @@ sources:
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-tests-other.md
     title: "Scout audit: Core, Agent, and Integration Tests"
   - id: review-setup
-    resource: tools/scripts/review_setup.py
+    resource: tools/scripts/review_setup/validator.py
     title: "Review setup validator and private-typing allowlist"
   - id: codegen-chapter
     resource: .agents/bundles/knowledge/architecture/frontend/codegen-and-inertia.md
@@ -95,7 +95,7 @@ Class: `equivalent` (pure move and rename).
 ## Bounded Read Manifest
 
 - Each file in `files:`
-- `tools/scripts/review_setup.py::ReviewSetup._check_python_imports` (`allowed_private_typing` set)
+- `tools/scripts/review_setup/validator.py::ReviewSetup._check_python_imports` (`allowed_private_typing` set)
 
 ## Contracts & Edge Cases
 
@@ -133,7 +133,7 @@ Class: `equivalent` (pure move and rename).
 ## Verification
 
 ```bash
-uv run --no-sync ruff check src/py/tests/unit tools/scripts/review_setup.py && uv run --no-sync ruff format --check src/py/tests/unit tools/scripts/review_setup.py
+uv run --no-sync ruff check src/py/tests/unit tools/scripts/review_setup && uv run --no-sync ruff format --check src/py/tests/unit tools/scripts/review_setup
 uv run --no-sync mypy src/py/tests/unit/build src/py/tests/unit/cache src/py/tests/unit/test_typing.py src/py/tests/unit/cli/test_plugin_registry.py
 uv run --no-sync pytest src/py/tests/unit/build src/py/tests/unit/cache src/py/tests/unit/test_typing.py src/py/tests/unit/cli/test_plugin_registry.py src/py/tests/unit/framework/test_queue_plugin.py -n auto -q --tb=short
 uv run --no-sync python -m tools.scripts.review_setup validate
@@ -145,5 +145,5 @@ uv run --no-sync python -m tools.scripts.review_setup validate
 - `git grep -n -e "unit/framework/test_typing" -e "queue_test_doubles" -e "unit/codegen/" -e "test_realtime_offload"` returns nothing.
 
 [^scout-tests-other]: `.agents/bundles/specs/release-debt-cleanup/research/scout-tests-other.md` — Scout audit: Core, Agent, and Integration Tests.
-[^review-setup]: `tools/scripts/review_setup.py` — Review setup validator and private-typing allowlist.
+[^review-setup]: `tools/scripts/review_setup/validator.py` — Review setup validator and private-typing allowlist.
 [^codegen-chapter]: `.agents/bundles/knowledge/architecture/frontend/codegen-and-inertia.md` — Codegen architecture chapter citing unit/codegen tests.

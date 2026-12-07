@@ -7,14 +7,12 @@ from pathlib import Path
 
 import msgspec
 import pytest
-from tools.scripts.review_setup import (
-    LedgerValidator,
-    MarkdownDocument,
-    ReviewManifest,
-    ReviewRouter,
-    ReviewSetupValidator,
-    main,
-)
+from tools.scripts.review_setup.cli import main
+from tools.scripts.review_setup.ledger import LedgerValidator
+from tools.scripts.review_setup.manifest import ReviewManifest
+from tools.scripts.review_setup.markdown import MarkdownDocument
+from tools.scripts.review_setup.router import ReviewRouter
+from tools.scripts.review_setup.validator import ReviewSetupValidator
 
 
 def build_minimal_review_tree(tmp_path: Path) -> Path:

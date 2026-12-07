@@ -13,12 +13,14 @@ depends_on:
   - "ch12-tooling-enforcement:t12"
   - "ch12-tooling-enforcement:t13"
 read_set:
-  - "tools/scripts/review_setup.py"
+  - "tools/scripts/review_setup/validator.py"
   - ".pre-commit-config.yaml"
 files:
-  - "tools/scripts/review_setup.py"
   - "tools/scripts/review_setup/__init__.py"
   - "tools/scripts/review_setup/__main__.py"
+  - "tools/scripts/review_setup/_agent_checks.py"
+  - "tools/scripts/review_setup/_catalog_checks.py"
+  - "tools/scripts/review_setup/_loaders.py"
   - "tools/scripts/review_setup/manifest.py"
   - "tools/scripts/review_setup/markdown.py"
   - "tools/scripts/review_setup/router.py"
@@ -54,7 +56,7 @@ sources:
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md
     title: "Scout audit: TypeScript Client, Tools, and Lint Enforcement"
   - id: review-setup
-    resource: tools/scripts/review_setup.py
+    resource: tools/scripts/review_setup/validator.py
     title: "Agentic review setup validator"
   - id: precommit
     resource: .pre-commit-config.yaml
@@ -83,7 +85,7 @@ tags:
 - Pre-commit `files:` regex replaces `tools/scripts/review_setup\.py` with `tools/scripts/review_setup/`.
 - Test imports switch to the owning submodules.
 - No logic edits.
-- Update every reference to `tools/scripts/review_setup.py` in the same commit, because `review_setup validate` fails on a `sources:` resource or Markdown link to a missing file. Run `git grep -n 'tools/scripts/review_setup\.py' -- .agents AGENTS.md docs ':!.agents/bundles/log.md'` and rewrite each hit:
+- Update every reference to the old single-file `review_setup.py` path in the same commit, because `review_setup validate` fails on a `sources:` resource or Markdown link to a missing file. Run `git grep -n 'tools/scripts/review_setup\.py' -- .agents AGENTS.md docs ':!.agents/bundles/log.md'` and rewrite each hit:
   - `knowledge/testing/agentic-review.md`: the `sources:` resource, its `[^id]:` footnote, and the Markdown link point at the submodule that holds the cited check (`tools/scripts/review_setup/validator.py` for `PY-07` and `PY-08`).
   - `knowledge/domains/framework/framework-extension-limitations.md` and `product/product-guidelines.md`: prose and links name `tools/scripts/review_setup/validator.py`.
   - Active spec files under `.agents/bundles/specs/`, including this spec's chapters and research briefs: each `sources:` resource and footnote moves to the owning submodule.
@@ -106,10 +108,10 @@ uv run --no-sync ruff check tools/scripts && uv run --no-sync pytest src/py/test
 
 ## Acceptance Criteria
 
-- `tools/scripts/review_setup.py` no longer exists and no package module exceeds 700 lines.
-- No bundle `sources:` entry, footnote, or link names `tools/scripts/review_setup.py`, and `review_setup validate` passes.
+- The old single-file `review_setup.py` module no longer exists and no package module exceeds 700 lines.
+- No bundle `sources:` entry, footnote, or link names the old single-file `review_setup.py` path, and `review_setup validate` passes.
 - `make review-check` and `make review-route BASE=HEAD` run unchanged.
 
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md` — Scout audit: TypeScript Client, Tools, and Lint Enforcement.
-[^review-setup]: `tools/scripts/review_setup.py` — Agentic review setup validator.
+[^review-setup]: `tools/scripts/review_setup/validator.py` — Agentic review setup validator.
 [^precommit]: `.pre-commit-config.yaml` — Pre-commit hooks.

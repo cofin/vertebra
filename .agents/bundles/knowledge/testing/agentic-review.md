@@ -23,8 +23,8 @@ verified:
     commit: f741701
 sources:
   - id: src-tools-scripts-review-setup-py
-    resource: tools/scripts/review_setup.py
-    title: "Repository tooling module (tools/scripts/review_setup.py)"
+    resource: tools/scripts/review_setup/validator.py
+    title: "Repository tooling module (tools/scripts/review_setup/validator.py)"
   - id: src-review-core-references-areas-toml
     resource: .agents/skills/review-core/references/areas.toml
     title: "Repository source (.agents/skills/review-core/references/areas.toml)"
@@ -59,7 +59,7 @@ The Vertebra agentic review system provides automated, manifest-driven static an
    - `make review-route BASE=origin/main` routes changed repository files to their designated area reviewers.
 2. **Review Execution, Static Type/Extras Gates, and Ledger Validation**:
    - Area reviewers audit code against authoritative checklists (`RT-01..12`, `HTTP-01..12`, `FFI-01..10`, `PY-01..12`, etc.).
-   - `make review-check` enforces AST-level Python structural invariants in [`tools/scripts/review_setup.py`](../../../../tools/scripts/review_setup.py)[^src-tools-scripts-review-setup-py], including `PY-07` (clean domain naming without `Vertebra*`, `Native*`, `*VtbDialect`, or `X = Y` compatibility aliases) and `PY-08` (centralized `vertebra.typing` re-exports without `vertebra._typing` imports outside `typing.py` and `vertebra.utils.module_loader` usage).
+   - `make review-check` enforces AST-level Python structural invariants in [`tools/scripts/review_setup/validator.py`](../../../../tools/scripts/review_setup/validator.py)[^src-tools-scripts-review-setup-py], including `PY-07` (clean domain naming without `Vertebra*`, `Native*`, `*VtbDialect`, or `X = Y` compatibility aliases) and `PY-08` (centralized `vertebra.typing` re-exports without `vertebra._typing` imports outside `typing.py` and `vertebra.utils.module_loader` usage).
    - `make lint` and `make lint-all` ([`Makefile`](../../../../Makefile)[^src-makefile]) run `bunx tsc --noEmit` alongside Biome, `uv run --no-sync` across Ruff, Mypy, and `pyright src/py/vertebra`, bidirectional extras verification via [`tools/scripts/check_extras.py`](../../../../tools/scripts/check_extras.py)[^src-check-extras-py], fail-loud extension presence checks + `mypy.stubtest` across all 13 extensions, Rust `cargo fmt` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp -- -D warnings`, and `make review-check`.
    - Findings adhere to machine-validated Markdown ledgers checked via `uv run --no-sync python -m tools.scripts.review_setup ledger <path>`.
 3. **Benchmark Regression Gate**:
@@ -70,7 +70,7 @@ The Vertebra agentic review system provides automated, manifest-driven static an
 
 Provenance sources: [^src-review-core-references-areas-toml], [^src-tools-benchmarks-cli-py].
 
-[^src-tools-scripts-review-setup-py]: `tools/scripts/review_setup.py` — Repository tooling module (tools/scripts/review_setup.py).
+[^src-tools-scripts-review-setup-py]: `tools/scripts/review_setup/validator.py` — Repository tooling module (tools/scripts/review_setup/validator.py).
 [^src-review-core-references-areas-toml]: `.agents/skills/review-core/references/areas.toml` — Repository source (.agents/skills/review-core/references/areas.toml).
 [^src-tools-benchmarks-cli-py]: `tools/benchmarks/cli.py` — Repository tooling module (tools/benchmarks/cli.py).
 [^src-makefile]: `Makefile` — Canonical polyglot build, test, lint, docs, and benchmark targets.

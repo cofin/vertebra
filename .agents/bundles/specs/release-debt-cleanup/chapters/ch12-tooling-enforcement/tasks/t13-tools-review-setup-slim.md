@@ -12,11 +12,11 @@ verification_strategy: characterization
 depends_on:
   - "ch12-tooling-enforcement:t20"
 read_set:
-  - "tools/scripts/review_setup.py"
+  - "tools/scripts/review_setup/"
   - "src/py/tests/unit/tools/test_review_setup.py"
   - "pyproject.toml"
 files:
-  - "tools/scripts/review_setup.py"
+  - "tools/scripts/review_setup/"
   - "src/py/tests/unit/tools/test_review_setup.py"
 tests:
   - "src/py/tests/unit/tools/test_review_setup.py"
@@ -41,7 +41,7 @@ sources:
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md
     title: "Scout audit: TypeScript Client, Tools, and Lint Enforcement"
   - id: review-setup
-    resource: tools/scripts/review_setup.py
+    resource: tools/scripts/review_setup/validator.py
     title: "Agentic review setup validator"
   - id: review-test
     resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t20-relocate-top-level-unit-tests.md
@@ -98,6 +98,6 @@ uv run --no-sync ruff check tools/scripts && uv run --no-sync pytest src/py/test
 - No `except Exception` remains in `review_setup.py`.
 
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md` — Scout audit: TypeScript Client, Tools, and Lint Enforcement.
-[^review-setup]: `tools/scripts/review_setup.py` — Agentic review setup validator.
+[^review-setup]: `tools/scripts/review_setup/validator.py` — Agentic review setup validator.
 [^review-test]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t20-relocate-top-level-unit-tests.md` — Moves the review setup tests to unit/tools/test_review_setup.py.
 [^pyproject]: `pyproject.toml` — Ruff, Mypy, and Pyright configuration.

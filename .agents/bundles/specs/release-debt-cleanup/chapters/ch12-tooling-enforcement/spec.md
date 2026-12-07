@@ -66,7 +66,7 @@ sources:
     resource: src/rs/Cargo.toml
     title: "Rust workspace manifest"
   - id: review-setup
-    resource: tools/scripts/review_setup.py
+    resource: tools/scripts/review_setup/validator.py
     title: "Agentic review setup validator"
   - id: docstrings
     resource: tools/docs/scan_public_docstrings.py
@@ -290,7 +290,7 @@ The chapter is planned with 29 tasks: 28 are pending, `0` are blocked, and `1` i
 [^ci]: `.github/workflows/ci.yml` — CI workflow.
 [^precommit]: `.pre-commit-config.yaml` — Pre-commit hooks.
 [^cargo]: `src/rs/Cargo.toml` — Rust workspace manifest.
-[^review-setup]: `tools/scripts/review_setup.py` — Agentic review setup validator.
+[^review-setup]: `tools/scripts/review_setup/validator.py` — Agentic review setup validator.
 [^docstrings]: `tools/docs/scan_public_docstrings.py` — Public docstring scanners.
 [^verify-storage]: `tools/scripts/verify_wheels.py` — Table-driven companion and standalone wheel verifier.
 [^ts-agent]: `src/ts/vertebra-client/src/agent/index.ts` — MCP, A2A, agent stream, and workflow clients.

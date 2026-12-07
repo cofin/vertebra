@@ -50,7 +50,7 @@ Real scanners of repo files; "covered" means an enabled rule exists today:
 
 | File:line | What it scans | Covered today? | Replacement |
 |---|---|---|---|
-| `unit/framework/test_typing.py:366` | no cross-extension imports | No | ruff `TID251` or extend `tools/scripts/review_setup.py::_check_python_imports` (line 1803) |
+| `unit/framework/test_typing.py:366` | no cross-extension imports | No | ruff `TID251` or extend `tools/scripts/review_setup/validator.py::_check_python_imports` (line 1803) |
 | `unit/framework/test_typing.py:390`; `unit/agent/test_core_and_observability.py:2848` | no direct `msgspec.json.schema_components` (duplicated twice) | No | `TID251` banned-api |
 | `unit/framework/test_typing.py:407` | no function-scoped imports | No | ruff `PLC0415` |
 | `unit/framework/test_typing.py:424` | Pyright/Mypy/coverage settings in `pyproject.toml` | No | delete; it pins config to itself |
@@ -112,7 +112,7 @@ Move to the matching directory:
 
 ## 5. Proposed tasks
 
-1. **Replace source scanners with lint rules.** Files: `pyproject.toml` (enable `PLC0415`, `TID251`, `S307`) or `tools/scripts/review_setup.py`; remove the scanner blocks in finding 1. About 250 LOC. Check: `uv run --no-sync ruff check src/py/vertebra && uv run --no-sync pytest src/py/tests/unit/framework/test_typing.py src/py/tests/unit/test_review_setup.py -q --tb=short`.
+1. **Replace source scanners with lint rules.** Files: `pyproject.toml` (enable `PLC0415`, `TID251`, `S307`) or `tools/scripts/review_setup/validator.py`; remove the scanner blocks in finding 1. About 250 LOC. Check: `uv run --no-sync ruff check src/py/vertebra && uv run --no-sync pytest src/py/tests/unit/framework/test_typing.py src/py/tests/unit/test_review_setup.py -q --tb=short`.
 2. **Delete config-pin and duplicate-lint tests** (findings 2, 3). Files: `unit/test_bench_infrastructure.py`, `unit/build/test_packaging_and_pgo.py`, `unit/tools/test_docs_tooling.py`, `unit/tools/test_bench_fixtures.py`, `unit/test_review_setup.py`. About 750 LOC. Check: `uv run --no-sync pytest src/py/tests/unit/test_bench_infrastructure.py src/py/tests/unit/tools/test_docs_tooling.py -q --tb=short`.
 3. **Delete tombstone, export-pin, existence, and stubtest-covered tests** (findings 4, 5, 7). About 660 LOC across roughly 30 files. Check: `uv run --no-sync pytest src/py/tests/unit/framework/test_app.py src/py/tests/unit/framework/test_vertebra_di.py src/py/tests/unit/framework/test_params.py src/py/tests/unit/utils -q --tb=short`.
 4. **Delete `integration/storage/`** and fix the two references. About 200 LOC. Check: `git grep -n "integration/storage"` returns nothing.
@@ -124,7 +124,7 @@ Move to the matching directory:
 
 ## 6. Risks
 
-- **External path references break on move.** `Makefile` (8 refs, e.g. lines 371 and 387 name `unit/framework/test_queue_backends_and_channels.py`), `.github/workflows/ci.yml` (7), `.pre-commit-config.yaml:42`, `tools/scripts/review_setup.py:1811` (allowlists `unit/framework/test_typing.py`), and about 50 references in `.agents/bundles/knowledge/**` (15 in `testing/polyglot-test-matrix.md`).
+- **External path references break on move.** `Makefile` (8 refs, e.g. lines 371 and 387 name `unit/framework/test_queue_backends_and_channels.py`), `.github/workflows/ci.yml` (7), `.pre-commit-config.yaml:42`, `tools/scripts/review_setup/validator.py` (allowlists `unit/framework/test_typing.py`), and about 50 references in `.agents/bundles/knowledge/**` (15 in `testing/polyglot-test-matrix.md`).
 - **Owner sign-off needed** for task 2 (drops the only automated alarm on CI/release workflow drift) and for enabling `PLC0415` repo-wide (may surface many existing violations; count not audited).
 - **Private coupling blocks other scopes.** Any production task that moves module-level helpers onto classes will break the 163 private call sites and 60 private patches; coordinate ordering.
 - **Omnibus tests** (1,100 `_and_` names) were not proposed for splitting: that would add LOC, and the owner should decide whether failure localisation is worth it.

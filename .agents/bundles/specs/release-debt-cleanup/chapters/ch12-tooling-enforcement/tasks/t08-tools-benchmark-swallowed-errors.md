@@ -72,7 +72,7 @@ Tools hold nine `BLE001`, two `S110`, and 34 `suppress(...)` sites, many around 
 - `tools/benchmarks/baseline.py`: three `except Exception` blocks returning defaults [^baseline]
 - `tools/benchmarks/apps/_db_drivers.py`: the `except Exception` block in the `NativeSQLiteWorldDriver` close path [^db-drivers]
 - `tools/benchmarks/adapters/cache.py`: the `suppress(Exception)` in teardown [^bench-cache]
-- `git grep -n -E "suppress\(Exception|except Exception" -- tools ':!tools/scripts/review_setup.py'`
+- `git grep -n -E "suppress\(Exception|except Exception" -- tools ':!tools/scripts/review_setup'`
 
 ## Contracts & Edge Cases
 

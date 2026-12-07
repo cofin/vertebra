@@ -39,4 +39,4 @@ repos:
         entry: uv run python -m tools.scripts.review_setup validate
         language: system
         pass_filenames: false
-        files: ^(\.agents/|AGENTS\.md|docs/|tools/scripts/review_setup\.py|src/py/tests/unit/tools/test_review_setup\.py)
+        files: ^(\.agents/|AGENTS\.md|docs/|tools/scripts/review_setup/|src/py/tests/unit/tools/test_review_setup\.py)
