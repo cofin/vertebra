@@ -29,7 +29,7 @@ from tools.benchmarks.apps._data_backend import (
     WorldRow,
     load_backend_config,
 )
-from tools.benchmarks.apps._db_drivers import NativePostgresWorldDriver
+from tools.benchmarks.apps._db_drivers import PostgresWorldDriver
 from tools.benchmarks.apps._db_orm_drivers import rewrite_sqlalchemy_url
 from tools.benchmarks.apps.data_grpc import grpc_asgi_app, grpc_native_app
 from tools.benchmarks.apps.data_native import native_data_app
@@ -640,7 +640,7 @@ def test_data_backend_validation_postgres_dsn_and_broker_pool_checkout(tmp_path:
     with pytest.raises(ValueError, match="VTB_BENCH_DB_DSN"):
         DataBackend(DataBackendConfig(db_backend="postgres", db_dsn=""))
 
-    pg_per_worker = NativePostgresWorldDriver(
+    pg_per_worker = PostgresWorldDriver(
         DataBackendConfig(
             db_backend="postgres",
             db_dsn="postgresql://postgres:bench@127.0.0.1:5432/bench",
@@ -651,7 +651,7 @@ def test_data_backend_validation_postgres_dsn_and_broker_pool_checkout(tmp_path:
     assert pg_per_worker.pg_config.broker is None
     assert pg_per_worker.pg_config.max_size == 10
 
-    pg_brokered = NativePostgresWorldDriver(
+    pg_brokered = PostgresWorldDriver(
         DataBackendConfig(
             db_backend="postgres",
             db_dsn="postgresql://postgres:bench@127.0.0.1:5432/bench",
@@ -816,7 +816,7 @@ def test_native_postgres_world_driver_single_checkout_and_single_lease_per_batch
         def __init__(self) -> None:
             self.pool = _FakePool()
 
-    world_driver = NativePostgresWorldDriver(
+    world_driver = PostgresWorldDriver(
         DataBackendConfig(
             db_backend="postgres",
             db_dsn="postgresql://postgres:bench@127.0.0.1:5432/bench",
@@ -900,7 +900,7 @@ def test_native_postgres_world_driver_update_rollback_releases_lease_on_error() 
         def __init__(self) -> None:
             self.pool = _FakePool()
 
-    world_driver = NativePostgresWorldDriver(
+    world_driver = PostgresWorldDriver(
         DataBackendConfig(
             db_backend="postgres",
             db_dsn="postgresql://postgres:bench@127.0.0.1:5432/bench",

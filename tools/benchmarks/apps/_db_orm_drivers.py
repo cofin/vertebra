@@ -16,9 +16,10 @@ from tools.benchmarks.apps._data_backend import WORLD_ROW_COUNT, DataBackendConf
 from tools.benchmarks.apps._db_drivers import (
     POSTGRES_BENCH_INSTALL_HINT,
     WorldDriver,
+    _LoopInitLocks,
     ensure_task_context,
+    mapping_to_world_row,
     normalize_sqlite_target,
-    record_to_world_row,
     require_postgres_dsn,
     resolve_async_broker_transport,
     resolve_benchmark_broker,
@@ -125,12 +126,9 @@ class SQLSpecWorldDriver:
         self.pool_size = max(1, pool_size)
         self.share_pool = config.broker_mode.strip().lower() == "shm_broker"
         self._sync_lock = threading.Lock()
-        self._loop_lock = threading.Lock()
+        self._loop_locks = _LoopInitLocks()
         self._sync_cfg: Any = None
         self._async_cfgs: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
-        self._async_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
-            weakref.WeakKeyDictionary()
-        )
         self._pg_seeded = False
 
         if self.backend == "sqlite":
@@ -245,20 +243,12 @@ class SQLSpecWorldDriver:
                 self._pg_seeded = True
             return self._sync_cfg
 
-    def _loop_init_lock(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
-        with self._loop_lock:
-            lock = self._async_locks.get(loop)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._async_locks[loop] = lock
-            return lock
-
     async def _ensure_async_cfg(self) -> Any:
         loop = asyncio.get_running_loop()
         existing = self._async_cfgs.get(loop)
         if existing is not None:
             return existing
-        async with self._loop_init_lock(loop):
+        async with self._loop_locks.for_loop(loop):
             existing = self._async_cfgs.get(loop)
             if existing is not None:
                 return existing
@@ -290,7 +280,7 @@ class SQLSpecWorldDriver:
             if self.is_memory:
                 _seed_sqlite_session_sqlspec_sync(session)
             rec = session.select_one(sql, (row_id,))
-        return record_to_world_row(rec, row_id)
+        return mapping_to_world_row(rec)
 
     def fetch_worlds_sync(self, row_ids: list[int]) -> list[WorldRow]:
         cfg = self._ensure_sync_cfg()
@@ -298,7 +288,7 @@ class SQLSpecWorldDriver:
         with cfg.provide_session() as session:
             if self.is_memory:
                 _seed_sqlite_session_sqlspec_sync(session)
-            return [record_to_world_row(session.select_one(sql, (row_id,)), row_id) for row_id in row_ids]
+            return [mapping_to_world_row(session.select_one(sql, (row_id,))) for row_id in row_ids]
 
     def update_worlds_sync(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
         cfg = self._ensure_sync_cfg()
@@ -326,7 +316,7 @@ class SQLSpecWorldDriver:
             if self.is_memory:
                 await _seed_sqlite_session_sqlspec_async(session)
             rec = await session.select_one(sql, (row_id,))
-        return record_to_world_row(rec, row_id)
+        return mapping_to_world_row(rec)
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
         if self.flavor == "upstream":
@@ -339,7 +329,7 @@ class SQLSpecWorldDriver:
                 await _seed_sqlite_session_sqlspec_async(session)
             for row_id in row_ids:
                 rec = await session.select_one(sql, (row_id,))
-                rows.append(record_to_world_row(rec, row_id))
+                rows.append(mapping_to_world_row(rec))
         return rows
 
     async def update_worlds_async(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
@@ -371,11 +361,11 @@ class SQLSpecWorldDriver:
                 close_pool = getattr(sync_cfg, "close_pool", None)
                 if callable(close_pool):
                     close_pool()
-        with self._loop_lock:
+        with self._loop_locks.guard:
             self._async_cfgs.clear()
 
     async def aclose(self) -> None:
-        with self._loop_lock:
+        with self._loop_locks.guard:
             cfgs = list(self._async_cfgs.values())
             self._async_cfgs.clear()
         try:
@@ -451,13 +441,10 @@ class AdvancedAlchemyWorldDriver:
         self.pool_size = max(1, pool_size)
         self.use_broker_pool = self.flavor == "vertebra" and config.broker_mode.strip().lower() == "shm_broker"
         self._sync_lock = threading.Lock()
-        self._loop_lock = threading.Lock()
+        self._loop_locks = _LoopInitLocks()
         self._sync_engine: Any = None
         self._sync_sessionmaker: Any = None
         self._async_engines: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[Any, Any]] = (
-            weakref.WeakKeyDictionary()
-        )
-        self._async_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
             weakref.WeakKeyDictionary()
         )
         self._pg_seeded = False
@@ -534,20 +521,12 @@ class AdvancedAlchemyWorldDriver:
             self._sync_sessionmaker = sa_orm.sessionmaker(bind=self._sync_engine, expire_on_commit=False)
             return self._sync_sessionmaker
 
-    def _loop_init_lock(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
-        with self._loop_lock:
-            lock = self._async_locks.get(loop)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._async_locks[loop] = lock
-            return lock
-
     async def _ensure_async_sessionmaker(self) -> Any:
         loop = asyncio.get_running_loop()
         existing = self._async_engines.get(loop)
         if existing is not None:
             return existing[1]
-        async with self._loop_init_lock(loop):
+        async with self._loop_locks.for_loop(loop):
             existing = self._async_engines.get(loop)
             if existing is not None:
                 return existing[1]
@@ -590,13 +569,16 @@ class AdvancedAlchemyWorldDriver:
         with session_factory() as session:
             service = self._sync_service_cls(session=session)
             model = service.get(row_id)
-            return record_to_world_row(model, row_id)
+            return WorldRow(id=int(model.id), randomNumber=int(model.randomnumber))
 
     def fetch_worlds_sync(self, row_ids: list[int]) -> list[WorldRow]:
         session_factory = self._ensure_sync_sessionmaker()
         with session_factory() as session:
             service = self._sync_service_cls(session=session)
-            return [record_to_world_row(service.get(row_id), row_id) for row_id in row_ids]
+            return [
+                WorldRow(id=int(model.id), randomNumber=int(model.randomnumber))
+                for model in (service.get(row_id) for row_id in row_ids)
+            ]
 
     def update_worlds_sync(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
         session_factory = self._ensure_sync_sessionmaker()
@@ -616,7 +598,7 @@ class AdvancedAlchemyWorldDriver:
         async with session_factory() as session:
             service = self._async_service_cls(session=session)
             model = await service.get(row_id)
-            return record_to_world_row(model, row_id)
+            return WorldRow(id=int(model.id), randomNumber=int(model.randomnumber))
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
         await ensure_task_context()
@@ -626,7 +608,7 @@ class AdvancedAlchemyWorldDriver:
             service = self._async_service_cls(session=session)
             for row_id in row_ids:
                 model = await service.get(row_id)
-                rows.append(record_to_world_row(model, row_id))
+                rows.append(WorldRow(id=int(model.id), randomNumber=int(model.randomnumber)))
         return rows
 
     async def update_worlds_async(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
@@ -649,11 +631,11 @@ class AdvancedAlchemyWorldDriver:
             self._sync_sessionmaker = None
             if sync_engine is not None:
                 sync_engine.dispose()
-        with self._loop_lock:
+        with self._loop_locks.guard:
             self._async_engines.clear()
 
     async def aclose(self) -> None:
-        with self._loop_lock:
+        with self._loop_locks.guard:
             entries = list(self._async_engines.values())
             self._async_engines.clear()
         try:

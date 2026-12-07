@@ -348,11 +348,71 @@ def test_create_native_data_app_routes_and_handlers() -> None:
     asyncio.run(_run())
 
 
-def test_native_sqlite_world_driver_surfaces_close_and_aclose_errors() -> None:
-    """Verify NativeSQLiteWorldDriver surfaces sync and async close failures instead of swallowing them."""
-    from tools.benchmarks.apps._db_drivers import NativeSQLiteWorldDriver
+def test_build_world_driver_returns_renamed_driver_classes() -> None:
+    """Verify build_world_driver returns renamed driver classes and typed row coercion works."""
+    from tools.benchmarks.apps._db_drivers import (
+        PostgresWorldDriver,
+        PsycopgWorldDriver,
+        Sqlite3WorldDriver,
+        SQLiteWorldDriver,
+        _LoopInitLocks,
+        build_world_driver,
+        mapping_to_world_row,
+        tuple_to_world_row,
+    )
 
-    driver = NativeSQLiteWorldDriver(DataBackendConfig(db_backend="sqlite", db_dsn=":memory:"), pool_size=2)
+    cases: list[tuple[DataBackendConfig, type[Any]]] = [
+        (DataBackendConfig(db_backend="sqlite", db_adapter="native", db_dsn=":memory:"), SQLiteWorldDriver),
+        (DataBackendConfig(db_backend="sqlite", db_adapter="stdlib", db_dsn=":memory:"), Sqlite3WorldDriver),
+        (
+            DataBackendConfig(
+                db_backend="postgres",
+                db_adapter="native",
+                db_dsn="postgresql://postgres:bench@127.0.0.1:5432/bench",
+                broker_mode="per_worker",
+            ),
+            PostgresWorldDriver,
+        ),
+        (
+            DataBackendConfig(
+                db_backend="postgres",
+                db_adapter="stdlib",
+                db_dsn="postgresql://postgres:bench@127.0.0.1:5432/bench",
+                broker_mode="per_worker",
+            ),
+            PsycopgWorldDriver,
+        ),
+    ]
+    for cfg, expected_cls in cases:
+        driver = build_world_driver(cfg, pool_size=2)
+        try:
+            assert type(driver) is expected_cls
+        finally:
+            driver.close()
+
+    assert mapping_to_world_row({"id": 7, "randomnumber": 42}) == WorldRow(id=7, randomNumber=42)
+    assert tuple_to_world_row((9, 88), 9) == WorldRow(id=9, randomNumber=88)
+    assert tuple_to_world_row(None, 11) == WorldRow(id=11, randomNumber=1)
+
+    locks = _LoopInitLocks()
+
+    async def _check_lock_identity() -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        first = locks.for_loop(loop)
+        second = locks.for_loop(loop)
+        assert first is second
+        return first
+
+    lock_one = asyncio.run(_check_lock_identity())
+    lock_two = asyncio.run(_check_lock_identity())
+    assert lock_one is not lock_two
+
+
+def test_sqlite_world_driver_surfaces_close_and_aclose_errors() -> None:
+    """Verify SQLiteWorldDriver surfaces sync and async close failures instead of swallowing them."""
+    from tools.benchmarks.apps._db_drivers import SQLiteWorldDriver
+
+    driver = SQLiteWorldDriver(DataBackendConfig(db_backend="sqlite", db_dsn=":memory:"), pool_size=2)
     real_sync_driver = driver._sync_driver
 
     class _FailingSyncDriver:
@@ -369,7 +429,7 @@ def test_native_sqlite_world_driver_surfaces_close_and_aclose_errors() -> None:
         driver.close()
 
     async def _run_aclose_check() -> None:
-        async_driver = NativeSQLiteWorldDriver(DataBackendConfig(db_backend="sqlite", db_dsn=":memory:"), pool_size=2)
+        async_driver = SQLiteWorldDriver(DataBackendConfig(db_backend="sqlite", db_dsn=":memory:"), pool_size=2)
         loop = asyncio.get_running_loop()
 
         class _FailingAsyncDriver:

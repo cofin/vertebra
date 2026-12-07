@@ -45,12 +45,16 @@ from vertebra.utils.module_loader import import_optional
 
 __all__ = (
     "POSTGRES_BENCH_INSTALL_HINT",
+    "PostgresWorldDriver",
+    "PsycopgWorldDriver",
+    "SQLiteWorldDriver",
+    "Sqlite3WorldDriver",
     "WorldDriver",
     "build_world_driver",
     "ensure_task_context",
     "is_postgres_dsn",
+    "mapping_to_world_row",
     "normalize_sqlite_target",
-    "record_to_world_row",
     "require_postgres_dsn",
     "resolve_async_broker_transport",
     "resolve_benchmark_broker",
@@ -59,6 +63,7 @@ __all__ = (
     "seed_postgres_world_async",
     "seed_postgres_world_sync",
     "seed_sqlite_world_sync",
+    "tuple_to_world_row",
     "world_seed_rows",
 )
 
@@ -182,24 +187,35 @@ def world_seed_rows() -> list[tuple[int, int]]:
     return [(idx, ((idx * 1_103_515_245 + 12_345) % WORLD_ROW_COUNT) + 1) for idx in range(1, WORLD_ROW_COUNT + 1)]
 
 
-def record_to_world_row(record: Any, fallback_id: int) -> WorldRow:
-    """Convert a driver row mapping, sequence, or ORM model to ``WorldRow``."""
+class _LoopInitLocks:
+    """Thread-safe registry owning per-event-loop initialization locks."""
+
+    __slots__ = ("_locks", "guard")
+
+    def __init__(self) -> None:
+        self.guard = threading.Lock()
+        self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+    def for_loop(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
+        """Return the ``asyncio.Lock`` bound to ``loop``, creating one on first access."""
+        with self.guard:
+            lock = self._locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._locks[loop] = lock
+            return lock
+
+
+def mapping_to_world_row(record: Mapping[str, Any]) -> WorldRow:
+    """Convert a mapping row (``{"id": ..., "randomnumber": ...}``) to ``WorldRow``."""
+    return WorldRow(id=int(record["id"]), randomNumber=int(record["randomnumber"]))
+
+
+def tuple_to_world_row(record: Sequence[int] | None, fallback_id: int) -> WorldRow:
+    """Convert a positional ``(id, randomnumber)`` row sequence to ``WorldRow``."""
     if record is None:
         return WorldRow(id=fallback_id, randomNumber=1)
-    if isinstance(record, WorldRow):
-        return record
-    if isinstance(record, Mapping):
-        raw_id = record.get("id", fallback_id)
-        raw_num = record.get("randomnumber", record.get("randomNumber", 1))
-        return WorldRow(id=int(raw_id), randomNumber=int(raw_num))
-    if isinstance(record, Sequence) and not isinstance(record, (str, bytes, bytearray)):
-        if len(record) >= 2:
-            return WorldRow(id=int(record[0]), randomNumber=int(record[1]))
-        return WorldRow(id=fallback_id, randomNumber=int(record[0]))
-    return WorldRow(
-        id=int(getattr(record, "id", fallback_id)),
-        randomNumber=int(getattr(record, "randomnumber", getattr(record, "randomNumber", 1))),
-    )
+    return WorldRow(id=int(record[0]), randomNumber=int(record[1]))
 
 
 def _worker_broker_config(shm_name: str, *, pool_size: int) -> BrokerConfig:
@@ -356,8 +372,8 @@ async def seed_postgres_world_async(dsn: str) -> None:
         await _seed_pg_native_async(drv)
 
 
-class NativeSQLiteWorldDriver:
-    """Vertebra native Rust SQLite ``WorldDriver`` using ``SyncSQLiteDriver`` and lazy ``AsyncSQLiteDriver``."""
+class SQLiteWorldDriver:
+    """Vertebra Rust SQLite ``WorldDriver`` using ``SyncSQLiteDriver`` and lazy ``AsyncSQLiteDriver``."""
 
     def __init__(self, config: DataBackendConfig, *, pool_size: int) -> None:
         self.db_target = normalize_sqlite_target(config.db_dsn)
@@ -375,15 +391,11 @@ class NativeSQLiteWorldDriver:
         self._async_drivers: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, AsyncSQLiteDriver] = (
             weakref.WeakKeyDictionary()
         )
-        self._async_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
-            weakref.WeakKeyDictionary()
-        )
-        self._loop_lock = threading.Lock()
+        self._loop_locks = _LoopInitLocks()
 
     def _seed_native_sync(self, driver: SyncSQLiteDriver) -> None:
         driver.execute(_SQLITE_CREATE_WORLD_SQL)
-        count_row = driver.select_one(_SQLITE_COUNT_WORLD_SQL)
-        existing = int(next(iter(count_row.values()))) if isinstance(count_row, Mapping) else int(count_row[0])
+        existing = int(driver.select_value(_SQLITE_COUNT_WORLD_SQL))
         if existing < WORLD_ROW_COUNT:
             driver.execute("BEGIN")
             try:
@@ -397,8 +409,7 @@ class NativeSQLiteWorldDriver:
 
     async def _seed_native_async(self, driver: AsyncSQLiteDriver) -> None:
         await driver.execute(_SQLITE_CREATE_WORLD_SQL)
-        count_row = await driver.select_one(_SQLITE_COUNT_WORLD_SQL)
-        existing = int(next(iter(count_row.values()))) if isinstance(count_row, Mapping) else int(count_row[0])
+        existing = int(await driver.select_value(_SQLITE_COUNT_WORLD_SQL))
         if existing < WORLD_ROW_COUNT:
             await driver.execute("BEGIN")
             try:
@@ -410,20 +421,12 @@ class NativeSQLiteWorldDriver:
                     await driver.execute("ROLLBACK")
                 raise
 
-    def _loop_init_lock(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
-        with self._loop_lock:
-            lock = self._async_locks.get(loop)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._async_locks[loop] = lock
-            return lock
-
     async def _ensure_async_driver(self) -> AsyncSQLiteDriver:
         loop = asyncio.get_running_loop()
         existing = self._async_drivers.get(loop)
         if existing is not None:
             return existing
-        async with self._loop_init_lock(loop):
+        async with self._loop_locks.for_loop(loop):
             existing = self._async_drivers.get(loop)
             if existing is not None:
                 return existing
@@ -436,12 +439,12 @@ class NativeSQLiteWorldDriver:
     def fetch_world_sync(self, row_id: int) -> WorldRow:
         with self._sync_lock:
             rec = self._sync_driver.select_one(_SQLITE_SELECT_WORLD_SQL, (row_id,))
-        return record_to_world_row(rec, row_id)
+        return mapping_to_world_row(rec)
 
     def fetch_worlds_sync(self, row_ids: list[int]) -> list[WorldRow]:
         with self._sync_lock:
             return [
-                record_to_world_row(self._sync_driver.select_one(_SQLITE_SELECT_WORLD_SQL, (row_id,)), row_id)
+                mapping_to_world_row(self._sync_driver.select_one(_SQLITE_SELECT_WORLD_SQL, (row_id,)))
                 for row_id in row_ids
             ]
 
@@ -464,14 +467,14 @@ class NativeSQLiteWorldDriver:
     async def fetch_world_async(self, row_id: int) -> WorldRow:
         driver = await self._ensure_async_driver()
         rec = await driver.select_one(_SQLITE_SELECT_WORLD_SQL, (row_id,))
-        return record_to_world_row(rec, row_id)
+        return mapping_to_world_row(rec)
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
         driver = await self._ensure_async_driver()
         rows: list[WorldRow] = []
         for row_id in row_ids:
             rec = await driver.select_one(_SQLITE_SELECT_WORLD_SQL, (row_id,))
-            rows.append(record_to_world_row(rec, row_id))
+            rows.append(mapping_to_world_row(rec))
         return rows
 
     async def update_worlds_async(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
@@ -486,7 +489,7 @@ class NativeSQLiteWorldDriver:
     def close(self) -> None:
         with self._sync_lock:
             self._sync_driver.close()
-        with self._loop_lock:
+        with self._loop_locks.guard:
             drivers = list(self._async_drivers.values())
             self._async_drivers.clear()
         for drv in drivers:
@@ -495,7 +498,7 @@ class NativeSQLiteWorldDriver:
                 close_fn()
 
     async def aclose(self) -> None:
-        with self._loop_lock:
+        with self._loop_locks.guard:
             drivers = list(self._async_drivers.values())
             self._async_drivers.clear()
         try:
@@ -505,7 +508,7 @@ class NativeSQLiteWorldDriver:
             self.close()
 
 
-class StdlibSQLiteWorldDriver:
+class Sqlite3WorldDriver:
     """Stdlib ``sqlite3`` (sync) and lazy ``aiosqlite`` (async) ``WorldDriver``."""
 
     def __init__(self, config: DataBackendConfig) -> None:
@@ -520,25 +523,14 @@ class StdlibSQLiteWorldDriver:
         )
         _seed_sqlite_connection_inline(self._sync_conn, is_memory=self.is_memory)
         self._async_conns: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
-        self._async_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
-            weakref.WeakKeyDictionary()
-        )
-        self._loop_lock = threading.Lock()
-
-    def _loop_init_lock(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
-        with self._loop_lock:
-            lock = self._async_locks.get(loop)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._async_locks[loop] = lock
-            return lock
+        self._loop_locks = _LoopInitLocks()
 
     async def _ensure_async_conn(self) -> Any:
         loop = asyncio.get_running_loop()
         existing = self._async_conns.get(loop)
         if existing is not None:
             return existing
-        async with self._loop_init_lock(loop):
+        async with self._loop_locks.for_loop(loop):
             existing = self._async_conns.get(loop)
             if existing is not None:
                 return existing
@@ -569,12 +561,12 @@ class StdlibSQLiteWorldDriver:
     def fetch_world_sync(self, row_id: int) -> WorldRow:
         with self._sync_lock:
             rec = self._sync_conn.execute(_SQLITE_SELECT_WORLD_SQL, (row_id,)).fetchone()
-        return record_to_world_row(rec, row_id)
+        return tuple_to_world_row(rec, row_id)
 
     def fetch_worlds_sync(self, row_ids: list[int]) -> list[WorldRow]:
         with self._sync_lock:
             return [
-                record_to_world_row(self._sync_conn.execute(_SQLITE_SELECT_WORLD_SQL, (row_id,)).fetchone(), row_id)
+                tuple_to_world_row(self._sync_conn.execute(_SQLITE_SELECT_WORLD_SQL, (row_id,)).fetchone(), row_id)
                 for row_id in row_ids
             ]
 
@@ -592,7 +584,7 @@ class StdlibSQLiteWorldDriver:
         conn = await self._ensure_async_conn()
         async with conn.execute(_SQLITE_SELECT_WORLD_SQL, (row_id,)) as cur:
             rec = await cur.fetchone()
-        return record_to_world_row(rec, row_id)
+        return tuple_to_world_row(rec, row_id)
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
         conn = await self._ensure_async_conn()
@@ -600,7 +592,7 @@ class StdlibSQLiteWorldDriver:
         for row_id in row_ids:
             async with conn.execute(_SQLITE_SELECT_WORLD_SQL, (row_id,)) as cur:
                 rec = await cur.fetchone()
-            rows.append(record_to_world_row(rec, row_id))
+            rows.append(tuple_to_world_row(rec, row_id))
         return rows
 
     async def update_worlds_async(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
@@ -617,11 +609,11 @@ class StdlibSQLiteWorldDriver:
     def close(self) -> None:
         with self._sync_lock:
             self._sync_conn.close()
-        with self._loop_lock:
+        with self._loop_locks.guard:
             self._async_conns.clear()
 
     async def aclose(self) -> None:
-        with self._loop_lock:
+        with self._loop_locks.guard:
             conns = list(self._async_conns.values())
             self._async_conns.clear()
         try:
@@ -631,8 +623,8 @@ class StdlibSQLiteWorldDriver:
             self.close()
 
 
-class NativePostgresWorldDriver:
-    """Vertebra native Rust PostgreSQL ``WorldDriver`` using ``SyncPostgreSQLDriver`` and ``AsyncPostgreSQLDriver``."""
+class PostgresWorldDriver:
+    """Vertebra Rust PostgreSQL ``WorldDriver`` using ``SyncPostgreSQLDriver`` and ``AsyncPostgreSQLDriver``."""
 
     def __init__(self, config: DataBackendConfig, *, pool_size: int) -> None:
         self.dsn = require_postgres_dsn(config.db_dsn)
@@ -659,10 +651,7 @@ class NativePostgresWorldDriver:
         self._async_drivers: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, AsyncPostgreSQLDriver] = (
             weakref.WeakKeyDictionary()
         )
-        self._async_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
-            weakref.WeakKeyDictionary()
-        )
-        self._loop_lock = threading.Lock()
+        self._loop_locks = _LoopInitLocks()
 
     def _ensure_sync_driver(self) -> SyncPostgreSQLDriver:
         with self._sync_lock:
@@ -675,20 +664,12 @@ class NativePostgresWorldDriver:
                         self._seeded = True
             return self._sync_driver
 
-    def _loop_init_lock(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
-        with self._loop_lock:
-            lock = self._async_locks.get(loop)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._async_locks[loop] = lock
-            return lock
-
     async def _ensure_async_driver(self) -> AsyncPostgreSQLDriver:
         loop = asyncio.get_running_loop()
         existing = self._async_drivers.get(loop)
         if existing is not None:
             return existing
-        async with self._loop_init_lock(loop):
+        async with self._loop_locks.for_loop(loop):
             existing = self._async_drivers.get(loop)
             if existing is not None:
                 return existing
@@ -731,13 +712,11 @@ class NativePostgresWorldDriver:
     def fetch_world_sync(self, row_id: int) -> WorldRow:
         driver = self._ensure_sync_driver()
         rec = driver.select_one(_PG_SELECT_WORLD_DOLLAR_SQL, (row_id,))
-        return record_to_world_row(rec, row_id)
+        return mapping_to_world_row(rec)
 
     def fetch_worlds_sync(self, row_ids: list[int]) -> list[WorldRow]:
         driver = self._ensure_sync_driver()
-        return [
-            record_to_world_row(driver.select_one(_PG_SELECT_WORLD_DOLLAR_SQL, (row_id,)), row_id) for row_id in row_ids
-        ]
+        return [mapping_to_world_row(driver.select_one(_PG_SELECT_WORLD_DOLLAR_SQL, (row_id,))) for row_id in row_ids]
 
     def update_worlds_sync(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
         driver = self._ensure_sync_driver()
@@ -751,7 +730,7 @@ class NativePostgresWorldDriver:
     async def fetch_world_async(self, row_id: int) -> WorldRow:
         driver = await self._ensure_async_driver()
         rec = await driver.select_one(_PG_SELECT_WORLD_DOLLAR_SQL, (row_id,))
-        return record_to_world_row(rec, row_id)
+        return mapping_to_world_row(rec)
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
         driver = await self._ensure_async_driver()
@@ -759,7 +738,7 @@ class NativePostgresWorldDriver:
         async with self._checkout_async_client(driver) as client:
             for row_id in row_ids:
                 recs = await client.fetch_dicts(_PG_SELECT_WORLD_DOLLAR_SQL, (row_id,))
-                rows.append(record_to_world_row(recs[0] if recs else None, row_id))
+                rows.append(mapping_to_world_row(recs[0]) if recs else WorldRow(id=row_id, randomNumber=1))
         return rows
 
     async def update_worlds_async(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
@@ -784,11 +763,11 @@ class NativePostgresWorldDriver:
             self._sync_driver = None
             if driver is not None:
                 driver.close()
-        with self._loop_lock:
+        with self._loop_locks.guard:
             self._async_drivers.clear()
 
     async def aclose(self) -> None:
-        with self._loop_lock:
+        with self._loop_locks.guard:
             drivers = list(self._async_drivers.values())
             self._async_drivers.clear()
         try:
@@ -798,7 +777,7 @@ class NativePostgresWorldDriver:
             self.close()
 
 
-class StdlibPostgresWorldDriver:
+class PsycopgWorldDriver:
     """Upstream ``psycopg`` / ``psycopg_pool`` (sync) and lazy ``asyncpg`` (async) ``WorldDriver``."""
 
     def __init__(self, config: DataBackendConfig, *, pool_size: int) -> None:
@@ -810,10 +789,7 @@ class StdlibPostgresWorldDriver:
         self._seeded = False
         self._seed_lock = threading.Lock()
         self._async_pools: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
-        self._async_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
-            weakref.WeakKeyDictionary()
-        )
-        self._loop_lock = threading.Lock()
+        self._loop_locks = _LoopInitLocks()
 
     def _ensure_sync_resources(self) -> tuple[Any, Any]:
         with self._sync_lock:
@@ -849,20 +825,12 @@ class StdlibPostgresWorldDriver:
                         self._seeded = True
             return self._sync_pool, self._sync_conn
 
-    def _loop_init_lock(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
-        with self._loop_lock:
-            lock = self._async_locks.get(loop)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._async_locks[loop] = lock
-            return lock
-
     async def _ensure_async_pool(self) -> Any:
         loop = asyncio.get_running_loop()
         existing = self._async_pools.get(loop)
         if existing is not None:
             return existing
-        async with self._loop_init_lock(loop):
+        async with self._loop_locks.for_loop(loop):
             existing = self._async_pools.get(loop)
             if existing is not None:
                 return existing
@@ -885,22 +853,22 @@ class StdlibPostgresWorldDriver:
         if pool is not None:
             with pool.connection() as pooled_conn:
                 rec = pooled_conn.execute(_PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone()
-            return record_to_world_row(rec, row_id)
+            return tuple_to_world_row(rec, row_id)
         with self._sync_lock:
             rec = conn.execute(_PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone()
-        return record_to_world_row(rec, row_id)
+        return tuple_to_world_row(rec, row_id)
 
     def fetch_worlds_sync(self, row_ids: list[int]) -> list[WorldRow]:
         pool, conn = self._ensure_sync_resources()
         if pool is not None:
             with pool.connection() as pooled_conn:
                 return [
-                    record_to_world_row(pooled_conn.execute(_PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone(), row_id)
+                    tuple_to_world_row(pooled_conn.execute(_PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone(), row_id)
                     for row_id in row_ids
                 ]
         with self._sync_lock:
             return [
-                record_to_world_row(conn.execute(_PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone(), row_id)
+                tuple_to_world_row(conn.execute(_PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone(), row_id)
                 for row_id in row_ids
             ]
 
@@ -927,7 +895,7 @@ class StdlibPostgresWorldDriver:
         pool = await self._ensure_async_pool()
         async with pool.acquire() as conn:
             rec = await conn.fetchrow(_PG_SELECT_WORLD_DOLLAR_SQL, row_id)
-        return record_to_world_row(rec, row_id)
+        return tuple_to_world_row(rec, row_id)
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
         await ensure_task_context()
@@ -936,7 +904,7 @@ class StdlibPostgresWorldDriver:
         async with pool.acquire() as conn:
             for row_id in row_ids:
                 rec = await conn.fetchrow(_PG_SELECT_WORLD_DOLLAR_SQL, row_id)
-                rows.append(record_to_world_row(rec, row_id))
+                rows.append(tuple_to_world_row(rec, row_id))
         return rows
 
     async def update_worlds_async(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
@@ -961,11 +929,11 @@ class StdlibPostgresWorldDriver:
             finally:
                 if conn is not None:
                     conn.close()
-        with self._loop_lock:
+        with self._loop_locks.guard:
             self._async_pools.clear()
 
     async def aclose(self) -> None:
-        with self._loop_lock:
+        with self._loop_locks.guard:
             pools = list(self._async_pools.values())
             self._async_pools.clear()
         try:
@@ -987,14 +955,14 @@ def build_world_driver(config: DataBackendConfig, *, pool_size: int) -> WorldDri
 
     if backend == "sqlite":
         if adapter == "native":
-            return NativeSQLiteWorldDriver(config, pool_size=pool_size)
+            return SQLiteWorldDriver(config, pool_size=pool_size)
         if adapter == "stdlib":
-            return StdlibSQLiteWorldDriver(config)
+            return Sqlite3WorldDriver(config)
     elif backend == "postgres":
         if adapter == "native":
-            return NativePostgresWorldDriver(config, pool_size=pool_size)
+            return PostgresWorldDriver(config, pool_size=pool_size)
         if adapter == "stdlib":
-            return StdlibPostgresWorldDriver(config, pool_size=pool_size)
+            return PsycopgWorldDriver(config, pool_size=pool_size)
 
     msg = f"Unsupported db_backend/db_adapter combination: ({config.db_backend!r}, {config.db_adapter!r})"
     raise ValueError(msg)
