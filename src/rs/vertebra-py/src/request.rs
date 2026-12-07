@@ -53,6 +53,27 @@ pub(crate) fn intern_http_version<'py>(py: Python<'py>, ver: &str) -> Bound<'py,
 
 static NEXT_SYNTHETIC_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Ensure a freelist-recycled GC-capable PyO3 instance is tracked by CPython's cyclic GC.
+///
+/// Under GIL-enabled builds (`not(Py_GIL_DISABLED)`), instances recycled through PyO3's
+/// freelist start untracked (`PyObject_Init`). Calling this before exposing or retaining
+/// outgoing Python references guarantees CPython's cyclic GC discovers reference cycles.
+/// Free-threaded builds have no freelist, so every instance is already tracked there.
+#[inline]
+fn ensure_gc_tracked<T: pyo3::PyClass>(obj: &Bound<'_, T>) {
+    #[cfg(not(Py_GIL_DISABLED))]
+    // SAFETY: `obj` is a live GC-capable `#[pyclass]` instance in this module (`__traverse__`
+    // sets `Py_TPFLAGS_HAVE_GC`) attached to the GIL. Checking `PyObject_GC_IsTracked` before
+    // `PyObject_GC_Track` avoids double-tracking already-tracked instances.
+    unsafe {
+        if ffi::PyObject_GC_IsTracked(obj.as_ptr()) == 0 {
+            ffi::PyObject_GC_Track(obj.as_ptr().cast());
+        }
+    }
+    #[cfg(Py_GIL_DISABLED)]
+    let _ = obj;
+}
+
 #[inline]
 fn next_synthetic_request_id() -> u64 {
     loop {
@@ -77,6 +98,7 @@ pub struct Request {
     pub(crate) index: usize,
     cached_headers: OnceLock<Headers>,
     state: OnceLock<Py<PyDict>>,
+    app: OnceLock<Py<PyAny>>,
 }
 
 impl Request {
@@ -87,7 +109,28 @@ impl Request {
             index,
             cached_headers: OnceLock::new(),
             state: OnceLock::new(),
+            app: OnceLock::new(),
         }
+    }
+
+    fn into_bound_with_app<'py>(
+        py: Python<'py>,
+        batch: Arc<BatchSnapshot>,
+        index: usize,
+        app: Option<Py<PyAny>>,
+    ) -> PyResult<Bound<'py, Self>> {
+        let req = Self::new(batch, index);
+        let has_app = if let Some(app_obj) = app {
+            let _ = req.app.set(app_obj);
+            true
+        } else {
+            false
+        };
+        let bound = Bound::new(py, req)?;
+        if has_app {
+            ensure_gc_tracked(&bound);
+        }
+        Ok(bound)
     }
 
     pub fn get_headers(&self) -> Headers {
@@ -111,18 +154,19 @@ impl Request {
     /// received over TLS, so its protocol scopes report `https`. `path_params` stands in for
     /// the parameters the ingress router matches.
     #[staticmethod]
-    #[pyo3(signature = (method, path, body=None, request_id=None, handler_id=1, headers=None, *, tls=false, path_params=None))]
-    pub fn from_parts(
-        py: Python<'_>,
+    #[pyo3(signature = (method, path, body=None, request_id=None, handler_id=1, headers=None, *, tls=false, path_params=None, app=None))]
+    pub fn from_parts<'py>(
+        py: Python<'py>,
         method: &str,
         path: &str,
-        body: Option<&Bound<'_, PyAny>>,
+        body: Option<&Bound<'py, PyAny>>,
         request_id: Option<u64>,
         handler_id: u64,
-        headers: Option<Bound<'_, PyAny>>,
+        headers: Option<Bound<'py, PyAny>>,
         tls: bool,
-        path_params: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<Self> {
+        path_params: Option<&Bound<'py, PyDict>>,
+        app: Option<Py<PyAny>>,
+    ) -> PyResult<Bound<'py, Self>> {
         let request_id = request_id.unwrap_or_else(next_synthetic_request_id);
         let body_bytes = match body {
             Some(b) => crate::response::extract_buffer_bytes(py, b)?,
@@ -169,7 +213,7 @@ impl Request {
             &raw_params,
         );
 
-        Ok(Self::new(snapshot, 0))
+        Self::into_bound_with_app(py, snapshot, 0, app)
     }
 
     #[getter]
@@ -338,17 +382,7 @@ impl Request {
     #[getter]
     fn state<'py>(slf: Bound<'py, Self>) -> Bound<'py, PyDict> {
         let py = slf.py();
-        // SAFETY: `slf` is a live GC-capable `Request` instance attached to `py`. Instances
-        // recycled through PyO3's freelist start untracked (`PyObject_Init`), so re-tracking
-        // before exposing the mutable dictionary guarantees CPython's cyclic GC discovers
-        // reference cycles stored in `request.state`. Free-threaded builds have no freelist,
-        // so every instance is already tracked there and the check-then-track is not compiled.
-        #[cfg(not(Py_GIL_DISABLED))]
-        unsafe {
-            if ffi::PyObject_GC_IsTracked(slf.as_ptr()) == 0 {
-                ffi::PyObject_GC_Track(slf.as_ptr().cast());
-            }
-        }
+        ensure_gc_tracked(&slf);
         slf.get()
             .state
             .get_or_init_py_attached(py, || PyDict::new(py).unbind())
@@ -356,13 +390,40 @@ impl Request {
             .clone()
     }
 
-    /// Report the lazily created state dictionary to the cyclic GC.
+    /// Bind the owning Vertebra application once for `url_for()` resolution.
+    #[pyo3(signature = (app))]
+    fn _bind_app(slf: &Bound<'_, Self>, app: Py<PyAny>) {
+        if slf.get().app.set(app).is_ok() {
+            ensure_gc_tracked(slf);
+        }
+    }
+
+    /// Reverse-resolve a named route on the bound Vertebra application.
+    #[pyo3(signature = (name, **path_params))]
+    fn url_for<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        path_params: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let app = self.app.get().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err(
+                "Request is not bound to a Vertebra application",
+            )
+        })?;
+        app.bind(py)
+            .call_method(pyo3::intern!(py, "route_reverse"), (name,), path_params)
+    }
+
+    /// Report the lazily created state dictionary and bound application to the cyclic GC.
     ///
-    /// There is deliberately no `__clear__`: the only outgoing reference is an exact `dict`,
-    /// whose own `tp_clear` breaks every cycle through this request, and emptying the
-    /// dictionary here would wipe state that callers still hold a reference to.
+    /// There is deliberately no `__clear__`: `state` is an exact `dict` whose own `tp_clear`
+    /// breaks cycles through request state, and `app` is a Python application object whose own
+    /// `tp_clear` breaks cycles through application references, while clearing here would wipe
+    /// state that callers still hold a reference to.
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(self.state.get())
+        visit.call(self.state.get())?;
+        visit.call(self.app.get())
     }
 
     #[getter]
@@ -478,6 +539,17 @@ impl Request {
 #[cfg_attr(Py_GIL_DISABLED, pyclass(name = "RequestBatch", immutable_type))]
 pub struct RequestBatch {
     pub(crate) snapshot: Arc<BatchSnapshot>,
+    app: OnceLock<Py<PyAny>>,
+}
+
+impl RequestBatch {
+    /// Create a new vectorized request batch over `snapshot`.
+    pub(crate) fn new(snapshot: Arc<BatchSnapshot>) -> Self {
+        Self {
+            snapshot,
+            app: OnceLock::new(),
+        }
+    }
 }
 
 #[pymethods]
@@ -486,21 +558,49 @@ impl RequestBatch {
         self.snapshot.len()
     }
 
-    pub fn __getitem__(&self, index: usize) -> PyResult<Request> {
+    pub fn __getitem__<'py>(&self, py: Python<'py>, index: usize) -> PyResult<Bound<'py, Request>> {
         if index >= self.snapshot.len() {
             return Err(pyo3::exceptions::PyIndexError::new_err(
                 "batch index out of range",
             ));
         }
-        Ok(Request::new(Arc::clone(&self.snapshot), index))
+        let app = self.app.get().map(|app| app.clone_ref(py));
+        Request::into_bound_with_app(py, Arc::clone(&self.snapshot), index, app)
     }
 
-    pub fn __iter__(slf: PyRef<'_, Self>) -> PyResult<Py<RequestBatchIterator>> {
-        let iter = RequestBatchIterator {
-            snapshot: Arc::clone(&slf.snapshot),
-            index: 0,
-        };
-        Py::new(slf.py(), iter)
+    pub fn __iter__<'py>(slf: PyRef<'py, Self>) -> PyResult<Bound<'py, RequestBatchIterator>> {
+        let py = slf.py();
+        let app = slf.app.get().map(|app| app.clone_ref(py));
+        let has_app = app.is_some();
+        let bound = Bound::new(
+            py,
+            RequestBatchIterator {
+                snapshot: Arc::clone(&slf.snapshot),
+                index: 0,
+                app,
+            },
+        )?;
+        if has_app {
+            ensure_gc_tracked(&bound);
+        }
+        Ok(bound)
+    }
+
+    /// Bind the owning Vertebra application once so every yielded `Request` inherits it.
+    #[pyo3(signature = (app))]
+    pub fn _bind_app(slf: &Bound<'_, Self>, app: Py<PyAny>) {
+        let res = slf.borrow().app.set(app);
+        if res.is_ok() {
+            ensure_gc_tracked(slf);
+        }
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(self.app.get())
+    }
+
+    fn __clear__(&mut self) {
+        let _ = self.app.take();
     }
 }
 
@@ -516,6 +616,7 @@ impl RequestBatch {
 pub struct RequestBatchIterator {
     snapshot: Arc<BatchSnapshot>,
     index: usize,
+    app: Option<Py<PyAny>>,
 }
 
 #[pymethods]
@@ -524,13 +625,106 @@ impl RequestBatchIterator {
         slf
     }
 
-    fn __next__(&mut self) -> Option<Request> {
+    fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, Request>>> {
         if self.index < self.snapshot.len() {
-            let req = Request::new(Arc::clone(&self.snapshot), self.index);
+            let app = self.app.as_ref().map(|app| app.clone_ref(py));
+            let req =
+                Request::into_bound_with_app(py, Arc::clone(&self.snapshot), self.index, app)?;
             self.index += 1;
-            Some(req)
+            Ok(Some(req))
         } else {
-            None
+            Ok(None)
         }
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.app)
+    }
+
+    fn __clear__(&mut self) {
+        self.app = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+
+    use super::*;
+
+    #[test]
+    fn request_batch_bind_app_propagates_to_getitem_and_iter_and_collects_cycles() {
+        Python::attach(|py| {
+            let snapshot = SyntheticRequest::build("GET", "/hello", None, b"", b"", 1, 1, "1.1");
+            for _ in 0..16 {
+                let b = Bound::new(py, RequestBatch::new(Arc::clone(&snapshot))).unwrap();
+                let _ = b.call_method1("__getitem__", (0usize,)).unwrap();
+                let it = b.call_method0("__iter__").unwrap();
+                let _ = it.call_method0("__next__").unwrap();
+            }
+
+            let locals = PyDict::new(py);
+            let unbound_batch = Bound::new(py, RequestBatch::new(Arc::clone(&snapshot))).unwrap();
+            let bound_batch = Bound::new(py, RequestBatch::new(snapshot)).unwrap();
+            locals.set_item("unbound_batch", unbound_batch).unwrap();
+            locals.set_item("bound_batch", bound_batch).unwrap();
+            locals
+                .set_item("Request", py.get_type::<Request>())
+                .unwrap();
+
+            let script = CString::new(
+                r#"
+import gc
+import weakref
+
+class DummyApp:
+    def __init__(self, prefix):
+        self.prefix = prefix
+        self.refs = []
+
+    def route_reverse(self, name, **path_params):
+        parts = "/".join(f"{k}={v}" for k, v in sorted(path_params.items()))
+        return f"{self.prefix}/{name}/{parts}" if parts else f"{self.prefix}/{name}"
+
+for req in (unbound_batch[0], next(iter(unbound_batch)), Request.from_parts("GET", "/"), Request.from_parts("GET", "/", app=None)):
+    try:
+        req.url_for("home")
+        raise AssertionError("expected RuntimeError for unbound request")
+    except RuntimeError as exc:
+        assert "not bound" in str(exc)
+
+app = DummyApp("/v1")
+other = DummyApp("/v2")
+bound_batch._bind_app(app)
+bound_batch._bind_app(other)
+
+indexed = bound_batch[0]
+batch_iter = iter(bound_batch)
+iterated = next(batch_iter)
+from_parts_req = Request.from_parts("GET", "/users/9", app=app)
+
+assert indexed.url_for("health") == "/v1/health"
+assert indexed.url_for("user", id=42) == "/v1/user/id=42"
+assert iterated.url_for("user", id=7) == "/v1/user/id=7"
+assert from_parts_req.url_for("user", id=9) == "/v1/user/id=9"
+
+app.refs.extend([bound_batch, batch_iter, indexed, iterated, from_parts_req])
+indexed.state["app"] = app
+app_ref = weakref.ref(app)
+req_ref = weakref.ref(indexed)
+from_parts_ref = weakref.ref(from_parts_req)
+
+del bound_batch, batch_iter, indexed, iterated, from_parts_req, app
+gc.collect()
+
+assert app_ref() is None
+assert req_ref() is None
+assert from_parts_ref() is None
+"#,
+            )
+            .unwrap();
+
+            py.run(script.as_c_str(), None, Some(&locals)).unwrap();
+        });
     }
 }

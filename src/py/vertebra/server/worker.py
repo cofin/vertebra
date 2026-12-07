@@ -821,6 +821,8 @@ class Worker:
         batch_len = len(batch)
         self._lame_duck.acquire_request(batch_len)
         try:
+            if self._app_obj is not None and isinstance(batch, RequestBatch):
+                batch._bind_app(self._app_obj)
             if all_sync_native or native_only:
                 self._process_native_batch(
                     batch,

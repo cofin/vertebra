@@ -153,10 +153,10 @@ pub fn get_batch(py: Python<'_>, timeout_ms: u64) -> PyResult<Option<RequestBatc
     // SHM path: poll from SPSC ring
     if let Some(transport) = SHM_TRANSPORT.get() {
         if let Some(s) = transport.poll_batch_async() {
-            return Ok(Some(RequestBatch { snapshot: s }));
+            return Ok(Some(RequestBatch::new(s)));
         }
         let snapshot = py.detach(|| transport.poll_batch(Duration::from_millis(timeout_ms)));
-        return Ok(snapshot.map(|s| RequestBatch { snapshot: s }));
+        return Ok(snapshot.map(RequestBatch::new));
     }
 
     // In-process path: poll from BatchBridge
@@ -167,11 +167,11 @@ pub fn get_batch(py: Python<'_>, timeout_ms: u64) -> PyResult<Option<RequestBatc
     })?;
 
     if let Some(s) = bridge.try_poll_batch() {
-        return Ok(Some(RequestBatch { snapshot: s }));
+        return Ok(Some(RequestBatch::new(s)));
     }
 
     let snapshot = py.detach(|| bridge.poll_batch(Duration::from_millis(timeout_ms)));
-    Ok(snapshot.map(|s| RequestBatch { snapshot: s }))
+    Ok(snapshot.map(RequestBatch::new))
 }
 
 /// Get the request notification FD for asyncio `loop.add_reader()`.
@@ -216,11 +216,11 @@ pub fn clear_request_notification() -> PyResult<()> {
 pub fn try_get_batch() -> PyResult<Option<RequestBatch>> {
     if let Some(transport) = SHM_TRANSPORT.get() {
         let snapshot = transport.poll_batch_async();
-        return Ok(snapshot.map(|s| RequestBatch { snapshot: s }));
+        return Ok(snapshot.map(RequestBatch::new));
     }
     if let Some(bridge) = BatchBridge::get() {
         let snapshot = bridge.try_poll_batch();
-        return Ok(snapshot.map(|s| RequestBatch { snapshot: s }));
+        return Ok(snapshot.map(RequestBatch::new));
     }
     Ok(None)
 }
