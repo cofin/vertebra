@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from typing import Any
+
 import msgspec
 
 from vertebra.agent.a2a.models import AgentCard
@@ -47,10 +50,20 @@ class A2AConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional pre-configured push notification dispatcher overriding `cache_url` and defaults."""
     stream_broker: SseStreamBroker | None = None
     """Optional pre-configured SSE stream broker overriding `cache_url` and in-memory defaults."""
+    tenant_header: str | None = "X-A2A-Tenant"
+    """HTTP header name inspected as a fallback tenant selector when neither URL path nor payload specifies a tenant; `None` disables header fallback."""
+    agent_card_route_opt: dict[str, Any] = msgspec.field(default_factory=dict)
+    """Optional route-level `opt` metadata applied to the mounted Agent Card discovery route."""
 
     def __post_init__(self) -> None:
-        """Validate cache URL scheme and positive integer task retention and capacity limits."""
+        """Validate cache URL scheme, tenant header token, and positive integer task limits."""
         if self.cache_url is not None:
             parse_url_scheme(self.cache_url)
         require_positive_int(self.max_tasks, "A2AConfig.max_tasks")
         require_positive_int(self.task_ttl_seconds, "A2AConfig.task_ttl_seconds")
+        if self.tenant_header is not None and _HTTP_HEADER_TOKEN_RE.fullmatch(self.tenant_header) is None:
+            msg = f"A2AConfig.tenant_header must be None or a valid HTTP header token, got {self.tenant_header!r}"
+            raise ValueError(msg)
+
+
+_HTTP_HEADER_TOKEN_RE: re.Pattern[str] = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")

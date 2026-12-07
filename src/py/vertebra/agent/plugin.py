@@ -650,7 +650,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     http_method=methods,
                     status_code=200,
                     include_in_schema=False,
-                    opt={"exclude_from_auth": True} if path == card_path else {},
+                    opt={"exclude_from_auth": True, **handler.config.agent_card_route_opt} if path == card_path else {},
                     signature_namespace={"LitestarRequest": litestar.Request, "LitestarResponse": litestar.Response},
                 )(endpoint)
             )

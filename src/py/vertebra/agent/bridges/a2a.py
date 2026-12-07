@@ -1,10 +1,11 @@
-"""Bridge projecting MCP tools, prompts, and skills into an A2A 1.0 agent.
+"""Bridges projecting MCP services and agents into A2A 1.0 services.
 
-This module provides A2AAgentBridge exposing a ToolRegistry or MCPCore
-as a full A2A 1.0 AgentCard and executable A2AService.
+This module provides A2AAgentBridge, mcp_service_to_a2a, and agent_to_a2a for exposing
+an MCPCore, Agent, or AgentGroup as an A2A 1.0 AgentCard and executable A2AService.
 """
 
 import secrets
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -16,15 +17,23 @@ from vertebra.agent.a2a.models import (
     Artifact,
     DataPart,
     Message,
+    TaskState,
     TaskStatus,
     TextPart,
 )
 from vertebra.agent.a2a.service import A2AService
+from vertebra.agent.a2a.tasks import A2ATaskStore
+from vertebra.agent.agents import Agent, AgentGroup
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.mcp.service import MCPCore
+from vertebra.agent.mcp.skills import Skill
+from vertebra.agent.runtime import AgentRuntime, BatchedModelProvider, ModelProvider, TurnRequest
+from vertebra.utils.serializers import encode_json
 
 __all__ = [
     "A2AAgentBridge",
+    "agent_to_a2a",
     "mcp_service_to_a2a",
 ]
 
@@ -235,3 +244,209 @@ def mcp_service_to_a2a(
         name=name,
         description=description,
     )
+
+
+def agent_to_a2a(
+    agent: Agent | AgentGroup,
+    path: str = "/a2a",
+    *,
+    base_url: str | None = None,
+    runtime: AgentRuntime | None = None,
+    model_provider: ModelProvider | BatchedModelProvider | None = None,
+    task_store: A2ATaskStore | None = None,
+    context_builder: Callable[
+        [AgentContext | None, Message],
+        AgentContext | None | Awaitable[AgentContext | None],
+    ]
+    | None = None,
+    tenant_header: str | None = "X-A2A-Tenant",
+    agent_card_route_opt: Mapping[str, Any] | None = None,
+    name: str | None = None,
+    description: str = "",
+) -> A2AService:
+    """Expose an ``Agent`` or ``AgentGroup`` directly as an executable A2A 1.0 ``A2AService``."""
+    effective_runtime = runtime if runtime is not None else AgentRuntime(agent=agent, model_provider=model_provider)
+    skills = _collect_agent_skills(agent)
+
+    supported_interfaces: tuple[AgentInterface, ...] = ()
+    if base_url:
+        normalized_path = "/" + path.strip("/")
+        agent_url = f"{base_url.rstrip('/')}{normalized_path}"
+        supported_interfaces = (
+            AgentInterface(
+                url=agent_url,
+                protocol_binding="JSONRPC",
+                protocol_version="1.0",
+            ),
+            AgentInterface(
+                url=agent_url,
+                protocol_binding="HTTP+JSON",
+                protocol_version="1.0",
+            ),
+        )
+
+    card_name = name or agent.name
+    card_desc = description or (agent.description if isinstance(agent, Agent) else "")
+    card = AgentCard(
+        name=card_name,
+        description=card_desc,
+        version="1.0",
+        supported_interfaces=supported_interfaces,
+        skills=skills,
+    )
+    if supported_interfaces:
+        card.validate_for_path(path)
+
+    async def _executor(
+        message: Message,
+        context_id: str | None,
+        task_id: str,
+    ) -> tuple[TaskStatus, tuple[Artifact, ...]]:
+        prompt, data_items = _extract_message_prompt(message)
+        base_context = AgentContext.current()
+        ctx = await maybe_await(context_builder(base_context, message)) if context_builder is not None else base_context
+        request_metadata: dict[str, Any] = dict(message.metadata) if isinstance(message.metadata, Mapping) else {}
+        if data_items:
+            request_metadata["data"] = data_items
+        turn = await effective_runtime.run_turn(
+            TurnRequest(
+                prompt=prompt,
+                session_id=context_id or "",
+                turn_id=task_id,
+                metadata=request_metadata,
+            ),
+            context=ctx,
+        )
+        state = _turn_status_to_task_state(turn.status)
+        reply_text = turn.text or (f"Agent turn ended with status '{turn.status}'" if state != "completed" else "")
+        reply_metadata: dict[str, Any] | None = (
+            {"confirmation_token": turn.confirmation_ticket.token}
+            if state == "input-required" and turn.confirmation_ticket is not None
+            else None
+        )
+        reply = Message(
+            message_id=f"msg-reply-{secrets.token_hex(4)}",
+            role="agent",
+            parts=(TextPart(text=reply_text),),
+            task_id=task_id,
+            context_id=context_id,
+            metadata=reply_metadata,
+        )
+        status = TaskStatus(
+            state=state,
+            message=reply,
+            timestamp=datetime.now(UTC).isoformat(),
+        )
+        artifacts: tuple[Artifact, ...] = ()
+        if state == "completed" or turn.text:
+            artifacts = (
+                Artifact(
+                    artifact_id=f"art-{secrets.token_hex(4)}",
+                    name=turn.agent_name or card_name,
+                    parts=(TextPart(text=turn.text),),
+                ),
+            )
+        return status, artifacts
+
+    config = A2AConfig(
+        path=path,
+        base_url=base_url,
+        agent_card=card,
+        task_store=task_store,
+        tenant_header=tenant_header,
+        agent_card_route_opt=dict(agent_card_route_opt) if agent_card_route_opt is not None else {},
+    )
+    return A2AService(
+        config=config,
+        task_store=task_store,
+        executor=_executor,
+        telemetry=effective_runtime.telemetry,
+    )
+
+
+def _collect_agent_skills(agent: Agent | AgentGroup) -> tuple[AgentSkill, ...]:
+    members = agent.list_agents() if isinstance(agent, AgentGroup) else [agent]
+    skills: list[AgentSkill] = []
+    seen_ids: set[str] = set()
+
+    def _append(skill: AgentSkill) -> None:
+        if skill.id not in seen_ids:
+            seen_ids.add(skill.id)
+            skills.append(skill)
+
+    for member in members:
+        for item in member.skills:
+            projected = _coerce_agent_skill(item)
+            if projected is not None:
+                _append(projected)
+
+    for member in members:
+        for tool_obj in member.tools:
+            _append(
+                AgentSkill(
+                    id=tool_obj.name,
+                    name=tool_obj.title or tool_obj.name,
+                    description=tool_obj.description,
+                )
+            )
+
+    return tuple(skills)
+
+
+def _coerce_agent_skill(item: Any) -> AgentSkill | None:
+    if isinstance(item, AgentSkill):
+        return item
+    candidate = item() if isinstance(item, type) and hasattr(item, "to_agent_skill") else item
+    to_agent_skill = getattr(candidate, "to_agent_skill", None)
+    if callable(to_agent_skill):
+        projected = to_agent_skill()
+        if isinstance(projected, AgentSkill):
+            return projected
+        if isinstance(projected, Mapping):
+            return AgentSkill(
+                id=str(projected["id"]),
+                name=str(projected["name"]),
+                description=str(projected.get("description", "")),
+                tags=tuple(str(tag) for tag in projected.get("tags", ())),
+                examples=tuple(str(example) for example in projected.get("examples", ())),
+            )
+    if isinstance(candidate, Skill):
+        return AgentSkill(
+            id=candidate.name,
+            name=candidate.title or candidate.name,
+            description=candidate.description,
+            tags=tuple(candidate.tags),
+        )
+    if hasattr(candidate, "name") and hasattr(candidate, "description"):
+        skill_name = str(candidate.name)
+        title = getattr(candidate, "title", None)
+        raw_tags = getattr(candidate, "tags", ())
+        return AgentSkill(
+            id=skill_name,
+            name=str(title) if title else skill_name,
+            description=str(candidate.description),
+            tags=tuple(str(tag) for tag in raw_tags),
+        )
+    return None
+
+
+def _extract_message_prompt(message: Message) -> tuple[str, list[Any]]:
+    segments: list[str] = []
+    data_items: list[Any] = []
+    for part in message.parts:
+        if isinstance(part, TextPart) and part.text:
+            segments.append(part.text)
+        elif isinstance(part, DataPart):
+            data_items.append(part.data)
+            segments.append(encode_json(part.data))
+    return "\n".join(segments), data_items
+
+
+def _turn_status_to_task_state(turn_status: str) -> TaskState:
+    if turn_status == "completed":
+        return "completed"
+    if turn_status == "confirmation_required":
+        return "input-required"
+    if turn_status == "cancelled":
+        return "canceled"
+    return "failed"
