@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from vertebra.agent.providers.anthropic import AnthropicProvider
     from vertebra.agent.providers.bedrock import AwsCredentials, BedrockProvider
     from vertebra.agent.providers.chat import OpenAICompatibleProvider, OpenRouterProvider
+    from vertebra.agent.providers.google import GoogleGenAIProvider
     from vertebra.agent.providers.ollama import OllamaProvider
     from vertebra.agent.providers.responses import AzureOpenAIProvider, OpenAIProvider
 
@@ -18,6 +19,7 @@ __all__ = (
     "AwsCredentials",
     "AzureOpenAIProvider",
     "BedrockProvider",
+    "GoogleGenAIProvider",
     "OllamaProvider",
     "OpenAICompatibleProvider",
     "OpenAIProvider",
@@ -29,6 +31,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "AwsCredentials": ("vertebra.agent.providers.bedrock", "AwsCredentials"),
     "AzureOpenAIProvider": ("vertebra.agent.providers.responses", "AzureOpenAIProvider"),
     "BedrockProvider": ("vertebra.agent.providers.bedrock", "BedrockProvider"),
+    "GoogleGenAIProvider": ("vertebra.agent.providers.google", "GoogleGenAIProvider"),
     "OllamaProvider": ("vertebra.agent.providers.ollama", "OllamaProvider"),
     "OpenAICompatibleProvider": ("vertebra.agent.providers.chat", "OpenAICompatibleProvider"),
     "OpenAIProvider": ("vertebra.agent.providers.responses", "OpenAIProvider"),

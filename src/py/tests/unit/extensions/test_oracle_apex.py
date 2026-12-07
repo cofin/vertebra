@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from vertebra.agent.runtime import ConfirmationGate as RuntimeConfirmationGate
+from vertebra.agent.confirmation import ConfirmationGate as RuntimeConfirmationGate
 from vertebra.extensions.apex import (
     ApexAccessPolicy,
     ApexFederatedQuery,

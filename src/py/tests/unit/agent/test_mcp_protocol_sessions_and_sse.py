@@ -21,6 +21,7 @@ import vertebra.agent.mcp.service as mcp_service_mod
 from tests.unit.agent._cache_doubles import CountingCacheStore, YieldingCacheStore
 from tests.unit.agent._sse import python_stream
 from vertebra._vertebra import Request as NativeRequest
+from vertebra.agent.confirmation import ConfirmationGate
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.guards import (
     BudgetExceededError,
@@ -75,7 +76,6 @@ from vertebra.agent.mcp.routes import AsgiMCPApp, WsgiMCPApp
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore, MCPSession
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
-from vertebra.agent.runtime import ConfirmationGate
 from vertebra.cache import AsyncCacheStore
 from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.django.mcp import dispatch_mcp_request as dispatch_django_mcp

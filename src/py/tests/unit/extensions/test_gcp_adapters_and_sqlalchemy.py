@@ -36,9 +36,9 @@ import vertebra.extensions.starlette as starlette_ext
 from tests.unit.db.test_spanner import FakeAsyncReadWriteTransaction, FakeAsyncSpannerCursor, FakeSpannerClient
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import Request, SyncGcpTokenCache
+from vertebra.agent.confirmation import ConfirmationGate
 from vertebra.agent.core import PermissionDeniedError, Tool
 from vertebra.agent.mcp.registry import ToolRegistry
-from vertebra.agent.runtime import ConfirmationGate
 from vertebra.agent.tools import build_tools
 from vertebra.db import (
     ArrowCursor,

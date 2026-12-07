@@ -15,7 +15,8 @@ from starlette.testclient import TestClient as StarletteTestClient
 from tests.unit.agent._sse import python_stream
 from vertebra._vertebra import Request as NativeRequest
 from vertebra.agent.a2a.models import PushNotificationConfig, Task, TaskStatus
-from vertebra.agent.a2a.service import CacheA2ATaskStore, PushNotificationDispatcher
+from vertebra.agent.a2a.push import PushNotificationDispatcher
+from vertebra.agent.a2a.task_cache import CacheA2ATaskStore
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import (
     INVALID_PARAMS,

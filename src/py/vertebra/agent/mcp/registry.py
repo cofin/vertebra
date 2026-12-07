@@ -37,7 +37,7 @@ from vertebra.typing import ImproperConfigurationError, ToolProvider
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
-    from vertebra.agent.runtime import ConfirmationGate
+    from vertebra.agent.confirmation import ConfirmationGate
 
 __all__ = (
     "MCPAppAudience",

@@ -6,6 +6,7 @@ for inter-agent communication, discovery, streaming, and task coordination.
 
 from typing import TYPE_CHECKING
 
+from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import (
     TERMINAL_A2A_STATES,
     AgentCapabilities,
@@ -30,6 +31,7 @@ from vertebra.agent.a2a.models import (
     TaskStatusUpdateEvent,
     TextPart,
 )
+from vertebra.agent.a2a.push import PushNotificationDispatcher
 from vertebra.agent.a2a.routes import A2AHttpHandler
 from vertebra.agent.a2a.service import (
     CONTENT_TYPE_NOT_SUPPORTED,
@@ -38,11 +40,9 @@ from vertebra.agent.a2a.service import (
     TASK_NOT_CANCELABLE,
     TASK_NOT_FOUND,
     UNSUPPORTED_OPERATION,
-    A2AConfig,
     A2AMessageResponder,
     A2AService,
     A2ATaskStore,
-    PushNotificationDispatcher,
     get_owner_key,
 )
 from vertebra.agent.a2a.signing import AgentCardSigner, create_a2a_card_signer

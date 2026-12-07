@@ -17,7 +17,7 @@
     options:
       heading_level: 3
 
-::: vertebra.agent.runtime.ConfirmationGate
+::: vertebra.agent.confirmation.ConfirmationGate
     options:
       heading_level: 4
       members:

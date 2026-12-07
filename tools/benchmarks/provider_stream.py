@@ -152,9 +152,9 @@ def _provider(dialect: str, url: str) -> Any:
     from vertebra.agent.providers.anthropic import AnthropicProvider
     from vertebra.agent.providers.bedrock import BedrockProvider
     from vertebra.agent.providers.chat import OpenAICompatibleProvider
+    from vertebra.agent.providers.google import GoogleGenAIProvider
     from vertebra.agent.providers.ollama import OllamaProvider
     from vertebra.agent.providers.responses import OpenAIProvider
-    from vertebra.agent.runtime import GoogleGenAIProvider
 
     client = AsyncHttpClient(trust_env=False)
     factories: dict[str, Callable[[], Any]] = {

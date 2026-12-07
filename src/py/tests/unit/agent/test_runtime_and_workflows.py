@@ -67,9 +67,10 @@ from vertebra.agent import (
     build_tools,
 )
 from vertebra.agent.agents import ProviderReplay
+from vertebra.agent.confirmation import ConfirmationCapacityError
 from vertebra.agent.mcp import MCPConfig
 from vertebra.agent.mcp.controllers import SkillController
-from vertebra.agent.runtime import ConfirmationCapacityError, ModelProvider, RetryPolicy
+from vertebra.agent.runtime import ModelProvider, RetryPolicy
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.db.driver import DatabaseError
 from vertebra.framework._app import Vertebra

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 import msgspec
 
+from vertebra.agent.confirmation import ConfirmationGate
 from vertebra.agent.core._validation import cors_allow_origin
 from vertebra.agent.core.context import AgentContext, LoweredHeaders
 from vertebra.agent.core.jsonrpc import (
@@ -44,7 +45,6 @@ from vertebra.agent.mcp.protocol import (
     decode_session_header_value,
     mcp_parameter_headers,
 )
-from vertebra.agent.runtime import ConfirmationGate
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:

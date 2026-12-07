@@ -32,7 +32,7 @@ from vertebra.agent.a2a import (
 )
 from vertebra.agent.a2a.models import AgentProvider
 from vertebra.agent.a2a.sdk import A2ABindingsConfig, A2ACall, A2ARequestHandler, _validate_a2a_version_headers
-from vertebra.agent.a2a.service import CacheA2ATaskStore
+from vertebra.agent.a2a.task_cache import CacheA2ATaskStore
 from vertebra.agent.bridges import A2AAgentBridge, MCPToolBridge, mcp_service_to_a2a
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
 from vertebra.agent.core.schema import tool

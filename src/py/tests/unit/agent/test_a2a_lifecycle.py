@@ -12,6 +12,7 @@ from tests.unit._wire import StubRequester, WireResponse, WireServer
 from tests.unit.agent._sse import FakeSharedStore, HubCapture, reset_shared_relay
 from vertebra._vertebra import AsyncHttpClient, HttpResponse
 from vertebra.agent.a2a import service as service_module
+from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import (
     A2ASendOptions,
     Artifact,
@@ -25,15 +26,14 @@ from vertebra.agent.a2a.models import (
     TaskStatusUpdateEvent,
     TextPart,
 )
+from vertebra.agent.a2a.push import PushNotificationDispatcher
 from vertebra.agent.a2a.service import (
     TASK_NOT_FOUND,
     UNSUPPORTED_OPERATION,
-    A2AConfig,
     A2AService,
     A2ATaskStore,
-    CacheA2ATaskStore,
-    PushNotificationDispatcher,
 )
+from vertebra.agent.a2a.task_cache import CacheA2ATaskStore
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.agent.core.sse import SseStreamBroker

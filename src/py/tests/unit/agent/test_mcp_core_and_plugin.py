@@ -19,8 +19,10 @@ from starlette.requests import Request as StarletteRequest
 
 from tests.unit.agent._sse import python_stream
 from vertebra._vertebra import Request as NativeRequest
-from vertebra.agent.a2a.service import A2AConfig, A2AService
+from vertebra.agent.a2a.config import A2AConfig
+from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.agents import Agent
+from vertebra.agent.confirmation import ConfirmationGate
 from vertebra.agent.controller import ConfirmationDecisionRequest
 from vertebra.agent.core.context import (
     AgentContext,
@@ -88,7 +90,7 @@ from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.routes import AsgiMCPApp, WsgiMCPApp
 from vertebra.agent.mcp.stdio import run_stdio_server
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
-from vertebra.agent.runtime import AgentRuntime, ConfirmationGate, ModelDelta, TurnRequest
+from vertebra.agent.runtime import AgentRuntime, ModelDelta, TurnRequest
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp

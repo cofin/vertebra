@@ -14,6 +14,7 @@ import threading
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+from vertebra.agent.confirmation import ConfirmationGate
 from vertebra.agent.core._stream_host import StreamHostMixin
 from vertebra.agent.core._validation import match_allowed_host, origin_allowed
 from vertebra.agent.core.context import AgentContext, LoweredHeaders, bind_agent_context, reset_agent_context
@@ -67,7 +68,6 @@ from vertebra.agent.mcp.sessions import CacheMCPSessionStore, MCPSessionStore
 from vertebra.agent.mcp.skills import MCPSkillsConfig, SkillCatalog
 from vertebra.agent.mcp.skills_binding import SkillsBinding
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore, MCPTaskStore, TaskRecord
-from vertebra.agent.runtime import ConfirmationGate
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import AsyncCacheStore
 from vertebra.utils.serializers import decode_json, encode_json_bytes

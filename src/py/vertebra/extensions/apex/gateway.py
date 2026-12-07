@@ -9,9 +9,9 @@ from typing import Any
 import msgspec
 
 from vertebra.agent.a2a.models import AgentCard, AgentInterface, AgentSkill
+from vertebra.agent.confirmation import ConfirmationGate
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.mcp.registry import ToolRegistry
-from vertebra.agent.runtime import ConfirmationGate
 from vertebra.extensions.apex.session import (
     ApexSessionContext,
     OraclePoolLike,

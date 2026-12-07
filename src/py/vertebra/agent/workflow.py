@@ -20,11 +20,11 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 import anyio
 import msgspec
 
+from vertebra.agent.confirmation import ConfirmationGate
 from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core._validation import require_positive_finite, require_positive_int
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
-from vertebra.agent.runtime import ConfirmationGate
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.framework.live import LiveState, LiveStateRoom
 from vertebra.utils.serializers import decode_json, encode_json_bytes

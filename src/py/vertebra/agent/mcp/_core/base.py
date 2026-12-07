@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     import threading
     from collections.abc import Callable, Mapping, Sequence
 
+    from vertebra.agent.confirmation import ConfirmationGate
     from vertebra.agent.core.context import AgentContext, LoweredHeaders
     from vertebra.agent.core.guards import BudgetExceededError, PermissionDeniedError, RateLimitExceededError
     from vertebra.agent.core.jsonrpc import CallableShape, JSONRPCRouter
@@ -38,7 +39,6 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.skills import Skill, SkillCatalog
     from vertebra.agent.mcp.skills_binding import SkillsBinding
     from vertebra.agent.mcp.tasks import MCPTaskStore, TaskRecord
-    from vertebra.agent.runtime import ConfirmationGate
     from vertebra.agent.telemetry import AgentTelemetryRecorder
 
 __all__ = (
