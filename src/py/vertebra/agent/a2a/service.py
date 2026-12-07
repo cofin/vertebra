@@ -76,13 +76,13 @@ from vertebra.agent.core.jsonrpc import (
     JSONRPCRouter,
 )
 from vertebra.agent.core.sse import (
-    CacheSseStreamBroker,
     SseFrame,
     SseReplay,
     SseReplayGapError,
     SseStreamBroker,
     SseSubscription,
 )
+from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted

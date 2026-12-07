@@ -26,7 +26,8 @@ from vertebra.agent.core.jsonrpc import (
     callable_shape,
 )
 from vertebra.agent.core.schema import Tool, ToolExposure, ToolSpec
-from vertebra.agent.core.sse import CacheSseStreamBroker, SseEventIdSequence, SseStreamBroker
+from vertebra.agent.core.sse import SseEventIdSequence, SseStreamBroker
+from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
 from vertebra.agent.mcp._catalog_pages import CatalogPageCache
 from vertebra.agent.mcp._core.base import (

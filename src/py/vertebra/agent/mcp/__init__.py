@@ -9,7 +9,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from vertebra.agent._lazy import agent_lazy_exports
-from vertebra.agent.mcp.bridge import run_stdio_http_bridge
 from vertebra.agent.mcp.client import (
     MCPStreamableHttpClient,
     decode_mcp_header_value,
@@ -92,6 +91,7 @@ from vertebra.agent.mcp.skills import (
     parse_skill_frontmatter,
 )
 from vertebra.agent.mcp.stdio import run_stdio_server
+from vertebra.agent.mcp.stdio_bridge import run_stdio_http_bridge
 from vertebra.agent.mcp.tasks import (
     MCPTaskConfig,
     MCPTaskStatus,

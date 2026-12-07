@@ -36,7 +36,7 @@ from vertebra.agent.a2a.task_cache import CacheA2ATaskStore
 from vertebra.agent.bridges import A2AAgentBridge, MCPToolBridge, mcp_service_to_a2a
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
 from vertebra.agent.core.schema import tool
-from vertebra.agent.core.sse import CacheSseStreamBroker
+from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.mcp import MCPConfig, MCPCore, ToolRegistry
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.cache import SyncCacheStore

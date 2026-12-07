@@ -23,7 +23,8 @@ from vertebra.agent.core.jsonrpc import (
     METHOD_NOT_FOUND,
 )
 from vertebra.agent.core.schema import tool
-from vertebra.agent.core.sse import CacheSseStreamBroker, SseFrame
+from vertebra.agent.core.sse import SseFrame
+from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.mcp import (
     PERMISSION_DENIED,
     SESSION_CAPACITY_EXHAUSTED,

@@ -105,7 +105,8 @@ event. A2A 0.3 `tasks/resubscribe` and gRPC streams stay on the Python broker.
 Each service resolves its broker on first use: a `stream_broker=` you pass
 wins, a service mounted only natively uses `HubStreamBroker` when the hub
 transport is ready, and any other host keeps a Python broker
-(`CacheSseStreamBroker` with `cache_url`, else `SseStreamBroker`).
+(`vertebra.agent.core.sse_cache.CacheSseStreamBroker` with `cache_url`, else
+`vertebra.agent.core.sse.SseStreamBroker`).
 `AsgiMCPApp`, `WsgiMCPApp`, framework mounts, and stdio keep Python streams; a
 `TopicSubscription` that reaches an ASGI or WSGI host raises `TypeError`.
 
@@ -142,7 +143,8 @@ FastAPI, Flask, Django, and non-Vertebra ASGI servers serve the same bytes and
 ETag.
 
 Serve an app's MCP surface over stdio or bridge a local host to an HTTPS, IAP,
-or Cloud Run MCP server with credential refresh.
+or Cloud Run MCP server with credential refresh via `run_stdio_http_bridge`
+(`vertebra.agent.mcp.stdio_bridge`, also exported from `vertebra.agent.mcp`).
 
 ```bash
 vtb ai mcp serve --app app:app

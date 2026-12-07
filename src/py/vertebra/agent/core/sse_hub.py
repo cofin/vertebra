@@ -30,11 +30,11 @@ from vertebra._vertebra import (
 )
 from vertebra.agent.core._validation import require_positive_finite
 from vertebra.agent.core.sse import (
-    CacheSseStreamBroker,
     ReplayMode,
     SseFrame,
     SseStreamBroker,
 )
+from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 
 __all__ = (
