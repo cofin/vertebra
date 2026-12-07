@@ -6,7 +6,7 @@ title: "Enable return, pass, and __all__ simplification rules"
 description: "Enable RET501, RET504, RET505, PIE790, PIE810, FURB110, and RUF022, apply the autofixes, and fix residual hits by hand."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: static_validation
 depends_on:
@@ -25,19 +25,19 @@ tests: []
 estimated_loc: 600
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: e12be217
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Baseline 563 hits across 98 files -> 0 errors, 0 ignores; 13/13 stubtest passed; 1,339 framework/typing tests passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: e12be217
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

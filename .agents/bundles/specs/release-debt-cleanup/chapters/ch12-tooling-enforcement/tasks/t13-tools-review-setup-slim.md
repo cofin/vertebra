@@ -6,7 +6,7 @@ title: "Slim review_setup.py parsing and dispatch"
 description: "Replace the hand-rolled YAML and argv parsers with pyyaml and argparse, a rule dispatch table, a module-level matcher, and no swallowed errors."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -23,19 +23,19 @@ tests:
 estimated_loc: 250
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: a9bf0644
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "649/649 .agents frontmatter parity verified with yaml.safe_load; 31 passed; 0 BLE001 in review_setup"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: a9bf0644
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

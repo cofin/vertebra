@@ -6,7 +6,7 @@ title: "Rename world drivers and share the loop lock"
 description: "Rename Native* and misnamed world drivers, share one per-loop lock helper across the four drivers, and type the row coercion."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -27,19 +27,19 @@ tests:
 estimated_loc: 250
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: 7afebcff
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "72 passed; 0 stale Native*/Stdlib* driver names; shared _LoopInitLocks; typed row helpers"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: 7afebcff
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

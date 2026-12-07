@@ -6,7 +6,7 @@ title: "Compose Makefile lint and build recipes"
 description: "Replace copied extension lists, stubtest calls, and ruff path lists with variables, make lint-all compose sub-targets, normalize uv/PYTHONPATH prefixes, and fix rs-bench, bench-baseline, and bench-check."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: static_validation
 depends_on:
@@ -28,19 +28,19 @@ tests:
 estimated_loc: 220
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: 90357335
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "GNU Make 3.81 and 4.4.1 dry-run green; 56/56 make help parity; 118 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: 90357335
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

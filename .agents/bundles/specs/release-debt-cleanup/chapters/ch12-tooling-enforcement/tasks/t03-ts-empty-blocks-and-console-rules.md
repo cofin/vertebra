@@ -6,7 +6,7 @@ title: "Enable Biome empty-block and console rules"
 description: "Turn on noEmptyBlockStatements and noConsole (allowing warn and error) with an hmr and vite override, fixing or documenting the 28 empty blocks and console.log/debug calls."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: static_validation
 depends_on:
@@ -23,19 +23,19 @@ tests:
 estimated_loc: 80
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: a73cb71a
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Biome noEmptyBlockStatements + noConsole (allow warn/error) passed; 196/196 vitest passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: a73cb71a
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

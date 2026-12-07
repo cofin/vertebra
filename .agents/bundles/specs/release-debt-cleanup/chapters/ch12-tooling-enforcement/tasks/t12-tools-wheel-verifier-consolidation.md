@@ -6,7 +6,7 @@ title: "Collapse four wheel verifiers into one"
 description: "Replace verify_oracle_wheel, verify_postgres_wheel, verify_storage_wheel, and the _wheel_verify CLI with one table-driven verify_wheels.py and one Makefile pattern."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -33,19 +33,19 @@ tests:
 estimated_loc: 500
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: cee7b366
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "verify_wheels.py consolidates 6 companion + 6 standalone packages; 74 passed; review_setup validate exit 0"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: cee7b366
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

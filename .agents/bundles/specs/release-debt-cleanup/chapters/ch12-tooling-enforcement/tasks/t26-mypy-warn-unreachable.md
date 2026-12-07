@@ -6,7 +6,7 @@ title: "Enable mypy warn_unreachable and redundancy codes"
 description: "Turn on warn_unreachable plus redundant-expr, truthy-bool, and redundant-self error codes and delete the unreachable branches they find."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: static_validation
 depends_on:
@@ -22,19 +22,19 @@ tests: []
 estimated_loc: 250
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: b3e961ed
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Baseline 517 errors across 204 files -> 0 errors across 1,332 files; 15,335 unit tests passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: b3e961ed
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

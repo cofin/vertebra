@@ -6,7 +6,7 @@ title: "Split SQL adapter benchmarks per engine"
 description: "Pure move of tools/benchmarks/adapters/sql.py into an adapters/sql/ package with one module per engine plus shared helpers and the CLI."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -39,19 +39,19 @@ tests:
 estimated_loc: 1900
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: f4f8cb57
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "tools/benchmarks/adapters/sql/*.py all <= 248 lines; 71 passed; 22/22 __all__ exports verified"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: f4f8cb57
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

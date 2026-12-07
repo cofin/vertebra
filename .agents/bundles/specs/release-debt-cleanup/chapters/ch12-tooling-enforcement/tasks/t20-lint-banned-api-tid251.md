@@ -6,7 +6,7 @@ title: "Replace import-ban scanners with ruff TID251"
 description: "Ban vertebra._typing, importlib.import_module, and msgspec.json.schema_components through ruff banned-api and delete the review_setup and test scanners it replaces."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: static_validation
 depends_on: []
@@ -26,19 +26,19 @@ tests:
 estimated_loc: 160
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: 532ff92b
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Baseline 93 hits (0 non-owner prod); temp proof rejected all 3 banned APIs + relative ._typing; 40 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: 532ff92b
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

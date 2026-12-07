@@ -6,7 +6,7 @@ title: "Remove over-checks in benchmark and docs tools"
 description: "Drop getattr plus callable or hasattr probes after import_optional, the always-true isinstance and str-is-None checks, and the stale legacy wording."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: regression_tdd
 depends_on: []
@@ -32,19 +32,19 @@ tests:
 estimated_loc: 80
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: ae2fcb5a
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "ruff/mypy/pyright 0 errors; 108 passed, 3 skipped across fixture/sql/framework/cli-docs tests"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: ae2fcb5a
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

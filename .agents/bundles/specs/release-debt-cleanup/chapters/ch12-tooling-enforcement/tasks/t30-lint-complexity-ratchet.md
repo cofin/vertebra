@@ -6,7 +6,7 @@ title: "Add a complexity ratchet for production and tools"
 description: "Enable C901, PLR0911, PLR0912, and PLR0915 with thresholds set from the post-cleanup maximum, refactor the outliers, and exempt tests."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -22,19 +22,19 @@ tests: []
 estimated_loc: 300
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: 057cd9af
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Refactored 4 non-hot-path PLR0915 outliers; ratcheted C901<=56, PLR0912<=55, PLR0915<=157, PLR0911<=28; 757 mirrored tests passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: 057cd9af
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

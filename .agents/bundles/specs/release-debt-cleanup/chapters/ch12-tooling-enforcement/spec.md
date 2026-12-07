@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "TypeScript Client, Tools, and Lint Enforcement"
 description: "Clean the TypeScript client, tools, Makefile, and CI, then enable lint rules that keep the removed over-checks, swallowed errors, and dead code from returning."
 status: stable
-state: planned
+state: in_progress
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -25,12 +25,12 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
-current_task: ch12-tooling-enforcement:t01
-last_verified_checkpoint: null
+state_revision: 2
+current_task: null
+last_verified_checkpoint: 2ad16440
 last_reviewed_commit: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
+updated_at: "2026-12-07T11:30:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T03:50:00Z" }
 verified: []
 tags:
@@ -208,7 +208,7 @@ A declined row turns its task `deferred` with `deferred_by: "user"`. A later tas
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[0/5 files documented]`
+`[5/5 files documented]`
 
 | Target | Task | Change |
 | --- | --- | --- |
@@ -232,35 +232,35 @@ A declined row turns its task `deferred` with `deferred_by: "user"`. A later tas
 
 ## 5. Implementation Plan
 
-- [ ] ch12-tooling-enforcement:t01 — Enable strict tsc flags and type-check TypeScript tests (tasks/t01-ts-strict-flags-and-test-typecheck.md)
-- [ ] ch12-tooling-enforcement:t02 — Cap TypeScript cognitive complexity at 25 (tasks/t02-ts-cognitive-complexity-refactor.md)
-- [ ] ch12-tooling-enforcement:t03 — Enable Biome empty-block and console rules (tasks/t03-ts-empty-blocks-and-console-rules.md)
-- [ ] ch12-tooling-enforcement:t05 — Split agent/index.ts into one file per client (tasks/t05-ts-split-agent-module.md)
-- [ ] ch12-tooling-enforcement:t06 — Split catch-all adapter tests and flatten tests/unit (tasks/t06-ts-split-adapter-tests.md)
-- [ ] ch12-tooling-enforcement:t07 — Remove over-checks in benchmark and docs tools (tasks/t07-tools-benchmark-overchecks.md)
-- [ ] ch12-tooling-enforcement:t08 — Stop swallowing errors in benchmark tools (tasks/t08-tools-benchmark-swallowed-errors.md)
-- [ ] ch12-tooling-enforcement:t09 — Rename world drivers and share the loop lock (tasks/t09-tools-world-driver-cleanup.md)
-- [ ] ch12-tooling-enforcement:t10 — Split world drivers into a db package (tasks/t10-tools-world-driver-split.md)
-- [ ] ch12-tooling-enforcement:t11 — Split SQL adapter benchmarks per engine (tasks/t11-tools-sql-adapter-split.md)
-- [ ] ch12-tooling-enforcement:t12 — Collapse four wheel verifiers into one (tasks/t12-tools-wheel-verifier-consolidation.md)
-- [ ] ch12-tooling-enforcement:t13 — Slim review_setup.py parsing and dispatch (tasks/t13-tools-review-setup-slim.md)
-- [ ] ch12-tooling-enforcement:t14 — Split review_setup.py into a package (tasks/t14-tools-review-setup-package.md)
-- [ ] ch12-tooling-enforcement:t16 — Compose Makefile lint and build recipes (tasks/t16-makefile-compose-lint-and-build.md)
-- [ ] ch12-tooling-enforcement:t17 — Stop py-test rebuilding and run pytest once in check (tasks/t17-makefile-test-composition.md)
-- [ ] ch12-tooling-enforcement:t18 — Make CI call Makefile targets (tasks/t18-ci-call-makefile-targets.md)
-- [ ] ch12-tooling-enforcement:t20 — Replace import-ban scanners with ruff TID251 (tasks/t20-lint-banned-api-tid251.md)
-- [ ] ch12-tooling-enforcement:t21 — Replace the overload docstring scanner with D418 (tasks/t21-lint-d418-overload-docstrings.md)
-- [ ] ch12-tooling-enforcement:t22 — Replace the eval scanner with ruff S307 (tasks/t22-lint-s307-eval.md)
-- [ ] ch12-tooling-enforcement:t23 — Enable PLC0415 and TC006 (tasks/t23-lint-import-hygiene.md)
-- [ ] ch12-tooling-enforcement:t24 — Enable return, pass, and __all__ simplification rules (tasks/t24-lint-simplification-autofix.md)
-- [ ] ch12-tooling-enforcement:t25 — Enable TRY203, TRY300, TRY301, and PERF401 (tasks/t25-lint-try-and-perf-rules.md)
-- [ ] ch12-tooling-enforcement:t26 — Enable mypy warn_unreachable and redundancy codes (tasks/t26-mypy-warn-unreachable.md)
-- [ ] ch12-tooling-enforcement:t27 — Add Clippy workspace lints (tasks/t27-clippy-workspace-lints.md)
-- [ ] ch12-tooling-enforcement:t28 — Enable BLE001, S110, and S112 repo-wide (tasks/t28-lint-swallowed-errors-ble001.md)
-- [ ] ch12-tooling-enforcement:t29 — Enable Pyright unnecessary-check and unused rules (tasks/t29-pyright-unnecessary-rules.md)
-- [ ] ch12-tooling-enforcement:t30 — Add a complexity ratchet for production and tools (tasks/t30-lint-complexity-ratchet.md)
+- [x] [c6367c56] ch12-tooling-enforcement:t01 — Enable strict tsc flags and type-check TypeScript tests (tasks/t01-ts-strict-flags-and-test-typecheck.md)
+- [x] [45a1fa19] ch12-tooling-enforcement:t02 — Cap TypeScript cognitive complexity at 25 (tasks/t02-ts-cognitive-complexity-refactor.md)
+- [x] [a73cb71a] ch12-tooling-enforcement:t03 — Enable Biome empty-block and console rules (tasks/t03-ts-empty-blocks-and-console-rules.md)
+- [x] [bbb63edb] ch12-tooling-enforcement:t05 — Split agent/index.ts into one file per client (tasks/t05-ts-split-agent-module.md)
+- [x] [d35f3124] ch12-tooling-enforcement:t06 — Split catch-all adapter tests and flatten tests/unit (tasks/t06-ts-split-adapter-tests.md)
+- [x] [ae2fcb5a] ch12-tooling-enforcement:t07 — Remove over-checks in benchmark and docs tools (tasks/t07-tools-benchmark-overchecks.md)
+- [x] [cbce4a8b] ch12-tooling-enforcement:t08 — Stop swallowing errors in benchmark tools (tasks/t08-tools-benchmark-swallowed-errors.md)
+- [x] [7afebcff] ch12-tooling-enforcement:t09 — Rename world drivers and share the loop lock (tasks/t09-tools-world-driver-cleanup.md)
+- [x] [ca6213f9] ch12-tooling-enforcement:t10 — Split world drivers into a db package (tasks/t10-tools-world-driver-split.md)
+- [x] [f4f8cb57] ch12-tooling-enforcement:t11 — Split SQL adapter benchmarks per engine (tasks/t11-tools-sql-adapter-split.md)
+- [x] [cee7b366] ch12-tooling-enforcement:t12 — Collapse four wheel verifiers into one (tasks/t12-tools-wheel-verifier-consolidation.md)
+- [x] [a9bf0644] ch12-tooling-enforcement:t13 — Slim review_setup.py parsing and dispatch (tasks/t13-tools-review-setup-slim.md)
+- [x] [6e28866c] ch12-tooling-enforcement:t14 — Split review_setup.py into a package (tasks/t14-tools-review-setup-package.md)
+- [x] [90357335] ch12-tooling-enforcement:t16 — Compose Makefile lint and build recipes (tasks/t16-makefile-compose-lint-and-build.md)
+- [x] [61f4c632] ch12-tooling-enforcement:t17 — Stop py-test rebuilding and run pytest once in check (tasks/t17-makefile-test-composition.md)
+- [x] [b63a81f1] ch12-tooling-enforcement:t18 — Make CI call Makefile targets (tasks/t18-ci-call-makefile-targets.md)
+- [x] [532ff92b] ch12-tooling-enforcement:t20 — Replace import-ban scanners with ruff TID251 (tasks/t20-lint-banned-api-tid251.md)
+- [x] [e374dee7] ch12-tooling-enforcement:t21 — Replace the overload docstring scanner with D418 (tasks/t21-lint-d418-overload-docstrings.md)
+- [x] [0814a4b0] ch12-tooling-enforcement:t22 — Replace the eval scanner with ruff S307 (tasks/t22-lint-s307-eval.md)
+- [x] [480609da] ch12-tooling-enforcement:t23 — Enable PLC0415 and TC006 (tasks/t23-lint-import-hygiene.md)
+- [x] [e12be217] ch12-tooling-enforcement:t24 — Enable return, pass, and __all__ simplification rules (tasks/t24-lint-simplification-autofix.md)
+- [x] [a1da4331] ch12-tooling-enforcement:t25 — Enable TRY203, TRY300, TRY301, and PERF401 (tasks/t25-lint-try-and-perf-rules.md)
+- [x] [b3e961ed] ch12-tooling-enforcement:t26 — Enable mypy warn_unreachable and redundancy codes (tasks/t26-mypy-warn-unreachable.md)
+- [x] [193402c0] ch12-tooling-enforcement:t27 — Add Clippy workspace lints (tasks/t27-clippy-workspace-lints.md)
+- [x] [f2929d28] ch12-tooling-enforcement:t28 — Enable BLE001, S110, and S112 repo-wide (tasks/t28-lint-swallowed-errors-ble001.md)
+- [x] [dca3a506] ch12-tooling-enforcement:t29 — Enable Pyright unnecessary-check and unused rules (tasks/t29-pyright-unnecessary-rules.md)
+- [x] [057cd9af] ch12-tooling-enforcement:t30 — Add a complexity ratchet for production and tools (tasks/t30-lint-complexity-ratchet.md)
 - [-] ch12-tooling-enforcement:t31 — Enable TRY004 and raise TypeError for type checks (tasks/t31-lint-try004-type-errors.md)
-- [ ] ch12-tooling-enforcement:t32 — Sync AGENTS.md, guidelines, workflow, checklist, and changelog (tasks/t32-docs-agents-guidelines-workflow.md)
+- [x] [2ad16440] ch12-tooling-enforcement:t32 — Sync AGENTS.md, guidelines, workflow, checklist, and changelog (tasks/t32-docs-agents-guidelines-workflow.md)
 
 ### Execution Order
 
@@ -280,7 +280,7 @@ cd src/ts/vertebra-client && bunx biome check . && bun run typecheck && bunx vit
 
 ## 6. Current State & Remaining Plan Snapshot
 
-The chapter is planned with 29 tasks: 28 are pending, `0` are blocked, and `1` is deferred (`t31`, PA-37 declined by user). PA-27 and PA-28 are approved. Work starts after chapters 1-11 complete. `t01`, `t07`, `t12`, `t20`, and `t27` can start first, and `t32` runs last.
+All 28 active tasks are implemented and verified at `2ad16440` (`28` completed, `0` pending, `0` blocked, `1` deferred `t31` under PA-37). Fast Chapter Gate passes across Ruff (`1,337` files), targeted pytest (`200 passed`), `make -n lint-all check`, TypeScript Biome/`tsc`/`vitest` (`196/196 passed`), and `review_setup validate`. Dual independent read-only review is the next step before chapter closeout and full `/flow:finish` verification.
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec, requirements R1-R9, and Owner Approval Register.
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md` — Scout audit: TypeScript Client, Tools, and Lint Enforcement.

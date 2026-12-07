@@ -6,7 +6,7 @@ title: "Enable strict tsc flags and type-check TypeScript tests"
 description: "Add five free tsc flags, add tsconfig.test.json covering tests/, run both from the typecheck script, and fix the eight latent test type errors."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: static_validation
 depends_on: []
@@ -24,19 +24,19 @@ tests:
 estimated_loc: 40
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: c6367c56
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "tsc --noEmit + tsconfig.test.json 0 errors; biome check 0 errors; 196/196 vitest passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: c6367c56
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

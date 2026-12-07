@@ -6,7 +6,7 @@ title: "Enable TRY203, TRY300, TRY301, and PERF401"
 description: "Enable useless try-except, return-in-try, raise-in-try, and manual list-comprehension rules and restructure the residual hits."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -21,19 +21,19 @@ tests: []
 estimated_loc: 250
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: a1da4331
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Baseline 180 hits across 110 files -> 0 errors; 5,827 passed across 85 mirrored test files"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: a1da4331
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

@@ -6,7 +6,7 @@ title: "Replace the overload docstring scanner with D418"
 description: "Enable ruff D418 and delete scan_public_docstrings --check-overloads, its functions, its tests, and the flag from Makefile and both docs workflows."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: static_validation
 depends_on:
@@ -32,19 +32,19 @@ tests:
 estimated_loc: 90
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: e374dee7
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Temp proof: ruff D418 catches .py overloads and skips .pyi stubs; enabled D418 for .py and narrowed scanner to .pyi; 5 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: e374dee7
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

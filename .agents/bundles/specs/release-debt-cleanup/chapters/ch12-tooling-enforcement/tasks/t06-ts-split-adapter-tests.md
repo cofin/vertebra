@@ -6,7 +6,7 @@ title: "Split catch-all adapter tests and flatten tests/unit"
 description: "Pure move of react_vue_svelte and angular_htmx_vite tests into one file per adapter and move tests/unit files into tests/ so one directory mirrors src/."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -37,19 +37,19 @@ tests:
 estimated_loc: 1100
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: d35f3124
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "tests/unit removed; 50->50 adapter/client/store vitest passed; polyglot-test-matrix.md synced"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: d35f3124
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

@@ -6,7 +6,7 @@ title: "Split agent/index.ts into one file per client"
 description: "Pure move of McpClient, A2aClient, AgentStreamClient, and WorkflowLiveSubscriber into their own modules with index.ts re-exporting, and the matching test split."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -36,19 +36,19 @@ tests:
 estimated_loc: 1300
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: bbb63edb
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "src/agent/*.ts all <= 606 lines; dist/agent/index.d.ts 17/17 export parity; 47/47 agent tests passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: bbb63edb
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

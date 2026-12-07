@@ -6,7 +6,7 @@ title: "Split review_setup.py into a package"
 description: "Pure move of review_setup.py into a tools/scripts/review_setup/ package with one module per concern and __main__ keeping the module entry point."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -38,19 +38,19 @@ tests:
 estimated_loc: 2000
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: 6e28866c
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "tools/scripts/review_setup/*.py all <= 518 lines; 31 passed; review_setup validate exit 0"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: 6e28866c
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md

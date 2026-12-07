@@ -6,7 +6,7 @@ title: "Enable BLE001, S110, and S112 repo-wide"
 description: "Turn on blind-except and try-except-pass/continue rules as errors across production, tests, and tools, and fix the residual hits left after chapters 1-11."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -25,19 +25,19 @@ tests: []
 estimated_loc: 300
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T11:30:14Z"
+last_verified_commit: f2929d28
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "Baseline 281 hits -> 0 errors; temp proof fired BLE001+S110; dispatch owners exempted in 366ccd60; 5,174 mirrored tests passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T11:30:14Z"
+commit: f2929d28
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-ts-tools-checks.md
