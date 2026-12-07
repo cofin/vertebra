@@ -4060,9 +4060,9 @@ async def test_oracle_session_callback_variants_and_sqlspec_hooks() -> None:
         driver_features={"on_connection_create": hook_calls.append},
     )
     with sync_cfg.provide_connection() as first_conn:
-        assert first_conn is sync_conn
+        assert first_conn is cast("Any", sync_conn)
     with sync_cfg.provide_connection() as second_conn:
-        assert second_conn is sync_conn
+        assert second_conn is cast("Any", sync_conn)
     assert len(hook_calls) == 1
     assert len(cb_calls) == 1
 
@@ -4076,9 +4076,9 @@ async def test_oracle_session_callback_variants_and_sqlspec_hooks() -> None:
         driver_features={"on_connection_create": async_hook_calls.append},
     )
     async with async_cfg.provide_connection() as first_aconn:
-        assert first_aconn is sync_conn
+        assert first_aconn is cast("Any", sync_conn)
     async with async_cfg.provide_connection() as second_aconn:
-        assert second_aconn is sync_conn
+        assert second_aconn is cast("Any", sync_conn)
     assert len(async_hook_calls) == 1
     assert len(async_cb_calls) == 1
 
