@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from collections.abc import Buffer, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -616,9 +615,17 @@ async def test_service_single_flight_refresh_cas_invalid_grant_and_key_rotation(
             await anyio.wait_all_tasks_blocked()
             stub.refresh_gate.set()
 
-        tasks = [service.refresh("acct-1", "oidc", "sub-1") for _ in range(5)]
-        results, _ = await asyncio.gather(asyncio.gather(*tasks), release_when_started())
+        results: list[ProviderTokenSet] = []
 
+        async def run_refresh() -> None:
+            results.append(await service.refresh("acct-1", "oidc", "sub-1"))
+
+        async with anyio.create_task_group() as tg:
+            for _ in range(5):
+                tg.start_soon(run_refresh)
+            tg.start_soon(release_when_started)
+
+        assert len(results) == 5
         assert len(stub.refresh_calls) == 1
         assert all(result.access_token == "rotated-access-token" for result in results)
         assert all(result.refresh_token == "rotated-refresh-token" for result in results)
@@ -793,3 +800,113 @@ async def test_service_provision_unknown_false_and_cas_refresh_race_and_basic_au
         assert ("oauth.token.refresh", "raced") in [(e.operation, e.outcome) for e in sink.events]
         assert "client_id" not in stub.refresh_calls[-1]
         assert "client_secret" not in stub.refresh_calls[-1]
+
+
+async def test_service_unlink_stages_retry_when_stored_tokens_cannot_be_decrypted() -> None:
+    """unlink() stages a token_decryption_failed retry and emits audit event instead of crashing on unreadable tokens."""
+    stub = _OAuthHTTPStub(include_revocation=True)
+
+    async def issue(identity: OAuthIdentity, context: OAuthContext) -> str:
+        _ = (identity, context)
+        return "sess"
+
+    async with OAuthClient(
+        {"oidc": _make_provider()},
+        MemoryOAuthTransactionStore(),
+        issue,
+        client=stub,
+        clock=lambda: _NOW.timestamp(),
+    ) as client:
+        key_v1 = SecretProtectorKey(key_version="v1", key=b"\x11" * 32)
+        key_v2 = SecretProtectorKey(key_version="v2", key=b"\x22" * 32)
+        protector_v1 = AESGCMSecretProtector(key_v1)
+        protector_v2_only = AESGCMSecretProtector(key_v2)
+
+        store = MemoryOAuthAccountStore(login_method_counts={"acct-1": 1})
+        sink = MemorySecurityEventSink()
+        seeder = OAuthAccountService(store, protector=protector_v1, oauth_client=client, clock=lambda: _NOW)
+        link_proof = OAuthLinkProof(account_id="acct-1", purpose="oauth-link", security_epoch=0)
+        tokens = ProviderTokenSet(access_token="acc-corrupt", refresh_token="ref-corrupt", scope="openid")
+
+        linked_unknown_key = await seeder.link(
+            "acct-1",
+            "oidc",
+            OAuthIdentity(issuer=_ISSUER, subject="sub-unknown-key"),
+            proof=link_proof,
+            tokens=tokens,
+        )
+        linked_tampered = await seeder.link(
+            "acct-1",
+            "oidc",
+            OAuthIdentity(issuer=_ISSUER, subject="sub-tampered"),
+            proof=link_proof,
+            tokens=tokens,
+        )
+        stored_unknown = await store.get_tokens("acct-1", "oidc", "sub-unknown-key")
+        assert stored_unknown is not None
+
+        unlink_proof = OAuthLinkProof(account_id="acct-1", purpose="oauth-unlink", security_epoch=0)
+        v2_service = OAuthAccountService(
+            store,
+            protector=protector_v2_only,
+            oauth_client=client,
+            event_sink=sink,
+            clock=lambda: _NOW,
+        )
+        outcome_unknown = await v2_service.unlink(
+            "acct-1",
+            "oidc",
+            "sub-unknown-key",
+            proof=unlink_proof,
+            require_remaining=True,
+        )
+        assert outcome_unknown.status is UnlinkStatus.UNLINKED
+        assert outcome_unknown.provider_account_id == linked_unknown_key.provider_account_id
+        assert outcome_unknown.revocation_failed is True
+        assert stub.revoke_calls == []
+
+        retries_unknown = await v2_service.list_revocation_retries(account_id="acct-1")
+        assert len(retries_unknown) == 1
+        assert retries_unknown[0].last_error == "token_decryption_failed"
+        assert retries_unknown[0].failed_token_types == frozenset({"access_token", "refresh_token"})
+        assert retries_unknown[0].protected == stored_unknown.protected
+
+        stored_tampered = await store.get_tokens("acct-1", "oidc", "sub-tampered")
+        assert stored_tampered is not None
+        tampered_ciphertext = (
+            bytes([stored_tampered.protected.ciphertext[0] ^ 0xFF]) + stored_tampered.protected.ciphertext[1:]
+        )
+        corrupted_protected = msgspec.structs.replace(stored_tampered.protected, ciphertext=tampered_ciphertext)
+        store._vault[linked_tampered.provider_account_id] = msgspec.structs.replace(
+            stored_tampered,
+            protected=corrupted_protected,
+        )
+
+        v1_service = OAuthAccountService(
+            store,
+            protector=protector_v1,
+            oauth_client=client,
+            event_sink=sink,
+            clock=lambda: _NOW,
+        )
+        outcome_tampered = await v1_service.unlink(
+            "acct-1",
+            "oidc",
+            "sub-tampered",
+            proof=unlink_proof,
+            require_remaining=True,
+        )
+        assert outcome_tampered.status is UnlinkStatus.UNLINKED
+        assert outcome_tampered.provider_account_id == linked_tampered.provider_account_id
+        assert outcome_tampered.revocation_failed is True
+        assert stub.revoke_calls == []
+
+        retries = {r.provider_account_id: r for r in await v1_service.list_revocation_retries(account_id="acct-1")}
+        assert retries[linked_tampered.provider_account_id].last_error == "token_decryption_failed"
+        assert retries[linked_tampered.provider_account_id].protected == corrupted_protected
+        unlink_events = [e for e in sink.events if e.operation == "oauth.account.unlink"]
+        assert len(unlink_events) == 2
+        assert all(e.outcome == "unlinked" and e.correlation["revocation_failed"] is True for e in unlink_events)
+
+    with pytest.raises(ValueError):
+        OAuthLinkProof(account_id="acct\x7f1", purpose="oauth-link", security_epoch=0)

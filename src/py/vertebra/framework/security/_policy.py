@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import Any, Final, Literal, final
+from typing import Any, Final, Literal, cast, final
 
 import msgspec
 
@@ -176,6 +176,10 @@ class PresentedCredential[T](msgspec.Struct, frozen=True, gc=False):
     slot: str = ""
     mechanism: str = ""
 
+    def __repr__(self) -> str:
+        """Return a redacted representation omitting the raw credential value."""
+        return f"PresentedCredential(value=<redacted>, slot={self.slot!r}, mechanism={self.mechanism!r})"
+
 
 class Authenticated[T](msgspec.Struct, frozen=True, gc=False):
     """Successful authentication outcome carrying a principal, evidence, and optional credential restrictions."""
@@ -311,19 +315,7 @@ def at_least(count: int, *requirements: str | MechanismRequirement) -> Mechanism
 
 def optional(policy: AuthenticationPolicy) -> OptionalPolicy:
     """Wrap a MechanismPolicy so authentication runs when credentials are present without failing if absent."""
-    if isinstance(policy, OptionalPolicy):
-        msg = "optional() cannot wrap another optional() policy"
-        raise ImproperConfigurationError(msg)
-    if isinstance(policy, PublicPolicy):
-        msg = "optional() cannot wrap public()"
-        raise ImproperConfigurationError(msg)
-    if isinstance(policy, ExcludePolicy):
-        msg = "optional() cannot wrap exclude()"
-        raise ImproperConfigurationError(msg)
-    if not isinstance(policy, MechanismPolicy):
-        msg = f"optional() requires a MechanismPolicy, got {type(policy).__name__}"
-        raise ImproperConfigurationError(msg)
-    return OptionalPolicy(policy=policy)
+    return OptionalPolicy(policy=cast("MechanismPolicy", policy))
 
 
 def _coerce_requirements(

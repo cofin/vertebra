@@ -21,11 +21,6 @@ __all__ = (
 )
 
 
-def _empty_correlation() -> FrozenDict[str, Any]:
-    """Return an empty immutable correlation mapping."""
-    return _EMPTY_CORRELATION
-
-
 class SecurityEvent(msgspec.Struct, frozen=True, kw_only=True):
     """Secret-free observational or durable audit record for a security decision or mutation."""
 
@@ -38,7 +33,7 @@ class SecurityEvent(msgspec.Struct, frozen=True, kw_only=True):
     mechanism: str | None = None
     session_id: str | None = None
     family_id: str | None = None
-    correlation: FrozenDict[str, Any] = msgspec.field(default_factory=_empty_correlation)
+    correlation: FrozenDict[str, Any] = msgspec.field(default_factory=lambda: _empty_correlation())
 
     def __post_init__(self) -> None:
         """Validate identifiers, normalize ``occurred_at`` to UTC, and freeze ``correlation``."""
@@ -141,3 +136,8 @@ async def emit_security_event(sink: SecurityEventSink | None, event: SecurityEve
 
 _EMPTY_CORRELATION: FrozenDict[str, Any] = FrozenDict()
 _logger = logging.getLogger(__name__)
+
+
+def _empty_correlation() -> FrozenDict[str, Any]:
+    """Return an empty immutable correlation mapping."""
+    return _EMPTY_CORRELATION

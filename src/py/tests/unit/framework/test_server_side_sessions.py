@@ -276,6 +276,24 @@ def test_server_side_session_config_validation() -> None:
     mw = list_excludes.middleware()
     assert isinstance(mw, ServerSideSessionMiddleware)
     assert isinstance(mw, MiddlewareProtocol)
+    assert not hasattr(mw, "_key")
+
+
+def test_server_side_session_config_repr_redacts_secrets() -> None:
+    """ServerSideSessionConfig.__repr__ redacts secret and fallback_secrets values."""
+    primary_secret = "primary-signing-secret-do-not-leak"
+    fallback_one = "fallback-secret-alpha-do-not-leak"
+    fallback_two = b"fallback-secret-beta-do-not-leak"
+    cfg = ServerSideSessionConfig(
+        secret=primary_secret,
+        fallback_secrets=(fallback_one, fallback_two),
+    )
+    rendered = repr(cfg)
+    assert "secret=<redacted>" in rendered
+    assert "fallback_secrets=<2 redacted>" in rendered
+    assert primary_secret not in rendered
+    assert fallback_one not in rendered
+    assert fallback_two.decode("ascii") not in rendered
 
 
 @pytest.mark.parametrize(

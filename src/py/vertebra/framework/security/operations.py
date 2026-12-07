@@ -57,15 +57,6 @@ __all__ = (
     "UnlimitedRateLimiter",
 )
 
-_MINIMUM_PEPPER_BYTES = 32
-_MAXIMUM_WINDOW = timedelta(days=1)
-_MAXIMUM_LIMIT = 1_000_000
-_MAXIMUM_COST = 1_000
-_MAXIMUM_KEY_TEXT = 512
-_OUTCOME_RATE_LIMITED = "rate_limited"
-_SUBJECT_DIGEST_LABEL = b"vertebra:rate-limit:subject\x00"
-_logger = logging.getLogger(__name__)
-
 LOGIN = "local.login"
 LOGIN_MFA = "local.login.mfa"
 REGISTRATION = "local.registration"
@@ -119,10 +110,12 @@ class RateLimitPolicy(msgspec.Struct, frozen=True, gc=False):
 
     def __post_init__(self) -> None:
         """Require a bounded positive integer limit and whole-second window up to one day."""
-        if type(self.limit) is not int or not 1 <= self.limit <= _MAXIMUM_LIMIT:
-            msg = f"RateLimitPolicy.limit must be an integer between 1 and {_MAXIMUM_LIMIT}"
+        max_limit = 1_000_000
+        max_window = timedelta(days=1)
+        if type(self.limit) is not int or not 1 <= self.limit <= max_limit:
+            msg = f"RateLimitPolicy.limit must be an integer between 1 and {max_limit}"
             raise ImproperConfigurationError(msg)
-        if self.window <= timedelta(0) or self.window > _MAXIMUM_WINDOW or self.window.microseconds != 0:
+        if self.window <= timedelta(0) or self.window > max_window or self.window.microseconds != 0:
             msg = "RateLimitPolicy.window must be positive whole seconds of at most one day"
             raise ImproperConfigurationError(msg)
 
@@ -162,12 +155,15 @@ class RateLimitAttempt(msgspec.Struct, frozen=True, gc=False):
 
     def __post_init__(self) -> None:
         """Validate operation name, bounded non-empty bucket keys, and positive cost."""
-        if not self.operation.strip():
-            msg = "RateLimitAttempt.operation must be non-empty text"
+        if not _is_strict_text(self.operation):
+            msg = "RateLimitAttempt.operation must be non-empty text without control characters"
             raise ValueError(msg)
         for key_value in (self.client_key, self.subject_digest):
-            if key_value is not None and (not key_value.strip() or len(key_value) > _MAXIMUM_KEY_TEXT):
-                msg = f"RateLimitAttempt bucket keys must be non-empty strings of at most {_MAXIMUM_KEY_TEXT} chars"
+            if key_value is not None and (not _is_strict_text(key_value) or len(key_value) > _MAXIMUM_KEY_TEXT):
+                msg = (
+                    f"RateLimitAttempt bucket keys must be non-empty strings of at most "
+                    f"{_MAXIMUM_KEY_TEXT} chars without control characters"
+                )
                 raise ValueError(msg)
         if type(self.cost) is not int or not 1 <= self.cost <= _MAXIMUM_COST:
             msg = f"RateLimitAttempt.cost must be an integer between 1 and {_MAXIMUM_COST}"
@@ -248,13 +244,13 @@ class FixedWindowOperationRateLimiter:
         Raises:
             ImproperConfigurationError: When configuration arguments fail validation.
         """
-        if not key_prefix.strip():
-            msg = "FixedWindowOperationRateLimiter.key_prefix must be non-empty"
+        if not _is_strict_text(key_prefix):
+            msg = "FixedWindowOperationRateLimiter.key_prefix must be non-empty without control characters"
             raise ImproperConfigurationError(msg)
         validated_policies: dict[str, RateLimitPolicy] = {}
         for name, policy in policies.items():
-            if not name.strip():
-                msg = "Rate limit policy operation names must be non-empty"
+            if not _is_strict_text(name):
+                msg = "Rate limit policy operation names must be non-empty without control characters"
                 raise ImproperConfigurationError(msg)
             validated_policies[name] = policy
         self._store: KeyValueStoreProtocol = store if store is not None else MemoryStore()
@@ -377,8 +373,8 @@ class OperationRateLimitGuard:
         Raises:
             ValueError: When ``identifier`` is blank.
         """
-        if not identifier.strip():
-            msg = "Rate limit identifier must be non-empty text"
+        if not _is_strict_text(identifier):
+            msg = "Rate limit identifier must be non-empty text without control characters"
             raise ValueError(msg)
         payload = _SUBJECT_DIGEST_LABEL + identifier.encode("utf-8")
         return hmac.digest(self._pepper, payload, hashlib.sha256).hex()
@@ -435,6 +431,19 @@ class OperationRateLimitGuard:
             _logger.exception("Failed to build rate-limit denial event for operation %r", operation)
             return
         await emit_security_event(self._events, event)
+
+
+_MINIMUM_PEPPER_BYTES = 32
+_MAXIMUM_COST = 1_000
+_MAXIMUM_KEY_TEXT = 512
+_OUTCOME_RATE_LIMITED = "rate_limited"
+_SUBJECT_DIGEST_LABEL = b"vertebra:rate-limit:subject\x00"
+_logger = logging.getLogger(__name__)
+
+
+def _is_strict_text(value: str) -> bool:
+    """Return True when ``value`` is non-empty trimmed text without ASCII control characters."""
+    return bool(value) and value == value.strip() and all(ord(ch) >= 32 and ord(ch) != 127 for ch in value)
 
 
 def _utc_now() -> datetime:

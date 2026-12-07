@@ -13,12 +13,6 @@ if TYPE_CHECKING:
 
 __all__ = ("CsrfMiddleware",)
 
-_SAMESITE_WIRE: Final[dict[str, str]] = {
-    "lax": "Lax",
-    "strict": "Strict",
-    "none": "None",
-}
-
 
 class CsrfMiddleware:
     """Issues and validates signed double-submit CSRF tokens on unsafe HTTP methods.
@@ -111,3 +105,10 @@ class CsrfMiddleware:
     def _sign(self, nonce: str, *, binding: str | None = None) -> str:
         message = nonce if binding is None else f"{nonce}\x00{binding}"
         return hmac.digest(self._key, message.encode("utf-8", "surrogatepass"), "sha256").hex()
+
+
+_SAMESITE_WIRE: Final[dict[str, str]] = {
+    "lax": "Lax",
+    "strict": "Strict",
+    "none": "None",
+}

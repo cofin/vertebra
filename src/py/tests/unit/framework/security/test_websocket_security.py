@@ -796,3 +796,117 @@ async def test_livestate_ticket_mount_native_origin_and_security_epoch_close_cod
     denied_topic_scope = {**no_ext_scope, "path": "/forbidden"}
     await mount(denied_topic_scope, receive_connect, send_capture)
     assert sent_events == [{"type": "websocket.close", "code": 4403}]
+
+
+@pytest.mark.anyio
+async def test_livestate_ticket_post_and_socket_fail_closed_on_missing_stale_or_outage_epoch() -> None:
+    """POST /ticket and WebSocket admission fail closed when current_security_epoch is configured."""
+    current_epoch = 2
+    epoch_error = False
+    session_epoch: int | None = None
+    room = LiveStateRoom("team:notes", _SampleState())
+    ticket_store = MemoryRealtimeTicketStore()
+
+    async def authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
+        if headers.get("authorization") != "Bearer verified":
+            return None
+        return RealtimeSession(
+            Principal(subject="alice", tenant_id="team"),
+            time.time() + 60,
+            security_epoch=session_epoch,
+        )
+
+    async def resolve(context: SecurityContext, topic: str) -> LiveStateRoom | None:
+        if context.principal and topic == "notes":
+            return room
+        return None
+
+    async def lookup_epoch(_subject: str) -> int:
+        if epoch_error:
+            msg = "epoch store unavailable"
+            raise RuntimeError(msg)
+        return current_epoch
+
+    mount = LiveStateTicketMount(
+        audience="app",
+        origins=WebViewOriginPolicy(allowed_native_origins=("myapp://app",)),
+        store=ticket_store,
+        authenticate=authenticate,
+        socket_authenticate=authenticate,
+        resolve_room=resolve,
+        current_security_epoch=lookup_epoch,
+        close_codes=WebSocketCloseCodes(),
+    )
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=mount, root_path="/live"),
+        base_url="https://api.test",
+    ) as http:
+        missing_epoch_resp = await http.post(
+            "/ticket",
+            headers={"Origin": "myapp://app", "Authorization": "Bearer verified"},
+            json={"topic": "notes"},
+        )
+        assert missing_epoch_resp.status_code == 401
+        assert missing_epoch_resp.headers.get("www-authenticate") == "Bearer"
+        assert len(ticket_store._tickets._entries) == 0
+
+        session_epoch = 1
+        stale_epoch_resp = await http.post(
+            "/ticket",
+            headers={"Origin": "myapp://app", "Authorization": "Bearer verified"},
+            json={"topic": "notes"},
+        )
+        assert stale_epoch_resp.status_code == 401
+        assert stale_epoch_resp.headers.get("www-authenticate") == "Bearer"
+        assert len(ticket_store._tickets._entries) == 0
+
+        session_epoch = 2
+        epoch_error = True
+        outage_resp = await http.post(
+            "/ticket",
+            headers={"Origin": "myapp://app", "Authorization": "Bearer verified"},
+            json={"topic": "notes"},
+        )
+        assert outage_resp.status_code == 503
+        assert len(ticket_store._tickets._entries) == 0
+
+        epoch_error = False
+        valid_resp = await http.post(
+            "/ticket",
+            headers={"Origin": "myapp://app", "Authorization": "Bearer verified"},
+            json={"topic": "notes"},
+        )
+        assert valid_resp.status_code == 200
+        assert "ticket" in valid_resp.json()
+        assert len(ticket_store._tickets._entries) == 1
+
+    session_epoch = None
+    sent_events: list[MutableMapping[str, Any]] = []
+
+    async def receive_connect() -> MutableMapping[str, Any]:
+        return {"type": "websocket.connect"}
+
+    async def send_capture(message: MutableMapping[str, Any]) -> None:
+        sent_events.append(message)
+
+    ws_scope: dict[str, Any] = {
+        "type": "websocket",
+        "scheme": "wss",
+        "path": "/notes",
+        "root_path": "/live",
+        "client": ("127.0.0.1", 9000),
+        "headers": [(b"origin", b"myapp://app"), (b"authorization", b"Bearer verified")],
+        "subprotocols": [LIVE_STATE_PROTOCOL],
+    }
+    await mount(ws_scope, receive_connect, send_capture)
+    assert sent_events == [{"type": "websocket.close", "code": 4401}]
+
+    open_result = await mount.open_socket(
+        topic="notes",
+        origin="myapp://app",
+        client_ip="127.0.0.1",
+        headers={"origin": "myapp://app", "authorization": "Bearer verified"},
+        session=None,
+    )
+    assert open_result == 401

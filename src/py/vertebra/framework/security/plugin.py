@@ -60,10 +60,11 @@ from vertebra.framework.security._surface import (
 )
 from vertebra.framework.security.csrf import CsrfMiddleware
 from vertebra.framework.security.headers import (
+    CSP_NONCE_MANAGED_STATE_KEY,
     SECURITY_HEADERS_OPT_KEY,
     SecurityHeadersConfig,
-    _build_security_headers_hook,
     _get_or_create_csp_nonce,
+    build_security_headers_hook,
 )
 from vertebra.framework.security.jwt import JWKSVerifier, JWTAuthGuard
 from vertebra.framework.security.rate_limit import RateLimitGuard, RateLimitStore
@@ -77,6 +78,7 @@ from vertebra.utils.type_guards import is_coroutine_callable
 if TYPE_CHECKING:
     import click
 
+    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
     from vertebra.framework._router import Route
     from vertebra.framework.di import DependencyKey
@@ -96,6 +98,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
     """
 
     __slots__ = (
+        "_authorization_resolver_takes_request",
         "_before_send_hook",
         "_client_hops",
         "_config",
@@ -111,6 +114,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         "_iap_source",
         "_iap_sources",
         "_identity_request_type",
+        "_identity_resolver_takes_request",
         "_jwks_audience",
         "_jwks_issuer",
         "_jwks_verifier",
@@ -126,6 +130,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         "_resolved_session_cookie",
         "_routes_by_handler_id",
         "_security_context_provider",
+        "_security_context_provider_takes_request",
         "_state_key",
     )
 
@@ -280,6 +285,10 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         self._resolved_session_cookie: str | None = self._config.session_cookie
         self._resolved_binding_cookie: str | None = self._config.binding_cookie
 
+        self._identity_resolver_takes_request: bool = _resolver_takes_request(self._config.identity_resolver)
+        self._authorization_resolver_takes_request: bool = _resolver_takes_request(self._config.authorization_resolver)
+        self._security_context_provider_takes_request: bool = _provider_takes_request(self._security_context_provider)
+
         self._has_async_auth: bool = (
             self._jwks_verifier is not None
             or self._config.revocation_store is not None
@@ -287,6 +296,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             or any(_is_async_callable(mech.authenticate) for mech in self._config.mechanisms)
             or _is_async_callable(self._config.identity_resolver)
             or _is_async_callable(self._config.authorization_resolver)
+            or _is_async_callable(self._security_context_provider)
         )
 
     @property
@@ -335,6 +345,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             eff_cookie = getattr(session_cfg, "effective_cookie_name", None)
             if isinstance(eff_cookie, str) and eff_cookie:
                 self._resolved_session_cookie = eff_cookie
+        if self._resolve_session_cookie_on_ready not in app_config.on_app_ready:
+            app_config.on_app_ready.append(self._resolve_session_cookie_on_ready)
 
         app_config.state[self._state_key] = self._config
         app_config.state["security_plugin"] = self
@@ -390,8 +402,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             or self._iap_source is not None
             or bool(self._config.mechanisms)
         )
-        if has_auth_source or self._config.require_default:
-            app_config.guards.append(self._make_auth_policy_guard())
+        app_config.guards.append(self._make_auth_policy_guard())
 
         if self._csrf_middleware is not None:
             app_config.state["csrf_middleware"] = self._csrf_middleware
@@ -428,7 +439,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             app_config.guards.append(guard)
 
         if self._security_context_provider is not None:
-            ctx_fn = self._security_context_provider
+            ctx_fn = (
+                self._make_async_custom_context_provider()
+                if _is_async_callable(self._security_context_provider)
+                else self._make_sync_custom_context_provider()
+            )
         elif has_auth_source and self._has_async_auth:
             ctx_fn = self._make_async_context_provider()
         elif has_auth_source:
@@ -473,6 +488,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             if self._csp_nonce_provider is None:
                 self._csp_nonce_provider = Provider(_get_or_create_csp_nonce, key="csp_nonce", scope="request")
             app_config.dependencies["csp_nonce"] = self._csp_nonce_provider
+            app_config.state["csp_nonce_managed"] = True
+            app_config.guards.append(self._make_csp_nonce_guard())
 
         needs_before_send = headers_cfg is not None or self._csrf_middleware is not None or self._has_session_capable
         if needs_before_send:
@@ -571,6 +588,15 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         security_cli = ensure_module("vertebra.cli.security")
         security_cli.register_security_cli(cli)
 
+    def _resolve_session_cookie_on_ready(self, app: Vertebra) -> None:
+        """Resolve the active session cookie name after all plugins finish ``on_app_init``."""
+        if self._config.session_cookie is not None:
+            return
+        session_cfg = app.state.get("session_config")
+        eff_cookie = getattr(session_cfg, "effective_cookie_name", None)
+        if isinstance(eff_cookie, str) and eff_cookie:
+            self._resolved_session_cookie = eff_cookie
+
     async def _close_jwks(self) -> None:
         """Close plugin-owned JWKS HTTP clients during application shutdown."""
         if self._jwks_verifier is not None:
@@ -639,7 +665,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             return False, False
 
         if isinstance(policy, ExcludePolicy):
-            return (True, False) if csrf_override is True else (False, False)
+            return (True, False) if csrf_override is not False else (False, False)
 
         if isinstance(policy, PublicPolicy):
             if policy.issue_csrf_cookie and csrf_override is not False:
@@ -676,7 +702,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
 
     def _make_before_send_hook(self) -> Callable[[Response, Request], None]:
         headers_hook = (
-            _build_security_headers_hook(self._config.headers, self._route_for_request)
+            build_security_headers_hook(self._config.headers, self._route_for_request)
             if self._config.headers is not None
             else None
         )
@@ -721,6 +747,10 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                 client_key = key_extractor(request)
             elif key_header is not None:
                 client_key = forwarded_hop(request.headers.get_all(key_header), trusted_hops)
+                if client_key is None and request.client is not None and request.client[0]:
+                    client_key = request.client[0]
+            elif request.client is not None and request.client[0]:
+                client_key = request.client[0]
             if not allow(client_key or ""):
                 raise TooManyRequestsException(
                     "Rate limit exceeded",
@@ -778,6 +808,28 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         cast("Any", enforce_rate_limit_async).__vertebra_internal_security_guard__ = True
         return enforce_rate_limit_async
 
+    def _make_csp_nonce_guard(self) -> Callable[..., bool]:
+        """Build a lightweight internal guard populating ``request.state['csp_nonce']`` before handler execution."""
+        route_lookup = self._route_for_request
+
+        def populate_csp_nonce(request: Request | None = None) -> bool:
+            if request is None:
+                return True
+            route = route_lookup(request)
+            override = route.opt.get(SECURITY_HEADERS_OPT_KEY) if route is not None else None
+            if override is False:
+                return True
+            if isinstance(override, SecurityHeadersConfig) and (
+                override.csp is None or not override.csp.nonce_directives
+            ):
+                return True
+            _get_or_create_csp_nonce(request)
+            request.state[CSP_NONCE_MANAGED_STATE_KEY] = True
+            return True
+
+        cast("Any", populate_csp_nonce).__vertebra_internal_security_guard__ = True
+        return populate_csp_nonce
+
     def _make_auth_policy_guard(self) -> Callable[..., Any]:
         """Build a sync or async route guard enforcing compiled authentication policies before CSRF and user guards."""
         plan_lookup = self._plan_for_request
@@ -791,8 +843,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                 if plan is not None and (plan.is_excluded or plan.is_public):
                     return True
                 if self._security_context_provider is not None:
-                    return True
-                ctx = await self._resolve_context_async(request)
+                    ctx = await self._resolve_custom_context_async(request)
+                else:
+                    ctx = await self._resolve_context_async(request)
                 if plan is not None and not plan.is_optional and not ctx.is_authenticated:
                     raise NotAuthorizedException("Authentication required", headers=self._challenge_headers())
                 return True
@@ -807,8 +860,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             if plan is not None and (plan.is_excluded or plan.is_public):
                 return True
             if self._security_context_provider is not None:
-                return True
-            ctx = self._resolve_context_sync(request)
+                ctx = self._resolve_custom_context_sync(request)
+            else:
+                ctx = self._resolve_context_sync(request)
             if plan is not None and not plan.is_optional and not ctx.is_authenticated:
                 raise NotAuthorizedException("Authentication required", headers=self._challenge_headers())
             return True
@@ -866,14 +920,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             return False
 
         present_cookies = _parse_cookie_names(cookie_lines)
-        if present_cookies:
-            security_cookies = self._security_cookie_names()
-            if not security_cookies.isdisjoint(present_cookies):
-                return False
-            if self._resolved_session_cookie is not None:
-                chunk_prefix = f"{self._resolved_session_cookie}-"
-                if any(name.startswith(chunk_prefix) for name in present_cookies):
-                    return False
+        if self._request_has_any_security_cookie(present_cookies):
+            return False
 
         presented = request.state.get(_PRESENTED_MECHANISMS_STATE_KEY)
         if not isinstance(presented, frozenset) or not presented:
@@ -888,6 +936,27 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                 return False
         return True
 
+    def _request_has_any_security_cookie(self, present_cookies: frozenset[str]) -> bool:
+        if not present_cookies:
+            return False
+        security_cookies = self._security_cookie_names()
+        if not security_cookies.isdisjoint(present_cookies):
+            return True
+        session_prefixes: set[str] = set()
+        if self._resolved_session_cookie is not None:
+            session_prefixes.add(f"{self._resolved_session_cookie}-")
+        for mech in self._mechanisms:
+            if not mech.session_capable:
+                continue
+            for candidate in (mech, getattr(mech.authenticate, "__self__", None)):
+                if candidate is None:
+                    continue
+                for attr in ("session_cookie_name", "session_cookie"):
+                    cookie_val = getattr(candidate, attr, None)
+                    if isinstance(cookie_val, str) and cookie_val:
+                        session_prefixes.add(f"{cookie_val}-")
+        return any(name.startswith(prefix) for prefix in session_prefixes for name in present_cookies)
+
     def _security_cookie_names(self) -> frozenset[str]:
         names: set[str] = set()
         if self._csrf_middleware is not None:
@@ -901,7 +970,74 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                 scheme_name = mech.security_scheme.get("name")
                 if isinstance(scheme_name, str) and scheme_name:
                     names.add(scheme_name)
+            for candidate in (mech, getattr(mech.authenticate, "__self__", None)):
+                if candidate is None:
+                    continue
+                for attr in ("session_cookie_name", "session_cookie", "binding_cookie_name", "binding_cookie"):
+                    cookie_val = getattr(candidate, attr, None)
+                    if isinstance(cookie_val, str) and cookie_val:
+                        names.add(cookie_val)
+                binding_cfg = getattr(candidate, "binding", None)
+                binding_name = getattr(binding_cfg, "cookie_name", None)
+                if isinstance(binding_name, str) and binding_name:
+                    names.add(binding_name)
+                cfg = getattr(candidate, "config", None)
+                cfg_cookie = getattr(cfg, "cookie_name", None)
+                if isinstance(cfg_cookie, str) and cfg_cookie:
+                    names.add(cfg_cookie)
         return frozenset(names)
+
+    def _make_sync_custom_context_provider(self) -> Callable[..., SecurityContext]:
+        """Build a synchronous request SecurityContext provider backed by ``security_context_provider``."""
+
+        def resolve_custom_security_context(request: Request | None = None) -> SecurityContext:
+            if request is None:
+                return self._invoke_custom_context_provider_sync(None)
+            return self._resolve_custom_context_sync(request)
+
+        return resolve_custom_security_context
+
+    def _make_async_custom_context_provider(self) -> Callable[..., Any]:
+        """Build an asynchronous request SecurityContext provider backed by ``security_context_provider``."""
+
+        async def resolve_custom_security_context_async(request: Request | None = None) -> SecurityContext:
+            if request is None:
+                return await self._invoke_custom_context_provider_async(None)
+            return await self._resolve_custom_context_async(request)
+
+        return resolve_custom_security_context_async
+
+    def _invoke_custom_context_provider_sync(self, request: Request | None) -> SecurityContext:
+        provider = self._security_context_provider
+        if provider is None:
+            return SecurityContext(principal=None)
+        raw = provider(request) if self._security_context_provider_takes_request else provider()
+        return raw if isinstance(raw, SecurityContext) else SecurityContext(principal=None)
+
+    async def _invoke_custom_context_provider_async(self, request: Request | None) -> SecurityContext:
+        provider = self._security_context_provider
+        if provider is None:
+            return SecurityContext(principal=None)
+        raw = provider(request) if self._security_context_provider_takes_request else provider()
+        if inspect.isawaitable(raw):
+            raw = await raw
+        return raw if isinstance(raw, SecurityContext) else SecurityContext(principal=None)
+
+    def _resolve_custom_context_sync(self, request: Request) -> SecurityContext:
+        cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+        if isinstance(cached, SecurityContext):
+            return cached
+        ctx = self._invoke_custom_context_provider_sync(request)
+        request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
+        return ctx
+
+    async def _resolve_custom_context_async(self, request: Request) -> SecurityContext:
+        cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+        if isinstance(cached, SecurityContext):
+            return cached
+        ctx = await self._invoke_custom_context_provider_async(request)
+        request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
+        return ctx
 
     def _make_sync_context_provider(self) -> Callable[..., SecurityContext]:
         """Build a synchronous request SecurityContext provider backed by JWTAuthGuard, IAP, or sync mechanisms."""
@@ -1325,7 +1461,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         resolver = self._config.identity_resolver
         if resolver is None or principal is None or not principal.is_authenticated:
             return principal
-        resolved = _invoke_resolver(resolver, principal, request)
+        resolved = resolver(principal, request) if self._identity_resolver_takes_request else resolver(principal)
         return _coerce_resolved_identity(principal, resolved)
 
     async def _apply_identity_resolver_async(
@@ -1336,7 +1472,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         resolver = self._config.identity_resolver
         if resolver is None or principal is None or not principal.is_authenticated:
             return principal
-        resolved = _invoke_resolver(resolver, principal, request)
+        resolved = resolver(principal, request) if self._identity_resolver_takes_request else resolver(principal)
         if inspect.isawaitable(resolved):
             resolved = await resolved
         return _coerce_resolved_identity(principal, resolved)
@@ -1349,7 +1485,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         resolver = self._config.authorization_resolver
         if resolver is None or principal is None or not principal.is_authenticated:
             return None
-        resolved = _invoke_resolver(resolver, principal, request)
+        resolved = resolver(principal, request) if self._authorization_resolver_takes_request else resolver(principal)
         return _coerce_authorization_snapshot(resolved)
 
     async def _apply_authorization_resolver_async(
@@ -1360,7 +1496,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         resolver = self._config.authorization_resolver
         if resolver is None or principal is None or not principal.is_authenticated:
             return None
-        resolved = _invoke_resolver(resolver, principal, request)
+        resolved = resolver(principal, request) if self._authorization_resolver_takes_request else resolver(principal)
         if inspect.isawaitable(resolved):
             resolved = await resolved
         return _coerce_authorization_snapshot(resolved)
@@ -1507,9 +1643,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
             return None
         try:
             authenticated = guard.verify_header(auth_header, issuer=self._hmac_issuer, audience=self._hmac_audience)
-        except ValueError as exc:
+        except (ValueError, NotAuthorizedException) as exc:
             if excluded:
                 return None
+            if isinstance(exc, NotAuthorizedException):
+                raise
             raise NotAuthorizedException(
                 "Invalid authentication credentials",
                 headers={"WWW-Authenticate": "Bearer"},
@@ -1631,18 +1769,32 @@ def _normalize_mechanism_result(
     return InvalidCredentials(detail=f"Mechanism {mech_name!r} returned an unexpected result")
 
 
-def _invoke_resolver(resolver: Callable[..., Any], principal: Principal[Any], request: Request) -> Any:
+def _resolver_takes_request(resolver: Callable[..., Any] | None) -> bool:
+    if resolver is None:
+        return False
     try:
         params = list(inspect.signature(resolver).parameters.values())
     except (TypeError, ValueError):
-        return resolver(principal, request)
+        return True
     positional = [
         p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
     has_varargs = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
-    if has_varargs or len(positional) >= 2:
-        return resolver(principal, request)
-    return resolver(principal)
+    return has_varargs or len(positional) >= 2
+
+
+def _provider_takes_request(provider: Callable[..., Any] | None) -> bool:
+    if provider is None:
+        return False
+    try:
+        params = list(inspect.signature(provider).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    positional = [
+        p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
+    return has_varargs or len(positional) >= 1
 
 
 def _coerce_resolved_identity(principal: Principal[Any], resolved: Any) -> Principal[Any]:

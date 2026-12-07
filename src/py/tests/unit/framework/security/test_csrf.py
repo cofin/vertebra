@@ -8,14 +8,17 @@ import pytest
 
 from tests.unit.framework.security._security_doubles import _CSRF_SECRET, _status_route
 from vertebra._vertebra import Request
-from vertebra.framework._app import Vertebra
+from vertebra.framework._app import Vertebra, _make_handler_id
 from vertebra.framework.security import (
     CsrfConfig,
     CsrfMiddleware,
+    JWTAuthGuard,
     PermissionDeniedError,
     SecurityConfig,
     SecurityPlugin,
+    exclude,
 )
+from vertebra.server._handler_spec import compile_handler_spec
 
 _CSRF_EXCLUDES = ("/webhook", "/hooks/*")
 
@@ -164,3 +167,55 @@ def test_csrf_middleware_case_insensitive_header_and_binding() -> None:
     assert not csrf.verify_request(
         "POST", {"X-CSRF-TOKEN": unbound_token}, {"vtb_csrf": unbound_token}, binding="session-42"
     )
+
+
+def test_exclude_auth_policy_preserves_csrf_enforcement_on_state_changing_routes() -> None:
+    """exclude() bypasses authentication while leaving CSRF enforcement active unless explicitly opted out."""
+    plugin = SecurityPlugin(
+        SecurityConfig(
+            require_default=True,
+            csrf=CsrfConfig(secret=_CSRF_SECRET, secure=False, allow_insecure=True),
+        ),
+        jwt_auth=JWTAuthGuard("jwt-secret-key-for-csrf-exclude-test"),
+    )
+    app = Vertebra(plugins=[plugin])
+
+    @app.post("/auth-excluded", auth=exclude())
+    def auth_excluded() -> dict[str, bool]:
+        return {"ok": True}
+
+    @app.post("/auth-and-csrf-excluded", auth=exclude(), opt={"csrf_required": False})
+    def both_excluded() -> dict[str, bool]:
+        return {"ok": True}
+
+    assert plugin.csrf_middleware is not None
+    spec_csrf = compile_handler_spec(app._handlers[_make_handler_id("POST", "/auth-excluded")])
+    with pytest.raises(PermissionDeniedError):
+        spec_csrf.invoker(
+            Request.from_parts(
+                "POST",
+                "/auth-excluded",
+                b"{}",
+                handler_id=_make_handler_id("POST", "/auth-excluded"),
+            )
+        )
+
+    token = plugin.csrf_middleware.generate_token()
+    ok_req = Request.from_parts(
+        "POST",
+        "/auth-excluded",
+        b"{}",
+        handler_id=_make_handler_id("POST", "/auth-excluded"),
+        headers=[("x-csrf-token", token), ("cookie", f"vtb_csrf={token}")],
+    )
+    assert spec_csrf.invoker(ok_req) == {"ok": True}
+
+    spec_no_csrf = compile_handler_spec(app._handlers[_make_handler_id("POST", "/auth-and-csrf-excluded")])
+    assert spec_no_csrf.invoker(
+        Request.from_parts(
+            "POST",
+            "/auth-and-csrf-excluded",
+            b"{}",
+            handler_id=_make_handler_id("POST", "/auth-and-csrf-excluded"),
+        )
+    ) == {"ok": True}

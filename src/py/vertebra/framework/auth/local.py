@@ -1126,6 +1126,7 @@ _SCRYPT_MIN_MAXMEM = 32 * 1024 * 1024
 _MIN_TOKEN_LIFETIME_SECONDS = 30
 _MAX_TOKEN_LIFETIME_SECONDS = 3600
 _ASCII_CONTROL_LIMIT = 32
+_ASCII_DELETE = 127
 _logger = logging.getLogger(__name__)
 
 
@@ -1157,7 +1158,7 @@ def _is_strict_claim_text(value: object) -> bool:
         type(value) is str
         and bool(value)
         and value == value.strip()
-        and all(not ch.isspace() and ord(ch) >= _ASCII_CONTROL_LIMIT for ch in value)
+        and all(not ch.isspace() and ord(ch) >= _ASCII_CONTROL_LIMIT and ord(ch) != _ASCII_DELETE for ch in value)
     )
 
 

@@ -805,11 +805,18 @@ class PurposeTokenCodec:
             purpose_prefix, sep, lookup_segment = left.partition("_")
             decoded_lookup = _decode_b64url(lookup_segment, expected_bytes=_LOOKUP_BYTES)
             decoded_secret = _decode_b64url(secret_segment, expected_bytes=_SECRET_BYTES)
+            try:
+                prefix_matches = hmac.compare_digest(
+                    purpose_prefix.encode("utf-8"),
+                    expected_purpose.value.encode("utf-8"),
+                )
+            except UnicodeEncodeError:
+                prefix_matches = False
             valid = (
                 dot == "."
                 and "." not in secret_segment
                 and sep == "_"
-                and hmac.compare_digest(purpose_prefix, expected_purpose.value)
+                and prefix_matches
                 and left.startswith(expected_prefix)
                 and decoded_lookup is not None
                 and decoded_secret is not None
@@ -998,7 +1005,7 @@ class MemoryPurposeTokenStore:
 
     def __init__(self, *, accounts: MemoryAccountStore | None = None) -> None:
         """Initialize an empty purpose-token store optionally linked to a ``MemoryAccountStore``."""
-        self._lock = threading.Lock()
+        self._lock: threading.RLock = accounts._lock if accounts is not None else threading.RLock()
         self._tokens: dict[str, _StoredPurposeToken] = {}
         self._outbox: list[NotificationCommand] = []
         self._events: list[SecurityEvent] = []
@@ -1110,12 +1117,12 @@ class MemoryPurposeTokenStore:
             record.consumed = True
             account_id = record.account_id
             self._events.append(event)
-        security_epoch = 0
-        if self._accounts is not None:
-            marked = self._accounts.mark_verified_sync(account_id)
-            if marked is None:
-                return VerificationOutcome(VerificationStatus.INVALID)
-            security_epoch = marked.security_epoch
+            security_epoch = 0
+            if self._accounts is not None:
+                marked = self._accounts.mark_verified_sync(account_id)
+                if marked is None:
+                    return VerificationOutcome(VerificationStatus.INVALID)
+                security_epoch = marked.security_epoch
         return VerificationOutcome(
             VerificationStatus.CONSUMED,
             account_id=account_id,
@@ -1220,7 +1227,7 @@ class MemoryAccountStore:
 
     def __init__(self, *, token_store: MemoryPurposeTokenStore | None = None) -> None:
         """Initialize an empty in-memory account, credential, method, epoch, and purpose-token store."""
-        self._lock = threading.Lock()
+        self._lock: threading.RLock = token_store._lock if token_store is not None else threading.RLock()
         self._accounts_by_id: dict[str, LocalAccountState[Any]] = {}
         self._id_by_identifier: dict[str, str] = {}
         self._passwords: dict[str, str] = {}
@@ -1490,7 +1497,13 @@ class MemoryAccountStore:
         """Replace ``password_hash`` only if ``expected_hash`` still matches the stored value."""
         with self._lock:
             current = self._passwords.get(account_id)
-            if current is None or not hmac.compare_digest(current, expected_hash):
+            if current is None:
+                return False
+            try:
+                matches = hmac.compare_digest(current.encode("utf-8"), expected_hash.encode("utf-8"))
+            except UnicodeEncodeError:
+                return False
+            if not matches:
                 return False
             self._passwords[account_id] = password_hash
             self._events.append(event)
@@ -2188,7 +2201,11 @@ class PasswordChangeService:
         proof: PasswordReauthenticationProof,
         now: datetime,
     ) -> bool:
-        if not hmac.compare_digest(proof.account_id, account_id):
+        try:
+            same_account = hmac.compare_digest(proof.account_id.encode("utf-8"), account_id.encode("utf-8"))
+        except UnicodeEncodeError:
+            return False
+        if not same_account:
             return False
         if proof.authenticated_at > now or now >= proof.expires_at:
             return False
@@ -2255,6 +2272,8 @@ class PasswordChangeService:
 
 
 _ASCII_CONTROL_LIMIT = 32
+_ASCII_DELETE = 127
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 _DIGEST_BYTES = 32
 _LOOKUP_BYTES = 12
 _SECRET_BYTES = 32
@@ -2332,7 +2351,7 @@ def _is_strict_text(value: object) -> bool:
         type(value) is str
         and bool(value)
         and value == value.strip()
-        and all(ord(ch) >= _ASCII_CONTROL_LIMIT for ch in value)
+        and all(ord(ch) >= _ASCII_CONTROL_LIMIT and ord(ch) != _ASCII_DELETE for ch in value)
     )
 
 
@@ -2388,14 +2407,25 @@ def _approved_return_url(value: object) -> bool:
     if not _is_strict_text(value):
         return False
     text = cast("str", value)
-    parsed = urlsplit(text)
-    return (
-        parsed.scheme in {"http", "https"}
-        and bool(parsed.netloc)
-        and parsed.username is None
-        and parsed.password is None
-        and not parsed.fragment
-    )
+    if "\\" in text or any(ch.isspace() for ch in text):
+        return False
+    try:
+        parsed = urlsplit(text)
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return False
+    if (
+        not parsed.netloc
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        return False
+    if parsed.scheme == "https":
+        return True
+    return parsed.scheme == "http" and hostname in _LOOPBACK_HOSTS
 
 
 def _append_token_query(base_url: str, token: str) -> str:

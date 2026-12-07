@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import inspect
 import logging
+import math
 import secrets
 import threading
 import uuid
@@ -38,6 +39,7 @@ from vertebra.utils.validation import FrozenDict
 
 if TYPE_CHECKING:
     from vertebra._vertebra import Request, Response
+    from vertebra.extensions.sqlspec.store import SQLSpecStore
     from vertebra.framework.security.revocation import SecurityEpochStore
 
 __all__ = (
@@ -553,8 +555,8 @@ class KVSessionStore:
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         """Wrap ``store`` as an ``AuthSession`` store with per-account index keys."""
-        if not key_prefix.strip():
-            msg = "KVSessionStore.key_prefix must be non-empty"
+        if not _is_strict_text(key_prefix):
+            msg = "KVSessionStore.key_prefix must be non-empty without control characters"
             raise ImproperConfigurationError(msg)
         self._store = store
         self._key_prefix = key_prefix.strip(":")
@@ -571,7 +573,7 @@ class KVSessionStore:
         if ttl <= 0:
             return session
         await self._store.set(self._session_key(session.session_id), _encode_auth_session(session), expires_in=ttl)
-        await self._add_to_account_index(session.account_id, session.session_id, ttl)
+        await self._add_to_account_index(session.account_id, session.session_id, session.expires_at)
         return session
 
     async def get(self, session_id: str) -> AuthSession | None:
@@ -587,18 +589,18 @@ class KVSessionStore:
 
     async def list_for_account(self, account_id: str) -> tuple[AuthSession, ...]:
         """List active unexpired sessions for ``account_id`` and prune stale index references."""
-        indexed_ids = await self._load_account_index(account_id)
-        if not indexed_ids:
+        indexed = await self._load_account_index(account_id)
+        if not indexed:
             return ()
         active: list[AuthSession] = []
-        kept_ids: list[str] = []
-        for sid in indexed_ids:
+        kept: dict[str, float] = {}
+        for sid in indexed:
             record = await self.get(sid)
             if record is not None and record.account_id == account_id:
                 active.append(record)
-                kept_ids.append(sid)
-        if len(kept_ids) != len(indexed_ids):
-            await self._save_account_index(account_id, kept_ids)
+                kept[sid] = record.expires_at.timestamp()
+        if kept != indexed:
+            await self._save_account_index(account_id, kept)
         return tuple(active)
 
     async def touch(self, session_id: str, *, now: datetime) -> AuthSession | None:
@@ -628,9 +630,9 @@ class KVSessionStore:
 
     async def revoke_all_for_account(self, account_id: str) -> int:
         """Revoke every active session owned by ``account_id``."""
-        indexed_ids = await self._load_account_index(account_id)
+        indexed = await self._load_account_index(account_id)
         revoked = 0
-        for sid in indexed_ids:
+        for sid in indexed:
             if await self._store.exists(self._session_key(sid)):
                 revoked += 1
             await self._store.delete(self._session_key(sid))
@@ -639,12 +641,12 @@ class KVSessionStore:
 
     async def revoke_others(self, account_id: str, current_session_id: str) -> int:
         """Revoke every active session for ``account_id`` except ``current_session_id``."""
-        indexed_ids = await self._load_account_index(account_id)
+        indexed = await self._load_account_index(account_id)
         revoked = 0
-        kept: list[str] = []
-        for sid in indexed_ids:
+        kept: dict[str, float] = {}
+        for sid, exp_ts in indexed.items():
             if sid == current_session_id:
-                kept.append(sid)
+                kept[sid] = exp_ts
                 continue
             if await self._store.exists(self._session_key(sid)):
                 revoked += 1
@@ -658,8 +660,11 @@ class KVSessionStore:
         if prior is None:
             return None
         await self.create(replacement)
-        await self._store.delete(self._session_key(prior_session_id))
-        await self._remove_from_account_index(prior.account_id, prior_session_id)
+        if prior_session_id != replacement.session_id:
+            await self._store.delete(self._session_key(prior_session_id))
+            await self._remove_from_account_index(prior.account_id, prior_session_id)
+        elif prior.account_id != replacement.account_id:
+            await self._remove_from_account_index(prior.account_id, prior_session_id)
         return replacement
 
     def _session_key(self, session_id: str) -> str:
@@ -672,43 +677,80 @@ class KVSessionStore:
 
     def _remaining_ttl(self, expires_at: datetime, *, now: datetime | None = None) -> int:
         current = _aware_utc(self._clock() if now is None else now)
-        return int((expires_at - current).total_seconds())
+        remaining = (expires_at - current).total_seconds()
+        if remaining <= 0:
+            return 0
+        return max(1, math.ceil(remaining))
 
-    async def _load_account_index(self, account_id: str) -> list[str]:
+    async def _load_account_index(self, account_id: str) -> dict[str, float]:
         raw = await self._store.get(self._account_key(account_id))
         if raw is None:
-            return []
+            return {}
         try:
             decoded = decode_json(raw)
         except (msgspec.DecodeError, ValueError):
-            return []
-        if not isinstance(decoded, list):
-            return []
-        return [str(item) for item in decoded if isinstance(item, str) and item]
+            return {}
+        entries: dict[str, float] = {}
+        if isinstance(decoded, Mapping):
+            for sid, exp in decoded.items():
+                if (
+                    isinstance(sid, str)
+                    and sid
+                    and isinstance(exp, (int, float))
+                    and not isinstance(exp, bool)
+                    and math.isfinite(exp)
+                ):
+                    entries[sid] = float(exp)
+            return entries
+        if isinstance(decoded, list):
+            for item in decoded:
+                if isinstance(item, str) and item:
+                    record = await self.get(item)
+                    if record is not None and record.account_id == account_id:
+                        entries[item] = record.expires_at.timestamp()
+                elif (
+                    isinstance(item, list)
+                    and len(item) == 2
+                    and isinstance(item[0], str)
+                    and item[0]
+                    and isinstance(item[1], (int, float))
+                    and not isinstance(item[1], bool)
+                    and math.isfinite(item[1])
+                ):
+                    entries[item[0]] = float(item[1])
+        return entries
 
-    async def _save_account_index(self, account_id: str, session_ids: list[str], ttl: int | None = None) -> None:
-        if not session_ids:
+    async def _save_account_index(self, account_id: str, entries: Mapping[str, float]) -> None:
+        now_ts = _aware_utc(self._clock()).timestamp()
+        unexpired = {sid: exp_ts for sid, exp_ts in entries.items() if exp_ts > now_ts}
+        if not unexpired:
             await self._store.delete(self._account_key(account_id))
             return
-        await self._store.set(self._account_key(account_id), encode_json_bytes(session_ids), expires_in=ttl)
+        max_expires_at = max(unexpired.values())
+        index_ttl = max(1, math.ceil(max_expires_at - now_ts))
+        await self._store.set(
+            self._account_key(account_id),
+            encode_json_bytes(unexpired),
+            expires_in=index_ttl,
+        )
 
-    async def _add_to_account_index(self, account_id: str, session_id: str, ttl: int) -> None:
+    async def _add_to_account_index(self, account_id: str, session_id: str, expires_at: datetime) -> None:
         existing = await self._load_account_index(account_id)
-        if session_id not in existing:
-            existing.append(session_id)
-        await self._save_account_index(account_id, existing, ttl=ttl)
+        existing[session_id] = expires_at.timestamp()
+        await self._save_account_index(account_id, existing)
 
     async def _remove_from_account_index(self, account_id: str, session_id: str) -> None:
         existing = await self._load_account_index(account_id)
-        filtered = [sid for sid in existing if sid != session_id]
-        if len(filtered) != len(existing):
-            await self._save_account_index(account_id, filtered)
+        if session_id in existing:
+            del existing[session_id]
+            await self._save_account_index(account_id, existing)
 
 
 class SQLSpecSessionStore(KVSessionStore):
     """``SessionStore`` backed by a SQLSpec database table via lazy ``SQLSpecStore`` resolution."""
 
     __slots__ = ()
+    _store: SQLSpecStore
 
     def __init__(
         self,
@@ -720,21 +762,16 @@ class SQLSpecSessionStore(KVSessionStore):
     ) -> None:
         """Initialize a SQLSpec-backed session store for a sync or async SQLSpec config."""
         sqlspec_store_cls: Any = import_string("vertebra.extensions.sqlspec.store.SQLSpecStore")
-        backing_store: KeyValueStoreProtocol = sqlspec_store_cls(config, table_name=table_name)
+        backing_store: SQLSpecStore = sqlspec_store_cls(config, table_name=table_name)
         super().__init__(backing_store, key_prefix=key_prefix, clock=clock)
 
     async def create_table(self) -> None:
         """Create the backing SQLSpec session table and expiry index if absent."""
-        create_fn: Callable[[], Awaitable[None]] | None = getattr(self._store, "create_table", None)
-        if create_fn is not None:
-            await create_fn()
+        await self._store.create_table()
 
     async def purge_expired(self) -> int:
         """Delete expired rows from the backing SQLSpec table and return the count removed."""
-        delete_fn: Callable[[], Awaitable[int]] | None = getattr(self._store, "delete_expired", None)
-        if delete_fn is not None:
-            return int(await delete_fn())
-        return 0
+        return await self._store.delete_expired()
 
 
 class SessionAuthMechanism:
@@ -750,6 +787,7 @@ class SessionAuthMechanism:
         "_name",
         "_participates_by_default",
         "_principal_resolver",
+        "_session_cookie",
         "_store",
         "_touch_interval",
     )
@@ -766,6 +804,7 @@ class SessionAuthMechanism:
         principal_resolver: Callable[[AuthSession, Request], Awaitable[Principal[Any] | None] | Principal[Any] | None]
         | None = None,
         name: str = "session",
+        session_cookie: str = "__Host-session",
         max_age: int = 14 * 24 * 3600,
         touch_interval: timedelta = timedelta(minutes=5),
         participates_by_default: bool = True,
@@ -776,6 +815,9 @@ class SessionAuthMechanism:
         """Initialize the session authentication mechanism."""
         if not _is_strict_text(name):
             msg = "SessionAuthMechanism.name must be non-empty strict text"
+            raise ImproperConfigurationError(msg)
+        if not _is_strict_text(session_cookie) or any(ch in _COOKIE_NAME_FORBIDDEN for ch in session_cookie):
+            msg = "SessionAuthMechanism.session_cookie must be a valid HTTP cookie token"
             raise ImproperConfigurationError(msg)
         if type(max_age) is not int or max_age < 1:
             msg = "SessionAuthMechanism.max_age must be a positive integer"
@@ -788,6 +830,7 @@ class SessionAuthMechanism:
         self._epoch_store = epoch_store
         self._principal_resolver = principal_resolver
         self._name = name
+        self._session_cookie = session_cookie
         self._max_age = binding.max_age if binding is not None else max_age
         self._touch_interval = binding.touch_interval if binding is not None else touch_interval
         self._participates_by_default = bool(participates_by_default)
@@ -811,25 +854,50 @@ class SessionAuthMechanism:
         return self._binding
 
     @property
+    def session_cookie_name(self) -> str:
+        """Transport session cookie name associated with this session mechanism."""
+        return self._session_cookie
+
+    @property
+    def cookie_name(self) -> str:
+        """Transport session cookie name associated with this session mechanism."""
+        return self._session_cookie
+
+    @property
+    def binding_cookie_name(self) -> str | None:
+        """Proof-of-possession binding cookie name when ``SessionBindingConfig`` is configured."""
+        return self._binding.cookie_name if self._binding is not None else None
+
+    @property
+    def cookie_names(self) -> tuple[str, ...]:
+        """All security cookie names associated with this session mechanism."""
+        if self._binding is not None and self._binding.cookie_name != self._session_cookie:
+            return (self._session_cookie, self._binding.cookie_name)
+        return (self._session_cookie,)
+
+    @property
     def participates_by_default(self) -> bool:
         """Whether this mechanism participates in bare ``required()`` policies."""
         return self._participates_by_default
 
     def as_mechanism(self) -> AuthenticationMechanism:
         """Return an ``AuthenticationMechanism`` descriptor bound to this session authenticator."""
-        scheme_cookie = self._binding.cookie_name if self._binding is not None else "__Host-session"
+        scheme_cookie = self._binding.cookie_name if self._binding is not None else self._session_cookie
+        scheme: dict[str, Any] = {
+            "type": "apiKey",
+            "in": "cookie",
+            "name": scheme_cookie,
+            "description": "Server-side authenticated HTTP session.",
+        }
+        if self._binding is not None:
+            scheme["x-session-cookie"] = self._session_cookie
         return AuthenticationMechanism(
             name=self._name,
             authenticate=self.authenticate,
             session_capable=True,
             header_credential=False,
             participates_by_default=self._participates_by_default,
-            security_scheme={
-                "type": "apiKey",
-                "in": "cookie",
-                "name": scheme_cookie,
-                "description": "Server-side authenticated HTTP session.",
-            },
+            security_scheme=scheme,
             security_scheme_name="SessionAuth",
             security_scheme_in="cookie",
         )

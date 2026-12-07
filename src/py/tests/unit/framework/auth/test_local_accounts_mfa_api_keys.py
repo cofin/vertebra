@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import threading
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+import anyio
 import pytest
 
 from vertebra._vertebra import Request
@@ -15,7 +17,9 @@ from vertebra.framework.auth.accounts import (
     InvalidInvitation,
     LifecycleAccepted,
     LifecycleRejected,
+    LocalAccountState,
     MemoryAccountStore,
+    MemoryPurposeTokenStore,
     NotificationCommand,
     PasswordChangeOutcome,
     PasswordChangeService,
@@ -30,6 +34,7 @@ from vertebra.framework.auth.accounts import (
     RecoveryTokenService,
     RegistrationMode,
     RegistrationService,
+    RegistrationStatus,
     RevokeLoginMethodStatus,
     TokenPurpose,
     VerificationOutcome,
@@ -40,6 +45,7 @@ from vertebra.framework.auth.api_keys import (
     APIKeyCodec,
     APIKeyConfig,
     APIKeyService,
+    APIKeyState,
     BufferedAPIKeyUsage,
     MemoryAPIKeyStore,
     create_api_key_mechanism,
@@ -83,7 +89,7 @@ from vertebra.framework.security._principal import (
     NoCredentials,
     Principal,
 )
-from vertebra.framework.security.events import MemorySecurityEventSink
+from vertebra.framework.security.events import MemorySecurityEventSink, SecurityEvent
 from vertebra.framework.security.operations import (
     LOGIN,
     MFA_TOTP_REMOVE,
@@ -96,7 +102,7 @@ from vertebra.framework.security.revocation import (
     MemoryAccessTokenRevocationStore,
     RevocationUnavailable,
 )
-from vertebra.typing import MissingDependencyError
+from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
 _PEPPER = b"0123456789abcdef0123456789abcdef"
 _ALT_PEPPER = b"fedcba9876543210fedcba9876543210"
@@ -841,3 +847,268 @@ async def test_api_key_lifecycle_usage_buffer_and_authentication_mechanism() -> 
     failing_service = APIKeyService(APIKeyConfig(store=_FailingAPIKeyStore(), pepper=_PEPPER), clock=clock)
     failing_mech = create_api_key_mechanism(failing_service)
     assert isinstance(await failing_mech.authenticate(_req({"X-API-Key": rotated.value})), VerificationUnavailable)
+
+
+@pytest.mark.anyio
+async def test_non_ascii_tokens_and_account_ids_do_not_raise_type_error() -> None:
+    """Non-ASCII purpose tokens and account IDs are handled via UTF-8 constant-time comparison without TypeError."""
+    codec = PurposeTokenCodec(_PEPPER)
+    assert codec.proof("vérification_abc.def", expected_purpose=TokenPurpose.VERIFICATION) is None
+    assert codec.proof("🔑_abc.def", expected_purpose=TokenPurpose.RECOVERY) is None
+    assert codec.proof("\ud800_abc.def", expected_purpose=TokenPurpose.INVITATION) is None
+
+    clock = _MutableClock()
+    store = MemoryAccountStore()
+    hasher = _fast_scrypt()
+    account = store.add_account(
+        identifier="renée@example.com",
+        password_hash=hasher.hash("initial-strong-password"),
+        account_id="acc_renée_01",
+    )
+    pw_change = PasswordChangeService(store, hasher, clock=clock)
+
+    mismatched_proof = PasswordReauthenticationProof(
+        account_id="acc_other_ascii",
+        security_epoch=0,
+        authenticated_at=clock(),
+        expires_at=clock() + timedelta(minutes=5),
+    )
+    assert isinstance(
+        await pw_change.change(account.account_id, "updated-strong-password-1", proof=mismatched_proof),
+        InvalidCredentials,
+    )
+
+    matching_proof = PasswordReauthenticationProof(
+        account_id=account.account_id,
+        security_epoch=0,
+        authenticated_at=clock(),
+        expires_at=clock() + timedelta(minutes=5),
+    )
+    changed = await pw_change.change(account.account_id, "updated-strong-password-2", proof=matching_proof)
+    assert isinstance(changed, PasswordChangeOutcome)
+    assert changed.status is PasswordChangeStatus.CHANGED
+    assert changed.security_epoch == 1
+
+
+def test_memory_account_and_token_store_concurrent_register_and_reset_no_deadlock() -> None:
+    """Shared RLock prevents AB-BA deadlock between concurrent register(invitation) and recovery reset."""
+    default_store = MemoryAccountStore()
+    assert default_store._lock is default_store.token_store._lock
+
+    external_tokens = MemoryPurposeTokenStore()
+    store = MemoryAccountStore(token_store=external_tokens)
+    assert store._lock is external_tokens._lock
+
+    codec = PurposeTokenCodec(_PEPPER)
+    iterations = 40
+    invitation_proofs = []
+    recovery_proofs = []
+
+    async def _seed() -> None:
+        for idx in range(iterations):
+            inv_delivery = codec.issue(
+                TokenPurpose.INVITATION,
+                now=_BASE_TIME,
+                lifetime=timedelta(hours=1),
+                template="local.invitation",
+                destination=f"invitee-{idx}@example.com",
+            )
+            store.add_invitation(inv_delivery.issue)
+            inv_proof = codec.proof(inv_delivery.notification.token, expected_purpose=TokenPurpose.INVITATION)
+            assert inv_proof is not None
+            invitation_proofs.append(inv_proof)
+
+            account = store.add_account(
+                identifier=f"existing-{idx}@example.com",
+                password_hash=f"$scrypt$n=1024,r=8,p=1$salt{idx}$hash{idx}",
+            )
+            rec_delivery = codec.issue(
+                TokenPurpose.RECOVERY,
+                now=_BASE_TIME,
+                lifetime=timedelta(hours=1),
+                template="local.recovery",
+                destination=account.normalized_identifier,
+            )
+            rec_issue, rec_notification = rec_delivery.bind(account.account_id, security_epoch=account.security_epoch)
+            await store.issue_recovery_token(
+                rec_issue,
+                notification=rec_notification,
+                event=SecurityEvent(
+                    event_id=f"ev-issue-{idx}",
+                    occurred_at=_BASE_TIME,
+                    operation="recovery",
+                    outcome="issued",
+                    account_id=account.account_id,
+                    mechanism="password",
+                ),
+                now=_BASE_TIME,
+            )
+            rec_proof = codec.proof(rec_notification.token, expected_purpose=TokenPurpose.RECOVERY)
+            assert rec_proof is not None
+            recovery_proofs.append(rec_proof)
+
+    anyio.run(_seed)
+
+    barrier = threading.Barrier(2)
+    errors: list[Exception] = []
+    reg_statuses: list[RegistrationStatus] = []
+    reset_statuses: list[PasswordResetStatus] = []
+
+    def _register_worker() -> None:
+        async def _run() -> None:
+            for idx, proof in enumerate(invitation_proofs):
+                barrier.wait(timeout=3.0)
+                outcome = await store.register(
+                    normalized_identifier=f"new-user-{idx}@example.com",
+                    password_hash=f"$scrypt$n=1024,r=8,p=1$newsalt{idx}$newhash{idx}",
+                    invitation_proof=proof,
+                    verified=True,
+                    now=_BASE_TIME,
+                    event=SecurityEvent(
+                        event_id=f"ev-reg-{idx}",
+                        occurred_at=_BASE_TIME,
+                        operation="registration",
+                        outcome="created",
+                        mechanism="password",
+                    ),
+                )
+                reg_statuses.append(outcome.status)
+
+        try:
+            anyio.run(_run)
+        except (threading.BrokenBarrierError, AssertionError, RuntimeError, ValueError, TypeError) as exc:
+            errors.append(exc)
+
+    def _recovery_worker() -> None:
+        async def _run() -> None:
+            for idx, proof in enumerate(recovery_proofs):
+                barrier.wait(timeout=3.0)
+                outcome = await store.consume_recovery_token_and_reset_password(
+                    proof,
+                    password_hash=f"$scrypt$n=1024,r=8,p=1$resetsalt{idx}$resethash{idx}",
+                    now=_BASE_TIME,
+                    event=SecurityEvent(
+                        event_id=f"ev-reset-{idx}",
+                        occurred_at=_BASE_TIME,
+                        operation="password_reset",
+                        outcome="reset",
+                        mechanism="password",
+                    ),
+                )
+                reset_statuses.append(outcome.status)
+
+        try:
+            anyio.run(_run)
+        except (threading.BrokenBarrierError, AssertionError, RuntimeError, ValueError, TypeError) as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_register_worker, daemon=True)
+    t2 = threading.Thread(target=_recovery_worker, daemon=True)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert not t1.is_alive()
+    assert not t2.is_alive()
+    assert errors == []
+    assert reg_statuses == [RegistrationStatus.CREATED] * iterations
+    assert reset_statuses == [PasswordResetStatus.RESET] * iterations
+
+
+def test_approved_return_url_and_del_control_char_rejection() -> None:
+    """Return URLs enforce HTTPS or loopback HTTP without control chars/whitespace/backslashes; DEL is uniformly rejected."""
+    for valid_url in (
+        "https://app.example.com/verify",
+        "http://localhost/verify",
+        "http://localhost:8000/verify",
+        "http://127.0.0.1:8080/verify",
+        "http://[::1]:8080/verify",
+    ):
+        cmd = NotificationCommand(
+            template="local.verify",
+            destination="alice@example.com",
+            token="verification_token",
+            expires_at=_BASE_TIME + timedelta(hours=1),
+            return_url=valid_url,
+        )
+        assert cmd.return_url == valid_url
+
+    store = MemoryAccountStore()
+    hasher = _fast_scrypt()
+    codec = PurposeTokenCodec(_PEPPER)
+    for invalid_url in (
+        "http://app.example.com/verify",
+        "http://192.0.2.1/verify",
+        "https://app.example.com/verify\x7f",
+        "https://app.example.com/verify\x00",
+        "https://app.example.com/verify\r\n",
+        "https://app.example.com/verify path",
+        "https://app.example.com/verify\t",
+        "https://app.example.com\\@evil.example/verify",
+    ):
+        with pytest.raises(ValueError):
+            NotificationCommand(
+                template="local.verify",
+                destination="alice@example.com",
+                token="verification_token",
+                expires_at=_BASE_TIME + timedelta(hours=1),
+                return_url=invalid_url,
+            )
+        with pytest.raises(ImproperConfigurationError):
+            RegistrationService(store, hasher, codec, verification_return_url=invalid_url)
+
+    with pytest.raises(ValueError):
+        LocalAccountState(account_id="acc\x7f1", normalized_identifier="alice@example.com")
+    with pytest.raises(ValueError):
+        APIKeyState(key_id="AAAAAAAAAAAAAAAA", subject_id="svc\x7f1", digest=b"\x01" * 32)
+    with pytest.raises(ImproperConfigurationError):
+        LocalAuthConfig(issuer="vertebra\x7f")
+
+
+@pytest.mark.anyio
+async def test_buffered_api_key_usage_prunes_expired_and_caps_last_written() -> None:
+    """BufferedAPIKeyUsage.flush() prunes expired _last_written entries and caps size to capacity."""
+    sink = _RecordingUsageSink()
+    capacity = 3
+    interval = timedelta(minutes=5)
+    usage = BufferedAPIKeyUsage(sink, interval=interval, capacity=capacity)
+
+    t0 = _BASE_TIME
+    for idx in range(capacity):
+        usage.observe(f"key-a-{idx}", t0)
+    assert await usage.flush() == capacity
+    assert len(usage._last_written) == capacity
+
+    t1 = t0 + timedelta(minutes=6)
+    for idx in range(capacity):
+        usage.observe(f"key-b-{idx}", t1)
+    assert await usage.flush() == capacity
+    assert len(usage._last_written) == capacity
+    assert all(key.startswith("key-b-") for key in usage._last_written)
+
+    t2 = t1 + timedelta(minutes=1)
+    for idx in range(capacity):
+        usage.observe(f"key-c-{idx}", t2)
+    assert await usage.flush() == capacity
+    assert len(usage._last_written) <= capacity
+    assert all(key.startswith("key-c-") for key in usage._last_written)
+
+
+@pytest.mark.anyio
+async def test_api_key_mechanism_uses_service_deterministic_clock() -> None:
+    """create_api_key_mechanism populates AuthenticationEvidence.authenticated_at from APIKeyService.clock."""
+    fixed_now = datetime(2026, 6, 1, 15, 30, 0, tzinfo=UTC)
+    store = MemoryAPIKeyStore()
+    service = APIKeyService(
+        APIKeyConfig(store=store, pepper=_PEPPER),
+        clock=lambda: fixed_now,
+    )
+    assert service.clock() == fixed_now
+
+    issued = await service.issue(subject_id="svc-clock-test")
+    mechanism = create_api_key_mechanism(service)
+    result = await mechanism.authenticate(_req({"X-API-Key": issued.value}))
+    assert isinstance(result, Authenticated)
+    assert result.evidence is not None
+    assert result.evidence.authenticated_at == fixed_now

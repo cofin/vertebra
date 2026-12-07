@@ -439,6 +439,19 @@ class BufferedAPIKeyUsage:
             with self._lock:
                 if self._pending.get(key_id) == used_at:
                     self._pending.pop(key_id, None)
+        with self._lock:
+            timestamps = [used_at for _, used_at in snapshot]
+            timestamps.extend(self._last_written.values())
+            if timestamps:
+                cutoff = max(timestamps) - self._interval
+                expired_keys = [key for key, ts in self._last_written.items() if ts <= cutoff]
+                for key in expired_keys:
+                    del self._last_written[key]
+            if len(self._last_written) > self._capacity:
+                overflow = len(self._last_written) - self._capacity
+                oldest_keys = sorted(self._last_written, key=self._last_written.__getitem__)[:overflow]
+                for key in oldest_keys:
+                    del self._last_written[key]
         return flushed
 
     async def close(self) -> None:
@@ -532,6 +545,11 @@ class APIKeyService:
     def usage(self) -> BufferedAPIKeyUsage | None:
         """Optional ``BufferedAPIKeyUsage`` buffer when ``usage_sink`` is configured."""
         return self._usage
+
+    @property
+    def clock(self) -> Callable[[], datetime]:
+        """Configured clock callable returning timezone-aware UTC timestamps."""
+        return self._clock
 
     async def issue(
         self,
@@ -693,7 +711,8 @@ def create_api_key_mechanism(
         )
         if isinstance(extracted, (NoCredentials, InvalidCredentials)):
             return extracted
-        verified = await service.verify(extracted)
+        authenticated_at = _aware_utc(service.clock())
+        verified = await service.verify(extracted, now=authenticated_at)
         if isinstance(verified, (InvalidCredentials, VerificationUnavailable)):
             return verified
         claims, record = verified
@@ -714,7 +733,7 @@ def create_api_key_mechanism(
         evidence = AuthenticationEvidence(
             mechanism=name,
             slot=header_lower,
-            authenticated_at=_utc_now(),
+            authenticated_at=authenticated_at,
             expires_at=record.expires_at,
             methods=frozenset({"api_key"}),
         )
@@ -772,7 +791,7 @@ def _is_strict_text(value: object) -> bool:
         type(value) is str
         and bool(value)
         and value == value.strip()
-        and all(ord(ch) >= _ASCII_CONTROL_LIMIT for ch in value)
+        and all(ord(ch) >= _ASCII_CONTROL_LIMIT and ord(ch) != _ASCII_DELETE for ch in value)
     )
 
 

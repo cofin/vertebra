@@ -1,4 +1,4 @@
-"""Unit tests for Stage 5A/5B SecurityPlugin wiring, auth sessions, shared rate limits, headers, CSRF 0.10.0, JWT revocation, and CLI."""
+"""Unit tests for SecurityPlugin wiring, auth sessions, shared rate limits, headers, CSRF, JWT revocation, and CLI."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import sys
 import time
 import types
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,7 @@ from vertebra.framework.security import (
     MemorySecurityEpochStore,
     MemorySessionStore,
     PermissionDeniedError,
+    PresentedCredential,
     Principal,
     PublicController,
     RateLimitConfig,
@@ -84,7 +86,7 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
 
 _PEPPER = b"p" * 32
-_CSRF_SECRET = "csrf-stage-5b-test-secret-32-bytes"
+_CSRF_SECRET = "csrf-runtime-test-secret-32-bytes"
 
 
 class _DemoUser(msgspec.Struct, frozen=True):
@@ -162,73 +164,100 @@ def test_session_binding_config_validation() -> None:
     assert _PEPPER.decode("ascii") not in repr(dev_cfg)
 
 
+async def _make_memory_session_store(
+    now: datetime,
+    _tmp_path: Path,
+) -> tuple[Any, Callable[[], Awaitable[None]] | None]:
+    return MemorySessionStore(clock=lambda: now), None
+
+
+async def _make_kv_session_store(
+    now: datetime,
+    _tmp_path: Path,
+) -> tuple[Any, Callable[[], Awaitable[None]] | None]:
+    return KVSessionStore(MemoryStore(), clock=lambda: now), None
+
+
+async def _make_sqlspec_session_store(
+    now: datetime,
+    tmp_path: Path,
+) -> tuple[Any, Callable[[], Awaitable[None]] | None]:
+    sqlite_cfg = AiosqliteConfig(connection_config={"database": str(tmp_path / "sessions.db")})
+    store = SQLSpecSessionStore(sqlite_cfg, clock=lambda: now)
+    await store.create_table()
+    return store, sqlite_cfg.close_pool
+
+
 @pytest.mark.anyio
-async def test_session_stores_crud_ownership_and_rebind(tmp_path: Any) -> None:
+@pytest.mark.parametrize(
+    "store_factory",
+    [
+        pytest.param(_make_memory_session_store, id="memory"),
+        pytest.param(_make_kv_session_store, id="kv"),
+        pytest.param(_make_sqlspec_session_store, id="sqlspec"),
+    ],
+)
+async def test_session_stores_crud_ownership_and_rebind(
+    store_factory: Callable[[datetime, Path], Awaitable[tuple[Any, Callable[[], Awaitable[None]] | None]]],
+    tmp_path: Path,
+) -> None:
     """MemorySessionStore, KVSessionStore, and SQLSpecSessionStore support CRUD, ownership revocation, and rebind."""
     now = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
-    sqlite_cfg = AiosqliteConfig(connection_config={"database": str(tmp_path / "sessions.db")})
-    sqlspec_store = SQLSpecSessionStore(sqlite_cfg, clock=lambda: now)
+    store, cleanup = await store_factory(now, tmp_path)
     try:
-        await sqlspec_store.create_table()
+        s1 = AuthSession(
+            session_id="sid-1",
+            account_id="acct-1",
+            security_epoch=1,
+            created_at=now,
+            authenticated_at=now,
+            last_seen_at=now,
+            expires_at=now + timedelta(hours=1),
+        )
+        s2 = AuthSession(
+            session_id="sid-2",
+            account_id="acct-1",
+            security_epoch=1,
+            created_at=now,
+            authenticated_at=now,
+            last_seen_at=now,
+            expires_at=now + timedelta(hours=1),
+        )
+        await store.create(s1)
+        await store.create(s2)
+        assert (await store.get("sid-1")) == s1
+        assert len(await store.list_for_account("acct-1")) == 2
 
-        stores: list[Any] = [
-            MemorySessionStore(clock=lambda: now),
-            KVSessionStore(MemoryStore(), clock=lambda: now),
-            sqlspec_store,
-        ]
-        for store in stores:
-            s1 = AuthSession(
-                session_id="sid-1",
-                account_id="acct-1",
-                security_epoch=1,
-                created_at=now,
-                authenticated_at=now,
-                last_seen_at=now,
-                expires_at=now + timedelta(hours=1),
-            )
-            s2 = AuthSession(
-                session_id="sid-2",
-                account_id="acct-1",
-                security_epoch=1,
-                created_at=now,
-                authenticated_at=now,
-                last_seen_at=now,
-                expires_at=now + timedelta(hours=1),
-            )
-            await store.create(s1)
-            await store.create(s2)
-            assert (await store.get("sid-1")) == s1
-            assert len(await store.list_for_account("acct-1")) == 2
+        touched = await store.touch("sid-1", now=now + timedelta(minutes=10))
+        assert touched is not None
+        assert touched.last_seen_at == now + timedelta(minutes=10)
 
-            touched = await store.touch("sid-1", now=now + timedelta(minutes=10))
-            assert touched is not None
-            assert touched.last_seen_at == now + timedelta(minutes=10)
+        assert await store.revoke("sid-1", account_id="other-acct") is False
+        assert await store.get("sid-1") is not None
 
-            assert await store.revoke("sid-1", account_id="other-acct") is False
-            assert await store.get("sid-1") is not None
+        replacement = AuthSession(
+            session_id="sid-3",
+            account_id="acct-1",
+            security_epoch=2,
+            created_at=now,
+            authenticated_at=now,
+            last_seen_at=now,
+            expires_at=now + timedelta(hours=2),
+        )
+        rebound = await store.rebind("sid-1", replacement)
+        assert rebound == replacement
+        assert await store.get("sid-1") is None
+        assert await store.get("sid-3") == replacement
 
-            replacement = AuthSession(
-                session_id="sid-3",
-                account_id="acct-1",
-                security_epoch=2,
-                created_at=now,
-                authenticated_at=now,
-                last_seen_at=now,
-                expires_at=now + timedelta(hours=2),
-            )
-            rebound = await store.rebind("sid-1", replacement)
-            assert rebound == replacement
-            assert await store.get("sid-1") is None
-            assert await store.get("sid-3") == replacement
+        assert await store.revoke_others("acct-1", "sid-3") == 1
+        assert await store.get("sid-2") is None
+        assert await store.get("sid-3") is not None
 
-            assert await store.revoke_others("acct-1", "sid-3") == 1
-            assert await store.get("sid-2") is None
-            assert await store.get("sid-3") is not None
-
-            assert await store.revoke_all_for_account("acct-1") == 1
-            assert await store.get("sid-3") is None
+        assert await store.revoke_all_for_account("acct-1") == 1
+        assert await store.get("sid-3") is None
     finally:
-        await sqlite_cfg.close_pool()
+        if cleanup is not None:
+            await cleanup()
 
 
 @pytest.mark.anyio
@@ -939,3 +968,190 @@ def test_vtb_security_routes_cli_table_json_and_excluded_guards_warning(monkeypa
         obj=VertebraEnv(app_path="_vtb_sec_cli_test_app:app", app=demo_app, cwd=Path.cwd()),
     )
     assert env_result.exit_code == 0
+
+
+@pytest.mark.anyio
+async def test_auth_policy_enforces_required_without_sources_and_with_custom_provider() -> None:
+    """Explicit required() and SecureController return 401 without auth sources and enforce custom context providers."""
+
+    class ProtectedController(SecureController):
+        path = "/ctrl"
+
+        @get("/secret")
+        def secret(self) -> dict[str, bool]:
+            return {"ok": True}
+
+    @get("/explicit", auth=required())
+    def explicit_route() -> dict[str, bool]:
+        return {"ok": True}
+
+    bare_app = Vertebra(
+        route_handlers=[ProtectedController, explicit_route],
+        plugins=[SecurityPlugin()],
+    )
+    async with AsyncTestClient(bare_app) as client:
+        assert (await client.get("/ctrl/secret")).status_code == 401
+        assert (await client.get("/explicit")).status_code == 401
+
+    sync_calls = 0
+
+    def sync_provider(request: Request) -> SecurityContext:
+        nonlocal sync_calls
+        sync_calls += 1
+        if request.headers.get("x-user") == "alice":
+            return SecurityContext(principal=Principal(subject="alice"))
+        return SecurityContext(principal=None)
+
+    @get("/sync-req", auth=required())
+    def sync_req(ctx: TypeDependency[SecurityContext]) -> dict[str, str | None]:
+        return {"sub": ctx.principal.subject if ctx.principal is not None else None}
+
+    sync_app = Vertebra(
+        route_handlers=[sync_req],
+        plugins=[SecurityPlugin(security_context_provider=sync_provider)],
+    )
+    async with AsyncTestClient(sync_app) as client:
+        assert (await client.get("/sync-req")).status_code == 401
+        assert sync_calls == 1
+        ok_sync = await client.get("/sync-req", headers={"x-user": "alice"})
+        assert ok_sync.status_code == 200
+        assert ok_sync.json() == {"sub": "alice"}
+        assert sync_calls == 2
+
+    async_calls = 0
+
+    async def async_provider(request: Request) -> SecurityContext:
+        nonlocal async_calls
+        async_calls += 1
+        if request.headers.get("x-user") == "bob":
+            return SecurityContext(principal=Principal(subject="bob"))
+        return SecurityContext(principal=None)
+
+    @get("/async-req", auth=required())
+    async def async_req(ctx: TypeDependency[SecurityContext]) -> dict[str, str | None]:
+        return {"sub": ctx.principal.subject if ctx.principal is not None else None}
+
+    async_app = Vertebra(
+        route_handlers=[async_req],
+        plugins=[SecurityPlugin(security_context_provider=async_provider)],
+    )
+    async with AsyncTestClient(async_app) as client:
+        assert (await client.get("/async-req")).status_code == 401
+        assert async_calls == 1
+        ok_async = await client.get("/async-req", headers={"x-user": "bob"})
+        assert ok_async.status_code == 200
+        assert ok_async.json() == {"sub": "bob"}
+        assert async_calls == 2
+
+
+@pytest.mark.anyio
+async def test_security_plugin_before_session_plugin_resolves_cookies_for_csrf_exemption() -> None:
+    """Registering SecurityPlugin before SessionPlugin still detects session, chunked, and binding cookies."""
+    kv_store = MemoryStore()
+    session_store = MemorySessionStore()
+    binding_cfg = SessionBindingConfig(pepper=_PEPPER, cookie_name="vtb-binding", secure=False, allow_insecure=True)
+    session_auth = SessionAuthMechanism(session_store, binding=binding_cfg)
+
+    @post("/mutate", auth=any_of("bearer", "session"))
+    async def mutate(principal: TypeDependency[Principal[Any] | None]) -> dict[str, str | None]:
+        return {"subject": principal.subject if principal is not None else None}
+
+    app = Vertebra(
+        route_handlers=[mutate],
+        plugins=[
+            SecurityPlugin(
+                SecurityConfig(
+                    csrf=CsrfConfig(secret=_CSRF_SECRET, secure=False, allow_insecure=True),
+                    csrf_exempt_header_credentials=True,
+                    mechanisms=(session_auth,),
+                ),
+                jwt_auth=JWTAuthGuard(_JWT_SECRET),
+            ),
+            StoresPlugin({"sessions": kv_store}),
+            SessionPlugin(
+                ServerSideSessionConfig(
+                    secret="session-secret-key-32-bytes-long",
+                    store="sessions",
+                    cookie_name="custom_sess",
+                    secure=False,
+                )
+            ),
+        ],
+    )
+
+    bearer_token = _hs256_token({"sub": "api-client"})
+    async with AsyncTestClient(app) as client:
+        ok = await client.post("/mutate", headers={"authorization": f"Bearer {bearer_token}"})
+        assert ok.status_code == 200
+
+        with_sess = await client.post(
+            "/mutate",
+            headers={"authorization": f"Bearer {bearer_token}", "cookie": "custom_sess=abc.def"},
+        )
+        assert with_sess.status_code == 403
+
+        with_chunked = await client.post(
+            "/mutate",
+            headers={"authorization": f"Bearer {bearer_token}", "cookie": "custom_sess-0=chunk"},
+        )
+        assert with_chunked.status_code == 403
+
+        with_binding = await client.post(
+            "/mutate",
+            headers={"authorization": f"Bearer {bearer_token}", "cookie": "vtb-binding=sb_x.y"},
+        )
+        assert with_binding.status_code == 403
+
+
+@pytest.mark.anyio
+async def test_memory_rate_limit_mixed_windows_sql_dialect_validation_and_sync_client_fallback() -> None:
+    """MemoryRateLimitStore preserves active mixed-window buckets, SQLSpec rejects unknown dialects, and sync RL uses client IP."""
+    now = [1000.0]
+    store = MemoryRateLimitStore(max_keys=2, clock=lambda: now[0])
+    assert (await store.hit("long-key", limit=1, window_seconds=3600.0)).allowed is True
+    assert (await store.hit("short-key", limit=1, window_seconds=10.0)).allowed is True
+    now[0] += 15.0
+    assert (await store.hit("new-key", limit=1, window_seconds=60.0)).allowed is True
+    assert (await store.hit("long-key", limit=1, window_seconds=3600.0)).allowed is False
+
+    class _UnknownDialectConfig:
+        dialect = "mysql"
+
+    with pytest.raises(ImproperConfigurationError, match="Unsupported SQLSpec dialect"):
+        SQLSpecRateLimitStore(_UnknownDialectConfig())
+
+    for bad_window in (True, False, 0, -5, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="must be a finite positive number"):
+            RateLimitConfig(window_seconds=bad_window)
+
+    @get("/rl-sync")
+    def rl_sync() -> dict[str, bool]:
+        return {"ok": True}
+
+    rl_app = Vertebra(
+        route_handlers=[rl_sync],
+        plugins=[
+            SecurityPlugin(
+                SecurityConfig(
+                    rate_limit=RateLimitConfig(requests_per_window=1, window_seconds=60, key_header=None),
+                    exclude_paths=(),
+                )
+            )
+        ],
+    )
+    spec = compile_handler_spec(rl_app._handlers[_make_handler_id("GET", "/rl-sync")])
+    req_a = Request.from_parts("GET", "/rl-sync", b"", client=("198.51.100.1", 12345))
+    req_b = Request.from_parts("GET", "/rl-sync", b"", client=("198.51.100.2", 12345))
+    assert spec.invoker(req_a) == {"ok": True}
+    assert spec.invoker(req_b) == {"ok": True}
+
+
+def test_secret_redaction_in_csrf_config_and_presented_credential_repr() -> None:
+    """CsrfConfig and PresentedCredential redact secret and credential values in repr()."""
+    csrf_cfg = CsrfConfig(secret="super-secret-csrf-key-value")
+    assert "secret=<redacted>" in repr(csrf_cfg)
+    assert "super-secret-csrf-key-value" not in repr(csrf_cfg)
+
+    cred = PresentedCredential(value="raw-api-key-secret", slot="x-api-key", mechanism="api_key")
+    assert "value=<redacted>" in repr(cred)
+    assert "raw-api-key-secret" not in repr(cred)

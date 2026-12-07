@@ -16,8 +16,16 @@ from tests.unit.framework.security._security_doubles import (
     _rsa_pair,
 )
 from vertebra._vertebra import HttpResponse
-from vertebra.framework._exceptions import ServiceUnavailableException
-from vertebra.framework.security import JWKSConfig, JWKSUnavailableError, JWKSVerifier, JWTAuthGuard, SecurityPlugin
+from vertebra.framework._exceptions import NotAuthorizedException, ServiceUnavailableException
+from vertebra.framework.security import (
+    JWKSConfig,
+    JWKSUnavailableError,
+    JWKSVerifier,
+    JWTAuthGuard,
+    MemoryAccessTokenRevocationStore,
+    SecurityPlugin,
+)
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
 
 
@@ -297,3 +305,43 @@ async def test_jwks_verifier_caches_keys_and_refetches_unknown_kid_once() -> Non
     with pytest.raises(ValueError, match="Unrecognized JWKS key id"):
         verifier.verify_token_sync(tok_missing)
     assert fetches == 2
+
+
+def test_revocation_enabled_jwt_and_jwks_fail_closed_on_sync_verification() -> None:
+    """Sync verification fails closed with ImproperConfigurationError when a revocation store is configured."""
+    revocation = MemoryAccessTokenRevocationStore()
+    guard = JWTAuthGuard(_JWT_SECRET, revocation=revocation)
+    token = _hs256_token({"sub": "alice", "jti": "jti-sync-1"})
+
+    with pytest.raises(ImproperConfigurationError, match="verify_token_async"):
+        guard.verify_token(token)
+    with pytest.raises(ImproperConfigurationError, match="verify_header_async"):
+        guard.verify_header(f"Bearer {token}")
+    with pytest.raises(ImproperConfigurationError, match="verify_header_async"):
+        guard.verify_header(None)
+
+    priv, jwk = _rsa_pair("kid-sync-rev")
+    jwks_body = encode_json_bytes({"keys": [jwk]})
+    verifier = JWKSVerifier(
+        JWKSConfig(jwks_url="https://idp.example.com/jwks", audience="svc"),
+        sync_client=SyncStubRequester(lambda *_: HttpResponse(200, content=jwks_body)),
+        revocation=revocation,
+    )
+    now = int(time.time())
+    jwks_token = pyjwt.encode(
+        {"sub": "alice", "aud": "svc", "jti": "jti-jwks-1", "iat": now, "exp": now + 120},
+        priv,
+        algorithm="RS256",
+        headers={"kid": "kid-sync-rev"},
+    )
+    with pytest.raises(ImproperConfigurationError, match="verify_token"):
+        verifier.verify_token_sync(jwks_token)
+
+
+def test_hmac_require_jti_degrades_to_none_on_excluded_routes() -> None:
+    """_resolve_hmac_principal degrades NotAuthorizedException from missing jti to None on excluded routes."""
+    plugin = SecurityPlugin(jwt_auth=JWTAuthGuard(_JWT_SECRET, require_jti=True))
+    token_without_jti = _hs256_token({"sub": "alice"})
+    assert plugin._resolve_hmac_principal(f"Bearer {token_without_jti}", excluded=True) is None
+    with pytest.raises(NotAuthorizedException, match="jti"):
+        plugin._resolve_hmac_principal(f"Bearer {token_without_jti}", excluded=False)

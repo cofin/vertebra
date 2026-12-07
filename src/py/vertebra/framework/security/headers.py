@@ -23,14 +23,13 @@ __all__ = (
     "CSPNonce",
     "ContentSecurityPolicy",
     "SecurityHeadersConfig",
-    "_build_security_headers_hook",
-    "_get_or_create_csp_nonce",
 )
 
 type CSPNonce = NamedDependency[str]
 
 SECURITY_HEADERS_OPT_KEY: Final[str] = "security_headers"
 CSP_NONCE_STATE_KEY: Final[str] = "csp_nonce"
+CSP_NONCE_MANAGED_STATE_KEY: Final[str] = "_vertebra_csp_nonce_managed"
 
 
 class CSPMode(StrEnum):
@@ -115,19 +114,6 @@ class SecurityHeadersConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True)
     static: Mapping[str, str] = msgspec.field(default_factory=FrozenDict)
     csp: ContentSecurityPolicy | None = None
 
-    @classmethod
-    def hardened(cls, *, csp: ContentSecurityPolicy | None = None) -> SecurityHeadersConfig:
-        """Construct the recommended opt-in hardened static browser security baseline."""
-        return cls(
-            static={
-                "X-Content-Type-Options": "nosniff",
-                "X-Frame-Options": "DENY",
-                "Referrer-Policy": "no-referrer",
-                "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
-            },
-            csp=csp,
-        )
-
     def __post_init__(self) -> None:
         """Validate RFC 9110 header names/values and reject collisions between static headers and CSP."""
         raw_static: Any = self.static
@@ -163,6 +149,19 @@ class SecurityHeadersConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True)
 
         msgspec.structs.force_setattr(self, "static", FrozenDict(normalized))
 
+    @classmethod
+    def hardened(cls, *, csp: ContentSecurityPolicy | None = None) -> SecurityHeadersConfig:
+        """Construct the recommended opt-in hardened static browser security baseline."""
+        return cls(
+            static={
+                "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+                "Referrer-Policy": "no-referrer",
+                "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+            },
+            csp=csp,
+        )
+
 
 def _get_or_create_csp_nonce(request: Request | None = None) -> str:
     """Return the request-scoped CSP nonce cached in ``request.state['csp_nonce']``, generating one if absent."""
@@ -176,7 +175,7 @@ def _get_or_create_csp_nonce(request: Request | None = None) -> str:
     return nonce
 
 
-def _build_security_headers_hook(
+def build_security_headers_hook(
     default_config: SecurityHeadersConfig,
     route_lookup: Callable[[Request], Route | None],
 ) -> Callable[[Response, Request], None]:

@@ -5,9 +5,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import threading
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import msgspec
 
@@ -15,6 +15,9 @@ from vertebra.framework._exceptions import ServiceUnavailableException
 from vertebra.framework.stores import KeyValueStoreProtocol
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_string
+
+if TYPE_CHECKING:
+    from vertebra.extensions.sqlspec.store import SQLSpecStore
 
 __all__ = (
     "AccessTokenRevocationStore",
@@ -107,8 +110,8 @@ class MemoryAccessTokenRevocationStore:
             ValueError: When ``jti`` or ``subject`` is blank or ``expires_at`` is naive.
             RuntimeError: When ``max_entries`` is configured and full after pruning expired entries.
         """
-        if not jti.strip() or not subject.strip():
-            msg = "Both jti and subject must be non-empty strings"
+        if not _is_strict_text(jti) or not _is_strict_text(subject):
+            msg = "Both jti and subject must be non-empty strings without control characters"
             raise ValueError(msg)
         expiry_utc = _aware_utc(expires_at) if expires_at is not None else None
         now = _aware_utc(self._clock())
@@ -124,7 +127,7 @@ class MemoryAccessTokenRevocationStore:
 
     async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool:
         """Return True when ``(subject, jti)`` has an active unexpired revocation record."""
-        if not jti.strip() or not subject.strip():
+        if not _is_strict_text(jti) or not _is_strict_text(subject):
             return False
         now = _aware_utc(self._clock())
         key = (subject, jti)
@@ -180,8 +183,8 @@ class KVAccessTokenRevocationStore:
         Raises:
             ImproperConfigurationError: When ``store``, ``key_prefix``, ``default_ttl``, or ``clock`` is invalid.
         """
-        if not key_prefix.strip():
-            msg = "KVAccessTokenRevocationStore.key_prefix must be non-empty"
+        if not _is_strict_text(key_prefix):
+            msg = "KVAccessTokenRevocationStore.key_prefix must be non-empty without control characters"
             raise ImproperConfigurationError(msg)
         if default_ttl is not None and default_ttl <= timedelta(0):
             msg = "KVAccessTokenRevocationStore.default_ttl must be positive when set"
@@ -210,8 +213,8 @@ class KVAccessTokenRevocationStore:
             subject: Subject identifier bound to the token.
             expires_at: Optional token expiration timestamp used to bound stored TTL.
         """
-        if not jti.strip() or not subject.strip():
-            msg = "Both jti and subject must be non-empty strings"
+        if not _is_strict_text(jti) or not _is_strict_text(subject):
+            msg = "Both jti and subject must be non-empty strings without control characters"
             raise ValueError(msg)
         expires_in: timedelta | None
         if expires_at is not None:
@@ -225,7 +228,7 @@ class KVAccessTokenRevocationStore:
 
     async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool | RevocationUnavailable:
         """Check whether ``(subject, jti)`` is revoked, failing closed with ``RevocationUnavailable`` on error."""
-        if not jti.strip() or not subject.strip():
+        if not _is_strict_text(jti) or not _is_strict_text(subject):
             return False
         try:
             return bool(await self._store.exists(self._storage_key(subject, jti)))
@@ -243,6 +246,7 @@ class SQLSpecAccessTokenRevocationStore(KVAccessTokenRevocationStore):
     """Fail-closed access-token revocation store backed by a SQLSpec database table."""
 
     __slots__ = ()
+    _store: SQLSpecStore
 
     def __init__(
         self,
@@ -263,7 +267,7 @@ class SQLSpecAccessTokenRevocationStore(KVAccessTokenRevocationStore):
             clock: Callable returning timezone-aware UTC ``datetime``.
         """
         sqlspec_store_cls: Any = import_string("vertebra.extensions.sqlspec.store.SQLSpecStore")
-        backing_store: KeyValueStoreProtocol = sqlspec_store_cls(config, table_name=table_name)
+        backing_store: SQLSpecStore = sqlspec_store_cls(config, table_name=table_name)
         super().__init__(
             backing_store,
             key_prefix=key_prefix,
@@ -273,16 +277,11 @@ class SQLSpecAccessTokenRevocationStore(KVAccessTokenRevocationStore):
 
     async def create_table(self) -> None:
         """Create the backing SQLSpec revocation table and expiry index if absent."""
-        create_fn: Callable[[], Awaitable[None]] | None = getattr(self._store, "create_table", None)
-        if create_fn is not None:
-            await create_fn()
+        await self._store.create_table()
 
     async def purge_expired(self) -> int:
         """Delete expired rows from the backing SQLSpec table and return the removed count."""
-        delete_fn: Callable[[], Awaitable[int]] | None = getattr(self._store, "delete_expired", None)
-        if delete_fn is not None:
-            return int(await delete_fn())
-        return 0
+        return await self._store.delete_expired()
 
 
 class MemorySecurityEpochStore:
@@ -302,8 +301,8 @@ class MemorySecurityEpochStore:
         epochs: dict[str, int] = {}
         if initial_epochs is not None:
             for subject, epoch in initial_epochs.items():
-                if not subject.strip():
-                    msg = "SecurityEpochStore subject must be a non-empty string"
+                if not _is_strict_text(subject):
+                    msg = "SecurityEpochStore subject must be a non-empty string without control characters"
                     raise ImproperConfigurationError(msg)
                 if type(epoch) is not int or not 0 <= epoch <= _MAX_SECURITY_EPOCH:
                     msg = f"SecurityEpochStore epoch must be an integer between 0 and {_MAX_SECURITY_EPOCH}"
@@ -323,8 +322,8 @@ class MemorySecurityEpochStore:
         Raises:
             ValueError: When ``subject`` is blank or the epoch has reached the 64-bit signed maximum.
         """
-        if not subject.strip():
-            msg = "SecurityEpochStore subject must be a non-empty string"
+        if not _is_strict_text(subject):
+            msg = "SecurityEpochStore subject must be a non-empty string without control characters"
             raise ValueError(msg)
         with self._lock:
             current = self._epochs.get(subject, 0)
@@ -338,6 +337,11 @@ class MemorySecurityEpochStore:
 
 _MAX_SECURITY_EPOCH = 9_223_372_036_854_775_807
 _logger = logging.getLogger(__name__)
+
+
+def _is_strict_text(value: str) -> bool:
+    """Return True when ``value`` is non-empty trimmed text without ASCII control characters."""
+    return bool(value) and value == value.strip() and all(ord(ch) >= 32 and ord(ch) != 127 for ch in value)
 
 
 def _utc_now() -> datetime:

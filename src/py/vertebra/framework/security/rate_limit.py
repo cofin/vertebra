@@ -259,7 +259,7 @@ class MemoryRateLimitStore:
             raise ValueError(msg)
         self._max_keys = max_keys
         self._clock: Callable[[], float] = clock or time.monotonic
-        self._buckets: dict[str, tuple[int, int]] = {}
+        self._buckets: dict[str, tuple[float, int, int]] = {}
         self._lock = threading.Lock()
 
     async def hit(
@@ -274,26 +274,27 @@ class MemoryRateLimitStore:
         _validate_hit_args(limit=limit, window_seconds=window_seconds, cost=cost)
         now = float(self._clock())
         slot = int(now // window_seconds)
+        expires_at = (slot + 1) * window_seconds
         with self._lock:
             existing = self._buckets.get(key)
-            if existing is None or existing[0] != slot:
+            if existing is None or existing[0] <= now or existing[1] != slot or existing[0] != expires_at:
                 if key not in self._buckets and len(self._buckets) >= self._max_keys:
-                    self._evict_locked(slot)
+                    self._evict_locked(now)
                 count = cost
             else:
-                count = existing[1] + cost
-            self._buckets[key] = (slot, count)
+                count = existing[2] + cost
+            self._buckets[key] = (expires_at, slot, count)
         if count <= limit:
             return RateLimitDecision(allowed=True)
-        retry_after = max(1, math.ceil((slot + 1) * window_seconds - now))
+        retry_after = max(1, math.ceil(expires_at - now))
         return RateLimitDecision(allowed=False, retry_after=retry_after)
 
-    def _evict_locked(self, current_slot: int) -> None:
-        stale = [k for k, (slot, _count) in self._buckets.items() if slot != current_slot]
-        for k in stale:
+    def _evict_locked(self, now: float) -> None:
+        expired = [k for k, (expires_at, _slot, _count) in self._buckets.items() if expires_at <= now]
+        for k in expired:
             del self._buckets[k]
         if len(self._buckets) >= self._max_keys:
-            oldest = next(iter(self._buckets))
+            oldest = min(self._buckets.items(), key=lambda item: item[1][0])[0]
             del self._buckets[oldest]
 
 
@@ -636,7 +637,11 @@ def _resolve_sql_dialect(config: Any) -> str:
                 return "postgres"
             if "sqlite" in lowered:
                 return "sqlite"
-    return "sqlite"
+    msg = (
+        f"Unsupported SQLSpec dialect for SQLSpecRateLimitStore: {type(config).__name__!r}; "
+        "only PostgreSQL and SQLite dialects are supported"
+    )
+    raise ImproperConfigurationError(msg)
 
 
 def _extract_count(row: Any) -> int:

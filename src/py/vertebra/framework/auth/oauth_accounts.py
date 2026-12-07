@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
+import logging
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Final, Literal, Protocol, runtime_checkable
 
+import anyio
 import msgspec
 
 from vertebra._vertebra import HttpClientError
@@ -20,7 +21,7 @@ from vertebra.framework.auth.oauth import (
     OAuthIdentity,
     ProviderTokenSet,
 )
-from vertebra.framework.security._crypto import AESGCMSecretProtector, ProtectedSecret, SecretProtector
+from vertebra.framework.security._crypto import ProtectedSecret, SecretProtector
 from vertebra.framework.security.events import SecurityEvent, SecurityEventSink, emit_security_event
 from vertebra.framework.security.revocation import SecurityEpochStore
 from vertebra.typing import ImproperConfigurationError
@@ -1242,26 +1243,42 @@ class OAuthAccountService:
             )
             return outcome
         if stored is not None and self._oauth_client is not None:
-            tokens = decode_provider_tokens(
-                stored.protected,
-                self._protector,
-                account_id=account_id,
-                provider=provider,
-            )
-            failed = await self._revoke_upstream_tokens(provider, tokens)
-            if failed:
+            try:
+                tokens = decode_provider_tokens(
+                    stored.protected,
+                    self._protector,
+                    account_id=account_id,
+                    provider=provider,
+                )
+            except Exception:
+                _logger.exception("OAuth token decryption failed during unlink for provider %r", provider)
                 failure = OAuthRevocationFailure(
                     provider_account_id=stored.reference.provider_account_id,
                     account_id=account_id,
                     provider=provider,
                     provider_subject=provider_subject,
-                    failed_token_types=failed,
+                    failed_token_types=_REVOCABLE_TOKEN_TYPES,
                     occurred_at=now,
                     protected=stored.protected,
-                    last_error="upstream_revocation_failed",
+                    last_error="token_decryption_failed",
                 )
                 await self._store.stage_revocation_retry(failure)
                 outcome = msgspec.structs.replace(outcome, revocation_failed=True)
+            else:
+                failed = await self._revoke_upstream_tokens(provider, tokens)
+                if failed:
+                    failure = OAuthRevocationFailure(
+                        provider_account_id=stored.reference.provider_account_id,
+                        account_id=account_id,
+                        provider=provider,
+                        provider_subject=provider_subject,
+                        failed_token_types=failed,
+                        occurred_at=now,
+                        protected=stored.protected,
+                        last_error="upstream_revocation_failed",
+                    )
+                    await self._store.stage_revocation_retry(failure)
+                    outcome = msgspec.structs.replace(outcome, revocation_failed=True)
         await self._emit(
             operation="oauth.account.unlink",
             outcome=outcome.status.value,
@@ -1629,15 +1646,18 @@ class OAuthAccountService:
                 del self._refresh_locks[key]
 
 
+_ASCII_CONTROL_LIMIT: Final[int] = 32
+_ASCII_DELETE: Final[int] = 127
 _MAX_EPOCH: Final[int] = (1 << 63) - 1
 _REVOCABLE_TOKEN_TYPES: Final[frozenset[str]] = frozenset({"access_token", "refresh_token"})
+_logger = logging.getLogger(__name__)
 
 
 class _RefreshLockEntry:
     __slots__ = ("lock", "references")
 
     def __init__(self) -> None:
-        self.lock = asyncio.Lock()
+        self.lock = anyio.Lock()
         self.references = 0
 
 
@@ -1655,7 +1675,7 @@ def _aware_utc(value: datetime) -> datetime:
 def _is_strict_text(value: str) -> bool:
     if not value or value != value.strip():
         return False
-    return all(ord(ch) >= 32 for ch in value)
+    return all(ord(ch) >= _ASCII_CONTROL_LIMIT and ord(ch) != _ASCII_DELETE for ch in value)
 
 
 def _is_valid_link_purpose(value: str) -> bool:
@@ -1679,6 +1699,4 @@ def _provider_account_id(provider: str, issuer: str, subject: str) -> str:
 
 
 def _needs_rotation(protector: SecretProtector, protected: ProtectedSecret) -> bool:
-    if isinstance(protector, AESGCMSecretProtector):
-        return protector.needs_rotation(protected)
     return protected.key_version != protector.active_key_version

@@ -249,6 +249,25 @@ class ServerSideSessionConfig(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
         """Build a ``ServerSideSessionMiddleware`` bound to this configuration and optional store resolver."""
         return ServerSideSessionMiddleware(self, store_resolver=store_resolver)
 
+    def __repr__(self) -> str:
+        """Return a redacted representation omitting signing secrets."""
+        return (
+            f"ServerSideSessionConfig(secret=<redacted>, "
+            f"fallback_secrets=<{len(self.fallback_secrets)} redacted>, "
+            f"use_hkdf={self.use_hkdf!r}, "
+            f"store={self.store!r}, "
+            f"cookie_name={self.cookie_name!r}, "
+            f"max_age={self.max_age!r}, "
+            f"renew_on_access={self.renew_on_access!r}, "
+            f"path={self.path!r}, "
+            f"domain={self.domain!r}, "
+            f"secure={self.secure!r}, "
+            f"httponly={self.httponly!r}, "
+            f"samesite={self.samesite!r}, "
+            f"key_prefix={self.key_prefix!r}, "
+            f"exclude_paths={self.exclude_paths!r})"
+        )
+
 
 class ServerSideSessionMiddleware:
     """Native Vertebra HTTP middleware persisting HMAC-signed server-side sessions in a key-value store."""
@@ -259,7 +278,6 @@ class ServerSideSessionMiddleware:
         "_cookie_suffix",
         "_exclude_patterns",
         "_expired_cookie_header",
-        "_key",
         "_key_prefix",
         "_key_ring",
         "_store",
@@ -277,7 +295,6 @@ class ServerSideSessionMiddleware:
         self._cookie_name: str = config.effective_cookie_name
         base_ring = KeyRing(config.secret, config.fallback_secrets, min_length=1)
         self._key_ring: KeyRing = base_ring.derive(_SESSION_COOKIE_HKDF_INFO) if config.use_hkdf else base_ring
-        self._key: bytes = self._key_ring.primary
         self._key_prefix: str = config.key_prefix
         self._exclude_patterns: _NormalizedExcludePatterns = _normalize_exclude_patterns(config.exclude_paths)
         self._cookie_suffix: str = self._build_cookie_suffix(config)

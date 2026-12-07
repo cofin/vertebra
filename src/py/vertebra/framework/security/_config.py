@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal
 
@@ -92,6 +93,16 @@ class CsrfConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             msg = f"Cookie {self.cookie_name!r} uses '__Secure-' and requires secure=True"
             raise ImproperConfigurationError(msg)
 
+    def __repr__(self) -> str:
+        """Return a redacted representation omitting the HMAC signing secret."""
+        return (
+            f"CsrfConfig(secret=<redacted>, cookie_name={self.cookie_name!r}, "
+            f"header_name={self.header_name!r}, safe_methods={self.safe_methods!r}, "
+            f"exclude_paths={self.exclude_paths!r}, secure={self.secure!r}, "
+            f"samesite={self.samesite!r}, path={self.path!r}, domain={self.domain!r}, "
+            f"httponly={self.httponly!r}, allow_insecure={self.allow_insecure!r})"
+        )
+
 
 class RateLimitConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Rate limit configuration supporting process-local Rust token buckets and shared async stores.
@@ -129,8 +140,13 @@ class RateLimitConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 msg = f"RateLimitConfig.{field_name} must be at least 1"
                 raise ValueError(msg)
         raw_window: Any = self.window_seconds
-        if isinstance(raw_window, bool) or raw_window <= 0:
-            msg = "RateLimitConfig.window_seconds must be at least 1"
+        if (
+            isinstance(raw_window, bool)
+            or not isinstance(raw_window, (int, float))
+            or not math.isfinite(raw_window)
+            or raw_window <= 0
+        ):
+            msg = "RateLimitConfig.window_seconds must be a finite positive number"
             raise ValueError(msg)
         if self.limit is not None:
             raw_limit: Any = self.limit

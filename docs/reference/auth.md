@@ -217,6 +217,8 @@ Authentication, layered policies, authorization guards, first-party sessions, CS
         - begin
         - complete
         - exchange_handoff
+        - refresh_token
+        - revoke_token
         - aclose
 
 ## Apple & Android App Associations

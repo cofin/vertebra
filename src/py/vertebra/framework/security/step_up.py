@@ -322,15 +322,17 @@ class StepUpService:
             raise ValueError(msg)
         if authenticated_at is not None:
             auth_utc = _aware_utc(authenticated_at)
-            if auth_utc > now or now - auth_utc > effective_ttl:
+            if auth_utc > now or now - auth_utc >= effective_ttl:
                 msg = "Step-up factor evidence is stale or timestamped in the future"
                 raise ValueError(msg)
+        else:
+            auth_utc = now
         raw_token = self._entropy(_STEP_UP_TOKEN_BYTES)
         if type(raw_token) is not bytes or len(raw_token) != _STEP_UP_TOKEN_BYTES:
             msg = f"StepUpService entropy must return {_STEP_UP_TOKEN_BYTES} bytes"
             raise ValueError(msg)
         token = _encode_token(raw_token)
-        expires_at = now + effective_ttl
+        expires_at = min(now + effective_ttl, auth_utc + effective_ttl)
         grant_state = StepUpGrantState(
             grant_digest=_grant_digest(self._keys.primary, token),
             transport_digest=_transport_digest(self._keys.primary, transport_binding),
@@ -339,7 +341,7 @@ class StepUpService:
             purpose=purpose,
             methods=frozenset(methods),
             traits=frozenset(traits),
-            authenticated_at=now,
+            authenticated_at=auth_utc,
             expires_at=expires_at,
         )
         await self._store.put(grant_state)
@@ -425,7 +427,7 @@ def _is_strict_text(value: str) -> bool:
     """Return True when ``value`` is bounded non-empty trimmed text without ASCII control characters."""
     if not value or value != value.strip() or len(value.encode("utf-8")) > _MAX_CONTEXT_TEXT_BYTES:
         return False
-    return all(ord(ch) >= 32 for ch in value)
+    return all(ord(ch) >= 32 and ord(ch) != 127 for ch in value)
 
 
 def _valid_security_epoch(value: int) -> bool:

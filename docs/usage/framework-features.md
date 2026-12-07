@@ -208,13 +208,16 @@ import msgspec
 from vertebra import TypeDependency, Vertebra, get, post
 from vertebra.framework.security import (
     AuthorizationSnapshot,
+    CsrfConfig,
     CurrentUser,
     JWTAuthGuard,
+    MemorySessionStore,
     Principal,
     PublicController,
     SecureController,
     SecurityConfig,
     SecurityPlugin,
+    SessionAuthMechanism,
     all_of,
     any_of,
     at_least,
@@ -270,7 +273,7 @@ class OrdersController(SecureController):
 
     @post(
         "/",
-        auth=any_of("jwt", "session"),
+        auth=any_of("bearer", "session"),
         guards=[requires_role("staff"), requires_scope("orders:write")],
     )
     async def create_order(
@@ -280,11 +283,11 @@ class OrdersController(SecureController):
     ) -> dict[str, object]:
         return {"email": user.email, "roles": sorted(authz.roles)}
 
-    @post("/approve", auth=all_of("jwt", "session"))
+    @post("/approve", auth=all_of("bearer", "session"))
     async def approve(self, user: CurrentUser[Account]) -> dict[str, str]:
         return {"approved_by": user.account_id}
 
-    @post("/audit", auth=at_least(1, "jwt", "session"))
+    @post("/audit", auth=at_least(1, "bearer", "session"))
     async def audit(self, user: CurrentUser[Account]) -> dict[str, str]:
         return {"audited_by": user.account_id}
 
@@ -295,6 +298,10 @@ app = Vertebra(
         SecurityPlugin(
             SecurityConfig(
                 require_default=True,
+                csrf=CsrfConfig(
+                    secret=os.environ.get("APP_CSRF_SECRET", "dev-secret"),
+                ),
+                mechanisms=(SessionAuthMechanism(MemorySessionStore()),),
                 identity_resolver=resolve_account,
                 authorization_resolver=resolve_authz,
             ),
@@ -418,6 +425,7 @@ from datetime import timedelta
 
 from vertebra import TypeDependency, Vertebra, post
 from vertebra.framework.security import (
+    AssuranceTrait,
     JWTAuthGuard,
     MemoryAccessTokenRevocationStore,
     MemoryRateLimitStore,
@@ -445,7 +453,7 @@ step_up = StepUpService(
         requires_tenant_role("admin", tenant_parameter="tenant_id"),
         requires_resource_permission("billing", "write"),
         requires_assurance(
-            traits=("phishing-resistant",),
+            traits=(AssuranceTrait.PHISHING_RESISTANT,),
             max_age=timedelta(minutes=5),
             purpose="billing-update",
         ),

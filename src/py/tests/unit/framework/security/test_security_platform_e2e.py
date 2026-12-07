@@ -718,6 +718,50 @@ def test_e2e_hardened_headers_csp_nonce_inertia_and_session_rotation() -> None:
         assert stale_state.json() == {"user_id": None, "cart": None}
 
 
+def test_e2e_inertia_csp_nonce_populated_without_di_and_ignores_spoofed_header() -> None:
+    """Inertia routes without CSPNonce DI get matching HTML and CSP header nonces and ignore X-CSP-Nonce."""
+    csp = ContentSecurityPolicy(
+        directives={"default-src": ("'self'",), "script-src": ("'self'",)},
+        mode=CSPMode.ENFORCE,
+        nonce_directives=("script-src",),
+    )
+    headers_cfg = SecurityHeadersConfig.hardened(csp=csp)
+
+    @get("/dashboard")
+    def dashboard() -> InertiaResponse:
+        return inertia("Dashboard", {"ready": True})
+
+    @get("/raw-inertia", opt={"security_headers": False})
+    def raw_inertia() -> InertiaResponse:
+        return inertia("Raw", {"ready": True})
+
+    app = Vertebra(
+        route_handlers=[dashboard, raw_inertia],
+        plugins=[
+            SecurityPlugin(SecurityConfig(headers=headers_cfg)),
+            InertiaPlugin(
+                InertiaConfig(
+                    enabled=True,
+                    root_template="<!doctype html><html><head></head><body><!--inertia--></body></html>",
+                )
+            ),
+        ],
+    )
+
+    with TestClient(app) as client:
+        res = client.get("/dashboard", headers={"X-CSP-Nonce": "spoofed-client-nonce"})
+        assert res.status_code == 200
+        csp_header = res.headers["content-security-policy"]
+        script_nonce = _extract_inertia_script_nonce(res.text)
+        assert script_nonce != "spoofed-client-nonce"
+        assert "spoofed-client-nonce" not in res.text
+        assert f"'nonce-{script_nonce}'" in csp_header
+
+        raw_res = client.get("/raw-inertia", headers={"X-CSP-Nonce": "spoofed-client-nonce"})
+        assert raw_res.status_code == 200
+        assert "spoofed-client-nonce" not in raw_res.text
+
+
 @pytest.mark.anyio
 async def test_e2e_local_auth_mfa_jwt_revocation_outage_and_api_key_restrictions() -> None:
     """Exercise register, email verification, local login, TOTP MFA, JWTAuthGuard revocation/503 outage, and scoped API keys."""

@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from cryptography.exceptions import InvalidTag
 from litestar_security.accounts import operations as litestar_operations
+from sqlspec.adapters.aiosqlite import AiosqliteConfig
 
 from vertebra.framework.security import _crypto as crypto_mod
 from vertebra.framework.security._crypto import (
@@ -65,6 +66,15 @@ from vertebra.framework.security.revocation import (
     MemorySecurityEpochStore,
     RevocationUnavailable,
     SecurityEpochStore,
+    SQLSpecAccessTokenRevocationStore,
+)
+from vertebra.framework.security.sessions import (
+    AuthSession,
+    KVSessionStore,
+    MemorySessionStore,
+    SessionAuthMechanism,
+    SessionBindingConfig,
+    SQLSpecSessionStore,
 )
 from vertebra.framework.security.step_up import (
     MAX_STEP_UP_TTL,
@@ -76,6 +86,7 @@ from vertebra.framework.security.step_up import (
 )
 from vertebra.framework.stores import MemoryStore
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.utils.serializers import encode_json_bytes
 from vertebra.utils.validation import FrozenDict
 
 
@@ -575,4 +586,332 @@ async def test_step_up_service_bindings_single_use_ttl_and_key_rotation() -> Non
             purpose="account.delete",
             transport_binding=b"session-id-xyz",
             authenticated_at=clock.current - timedelta(minutes=10),
+        )
+
+
+def test_keyring_non_ascii_signatures_return_false_without_type_error() -> None:
+    """KeyRing.verify and needs_rotation handle untrusted non-ASCII inputs cleanly."""
+    ring = KeyRing(b"a" * 32, (b"b" * 32,))
+    for bad_sig in ("caf\u00e9", "\U0001f512" * 16, "deadbeef\u00e9", "\u2603"):
+        assert ring.verify(b"payload", bad_sig) is False
+        assert ring.needs_rotation(b"payload", bad_sig) is False
+
+    with pytest.raises(ValueError, match="key_version"):
+        ProtectedSecret(key_version="v1\x7f", ciphertext=b"abc", nonce=b"0" * 12)
+    with pytest.raises(ImproperConfigurationError, match="key_version"):
+        SecretProtectorKey(key_version="v1\x7f", key=b"1" * 32)
+
+
+@pytest.mark.anyio
+async def test_step_up_issue_preserves_factor_recency_and_bounds_expiry() -> None:
+    """StepUpService.issue preserves authenticated_at and bounds expires_at to auth_utc + ttl."""
+    clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+    store = MemoryStepUpStore(clock=clock)
+    service = StepUpService(store, secret=b"s" * 32, ttl=timedelta(minutes=5), clock=clock)
+
+    verified_three_minutes_ago = clock.current - timedelta(minutes=3)
+    cred = await service.issue(
+        principal_id="user-42",
+        security_epoch=1,
+        purpose="billing.payout",
+        transport_binding=b"session-abc",
+        authenticated_at=verified_three_minutes_ago,
+    )
+    expected_expiry = verified_three_minutes_ago + timedelta(minutes=5)
+    assert cred.expires_at == expected_expiry
+
+    clock.advance(timedelta(minutes=1, seconds=59))
+    grant = await service.verify(
+        cred.token,
+        principal_id="user-42",
+        security_epoch=1,
+        purpose="billing.payout",
+        transport_binding=b"session-abc",
+    )
+    assert grant is not None
+    assert grant.authenticated_at == verified_three_minutes_ago
+    assert grant.expires_at == expected_expiry
+
+    second_auth_time = clock.current - timedelta(minutes=3)
+    second_cred = await service.issue(
+        principal_id="user-42",
+        security_epoch=1,
+        purpose="billing.payout",
+        transport_binding=b"session-abc",
+        authenticated_at=second_auth_time,
+    )
+    clock.advance(timedelta(minutes=2))
+    assert (
+        await service.verify(
+            second_cred.token,
+            principal_id="user-42",
+            security_epoch=1,
+            purpose="billing.payout",
+            transport_binding=b"session-abc",
+        )
+        is None
+    )
+
+    with pytest.raises(ValueError, match="stale"):
+        await service.issue(
+            principal_id="user-42",
+            security_epoch=1,
+            purpose="billing.payout",
+            transport_binding=b"session-abc",
+            authenticated_at=clock.current - timedelta(minutes=5),
+        )
+
+
+class _RecordingKVStore:
+    """MemoryStore wrapper recording set TTLs for account index verification."""
+
+    def __init__(self) -> None:
+        self._inner = MemoryStore()
+        self.set_ttls: dict[str, list[int | timedelta | None]] = {}
+
+    async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+        return await self._inner.get(key, renew_for=renew_for)
+
+    async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
+        self.set_ttls.setdefault(key, []).append(expires_in)
+        await self._inner.set(key, value, expires_in=expires_in)
+
+    async def delete(self, key: str) -> None:
+        await self._inner.delete(key)
+
+    async def delete_all(self) -> None:
+        await self._inner.delete_all()
+
+    async def exists(self, key: str) -> bool:
+        return await self._inner.exists(key)
+
+    async def expires_in(self, key: str) -> int | None:
+        return await self._inner.expires_in(key)
+
+
+@pytest.mark.anyio
+async def test_kv_session_store_same_id_rebind_mixed_ttls_and_index_ttl_preservation() -> None:
+    """KVSessionStore preserves same-ID rebind, mixed-TTL account index bounds, and legacy index compatibility."""
+    clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+    backend = _RecordingKVStore()
+    store = KVSessionStore(backend, clock=clock)
+
+    long_session = AuthSession(
+        session_id="sid-long",
+        account_id="acct-1",
+        security_epoch=1,
+        created_at=clock.current,
+        authenticated_at=clock.current,
+        last_seen_at=clock.current,
+        expires_at=clock.current + timedelta(days=30),
+    )
+    short_session = AuthSession(
+        session_id="sid-short",
+        account_id="acct-1",
+        security_epoch=1,
+        created_at=clock.current,
+        authenticated_at=clock.current,
+        last_seen_at=clock.current,
+        expires_at=clock.current + timedelta(minutes=5),
+    )
+    await store.create(long_session)
+    await store.create(short_session)
+
+    account_key = store._account_key("acct-1")
+    recorded_ttls = backend.set_ttls[account_key]
+    assert len(recorded_ttls) == 2
+    assert recorded_ttls[0] == 30 * 86400
+    assert recorded_ttls[1] == 30 * 86400
+
+    same_id_replacement = AuthSession(
+        session_id="sid-long",
+        account_id="acct-1",
+        security_epoch=2,
+        created_at=clock.current,
+        authenticated_at=clock.current,
+        last_seen_at=clock.current,
+        expires_at=clock.current + timedelta(days=30),
+    )
+    rebound = await store.rebind("sid-long", same_id_replacement)
+    assert rebound == same_id_replacement
+    loaded = await store.get("sid-long")
+    assert loaded == same_id_replacement
+
+    assert await store.revoke("sid-short") is True
+    after_revoke_ttl = backend.set_ttls[account_key][-1]
+    assert after_revoke_ttl == 30 * 86400
+
+    ephemeral_session = AuthSession(
+        session_id="sid-ephemeral",
+        account_id="acct-1",
+        security_epoch=2,
+        created_at=clock.current,
+        authenticated_at=clock.current,
+        last_seen_at=clock.current,
+        expires_at=clock.current + timedelta(minutes=2),
+    )
+    await store.create(ephemeral_session)
+    clock.advance(timedelta(minutes=3))
+    remaining_sessions = await store.list_for_account("acct-1")
+    assert [item.session_id for item in remaining_sessions] == ["sid-long"]
+    after_prune_ttl = backend.set_ttls[account_key][-1]
+    assert isinstance(after_prune_ttl, int)
+    assert after_prune_ttl == 30 * 86400 - 180
+
+    keep_short = AuthSession(
+        session_id="sid-keep-short",
+        account_id="acct-1",
+        security_epoch=2,
+        created_at=clock.current,
+        authenticated_at=clock.current,
+        last_seen_at=clock.current,
+        expires_at=clock.current + timedelta(minutes=10),
+    )
+    await store.create(keep_short)
+    assert await store.revoke_others("acct-1", "sid-keep-short") == 1
+    after_revoke_others_ttl = backend.set_ttls[account_key][-1]
+    assert after_revoke_others_ttl == 600
+
+    assert await store.revoke("sid-keep-short") is True
+    assert await backend.exists(account_key) is False
+
+    legacy_session = AuthSession(
+        session_id="sid-legacy",
+        account_id="acct-legacy",
+        security_epoch=1,
+        created_at=clock.current,
+        authenticated_at=clock.current,
+        last_seen_at=clock.current,
+        expires_at=clock.current + timedelta(hours=2),
+    )
+    await store.create(legacy_session)
+    legacy_account_key = store._account_key("acct-legacy")
+    await backend.set(legacy_account_key, encode_json_bytes(["sid-legacy"]), expires_in=7200)
+    listed_legacy = await store.list_for_account("acct-legacy")
+    assert listed_legacy == (legacy_session,)
+
+
+def test_session_auth_mechanism_exposes_session_and_binding_cookie_metadata() -> None:
+    """SessionAuthMechanism exposes both session and binding cookie names without breaking OpenAPI scheme."""
+    binding = SessionBindingConfig(pepper=b"b" * 32, cookie_name="__Host-vtb-binding")
+    mech_with_binding = SessionAuthMechanism(
+        MemorySessionStore(),
+        binding=binding,
+        session_cookie="__Host-app-session",
+    )
+    assert mech_with_binding.session_cookie_name == "__Host-app-session"
+    assert mech_with_binding.cookie_name == "__Host-app-session"
+    assert mech_with_binding.binding_cookie_name == "__Host-vtb-binding"
+    assert mech_with_binding.cookie_names == ("__Host-app-session", "__Host-vtb-binding")
+
+    descriptor = mech_with_binding.as_mechanism()
+    assert descriptor.security_scheme is not None
+    assert descriptor.security_scheme["type"] == "apiKey"
+    assert descriptor.security_scheme["in"] == "cookie"
+    assert descriptor.security_scheme["name"] == "__Host-vtb-binding"
+    assert descriptor.security_scheme["x-session-cookie"] == "__Host-app-session"
+
+    mech_without_binding = SessionAuthMechanism(MemorySessionStore())
+    assert mech_without_binding.session_cookie_name == "__Host-session"
+    assert mech_without_binding.binding_cookie_name is None
+    assert mech_without_binding.cookie_names == ("__Host-session",)
+    plain_descriptor = mech_without_binding.as_mechanism()
+    assert plain_descriptor.security_scheme is not None
+    assert plain_descriptor.security_scheme["name"] == "__Host-session"
+    assert "x-session-cookie" not in plain_descriptor.security_scheme
+
+
+@pytest.mark.anyio
+async def test_sqlspec_revocation_and_session_store_direct_table_and_purge(tmp_path: Any) -> None:
+    """SQLSpecAccessTokenRevocationStore and SQLSpecSessionStore directly create tables and purge expired rows."""
+    clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+    sqlite_cfg = AiosqliteConfig(connection_config={"database": str(tmp_path / "security_stores.db")})
+    try:
+        revocation = SQLSpecAccessTokenRevocationStore(sqlite_cfg, clock=clock)
+        await revocation.create_table()
+        await revocation.revoke("jti-1", subject="user-1", expires_at=clock.current + timedelta(minutes=5))
+        assert await revocation.is_access_token_revoked("jti-1", subject="user-1") is True
+        assert await revocation.purge_expired() == 0
+
+        sessions = SQLSpecSessionStore(sqlite_cfg, clock=clock)
+        await sessions.create_table()
+        record = AuthSession(
+            session_id="sqlspec-sid",
+            account_id="acct-1",
+            security_epoch=1,
+            created_at=clock.current,
+            authenticated_at=clock.current,
+            last_seen_at=clock.current,
+            expires_at=clock.current + timedelta(minutes=5),
+        )
+        await sessions.create(record)
+        assert await sessions.get("sqlspec-sid") == record
+        assert await sessions.purge_expired() == 0
+    finally:
+        await sqlite_cfg.close_pool()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad_char", ["\x00", "\n", "\x1f", "\x7f"])
+async def test_uniform_control_char_rejection_across_security_primitives(bad_char: str) -> None:
+    """Revocation, rate-limit operations, step-up, and session primitives reject ASCII control and DEL chars."""
+    bad_value = f"abc{bad_char}def"
+    clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+
+    mem_rev = MemoryAccessTokenRevocationStore(clock=clock)
+    with pytest.raises(ValueError, match="control"):
+        await mem_rev.revoke(bad_value, subject="user-1")
+    with pytest.raises(ValueError, match="control"):
+        await mem_rev.revoke("jti-1", subject=bad_value)
+    assert await mem_rev.is_access_token_revoked(bad_value, subject="user-1") is False
+
+    with pytest.raises(ImproperConfigurationError, match="control"):
+        KVAccessTokenRevocationStore(MemoryStore(), key_prefix=bad_value)
+    kv_rev = KVAccessTokenRevocationStore(MemoryStore(), clock=clock)
+    with pytest.raises(ValueError, match="control"):
+        await kv_rev.revoke(bad_value, subject="user-1")
+
+    with pytest.raises(ImproperConfigurationError, match="control"):
+        MemorySecurityEpochStore({bad_value: 1})
+    epochs = MemorySecurityEpochStore()
+    with pytest.raises(ValueError, match="control"):
+        await epochs.bump_epoch(bad_value)
+
+    with pytest.raises(ValueError, match="control"):
+        RateLimitAttempt(operation=bad_value)
+    with pytest.raises(ValueError, match="control"):
+        RateLimitAttempt(operation=LOGIN, client_key=bad_value)
+    with pytest.raises(ImproperConfigurationError, match="control"):
+        FixedWindowOperationRateLimiter(MemoryStore(), key_prefix=bad_value)
+    guard = OperationRateLimitGuard(UnlimitedRateLimiter(), pepper=b"p" * 32)
+    with pytest.raises(ValueError, match="control"):
+        guard.subject_digest(bad_value)
+
+    step_up = StepUpService(MemoryStepUpStore(clock=clock), secret=b"s" * 32, clock=clock)
+    with pytest.raises(ValueError, match="strict text"):
+        await step_up.issue(
+            principal_id=bad_value,
+            security_epoch=1,
+            purpose="billing.payout",
+            transport_binding=b"session",
+        )
+    with pytest.raises(ValueError, match="strict text"):
+        await step_up.issue(
+            principal_id="user-1",
+            security_epoch=1,
+            purpose=bad_value,
+            transport_binding=b"session",
+        )
+
+    with pytest.raises(ImproperConfigurationError, match="control"):
+        KVSessionStore(MemoryStore(), key_prefix=bad_value)
+    with pytest.raises(ValueError, match="strict text"):
+        AuthSession(
+            session_id=bad_value,
+            account_id="acct-1",
+            security_epoch=1,
+            created_at=clock.current,
+            authenticated_at=clock.current,
+            last_seen_at=clock.current,
+            expires_at=clock.current + timedelta(minutes=5),
         )

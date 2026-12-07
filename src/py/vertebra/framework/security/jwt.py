@@ -19,6 +19,7 @@ from vertebra.framework.security.revocation import (
     RevocationUnavailable,
     RevocationUnavailableError,
 )
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
 from vertebra.utils.validation import validate_https_url, validate_strict_audiences
@@ -98,6 +99,9 @@ class JWTAuthGuard:
         ``issuer`` and ``audience`` set the expected values for this call and
         default to the ones the guard was constructed with.
         """
+        if self._revocation is not None:
+            msg = "JWTAuthGuard with revocation configured requires async verification via verify_token_async()"
+            raise ImproperConfigurationError(msg)
         claims = self._verify_claims_sync(token, issuer=issuer, audience=audience)
         if self._require_jti:
             _require_jti_claim(claims)
@@ -133,6 +137,9 @@ class JWTAuthGuard:
 
         ``issuer`` and ``audience`` are passed to ``verify_token``.
         """
+        if self._revocation is not None:
+            msg = "JWTAuthGuard with revocation configured requires async verification via verify_header_async()"
+            raise ImproperConfigurationError(msg)
         token = _extract_bearer_token(header_value, scheme=self._scheme)
         if token is None:
             return None
@@ -324,6 +331,9 @@ class JWKSVerifier:
         default to the verifier's configuration. A token that carries an ``aud``
         claim is rejected when no audience is expected.
         """
+        if self._revocation is not None:
+            msg = "JWKSVerifier with revocation configured requires async verification via verify_token() or verify_header()"
+            raise ImproperConfigurationError(msg)
         alg, kid, signing_key = self._prepare_token_lookup(token)
         if signing_key is None:
             with self._sync_lock:

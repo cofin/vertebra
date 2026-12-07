@@ -472,6 +472,11 @@ class LiveStateTicketMount:
         if session is None or not _active(session, self._clock()):
             await _response(send, 401, [*headers_out, ("www-authenticate", "Bearer")])
             return
+        epoch_status = await self._check_security_epoch(session)
+        if epoch_status is not None:
+            response_headers = [*headers_out, ("www-authenticate", "Bearer")] if epoch_status == 401 else headers_out
+            await _response(send, epoch_status, response_headers)
+            return
         try:
             request = decode_json(await _read_body(receive), type=_TicketRequest)
         except (msgspec.DecodeError, ValueError):
@@ -630,8 +635,10 @@ class LiveStateTicketMount:
                 await send({"type": "websocket.send", "bytes": payload})
 
     async def _check_security_epoch(self, session: RealtimeSession) -> int | None:
-        if self._current_security_epoch is None or session.security_epoch is None:
+        if self._current_security_epoch is None:
             return None
+        if session.security_epoch is None:
+            return 401
         try:
             current_epoch = await _resolve_security_epoch(self._current_security_epoch, session.principal.subject)
         except WebSocketConnectTokenUnavailableError:

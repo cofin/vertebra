@@ -137,47 +137,32 @@ def _build_security_routes_report(app: Any) -> _SecurityRoutesReport:
 
     for item in raw_routes:
         if isinstance(item, Route):
+            path = item.path
+            method = item.method.upper()
             raw_plan = item.opt.get(RUNTIME_PLAN_OPT_KEY)
-            plan = raw_plan if isinstance(raw_plan, SecurityRuntimePlan) else None
-            policy = _policy_label(plan)
-            user_guards = _extract_user_guards(item.guards)
-            is_excluded = policy == "exclude"
-            has_excluded_guards = is_excluded and bool(user_guards)
-            if is_excluded:
-                excluded_count += 1
-            if has_excluded_guards:
-                excluded_with_guards_count += 1
-            entries.append(
-                _SecurityRouteEntry(
-                    path=item.path,
-                    method=item.method.upper(),
-                    policy=policy,
-                    auth=plan is not None and not plan.is_excluded and not plan.is_public,
-                    csrf=_csrf_label(plan),
-                    guards=user_guards,
-                    excluded_with_guards=has_excluded_guards,
-                )
-            )
-            continue
+            raw_guards: Any = item.guards
+        else:
+            raw_path = getattr(item, "path", None)
+            if not isinstance(raw_path, str):
+                continue
+            path = raw_path
+            method = str(getattr(item, "method", "ANY")).upper()
+            raw_opt = getattr(item, "opt", None)
+            raw_plan = raw_opt.get(RUNTIME_PLAN_OPT_KEY) if isinstance(raw_opt, Mapping) else None
+            raw_guards = getattr(item, "guards", ())
 
-        raw_path = getattr(item, "path", None)
-        if not isinstance(raw_path, str):
-            continue
-        raw_opt = getattr(item, "opt", None)
-        raw_plan = raw_opt.get(RUNTIME_PLAN_OPT_KEY) if isinstance(raw_opt, Mapping) else None
         plan = raw_plan if isinstance(raw_plan, SecurityRuntimePlan) else None
         policy = _policy_label(plan)
-        user_guards = _extract_user_guards(getattr(item, "guards", ()))
+        user_guards = _extract_user_guards(raw_guards)
         is_excluded = policy == "exclude"
         has_excluded_guards = is_excluded and bool(user_guards)
         if is_excluded:
             excluded_count += 1
         if has_excluded_guards:
             excluded_with_guards_count += 1
-        method = str(getattr(item, "method", "ANY")).upper()
         entries.append(
             _SecurityRouteEntry(
-                path=raw_path,
+                path=path,
                 method=method,
                 policy=policy,
                 auth=plan is not None and not plan.is_excluded and not plan.is_public,

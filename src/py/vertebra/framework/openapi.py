@@ -44,7 +44,7 @@ from vertebra.framework.params import (
     extract_param_declaration,
     merge_parameter_kwargs,
 )
-from vertebra.framework.security import Principal, SecurityContext
+from vertebra.framework.security import AuthorizationSnapshot, Principal, SecurityContext
 from vertebra.framework.security._policy import (
     RUNTIME_PLAN_OPT_KEY,
     AuthenticationMechanism,
@@ -1053,12 +1053,16 @@ class OpenAPISpecBuilder:
     @staticmethod
     def _match_framework_seed_type(annotation: Any) -> type[Any] | None:
         """Return the matching framework seed type when ``annotation`` is a seed or Optional seed."""
-        candidate = annotation
+        candidate: Any = annotation
         origin = typing.get_origin(candidate)
         if origin is typing.Union or origin is types.UnionType:
             non_none = [arg for arg in typing.get_args(candidate) if arg is not type(None)]
-            if len(non_none) == 1:
-                candidate = non_none[0]
+            if len(non_none) != 1:
+                return None
+            candidate = non_none[0]
+        unwrapped_origin = typing.get_origin(candidate)
+        if unwrapped_origin is not None:
+            candidate = unwrapped_origin
         if inspect.isclass(candidate) and issubclass(candidate, _FRAMEWORK_SEED_TYPES):
             return candidate
         return None
@@ -1320,8 +1324,10 @@ _FRAMEWORK_SEED_TYPES: tuple[type[Any], ...] = (
     Request,
     Vertebra,
     State,
+    Route,
     SecurityContext,
     Principal,
+    AuthorizationSnapshot,
     DIContext,
 )
 _NON_JSON_SCHEMA_TYPES: frozenset[Any] = frozenset(
@@ -1377,8 +1383,10 @@ def _build_seed_di_registry(
         registry.register_seed(State, scope="app")
     if "request" in registry.scopes:
         registry.register_seed(Request, scope="request")
+        registry.register_seed(Route, scope="request")
         registry.register_seed(SecurityContext, scope="request")
         registry.register_seed(Principal, scope="request")
+        registry.register_seed(AuthorizationSnapshot, scope="request")
     if dependencies:
         registry.register_many(dependencies)
     return registry.freeze()

@@ -5,12 +5,13 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+import msgspec
 import pytest
 
 from vertebra import Vertebra
 from vertebra.framework import auth as auth_pkg
 from vertebra.framework._app import _make_handler_id
-from vertebra.framework._router import get
+from vertebra.framework._router import Route, get
 from vertebra.framework.auth import (
     APIKeyConfig,
     APIKeyService,
@@ -20,10 +21,12 @@ from vertebra.framework.auth import (
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin, OpenAPISpecBuilder
 from vertebra.framework.security import (
     AuthenticationMechanism,
+    AuthorizationSnapshot,
     JWKSConfig,
     JWTAuthGuard,
     MemorySessionStore,
     NoCredentials,
+    Principal,
     SecurityConfig,
     SecurityPlugin,
     SessionAuthMechanism,
@@ -40,6 +43,11 @@ from vertebra.framework.security import (
 
 _TEST_PEPPER = b"0123456789abcdef0123456789abcdef"
 _TEST_JWT_SECRET = "test-jwt-signing-secret-material-32b"
+
+
+class _SeedTestUser(msgspec.Struct, frozen=True):
+    user_id: str
+    email: str
 
 
 def _make_api_key_mechanism(
@@ -351,3 +359,47 @@ def test_auth_package_lazy_exports_complete_and_resolvable() -> None:
     missing_attr = "__nonexistent_auth_export__"
     with pytest.raises(AttributeError):
         _ = getattr(auth_pkg, missing_attr)
+
+
+def test_framework_seed_parameters_do_not_leak_into_openapi_schema() -> None:
+    """Generic Principal[T], AuthorizationSnapshot, and Route seeds emit no requestBody or parameters."""
+
+    @get("/seed-injected", auth=required("bearer"))
+    def seed_injected(
+        principal: Principal[_SeedTestUser],
+        authz: AuthorizationSnapshot,
+        route: Route,
+    ) -> dict[str, str]:
+        return {
+            "subject": principal.subject,
+            "roles": ",".join(sorted(authz.roles)),
+            "path": route.path,
+        }
+
+    @get("/optional-generic-principal", auth=optional(required("bearer")))
+    def optional_generic_principal(
+        principal: Principal[_SeedTestUser] | None = None,
+    ) -> dict[str, str | None]:
+        return {"subject": principal.subject if principal is not None else None}
+
+    app = Vertebra(
+        route_handlers=[seed_injected, optional_generic_principal],
+        openapi_config=OpenAPIConfig(title="Seed Isolation API"),
+        plugins=[_make_security_plugin()],
+    )
+    from_app_spec = OpenAPISpecBuilder.from_app(app).build()
+    live_spec = app._handlers[_make_handler_id("GET", "/openapi.json")]()
+
+    for spec in (from_app_spec, live_spec):
+        seed_op = spec["paths"]["/seed-injected"]["get"]
+        assert "requestBody" not in seed_op
+        assert "parameters" not in seed_op
+
+        optional_op = spec["paths"]["/optional-generic-principal"]["get"]
+        assert "requestBody" not in optional_op
+        assert "parameters" not in optional_op
+
+        schemas = spec.get("components", {}).get("schemas", {})
+        assert "Principal" not in schemas
+        assert "AuthorizationSnapshot" not in schemas
+        assert "Route" not in schemas

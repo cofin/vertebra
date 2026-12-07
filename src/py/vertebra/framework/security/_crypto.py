@@ -132,10 +132,11 @@ class KeyRing:
         """Verify a hex HMAC-SHA256 signature in constant time across primary and fallback keys."""
         if not signature_hex:
             return False
+        signature_bytes = signature_hex.encode("utf-8")
         matched = False
         for key in self.all_keys:
-            expected = hmac.digest(key, message, hashlib.sha256).hex()
-            if hmac.compare_digest(expected, signature_hex):
+            expected = hmac.digest(key, message, hashlib.sha256).hex().encode("utf-8")
+            if hmac.compare_digest(expected, signature_bytes):
                 matched = True
         return matched
 
@@ -143,13 +144,14 @@ class KeyRing:
         """Return True when ``signature_hex`` verifies under a fallback key rather than the primary key."""
         if not signature_hex:
             return False
-        primary_expected = hmac.digest(self._primary, message, hashlib.sha256).hex()
-        if hmac.compare_digest(primary_expected, signature_hex):
+        signature_bytes = signature_hex.encode("utf-8")
+        primary_expected = hmac.digest(self._primary, message, hashlib.sha256).hex().encode("utf-8")
+        if hmac.compare_digest(primary_expected, signature_bytes):
             return False
         matched = False
         for key in self._fallback_keys:
-            expected = hmac.digest(key, message, hashlib.sha256).hex()
-            if hmac.compare_digest(expected, signature_hex):
+            expected = hmac.digest(key, message, hashlib.sha256).hex().encode("utf-8")
+            if hmac.compare_digest(expected, signature_bytes):
                 matched = True
         return matched
 
@@ -346,7 +348,7 @@ def _is_strict_version(value: str) -> bool:
     """Return True when ``value`` is bounded printable text without whitespace or control characters."""
     if not value or value != value.strip() or len(value.encode("utf-8")) > _MAX_VERSION_BYTES:
         return False
-    return all(ord(ch) >= 32 and not ch.isspace() for ch in value)
+    return all(ord(ch) >= 32 and ord(ch) != 127 and not ch.isspace() for ch in value)
 
 
 def _load_aesgcm_class() -> Any:
