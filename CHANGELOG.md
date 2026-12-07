@@ -42,6 +42,7 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 - `make py-test` now runs `pytest` directly against already-built native extensions without rebuilding extensions or running `stubtest` (run `make dev` after Rust changes), and `make check` composes `dev lint rs-test ts-test coverage` so `stubtest` and `pytest` each run once.
 - Enabled Ruff `BLE001`, `S110`, and `S112` repo-wide in `pyproject.toml`, narrowing broad exception handlers across Python source and tests and ensuring every remaining boundary or cleanup handler logs with traceback context or re-raises.
 - Enabled Pyright `reportUnnecessaryIsInstance`, `reportUnnecessaryComparison`, `reportUnnecessaryCast`, `reportUnnecessaryContains`, `reportUnusedClass`, and `reportUnusedFunction` as errors across `src/py/vertebra` and `tools` in `pyproject.toml`, switched `Makefile` Pyright invocations to bare `uv run --no-sync pyright`, and cleaned up redundant checks, casts, and internal module exports.
+- Enabled Ruff complexity ratchet rules (`C901`, `PLR0911`, `PLR0912`, `PLR0915`) across production, tools, and examples in `pyproject.toml` (exempting `src/py/tests/**`) with starting thresholds `max-complexity = 56`, `max-branches = 55`, `max-statements = 157`, and `max-returns = 28` after refactoring non-hot-path statement outliers (`HttpHandlers._handle_http`, `ToolHandlers._handle_tools_call`, `DIRegistry.freeze`, `extract_param_declaration`) while keeping hot per-request dispatch paths inline.
 
 ### Removed
 

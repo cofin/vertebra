@@ -357,8 +357,20 @@ select = [
     "BLE001",
     "S110",
     "S112",
+    "C901",
+    "PLR0911",
+    "PLR0912",
+    "PLR0915",
 ]
 ignore = ["E501"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 56
+
+[tool.ruff.lint.pylint]
+max-branches = 55
+max-statements = 157
+max-returns = 28
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "vertebra._typing".msg = "Import from `vertebra.typing` instead of private `vertebra._typing`."
@@ -373,7 +385,7 @@ ignore = ["E501"]
 "src/py/vertebra/build/packaging/_onefile_extract.py" = ["TID251"]
 "src/py/vertebra/utils/serializers/_schema.py" = ["TID251"]
 "src/py/vertebra/framework/di/_core.py" = ["S307"]
-"src/py/tests/**" = ["TID251", "S307", "PLC0415"]
+"src/py/tests/**" = ["TID251", "S307", "PLC0415", "C901", "PLR0911", "PLR0912", "PLR0915"]
 "tools/**" = ["TID251"]
 
 [tool.ruff.lint.isort]

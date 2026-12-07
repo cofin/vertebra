@@ -46,6 +46,7 @@ from vertebra.agent.mcp.mrtr import (
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
 
 if TYPE_CHECKING:
+    from vertebra.agent.core.schema import Tool
     from vertebra.agent.mcp.extensions import ExtensionBinding
 
 __all__ = ("ToolHandlers",)
@@ -133,6 +134,126 @@ class ToolHandlers(CoreBase):
         """Run ``tools/call`` for the router, whose caller stamps stateless results once."""
         return await self._handle_tools_call(params, context=context, defer_stateless_meta=True)
 
+    async def _prepare_tool_invocation(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        params: Mapping[str, Any],
+        caller: AgentContext | None,
+        exposure: ToolExposure,
+    ) -> tuple[dict[str, Any], tuple[ExtensionBinding, ...], bool, bool, bool, dict[str, Any] | None]:
+        active_bindings = self._active_tool_bindings(caller) if exposure == "mcp" else ()
+        for binding in active_bindings:
+            if binding.before_tool_call is not None and caller is not None:
+                updated = binding.before_tool_call(tool_name, arguments, caller)
+                if inspect.isawaitable(updated):
+                    updated = await updated
+                if updated is not None:
+                    arguments = dict(updated)
+
+        consumed_request_state = False
+        allow_background = True
+        allow_continuation = True
+        if caller is not None and exposure == "mcp":
+            for binding in self._bindings.bindings:
+                if binding.prepare_tool_call is None or MCP_PROTOCOL_VERSION not in binding.protocol_versions:
+                    continue
+                preparation = binding.prepare_tool_call(
+                    tool_name, arguments, params, caller, binding in active_bindings
+                )
+                step = await preparation if inspect.isawaitable(preparation) else preparation
+                if step is None:
+                    continue
+                if step.result is not None:
+                    return (
+                        arguments,
+                        active_bindings,
+                        consumed_request_state,
+                        allow_background,
+                        allow_continuation,
+                        step.result,
+                    )
+                consumed_request_state |= step.consumed_request_state
+                allow_background &= step.allow_background
+                allow_continuation &= step.allow_continuation
+        return arguments, active_bindings, consumed_request_state, allow_background, allow_continuation, None
+
+    async def _enforce_tool_confirmation(
+        self,
+        target_tool: Tool,
+        tool_name: str,
+        call_id: str,
+        arguments: dict[str, Any],
+        params: Mapping[str, Any],
+        meta: Any,
+        caller: AgentContext | None,
+        *,
+        stateless: bool,
+        allow_continuation: bool,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        confirmed = await target_tool.should_confirm(arguments, caller)
+        if confirmed and not self._consume_confirmation(tool_name, arguments, meta, caller):
+            has_explicit_token = isinstance(meta, Mapping) and CONFIRMATION_TOKEN_META_KEY in meta
+            if has_explicit_token or not self._client_supports_form_elicitation(caller):
+                self._raise_confirmation_required(tool_name, call_id, arguments, caller)
+            elif stateless or not self._has_stateful_request_channel(caller):
+                if not allow_continuation:
+                    self._raise_confirmation_required(tool_name, call_id, arguments, caller)
+                else:
+                    return confirmed, self._issue_confirmation_continuation(
+                        "tools/call", params, caller, tool_name, arguments
+                    )
+            else:
+                await self._request_stateful_confirmation(
+                    tool_name,
+                    arguments,
+                    caller,
+                    timeout_s=self.config.confirmation_timeout_seconds,
+                )
+        return confirmed, None
+
+    async def _maybe_promote_tool_task(
+        self,
+        target_tool: Tool,
+        spec: ToolSpec,
+        arguments: dict[str, Any],
+        meta: Any,
+        caller: AgentContext | None,
+        task_caller: AgentContext | None,
+        active_bindings: tuple[ExtensionBinding, ...],
+        *,
+        stateless: bool,
+        allow_background: bool,
+    ) -> dict[str, Any] | None:
+        if stateless and caller is not None and allow_background and self.config.task_promoter is not None:
+            task_binding = self._bindings.binding_for_method("tasks/get", MCP_PROTOCOL_VERSION)
+            if task_binding is not None and task_binding.format_task is not None:
+                promote = self.config.task_promoter(spec, arguments, caller)
+                selected = await promote if inspect.isawaitable(promote) else promote
+                if selected and task_binding in active_bindings:
+                    task = await self.start_tool_task(target_tool, arguments, task_caller)
+                    return task_binding.format_task(task)
+                if selected == "required":
+                    raise JSONRPCException(
+                        JSONRPCError(
+                            code=-32021,
+                            message="Tool requires MCP Tasks support",
+                            data={"requiredCapabilities": {"extensions": {task_binding.identifier: {}}}},
+                        )
+                    )
+        elif (
+            not stateless
+            and self._session_tasks_admitted(caller)
+            and isinstance(meta, dict)
+            and meta.get("io.modelcontextprotocol/task")
+        ):
+            task = await self.start_tool_task(target_tool, arguments, task_caller)
+            return self._with_meta(
+                "tools/call",
+                {"task": {"taskId": task.task_id, "status": task.status, "pollInterval": task.poll_interval_ms}},
+            )
+        return None
+
     async def _handle_tools_call(
         self,
         params: Any = None,
@@ -182,35 +303,19 @@ class ToolHandlers(CoreBase):
             self._raise_guard_error(tool_name, exc)
 
         stateless = caller is not None and bool(caller.metadata.get("mcp_stateless_mode"))
-        active_bindings = self._active_tool_bindings(caller) if exposure == "mcp" else ()
-        for binding in active_bindings:
-            if binding.before_tool_call is not None and caller is not None:
-                updated = binding.before_tool_call(tool_name, arguments, caller)
-                if inspect.isawaitable(updated):
-                    updated = await updated
-                if updated is not None:
-                    arguments = dict(updated)
         meta = params.get("_meta", {})
         call_id = str(params.get("callId", "call_0"))
 
-        consumed_request_state = False
-        allow_background = True
-        allow_continuation = True
-        if caller is not None and exposure == "mcp":
-            for binding in self._bindings.bindings:
-                if binding.prepare_tool_call is None or MCP_PROTOCOL_VERSION not in binding.protocol_versions:
-                    continue
-                preparation = binding.prepare_tool_call(
-                    tool_name, arguments, params, caller, binding in active_bindings
-                )
-                step = await preparation if inspect.isawaitable(preparation) else preparation
-                if step is None:
-                    continue
-                if step.result is not None:
-                    return step.result
-                consumed_request_state |= step.consumed_request_state
-                allow_background &= step.allow_background
-                allow_continuation &= step.allow_continuation
+        (
+            arguments,
+            active_bindings,
+            consumed_request_state,
+            allow_background,
+            allow_continuation,
+            prepared_result,
+        ) = await self._prepare_tool_invocation(tool_name, arguments, params, caller, exposure)
+        if prepared_result is not None:
+            return prepared_result
 
         resumed_continuation: MCPStepContinuation | None = None
         confirmed_via_continuation = False
@@ -227,52 +332,34 @@ class ToolHandlers(CoreBase):
 
         confirmed = confirmed_via_continuation
         if not confirmed_via_continuation and resumed_continuation is None:
-            confirmed = await target_tool.should_confirm(arguments, caller)
-            if confirmed and not self._consume_confirmation(tool_name, arguments, meta, caller):
-                has_explicit_token = isinstance(meta, Mapping) and CONFIRMATION_TOKEN_META_KEY in meta
-                if has_explicit_token or not self._client_supports_form_elicitation(caller):
-                    self._raise_confirmation_required(tool_name, call_id, arguments, caller)
-                elif stateless or not self._has_stateful_request_channel(caller):
-                    if not allow_continuation:
-                        self._raise_confirmation_required(tool_name, call_id, arguments, caller)
-                    else:
-                        return self._issue_confirmation_continuation("tools/call", params, caller, tool_name, arguments)
-                else:
-                    await self._request_stateful_confirmation(
-                        tool_name,
-                        arguments,
-                        caller,
-                        timeout_s=self.config.confirmation_timeout_seconds,
-                    )
+            confirmed, confirmation_continuation = await self._enforce_tool_confirmation(
+                target_tool,
+                tool_name,
+                call_id,
+                arguments,
+                params,
+                meta,
+                caller,
+                stateless=stateless,
+                allow_continuation=allow_continuation,
+            )
+            if confirmation_continuation is not None:
+                return confirmation_continuation
 
         task_caller = self._context_with_continuation(caller, None, confirmed=confirmed)
-        if stateless and caller is not None and allow_background and self.config.task_promoter is not None:
-            task_binding = self._bindings.binding_for_method("tasks/get", MCP_PROTOCOL_VERSION)
-            if task_binding is not None and task_binding.format_task is not None:
-                promote = self.config.task_promoter(spec, arguments, caller)
-                selected = await promote if inspect.isawaitable(promote) else promote
-                if selected and task_binding in active_bindings:
-                    task = await self.start_tool_task(target_tool, arguments, task_caller)
-                    return task_binding.format_task(task)
-                if selected == "required":
-                    raise JSONRPCException(
-                        JSONRPCError(
-                            code=-32021,
-                            message="Tool requires MCP Tasks support",
-                            data={"requiredCapabilities": {"extensions": {task_binding.identifier: {}}}},
-                        )
-                    )
-        elif (
-            not stateless
-            and self._session_tasks_admitted(caller)
-            and isinstance(meta, dict)
-            and meta.get("io.modelcontextprotocol/task")
-        ):
-            task = await self.start_tool_task(target_tool, arguments, task_caller)
-            return self._with_meta(
-                "tools/call",
-                {"task": {"taskId": task.task_id, "status": task.status, "pollInterval": task.poll_interval_ms}},
-            )
+        promoted_task = await self._maybe_promote_tool_task(
+            target_tool,
+            spec,
+            arguments,
+            meta,
+            caller,
+            task_caller,
+            active_bindings,
+            stateless=stateless,
+            allow_background=allow_background,
+        )
+        if promoted_task is not None:
+            return promoted_task
 
         exec_ctx = self._context_with_continuation(caller, resumed_continuation, confirmed=confirmed)
         with self.telemetry.span_tool(tool_name, call_id):

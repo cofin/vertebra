@@ -49,6 +49,7 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra.agent.core.schema import ToolSpec
+    from vertebra.agent.mcp.models import NegotiatedProtocol
     from vertebra.agent.mcp.sessions import MCPSession
 
 __all__ = ("HttpHandlers",)
@@ -57,84 +58,55 @@ __all__ = ("HttpHandlers",)
 class HttpHandlers(CoreBase):
     """HTTP transport validation, CORS, parameter-header, and ETag helpers for ``MCPCore``."""
 
-    async def _handle_http(self, request: MCPHttpRequest, context: AgentContext) -> MCPHttpResponse:
-        """Validate HTTP metadata and dispatch with the bound caller context."""
-        lower_headers = (
-            request.headers
-            if type(request.headers) is LoweredHeaders
-            else LoweredHeaders.from_pairs(request.headers.items())
+    def _handle_options(self, lower_headers: LoweredHeaders) -> MCPHttpResponse:
+        allow_origin = cors_allow_origin(lower_headers.get("origin"), lower_headers.get("host"), self.config)
+        cors_headers = {
+            "Access-Control-Allow-Origin": allow_origin,
+            "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": (
+                "Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Session-Id, If-None-Match, Authorization"
+            ),
+            "Allow": "GET, POST, DELETE, OPTIONS",
+        }
+        if allow_origin != "*":
+            cors_headers["Vary"] = "Origin"
+        return MCPHttpResponse(status=204, headers=cors_headers, body=b"")
+
+    async def _handle_delete(self, lower_headers: LoweredHeaders, context: AgentContext) -> MCPHttpResponse:
+        header_version = lower_headers.get("mcp-protocol-version")
+        session_id = lower_headers.get("mcp-session-id")
+        if not session_id:
+            return self._jsonrpc_http_error(
+                status=400,
+                code=INVALID_PARAMS,
+                message="Missing Mcp-Session-Id header",
+            )
+        owner = self.caller_owner(context)
+        if header_version is not None:
+            active_session = await self.session_store.get(session_id, owner)
+            if active_session is not None and active_session.protocol_version != header_version:
+                return self._header_error("Protocol version does not match the session", None)
+        deleted = await self.session_store.delete(session_id, owner)
+        if deleted is None:
+            return self._jsonrpc_http_error(
+                status=404,
+                code=INVALID_PARAMS,
+                message="Session not found or expired",
+            )
+        self.close_session_stream(session_id)
+        for subscription_key in tuple(self._session_skill_subscribers):
+            if subscription_key[0] == session_id:
+                self._session_skill_subscribers.pop(subscription_key, None)
+        return MCPHttpResponse(
+            status=204,
+            headers={"MCP-Protocol-Version": deleted.protocol_version},
+            body=b"",
         )
-        early = self.reject_early(request.method, lower_headers)
-        if early is not None:
-            return early
-        duplicated_headers = lower_headers.duplicates
-        origin = lower_headers.get("origin")
 
-        method = request.method.upper()
-        if method == "OPTIONS":
-            allow_origin = cors_allow_origin(origin, lower_headers.get("host"), self.config)
-            cors_headers = {
-                "Access-Control-Allow-Origin": allow_origin,
-                "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-                "Access-Control-Allow-Headers": (
-                    "Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, "
-                    "Mcp-Session-Id, If-None-Match, Authorization"
-                ),
-                "Allow": "GET, POST, DELETE, OPTIONS",
-            }
-            if allow_origin != "*":
-                cors_headers["Vary"] = "Origin"
-            return MCPHttpResponse(status=204, headers=cors_headers, body=b"")
-
-        if method == "DELETE":
-            header_version = lower_headers.get("mcp-protocol-version")
-            session_id = lower_headers.get("mcp-session-id")
-            if not session_id:
-                return self._jsonrpc_http_error(
-                    status=400,
-                    code=INVALID_PARAMS,
-                    message="Missing Mcp-Session-Id header",
-                )
-            owner = self.caller_owner(context)
-            if header_version is not None:
-                active_session = await self.session_store.get(session_id, owner)
-                if active_session is not None and active_session.protocol_version != header_version:
-                    return self._header_error("Protocol version does not match the session", None)
-            deleted = await self.session_store.delete(session_id, owner)
-            if deleted is None:
-                return self._jsonrpc_http_error(
-                    status=404,
-                    code=INVALID_PARAMS,
-                    message="Session not found or expired",
-                )
-            self.close_session_stream(session_id)
-            for subscription_key in tuple(self._session_skill_subscribers):
-                if subscription_key[0] == session_id:
-                    self._session_skill_subscribers.pop(subscription_key, None)
-            return MCPHttpResponse(
-                status=204,
-                headers={"MCP-Protocol-Version": deleted.protocol_version},
-                body=b"",
-            )
-
-        if method == "GET":
-            return await self._handle_get(lower_headers, context)
-
-        if method != "POST":
-            return MCPHttpResponse(
-                status=405,
-                headers={"Content-Type": "text/plain", "Allow": "POST, DELETE, OPTIONS"},
-                body=b"Method Not Allowed",
-            )
-
-        try:
-            decoded_body = decode_json(request.body)
-        except (ValueError, msgspec.DecodeError):
-            return self._jsonrpc_http_error(status=400, code=PARSE_ERROR, message="Parse error: invalid JSON")
-
+    def _decode_post_frame(
+        self, decoded_body: Any
+    ) -> tuple[int, str | None, Any, dict[str, Any], dict[str, Any] | None] | MCPHttpResponse:
         body_type = type(decoded_body)
-        if body_type is dict and self.is_jsonrpc_response(decoded_body):
-            return await self._handle_client_response_post(decoded_body, lower_headers, context)
         if body_type is list:
             frame_kind, frame_method, frame_id = FRAME_KIND_BATCH_REQUEST, None, None
         elif body_type is dict:
@@ -167,79 +139,24 @@ class HttpHandlers(CoreBase):
         params: dict[str, Any] = raw_params if raw_params is not None else {}
         raw_meta = params.get("_meta")
         request_meta: dict[str, Any] | None = raw_meta if type(raw_meta) is dict else None
-        meta_version_raw = request_meta.get(PROTOCOL_VERSION_META) if request_meta is not None else None
-        meta_version = meta_version_raw if isinstance(meta_version_raw, str) else None
-        header_version = lower_headers.get("mcp-protocol-version")
-        session_id = lower_headers.get("mcp-session-id")
+        return frame_kind, frame_method, frame_id, params, request_meta
 
-        if duplicated_headers and any(
-            header in _MCP_ROUTING_HEADERS or header.startswith("mcp-param-") for header in duplicated_headers
-        ):
-            return self._header_error("Duplicate MCP routing headers", frame_id)
-        preliminary = self._negotiate_protocol(
-            header_version=header_version,
-            meta_version=meta_version,
-            session_id=session_id,
-            frame_method=frame_method,
-            req_id=frame_id,
-        )
-        if isinstance(preliminary, MCPHttpResponse):
-            return preliminary
-
-        mcp_method_header = lower_headers.get("mcp-method")
-        mcp_name_header = lower_headers.get("mcp-name")
-        if frame_kind == FRAME_KIND_BATCH_REQUEST and (
-            mcp_method_header is not None or mcp_name_header is not None or _has_mcp_param_header(lower_headers)
-        ):
-            return self._jsonrpc_http_error(
-                status=400,
-                code=HEADER_MISMATCH,
-                message="Mcp-Method, Mcp-Name, and Mcp-Param-* headers cannot be used with JSON-RPC batch requests",
-            )
-
-        session: MCPSession | None = None
-        if not preliminary.stateless and session_id is not None and frame_method != "initialize":
-            session = await self.session_store.get(session_id, self.caller_owner(context))
-            if session is None:
-                return self._jsonrpc_http_error(
-                    status=404,
-                    code=INVALID_PARAMS,
-                    message="Session not found or expired",
-                    req_id=frame_id,
-                )
-            if header_version is not None and header_version != session.protocol_version:
-                return self._header_error("Protocol version does not match the session", frame_id)
-
-        if session is None:
-            negotiated = preliminary
-        else:
-            renegotiated = self._negotiate_protocol(
-                header_version=header_version,
-                meta_version=meta_version,
-                session_id=session_id,
-                frame_method=frame_method,
-                session_version=session.protocol_version,
-                req_id=frame_id,
-            )
-            if isinstance(renegotiated, MCPHttpResponse):
-                return renegotiated
-            negotiated = renegotiated
-
-        if frame_kind == FRAME_KIND_BATCH_REQUEST:
-            if negotiated.version != "2025-03-26":
-                return self._jsonrpc_http_error(
-                    status=400,
-                    code=INVALID_REQUEST,
-                    message=f"JSON-RPC batch arrays are not supported in MCP {negotiated.version}",
-                )
-            if not decoded_body:
-                return self._jsonrpc_http_error(
-                    status=400,
-                    code=INVALID_REQUEST,
-                    message="Invalid request: empty batch",
-                )
-
-        accept_types = _parse_accept_header(lower_headers.get("accept"))
+    def _validate_post_routing_and_metadata(
+        self,
+        *,
+        lower_headers: LoweredHeaders,
+        negotiated: NegotiatedProtocol,
+        frame_method: str | None,
+        frame_id: Any,
+        params: dict[str, Any],
+        request_meta: dict[str, Any] | None,
+        meta_version: str | None,
+        header_version: str | None,
+        mcp_method_header: str | None,
+        mcp_name_header: str | None,
+        accept_types: tuple[str, ...],
+        context: AgentContext,
+    ) -> MCPHttpResponse | None:
         if negotiated.stateless:
             if not header_version or not mcp_method_header:
                 return self._header_error("Missing MCP-Protocol-Version or Mcp-Method", frame_id)
@@ -318,6 +235,18 @@ class HttpHandlers(CoreBase):
                 headers={"Content-Type": "text/plain"},
                 body=b"Not Acceptable: application/json and text/event-stream are required",
             )
+        return None
+
+    def _apply_post_context_metadata(
+        self,
+        *,
+        context: AgentContext,
+        negotiated: NegotiatedProtocol,
+        header_version: str | None,
+        meta_version: str | None,
+        request_meta: dict[str, Any] | None,
+        session: MCPSession | None,
+    ) -> None:
         context.metadata["mcp_protocol_version"] = negotiated.version
         context.metadata["mcp_stateless_mode"] = negotiated.stateless
         explicit_version = header_version or meta_version
@@ -334,14 +263,24 @@ class HttpHandlers(CoreBase):
             context.metadata.setdefault("mcp_client_capabilities", dict(session.client_capabilities))
             context.metadata["mcp_client_info"] = dict(session.client_info)
 
-        cacheable_frame = frame_method in CACHEABLE_METHODS and self._is_method_enabled(frame_method)
-        if_none_match = lower_headers.get("if-none-match")
+    def _check_post_cache_etag(
+        self,
+        *,
+        cacheable_frame: bool,
+        negotiated: NegotiatedProtocol,
+        frame_kind: int,
+        frame_method: str | None,
+        params: dict[str, Any],
+        context: AgentContext,
+        if_none_match: str | None,
+        session: MCPSession | None,
+    ) -> tuple[str | None, MCPHttpResponse | None]:
         if cacheable_frame and negotiated.stateless and frame_kind == FRAME_KIND_SINGLE_REQUEST and if_none_match:
             cached = self._cached_page(cast("str", frame_method), params, context)
             if cached is not None:
                 cached_etag = page_etag(cached, self.caller_owner(context))
                 if self._match_etag(if_none_match, cached_etag):
-                    return MCPHttpResponse(
+                    return None, MCPHttpResponse(
                         status=304, headers={"ETag": cached_etag, "MCP-Protocol-Version": negotiated.version}
                     )
         current_etag = self.registry.etag() if cacheable_frame else None
@@ -357,7 +296,201 @@ class HttpHandlers(CoreBase):
             }
             if session is not None:
                 not_mod_headers["Mcp-Session-Id"] = session.session_id
-            return MCPHttpResponse(status=304, headers=not_mod_headers, body=b"")
+            return current_etag, MCPHttpResponse(status=304, headers=not_mod_headers, body=b"")
+        return current_etag, None
+
+    def _build_post_response(
+        self,
+        *,
+        resp_bytes: bytes | None,
+        context: AgentContext,
+        negotiated: NegotiatedProtocol,
+        cacheable_frame: bool,
+        current_etag: str | None,
+        if_none_match: str | None,
+        session: MCPSession | None,
+    ) -> MCPHttpResponse:
+        final_version = str(context.metadata.get("mcp_negotiated_protocol_version", negotiated.version))
+        resp_headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "MCP-Protocol-Version": final_version,
+        }
+        if cacheable_frame and resp_bytes is not None:
+            if negotiated.stateless:
+                response_etag = context.metadata.get("mcp_response_etag")
+                current_etag = str(response_etag) if response_etag else None
+                if current_etag is not None and self._match_etag(if_none_match, current_etag):
+                    return MCPHttpResponse(
+                        status=304, headers={"ETag": current_etag, "MCP-Protocol-Version": negotiated.version}
+                    )
+            if current_etag and (negotiated.stateless or not self._has_protected_skills):
+                resp_headers["ETag"] = current_etag
+
+        if not negotiated.stateless:
+            created_sid = context.metadata.get("mcp_created_session_id")
+            if isinstance(created_sid, str) and created_sid:
+                resp_headers["Mcp-Session-Id"] = created_sid
+            elif session is not None:
+                resp_headers["Mcp-Session-Id"] = session.session_id
+
+        if resp_bytes is None:
+            return MCPHttpResponse(status=202, headers=resp_headers, body=b"")
+
+        status = int(context.metadata.get("mcp_http_status", 200))
+        return MCPHttpResponse(status=status, headers=resp_headers, body=resp_bytes)
+
+    async def _handle_http(self, request: MCPHttpRequest, context: AgentContext) -> MCPHttpResponse:
+        """Validate HTTP metadata and dispatch with the bound caller context."""
+        lower_headers = (
+            request.headers
+            if type(request.headers) is LoweredHeaders
+            else LoweredHeaders.from_pairs(request.headers.items())
+        )
+        early = self.reject_early(request.method, lower_headers)
+        if early is not None:
+            return early
+        duplicated_headers = lower_headers.duplicates
+
+        method = request.method.upper()
+        if method == "OPTIONS":
+            return self._handle_options(lower_headers)
+        if method == "DELETE":
+            return await self._handle_delete(lower_headers, context)
+        if method == "GET":
+            return await self._handle_get(lower_headers, context)
+        if method != "POST":
+            return MCPHttpResponse(
+                status=405,
+                headers={"Content-Type": "text/plain", "Allow": "POST, DELETE, OPTIONS"},
+                body=b"Method Not Allowed",
+            )
+
+        try:
+            decoded_body = decode_json(request.body)
+        except (ValueError, msgspec.DecodeError):
+            return self._jsonrpc_http_error(status=400, code=PARSE_ERROR, message="Parse error: invalid JSON")
+
+        if type(decoded_body) is dict and self.is_jsonrpc_response(decoded_body):
+            return await self._handle_client_response_post(decoded_body, lower_headers, context)
+
+        decoded_frame = self._decode_post_frame(decoded_body)
+        if isinstance(decoded_frame, MCPHttpResponse):
+            return decoded_frame
+        frame_kind, frame_method, frame_id, params, request_meta = decoded_frame
+
+        meta_version_raw = request_meta.get(PROTOCOL_VERSION_META) if request_meta is not None else None
+        meta_version = meta_version_raw if isinstance(meta_version_raw, str) else None
+        header_version = lower_headers.get("mcp-protocol-version")
+        session_id = lower_headers.get("mcp-session-id")
+
+        if duplicated_headers and any(
+            header in _MCP_ROUTING_HEADERS or header.startswith("mcp-param-") for header in duplicated_headers
+        ):
+            return self._header_error("Duplicate MCP routing headers", frame_id)
+        preliminary = self._negotiate_protocol(
+            header_version=header_version,
+            meta_version=meta_version,
+            session_id=session_id,
+            frame_method=frame_method,
+            req_id=frame_id,
+        )
+        if isinstance(preliminary, MCPHttpResponse):
+            return preliminary
+
+        mcp_method_header = lower_headers.get("mcp-method")
+        mcp_name_header = lower_headers.get("mcp-name")
+        if frame_kind == FRAME_KIND_BATCH_REQUEST and (
+            mcp_method_header is not None or mcp_name_header is not None or _has_mcp_param_header(lower_headers)
+        ):
+            return self._jsonrpc_http_error(
+                status=400,
+                code=HEADER_MISMATCH,
+                message="Mcp-Method, Mcp-Name, and Mcp-Param-* headers cannot be used with JSON-RPC batch requests",
+            )
+
+        session: MCPSession | None = None
+        if not preliminary.stateless and session_id is not None and frame_method != "initialize":
+            session = await self.session_store.get(session_id, self.caller_owner(context))
+            if session is None:
+                return self._jsonrpc_http_error(
+                    status=404,
+                    code=INVALID_PARAMS,
+                    message="Session not found or expired",
+                    req_id=frame_id,
+                )
+            if header_version is not None and header_version != session.protocol_version:
+                return self._header_error("Protocol version does not match the session", frame_id)
+
+        if session is None:
+            negotiated = preliminary
+        else:
+            renegotiated = self._negotiate_protocol(
+                header_version=header_version,
+                meta_version=meta_version,
+                session_id=session_id,
+                frame_method=frame_method,
+                session_version=session.protocol_version,
+                req_id=frame_id,
+            )
+            if isinstance(renegotiated, MCPHttpResponse):
+                return renegotiated
+            negotiated = renegotiated
+
+        if frame_kind == FRAME_KIND_BATCH_REQUEST:
+            if negotiated.version != "2025-03-26":
+                return self._jsonrpc_http_error(
+                    status=400,
+                    code=INVALID_REQUEST,
+                    message=f"JSON-RPC batch arrays are not supported in MCP {negotiated.version}",
+                )
+            if not decoded_body:
+                return self._jsonrpc_http_error(
+                    status=400,
+                    code=INVALID_REQUEST,
+                    message="Invalid request: empty batch",
+                )
+
+        accept_types = _parse_accept_header(lower_headers.get("accept"))
+        validation_error = self._validate_post_routing_and_metadata(
+            lower_headers=lower_headers,
+            negotiated=negotiated,
+            frame_method=frame_method,
+            frame_id=frame_id,
+            params=params,
+            request_meta=request_meta,
+            meta_version=meta_version,
+            header_version=header_version,
+            mcp_method_header=mcp_method_header,
+            mcp_name_header=mcp_name_header,
+            accept_types=accept_types,
+            context=context,
+        )
+        if validation_error is not None:
+            return validation_error
+
+        self._apply_post_context_metadata(
+            context=context,
+            negotiated=negotiated,
+            header_version=header_version,
+            meta_version=meta_version,
+            request_meta=request_meta,
+            session=session,
+        )
+
+        cacheable_frame = frame_method in CACHEABLE_METHODS and self._is_method_enabled(frame_method)
+        if_none_match = lower_headers.get("if-none-match")
+        current_etag, cache_response = self._check_post_cache_etag(
+            cacheable_frame=cacheable_frame,
+            negotiated=negotiated,
+            frame_kind=frame_kind,
+            frame_method=frame_method,
+            params=params,
+            context=context,
+            if_none_match=if_none_match,
+            session=session,
+        )
+        if cache_response is not None:
+            return cache_response
 
         if (
             frame_kind == FRAME_KIND_SINGLE_REQUEST
@@ -405,34 +538,15 @@ class HttpHandlers(CoreBase):
             )
 
         resp_bytes = await self._dispatch_decoded(decoded_body, context, stateless=negotiated.stateless)
-        final_version = str(context.metadata.get("mcp_negotiated_protocol_version", negotiated.version))
-        resp_headers: dict[str, str] = {
-            "Content-Type": "application/json",
-            "MCP-Protocol-Version": final_version,
-        }
-        if cacheable_frame and resp_bytes is not None:
-            if negotiated.stateless:
-                response_etag = context.metadata.get("mcp_response_etag")
-                current_etag = str(response_etag) if response_etag else None
-                if current_etag is not None and self._match_etag(if_none_match, current_etag):
-                    return MCPHttpResponse(
-                        status=304, headers={"ETag": current_etag, "MCP-Protocol-Version": negotiated.version}
-                    )
-            if current_etag and (negotiated.stateless or not self._has_protected_skills):
-                resp_headers["ETag"] = current_etag
-
-        if not negotiated.stateless:
-            created_sid = context.metadata.get("mcp_created_session_id")
-            if isinstance(created_sid, str) and created_sid:
-                resp_headers["Mcp-Session-Id"] = created_sid
-            elif session is not None:
-                resp_headers["Mcp-Session-Id"] = session.session_id
-
-        if resp_bytes is None:
-            return MCPHttpResponse(status=202, headers=resp_headers, body=b"")
-
-        status = int(context.metadata.get("mcp_http_status", 200))
-        return MCPHttpResponse(status=status, headers=resp_headers, body=resp_bytes)
+        return self._build_post_response(
+            resp_bytes=resp_bytes,
+            context=context,
+            negotiated=negotiated,
+            cacheable_frame=cacheable_frame,
+            current_etag=current_etag,
+            if_none_match=if_none_match,
+            session=session,
+        )
 
     @staticmethod
     def _header_error(message: str, req_id: str | int | None) -> MCPHttpResponse:

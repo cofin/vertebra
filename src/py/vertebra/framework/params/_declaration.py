@@ -87,19 +87,10 @@ class ParamDeclaration(msgspec.Struct, frozen=True, gc=False):
         return (self.location, self.wire_name)
 
 
-def extract_param_declaration(
+def _extract_annotation_markers(
     name: str,
-    raw_annotation: Any,
-    *,
-    has_default: bool = False,
-    default: Any = None,
-    default_factory: Callable[[], Any] | None = None,
-    path_param_names: AbstractSet[str] = frozenset(),
-    require_explicit_marker: bool = False,
-) -> ParamDeclaration | None:
-    """Inspect a parameter annotation and return its normalized ``ParamDeclaration``, or ``None``."""
-    base_type, metadata = _unwrap_annotated(raw_annotation)
-
+    metadata: tuple[Any, ...],
+) -> tuple[_Location | None, ParameterKwarg | None, BodyKwarg | None, bool] | None:
     loc_marker: _Location | None = None
     param_marker: ParameterKwarg | None = None
     body_marker: BodyKwarg | None = None
@@ -152,11 +143,17 @@ def extract_param_declaration(
             body_marker = item
             continue
 
-    is_raw_body = base_type is RawBody
-    has_explicit_marker = loc_marker is not None or param_marker is not None or body_marker is not None or is_raw_body
-    if require_explicit_marker and not has_explicit_marker:
-        return None
+    return loc_marker, param_marker, body_marker, skip_validation
 
+
+def _validate_marker_combinations(
+    name: str,
+    *,
+    loc_marker: _Location | None,
+    param_marker: ParameterKwarg | None,
+    body_marker: BodyKwarg | None,
+    is_raw_body: bool,
+) -> ParameterLocation | None:
     param_marker_loc = param_marker.param_type if param_marker is not None else None
     if loc_marker is not None and body_marker is not None and loc_marker.location != "body":
         msg = f"Parameter {name!r} cannot combine location {loc_marker.location!r} with Body()"
@@ -170,7 +167,17 @@ def extract_param_declaration(
     if is_raw_body and (param_marker is not None or (loc_marker is not None and loc_marker.location != "body")):
         msg = f"RawBody parameter {name!r} cannot declare a non-body parameter location"
         raise ParamConflictError(msg)
+    return param_marker_loc
 
+
+def _resolve_effective_default(
+    name: str,
+    param_marker: ParameterKwarg | None,
+    *,
+    has_default: bool,
+    default: Any,
+    default_factory: Callable[[], Any] | None,
+) -> tuple[bool, Any]:
     effective_has_default = has_default
     effective_default = default
     if param_marker is not None:
@@ -188,6 +195,46 @@ def extract_param_declaration(
         elif param_marker.required is False and not effective_has_default:
             effective_has_default = True
             effective_default = None
+    return effective_has_default, effective_default
+
+
+def extract_param_declaration(
+    name: str,
+    raw_annotation: Any,
+    *,
+    has_default: bool = False,
+    default: Any = None,
+    default_factory: Callable[[], Any] | None = None,
+    path_param_names: AbstractSet[str] = frozenset(),
+    require_explicit_marker: bool = False,
+) -> ParamDeclaration | None:
+    """Inspect a parameter annotation and return its normalized ``ParamDeclaration``, or ``None``."""
+    base_type, metadata = _unwrap_annotated(raw_annotation)
+
+    extracted = _extract_annotation_markers(name, metadata)
+    if extracted is None:
+        return None
+    loc_marker, param_marker, body_marker, skip_validation = extracted
+
+    is_raw_body = base_type is RawBody
+    has_explicit_marker = loc_marker is not None or param_marker is not None or body_marker is not None or is_raw_body
+    if require_explicit_marker and not has_explicit_marker:
+        return None
+
+    param_marker_loc = _validate_marker_combinations(
+        name,
+        loc_marker=loc_marker,
+        param_marker=param_marker,
+        body_marker=body_marker,
+        is_raw_body=is_raw_body,
+    )
+    effective_has_default, effective_default = _resolve_effective_default(
+        name,
+        param_marker,
+        has_default=has_default,
+        default=default,
+        default_factory=default_factory,
+    )
 
     explicit_loc = loc_marker.location if loc_marker is not None else param_marker_loc
     explicit_name = param_marker.name if param_marker is not None and param_marker.name is not None else None
