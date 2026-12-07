@@ -72,8 +72,8 @@ sources:
     resource: tools/benchmarks/adapters/base.py
     title: "Shared standalone adapter comparator contract, schema_version=1, and driver_mode stratification"
   - id: src-tools-benchmarks-adapters-sql-py
-    resource: tools/benchmarks/adapters/sql.py
-    title: "Standalone SQL and ORM adapter comparators (PostgreSQL, SQLite, DuckDB, MySQL, Oracle, MSSQL, SQLAlchemy, SQLSpec)"
+    resource: tools/benchmarks/adapters/sql/__init__.py
+    title: "Standalone SQL and ORM adapter comparators (PostgreSQL, SQLite, DuckDB, MySQL, Oracle, MSSQL, Spanner, BigQuery, SQLAlchemy, SQLSpec, Advanced Alchemy)"
   - id: src-tools-benchmarks-adapters-cache-py
     resource: tools/benchmarks/adapters/cache.py
     title: "Standalone Redis and Valkey cache comparators"
@@ -170,7 +170,7 @@ Vertebra has Rust Criterion microbenchmarks (`src/rs/vertebra-core/benches/`, `s
 ## 3. Standalone Adapter Comparators & Container Fixtures
 
 - [`adapters/base.py`](../../../../tools/benchmarks/adapters/base.py)[^src-tools-benchmarks-adapters-base-py]: Defines `AdapterBenchmarkCase`, `AdapterBenchmarkReport` (`ADAPTER_SCHEMA_VERSION = 1`), `from_postgres_report()` for backward-compatible `postgres.py` conversion, `detect_gil_enabled()`, and `compare_adapter_reports()` with `driver_mode` (`async_native` vs `sync_blocking`) stratification so sync and async drivers are never compared across modes by accident.
-- [`adapters/sql.py`](../../../../tools/benchmarks/adapters/sql.py)[^src-tools-benchmarks-adapters-sql-py]: Measures Vertebra SQL and ORM drivers against external comparators (`psycopg`, `asyncpg`, `sqlite3`/`aiosqlite`, `duckdb`, `pymysql`/`aiomysql`, `oracledb`, `pymssql`, SQLAlchemy, upstream SQLSpec, and Advanced Alchemy via `capture_advanced_alchemy_report` and `--engine advanced_alchemy --aa-engine sqlite|postgres`, registering `vertebra-aa-{sqlite,postgres}-{sync,async}` in `COMPARATOR_PAIRS`); SQLite (`:memory:` and file-backed) runs completely offline.
+- [`adapters/sql/`](../../../../tools/benchmarks/adapters/sql/__init__.py)[^src-tools-benchmarks-adapters-sql-py]: Measures Vertebra SQL and ORM drivers against external comparators (`psycopg`, `asyncpg`, `sqlite3`/`aiosqlite`, `duckdb`, `pymysql`/`aiomysql`, `oracledb`, `pymssql`, SQLAlchemy, upstream SQLSpec, and Advanced Alchemy via `capture_advanced_alchemy_report` and `--engine advanced_alchemy --aa-engine sqlite|postgres`, registering `vertebra-aa-{sqlite,postgres}-{sync,async}` in `COMPARATOR_PAIRS`); SQLite (`:memory:` and file-backed) runs completely offline.
   - The `check` subcommand reads one or more captured reports and pairs each Vertebra driver with its comparators through `COMPARATOR_PAIRS`. It exits non-zero when a Vertebra median exceeds a comparator median outside `COMPARATOR_ALLOW_LIST`.
   - Flags: `--max-median-ratio` sets the allowed ratio ceiling (default `1.0`), `--allow-missing` suppresses failure on missing comparators, and `capture --oracle-reset-relay {on,off}` controls the Oracle TNS reset relay during capture.
   - `COMPARATOR_ALLOW_LIST` holds seven user-approved drivers that are still measured and print `[ALLOW]` when slower or `[PASS]` when at or ahead:
@@ -260,7 +260,7 @@ Provenance sources: [^src-makefile], [^src-pyproject-toml], [^src-tools-benchmar
 [^src-tools-benchmarks-targets-py]: `tools/benchmarks/targets.py` — Repository tooling module (tools/benchmarks/targets.py).
 [^src-tools-benchmarks-store-py]: `tools/benchmarks/store.py` — Repository tooling module (tools/benchmarks/store.py).
 [^src-tools-benchmarks-adapters-base-py]: `tools/benchmarks/adapters/base.py` — Shared standalone adapter comparator contract, schema_version=1, and driver_mode stratification.
-[^src-tools-benchmarks-adapters-sql-py]: `tools/benchmarks/adapters/sql.py` — Standalone SQL and ORM adapter comparators (PostgreSQL, SQLite, DuckDB, MySQL, Oracle, MSSQL, SQLAlchemy, SQLSpec).
+[^src-tools-benchmarks-adapters-sql-py]: `tools/benchmarks/adapters/sql/__init__.py` — Standalone SQL and ORM adapter comparators (PostgreSQL, SQLite, DuckDB, MySQL, Oracle, MSSQL, Spanner, BigQuery, SQLAlchemy, SQLSpec, Advanced Alchemy).
 [^src-tools-benchmarks-adapters-cache-py]: `tools/benchmarks/adapters/cache.py` — Standalone Redis and Valkey cache comparators.
 [^src-tools-benchmarks-adapters-storage-py]: `tools/benchmarks/adapters/storage.py` — Standalone ObjectStore storage comparators across Memory, Local, RustFS, Floci, and Azurite.
 [^src-tools-benchmarks-data-backend-py]: `tools/benchmarks/apps/_data_backend.py` — Shared full-stack benchmark data backend, pool budget, and MinIO ban enforcement.

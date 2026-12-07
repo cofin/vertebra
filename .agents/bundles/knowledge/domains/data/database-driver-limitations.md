@@ -105,7 +105,7 @@ sources:
   resource: tools/benchmarks/micro.py::benchmark_arrow_ipc_stream
   title: Arrow IPC stream open and single-pass iteration microbenchmark
 - id: bench-sql-check
-  resource: tools/benchmarks/adapters/sql.py::check_report_against_comparators
+  resource: tools/benchmarks/adapters/sql/comparators.py::check_report_against_comparators
   title: Adapter benchmark comparator check and allow-list enforcement
 - id: driver-common
   resource: src/py/vertebra/db/driver/_common.py::CommonDriverMixin
@@ -266,7 +266,7 @@ Comparatorless async timings: Spanner `2.52 ms`, BigQuery `54.34 ms`, PostgreSQL
 [^cargo-release-profile]: `src/rs/Cargo.toml` — Rust workspace `[profile.release]` `panic = "unwind"` policy.
 [^arrow-cursor-ipc]: `src/rs/vertebra-py/src/db/cursor.rs::ArrowCursor` — Single-pass `CompiledIpcLayout` validation, overflow guards, cached `validated` flag, and `to_pylist` signal and row-ceiling checks.
 [^bench-arrow-ipc]: `tools/benchmarks/micro.py::benchmark_arrow_ipc_stream` — Release Arrow IPC stream open and iteration microbenchmark.
-[^bench-sql-check]: `tools/benchmarks/adapters/sql.py::check_report_against_comparators` — Adapter benchmark comparator check and allow-list enforcement.
+[^bench-sql-check]: `tools/benchmarks/adapters/sql/comparators.py::check_report_against_comparators` — Adapter benchmark comparator check and allow-list enforcement.
 [^driver-common]: `src/py/vertebra/db/driver/_common.py::CommonDriverMixin` — Shared driver base mixin, `build_dialer_driver`, and `normalize_tls_profile` helpers.
 [^gcp-driver-helpers]: `src/py/vertebra/db/driver/_gcp.py::hydrate_query_rows` — Shared Google Cloud BigQuery and Spanner row hydration, Arrow capsule proxy, and tool helpers.
 [^resp-driver-base]: `src/py/vertebra/db/driver/_resp_driver.py::_RESPDriverBase` — Shared synchronous and asynchronous RESP driver bases for Redis and Valkey.

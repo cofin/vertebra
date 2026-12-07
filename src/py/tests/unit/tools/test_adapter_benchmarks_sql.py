@@ -31,6 +31,10 @@ from tools.benchmarks.adapters.sql import (
     check_report_against_comparators,
     main,
 )
+from tools.benchmarks.adapters.sql import advanced_alchemy as aa_sql_bench
+from tools.benchmarks.adapters.sql import oracle as oracle_sql_bench
+from tools.benchmarks.adapters.sql import postgres as postgres_sql_bench
+from tools.benchmarks.adapters.sql import sqlspec as sqlspec_sql_bench
 from tools.benchmarks.postgres import SCHEMA_VERSION, PostgresBenchmarkCase, PostgresBenchmarkReport
 
 from vertebra.db.adapters.duckdb import DuckDBConfig
@@ -342,7 +346,7 @@ def test_capture_postgres_adapter_report_delegates_and_converts(monkeypatch: pyt
         assert include_external is False
         return fake_pg
 
-    monkeypatch.setattr(sql_bench, "capture_postgres_live_report", _fake_capture_live)
+    monkeypatch.setattr(postgres_sql_bench, "capture_postgres_live_report", _fake_capture_live)
 
     report = asyncio.run(
         capture_postgres_adapter_report(
@@ -739,8 +743,8 @@ def _install_oracle_recording_drivers(
         async def select_one(self, query: str) -> dict[str, int]:
             return {"1": 1}
 
-    monkeypatch.setattr(sql_bench, "SyncOracleDriver", _RecordingSyncOracleDriver)
-    monkeypatch.setattr(sql_bench, "AsyncOracleDriver", _RecordingAsyncOracleDriver)
+    monkeypatch.setattr(oracle_sql_bench, "SyncOracleDriver", _RecordingSyncOracleDriver)
+    monkeypatch.setattr(oracle_sql_bench, "AsyncOracleDriver", _RecordingAsyncOracleDriver)
     return sync_configs, async_configs
 
 
@@ -899,10 +903,10 @@ def test_measure_upstream_sqlspec_cases_raises_attribute_error_when_symbol_missi
 ) -> None:
     """Verify upstream SQLSpec comparator raises AttributeError when an adapter module drops its config class."""
     empty_mod = types.ModuleType(module_name)
-    monkeypatch.setattr(sql_bench, "import_optional", lambda name: empty_mod if name == module_name else None)
+    monkeypatch.setattr(sqlspec_sql_bench, "import_optional", lambda name: empty_mod if name == module_name else None)
     with pytest.raises(AttributeError, match=missing_symbol):
         asyncio.run(
-            sql_bench._measure_upstream_sqlspec_cases(
+            sqlspec_sql_bench._measure_upstream_sqlspec_cases(
                 engine,
                 ":memory:",
                 "SELECT 1",
@@ -924,6 +928,6 @@ def test_build_aa_bench_types_raises_attribute_error_when_limit_offset_filter_mi
             return empty_filters
         return import_optional(name)
 
-    monkeypatch.setattr(sql_bench, "import_optional", _patched_import_optional)
+    monkeypatch.setattr(aa_sql_bench, "import_optional", _patched_import_optional)
     with pytest.raises(AttributeError, match="LimitOffsetFilter"):
-        sql_bench._build_aa_bench_types()
+        aa_sql_bench._build_aa_bench_types()
