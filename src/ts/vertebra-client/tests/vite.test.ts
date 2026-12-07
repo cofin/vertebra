@@ -1,0 +1,182 @@
+import { EventEmitter } from "node:events";
+import vm from "node:vm";
+import type { Plugin, ViteDevServer } from "vite";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { type RouteRegistry, routeUrl, wsUrl } from "../src/router";
+import { vitePlugin } from "../src/vite/index";
+import { jsonResponse } from "./helpers";
+
+function evaluateEmittedModule(code: string): {
+  routes: RouteRegistry;
+  websocketRoutes: RouteRegistry;
+} {
+  const transformed = `${code.replace(/export const /g, "const ")}\nresult = { routes, websocketRoutes };`;
+  const context: { result?: { routes: RouteRegistry; websocketRoutes: RouteRegistry } } = {};
+  vm.runInNewContext(transformed, context);
+  if (!context.result) {
+    throw new Error("Evaluated module did not produce route exports");
+  }
+  return context.result;
+}
+
+function callPluginHook<TArgs extends unknown[], TResult>(
+  hook: ((...args: TArgs) => TResult) | { handler: (...args: TArgs) => TResult } | undefined,
+  thisArg: unknown,
+  ...args: TArgs
+): TResult {
+  if (!hook) {
+    throw new Error("Expected Vite plugin hook to be defined");
+  }
+  const fn = typeof hook === "function" ? hook : hook.handler;
+  return fn.apply(thisArg, args);
+}
+
+describe("Vite plugin adapter", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn());
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("resolves virtual module IDs and loads evaluable route exports from manifest", async () => {
+    const mockFetch = vi.mocked(fetch);
+    mockFetch.mockResolvedValueOnce(
+      jsonResponse({
+        routes: {
+          "users.get": { method: "GET", route: "/users/{id}" },
+          "users.create": { method: "POST", route: "/users" },
+        },
+        websocketRoutes: {
+          chat: { route: "/ws/chat/{room}" },
+        },
+      }),
+    );
+
+    const plugin = vitePlugin({
+      serverUrl: "http://localhost:8000/",
+      virtualModuleName: "virtual:custom-routes",
+    });
+
+    const resolved = callPluginHook(plugin.resolveId as Plugin["resolveId"], {}, "virtual:custom-routes", undefined, {
+      attributes: {},
+      isEntry: false,
+    });
+    expect(resolved).toBe("\0virtual:custom-routes");
+    expect(
+      callPluginHook(plugin.resolveId as Plugin["resolveId"], {}, "./src/main.ts", undefined, {
+        attributes: {},
+        isEntry: false,
+      }),
+    ).toBeNull();
+
+    const code = await callPluginHook(plugin.load as Plugin["load"], {}, "\0virtual:custom-routes");
+    expect(typeof code).toBe("string");
+    expect(mockFetch).toHaveBeenCalledWith("http://localhost:8000/__vertebra/manifest.json");
+
+    const evaluated = evaluateEmittedModule(code as string);
+    expect(Object.isFrozen(evaluated.routes)).toBe(true);
+    expect(Object.isFrozen(evaluated.websocketRoutes)).toBe(true);
+    expect(evaluated.routes["users.get"]).toEqual({ method: "GET", path: "/users/{id}" });
+    expect(evaluated.routes["users.create"]).toEqual({ method: "POST", path: "/users" });
+    expect(evaluated.websocketRoutes.chat).toEqual({ method: "WS", path: "/ws/chat/{room}" });
+
+    expect(routeUrl(evaluated.routes, "users.get", { id: 42 })).toBe("/users/42");
+    expect(wsUrl(evaluated.websocketRoutes, "chat", { room: "lobby" }, { baseUrl: "https://api.test" })).toBe(
+      "wss://api.test/ws/chat/lobby",
+    );
+
+    expect(await callPluginHook(plugin.load as Plugin["load"], {}, "./src/main.ts")).toBeNull();
+  });
+
+  it("falls back to frozen empty route exports when manifest server is unreachable", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const mockFetch = vi.mocked(fetch);
+    mockFetch.mockRejectedValueOnce(new TypeError("connect ECONNREFUSED"));
+
+    const plugin = vitePlugin({ serverUrl: "http://localhost:9999" });
+    const code = await callPluginHook(plugin.load as Plugin["load"], {}, "\0virtual:vertebra-types");
+
+    expect(warnSpy).toHaveBeenCalledWith(
+      "[vertebra] Failed to fetch manifest, using empty stubs:",
+      expect.any(TypeError),
+    );
+    const evaluated = evaluateEmittedModule(code as string);
+    expect(evaluated.routes).toEqual({});
+    expect(evaluated.websocketRoutes).toEqual({});
+    expect(Object.isFrozen(evaluated.routes)).toBe(true);
+    expect(Object.isFrozen(evaluated.websocketRoutes)).toBe(true);
+  });
+
+  it("polls version on interval, cleans up timer on close, and filters handleHotUpdate to .py files", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    const mockFetch = vi.mocked(fetch);
+    mockFetch
+      .mockResolvedValueOnce(new Response("v1", { status: 200 }))
+      .mockResolvedValueOnce(new Response("v2", { status: 200 }));
+
+    const fakeMod = { id: "\0virtual:vertebra-types" };
+    const getModuleById = vi.fn().mockReturnValue(fakeMod);
+    const invalidateModule = vi.fn();
+    const wsSend = vi.fn();
+    const httpServer = new EventEmitter();
+
+    const fakeServer = {
+      moduleGraph: { getModuleById, invalidateModule },
+      ws: { send: wsSend },
+      httpServer,
+    } as unknown as ViteDevServer;
+
+    const plugin = vitePlugin({ serverUrl: "http://localhost:8000", hmr: true });
+    callPluginHook(plugin.configureServer as Plugin["configureServer"], {}, fakeServer);
+
+    callPluginHook(
+      plugin.handleHotUpdate as Plugin["handleHotUpdate"],
+      {},
+      {
+        file: "/src/App.tsx",
+        modules: [],
+        read: async () => "",
+        server: fakeServer,
+        timestamp: 0,
+        type: "update",
+      },
+    );
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    callPluginHook(
+      plugin.handleHotUpdate as Plugin["handleHotUpdate"],
+      {},
+      {
+        file: "/app/routes.py",
+        modules: [],
+        read: async () => "",
+        server: fakeServer,
+        timestamp: 0,
+        type: "update",
+      },
+    );
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+    expect(mockFetch).toHaveBeenCalledWith("http://localhost:8000/__vertebra/types/version");
+    expect(wsSend).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => expect(wsSend).toHaveBeenCalledTimes(1));
+    expect(getModuleById).toHaveBeenCalledWith("\0virtual:vertebra-types");
+    expect(invalidateModule).toHaveBeenCalledWith(fakeMod);
+    expect(wsSend).toHaveBeenCalledWith({
+      type: "custom",
+      event: "vertebra:types-update",
+      data: { version: "v2" },
+    });
+
+    httpServer.emit("close");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+});

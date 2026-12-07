@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { SessionStore } from "../../src/store/index";
+import { SessionStore } from "../src/store/index";
 
 describe("SessionStore (ADK Pattern)", () => {
   let store: SessionStore;

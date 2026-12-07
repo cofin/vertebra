@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { HttpClient } from "../../src/client/client";
-import { TimeoutError } from "../../src/client/errors";
-import { computeBackoffDelay } from "../../src/client/retry";
-import { HotReloadClient } from "../../src/hmr/index";
-import { initHtmx } from "../../src/htmx/index";
-import * as rootExports from "../../src/index";
-import { QueryCache } from "../../src/react/cache";
-import { WebSocketClient } from "../../src/websocket";
+import { HttpClient } from "../src/client/client";
+import { TimeoutError } from "../src/client/errors";
+import { computeBackoffDelay } from "../src/client/retry";
+import { HotReloadClient } from "../src/hmr/index";
+import { initHtmx } from "../src/htmx/index";
+import * as rootExports from "../src/index";
+import { QueryCache } from "../src/react/cache";
+import { WebSocketClient } from "../src/websocket";
 
 describe("HttpClient", () => {
   let client: HttpClient;
