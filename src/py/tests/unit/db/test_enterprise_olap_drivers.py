@@ -11,7 +11,7 @@ import os
 import struct
 import sys
 import zipfile
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
 import pyarrow as pa
@@ -29,6 +29,13 @@ import vertebra.db.adapters.oracle as db_oracle_mod
 import vertebra.db.adapters.postgres as db_postgres_mod
 import vertebra.db.adapters.sqlite as db_sqlite_mod
 import vertebra.db.arrow as db_arrow_mod
+from tests.unit.db._pipeline_contract import (
+    PIPELINE_EXIT_SCENARIOS,
+    PipelineExitScenario,
+    PipelineSql,
+    run_async_pipeline_exit,
+    run_sync_pipeline_exit,
+)
 from tests.unit.db.postgres_ports import FakeAsyncPostgresPool, FakePostgresCluster, FakeSyncPostgresPool
 from vertebra._vertebra import ArrowCursor as NativeArrowCursor
 from vertebra._vertebra import ProgrammingError
@@ -1316,127 +1323,33 @@ def test_duckdb_driver_executes_on_duckdb_engine() -> None:
         driver.close()
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    ["auto_flush", "tail_flush", "caller_tx_rollback", "exception_discard", "caller_tx_exception"],
-)
-def test_sync_duckdb_pipeline_exit_contract(scenario: str) -> None:
-    """SyncDuckDBPipeline honors unified R1.14 flush, commit, discard, and caller tx ownership."""
-    pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
-    driver = SyncDuckDBDriver(DuckDBConfig(path=":memory:"))
-    try:
-        driver.execute("CREATE TABLE pipe_items (id INTEGER PRIMARY KEY, label VARCHAR)")
-        if scenario == "auto_flush":
-            with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (1, "auto"))
-            assert driver.in_transaction is False
-            assert driver.execute_tuples("SELECT id, label FROM pipe_items ORDER BY id") == [(1, "auto")]
-        elif scenario == "tail_flush":
-            with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (1, "first"))
-                assert pipe.results() == [1]
-                pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (2, "tail"))
-            assert driver.in_transaction is False
-            assert driver.execute_tuples("SELECT id, label FROM pipe_items ORDER BY id") == [
-                (1, "first"),
-                (2, "tail"),
-            ]
-        elif scenario == "caller_tx_rollback":
-            driver.begin()
-            driver.execute("INSERT INTO pipe_items VALUES (?, ?)", (1, "outer"))
-            with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (2, "inner"))
-            assert driver.in_transaction is True
-            assert driver.execute_tuples("SELECT id, label FROM pipe_items ORDER BY id") == [
-                (1, "outer"),
-                (2, "inner"),
-            ]
-            driver.rollback()
-            assert driver.execute_tuples("SELECT id, label FROM pipe_items") == []
-        elif scenario == "exception_discard":
-            with pytest.raises(RuntimeError, match="abort"), driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (1, "first"))
-                assert pipe.results() == [1]
-                pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (2, "discarded"))
-                raise RuntimeError("abort")
-            assert driver.in_transaction is False
-            assert driver.execute_tuples("SELECT id, label FROM pipe_items") == []
-        else:
-            driver.begin()
-            driver.execute("INSERT INTO pipe_items VALUES (?, ?)", (1, "outer_kept"))
-            with pytest.raises(RuntimeError, match="abort_inner"), driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (2, "inner_flushed"))
-                assert pipe.results() == [1]
-                pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (3, "inner_discarded"))
-                raise RuntimeError("abort_inner")
-            assert driver.in_transaction is True
-            driver.commit()
-            assert driver.execute_tuples("SELECT id, label FROM pipe_items ORDER BY id") == [(1, "outer_kept")]
-    finally:
-        driver.close()
-
-
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "scenario",
-    ["auto_flush", "tail_flush", "caller_tx_rollback", "exception_discard", "caller_tx_exception"],
-)
-async def test_async_duckdb_pipeline_exit_contract(scenario: str) -> None:
-    """AsyncDuckDBPipeline honors unified R1.14 flush, commit, discard, and caller tx ownership."""
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("scenario", PIPELINE_EXIT_SCENARIOS)
+async def test_duckdb_pipeline_exit_contract(
+    mode: Literal["sync", "async"],
+    scenario: PipelineExitScenario,
+) -> None:
+    """DuckDB pipelines honor flush, commit, discard, and caller transaction ownership."""
     pytest.importorskip("vertebra._duckdb", reason=_DUCKDB_SKIP_REASON)
-    driver = AsyncDuckDBDriver(DuckDBConfig(path=":memory:"))
+    sql = PipelineSql(
+        create="CREATE TABLE pipeline_exit (id INTEGER PRIMARY KEY, label VARCHAR)",
+        insert="INSERT INTO pipeline_exit VALUES (?, ?)",
+        select="SELECT id, label FROM pipeline_exit ORDER BY id",
+    )
+    config = DuckDBConfig(path=":memory:")
+    if mode == "sync":
+        driver = SyncDuckDBDriver(config)
+        try:
+            run_sync_pipeline_exit(driver, scenario, sql)
+        finally:
+            driver.close()
+        return
+    async_driver = AsyncDuckDBDriver(config)
     try:
-        await driver.execute("CREATE TABLE pipe_items (id INTEGER PRIMARY KEY, label VARCHAR)")
-        if scenario == "auto_flush":
-            async with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (1, "auto"))
-            assert driver.in_transaction is False
-            assert await driver.execute_tuples("SELECT id, label FROM pipe_items ORDER BY id") == [(1, "auto")]
-        elif scenario == "tail_flush":
-            async with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (1, "first"))
-                assert await pipe.results() == [1]
-                pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (2, "tail"))
-            assert driver.in_transaction is False
-            assert await driver.execute_tuples("SELECT id, label FROM pipe_items ORDER BY id") == [
-                (1, "first"),
-                (2, "tail"),
-            ]
-        elif scenario == "caller_tx_rollback":
-            await driver.begin()
-            await driver.execute("INSERT INTO pipe_items VALUES (?, ?)", (1, "outer"))
-            async with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (2, "inner"))
-            assert driver.in_transaction is True
-            assert await driver.execute_tuples("SELECT id, label FROM pipe_items ORDER BY id") == [
-                (1, "outer"),
-                (2, "inner"),
-            ]
-            await driver.rollback()
-            assert await driver.execute_tuples("SELECT id, label FROM pipe_items") == []
-        elif scenario == "exception_discard":
-            with pytest.raises(RuntimeError, match="abort"):
-                async with driver.pipeline() as pipe:
-                    pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (1, "first"))
-                    assert await pipe.results() == [1]
-                    pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (2, "discarded"))
-                    raise RuntimeError("abort")
-            assert driver.in_transaction is False
-            assert await driver.execute_tuples("SELECT id, label FROM pipe_items") == []
-        else:
-            await driver.begin()
-            await driver.execute("INSERT INTO pipe_items VALUES (?, ?)", (1, "outer_kept"))
-            with pytest.raises(RuntimeError, match="abort_inner"):
-                async with driver.pipeline() as pipe:
-                    pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (2, "inner_flushed"))
-                    assert await pipe.results() == [1]
-                    pipe.execute("INSERT INTO pipe_items VALUES (?, ?)", (3, "inner_discarded"))
-                    raise RuntimeError("abort_inner")
-            assert driver.in_transaction is True
-            await driver.commit()
-            assert await driver.execute_tuples("SELECT id, label FROM pipe_items ORDER BY id") == [(1, "outer_kept")]
+        await run_async_pipeline_exit(async_driver, scenario, sql)
     finally:
-        await driver.close()
+        await async_driver.close()
 
 
 class _FakeMSSQLProtocolError(Exception):

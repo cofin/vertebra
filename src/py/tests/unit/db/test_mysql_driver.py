@@ -18,7 +18,7 @@ import threading
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import msgspec
@@ -28,6 +28,13 @@ from sqlalchemy import Column, MetaData, Table, create_engine, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker
+from tests.unit.db._pipeline_contract import (
+    PIPELINE_EXIT_SCENARIOS,
+    PipelineExitScenario,
+    PipelineSql,
+    run_async_pipeline_exit,
+    run_sync_pipeline_exit,
+)
 from vertebra._mysql import (
     AsyncMySQLClient,
     AsyncMySQLCursor,
@@ -588,131 +595,33 @@ def test_mysql_driver_and_pipeline_resolution_identity(
     assert getattr(mod, symbol_name) is getattr(exp_mod, symbol_name)
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    ["auto_flush", "tail_flush", "caller_tx_rollback", "exception_discard", "caller_tx_exception"],
-)
-def test_sync_mysql_pipeline_exit_contract(mysql_server: MySQLWireTestServer, scenario: str) -> None:
-    """SyncMySQLPipeline honors unified R1.14 flush, commit, discard, and caller tx ownership."""
-    driver = SyncMySQLDriver(MySQLConfig.from_url(mysql_server.dsn))
-    try:
-        driver.execute("CREATE TABLE pipe_r114 (id INT PRIMARY KEY, label VARCHAR(64) NOT NULL)")
-        if scenario == "auto_flush":
-            with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (1, "auto"))
-            assert driver.in_transaction is False
-            assert driver.select("SELECT id, label FROM pipe_r114 ORDER BY id") == [{"id": 1, "label": "auto"}]
-        elif scenario == "tail_flush":
-            with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (1, "first"))
-                assert pipe.results() == [1]
-                pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (2, "tail"))
-            assert driver.in_transaction is False
-            assert driver.select("SELECT id, label FROM pipe_r114 ORDER BY id") == [
-                {"id": 1, "label": "first"},
-                {"id": 2, "label": "tail"},
-            ]
-        elif scenario == "caller_tx_rollback":
-            driver.begin()
-            driver.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (1, "outer"))
-            with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (2, "inner"))
-            assert driver.in_transaction is True
-            assert driver.select("SELECT id, label FROM pipe_r114 ORDER BY id") == [
-                {"id": 1, "label": "outer"},
-                {"id": 2, "label": "inner"},
-            ]
-            driver.rollback()
-            assert driver.select("SELECT id, label FROM pipe_r114 ORDER BY id") == []
-        elif scenario == "exception_discard":
-            with pytest.raises(RuntimeError, match="abort"), driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (1, "first"))
-                assert pipe.results() == [1]
-                pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (2, "discarded"))
-                raise RuntimeError("abort")
-            assert driver.in_transaction is False
-            assert driver.select("SELECT id, label FROM pipe_r114 ORDER BY id") == []
-        else:
-            driver.begin()
-            driver.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (1, "outer_kept"))
-            with pytest.raises(RuntimeError, match="abort_inner"), driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (2, "inner_flushed"))
-                assert pipe.results() == [1]
-                pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (3, "inner_discarded"))
-                raise RuntimeError("abort_inner")
-            assert driver.in_transaction is True
-            driver.commit()
-            assert driver.select("SELECT id, label FROM pipe_r114 ORDER BY id") == [
-                {"id": 1, "label": "outer_kept"},
-            ]
-    finally:
-        driver.close()
-
-
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "scenario",
-    ["auto_flush", "tail_flush", "caller_tx_rollback", "exception_discard", "caller_tx_exception"],
-)
-async def test_async_mysql_pipeline_exit_contract(mysql_server: MySQLWireTestServer, scenario: str) -> None:
-    """AsyncMySQLPipeline honors unified R1.14 flush, commit, discard, and caller tx ownership."""
-    driver = AsyncMySQLDriver(MySQLConfig.from_url(mysql_server.dsn))
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("scenario", PIPELINE_EXIT_SCENARIOS)
+async def test_mysql_pipeline_exit_contract(
+    mysql_server: MySQLWireTestServer,
+    mode: Literal["sync", "async"],
+    scenario: PipelineExitScenario,
+) -> None:
+    """MySQL pipelines honor flush, commit, discard, and caller transaction ownership."""
+    sql = PipelineSql(
+        create="CREATE TABLE pipeline_exit (id INT PRIMARY KEY, label VARCHAR(64) NOT NULL)",
+        insert="INSERT INTO pipeline_exit (id, label) VALUES (%s, %s)",
+        select="SELECT id, label FROM pipeline_exit ORDER BY id",
+    )
+    config = MySQLConfig.from_url(mysql_server.dsn)
+    if mode == "sync":
+        driver = SyncMySQLDriver(config)
+        try:
+            run_sync_pipeline_exit(driver, scenario, sql)
+        finally:
+            driver.close()
+        return
+    async_driver = AsyncMySQLDriver(config)
     try:
-        await driver.execute("CREATE TABLE pipe_r114 (id INT PRIMARY KEY, label VARCHAR(64) NOT NULL)")
-        if scenario == "auto_flush":
-            async with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (1, "auto"))
-            assert driver.in_transaction is False
-            assert await driver.select("SELECT id, label FROM pipe_r114 ORDER BY id") == [
-                {"id": 1, "label": "auto"},
-            ]
-        elif scenario == "tail_flush":
-            async with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (1, "first"))
-                assert await pipe.results() == [1]
-                pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (2, "tail"))
-            assert driver.in_transaction is False
-            assert await driver.select("SELECT id, label FROM pipe_r114 ORDER BY id") == [
-                {"id": 1, "label": "first"},
-                {"id": 2, "label": "tail"},
-            ]
-        elif scenario == "caller_tx_rollback":
-            await driver.begin()
-            await driver.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (1, "outer"))
-            async with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (2, "inner"))
-            assert driver.in_transaction is True
-            assert await driver.select("SELECT id, label FROM pipe_r114 ORDER BY id") == [
-                {"id": 1, "label": "outer"},
-                {"id": 2, "label": "inner"},
-            ]
-            await driver.rollback()
-            assert await driver.select("SELECT id, label FROM pipe_r114 ORDER BY id") == []
-        elif scenario == "exception_discard":
-            with pytest.raises(RuntimeError, match="abort"):
-                async with driver.pipeline() as pipe:
-                    pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (1, "first"))
-                    assert await pipe.results() == [1]
-                    pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (2, "discarded"))
-                    raise RuntimeError("abort")
-            assert driver.in_transaction is False
-            assert await driver.select("SELECT id, label FROM pipe_r114 ORDER BY id") == []
-        else:
-            await driver.begin()
-            await driver.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (1, "outer_kept"))
-            with pytest.raises(RuntimeError, match="abort_inner"):
-                async with driver.pipeline() as pipe:
-                    pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (2, "inner_flushed"))
-                    assert await pipe.results() == [1]
-                    pipe.execute("INSERT INTO pipe_r114 (id, label) VALUES (%s, %s)", (3, "inner_discarded"))
-                    raise RuntimeError("abort_inner")
-            assert driver.in_transaction is True
-            await driver.commit()
-            assert await driver.select("SELECT id, label FROM pipe_r114 ORDER BY id") == [
-                {"id": 1, "label": "outer_kept"},
-            ]
+        await run_async_pipeline_exit(async_driver, scenario, sql)
     finally:
-        await driver.close()
+        await async_driver.close()
 
 
 def _mysql_packet(seq: int, payload: bytes) -> bytes:

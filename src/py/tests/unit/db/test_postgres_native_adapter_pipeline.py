@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import pytest
 
+from tests.unit.db._pipeline_contract import (
+    PipelineSql,
+    run_async_pipeline_exit,
+    run_sync_pipeline_exit,
+)
 from tests.unit.db.postgres_ports import (
     FakeAsyncPostgresPool,
     FakePostgresCluster,
     FakeSyncPostgresPool,
 )
+from vertebra._vertebra import InterfaceError
 from vertebra.db.adapters.postgres._async import AsyncPostgreSQLDriver
 from vertebra.db.adapters.postgres._sync import SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
@@ -103,110 +111,166 @@ async def test_async_pipeline_pooled_and_transactional_scopes() -> None:
     await drv.close()
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    ["auto_flush", "caller_tx_rollback", "exception_discard", "caller_tx_exception"],
+type PostgresPipelineExitScenario = Literal[
+    "auto_flush",
+    "tail_flush_single_sync_reject",
+    "caller_tx_rollback",
+    "exception_discard_single_sync",
+    "caller_tx_exception_single_sync",
+]
+
+_POSTGRES_PIPELINE_EXIT_SCENARIOS: tuple[PostgresPipelineExitScenario, ...] = (
+    "auto_flush",
+    "tail_flush_single_sync_reject",
+    "caller_tx_rollback",
+    "exception_discard_single_sync",
+    "caller_tx_exception_single_sync",
 )
-def test_sync_postgres_pipeline_exit_contract(scenario: str) -> None:
-    """SyncPostgresPipeline honors unified R1.14 flush, commit, discard, and caller tx ownership."""
-    cluster = FakePostgresCluster()
-    _seed_accounts_table(cluster)
-    pool = FakeSyncPostgresPool(cluster, max_size=1)
-    drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
-    try:
-        if scenario == "auto_flush":
-            with drv.pipeline() as pipe:
-                pipe.execute("INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)", (1, "ada", 100))
-            assert drv.in_transaction is False
-            assert drv.select("SELECT id, owner, balance FROM accounts ORDER BY id") == [
-                {"id": 1, "owner": "ada", "balance": 100},
-            ]
-        elif scenario == "caller_tx_rollback":
-            drv.begin()
-            drv.execute("INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)", (1, "outer", 50))
-            with drv.pipeline() as pipe:
-                pipe.execute("INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)", (2, "inner", 75))
-            assert drv.in_transaction is True
-            assert drv.select("SELECT id FROM accounts ORDER BY id") == [{"id": 1}, {"id": 2}]
-            drv.rollback()
-            assert drv.select("SELECT id FROM accounts") == []
-        elif scenario == "exception_discard":
-            with pytest.raises(RuntimeError, match="abort"), drv.pipeline() as pipe:
-                pipe.execute("INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)", (1, "discarded", 100))
+
+_POSTGRES_PIPELINE_SQL = PipelineSql(
+    create="CREATE TABLE pipeline_exit (id INTEGER PRIMARY KEY, label TEXT)",
+    insert="INSERT INTO pipeline_exit (id, label) VALUES ($1, $2)",
+    select="SELECT id, label FROM pipeline_exit ORDER BY id",
+)
+
+
+def _run_sync_postgres_single_sync_scenario(
+    driver: SyncPostgreSQLDriver,
+    scenario: Literal[
+        "tail_flush_single_sync_reject",
+        "exception_discard_single_sync",
+        "caller_tx_exception_single_sync",
+    ],
+    sql: PipelineSql,
+) -> None:
+    """Run single-Sync PostgreSQL pipeline exit scenarios that forbid post-results enqueue."""
+    driver.execute(sql.create)
+    if scenario == "tail_flush_single_sync_reject":
+        with (
+            pytest.raises(InterfaceError, match="Cannot enqueue pipeline operations after results"),
+            driver.pipeline() as pipe,
+        ):
+            pipe.execute(sql.insert, (1, "first"))
+            assert pipe.results() == [1]
+            pipe.execute(sql.insert, (2, "tail"))
+        assert driver.in_transaction is False
+        assert driver.select(sql.select) == []
+        return
+
+    if scenario == "exception_discard_single_sync":
+        with pytest.raises(RuntimeError, match="abort"), driver.pipeline() as pipe:
+            pipe.execute(sql.insert, (1, "discarded"))
+            raise RuntimeError("abort")
+        assert driver.in_transaction is False
+        assert driver.select(sql.select) == []
+        with pytest.raises(RuntimeError, match="abort_after_flush"), driver.pipeline() as pipe:
+            pipe.execute(sql.insert, (2, "flushed_then_aborted"))
+            assert pipe.results() == [1]
+            raise RuntimeError("abort_after_flush")
+        assert driver.in_transaction is False
+        assert driver.select(sql.select) == []
+        return
+
+    driver.begin()
+    driver.execute(sql.insert, (1, "outer_kept"))
+    with pytest.raises(RuntimeError, match="abort_inner"), driver.pipeline() as pipe:
+        pipe.execute(sql.insert, (2, "inner_discarded"))
+        raise RuntimeError("abort_inner")
+    assert driver.in_transaction is True
+    with pytest.raises(RuntimeError, match="abort_inner_flushed"), driver.pipeline() as pipe:
+        pipe.execute(sql.insert, (3, "inner_flushed"))
+        assert pipe.results() == [1]
+        raise RuntimeError("abort_inner_flushed")
+    assert driver.in_transaction is True
+    driver.commit()
+    assert driver.in_transaction is False
+    assert driver.select(sql.select) == [{"id": 1, "label": "outer_kept"}]
+
+
+async def _run_async_postgres_single_sync_scenario(
+    driver: AsyncPostgreSQLDriver,
+    scenario: Literal[
+        "tail_flush_single_sync_reject",
+        "exception_discard_single_sync",
+        "caller_tx_exception_single_sync",
+    ],
+    sql: PipelineSql,
+) -> None:
+    """Run async single-Sync PostgreSQL pipeline exit scenarios that forbid post-results enqueue."""
+    await driver.execute(sql.create)
+    if scenario == "tail_flush_single_sync_reject":
+        with pytest.raises(InterfaceError, match="Cannot enqueue pipeline operations after results"):
+            async with driver.pipeline() as pipe:
+                pipe.execute(sql.insert, (1, "first"))
+                assert await pipe.results() == [1]
+                pipe.execute(sql.insert, (2, "tail"))
+        assert driver.in_transaction is False
+        assert await driver.select(sql.select) == []
+        return
+
+    if scenario == "exception_discard_single_sync":
+        with pytest.raises(RuntimeError, match="abort"):
+            async with driver.pipeline() as pipe:
+                pipe.execute(sql.insert, (1, "discarded"))
                 raise RuntimeError("abort")
-            assert drv.in_transaction is False
-            assert drv.select("SELECT id FROM accounts") == []
-        else:
-            drv.begin()
-            drv.execute("INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)", (1, "outer_kept", 50))
-            with pytest.raises(RuntimeError, match="abort_inner"), drv.pipeline() as pipe:
-                pipe.execute(
-                    "INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)", (2, "inner_discarded", 99)
-                )
-                raise RuntimeError("abort_inner")
-            assert drv.in_transaction is True
-            drv.commit()
-            assert drv.select("SELECT id, owner, balance FROM accounts ORDER BY id") == [
-                {"id": 1, "owner": "outer_kept", "balance": 50},
-            ]
-    finally:
-        assert len(pool.active) == 0
-        drv.close()
+        assert driver.in_transaction is False
+        assert await driver.select(sql.select) == []
+        with pytest.raises(RuntimeError, match="abort_after_flush"):
+            async with driver.pipeline() as pipe:
+                pipe.execute(sql.insert, (2, "flushed_then_aborted"))
+                assert await pipe.results() == [1]
+                raise RuntimeError("abort_after_flush")
+        assert driver.in_transaction is False
+        assert await driver.select(sql.select) == []
+        return
+
+    await driver.begin()
+    await driver.execute(sql.insert, (1, "outer_kept"))
+    with pytest.raises(RuntimeError, match="abort_inner"):
+        async with driver.pipeline() as pipe:
+            pipe.execute(sql.insert, (2, "inner_discarded"))
+            raise RuntimeError("abort_inner")
+    assert driver.in_transaction is True
+    with pytest.raises(RuntimeError, match="abort_inner_flushed"):
+        async with driver.pipeline() as pipe:
+            pipe.execute(sql.insert, (3, "inner_flushed"))
+            assert await pipe.results() == [1]
+            raise RuntimeError("abort_inner_flushed")
+    assert driver.in_transaction is True
+    await driver.commit()
+    assert driver.in_transaction is False
+    assert await driver.select(sql.select) == [{"id": 1, "label": "outer_kept"}]
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "scenario",
-    ["auto_flush", "caller_tx_rollback", "exception_discard", "caller_tx_exception"],
-)
-async def test_async_postgres_pipeline_exit_contract(scenario: str) -> None:
-    """AsyncPostgresPipeline honors unified R1.14 flush, commit, discard, and caller tx ownership."""
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("scenario", _POSTGRES_PIPELINE_EXIT_SCENARIOS)
+async def test_postgres_pipeline_exit_contract(
+    mode: Literal["sync", "async"],
+    scenario: PostgresPipelineExitScenario,
+) -> None:
+    """PostgreSQL pipelines honor flush, commit, discard, single-Sync, and caller transaction ownership."""
     cluster = FakePostgresCluster()
-    _seed_accounts_table(cluster)
-    pool = FakeAsyncPostgresPool(cluster, max_size=1)
-    drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
+    if mode == "sync":
+        sync_pool = FakeSyncPostgresPool(cluster, max_size=1)
+        sync_driver = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=sync_pool)
+        try:
+            if scenario == "auto_flush" or scenario == "caller_tx_rollback":
+                run_sync_pipeline_exit(sync_driver, scenario, _POSTGRES_PIPELINE_SQL)
+            else:
+                _run_sync_postgres_single_sync_scenario(sync_driver, scenario, _POSTGRES_PIPELINE_SQL)
+        finally:
+            assert len(sync_pool.active) == 0
+            sync_driver.close()
+        return
+
+    async_pool = FakeAsyncPostgresPool(cluster, max_size=1)
+    async_driver = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=async_pool)
     try:
-        if scenario == "auto_flush":
-            async with drv.pipeline() as pipe:
-                pipe.execute("INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)", (1, "ada", 100))
-            assert drv.in_transaction is False
-            assert await drv.select("SELECT id, owner, balance FROM accounts ORDER BY id") == [
-                {"id": 1, "owner": "ada", "balance": 100},
-            ]
-        elif scenario == "caller_tx_rollback":
-            await drv.begin()
-            await drv.execute("INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)", (1, "outer", 50))
-            async with drv.pipeline() as pipe:
-                pipe.execute("INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)", (2, "inner", 75))
-            assert drv.in_transaction is True
-            assert await drv.select("SELECT id FROM accounts ORDER BY id") == [{"id": 1}, {"id": 2}]
-            await drv.rollback()
-            assert await drv.select("SELECT id FROM accounts") == []
-        elif scenario == "exception_discard":
-            with pytest.raises(RuntimeError, match="abort"):
-                async with drv.pipeline() as pipe:
-                    pipe.execute(
-                        "INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)",
-                        (1, "discarded", 100),
-                    )
-                    raise RuntimeError("abort")
-            assert drv.in_transaction is False
-            assert await drv.select("SELECT id FROM accounts") == []
+        if scenario == "auto_flush" or scenario == "caller_tx_rollback":
+            await run_async_pipeline_exit(async_driver, scenario, _POSTGRES_PIPELINE_SQL)
         else:
-            await drv.begin()
-            await drv.execute("INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)", (1, "outer_kept", 50))
-            with pytest.raises(RuntimeError, match="abort_inner"):
-                async with drv.pipeline() as pipe:
-                    pipe.execute(
-                        "INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)",
-                        (2, "inner_discarded", 99),
-                    )
-                    raise RuntimeError("abort_inner")
-            assert drv.in_transaction is True
-            await drv.commit()
-            assert await drv.select("SELECT id, owner, balance FROM accounts ORDER BY id") == [
-                {"id": 1, "owner": "outer_kept", "balance": 50},
-            ]
+            await _run_async_postgres_single_sync_scenario(async_driver, scenario, _POSTGRES_PIPELINE_SQL)
     finally:
-        assert len(pool.active) == 0
-        await drv.close()
+        assert len(async_pool.active) == 0
+        await async_driver.close()

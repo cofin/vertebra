@@ -13,7 +13,7 @@ import weakref
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pyarrow as pa
 import pytest
@@ -21,6 +21,13 @@ import pytest
 import vertebra._oracle as _oracle
 import vertebra.db.adapters.oracle.core as oracle_core_mod
 from tests.unit.db._doubles import AsyncRecordingBroker, CountingAwaitable, RecordingBroker
+from tests.unit.db._pipeline_contract import (
+    PIPELINE_EXIT_SCENARIOS,
+    PipelineExitScenario,
+    PipelineSql,
+    run_async_pipeline_exit,
+    run_sync_pipeline_exit,
+)
 from tests.unit.db.oracle_test_doubles import (
     _MOCK_OAUTH_TOKEN,
     _build_wallet_zip_bytes,
@@ -1315,110 +1322,69 @@ async def test_pipeline_mid_batch_error_marks_subsequent_skipped_and_rolls_back(
         assert async_driver.transaction_events == ("BEGIN", "ROLLBACK")
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    ["auto_flush", "tail_flush", "caller_tx_clean", "caller_tx_exception"],
-)
-def test_sync_oracle_pipeline_exit_contract(scenario: str) -> None:
-    """SyncOraclePipeline honors unified R1.14 flush, commit, discard, and caller tx ownership."""
-    stub = _StubSyncOracleClient()
-    with SyncOracleDriver(client=stub) as driver:
-        if scenario == "auto_flush":
-            with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (1, "auto"))
-            assert driver.in_transaction is False
-            assert driver.transaction_events == ("BEGIN", "COMMIT")
-            assert [c for c in stub.calls if c[0] == "execute_pipeline_batch"] != []
-        elif scenario == "tail_flush":
-            with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (1, "first"))
-                assert pipe.results() == [1]
-                pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (2, "tail"))
-            assert driver.in_transaction is False
-            assert driver.transaction_events == ("BEGIN", "COMMIT")
-            batch_calls = [c for c in stub.calls if c[0] == "execute_pipeline_batch"]
-            assert len(batch_calls) == 2
-        elif scenario == "caller_tx_clean":
-            with driver.transaction():
-                with driver.pipeline() as pipe:
-                    pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (3, "nested_auto"))
-                assert driver.in_transaction is True
-                assert driver.transaction_events == ("BEGIN", "SAVEPOINT _vtb_pipe_1")
-                assert len([c for c in stub.calls if c[0] == "execute_pipeline_batch"]) == 1
-            assert driver.in_transaction is False
-            assert driver.transaction_events == ("BEGIN", "SAVEPOINT _vtb_pipe_1", "COMMIT")
-        else:
-            with driver.transaction():
-                with pytest.raises(RuntimeError, match="abort_inner"), driver.pipeline() as pipe:
-                    pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (4, "discarded"))
-                    raise RuntimeError("abort_inner")
-                assert driver.in_transaction is True
-                assert [c for c in stub.calls if c[0] == "execute_pipeline_batch"] == []
-                assert driver.transaction_events == (
-                    "BEGIN",
-                    "SAVEPOINT _vtb_pipe_1",
-                    "ROLLBACK TO SAVEPOINT _vtb_pipe_1",
-                )
-            assert list(driver.transaction_events) == [
-                "BEGIN",
-                "SAVEPOINT _vtb_pipe_1",
-                "ROLLBACK TO SAVEPOINT _vtb_pipe_1",
-                "COMMIT",
-            ]
+def _assert_oracle_pipeline_stub_contract(
+    driver: SyncOracleDriver | AsyncOracleDriver,
+    stub: _StubSyncOracleClient | _StubAsyncOracleClient,
+    scenario: PipelineExitScenario,
+) -> None:
+    """Verify Oracle stub batch calls and transaction event log for a pipeline exit scenario."""
+    batch_calls = [c for c in stub.calls if c[0] == "execute_pipeline_batch"]
+    flushed_labels = {
+        op[1][1]
+        for _, payload in batch_calls
+        for op in payload["operations"]
+        if isinstance(op[1], (tuple, list)) and len(op[1]) >= 2
+    }
+    if scenario == "auto_flush":
+        assert driver.transaction_events == ("BEGIN", "COMMIT")
+        assert len(batch_calls) == 1
+        assert flushed_labels == {"auto"}
+    elif scenario == "tail_flush":
+        assert driver.transaction_events == ("BEGIN", "COMMIT")
+        assert len(batch_calls) == 2
+        assert flushed_labels == {"first", "tail"}
+    elif scenario == "caller_tx_rollback":
+        assert driver.transaction_events == ("BEGIN", "SAVEPOINT _vtb_pipe_1", "ROLLBACK")
+        assert len(batch_calls) == 1
+        assert flushed_labels == {"inner"}
+    elif scenario == "exception_discard":
+        assert driver.transaction_events == ("BEGIN", "ROLLBACK")
+        assert len(batch_calls) == 1
+        assert flushed_labels == {"first"}
+    else:
+        assert driver.transaction_events == (
+            "BEGIN",
+            "SAVEPOINT _vtb_pipe_1",
+            "ROLLBACK TO SAVEPOINT _vtb_pipe_1",
+            "COMMIT",
+        )
+        assert len(batch_calls) == 1
+        assert flushed_labels == {"inner_flushed"}
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "scenario",
-    ["auto_flush", "tail_flush", "caller_tx_clean", "caller_tx_exception"],
-)
-async def test_async_oracle_pipeline_exit_contract(scenario: str) -> None:
-    """AsyncOraclePipeline honors unified R1.14 flush, commit, discard, and caller tx ownership."""
-    stub = _StubAsyncOracleClient()
-    async with AsyncOracleDriver(client=stub) as driver:
-        if scenario == "auto_flush":
-            async with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (1, "auto"))
-            assert driver.in_transaction is False
-            assert driver.transaction_events == ("BEGIN", "COMMIT")
-            assert [c for c in stub.calls if c[0] == "execute_pipeline_batch"] != []
-        elif scenario == "tail_flush":
-            async with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (1, "first"))
-                assert await pipe.results() == [1]
-                pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (2, "tail"))
-            assert driver.in_transaction is False
-            assert driver.transaction_events == ("BEGIN", "COMMIT")
-            batch_calls = [c for c in stub.calls if c[0] == "execute_pipeline_batch"]
-            assert len(batch_calls) == 2
-        elif scenario == "caller_tx_clean":
-            async with driver.transaction():
-                async with driver.pipeline() as pipe:
-                    pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (3, "nested_auto"))
-                assert driver.in_transaction is True
-                assert driver.transaction_events == ("BEGIN", "SAVEPOINT _vtb_pipe_1")
-                assert len([c for c in stub.calls if c[0] == "execute_pipeline_batch"]) == 1
-            assert driver.in_transaction is False
-            assert driver.transaction_events == ("BEGIN", "SAVEPOINT _vtb_pipe_1", "COMMIT")
-        else:
-            async with driver.transaction():
-                with pytest.raises(RuntimeError, match="abort_inner"):
-                    async with driver.pipeline() as pipe:
-                        pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (4, "discarded"))
-                        raise RuntimeError("abort_inner")
-                assert driver.in_transaction is True
-                assert [c for c in stub.calls if c[0] == "execute_pipeline_batch"] == []
-                assert driver.transaction_events == (
-                    "BEGIN",
-                    "SAVEPOINT _vtb_pipe_1",
-                    "ROLLBACK TO SAVEPOINT _vtb_pipe_1",
-                )
-            assert list(driver.transaction_events) == [
-                "BEGIN",
-                "SAVEPOINT _vtb_pipe_1",
-                "ROLLBACK TO SAVEPOINT _vtb_pipe_1",
-                "COMMIT",
-            ]
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("scenario", PIPELINE_EXIT_SCENARIOS)
+async def test_oracle_pipeline_exit_contract(
+    mode: Literal["sync", "async"],
+    scenario: PipelineExitScenario,
+) -> None:
+    """Oracle pipelines honor flush, commit, discard, and caller transaction ownership."""
+    sql = PipelineSql(
+        create="",
+        insert="INSERT INTO pipeline_exit (id, label) VALUES (:1, :2)",
+        select="",
+    )
+    if mode == "sync":
+        sync_stub = _StubSyncOracleClient()
+        with SyncOracleDriver(client=sync_stub) as driver:
+            run_sync_pipeline_exit(driver, scenario, sql)
+            _assert_oracle_pipeline_stub_contract(driver, sync_stub, scenario)
+        return
+    async_stub = _StubAsyncOracleClient()
+    async with AsyncOracleDriver(client=async_stub) as async_driver:
+        await run_async_pipeline_exit(async_driver, scenario, sql)
+        _assert_oracle_pipeline_stub_contract(async_driver, async_stub, scenario)
 
 
 def test_oracledb_crate_ttc_pipeline_capability_probe() -> None:

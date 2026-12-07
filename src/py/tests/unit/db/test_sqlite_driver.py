@@ -7,7 +7,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, NamedTuple, cast
+from typing import Any, Literal, NamedTuple, cast
 
 import msgspec
 import pyarrow as pa
@@ -15,6 +15,13 @@ import pytest
 
 import vertebra.db.dbapi as dbapi_pkg
 from tests.unit.db._doubles import CountingClient
+from tests.unit.db._pipeline_contract import (
+    PIPELINE_EXIT_SCENARIOS,
+    PipelineExitScenario,
+    PipelineSql,
+    run_async_pipeline_exit,
+    run_sync_pipeline_exit,
+)
 from vertebra._sqlite import AsyncSQLiteClient, SyncSQLiteClient
 from vertebra._vertebra import (
     DatabaseError,
@@ -512,137 +519,37 @@ def test_sqlite_driver_module_split_import_parity() -> None:
     assert sqlite_driver_mod.AsyncSQLiteDriver is sqlite_async_mod.AsyncSQLiteDriver
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    ["auto_flush", "tail_flush", "caller_tx_rollback", "exception_discard", "caller_tx_exception"],
-)
-def test_sync_sqlite_pipeline_exit_contract(tmp_path: Path, scenario: str) -> None:
-    """SyncSQLitePipeline honors unified R1.14 flush, commit, discard, and caller tx ownership."""
-    config = SQLiteConfig(database=tmp_path / f"pipe_{scenario}.db")
-    driver = SyncSQLiteDriver(config)
-    observer = SyncSQLiteDriver(config)
-    try:
-        driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
-        if scenario == "auto_flush":
-            with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO items VALUES (?, ?)", (1, "auto"))
-                pipe.select("SELECT id, label FROM items ORDER BY id")
-            assert driver.in_transaction is False
-            assert observer.execute_tuples("SELECT id, label FROM items ORDER BY id") == [(1, "auto")]
-        elif scenario == "tail_flush":
-            with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO items VALUES (?, ?)", (1, "first"))
-                assert pipe.results() == [1]
-                assert observer.execute_tuples("SELECT id, label FROM items") == []
-                pipe.execute("INSERT INTO items VALUES (?, ?)", (2, "tail"))
-            assert driver.in_transaction is False
-            assert observer.execute_tuples("SELECT id, label FROM items ORDER BY id") == [
-                (1, "first"),
-                (2, "tail"),
-            ]
-        elif scenario == "caller_tx_rollback":
-            driver.begin()
-            driver.execute("INSERT INTO items VALUES (?, ?)", (1, "outer"))
-            with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO items VALUES (?, ?)", (2, "inner"))
-            assert driver.in_transaction is True
-            assert driver.execute_tuples("SELECT id, label FROM items ORDER BY id") == [
-                (1, "outer"),
-                (2, "inner"),
-            ]
-            assert observer.execute_tuples("SELECT id, label FROM items") == []
-            driver.rollback()
-            assert observer.execute_tuples("SELECT id, label FROM items") == []
-        elif scenario == "exception_discard":
-            with pytest.raises(RuntimeError, match="abort"), driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO items VALUES (?, ?)", (1, "first"))
-                assert pipe.results() == [1]
-                pipe.execute("INSERT INTO items VALUES (?, ?)", (2, "discarded"))
-                raise RuntimeError("abort")
-            assert driver.in_transaction is False
-            assert observer.execute_tuples("SELECT id, label FROM items") == []
-        else:
-            driver.begin()
-            driver.execute("INSERT INTO items VALUES (?, ?)", (1, "outer_kept"))
-            with pytest.raises(RuntimeError, match="abort_inner"), driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO items VALUES (?, ?)", (2, "inner_flushed"))
-                assert pipe.results() == [1]
-                pipe.execute("INSERT INTO items VALUES (?, ?)", (3, "inner_discarded"))
-                raise RuntimeError("abort_inner")
-            assert driver.in_transaction is True
-            driver.commit()
-            assert observer.execute_tuples("SELECT id, label FROM items ORDER BY id") == [(1, "outer_kept")]
-    finally:
-        observer.close()
-        driver.close()
-
-
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "scenario",
-    ["auto_flush", "tail_flush", "caller_tx_rollback", "exception_discard", "caller_tx_exception"],
-)
-async def test_async_sqlite_pipeline_exit_contract(tmp_path: Path, scenario: str) -> None:
-    """AsyncSQLitePipeline honors unified R1.14 flush, commit, discard, and caller tx ownership."""
-    config = SQLiteConfig(database=tmp_path / f"apipe_{scenario}.db")
-    driver = AsyncSQLiteDriver(config)
-    observer = AsyncSQLiteDriver(config)
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("scenario", PIPELINE_EXIT_SCENARIOS)
+async def test_sqlite_pipeline_exit_contract(
+    tmp_path: Path,
+    mode: Literal["sync", "async"],
+    scenario: PipelineExitScenario,
+) -> None:
+    """SQLite pipelines honor flush, commit, discard, and caller transaction ownership."""
+    sql = PipelineSql(
+        create="CREATE TABLE pipeline_exit (id INTEGER PRIMARY KEY, label TEXT)",
+        insert="INSERT INTO pipeline_exit VALUES (?, ?)",
+        select="SELECT id, label FROM pipeline_exit ORDER BY id",
+    )
+    config = SQLiteConfig(database=tmp_path / f"pipe_{mode}_{scenario}.db")
+    if mode == "sync":
+        driver = SyncSQLiteDriver(config)
+        observer = SyncSQLiteDriver(config)
+        try:
+            run_sync_pipeline_exit(driver, scenario, sql, observer=observer)
+        finally:
+            observer.close()
+            driver.close()
+        return
+    async_driver = AsyncSQLiteDriver(config)
+    async_observer = AsyncSQLiteDriver(config)
     try:
-        await driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
-        if scenario == "auto_flush":
-            async with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO items VALUES (?, ?)", (1, "auto"))
-                pipe.select("SELECT id, label FROM items ORDER BY id")
-            assert driver.in_transaction is False
-            assert await observer.execute_tuples("SELECT id, label FROM items ORDER BY id") == [(1, "auto")]
-        elif scenario == "tail_flush":
-            async with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO items VALUES (?, ?)", (1, "first"))
-                assert await pipe.results() == [1]
-                assert await observer.execute_tuples("SELECT id, label FROM items") == []
-                pipe.execute("INSERT INTO items VALUES (?, ?)", (2, "tail"))
-            assert driver.in_transaction is False
-            assert await observer.execute_tuples("SELECT id, label FROM items ORDER BY id") == [
-                (1, "first"),
-                (2, "tail"),
-            ]
-        elif scenario == "caller_tx_rollback":
-            await driver.begin()
-            await driver.execute("INSERT INTO items VALUES (?, ?)", (1, "outer"))
-            async with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO items VALUES (?, ?)", (2, "inner"))
-            assert driver.in_transaction is True
-            assert await driver.execute_tuples("SELECT id, label FROM items ORDER BY id") == [
-                (1, "outer"),
-                (2, "inner"),
-            ]
-            assert await observer.execute_tuples("SELECT id, label FROM items") == []
-            await driver.rollback()
-            assert await observer.execute_tuples("SELECT id, label FROM items") == []
-        elif scenario == "exception_discard":
-            with pytest.raises(RuntimeError, match="abort"):
-                async with driver.pipeline() as pipe:
-                    pipe.execute("INSERT INTO items VALUES (?, ?)", (1, "first"))
-                    assert await pipe.results() == [1]
-                    pipe.execute("INSERT INTO items VALUES (?, ?)", (2, "discarded"))
-                    raise RuntimeError("abort")
-            assert driver.in_transaction is False
-            assert await observer.execute_tuples("SELECT id, label FROM items") == []
-        else:
-            await driver.begin()
-            await driver.execute("INSERT INTO items VALUES (?, ?)", (1, "outer_kept"))
-            with pytest.raises(RuntimeError, match="abort_inner"):
-                async with driver.pipeline() as pipe:
-                    pipe.execute("INSERT INTO items VALUES (?, ?)", (2, "inner_flushed"))
-                    assert await pipe.results() == [1]
-                    pipe.execute("INSERT INTO items VALUES (?, ?)", (3, "inner_discarded"))
-                    raise RuntimeError("abort_inner")
-            assert driver.in_transaction is True
-            await driver.commit()
-            assert await observer.execute_tuples("SELECT id, label FROM items ORDER BY id") == [(1, "outer_kept")]
+        await run_async_pipeline_exit(async_driver, scenario, sql, observer=async_observer)
     finally:
-        await observer.close()
-        await driver.close()
+        await async_observer.close()
+        await async_driver.close()
 
 
 def _seeded_cursor_client() -> SyncSQLiteClient:

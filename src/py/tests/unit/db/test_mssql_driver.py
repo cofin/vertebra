@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import weakref
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import msgspec
 import pyarrow as pa
@@ -20,6 +20,13 @@ import pytest
 
 import vertebra._mssql as mssql_native
 from tests.unit.db._doubles import AsyncRecordingBroker, RecordingBroker
+from tests.unit.db._pipeline_contract import (
+    PIPELINE_EXIT_SCENARIOS,
+    PipelineExitScenario,
+    PipelineSql,
+    run_async_pipeline_exit,
+    run_sync_pipeline_exit,
+)
 from vertebra._vertebra import (
     DatabaseError,
     IntegrityError,
@@ -993,114 +1000,62 @@ def test_mssql_driver_and_pipeline_resolution_identity(
     assert getattr(mod, symbol_name) is getattr(exp_mod, symbol_name)
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    ["auto_flush", "caller_tx_clean", "exception_discard", "caller_tx_exception"],
-)
-def test_sync_mssql_pipeline_exit_contract(scenario: str) -> None:
-    """SyncMSSQLPipeline honors unified R1.14 flush, commit, discard, and caller tx ownership."""
-    server = _LoopbackTdsServer()
-    driver = SyncMSSQLDriver(server.dsn)
-    try:
-        if scenario == "auto_flush":
-            with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (1, "auto_sync"))
-            assert driver.in_transaction is False
-            assert server.has_wire_text("auto_sync")
-            assert server.received_tx_requests == [5, 7]
-        elif scenario == "caller_tx_clean":
-            with driver.transaction():
-                assert driver.in_transaction is True
-                with driver.pipeline() as pipe:
-                    pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (2, "nested_auto"))
-                assert driver.in_transaction is True
-                assert server.has_wire_text("nested_auto")
-                assert server.has_wire_text("SAVE TRANSACTION [_vtb_pipe_")
-                assert server.received_tx_requests == [5]
-            assert server.received_tx_requests == [5, 7]
-        elif scenario == "exception_discard":
-            with pytest.raises(RuntimeError, match="abort"), driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (3, "flushed_before_err"))
-                pipe.results()
-                pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (4, "never_sent"))
-                raise RuntimeError("abort")
-            assert driver.in_transaction is False
-            assert server.has_wire_text("flushed_before_err")
-            assert not server.has_wire_text("never_sent")
-            assert server.received_tx_requests == [5, 8]
-        else:
-            with driver.transaction():
-                with pytest.raises(RuntimeError, match="abort_inner"), driver.pipeline() as pipe:
-                    pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (5, "inner_flushed"))
-                    pipe.results()
-                    pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (6, "inner_never_sent"))
-                    raise RuntimeError("abort_inner")
-                assert driver.in_transaction is True
-                assert server.has_wire_text("inner_flushed")
-                assert not server.has_wire_text("inner_never_sent")
-                assert server.has_wire_text("SAVE TRANSACTION [_vtb_pipe_")
-                assert server.has_wire_text("ROLLBACK TRANSACTION [_vtb_pipe_")
-                assert server.received_tx_requests == [5]
-            assert server.received_tx_requests == [5, 7]
-    finally:
-        driver.close()
-        server.close()
+def _assert_mssql_pipeline_wire_contract(server: _LoopbackTdsServer, scenario: PipelineExitScenario) -> None:
+    """Verify TDS wire traffic and transaction requests for a pipeline exit scenario."""
+    if scenario == "auto_flush":
+        assert server.has_wire_text("auto")
+        assert server.received_tx_requests == [5, 7]
+    elif scenario == "tail_flush":
+        assert server.has_wire_text("first")
+        assert server.has_wire_text("tail")
+        assert server.received_tx_requests == [5, 7]
+    elif scenario == "caller_tx_rollback":
+        assert server.has_wire_text("outer")
+        assert server.has_wire_text("inner")
+        assert server.has_wire_text("SAVE TRANSACTION [_vtb_pipe_")
+        assert server.received_tx_requests == [5, 8]
+    elif scenario == "exception_discard":
+        assert server.has_wire_text("first")
+        assert not server.has_wire_text("discarded")
+        assert server.received_tx_requests == [5, 8]
+    else:
+        assert server.has_wire_text("outer_kept")
+        assert server.has_wire_text("inner_flushed")
+        assert not server.has_wire_text("inner_discarded")
+        assert server.has_wire_text("SAVE TRANSACTION [_vtb_pipe_")
+        assert server.has_wire_text("ROLLBACK TRANSACTION [_vtb_pipe_")
+        assert server.received_tx_requests == [5, 7]
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "scenario",
-    ["auto_flush", "caller_tx_clean", "exception_discard", "caller_tx_exception"],
-)
-async def test_async_mssql_pipeline_exit_contract(scenario: str) -> None:
-    """AsyncMSSQLPipeline honors unified R1.14 flush, commit, discard, and caller tx ownership."""
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("scenario", PIPELINE_EXIT_SCENARIOS)
+async def test_mssql_pipeline_exit_contract(
+    mode: Literal["sync", "async"],
+    scenario: PipelineExitScenario,
+) -> None:
+    """MSSQL pipelines honor flush, commit, discard, and caller transaction ownership."""
+    sql = PipelineSql(
+        create="",
+        insert="INSERT INTO pipeline_exit (id, label) VALUES (?, ?)",
+        select="",
+    )
     server = _LoopbackTdsServer()
-    driver = AsyncMSSQLDriver(server.dsn)
     try:
-        if scenario == "auto_flush":
-            async with driver.pipeline() as pipe:
-                pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (1, "auto_async"))
-            assert driver.in_transaction is False
-            assert server.has_wire_text("auto_async")
-            assert server.received_tx_requests == [5, 7]
-        elif scenario == "caller_tx_clean":
-            async with driver.transaction():
-                assert driver.in_transaction is True
-                async with driver.pipeline() as pipe:
-                    pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (2, "nested_auto"))
-                assert driver.in_transaction is True
-                assert server.has_wire_text("nested_auto")
-                assert server.has_wire_text("SAVE TRANSACTION [_vtb_pipe_")
-                assert server.received_tx_requests == [5]
-            assert server.received_tx_requests == [5, 7]
-        elif scenario == "exception_discard":
-            with pytest.raises(RuntimeError, match="abort"):
-                async with driver.pipeline() as pipe:
-                    pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (3, "flushed_before_err"))
-                    await pipe.results()
-                    pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (4, "never_sent"))
-                    raise RuntimeError("abort")
-            assert driver.in_transaction is False
-            assert server.has_wire_text("flushed_before_err")
-            assert not server.has_wire_text("never_sent")
-            assert server.received_tx_requests == [5, 8]
+        if mode == "sync":
+            driver = SyncMSSQLDriver(server.dsn)
+            try:
+                run_sync_pipeline_exit(driver, scenario, sql)
+            finally:
+                driver.close()
         else:
-            async with driver.transaction():
-                with pytest.raises(RuntimeError, match="abort_inner"):
-                    async with driver.pipeline() as pipe:
-                        pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (5, "inner_flushed"))
-                        await pipe.results()
-                        pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (6, "inner_never_sent"))
-                        raise RuntimeError("abort_inner")
-                assert driver.in_transaction is True
-                assert server.has_wire_text("inner_flushed")
-                assert not server.has_wire_text("inner_never_sent")
-                assert server.has_wire_text("SAVE TRANSACTION [_vtb_pipe_")
-                assert server.has_wire_text("ROLLBACK TRANSACTION [_vtb_pipe_")
-                assert server.received_tx_requests == [5]
-            assert server.received_tx_requests == [5, 7]
+            async_driver = AsyncMSSQLDriver(server.dsn)
+            try:
+                await run_async_pipeline_exit(async_driver, scenario, sql)
+            finally:
+                await async_driver.close()
+        _assert_mssql_pipeline_wire_contract(server, scenario)
     finally:
-        await driver.close()
         server.close()
 
 
