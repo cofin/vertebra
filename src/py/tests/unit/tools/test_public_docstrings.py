@@ -11,7 +11,7 @@ from tools.docs.scan_public_docstrings import (
 )
 
 __all__ = (
-    "test_scan_overload_docstrings_flags_documented_overloads_in_py_and_pyi",
+    "test_scan_overload_docstrings_flags_documented_overloads_in_pyi_only",
     "test_scan_public_docstring_leaks_detects_compiler_and_layout_leaks",
     "test_scan_public_docstrings_cli_main",
     "test_scan_undocumented_typeddicts_and_duplicate_struct_attributes",
@@ -76,17 +76,16 @@ def test_scan_public_docstring_leaks_detects_compiler_and_layout_leaks(tmp_path:
     assert not any("_internal" in msg for msg in messages)
 
 
-def test_scan_overload_docstrings_flags_documented_overloads_in_py_and_pyi(tmp_path: Path) -> None:
-    """Verify scan_overload_docstrings detects documented @overload stubs in .py and .pyi files."""
+def test_scan_overload_docstrings_flags_documented_overloads_in_pyi_only(tmp_path: Path) -> None:
+    """Verify scan_overload_docstrings flags documented @overload stubs in .pyi files and skips .py files."""
     module_file = tmp_path / "overloads.py"
     module_file.write_text(
-        "import typing\n"
         "from typing import overload\n\n"
         "@overload\n"
         "def fetch(x: int) -> int: ...\n\n"
         "@overload\n"
         "def fetch(x: str) -> str:\n"
-        '    """Documented overload stub."""\n'
+        '    """Documented .py overload stub owned by ruff D418."""\n'
         "    ...\n\n"
         "def fetch(x: int | str) -> int | str:\n"
         '    """Fetch value."""\n'
@@ -95,7 +94,14 @@ def test_scan_overload_docstrings_flags_documented_overloads_in_py_and_pyi(tmp_p
     )
     stub_file = tmp_path / "_native.pyi"
     stub_file.write_text(
-        "import typing\n\n"
+        "import typing\n"
+        "from typing import overload\n\n"
+        "@overload\n"
+        "def parse(raw: bytes) -> bytes: ...\n\n"
+        "@overload\n"
+        "def parse(raw: str) -> str:\n"
+        '    """Documented stub function overload."""\n'
+        "    ...\n\n"
         "class Client:\n"
         "    @typing.overload\n"
         "    async def query(self, sql: str) -> list[dict[str, object]]:\n"
@@ -105,8 +111,10 @@ def test_scan_overload_docstrings_flags_documented_overloads_in_py_and_pyi(tmp_p
     )
 
     violations = scan_overload_docstrings([module_file, stub_file])
-    symbols = {item.symbol for item in violations}
-    assert symbols == {"fetch", "Client.query"}
+    assert {(item.path, item.symbol) for item in violations} == {
+        (stub_file, "parse"),
+        (stub_file, "Client.query"),
+    }
 
 
 def test_scan_undocumented_typeddicts_and_duplicate_struct_attributes(tmp_path: Path) -> None:
@@ -176,7 +184,7 @@ def test_scan_public_docstrings_cli_main(tmp_path: Path, capsys: pytest.CaptureF
 
 
 def test_vertebra_public_docstrings_have_zero_leaks_and_zero_overload_docs() -> None:
-    """Verify src/py/vertebra has zero docstring leaks, overload docstrings, or schema violations."""
+    """Verify src/py/vertebra has zero docstring leaks, .pyi overload docstrings, or schema violations."""
     vertebra_root = Path(__file__).resolve().parents[3] / "vertebra"
     assert scan_public_docstring_leaks([vertebra_root]) == []
     assert scan_overload_docstrings([vertebra_root]) == []

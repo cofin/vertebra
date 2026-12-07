@@ -331,7 +331,7 @@ docstring-code-line-length = 60
 exclude = ["*.md"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "TID251"]
+select = ["E", "F", "I", "UP", "B", "SIM", "TID251", "D418"]
 ignore = ["E501"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
