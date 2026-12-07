@@ -240,12 +240,7 @@ impl Drop for InFlightGuard {
     }
 }
 
-struct MssqlCursorParts {
-    client: Arc<MssqlClient>,
-    state: Arc<Mutex<BufferedCursorState>>,
-    lazy_begin: bool,
-}
-
+#[derive(Clone)]
 struct MssqlCursorCore {
     client: Arc<MssqlClient>,
     state: Arc<Mutex<BufferedCursorState>>,
@@ -295,14 +290,6 @@ impl MssqlCursorCore {
 
     fn close(&self) {
         lock_state(&self.state).close();
-    }
-
-    fn clone_parts(&self) -> MssqlCursorParts {
-        MssqlCursorParts {
-            client: Arc::clone(&self.client),
-            state: Arc::clone(&self.state),
-            lazy_begin: self.lazy_begin,
-        }
     }
 
     fn ensure_open_state(state: &Mutex<BufferedCursorState>, py: Python<'_>) -> PyResult<()> {
@@ -453,7 +440,7 @@ impl SyncMSSQLCursor {
     ) -> PyResult<Py<Self>> {
         let (exec_lock, parts) = {
             let this = slf.borrow(py);
-            (Arc::clone(&this.exec_lock), this.core.clone_parts())
+            (Arc::clone(&this.exec_lock), this.core.clone())
         };
 
         let _exec_guard = py.detach(|| exec_lock.blocking_lock_owned());
@@ -487,7 +474,7 @@ impl SyncMSSQLCursor {
     ) -> PyResult<Py<Self>> {
         let (exec_lock, parts) = {
             let this = slf.borrow(py);
-            (Arc::clone(&this.exec_lock), this.core.clone_parts())
+            (Arc::clone(&this.exec_lock), this.core.clone())
         };
 
         let _exec_guard = py.detach(|| exec_lock.blocking_lock_owned());
@@ -566,10 +553,10 @@ impl AsyncMSSQLCursor {
         }
     }
 
-    fn begin_flight(slf: &Py<Self>, py: Python<'_>) -> PyResult<(MssqlCursorParts, InFlightGuard)> {
+    fn begin_flight(slf: &Py<Self>, py: Python<'_>) -> PyResult<(MssqlCursorCore, InFlightGuard)> {
         let (parts, in_flight) = {
             let this = slf.borrow(py);
-            (this.core.clone_parts(), Arc::clone(&this.in_flight))
+            (this.core.clone(), Arc::clone(&this.in_flight))
         };
         MssqlCursorCore::ensure_open_state(&parts.state, py)?;
         if in_flight

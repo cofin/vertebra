@@ -9,7 +9,7 @@ use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, block_on_db, ready_ok, spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_cursor::{
-    AttachingExecutingGuard, BufferedCursorState, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache,
+    BufferedCursorState, BufferedExecutingGuard, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache,
     build_description_7tuple, lock_state, rows_to_tuples,
 };
 #[cfg(test)]
@@ -815,14 +815,14 @@ impl AsyncSpannerCursor {
         }
     }
 
-    fn begin_statement(&self, py: Python<'_>) -> PyResult<AttachingExecutingGuard<CursorState>> {
+    fn begin_statement(&self, py: Python<'_>) -> PyResult<BufferedExecutingGuard<CursorState>> {
         self.core.state().ensure_open(py)?;
-        AttachingExecutingGuard::try_acquire(py, self.core.state_arc(), &self.executing)
+        BufferedExecutingGuard::try_acquire(py, self.core.state_arc(), &self.executing)
     }
 
     fn spawn_statement<Fut>(
         slf: &Bound<'_, Self>,
-        guard: AttachingExecutingGuard<CursorState>,
+        guard: BufferedExecutingGuard<CursorState>,
         fut: Fut,
     ) -> PyResult<TaskAwaitable>
     where
@@ -842,15 +842,15 @@ impl AsyncSpannerCursor {
             move |py,
                   (outcome, guard): (
                 SpannerCursorOutcome,
-                AttachingExecutingGuard<CursorState>,
+                BufferedExecutingGuard<CursorState>,
             )| {
-                let install_res = guard
-                    .settle_with(|state| SpannerCursorCore::install_outcome(py, state, outcome));
-                install_res?;
+                guard.settle_with(|state| {
+                    SpannerCursorCore::install_outcome(py, state, outcome)
+                })?;
                 Ok(cursor.into_any())
             },
-            |py, (err, guard): (SpannerError, AttachingExecutingGuard<CursorState>)| {
-                guard.settle_with(CursorState::clear_result);
+            |py, (err, guard): (SpannerError, BufferedExecutingGuard<CursorState>)| {
+                guard.clear_and_settle();
                 spanner_error_to_py(py, err)
             },
             SPANNER_COMPLETION_DRAINER_ATTR,

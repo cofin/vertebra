@@ -182,8 +182,7 @@ impl PostgresConnection {
         let mut pre_err: Option<PostgresError> = None;
         let mut unexpected_non_copy = false;
         loop {
-            let msg = self.read_command_frame().await;
-            let msg = self.close_on_err(msg)?;
+            let msg = self.read_command_frame().await?;
             match msg {
                 Message::CopyInResponse(body) => {
                     let overall = body.format();

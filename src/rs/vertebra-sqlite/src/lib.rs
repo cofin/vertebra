@@ -1,10 +1,10 @@
 //! Standalone SQLite 3.45+ PyO3 extension (`vertebra._sqlite`).
 
 pub mod arrow_bridge;
-pub mod broker;
-pub mod client;
+mod broker;
+mod client;
 pub mod config;
-pub mod cursor;
+mod cursor;
 pub mod errors;
 pub mod value;
 pub mod worker;

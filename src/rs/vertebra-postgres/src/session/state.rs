@@ -318,7 +318,7 @@ impl Drop for InFlightDropGuard<'_> {
             let generation = backing.generation();
             let timeout = self.shared.config.connect_timeout;
             {
-                let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = self.shared.lock_inner();
                 guard.active_op = None;
                 guard.closing_inflight = false;
                 guard.close_after_inflight = false;
@@ -610,12 +610,7 @@ impl Drop for CopySessionLease {
         let sole_owner = Arc::strong_count(&self.session) == 1;
         let timeout = self.session.shared.config.connect_timeout;
         let (close_backing, drop_direct) = {
-            let mut guard = self
-                .session
-                .shared
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.session.lock_inner();
             guard.active_op = None;
             guard.active_copy = false;
             guard.copy_cleanup_inflight = false;
@@ -654,7 +649,7 @@ impl Drop for CopySessionLease {
             let cleanup = async move {
                 let _ = tokio::time::timeout(timeout, b.close()).await;
                 {
-                    let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = shared.lock_inner();
                     guard.closing_inflight = false;
                 }
                 shared.inflight_done_notify.notify_waiters();

@@ -290,7 +290,7 @@ impl SessionHandle {
     }
 
     fn take_close_backing_on_last_copy_cleanup(&self) -> (bool, Option<SessionBacking>) {
-        let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner();
         guard.copy_cleanup_tasks = guard.copy_cleanup_tasks.saturating_sub(1);
         if guard.has_copy_cleanup() {
             return (false, None);
@@ -345,7 +345,7 @@ impl SessionHandle {
             let cleanup = async move {
                 let _ = tokio::time::timeout(timeout, b.close()).await;
                 {
-                    let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = shared.lock_inner();
                     guard.closing_inflight = false;
                 }
                 shared.inflight_done_notify.notify_waiters();

@@ -352,6 +352,7 @@ impl PostgresConnection {
                 Message::NoticeResponse(_) => {}
                 Message::ParameterStatus(body) => {
                     self.handle_parameter_status_frame(&body)?;
+                    row_ctx = self.codec_context();
                 }
                 Message::NotificationResponse(body) => {
                     self.handle_notification_frame(&body)?;
@@ -857,6 +858,7 @@ impl PostgresConnection {
             Message::ParameterStatus(body) => {
                 exchange.saw_session_change = true;
                 self.handle_parameter_status_frame(&body)?;
+                exchange.ctx = self.codec_context();
                 Ok(None)
             }
             Message::NotificationResponse(body) => {
@@ -1353,5 +1355,181 @@ where
         if !collector.has_error() {
             self.fire_columns(collector, true);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use bytes::{BufMut, BytesMut};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::codecs::{CodecContext, DATE_OID, decode_value};
+    use crate::config::RawPostgresOptions;
+    use crate::result::{Format, PgValue};
+    use crate::session::SessionHandle;
+    use crate::types::{BOX_OID, CompositeField, TypeInfo, TypeKind};
+
+    use super::{LoopPrepareOutcome, LoopReadStep, LoopWriteOutcome};
+
+    fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + body.len());
+        out.push(tag);
+        out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn row_desc(cols: &[(&str, u32, i16)]) -> Vec<u8> {
+        let mut body = BytesMut::new();
+        body.put_i16(cols.len() as i16);
+        for &(name, oid, fmt) in cols {
+            body.put_slice(name.as_bytes());
+            body.put_u8(0);
+            body.put_u32(0);
+            body.put_i16(0);
+            body.put_u32(oid);
+            body.put_i16(-1);
+            body.put_i32(-1);
+            body.put_i16(fmt);
+        }
+        frame(b'T', &body)
+    }
+
+    fn data_row(cells: &[Option<&[u8]>]) -> Vec<u8> {
+        let mut body = BytesMut::new();
+        body.put_i16(cells.len() as i16);
+        for cell in cells {
+            match cell {
+                None => body.put_i32(-1),
+                Some(bytes) => {
+                    body.put_i32(bytes.len() as i32);
+                    body.put_slice(bytes);
+                }
+            }
+        }
+        frame(b'D', &body)
+    }
+
+    async fn read_until_sync(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut tags = Vec::new();
+        loop {
+            let mut hdr = [0u8; 5];
+            sock.read_exact(&mut hdr).await.unwrap();
+            let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+            let mut body = vec![0u8; len - 4];
+            sock.read_exact(&mut body).await.unwrap();
+            tags.push(hdr[0]);
+            if hdr[0] == b'S' {
+                return tags;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn loop_cached_query_refreshes_codec_context_on_inflight_parameter_status() {
+        const COMPOSITE_OID: u32 = 50_002;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).await.unwrap();
+            let len = i32::from_be_bytes(len_buf) as usize;
+            let mut startup = vec![0u8; len - 4];
+            sock.read_exact(&mut startup).await.unwrap();
+
+            let mut ready = Vec::new();
+            ready.extend_from_slice(&frame(b'R', &0i32.to_be_bytes()));
+            ready.extend_from_slice(&frame(b'S', b"client_encoding\0UTF8\0"));
+            ready.extend_from_slice(&frame(b'S', b"DateStyle\0Postgres, MDY\0"));
+            ready.extend_from_slice(&frame(b'K', &[0, 0, 0, 1, 0, 0, 0, 2]));
+            ready.extend_from_slice(&frame(b'Z', b"I"));
+            sock.write_all(&ready).await.unwrap();
+
+            assert_eq!(
+                read_until_sync(&mut sock).await,
+                vec![b'P', b'D', b'B', b'D', b'E', b'C', b'S']
+            );
+            let mut cold = Vec::new();
+            cold.extend_from_slice(&frame(b'1', b""));
+            cold.extend_from_slice(&frame(b't', &0i16.to_be_bytes()));
+            cold.extend_from_slice(&row_desc(&[("rec", COMPOSITE_OID, Format::Text.code())]));
+            cold.extend_from_slice(&frame(b'2', b""));
+            cold.extend_from_slice(&row_desc(&[("rec", COMPOSITE_OID, Format::Text.code())]));
+            cold.extend_from_slice(&data_row(&[Some(b"(05-04-2026,\"(1,1),(0,0)\")")]));
+            cold.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            cold.extend_from_slice(&frame(b'3', b""));
+            cold.extend_from_slice(&frame(b'Z', b"I"));
+            sock.write_all(&cold).await.unwrap();
+
+            assert_eq!(read_until_sync(&mut sock).await, vec![b'B', b'E', b'S']);
+            let mut warm = Vec::new();
+            warm.extend_from_slice(&frame(b'2', b""));
+            warm.extend_from_slice(&frame(b'S', b"DateStyle\0Postgres, DMY\0"));
+            warm.extend_from_slice(&data_row(&[Some(b"(05-04-2026,\"(1,1),(0,0)\")")]));
+            warm.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            warm.extend_from_slice(&frame(b'Z', b"I"));
+            sock.write_all(&warm).await.unwrap();
+        });
+
+        let mut raw = RawPostgresOptions::new("127.0.0.1", "alice", "appdb");
+        raw.port = i64::from(port);
+        raw.sslmode = "disable".to_string();
+        let mut handle = SessionHandle::new(raw).unwrap();
+        let conn = handle.connect().await.unwrap();
+        conn.type_catalog_mut().insert_custom_type(TypeInfo {
+            oid: COMPOSITE_OID,
+            schema: "public".to_string(),
+            name: "date_box_loop".to_string(),
+            kind: TypeKind::Composite {
+                fields: vec![
+                    CompositeField {
+                        name: "d".to_string(),
+                        type_oid: DATE_OID,
+                        type_modifier: -1,
+                    },
+                    CompositeField {
+                        name: "b".to_string(),
+                        type_oid: BOX_OID,
+                        type_modifier: -1,
+                    },
+                ],
+            },
+            delimiter: b',',
+        });
+
+        let _ = conn.query("SELECT rec", &[], None).await.unwrap();
+
+        let LoopPrepareOutcome::Ready { mut exchange, .. } =
+            conn.prepare_loop_cached_query("SELECT rec", &[]).unwrap()
+        else {
+            panic!("expected loop cached query to be ready");
+        };
+        assert!(matches!(
+            conn.try_write_prepared_loop_query(),
+            LoopWriteOutcome::SentAll
+        ));
+        let result = loop {
+            match conn.drive_loop_cached_read(&mut exchange) {
+                LoopReadStep::Pending => tokio::task::yield_now().await,
+                LoopReadStep::Done(res) => break res.unwrap(),
+            }
+        };
+        assert!(exchange.saw_session_change);
+        assert_eq!(conn.parameter("DateStyle"), Some("Postgres, DMY"));
+        let expected_dmy = decode_value(
+            DATE_OID,
+            Format::Text,
+            Some(b"2026-04-05"),
+            &CodecContext::default(),
+        )
+        .unwrap();
+        match &result.rows[0][0] {
+            PgValue::Composite { values, .. } => assert_eq!(values[0], expected_dmy),
+            other => panic!("expected Composite row value, got {other:?}"),
+        }
+        srv.await.unwrap();
     }
 }
