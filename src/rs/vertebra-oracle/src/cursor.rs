@@ -1678,14 +1678,370 @@ fn apply_rowfactory_to_list(
     Ok(PyList::new(py, mapped)?.unbind())
 }
 
-/// Synchronous PEP 249 cursor backed by [`OracleWorkerHandle`].
-#[pyclass(module = "vertebra._oracle", frozen, immutable_type, weakref)]
-pub struct SyncOracleCursor {
+/// Reply-coercion context paired with a [`WorkerCommand`] from [`PreparedExecute`].
+struct ReplyContext {
+    facts: StatementFacts,
+    out_spec: OutBindSpec,
+    out_vars: OutBindVars,
+    options: OracleValueOptions,
+    lowercase: bool,
+}
+
+impl ReplyContext {
+    fn build(&self, py: Python<'_>, reply: WorkerReply) -> PyResult<BuiltReply> {
+        build_reply(
+            py,
+            reply,
+            self.facts,
+            self.options,
+            self.lowercase,
+            &self.out_spec,
+            &self.out_vars,
+        )
+    }
+}
+
+impl PreparedExecute {
+    fn into_parts(self) -> (WorkerCommand, ReplyContext) {
+        (
+            self.cmd,
+            ReplyContext {
+                facts: self.facts,
+                out_spec: self.out_spec,
+                out_vars: self.out_vars,
+                options: self.options,
+                lowercase: self.lowercase,
+            },
+        )
+    }
+}
+
+fn store_rowcount_reply(state: &mut CursorState, reply: WorkerReply, facts: StatementFacts) {
+    if state.closed {
+        state.clear_result();
+    } else {
+        let rowcount = match reply {
+            WorkerReply::RowCount(n) => i64::try_from(n).unwrap_or(i64::MAX),
+            _ => 0,
+        };
+        state.store(None, Vec::new(), rowcount, None);
+        state.touches_session_context = facts.touches_session_context;
+    }
+}
+
+async fn dispatch_async_command(
+    worker: Arc<OracleWorkerHandle>,
+    lazy_begin: bool,
+    cmd: WorkerCommand,
+    guard: BufferedExecutingGuard<CursorState>,
+) -> Result<
+    (WorkerReply, BufferedExecutingGuard<CursorState>),
+    (OracleError, BufferedExecutingGuard<CursorState>),
+> {
+    if lazy_begin
+        && !worker.is_in_transaction()
+        && let Err(err) = worker.dispatch_async_raw(WorkerCommand::Begin).await
+    {
+        return Err((err, guard));
+    }
+    match worker.dispatch_async_raw(cmd).await {
+        Ok(reply) => Ok((reply, guard)),
+        Err(err) => Err((err, guard)),
+    }
+}
+
+/// Shared non-I/O cursor state, PEP 249 accessors, bind preparation, and reply settling
+/// owned by both [`SyncOracleCursor`] and [`AsyncOracleCursor`].
+struct OracleCursorCore {
     worker: Arc<OracleWorkerHandle>,
     options: OracleValueOptions,
     lowercase: bool,
     lazy_begin: bool,
-    state: Mutex<CursorState>,
+    state: Arc<Mutex<CursorState>>,
+}
+
+impl OracleCursorCore {
+    fn new(
+        worker: Arc<OracleWorkerHandle>,
+        options: OracleValueOptions,
+        lowercase: bool,
+        lazy_begin: bool,
+    ) -> Self {
+        Self {
+            worker,
+            options,
+            lowercase,
+            lazy_begin,
+            state: Arc::new(Mutex::new(CursorState::new())),
+        }
+    }
+
+    fn ensure_open(&self, py: Python<'_>) -> PyResult<()> {
+        lock_state(&self.state).ensure_open(py)
+    }
+
+    fn clear_on_error(&self, err: PyErr) -> PyErr {
+        lock_state(&self.state).clear_result();
+        err
+    }
+
+    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
+        lock_state(&self.state).description(py)
+    }
+
+    fn rowcount(&self) -> i64 {
+        lock_state(&self.state).rowcount()
+    }
+
+    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        lock_state(&self.state).lastrowid(py)
+    }
+
+    fn touches_session_context(&self) -> bool {
+        lock_state(&self.state).touches_session_context
+    }
+
+    fn out_binds(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        lock_state(&self.state)
+            .out_binds
+            .as_ref()
+            .map(|ob| ob.clone_ref(py))
+    }
+
+    fn arraysize(&self) -> usize {
+        lock_state(&self.state).arraysize()
+    }
+
+    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
+        lock_state(&self.state).set_arraysize(py, value)
+    }
+
+    fn rowfactory(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        lock_state(&self.state)
+            .rowfactory
+            .as_ref()
+            .map(|rf| rf.clone_ref(py))
+    }
+
+    fn set_rowfactory(&self, value: Option<Bound<'_, PyAny>>) -> PyResult<()> {
+        match value {
+            None => {
+                lock_state(&self.state).rowfactory = None;
+                Ok(())
+            }
+            Some(cb) => {
+                if !cb.is_callable() {
+                    return Err(PyTypeError::new_err("rowfactory must be callable or None"));
+                }
+                lock_state(&self.state).rowfactory = Some(cb.unbind());
+                Ok(())
+            }
+        }
+    }
+
+    fn begin_statement(&self, py: Python<'_>) -> PyResult<()> {
+        let mut state = lock_state(&self.state);
+        state.ensure_open(py)?;
+        state.rowfactory = None;
+        Ok(())
+    }
+
+    fn prepare_execute(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        out_binds: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PreparedExecute> {
+        prepare_execute(py, sql, params, out_binds, self.options, self.lowercase)
+            .map_err(|err| self.clear_on_error(err))
+    }
+
+    fn prepare_executemany(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        seq_of_params: &Bound<'_, PyAny>,
+    ) -> PyResult<(Vec<BindArgs>, StatementFacts)> {
+        let params_seq = coerce_bind_seq(py, seq_of_params, self.options)
+            .map_err(|err| self.clear_on_error(err))?;
+        Ok((params_seq, statement_facts(sql)))
+    }
+
+    fn prepare_callable(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        return_type: Option<&Bound<'_, PyAny>>,
+        parameters: Option<&Bound<'_, PyAny>>,
+        keyword_parameters: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PreparedCallable> {
+        prepare_callable(
+            py,
+            name,
+            return_type,
+            parameters,
+            keyword_parameters,
+            self.options,
+            self.lowercase,
+        )
+        .map_err(|err| self.clear_on_error(err))
+    }
+
+    fn store_empty_executemany(&self, py: Python<'_>, facts: StatementFacts) -> PyResult<()> {
+        let mut state = lock_state(&self.state);
+        state.ensure_open(py)?;
+        state.store(None, Vec::new(), 0, None);
+        state.touches_session_context = facts.touches_session_context;
+        Ok(())
+    }
+
+    fn settle_sync_reply(
+        &self,
+        py: Python<'_>,
+        result: Result<WorkerReply, OracleError>,
+        ctx: ReplyContext,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(err) => {
+                lock_state(&self.state).clear_result();
+                return Err(err.to_py_err(py));
+            }
+        };
+        let closed = {
+            let mut state = lock_state(&self.state);
+            if state.closed {
+                state.clear_result();
+                true
+            } else {
+                false
+            }
+        };
+        if closed {
+            return Ok(None);
+        }
+        let built = match ctx.build(py, reply) {
+            Ok(built) => built,
+            Err(err) => {
+                lock_state(&self.state).clear_result();
+                return Err(err);
+            }
+        };
+        let mut state = lock_state(&self.state);
+        if state.closed {
+            state.clear_result();
+            Ok(None)
+        } else {
+            store_built_reply(&mut state, built);
+            Ok(state.out_binds.as_ref().map(|ob| ob.clone_ref(py)))
+        }
+    }
+
+    fn settle_sync_executemany(
+        &self,
+        py: Python<'_>,
+        result: Result<WorkerReply, OracleError>,
+        facts: StatementFacts,
+    ) -> PyResult<()> {
+        let mut state = lock_state(&self.state);
+        match result {
+            Ok(reply) => {
+                store_rowcount_reply(&mut state, reply, facts);
+                Ok(())
+            }
+            Err(err) => {
+                state.clear_result();
+                Err(err.to_py_err(py))
+            }
+        }
+    }
+
+    fn settle_async_reply(
+        py: Python<'_>,
+        reply: WorkerReply,
+        guard: BufferedExecutingGuard<CursorState>,
+        ctx: ReplyContext,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        if guard.with_state(|s| s.closed) {
+            guard.clear_and_settle();
+            return Ok(None);
+        }
+        let built = match ctx.build(py, reply) {
+            Ok(built) => built,
+            Err(err) => {
+                guard.clear_and_settle();
+                return Err(err);
+            }
+        };
+        let mut out_binds_snapshot = None;
+        guard.settle_with(|state| {
+            if state.closed {
+                state.clear_result();
+            } else {
+                store_built_reply(state, built);
+                out_binds_snapshot = state.out_binds.as_ref().map(|ob| ob.clone_ref(py));
+            }
+            Ok(())
+        })?;
+        Ok(out_binds_snapshot)
+    }
+
+    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        let (row_opt, factory) = {
+            let mut state = lock_state(&self.state);
+            let row = state.fetchone(py)?;
+            let factory = state.rowfactory.as_ref().map(|rf| rf.clone_ref(py));
+            (row, factory)
+        };
+        match (row_opt, factory) {
+            (Some(row), Some(rf)) => Ok(Some(rf.bind(py).call1(row.bind(py))?.unbind())),
+            (Some(row), None) => Ok(Some(row.into_any())),
+            (None, _) => Ok(None),
+        }
+    }
+
+    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
+        let (rows, factory) = {
+            let mut state = lock_state(&self.state);
+            let rows = state.fetchmany(py, size)?;
+            let factory = state.rowfactory.as_ref().map(|rf| rf.clone_ref(py));
+            (rows, factory)
+        };
+        apply_rowfactory_to_list(py, rows, factory)
+    }
+
+    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        let (rows, factory) = {
+            let mut state = lock_state(&self.state);
+            let rows = state.fetchall(py)?;
+            let factory = state.rowfactory.as_ref().map(|rf| rf.clone_ref(py));
+            (rows, factory)
+        };
+        apply_rowfactory_to_list(py, rows, factory)
+    }
+
+    fn var(
+        &self,
+        py: Python<'_>,
+        type_code: Py<PyAny>,
+        size: i64,
+        arraysize: i64,
+        outconverter: Option<Py<PyAny>>,
+    ) -> PyResult<OracleOutBindVar> {
+        self.ensure_open(py)?;
+        OracleOutBindVar::new(py, type_code, size, arraysize, outconverter)
+    }
+
+    fn close(&self) {
+        lock_state(&self.state).close();
+    }
+}
+
+/// Synchronous PEP 249 cursor backed by [`OracleWorkerHandle`].
+#[pyclass(module = "vertebra._oracle", frozen, immutable_type, weakref)]
+pub struct SyncOracleCursor {
+    core: OracleCursorCore,
     execute_lock: Mutex<()>,
 }
 
@@ -1697,24 +2053,36 @@ impl SyncOracleCursor {
         lazy_begin: bool,
     ) -> Self {
         Self {
-            worker,
-            options,
-            lowercase,
-            lazy_begin,
-            state: Mutex::new(CursorState::new()),
+            core: OracleCursorCore::new(worker, options, lowercase, lazy_begin),
             execute_lock: Mutex::new(()),
         }
     }
 
-    fn ensure_open(&self, py: Python<'_>) -> PyResult<()> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.ensure_open(py)
+    fn dispatch_sync(
+        &self,
+        py: Python<'_>,
+        cmd: WorkerCommand,
+    ) -> Result<WorkerReply, OracleError> {
+        let worker = Arc::clone(&self.core.worker);
+        let lazy_begin = self.core.lazy_begin;
+        let execute_lock = &self.execute_lock;
+        py.detach(|| {
+            let _gate = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if lazy_begin && !worker.is_in_transaction() {
+                worker.dispatch_sync(WorkerCommand::Begin)?;
+            }
+            worker.dispatch_sync(cmd)
+        })
     }
 
-    fn clear_on_error(&self, err: PyErr) -> PyErr {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.clear_result();
-        err
+    fn run_prepared(
+        &self,
+        py: Python<'_>,
+        prepared: PreparedExecute,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let (cmd, ctx) = prepared.into_parts();
+        let result = self.dispatch_sync(py, cmd);
+        self.core.settle_sync_reply(py, result, ctx)
     }
 }
 
@@ -1722,65 +2090,47 @@ impl SyncOracleCursor {
 impl SyncOracleCursor {
     #[getter]
     pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        lock_state(&self.state).description(py)
+        self.core.description(py)
     }
 
     #[getter]
     pub fn rowcount(&self) -> i64 {
-        lock_state(&self.state).rowcount()
+        self.core.rowcount()
     }
 
     #[getter]
     pub fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        lock_state(&self.state).lastrowid(py)
+        self.core.lastrowid(py)
     }
 
     #[getter]
     pub fn touches_session_context(&self) -> bool {
-        lock_state(&self.state).touches_session_context
+        self.core.touches_session_context()
     }
 
     #[getter]
     pub fn out_binds(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        lock_state(&self.state)
-            .out_binds
-            .as_ref()
-            .map(|ob| ob.clone_ref(py))
+        self.core.out_binds(py)
     }
 
     #[getter]
     pub fn arraysize(&self) -> usize {
-        lock_state(&self.state).arraysize()
+        self.core.arraysize()
     }
 
     #[setter]
     pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        lock_state(&self.state).set_arraysize(py, value)
+        self.core.set_arraysize(py, value)
     }
 
     #[getter]
     pub fn rowfactory(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.rowfactory.as_ref().map(|rf| rf.clone_ref(py))
+        self.core.rowfactory(py)
     }
 
     #[setter]
     pub fn set_rowfactory(&self, value: Option<Bound<'_, PyAny>>) -> PyResult<()> {
-        match value {
-            None => {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.rowfactory = None;
-                Ok(())
-            }
-            Some(cb) => {
-                if !cb.is_callable() {
-                    return Err(PyTypeError::new_err("rowfactory must be callable or None"));
-                }
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.rowfactory = Some(cb.unbind());
-                Ok(())
-            }
-        }
+        self.core.set_rowfactory(value)
     }
 
     #[pyo3(
@@ -1795,70 +2145,10 @@ impl SyncOracleCursor {
     ) -> PyResult<Bound<'py, Self>> {
         let py = slf.py();
         let this = slf.get();
-        {
-            let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.ensure_open(py)?;
-            state.rowfactory = None;
-        }
-        let prepared = prepare_execute(py, sql, params, out_binds, this.options, this.lowercase)
-            .map_err(|err| this.clear_on_error(err))?;
-
-        let worker = Arc::clone(&this.worker);
-        let lazy_begin = this.lazy_begin;
-        let execute_lock = &this.execute_lock;
-        let cmd = prepared.cmd;
-        let result = py.detach(|| {
-            let _gate = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            if lazy_begin && !worker.is_in_transaction() {
-                worker.dispatch_sync(WorkerCommand::Begin)?;
-            }
-            worker.dispatch_sync(cmd)
-        });
-
-        match result {
-            Ok(reply) => {
-                let closed = {
-                    let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    if state.closed {
-                        state.clear_result();
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if !closed {
-                    let built = match build_reply(
-                        py,
-                        reply,
-                        prepared.facts,
-                        prepared.options,
-                        prepared.lowercase,
-                        &prepared.out_spec,
-                        &prepared.out_vars,
-                    ) {
-                        Ok(built) => built,
-                        Err(err) => {
-                            let mut state =
-                                this.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            state.clear_result();
-                            return Err(err);
-                        }
-                    };
-                    let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    if state.closed {
-                        state.clear_result();
-                    } else {
-                        store_built_reply(&mut state, built);
-                    }
-                }
-                Ok(slf.clone())
-            }
-            Err(err) => {
-                let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.clear_result();
-                Err(err.to_py_err(py))
-            }
-        }
+        this.core.begin_statement(py)?;
+        let prepared = this.core.prepare_execute(py, sql, params, out_binds)?;
+        this.run_prepared(py, prepared)?;
+        Ok(slf.clone())
     }
 
     pub fn executemany<'py>(
@@ -1868,58 +2158,23 @@ impl SyncOracleCursor {
     ) -> PyResult<Bound<'py, Self>> {
         let py = slf.py();
         let this = slf.get();
-        {
-            let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.ensure_open(py)?;
-            state.rowfactory = None;
-        }
-        let params_seq = coerce_bind_seq(py, seq_of_params, this.options)
-            .map_err(|err| this.clear_on_error(err))?;
-        let facts = statement_facts(sql);
+        this.core.begin_statement(py)?;
+        let (params_seq, facts) = this.core.prepare_executemany(py, sql, seq_of_params)?;
 
         if params_seq.is_empty() {
-            let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.ensure_open(py)?;
-            state.store(None, Vec::new(), 0, None);
-            state.touches_session_context = facts.touches_session_context;
+            this.core.store_empty_executemany(py, facts)?;
             return Ok(slf.clone());
         }
 
-        let worker = Arc::clone(&this.worker);
-        let lazy_begin = this.lazy_begin;
-        let execute_lock = &this.execute_lock;
-        let sql_owned = sql.to_owned();
-        let result = py.detach(|| {
-            let _gate = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            if lazy_begin && !worker.is_in_transaction() {
-                worker.dispatch_sync(WorkerCommand::Begin)?;
-            }
-            worker.dispatch_sync(WorkerCommand::ExecuteMany {
-                sql: sql_owned,
+        let result = this.dispatch_sync(
+            py,
+            WorkerCommand::ExecuteMany {
+                sql: sql.to_owned(),
                 params_seq,
-            })
-        });
-
-        let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match result {
-            Ok(reply) => {
-                if state.closed {
-                    state.clear_result();
-                } else {
-                    let rowcount = match reply {
-                        WorkerReply::RowCount(n) => i64::try_from(n).unwrap_or(i64::MAX),
-                        _ => 0,
-                    };
-                    state.store(None, Vec::new(), rowcount, None);
-                    state.touches_session_context = facts.touches_session_context;
-                }
-                Ok(slf.clone())
-            }
-            Err(err) => {
-                state.clear_result();
-                Err(err.to_py_err(py))
-            }
-        }
+            },
+        );
+        this.core.settle_sync_executemany(py, result, facts)?;
+        Ok(slf.clone())
     }
 
     #[pyo3(signature = (name, parameters = None, keyword_parameters = None))]
@@ -1930,86 +2185,15 @@ impl SyncOracleCursor {
         parameters: Option<&Bound<'_, PyAny>>,
         keyword_parameters: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyList>> {
-        {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.ensure_open(py)?;
-            state.rowfactory = None;
-        }
+        self.core.begin_statement(py)?;
         let PreparedCallable {
             prepared,
             positional_plan,
             ..
-        } = prepare_callable(
-            py,
-            name,
-            None,
-            parameters,
-            keyword_parameters,
-            self.options,
-            self.lowercase,
-        )
-        .map_err(|err| self.clear_on_error(err))?;
-
-        let worker = Arc::clone(&self.worker);
-        let lazy_begin = self.lazy_begin;
-        let execute_lock = &self.execute_lock;
-        let cmd = prepared.cmd;
-        let result = py.detach(|| {
-            let _gate = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            if lazy_begin && !worker.is_in_transaction() {
-                worker.dispatch_sync(WorkerCommand::Begin)?;
-            }
-            worker.dispatch_sync(cmd)
-        });
-
-        let out_binds = match result {
-            Ok(reply) => {
-                let closed = {
-                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    if state.closed {
-                        state.clear_result();
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if closed {
-                    None
-                } else {
-                    let built = match build_reply(
-                        py,
-                        reply,
-                        prepared.facts,
-                        prepared.options,
-                        prepared.lowercase,
-                        &prepared.out_spec,
-                        &prepared.out_vars,
-                    ) {
-                        Ok(built) => built,
-                        Err(err) => {
-                            let mut state =
-                                self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            state.clear_result();
-                            return Err(err);
-                        }
-                    };
-                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    if state.closed {
-                        state.clear_result();
-                        None
-                    } else {
-                        store_built_reply(&mut state, built);
-                        state.out_binds.as_ref().map(|ob| ob.clone_ref(py))
-                    }
-                }
-            }
-            Err(err) => {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.clear_result();
-                return Err(err.to_py_err(py));
-            }
-        };
-
+        } = self
+            .core
+            .prepare_callable(py, name, None, parameters, keyword_parameters)?;
+        let out_binds = self.run_prepared(py, prepared)?;
         build_callproc_result(py, positional_plan, out_binds.as_ref())
     }
 
@@ -2022,123 +2206,34 @@ impl SyncOracleCursor {
         parameters: Option<&Bound<'_, PyAny>>,
         keyword_parameters: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.ensure_open(py)?;
-            state.rowfactory = None;
-        }
+        self.core.begin_statement(py)?;
         let PreparedCallable {
             prepared,
             return_var,
             ..
-        } = prepare_callable(
+        } = self.core.prepare_callable(
             py,
             name,
             Some(return_type),
             parameters,
             keyword_parameters,
-            self.options,
-            self.lowercase,
-        )
-        .map_err(|err| self.clear_on_error(err))?;
-
-        let worker = Arc::clone(&self.worker);
-        let lazy_begin = self.lazy_begin;
-        let execute_lock = &self.execute_lock;
-        let cmd = prepared.cmd;
-        let result = py.detach(|| {
-            let _gate = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            if lazy_begin && !worker.is_in_transaction() {
-                worker.dispatch_sync(WorkerCommand::Begin)?;
-            }
-            worker.dispatch_sync(cmd)
-        });
-
-        let out_binds = match result {
-            Ok(reply) => {
-                let closed = {
-                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    if state.closed {
-                        state.clear_result();
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if closed {
-                    None
-                } else {
-                    let built = match build_reply(
-                        py,
-                        reply,
-                        prepared.facts,
-                        prepared.options,
-                        prepared.lowercase,
-                        &prepared.out_spec,
-                        &prepared.out_vars,
-                    ) {
-                        Ok(built) => built,
-                        Err(err) => {
-                            let mut state =
-                                self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            state.clear_result();
-                            return Err(err);
-                        }
-                    };
-                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    if state.closed {
-                        state.clear_result();
-                        None
-                    } else {
-                        store_built_reply(&mut state, built);
-                        state.out_binds.as_ref().map(|ob| ob.clone_ref(py))
-                    }
-                }
-            }
-            Err(err) => {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.clear_result();
-                return Err(err.to_py_err(py));
-            }
-        };
-
+        )?;
+        let out_binds = self.run_prepared(py, prepared)?;
         let ret_var = return_var.expect("callfunc always prepares a return variable");
         build_callfunc_result(py, &ret_var, out_binds.as_ref())
     }
 
     pub fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let (row_opt, factory) = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let row = state.fetchone(py)?;
-            let factory = state.rowfactory.as_ref().map(|rf| rf.clone_ref(py));
-            (row, factory)
-        };
-        match (row_opt, factory) {
-            (Some(row), Some(rf)) => Ok(Some(rf.bind(py).call1(row.bind(py))?.unbind())),
-            (Some(row), None) => Ok(Some(row.into_any())),
-            (None, _) => Ok(None),
-        }
+        self.core.fetchone(py)
     }
 
     #[pyo3(signature = (size = None))]
     pub fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        let (rows, factory) = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let rows = state.fetchmany(py, size)?;
-            let factory = state.rowfactory.as_ref().map(|rf| rf.clone_ref(py));
-            (rows, factory)
-        };
-        apply_rowfactory_to_list(py, rows, factory)
+        self.core.fetchmany(py, size)
     }
 
     pub fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let (rows, factory) = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let rows = state.fetchall(py)?;
-            let factory = state.rowfactory.as_ref().map(|rf| rf.clone_ref(py));
-            (rows, factory)
-        };
-        apply_rowfactory_to_list(py, rows, factory)
+        self.core.fetchall(py)
     }
 
     #[pyo3(signature = (type_code, size = 0, arraysize = 1, outconverter = None))]
@@ -2150,8 +2245,7 @@ impl SyncOracleCursor {
         arraysize: i64,
         outconverter: Option<Py<PyAny>>,
     ) -> PyResult<OracleOutBindVar> {
-        self.ensure_open(py)?;
-        OracleOutBindVar::new(py, type_code, size, arraysize, outconverter)
+        self.core.var(py, type_code, size, arraysize, outconverter)
     }
 
     #[pyo3(signature = (*sizes))]
@@ -2165,10 +2259,7 @@ impl SyncOracleCursor {
     }
 
     pub fn close(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .close();
+        self.core.close();
     }
 
     pub fn __enter__<'py>(slf: &Bound<'py, Self>) -> Bound<'py, Self> {
@@ -2191,11 +2282,7 @@ impl SyncOracleCursor {
 /// Asynchronous PEP 249 cursor backed by [`OracleWorkerHandle`] and `vertebra_db::py_async`.
 #[pyclass(module = "vertebra._oracle", frozen, immutable_type, weakref)]
 pub struct AsyncOracleCursor {
-    worker: Arc<OracleWorkerHandle>,
-    options: OracleValueOptions,
-    lowercase: bool,
-    lazy_begin: bool,
-    state: Arc<Mutex<CursorState>>,
+    core: OracleCursorCore,
     executing: Arc<AtomicBool>,
 }
 
@@ -2207,18 +2294,41 @@ impl AsyncOracleCursor {
         lazy_begin: bool,
     ) -> Self {
         Self {
-            worker,
-            options,
-            lowercase,
-            lazy_begin,
-            state: Arc::new(Mutex::new(CursorState::new())),
+            core: OracleCursorCore::new(worker, options, lowercase, lazy_begin),
             executing: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn ensure_open(&self, py: Python<'_>) -> PyResult<()> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.ensure_open(py)
+    fn acquire_guard(&self, py: Python<'_>) -> PyResult<BufferedExecutingGuard<CursorState>> {
+        BufferedExecutingGuard::try_acquire(py, &self.core.state, &self.executing)
+    }
+
+    fn spawn_reply_task<F>(
+        &self,
+        py: Python<'_>,
+        guard: BufferedExecutingGuard<CursorState>,
+        prepared: PreparedExecute,
+        finish: F,
+    ) -> PyResult<TaskAwaitable>
+    where
+        F: FnOnce(Python<'_>, Option<Py<PyAny>>) -> PyResult<Py<PyAny>> + Send + 'static,
+    {
+        let (cmd, ctx) = prepared.into_parts();
+        let worker = Arc::clone(&self.core.worker);
+        let lazy_begin = self.core.lazy_begin;
+        spawn_rust_db_task_with_attr(
+            py,
+            dispatch_async_command(worker, lazy_begin, cmd, guard),
+            move |py, (reply, guard)| {
+                let out_binds = OracleCursorCore::settle_async_reply(py, reply, guard, ctx)?;
+                finish(py, out_binds)
+            },
+            |py, (err, guard)| {
+                guard.clear_and_settle();
+                err.to_py_err(py)
+            },
+            ORACLE_COMPLETION_DRAINER_ATTR,
+        )
     }
 }
 
@@ -2226,65 +2336,47 @@ impl AsyncOracleCursor {
 impl AsyncOracleCursor {
     #[getter]
     pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        lock_state(&self.state).description(py)
+        self.core.description(py)
     }
 
     #[getter]
     pub fn rowcount(&self) -> i64 {
-        lock_state(&self.state).rowcount()
+        self.core.rowcount()
     }
 
     #[getter]
     pub fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        lock_state(&self.state).lastrowid(py)
+        self.core.lastrowid(py)
     }
 
     #[getter]
     pub fn touches_session_context(&self) -> bool {
-        lock_state(&self.state).touches_session_context
+        self.core.touches_session_context()
     }
 
     #[getter]
     pub fn out_binds(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        lock_state(&self.state)
-            .out_binds
-            .as_ref()
-            .map(|ob| ob.clone_ref(py))
+        self.core.out_binds(py)
     }
 
     #[getter]
     pub fn arraysize(&self) -> usize {
-        lock_state(&self.state).arraysize()
+        self.core.arraysize()
     }
 
     #[setter]
     pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        lock_state(&self.state).set_arraysize(py, value)
+        self.core.set_arraysize(py, value)
     }
 
     #[getter]
     pub fn rowfactory(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.rowfactory.as_ref().map(|rf| rf.clone_ref(py))
+        self.core.rowfactory(py)
     }
 
     #[setter]
     pub fn set_rowfactory(&self, value: Option<Bound<'_, PyAny>>) -> PyResult<()> {
-        match value {
-            None => {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.rowfactory = None;
-                Ok(())
-            }
-            Some(cb) => {
-                if !cb.is_callable() {
-                    return Err(PyTypeError::new_err("rowfactory must be callable or None"));
-                }
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.rowfactory = Some(cb.unbind());
-                Ok(())
-            }
-        }
+        self.core.set_rowfactory(value)
     }
 
     #[pyo3(
@@ -2299,68 +2391,11 @@ impl AsyncOracleCursor {
     ) -> PyResult<TaskAwaitable> {
         let py = slf.py();
         let this = slf.get();
-        {
-            let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.ensure_open(py)?;
-            state.rowfactory = None;
-        }
-        let guard = BufferedExecutingGuard::try_acquire(py, &this.state, &this.executing)?;
-        let PreparedExecute {
-            cmd,
-            facts,
-            out_spec,
-            out_vars,
-            options,
-            lowercase,
-        } = prepare_execute(py, sql, params, out_binds, this.options, this.lowercase)?;
-
+        this.core.begin_statement(py)?;
+        let guard = this.acquire_guard(py)?;
+        let prepared = this.core.prepare_execute(py, sql, params, out_binds)?;
         let cursor_obj = slf.clone().into_any().unbind();
-        let worker = Arc::clone(&this.worker);
-        let lazy_begin = this.lazy_begin;
-
-        spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                if lazy_begin
-                    && !worker.is_in_transaction()
-                    && let Err(err) = worker.dispatch_async_raw(WorkerCommand::Begin).await
-                {
-                    return Err((err, guard));
-                }
-                match worker.dispatch_async_raw(cmd).await {
-                    Ok(reply) => Ok((reply, guard)),
-                    Err(err) => Err((err, guard)),
-                }
-            },
-            move |py, (reply, guard): (WorkerReply, BufferedExecutingGuard<CursorState>)| {
-                if guard.with_state(|s| s.closed) {
-                    guard.clear_and_settle();
-                    return Ok(cursor_obj);
-                }
-                let built =
-                    match build_reply(py, reply, facts, options, lowercase, &out_spec, &out_vars) {
-                        Ok(built) => built,
-                        Err(err) => {
-                            guard.clear_and_settle();
-                            return Err(err);
-                        }
-                    };
-                guard.settle_with(|state| {
-                    if state.closed {
-                        state.clear_result();
-                    } else {
-                        store_built_reply(state, built);
-                    }
-                    Ok(())
-                })?;
-                Ok(cursor_obj)
-            },
-            |py, (err, guard): (OracleError, BufferedExecutingGuard<CursorState>)| {
-                guard.clear_and_settle();
-                err.to_py_err(py)
-            },
-            ORACLE_COMPLETION_DRAINER_ATTR,
-        )
+        this.spawn_reply_task(py, guard, prepared, move |_py, _out_binds| Ok(cursor_obj))
     }
 
     pub fn executemany(
@@ -2370,89 +2405,47 @@ impl AsyncOracleCursor {
     ) -> PyResult<TaskAwaitable> {
         let py = slf.py();
         let this = slf.get();
-        {
-            let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.ensure_open(py)?;
-            state.rowfactory = None;
-        }
-        let guard = BufferedExecutingGuard::try_acquire(py, &this.state, &this.executing)?;
-        let params_seq = coerce_bind_seq(py, seq_of_params, this.options)?;
-        let facts = statement_facts(sql);
+        this.core.begin_statement(py)?;
+        let guard = this.acquire_guard(py)?;
+        let (params_seq, facts) = this.core.prepare_executemany(py, sql, seq_of_params)?;
         let cursor_obj = slf.clone().into_any().unbind();
+
+        let finish_rowcount =
+            move |_py: Python<'_>,
+                  (reply, guard): (WorkerReply, BufferedExecutingGuard<CursorState>)| {
+                guard.settle_with(|state| {
+                    store_rowcount_reply(state, reply, facts);
+                    Ok(())
+                })?;
+                Ok(cursor_obj)
+            };
+        let on_err =
+            |py: Python<'_>, (err, guard): (OracleError, BufferedExecutingGuard<CursorState>)| {
+                guard.clear_and_settle();
+                err.to_py_err(py)
+            };
 
         if params_seq.is_empty() {
             return spawn_rust_db_task_with_attr(
                 py,
-                async move {
-                    Ok::<
-                        (usize, BufferedExecutingGuard<CursorState>),
-                        (OracleError, BufferedExecutingGuard<CursorState>),
-                    >((0, guard))
-                },
-                move |_py, (total, guard): (usize, BufferedExecutingGuard<CursorState>)| {
-                    guard.settle_with(|state| {
-                        if state.closed {
-                            state.clear_result();
-                        } else {
-                            let rowcount = i64::try_from(total).unwrap_or(i64::MAX);
-                            state.store(None, Vec::new(), rowcount, None);
-                            state.touches_session_context = facts.touches_session_context;
-                        }
-                        Ok(())
-                    })?;
-                    Ok(cursor_obj)
-                },
-                |py, (err, guard): (OracleError, BufferedExecutingGuard<CursorState>)| {
-                    guard.clear_and_settle();
-                    err.to_py_err(py)
-                },
+                async move { Ok((WorkerReply::RowCount(0), guard)) },
+                finish_rowcount,
+                on_err,
                 ORACLE_COMPLETION_DRAINER_ATTR,
             );
         }
 
-        let worker = Arc::clone(&this.worker);
-        let lazy_begin = this.lazy_begin;
-        let sql_owned = sql.to_owned();
+        let worker = Arc::clone(&this.core.worker);
+        let lazy_begin = this.core.lazy_begin;
+        let cmd = WorkerCommand::ExecuteMany {
+            sql: sql.to_owned(),
+            params_seq,
+        };
         spawn_rust_db_task_with_attr(
             py,
-            async move {
-                if lazy_begin
-                    && !worker.is_in_transaction()
-                    && let Err(err) = worker.dispatch_async_raw(WorkerCommand::Begin).await
-                {
-                    return Err((err, guard));
-                }
-                match worker
-                    .dispatch_async_raw(WorkerCommand::ExecuteMany {
-                        sql: sql_owned,
-                        params_seq,
-                    })
-                    .await
-                {
-                    Ok(reply) => Ok((reply, guard)),
-                    Err(err) => Err((err, guard)),
-                }
-            },
-            move |_py, (reply, guard): (WorkerReply, BufferedExecutingGuard<CursorState>)| {
-                guard.settle_with(|state| {
-                    if state.closed {
-                        state.clear_result();
-                    } else {
-                        let rowcount = match reply {
-                            WorkerReply::RowCount(n) => i64::try_from(n).unwrap_or(i64::MAX),
-                            _ => 0,
-                        };
-                        state.store(None, Vec::new(), rowcount, None);
-                        state.touches_session_context = facts.touches_session_context;
-                    }
-                    Ok(())
-                })?;
-                Ok(cursor_obj)
-            },
-            |py, (err, guard): (OracleError, BufferedExecutingGuard<CursorState>)| {
-                guard.clear_and_settle();
-                err.to_py_err(py)
-            },
+            dispatch_async_command(worker, lazy_begin, cmd, guard),
+            finish_rowcount,
+            on_err,
             ORACLE_COMPLETION_DRAINER_ATTR,
         )
     }
@@ -2465,86 +2458,18 @@ impl AsyncOracleCursor {
         parameters: Option<&Bound<'_, PyAny>>,
         keyword_parameters: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<TaskAwaitable> {
-        {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.ensure_open(py)?;
-            state.rowfactory = None;
-        }
-        let guard = BufferedExecutingGuard::try_acquire(py, &self.state, &self.executing)?;
+        self.core.begin_statement(py)?;
+        let guard = self.acquire_guard(py)?;
         let PreparedCallable {
-            prepared:
-                PreparedExecute {
-                    cmd,
-                    facts,
-                    out_spec,
-                    out_vars,
-                    options,
-                    lowercase,
-                },
+            prepared,
             positional_plan,
             ..
-        } = prepare_callable(
-            py,
-            name,
-            None,
-            parameters,
-            keyword_parameters,
-            self.options,
-            self.lowercase,
-        )?;
-
-        let worker = Arc::clone(&self.worker);
-        let lazy_begin = self.lazy_begin;
-        spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                if lazy_begin
-                    && !worker.is_in_transaction()
-                    && let Err(err) = worker.dispatch_async_raw(WorkerCommand::Begin).await
-                {
-                    return Err((err, guard));
-                }
-                match worker.dispatch_async_raw(cmd).await {
-                    Ok(reply) => Ok((reply, guard)),
-                    Err(err) => Err((err, guard)),
-                }
-            },
-            move |py, (reply, guard): (WorkerReply, BufferedExecutingGuard<CursorState>)| {
-                let mut out_binds_snapshot: Option<Py<PyAny>> = None;
-                if guard.with_state(|s| s.closed) {
-                    guard.clear_and_settle();
-                } else {
-                    let built = match build_reply(
-                        py, reply, facts, options, lowercase, &out_spec, &out_vars,
-                    ) {
-                        Ok(built) => built,
-                        Err(err) => {
-                            guard.clear_and_settle();
-                            return Err(err);
-                        }
-                    };
-                    guard.settle_with(|state| {
-                        if state.closed {
-                            state.clear_result();
-                        } else {
-                            store_built_reply(state, built);
-                            out_binds_snapshot =
-                                state.out_binds.as_ref().map(|ob| ob.clone_ref(py));
-                        }
-                        Ok(())
-                    })?;
-                }
-                Ok(
-                    build_callproc_result(py, positional_plan, out_binds_snapshot.as_ref())?
-                        .into_any(),
-                )
-            },
-            |py, (err, guard): (OracleError, BufferedExecutingGuard<CursorState>)| {
-                guard.clear_and_settle();
-                err.to_py_err(py)
-            },
-            ORACLE_COMPLETION_DRAINER_ATTR,
-        )
+        } = self
+            .core
+            .prepare_callable(py, name, None, parameters, keyword_parameters)?;
+        self.spawn_reply_task(py, guard, prepared, move |py, out_binds| {
+            Ok(build_callproc_result(py, positional_plan, out_binds.as_ref())?.into_any())
+        })
     }
 
     #[pyo3(signature = (name, return_type, parameters = None, keyword_parameters = None))]
@@ -2556,121 +2481,38 @@ impl AsyncOracleCursor {
         parameters: Option<&Bound<'_, PyAny>>,
         keyword_parameters: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<TaskAwaitable> {
-        {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.ensure_open(py)?;
-            state.rowfactory = None;
-        }
-        let guard = BufferedExecutingGuard::try_acquire(py, &self.state, &self.executing)?;
+        self.core.begin_statement(py)?;
+        let guard = self.acquire_guard(py)?;
         let PreparedCallable {
-            prepared:
-                PreparedExecute {
-                    cmd,
-                    facts,
-                    out_spec,
-                    out_vars,
-                    options,
-                    lowercase,
-                },
+            prepared,
             return_var,
             ..
-        } = prepare_callable(
+        } = self.core.prepare_callable(
             py,
             name,
             Some(return_type),
             parameters,
             keyword_parameters,
-            self.options,
-            self.lowercase,
         )?;
         let ret_var = return_var.expect("callfunc always prepares a return variable");
-
-        let worker = Arc::clone(&self.worker);
-        let lazy_begin = self.lazy_begin;
-        spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                if lazy_begin
-                    && !worker.is_in_transaction()
-                    && let Err(err) = worker.dispatch_async_raw(WorkerCommand::Begin).await
-                {
-                    return Err((err, guard));
-                }
-                match worker.dispatch_async_raw(cmd).await {
-                    Ok(reply) => Ok((reply, guard)),
-                    Err(err) => Err((err, guard)),
-                }
-            },
-            move |py, (reply, guard): (WorkerReply, BufferedExecutingGuard<CursorState>)| {
-                let mut out_binds_snapshot: Option<Py<PyAny>> = None;
-                if guard.with_state(|s| s.closed) {
-                    guard.clear_and_settle();
-                } else {
-                    let built = match build_reply(
-                        py, reply, facts, options, lowercase, &out_spec, &out_vars,
-                    ) {
-                        Ok(built) => built,
-                        Err(err) => {
-                            guard.clear_and_settle();
-                            return Err(err);
-                        }
-                    };
-                    guard.settle_with(|state| {
-                        if state.closed {
-                            state.clear_result();
-                        } else {
-                            store_built_reply(state, built);
-                            out_binds_snapshot =
-                                state.out_binds.as_ref().map(|ob| ob.clone_ref(py));
-                        }
-                        Ok(())
-                    })?;
-                }
-                build_callfunc_result(py, &ret_var, out_binds_snapshot.as_ref())
-            },
-            |py, (err, guard): (OracleError, BufferedExecutingGuard<CursorState>)| {
-                guard.clear_and_settle();
-                err.to_py_err(py)
-            },
-            ORACLE_COMPLETION_DRAINER_ATTR,
-        )
+        self.spawn_reply_task(py, guard, prepared, move |py, out_binds| {
+            build_callfunc_result(py, &ret_var, out_binds.as_ref())
+        })
     }
 
     pub fn fetchone(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let (row_opt, factory) = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let row = state.fetchone(py)?;
-            let factory = state.rowfactory.as_ref().map(|rf| rf.clone_ref(py));
-            (row, factory)
-        };
-        let value = match (row_opt, factory) {
-            (Some(tuple), Some(rf)) => rf.bind(py).call1(tuple.bind(py))?.unbind(),
-            (Some(tuple), None) => tuple.into_any(),
-            (None, _) => py.None(),
-        };
+        let value = self.core.fetchone(py)?.unwrap_or_else(|| py.None());
         ready_ok(py, value)
     }
 
     #[pyo3(signature = (size = None))]
     pub fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<ReadyAwaitable>> {
-        let (rows, factory) = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let rows = state.fetchmany(py, size)?;
-            let factory = state.rowfactory.as_ref().map(|rf| rf.clone_ref(py));
-            (rows, factory)
-        };
-        let mapped = apply_rowfactory_to_list(py, rows, factory)?;
+        let mapped = self.core.fetchmany(py, size)?;
         ready_ok(py, mapped.into_any())
     }
 
     pub fn fetchall(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let (rows, factory) = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let rows = state.fetchall(py)?;
-            let factory = state.rowfactory.as_ref().map(|rf| rf.clone_ref(py));
-            (rows, factory)
-        };
-        let mapped = apply_rowfactory_to_list(py, rows, factory)?;
+        let mapped = self.core.fetchall(py)?;
         ready_ok(py, mapped.into_any())
     }
 
@@ -2683,8 +2525,7 @@ impl AsyncOracleCursor {
         arraysize: i64,
         outconverter: Option<Py<PyAny>>,
     ) -> PyResult<OracleOutBindVar> {
-        self.ensure_open(py)?;
-        OracleOutBindVar::new(py, type_code, size, arraysize, outconverter)
+        self.core.var(py, type_code, size, arraysize, outconverter)
     }
 
     #[pyo3(signature = (*sizes))]
@@ -2698,10 +2539,7 @@ impl AsyncOracleCursor {
     }
 
     pub fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .close();
+        self.core.close();
         ready_ok(py, py.None())
     }
 }
@@ -4449,7 +4287,11 @@ mod tests {
                 false,
             );
             {
-                let mut state = cursor.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut state = cursor
+                    .core
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 state.store(
                     Some(make_desc(py)),
                     vec![make_row(py, 10), make_row(py, 20), make_row(py, 30)],
@@ -4466,7 +4308,11 @@ mod tests {
             );
 
             {
-                let mut state = cursor.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut state = cursor
+                    .core
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 state.store(
                     Some(make_desc(py)),
                     vec![make_row(py, 1), make_row(py, 2), make_row(py, 3)],
@@ -4972,6 +4818,7 @@ mod tests {
             {
                 let mut state = cursor
                     .get()
+                    .core
                     .state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
