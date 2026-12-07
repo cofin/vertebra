@@ -198,7 +198,7 @@ async def test_native_dispatch_tuple_streaming_modes(stream_kind: str, scenario:
             await _await_async_item(
                 async_handler(),
                 777,
-                None,
+                Request.from_parts(method="GET", path="/stream", request_id=777),
                 unary_calls.append,
                 None,
             )
@@ -398,7 +398,7 @@ async def test_native_special_returns_support_storage_response_and_body_iterator
     await _await_async_item(
         async_storage_handler(),
         996,
-        None,
+        Request.from_parts(method="GET", path="/storage", request_id=996),
         submitted_responses.append,
         lambda *_: None,
     )
