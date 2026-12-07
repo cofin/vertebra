@@ -546,60 +546,98 @@ async def test_native_endpoint_skips_the_public_normalizing_entry(monkeypatch: p
 
 
 @pytest.mark.parametrize(
-    ("method", "template", "params", "expected"),
+    ("method", "template", "params", "expected_status", "expected_body", "expected_tenant"),
     [
-        ("GET", "/rest/tasks/{task_segment}", {"task_segment": "t%2D1"}, ("GetTask", {"id": "t-1"}, "")),
+        ("GET", "/rest/tasks/{task_segment}", {"task_segment": "t%2D1"}, 200, {"id": "t-1"}, None),
         (
             "POST",
             "/rest/{tenant}/tasks/{task_segment}",
             {"tenant": "r%2Fd", "task_segment": "t1:cancel"},
-            ("CancelTask", {"id": "t1"}, "r/d"),
+            200,
+            {"id": "t1", "state": "TASK_STATE_CANCELED"},
+            "r/d",
         ),
-        ("GET", "/rest/tasks/{task_segment}", {"task_segment": "t%3Acancel"}, ("GetTask", {"id": "t:cancel"}, "")),
-        ("GET", "/rest/tasks/{task_segment}", {"task_segment": "t1:archive"}, None),
+        ("GET", "/rest/tasks/{task_segment}", {"task_segment": "t%3Acancel"}, 200, {"id": "t:cancel"}, None),
+        ("GET", "/rest/tasks/{task_segment}", {"task_segment": "t1:archive"}, 404, None, None),
         (
             "GET",
             "/rest/tasks/{task_id}/pushNotificationConfigs/{config_id}",
             {"task_id": "t1", "config_id": "c%201"},
-            ("GetTaskPushNotificationConfig", {"taskId": "t1", "id": "c 1"}, ""),
+            200,
+            {"taskId": "t1", "id": "c 1"},
+            None,
         ),
-        ("GET", "/rest/tasks/{task_id}/pushNotificationConfigs", {"task_id": "a:b"}, None),
-        ("GET", "/rest/{tenant}/extendedAgentCard", {"tenant": "blue"}, ("GetExtendedAgentCard", {}, "blue")),
-        ("GET", "/rest/tasks/{task_segment}", {}, None),
+        ("GET", "/rest/tasks/{task_id}/pushNotificationConfigs", {"task_id": "a:b"}, 404, None, None),
+        ("GET", "/rest/{tenant}/extendedAgentCard", {"tenant": "blue"}, 200, {"name": "Extended"}, "blue"),
+        ("GET", "/rest/tasks/{task_segment}", {}, 404, None, None),
     ],
 )
 @pytest.mark.anyio
 async def test_rest_endpoint_reads_router_matched_path_params(
-    monkeypatch: pytest.MonkeyPatch,
     method: str,
     template: str,
     params: dict[str, str],
-    expected: tuple[str, dict[str, str], str] | None,
+    expected_status: int,
+    expected_body: dict[str, str] | None,
+    expected_tenant: str | None,
 ) -> None:
     """Resolve each HTTP+JSON operation from `Request.path_params`, splitting the raw task verb before unquoting."""
     from vertebra._vertebra import Request
+    from vertebra.agent.a2a.models import PushNotificationConfig
+    from vertebra.agent.a2a.service import _scoped_owner
+    from vertebra.agent.core.identity import CallableIdentitySource
 
-    service = A2AService(A2AConfig(enable_push_notifications=False, enable_streaming=False))
-    handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest"))
-    resolved: list[tuple[str, dict[str, str], str]] = []
+    alice_identity = CallerIdentity(user_id="alice", tenant_id="default", auth_scheme="jwt")
+    alice = AgentContext(alice_identity)
+    authorized_tenants: list[str] = []
 
-    async def capture(name: str, _headers: Any, _body: Any, _query: Any, fields: Any, tenant: str, _ctx: Any) -> Any:
-        resolved.append((name, fields, tenant))
-        return 200, {}, b""
+    def authorize_tenant(_context: AgentContext, tenant: str) -> bool:
+        authorized_tenants.append(tenant)
+        return tenant in {"r/d", "blue"}
 
-    monkeypatch.setattr(handler, "_handle_rest", capture)
+    service = A2AService(
+        A2AConfig(
+            agent_card=AgentCard(name="Public"),
+            extended_card=AgentCard(name="Extended"),
+            enable_push_notifications=True,
+            allow_insecure_webhooks=True,
+            enable_streaming=False,
+        )
+    )
+    service.task_store.save(Task(task_id="t-1", status=TaskStatus(state="working")), _scoped_owner(alice, ""))
+    service.task_store.save(Task(task_id="t:cancel", status=TaskStatus(state="working")), _scoped_owner(alice, ""))
+    t1_tenant = expected_tenant or ""
+    service.task_store.save(Task(task_id="t1", status=TaskStatus(state="working")), _scoped_owner(alice, t1_tenant))
+    if not t1_tenant:
+        await service.create_push_notification_config(
+            "t1", PushNotificationConfig(url="http://127.0.0.1/hook"), alice, config_id="c 1"
+        )
+    handler = A2AHttpHandler(
+        service,
+        bindings=A2ABindingsConfig(http_json_path="/rest", authorize_tenant=authorize_tenant),
+    )
     app = _EndpointCapture()
-    handler.mount(cast("Vertebra", app))
+    handler.mount(cast("Vertebra", app), identity_source=CallableIdentitySource(resolver=lambda _req: alice_identity))
     endpoint = next(e.handler for e in app.table.routes.values() if (e.method, e.path_template) == (method, template))
     request = Request.from_parts(method, "/rest/ignored", b"", headers=list(headers.items()), path_params=params)
     try:
-        response = await endpoint(request)
+        status, response_headers, body = await endpoint(request)
     finally:
         await service.aclose()
-    if expected is None:
-        assert response == (404, {"Content-Type": "text/plain"}, b"Not Found") and resolved == []
+    assert status == expected_status
+    if expected_body is None:
+        assert (status, response_headers, body) == (404, {"Content-Type": "text/plain"}, b"Not Found")
+        assert authorized_tenants == []
     else:
-        assert resolved == [expected]
+        assert response_headers["Content-Type"] == "application/a2a+json"
+        assert isinstance(body, bytes)
+        decoded = decode_json(body)
+        for key, expected_value in expected_body.items():
+            if key == "state":
+                assert decoded["status"]["state"] == expected_value
+            else:
+                assert decoded[key] == expected_value
+        assert authorized_tenants == ([expected_tenant] if expected_tenant is not None else [])
 
 
 @pytest.mark.anyio
