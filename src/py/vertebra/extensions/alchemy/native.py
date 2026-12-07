@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import copy
-import importlib.util
 import inspect
 import logging
-import sys
 import threading
 from collections.abc import AsyncGenerator, Callable, Generator, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, cast, get_args, get_origin
@@ -24,7 +21,7 @@ from vertebra.extensions.alchemy.exceptions import create_repository_exception_h
 from vertebra.framework._plugins import CLIPlugin, FieldDefinition, InitPlugin, OpenAPISchemaPlugin
 from vertebra.framework.di import Dependency, Provider
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import ensure_module, import_string
 from vertebra.utils.serializers._schema import resolve_uuid_utils_type
 
 try:
@@ -67,7 +64,6 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
         "_active_sessions",
         "_app",
         "_app_state_fallback",
-        "_background_tasks",
         "_configs",
         "_cursor_defaults",
         "_lock",
@@ -94,7 +90,6 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
         self._cursor_defaults: CursorDefaults = resolve_cursor_defaults(self._configs)
         self._lock: threading.Lock = threading.Lock()
         self._active_sessions: tuple[dict[int, Any], ...] = tuple({} for _ in self._configs)
-        self._background_tasks: set[asyncio.Task[Any]] = set()
         self._app: Vertebra | None = None
         self._app_state_fallback: MutableMapping[str, Any] = {}
 
@@ -163,7 +158,6 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
                 cfg,
                 active_sessions=active_bucket,
                 lock=self._lock,
-                background_tasks=self._background_tasks,
             )
             after_exc_hook = _make_after_exception_hook(
                 cfg,
@@ -355,22 +349,11 @@ def _encode_file_object(value: FileObject) -> dict[str, Any]:
 
 def _resolve_pgproto_uuid_type() -> type[Any] | None:
     """Return ``asyncpg.pgproto.pgproto.UUID`` when ``asyncpg`` is installed, else ``None``."""
-    loaded = sys.modules.get("asyncpg.pgproto.pgproto")
-    if loaded is not None:
-        return cast("type[Any] | None", getattr(loaded, "UUID", None))
     try:
-        spec = importlib.util.find_spec("asyncpg.pgproto.pgproto")
-    except (ImportError, ModuleNotFoundError, ValueError):
-        return None
-    if spec is None or spec.loader is None:
-        return None
-    module_name = spec.name
-    try:
-        __import__(module_name)
+        resolved = import_string("asyncpg.pgproto.pgproto.UUID")
     except ImportError:
         return None
-    mod = sys.modules.get(module_name)
-    return cast("type[Any] | None", getattr(mod, "UUID", None)) if mod is not None else None
+    return resolved if isinstance(resolved, type) else None
 
 
 def _build_aa_type_encoders() -> dict[Any, Callable[[Any], Any]]:
@@ -552,7 +535,6 @@ def _make_before_send_hook(
     *,
     active_sessions: dict[int, Any],
     lock: threading.Lock,
-    background_tasks: set[asyncio.Task[Any]],
 ) -> Callable[[Response, Request | _AsyncErrorStub], Any]:
     """Create an async before_send hook with an ``on_direct_submit`` completion callback."""
     is_async = isinstance(cfg, AlchemyAsyncConfig)
@@ -577,27 +559,31 @@ def _make_before_send_hook(
             )
         return response
 
-    def _on_direct_submit(request: Request | _AsyncErrorStub, status_code: int) -> None:
-        req_id = request.request_id
-        with lock:
-            session = active_sessions.pop(req_id, None)
-        if session is None:
-            return
-        should_commit = cfg.should_commit(status_code)
-        if not is_async:
-            finalize_sync_session(session, should_commit=should_commit, logger=logger, close=True)
-            return
-        coro = finalize_async_session(session, should_commit=should_commit, logger=logger, close=True)
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            asyncio.run(coro)
-            return
-        task = loop.create_task(coro)
-        background_tasks.add(task)
-        task.add_done_callback(background_tasks.discard)
+    if is_async:
 
-    cast("Any", _before_send).on_direct_submit = _on_direct_submit
+        async def _on_direct_submit_async(request: Request | _AsyncErrorStub, status_code: int) -> None:
+            req_id = request.request_id
+            with lock:
+                session = active_sessions.pop(req_id, None)
+            if session is None:
+                return
+            should_commit = cfg.should_commit(status_code)
+            await finalize_async_session(session, should_commit=should_commit, logger=logger, close=True)
+
+        cast("Any", _before_send).on_direct_submit = _on_direct_submit_async
+    else:
+
+        def _on_direct_submit_sync(request: Request | _AsyncErrorStub, status_code: int) -> None:
+            req_id = request.request_id
+            with lock:
+                session = active_sessions.pop(req_id, None)
+            if session is None:
+                return
+            should_commit = cfg.should_commit(status_code)
+            finalize_sync_session(session, should_commit=should_commit, logger=logger, close=True)
+
+        cast("Any", _before_send).on_direct_submit = _on_direct_submit_sync
+
     return _before_send
 
 

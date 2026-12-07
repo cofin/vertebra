@@ -420,6 +420,20 @@ def test_proxy_headers_trusted_vs_untrusted_and_hop_walk() -> None:
         assert untrusted_body["xff"] is None
         assert untrusted_body["xfcc"] is None
 
+        malformed_resp = client.get(
+            "/whoami",
+            headers={
+                "X-Forwarded-For": "garbage, 10.0.0.1",
+                "X-Forwarded-Proto": "https, http",
+                "X-Forwarded-Host": "spoof.example.com, edge.example.com",
+            },
+        )
+        assert malformed_resp.status_code == 200
+        malformed_body = malformed_resp.json()
+        assert malformed_body["client"] == ["10.0.0.1", 0]
+        assert malformed_body["scheme"] == "http"
+        assert malformed_body["host"] == "edge.example.com"
+
 
 @pytest.mark.anyio
 async def test_async_test_client_peer_override() -> None:
@@ -651,6 +665,7 @@ def test_offload_plan_json_matches_rust_schema_and_avoids_double_execution(
             backend="zstd",
             minimum_size=256,
             zstd_compression_level=5,
+            exclude_content_types=("application/json", "text/csv"),
             exclude_paths=("/raw", "/static/*"),
         ),
         proxy_headers_config=ProxyHeadersConfig(
@@ -672,7 +687,6 @@ def test_offload_plan_json_matches_rust_schema_and_avoids_double_execution(
             redacted_value="***",
             exclude_paths=("/metrics",),
             format="json",
-            sink=sink_records.append,
         ),
     )
 
@@ -700,6 +714,7 @@ def test_offload_plan_json_matches_rust_schema_and_avoids_double_execution(
         "zstd_level": 5,
         "exclude_patterns": ["/static/"],
         "excluded_paths": ["/raw"],
+        "exclude_content_types": ["application/json", "text/csv"],
     }
     assert decoded["proxy_headers"] == {
         "trusted_hosts": ["10.0.0.0/8"],
@@ -723,6 +738,31 @@ def test_offload_plan_json_matches_rust_schema_and_avoids_double_execution(
         "format": "json",
     }
 
+    sink_app = Vertebra(
+        route_handlers=[hello],
+        cors_config=app.cors_config,
+        compression_config=app.compression_config,
+        proxy_headers_config=app.proxy_headers_config,
+        allowed_hosts_config=app.allowed_hosts_config,
+        request_logging_config=RequestLoggingConfig(
+            request_fields=("method", "path"),
+            response_fields=("status",),
+            sink=sink_records.append,
+        ),
+    )
+    sink_plan = sink_app.build_offload_plan()
+    assert sink_plan is not None
+    assert sink_plan.request_logging is None
+
+    body_log_app = Vertebra(
+        route_handlers=[hello],
+        request_logging_config=RequestLoggingConfig(
+            request_fields=("method", "path", "body"),
+            response_fields=("status",),
+        ),
+    )
+    assert body_log_app.build_offload_plan() is None
+
     monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "1")
     active_without_sink = build_builtin_middlewares(
         proxy_headers_config=app.proxy_headers_config,
@@ -733,7 +773,12 @@ def test_offload_plan_json_matches_rust_schema_and_avoids_double_execution(
     )
     assert active_without_sink == ()
 
-    with TestClient(app) as client:
+    active_with_body_logging = build_builtin_middlewares(
+        request_logging_config=body_log_app.request_logging_config,
+    )
+    assert len(active_with_body_logging) == 1
+
+    with TestClient(sink_app) as client:
         resp = client.get(
             "/hello",
             headers={

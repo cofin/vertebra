@@ -2,119 +2,112 @@
 
 from __future__ import annotations
 
-from vertebra.framework.queues._asgi import (
-    attach_queue_service,
-    get_queue_service,
-    queue_lifespan,
-)
-from vertebra.framework.queues._identity import (
-    DEFAULT_MAX_IDENTITY_BYTES,
-    arguments_identity,
-    task_identity,
-)
-from vertebra.framework.queues._resp import (
-    AsyncRESPStreamClient,
-    SyncRESPStreamClient,
-)
-from vertebra.framework.queues.backends import (
-    SHMQueueBackend,
-)
-from vertebra.framework.queues.background import (
-    BackgroundResponse,
-    QueuedBackgroundTask,
-)
-from vertebra.framework.queues.base import (
-    TASK_RELEASED,
-    TERMINAL_STATUSES,
-    CronLease,
-    CronSchedule,
-    DeadLetterEntry,
-    EnvelopeOutcome,
-    JobCancelledError,
-    NonRetryableError,
-    QueueBackend,
-    QueueBackendSettings,
-    QueueConfig,
-    QueueControlCapable,
-    QueueEventCapable,
-    QueueIdentityCapable,
-    QueueIntrospectionCapable,
-    QueuePurgeCapable,
-    QueueStatistics,
-    TaskDef,
-    TaskEnvelope,
-    TaskIdentityError,
-    TaskIdentityTooLargeError,
-    TaskLane,
-    TaskListPage,
-    TaskRecord,
-    TaskReleasedError,
-    TaskResultRecord,
-    TaskRetryPolicy,
-    TaskStatus,
-    job_cancelled,
-    non_retryable,
-)
-from vertebra.framework.queues.events import (
-    QueueEvent,
-    QueueEventLog,
-    TaskExecutionContext,
-    beat,
-    bind_task_context,
-    format_sse_event,
-    get_current_task_context,
-    publish_task_event,
-    publish_task_log,
-    publish_task_progress,
-    require_current_task_context,
-)
-from vertebra.framework.queues.memory import MemoryQueueBackend
-from vertebra.framework.queues.oracle import (
-    OracleQueueBackend,
-)
-from vertebra.framework.queues.plugin import QueuePlugin
-from vertebra.framework.queues.postgres import (
-    PostgreSQLQueueBackend,
-)
-from vertebra.framework.queues.redis import (
-    RedisQueueBackend,
-)
-from vertebra.framework.queues.scheduler import (
-    CRON_ALIASES,
-    CronExpression,
-    CronScheduler,
-)
-from vertebra.framework.queues.service import QueueService
-from vertebra.framework.queues.spanner import (
-    SpannerQueueBackend,
-)
-from vertebra.framework.queues.sqlite import (
-    SQLiteQueueBackend,
-)
-from vertebra.framework.queues.task import (
-    ScheduleConfig,
-    Task,
-    TaskResult,
-    clear_task_registry,
-    discover_tasks,
-    get_default_queue_service,
-    get_scheduled_tasks,
-    get_task_registry,
-    load_task_modules,
-    reset_default_queue_service,
-    set_default_queue_service,
-    task,
-)
-from vertebra.framework.queues.valkey import (
-    ValkeyQueueBackend,
-)
-from vertebra.server.lanes import (
-    LaneConfig,
-    LaneMetrics,
-    WorkerRunner,
-    parse_lanes,
-    run_oneshot,
-)
+from typing import TYPE_CHECKING
+
+from vertebra.framework.queues.task import task
+from vertebra.utils.module_loader import lazy_exports
+
+if TYPE_CHECKING:
+    from vertebra.framework.queues._asgi import (
+        attach_queue_service,
+        get_queue_service,
+        queue_lifespan,
+    )
+    from vertebra.framework.queues._identity import (
+        DEFAULT_MAX_IDENTITY_BYTES,
+        arguments_identity,
+        task_identity,
+    )
+    from vertebra.framework.queues._resp import (
+        AsyncRESPStreamClient,
+        SyncRESPStreamClient,
+    )
+    from vertebra.framework.queues.backends import (
+        SHMQueueBackend,
+    )
+    from vertebra.framework.queues.background import (
+        BackgroundResponse,
+        QueuedBackgroundTask,
+    )
+    from vertebra.framework.queues.base import (
+        TASK_RELEASED,
+        TERMINAL_STATUSES,
+        CronLease,
+        CronSchedule,
+        DeadLetterEntry,
+        EnvelopeOutcome,
+        JobCancelledError,
+        NonRetryableError,
+        QueueBackend,
+        QueueBackendSettings,
+        QueueConfig,
+        QueueControlCapable,
+        QueueEventCapable,
+        QueueIdentityCapable,
+        QueueIntrospectionCapable,
+        QueuePurgeCapable,
+        QueueStatistics,
+        TaskDef,
+        TaskEnvelope,
+        TaskIdentityError,
+        TaskIdentityTooLargeError,
+        TaskLane,
+        TaskListPage,
+        TaskRecord,
+        TaskReleasedError,
+        TaskResultRecord,
+        TaskRetryPolicy,
+        TaskStatus,
+        job_cancelled,
+        non_retryable,
+    )
+    from vertebra.framework.queues.events import (
+        QueueEvent,
+        QueueEventLog,
+        TaskExecutionContext,
+        beat,
+        bind_task_context,
+        format_sse_event,
+        get_current_task_context,
+        publish_task_event,
+        publish_task_log,
+        publish_task_progress,
+        require_current_task_context,
+    )
+    from vertebra.framework.queues.memory import MemoryQueueBackend
+    from vertebra.framework.queues.oracle import OracleQueueBackend
+    from vertebra.framework.queues.plugin import QueuePlugin
+    from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
+    from vertebra.framework.queues.redis import RedisQueueBackend
+    from vertebra.framework.queues.scheduler import (
+        CRON_ALIASES,
+        CronExpression,
+        CronScheduler,
+    )
+    from vertebra.framework.queues.service import QueueService
+    from vertebra.framework.queues.spanner import SpannerQueueBackend
+    from vertebra.framework.queues.sqlite import SQLiteQueueBackend
+    from vertebra.framework.queues.task import (
+        ScheduleConfig,
+        Task,
+        TaskResult,
+        clear_task_registry,
+        discover_tasks,
+        get_default_queue_service,
+        get_scheduled_tasks,
+        get_task_registry,
+        load_task_modules,
+        reset_default_queue_service,
+        set_default_queue_service,
+    )
+    from vertebra.framework.queues.valkey import ValkeyQueueBackend
+    from vertebra.server.lanes import (
+        LaneConfig,
+        LaneMetrics,
+        WorkerRunner,
+        parse_lanes,
+        run_oneshot,
+    )
 
 __all__ = (
     "CRON_ALIASES",
@@ -199,3 +192,88 @@ __all__ = (
     "task",
     "task_identity",
 )
+
+_EXPORT_MAP: dict[str, tuple[str, str]] = {
+    "CRON_ALIASES": ("vertebra.framework.queues.scheduler", "CRON_ALIASES"),
+    "DEFAULT_MAX_IDENTITY_BYTES": ("vertebra.framework.queues._identity", "DEFAULT_MAX_IDENTITY_BYTES"),
+    "TASK_RELEASED": ("vertebra.framework.queues.base", "TASK_RELEASED"),
+    "TERMINAL_STATUSES": ("vertebra.framework.queues.base", "TERMINAL_STATUSES"),
+    "AsyncRESPStreamClient": ("vertebra.framework.queues._resp", "AsyncRESPStreamClient"),
+    "BackgroundResponse": ("vertebra.framework.queues.background", "BackgroundResponse"),
+    "CronExpression": ("vertebra.framework.queues.scheduler", "CronExpression"),
+    "CronLease": ("vertebra.framework.queues.base", "CronLease"),
+    "CronSchedule": ("vertebra.framework.queues.base", "CronSchedule"),
+    "CronScheduler": ("vertebra.framework.queues.scheduler", "CronScheduler"),
+    "DeadLetterEntry": ("vertebra.framework.queues.base", "DeadLetterEntry"),
+    "EnvelopeOutcome": ("vertebra.framework.queues.base", "EnvelopeOutcome"),
+    "JobCancelledError": ("vertebra.framework.queues.base", "JobCancelledError"),
+    "LaneConfig": ("vertebra.server.lanes", "LaneConfig"),
+    "LaneMetrics": ("vertebra.server.lanes", "LaneMetrics"),
+    "MemoryQueueBackend": ("vertebra.framework.queues.memory", "MemoryQueueBackend"),
+    "NonRetryableError": ("vertebra.framework.queues.base", "NonRetryableError"),
+    "OracleQueueBackend": ("vertebra.framework.queues.oracle", "OracleQueueBackend"),
+    "PostgreSQLQueueBackend": ("vertebra.framework.queues.postgres", "PostgreSQLQueueBackend"),
+    "QueueBackend": ("vertebra.framework.queues.base", "QueueBackend"),
+    "QueueBackendSettings": ("vertebra.framework.queues.base", "QueueBackendSettings"),
+    "QueueConfig": ("vertebra.framework.queues.base", "QueueConfig"),
+    "QueueControlCapable": ("vertebra.framework.queues.base", "QueueControlCapable"),
+    "QueueEvent": ("vertebra.framework.queues.events", "QueueEvent"),
+    "QueueEventCapable": ("vertebra.framework.queues.base", "QueueEventCapable"),
+    "QueueEventLog": ("vertebra.framework.queues.events", "QueueEventLog"),
+    "QueueIdentityCapable": ("vertebra.framework.queues.base", "QueueIdentityCapable"),
+    "QueueIntrospectionCapable": ("vertebra.framework.queues.base", "QueueIntrospectionCapable"),
+    "QueuePlugin": ("vertebra.framework.queues.plugin", "QueuePlugin"),
+    "QueuePurgeCapable": ("vertebra.framework.queues.base", "QueuePurgeCapable"),
+    "QueueService": ("vertebra.framework.queues.service", "QueueService"),
+    "QueueStatistics": ("vertebra.framework.queues.base", "QueueStatistics"),
+    "QueuedBackgroundTask": ("vertebra.framework.queues.background", "QueuedBackgroundTask"),
+    "RedisQueueBackend": ("vertebra.framework.queues.redis", "RedisQueueBackend"),
+    "SHMQueueBackend": ("vertebra.framework.queues.backends", "SHMQueueBackend"),
+    "SQLiteQueueBackend": ("vertebra.framework.queues.sqlite", "SQLiteQueueBackend"),
+    "ScheduleConfig": ("vertebra.framework.queues.task", "ScheduleConfig"),
+    "SpannerQueueBackend": ("vertebra.framework.queues.spanner", "SpannerQueueBackend"),
+    "SyncRESPStreamClient": ("vertebra.framework.queues._resp", "SyncRESPStreamClient"),
+    "Task": ("vertebra.framework.queues.task", "Task"),
+    "TaskDef": ("vertebra.framework.queues.base", "TaskDef"),
+    "TaskEnvelope": ("vertebra.framework.queues.base", "TaskEnvelope"),
+    "TaskExecutionContext": ("vertebra.framework.queues.events", "TaskExecutionContext"),
+    "TaskIdentityError": ("vertebra.framework.queues.base", "TaskIdentityError"),
+    "TaskIdentityTooLargeError": ("vertebra.framework.queues.base", "TaskIdentityTooLargeError"),
+    "TaskLane": ("vertebra.framework.queues.base", "TaskLane"),
+    "TaskListPage": ("vertebra.framework.queues.base", "TaskListPage"),
+    "TaskRecord": ("vertebra.framework.queues.base", "TaskRecord"),
+    "TaskReleasedError": ("vertebra.framework.queues.base", "TaskReleasedError"),
+    "TaskResult": ("vertebra.framework.queues.task", "TaskResult"),
+    "TaskResultRecord": ("vertebra.framework.queues.base", "TaskResultRecord"),
+    "TaskRetryPolicy": ("vertebra.framework.queues.base", "TaskRetryPolicy"),
+    "TaskStatus": ("vertebra.framework.queues.base", "TaskStatus"),
+    "ValkeyQueueBackend": ("vertebra.framework.queues.valkey", "ValkeyQueueBackend"),
+    "WorkerRunner": ("vertebra.server.lanes", "WorkerRunner"),
+    "arguments_identity": ("vertebra.framework.queues._identity", "arguments_identity"),
+    "attach_queue_service": ("vertebra.framework.queues._asgi", "attach_queue_service"),
+    "beat": ("vertebra.framework.queues.events", "beat"),
+    "bind_task_context": ("vertebra.framework.queues.events", "bind_task_context"),
+    "clear_task_registry": ("vertebra.framework.queues.task", "clear_task_registry"),
+    "discover_tasks": ("vertebra.framework.queues.task", "discover_tasks"),
+    "format_sse_event": ("vertebra.framework.queues.events", "format_sse_event"),
+    "get_current_task_context": ("vertebra.framework.queues.events", "get_current_task_context"),
+    "get_default_queue_service": ("vertebra.framework.queues.task", "get_default_queue_service"),
+    "get_queue_service": ("vertebra.framework.queues._asgi", "get_queue_service"),
+    "get_scheduled_tasks": ("vertebra.framework.queues.task", "get_scheduled_tasks"),
+    "get_task_registry": ("vertebra.framework.queues.task", "get_task_registry"),
+    "job_cancelled": ("vertebra.framework.queues.base", "job_cancelled"),
+    "load_task_modules": ("vertebra.framework.queues.task", "load_task_modules"),
+    "non_retryable": ("vertebra.framework.queues.base", "non_retryable"),
+    "parse_lanes": ("vertebra.server.lanes", "parse_lanes"),
+    "publish_task_event": ("vertebra.framework.queues.events", "publish_task_event"),
+    "publish_task_log": ("vertebra.framework.queues.events", "publish_task_log"),
+    "publish_task_progress": ("vertebra.framework.queues.events", "publish_task_progress"),
+    "queue_lifespan": ("vertebra.framework.queues._asgi", "queue_lifespan"),
+    "require_current_task_context": ("vertebra.framework.queues.events", "require_current_task_context"),
+    "reset_default_queue_service": ("vertebra.framework.queues.task", "reset_default_queue_service"),
+    "run_oneshot": ("vertebra.server.lanes", "run_oneshot"),
+    "set_default_queue_service": ("vertebra.framework.queues.task", "set_default_queue_service"),
+    "task_identity": ("vertebra.framework.queues._identity", "task_identity"),
+}
+
+__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)

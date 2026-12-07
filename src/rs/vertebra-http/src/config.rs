@@ -963,6 +963,7 @@ impl ServerConfig {
                 color: stderr_is_tty && !no_color,
             },
             "json" => AccessLogFormat::Json,
+            "text" => AccessLogFormat::Text,
             "common" => AccessLogFormat::Common,
             "combined" => AccessLogFormat::Combined,
             _ => AccessLogFormat::Custom(value.to_string()),
@@ -1851,6 +1852,11 @@ mod tests {
     #[test]
     fn apply_offload_json_parses_proxy_headers_allowed_hosts_and_request_logging() {
         let payload = r#"{
+            "compression": {
+                "backend": "zstd",
+                "minimum_size": 256,
+                "exclude_content_types": ["application/json", "text/csv"]
+            },
             "proxy_headers": {
                 "trusted_hosts": ["10.0.0.0/8", "127.0.0.1"],
                 "trusted_proxy_hops": 2,
@@ -1867,16 +1873,21 @@ mod tests {
                 "request_fields": ["method", "path", "query", "headers", "trace_id", "span_id"],
                 "response_fields": ["status", "duration_ms"],
                 "obfuscate_headers": ["Authorization", "X-Secret"],
-                "obfuscate_cookies": ["sid"],
                 "redacted_value": "[MASKED]",
                 "exclude_paths": ["/healthz"],
-                "format": "json"
+                "format": "text"
             }
         }"#;
 
         let mut cfg = ServerConfig::default();
         cfg.apply_offload_json(payload)
             .expect("valid offload payload");
+
+        let compression = cfg.compression.expect("compression populated");
+        assert_eq!(
+            compression.exclude_content_types,
+            vec!["application/json", "text/csv"]
+        );
 
         let proxy = cfg.proxy_headers.expect("proxy_headers populated");
         assert_eq!(proxy.trusted_hosts, vec!["10.0.0.0/8", "127.0.0.1"]);
@@ -1901,9 +1912,13 @@ mod tests {
 
         let logging = cfg.request_logging.expect("request_logging populated");
         assert!(logging.enabled);
+        assert_eq!(
+            logging.obfuscate_cookies,
+            vec!["session", "__host-session", "csrf_token"]
+        );
         assert_eq!(logging.redacted_value, "[MASKED]");
         assert_eq!(logging.exclude_paths, vec!["/healthz"]);
-        assert_eq!(logging.format.as_deref(), Some("json"));
+        assert_eq!(logging.format.as_deref(), Some("text"));
     }
 
     #[test]

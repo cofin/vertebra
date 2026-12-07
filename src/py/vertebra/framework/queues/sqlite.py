@@ -23,6 +23,7 @@ from vertebra.framework.queues._sql import (
     unpack_queue_settings,
 )
 from vertebra.framework.queues.base import (
+    TERMINAL_STATUSES,
     CronLease,
     DeadLetterEntry,
     QueueBackendSettings,
@@ -279,23 +280,32 @@ class SQLiteQueueBackend(_SqlQueueBackendBase):
         task = await store.get_task(task_id)
         if task is None:
             return None
+        status = str(task["status"])
         raw_result = task.get("result")
+        if raw_result is None and status not in TERMINAL_STATUSES:
+            return None
         completed_ms = task.get("completed_at_ms")
         return TaskResultRecord(
             task_id=str(task["task_id"]),
-            status=str(task["status"]),
+            status=status,
             result=_deserialize_result(raw_result) if isinstance(raw_result, bytes) else raw_result,
             error=str(task["error"]) if task.get("error") is not None else None,
             completed_at=(int(completed_ms) / 1000.0) if completed_ms is not None else 0.0,
         )
 
+    async def aget_result(self, task_id: str) -> TaskResultRecord | None:
+        """Retrieve a durable ``TaskResultRecord`` for task_id, or ``None`` if absent."""
+        return await self.get_result(task_id)
+
     async def store_result(self, record: TaskResultRecord) -> bool:
         """Persist the serialized result payload from ``record`` onto its task row."""
         store = await self._ensure_ready()
         result_bytes = _serialize_result(record.result)
-        if result_bytes is None:
-            return False
         return await store.store_result(record.task_id, result_bytes)
+
+    async def astore_result(self, record: TaskResultRecord) -> None:
+        """Persist the serialized result payload from ``record`` onto its task row."""
+        await self.store_result(record)
 
     async def list_tasks(
         self,
@@ -419,6 +429,26 @@ class SQLiteQueueBackend(_SqlQueueBackendBase):
         store = await self._ensure_ready()
         return await store.release_lease(lease_key, owner_id=owner_id)
 
+    def reserve_identity_sync(
+        self,
+        key: str,
+        task_id: str,
+        *,
+        task_name: str = "",
+        ttl_seconds: float | None = None,
+        expires_at_ms: int | None = None,
+    ) -> bool:
+        """Synchronously reserve an idempotency identity key, returning True if acquired."""
+        sync_store = self._ensure_ready_sync()
+        existing = sync_store.reserve_identity(
+            key,
+            job_id=task_id,
+            task_name=task_name,
+            ttl_seconds=ttl_seconds,
+            expires_at_ms=expires_at_ms,
+        )
+        return existing is None
+
     async def reserve_identity(
         self,
         key: str,
@@ -448,6 +478,27 @@ class SQLiteQueueBackend(_SqlQueueBackendBase):
         """Release an identity reservation, optionally fenced by expected_task_id."""
         store = await self._ensure_ready()
         return await store.reset_identity(key, expected_job_id=expected_task_id)
+
+    def append_event_sync(
+        self,
+        task_id: str,
+        event_type: str,
+        payload: bytes | str | Mapping[str, Any] = b"",
+        *,
+        event_id: str | None = None,
+        sequence: int | None = None,
+        created_at_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Synchronously persist a task lifecycle event in the backing SQLite store."""
+        sync_store = self._ensure_ready_sync()
+        return sync_store.append_event(
+            task_id,
+            event_type,
+            payload,
+            event_id=event_id,
+            sequence=sequence,
+            created_at_ms=created_at_ms,
+        )
 
     async def append_event(
         self,
@@ -583,10 +634,10 @@ def _resolve_sqlite_config(dsn: str | None) -> SQLiteConfig:
     return SQLiteConfig(path=trimmed)
 
 
-def _serialize_result(result: Any) -> bytes | None:
+def _serialize_result(result: Any) -> bytes:
     """Serialize a task return value to bytes for durable SQLite storage."""
     if result is None:
-        return None
+        return b"null"
     if isinstance(result, bytes):
         return result
     if isinstance(result, (bytearray, memoryview)):

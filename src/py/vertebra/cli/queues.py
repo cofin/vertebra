@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 import msgspec
@@ -15,6 +15,11 @@ from vertebra.cli.workers import execute_worker_cli
 from vertebra.server.lanes import WorkerRunner
 from vertebra.utils.module_loader import import_app
 from vertebra.utils.serializers import decode_json, format_json
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from vertebra.framework.queues.service import QueueService
 
 __all__ = (
     "queues",
@@ -50,8 +55,7 @@ def queues_status(
     as_json: bool,
 ) -> None:
     """Display queue counts across lifecycle states and dead-letter storage."""
-    service = _load_queue_service(click.get_current_context(), app_path)
-    stats = asyncio.run(service.get_statistics(queue=queue_name))
+    stats = _run_queue_action(app_path, lambda service: service.get_statistics(queue=queue_name))
     if as_json:
         click.echo(format_json(stats))
         return
@@ -84,9 +88,9 @@ def queues_list(
     as_json: bool,
 ) -> None:
     """List queued, running, and terminal tasks with optional filtering."""
-    service = _load_queue_service(click.get_current_context(), app_path)
-    page = asyncio.run(
-        service.list_tasks(
+    page = _run_queue_action(
+        app_path,
+        lambda service: service.list_tasks(
             status=status_filter,
             queue=queue_name,
             lane=lane_name,
@@ -94,7 +98,7 @@ def queues_list(
             key=key_filter,
             limit=limit,
             offset=offset,
-        )
+        ),
     )
     if as_json:
         click.echo(format_json(page))
@@ -120,15 +124,14 @@ def queues_inspect(
     as_json: bool,
 ) -> None:
     """Inspect a single task record, its result, and optional lifecycle events."""
-    service = _load_queue_service(click.get_current_context(), app_path)
 
-    async def _fetch() -> tuple[Any, Any, list[Any]]:
+    async def _fetch(service: QueueService) -> tuple[Any, Any, list[Any]]:
         rec = await service.get_task(task_id)
         res = await service.get_result(task_id)
         evts = await service.list_events(task_id) if include_events else []
         return rec, res, evts
 
-    record, result_rec, events = asyncio.run(_fetch())
+    record, result_rec, events = _run_queue_action(app_path, _fetch)
     if record is None and result_rec is None:
         msg = f"Task {task_id!r} not found"
         raise click.ClickException(msg)
@@ -176,8 +179,10 @@ def queues_cancel(
     as_json: bool,
 ) -> None:
     """Cancel a pending, scheduled, or optionally running task."""
-    service = _load_queue_service(click.get_current_context(), app_path)
-    cancelled = asyncio.run(service.cancel_task(task_id, include_running=include_running))
+    cancelled = _run_queue_action(
+        app_path,
+        lambda service: service.cancel_task(task_id, include_running=include_running),
+    )
     if as_json:
         click.echo(format_json({"task_id": task_id, "cancelled": cancelled}))
         return
@@ -197,8 +202,7 @@ def queues_retry(
     as_json: bool,
 ) -> None:
     """Retry a dead-lettered, failed, cancelled, or expired task."""
-    service = _load_queue_service(click.get_current_context(), app_path)
-    replayed = asyncio.run(service.retry_task(task_id))
+    replayed = _run_queue_action(app_path, lambda service: service.retry_task(task_id))
     if replayed is None:
         msg = f"Task {task_id!r} could not be retried"
         raise click.ClickException(msg)
@@ -218,8 +222,7 @@ def queues_dlq(
     as_json: bool,
 ) -> None:
     """List dead-letter queue entries."""
-    service = _load_queue_service(click.get_current_context(), app_path)
-    entries = asyncio.run(service.list_dlq(limit=limit))
+    entries = _run_queue_action(app_path, lambda service: service.list_dlq(limit=limit))
     if as_json:
         click.echo(format_json([_dlq_entry_dict(entry) for entry in entries]))
         return
@@ -243,8 +246,7 @@ def queues_replay_dlq(
     as_json: bool,
 ) -> None:
     """Replay a dead-letter queue entry back onto its active lane."""
-    service = _load_queue_service(click.get_current_context(), app_path)
-    replayed = asyncio.run(service.replay_dlq(dlq_id))
+    replayed = _run_queue_action(app_path, lambda service: service.replay_dlq(dlq_id))
     if replayed is None:
         msg = f"DLQ entry {dlq_id!r} not found"
         raise click.ClickException(msg)
@@ -272,8 +274,10 @@ def queues_purge(
     as_json: bool,
 ) -> None:
     """Purge terminal task records from queue storage."""
-    service = _load_queue_service(click.get_current_context(), app_path)
-    purged = asyncio.run(service.purge_terminal(older_than_seconds=older_than_seconds, limit=limit))
+    purged = _run_queue_action(
+        app_path,
+        lambda service: service.purge_terminal(older_than_seconds=older_than_seconds, limit=limit),
+    )
     if as_json:
         click.echo(format_json({"purged": purged}))
         return
@@ -339,13 +343,28 @@ def _resolve_app_spec(ctx: click.Context, explicit_app: str | None) -> str:
     return resolve_cli_app_path(candidate)
 
 
-def _load_queue_service(ctx: click.Context, explicit_app: str | None) -> Any:
+def _load_queue_service(ctx: click.Context, explicit_app: str | None) -> QueueService:
     cwd_str = str(Path.cwd().resolve())
     if cwd_str not in sys.path:
         sys.path.insert(0, cwd_str)
     app_spec = _resolve_app_spec(ctx, explicit_app)
     app = import_app(app_spec)
     return WorkerRunner.resolve_queue_service(app)
+
+
+def _run_queue_action[T](
+    app_path: str | None,
+    action: Callable[[QueueService], Awaitable[T]],
+) -> T:
+    service = _load_queue_service(click.get_current_context(), app_path)
+
+    async def _runner() -> T:
+        try:
+            return await action(service)
+        finally:
+            await service.close()
+
+    return asyncio.run(_runner())
 
 
 def _dlq_entry_dict(entry: Any) -> dict[str, Any]:

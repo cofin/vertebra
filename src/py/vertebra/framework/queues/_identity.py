@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import hashlib
-import json
+import math
+from collections.abc import Mapping
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final
 
+import msgspec
+
 from vertebra.framework.queues.base import TaskIdentityError, TaskIdentityTooLargeError
+from vertebra.utils.serializers import encode_json_sorted
 
 if TYPE_CHECKING:
     import inspect
-    from collections.abc import Mapping
 
 __all__ = (
     "DEFAULT_MAX_IDENTITY_BYTES",
@@ -19,6 +23,31 @@ __all__ = (
 )
 
 DEFAULT_MAX_IDENTITY_BYTES: Final[int] = 65_536
+
+
+def _validate_finite_floats(value: Any) -> None:
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            msg = f"Non-finite float value {value!r} is not valid JSON"
+            raise ValueError(msg)
+        return
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            msg = f"Non-finite Decimal value {value!r} is not valid JSON"
+            raise ValueError(msg)
+        return
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            _validate_finite_floats(key)
+            _validate_finite_floats(item)
+        return
+    if isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            _validate_finite_floats(item)
+        return
+    if isinstance(value, msgspec.Struct):
+        for field_name in value.__struct_fields__:
+            _validate_finite_floats(getattr(value, field_name))
 
 
 def task_identity(task_name: str) -> str:
@@ -49,13 +78,9 @@ def arguments_identity(
         "arguments": dict(bound.arguments),
     }
     try:
-        encoded = json.dumps(
-            canonical_payload,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")
-    except (TypeError, ValueError) as exc:
+        _validate_finite_floats(canonical_payload)
+        encoded = encode_json_sorted(canonical_payload)
+    except (TypeError, ValueError, msgspec.EncodeError) as exc:
         msg = f"Task {task_name!r} arguments cannot be serialized for unique_by='arguments' identity: {exc}"
         raise TaskIdentityError(msg) from exc
 

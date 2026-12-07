@@ -187,6 +187,16 @@ class RequestLoggingConfig(msgspec.Struct, frozen=True, kw_only=True):
             if not isinstance(raw, tuple):
                 msgspec.structs.force_setattr(self, field_name, tuple(raw))
 
+    @property
+    def can_offload_to_rust(self) -> bool:
+        """Return True when this logging policy can execute natively in Rust without Python fallback."""
+        if not self.enabled or self.sink is not None:
+            return False
+        body_fields = {"body", "request_body", "response_body"}
+        if any(field.strip().lower() in body_fields for field in self.request_fields):
+            return False
+        return not any(field.strip().lower() in body_fields for field in self.response_fields)
+
     def to_offload_spec(self) -> RequestLoggingOffloadSpec:
         """Convert this configuration into a framework-neutral Rust offload specification."""
         return RequestLoggingOffloadSpec(

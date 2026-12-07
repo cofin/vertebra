@@ -553,7 +553,7 @@ def build_builtin_middlewares(
     if (
         request_logging_config is not None
         and request_logging_config.enabled
-        and (not offload_active or request_logging_config.sink is not None)
+        and (not offload_active or not request_logging_config.can_offload_to_rust)
     ):
         middlewares.append(RequestLoggingMiddleware(request_logging_config))
     if allowed_hosts_config is not None and not offload_active:
@@ -873,20 +873,18 @@ def _walk_forwarded_ip_chain(
     if not entries:
         return None, 0
     idx = len(entries) - 1
+    current = _parse_ip(entries[idx])
+    if current is None:
+        return None, 0
     skipped = 0
-    last_valid: _IpAddress | None = None
-    while idx >= 0:
-        ip = _parse_ip(entries[idx])
-        if ip is None:
+    while idx > 0 and _ip_in_networks(current, trusted) and (max_skips is None or skipped < max_skips):
+        prev_ip = _parse_ip(entries[idx - 1])
+        if prev_ip is None:
             break
-        last_valid = ip
-        can_step = idx > 0 and _ip_in_networks(ip, trusted) and (max_skips is None or skipped < max_skips)
-        if can_step:
-            skipped += 1
-            idx -= 1
-        else:
-            break
-    return last_valid, skipped
+        current = prev_ip
+        skipped += 1
+        idx -= 1
+    return current, skipped
 
 
 def _is_valid_forwarded_host(host: str) -> bool:

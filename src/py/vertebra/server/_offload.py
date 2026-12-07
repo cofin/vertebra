@@ -41,6 +41,7 @@ class CompressionOffloadSpec(msgspec.Struct, frozen=True, gc=False):
     exclude_patterns: tuple[str, ...]
     exclude_opt_key: str | None
     excluded_paths: tuple[str, ...]
+    exclude_content_types: tuple[str, ...] = ()
 
 
 class CorsOffloadSpec(msgspec.Struct, frozen=True, gc=False):
@@ -128,6 +129,7 @@ class OffloadPlan(msgspec.Struct, frozen=True, gc=False):
                 "zstd_level": self.compression.zstd_level,
                 "exclude_patterns": list(self.compression.exclude_patterns),
                 "excluded_paths": list(self.compression.excluded_paths),
+                "exclude_content_types": list(self.compression.exclude_content_types),
             }
 
         cors_payload: dict[str, Any] | None = None

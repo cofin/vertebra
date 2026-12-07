@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -110,6 +111,101 @@ async def test_task_execution_context_helpers_and_events_streaming() -> None:
     listed = await service.list_events(env.task_id, event_type="artifact_ready")
     assert len(listed) == 1
     assert listed[0].payload == {"video_id": "vid-42"}
+    await service.close()
+
+
+@pytest.mark.anyio
+async def test_sqlite_list_events_stream_events_and_global_monotonic_sequences(tmp_path: Path) -> None:
+    """Verify SQLiteQueueBackend persists, lists, streams, and assigns globally monotonic event sequences."""
+    db_file = tmp_path / "events.db"
+    cfg = QueueConfig(backend=QueueBackendSettings(kind="sqlite", dsn=f"sqlite:///{db_file}"))
+    svc_a = QueueService(cfg)
+    svc_b = QueueService(cfg)
+
+    @task(lane="io", queue="media")
+    async def render_clip(clip_id: str, ctx: TaskExecutionContext) -> str:
+        await ctx.progress(1, 2, message=f"clip:{clip_id}")
+        await ctx.log("finished")
+        return f"rendered:{clip_id}"
+
+    svc_a.register(render_clip)
+    svc_b.register(render_clip)
+
+    env_a = await svc_a.enqueue("render_clip", "a")
+    streamed: list[QueueEvent] = []
+
+    async def _consume() -> None:
+        streamed.extend([evt async for evt in svc_a.stream_events(env_a.task_id, replay=True, stop_on_terminal=True)])
+
+    consumer = asyncio.create_task(_consume())
+    await asyncio.sleep(0.01)
+    assert await svc_a.run_next() == "rendered:a"
+    await asyncio.wait_for(consumer, timeout=2.0)
+
+    assert [evt.event_type for evt in streamed] == ["enqueued", "started", "progress", "log", "completed"]
+    seqs_a = [evt.sequence for evt in streamed]
+    assert seqs_a == sorted(seqs_a)
+    assert len(set(seqs_a)) == len(seqs_a)
+
+    listed_a = await svc_a.list_events(env_a.task_id)
+    assert [evt.event_type for evt in listed_a] == ["enqueued", "started", "progress", "log", "completed"]
+    assert [evt.sequence for evt in listed_a] == seqs_a
+    progress_evt = next(evt for evt in listed_a if evt.event_type == "progress")
+    assert progress_evt.payload["message"] == "clip:a"
+    assert progress_evt.payload["percent"] == 50.0
+
+    env_b = await svc_b.enqueue("render_clip", "b")
+    assert await svc_b.run_next() == "rendered:b"
+    listed_b = await svc_b.list_events(env_b.task_id)
+    seqs_b = [evt.sequence for evt in listed_b]
+    assert seqs_b == sorted(seqs_b)
+    assert min(seqs_b) > max(seqs_a)
+
+    replayed_b = [evt async for evt in svc_b.stream_events(env_b.task_id, replay=True, stop_on_terminal=True)]
+    assert [evt.sequence for evt in replayed_b] == seqs_b
+
+    await svc_a.close()
+    await svc_b.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "config",
+    [
+        QueueConfig(backend_url="memory://"),
+        QueueConfig(backend=QueueBackendSettings(kind="sqlite", dsn="sqlite:///:memory:")),
+    ],
+    ids=["memory", "sqlite"],
+)
+async def test_get_result_pending_vs_completed_none_across_backends(config: QueueConfig) -> None:
+    """Verify pending tasks return None from get_result while completed None-returning tasks return a record."""
+    service = QueueService(config)
+
+    @task(lane="io")
+    async def returns_none() -> None:
+        return None
+
+    service.register(returns_none)
+    env = await service.enqueue("returns_none")
+
+    assert await service.get_result(env.task_id) is None
+
+    assert await service.run_next() is None
+    result_rec = await service.get_result(env.task_id)
+    assert result_rec is not None
+    assert result_rec.status == "completed"
+    assert result_rec.result is None
+    assert result_rec.error is None
+
+    backend_obj: Any = service.backend
+    backend_res = await backend_obj.get_result(env.task_id)
+    assert backend_res is not None
+    assert backend_res.status == "completed"
+    assert backend_res.result is None
+    if hasattr(backend_obj, "store") and backend_obj.store is not None:
+        raw_bytes = await backend_obj.store.get_result(env.task_id)
+        assert raw_bytes == b"null"
+
     await service.close()
 
 

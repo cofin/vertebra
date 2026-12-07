@@ -9,7 +9,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Self, cast, overload
 
 import msgspec
-from sqlalchemy import inspect as sa_inspect
 
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.typing import MissingDependencyError
@@ -25,6 +24,7 @@ try:
     from advanced_alchemy.cache import NO_VALUE, CacheConfig, CacheManager, setup_cache_listeners
     from advanced_alchemy.filters import LimitOffsetFilter
     from advanced_alchemy.service import CursorPagination, OffsetPagination, ResultConverter, find_filter
+    from sqlalchemy import inspect as sa_inspect
 except ImportError as exc:
     raise MissingDependencyError(
         "advanced-alchemy",
@@ -52,26 +52,17 @@ __all__ = (
     "setup_cache_listeners",
 )
 
-_MODEL_KEY = "__aa_model__"
-_TABLE_KEY = "__aa_table__"
 
-
-def _normalize_ttl(expiration_time: int | None) -> float | None:
-    """Normalize upstream cache region expiration seconds into store TTL seconds."""
-    if expiration_time is None or expiration_time <= 0:
-        return None
-    return float(expiration_time)
-
-
-class _BaseCacheRegion[StoreT: SyncCacheStore | AsyncCacheStore]:
-    """Shared expiration configuration across sync and async cache regions."""
+class SyncCacheRegion:
+    """Synchronous cache region implementing Advanced Alchemy's ``SyncCacheRegionProtocol``."""
 
     __slots__ = ("_expiration_time", "_store")
 
     _expiration_time: int
-    _store: StoreT
+    _store: SyncCacheStore
 
-    def __init__(self, store: StoreT, *, expiration_time: int = 3600) -> None:
+    def __init__(self, store: SyncCacheStore, *, expiration_time: int = 3600) -> None:
+        """Initialize a synchronous cache region backed by ``store``."""
         self._store = store
         self._expiration_time = expiration_time
 
@@ -87,16 +78,6 @@ class _BaseCacheRegion[StoreT: SyncCacheStore | AsyncCacheStore]:
         if expiration_time is not None:
             self._expiration_time = expiration_time
         return self
-
-
-class SyncCacheRegion(_BaseCacheRegion[SyncCacheStore]):
-    """Synchronous cache region implementing Advanced Alchemy's ``SyncCacheRegionProtocol``."""
-
-    __slots__ = ()
-
-    def __init__(self, store: SyncCacheStore, *, expiration_time: int = 3600) -> None:
-        """Initialize a synchronous cache region backed by ``store``."""
-        super().__init__(store, expiration_time=expiration_time)
 
     def get(self, key: str, expiration_time: int | None = None) -> object:
         """Fetch and decode ``key``, returning upstream ``NO_VALUE`` on miss."""
@@ -134,14 +115,31 @@ class SyncCacheRegion(_BaseCacheRegion[SyncCacheStore]):
         self._store.clear()
 
 
-class AsyncCacheRegion(_BaseCacheRegion[AsyncCacheStore]):
+class AsyncCacheRegion:
     """Asynchronous cache region implementing Advanced Alchemy's ``AsyncCacheRegionProtocol``."""
 
-    __slots__ = ()
+    __slots__ = ("_expiration_time", "_store")
+
+    _expiration_time: int
+    _store: AsyncCacheStore
 
     def __init__(self, store: AsyncCacheStore, *, expiration_time: int = 3600) -> None:
         """Initialize an asynchronous cache region backed by ``store``."""
-        super().__init__(store, expiration_time=expiration_time)
+        self._store = store
+        self._expiration_time = expiration_time
+
+    def configure(
+        self,
+        backend: str = "",
+        expiration_time: int | None = None,
+        arguments: Mapping[str, object] | None = None,
+        **kwargs: object,
+    ) -> Self:
+        """Update region expiration configuration and return ``self``."""
+        _ = (backend, arguments, kwargs)
+        if expiration_time is not None:
+            self._expiration_time = expiration_time
+        return self
 
     async def get(self, key: str, expiration_time: int | None = None) -> object:
         """Asynchronously fetch and decode ``key``, returning upstream ``NO_VALUE`` on miss."""
@@ -177,38 +175,6 @@ class AsyncCacheRegion(_BaseCacheRegion[AsyncCacheStore]):
     async def invalidate(self) -> None:
         """Asynchronously clear every key under the store namespace."""
         await self._store.clear()
-
-
-def _encode_column_value(value: object) -> object:
-    """Convert non-primitive column values into msgspec-serializable markers."""
-    if isinstance(value, uuid.UUID):
-        return {"__vtb_uuid__": str(value)}
-    if isinstance(value, dt.datetime):
-        return {"__vtb_dt__": value.isoformat()}
-    if isinstance(value, dt.date):
-        return {"__vtb_date__": value.isoformat()}
-    if isinstance(value, dt.time):
-        return {"__vtb_time__": value.isoformat()}
-    if isinstance(value, decimal.Decimal):
-        return {"__vtb_dec__": str(value)}
-    return value
-
-
-def _decode_column_value(value: object) -> object:
-    """Restore special column markers back to Python domain types."""
-    if isinstance(value, dict) and len(value) == 1:
-        typed_dict = cast("dict[str, object]", value)
-        if "__vtb_uuid__" in typed_dict:
-            return uuid.UUID(str(typed_dict["__vtb_uuid__"]))
-        if "__vtb_dt__" in typed_dict:
-            return dt.datetime.fromisoformat(str(typed_dict["__vtb_dt__"]))
-        if "__vtb_date__" in typed_dict:
-            return dt.date.fromisoformat(str(typed_dict["__vtb_date__"]))
-        if "__vtb_time__" in typed_dict:
-            return dt.time.fromisoformat(str(typed_dict["__vtb_time__"]))
-        if "__vtb_dec__" in typed_dict:
-            return decimal.Decimal(str(typed_dict["__vtb_dec__"]))
-    return value
 
 
 def msgspec_model_serializer(
@@ -270,24 +236,6 @@ def msgspec_model_deserializer[T](
     if plan.kind in ("msgspec", "dataclass", "attrs"):
         return cast("T", plan.hydrate_one(parsed))
     return msgspec.convert(parsed, type=schema_type)
-
-
-def _build_pagination[T](
-    items: list[T],
-    filters: Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None,
-    total: int | None,
-) -> OffsetPagination[T]:
-    """Build an ``OffsetPagination`` using ``LimitOffsetFilter`` from ``filters`` and explicit ``total``."""
-    limit_offset = find_filter(LimitOffsetFilter, filters=filters or ())
-    limit = limit_offset.limit if limit_offset is not None else len(items)
-    offset = limit_offset.offset if limit_offset is not None else 0
-    resolved_total = len(items) if total is None else total
-    return OffsetPagination(
-        items=items,
-        limit=limit,
-        offset=offset,
-        total=resolved_total,
-    )
 
 
 class ZeroCopyServiceMixin:
@@ -605,6 +553,67 @@ def create_cache_config(
         serializer=msgspec_model_serializer,
         deserializer=msgspec_model_deserializer,
         region_factory=_region_factory,
+    )
+
+
+_MODEL_KEY = "__aa_model__"
+_TABLE_KEY = "__aa_table__"
+
+
+def _normalize_ttl(expiration_time: int | None) -> float | None:
+    """Normalize upstream cache region expiration seconds into store TTL seconds."""
+    if expiration_time is None or expiration_time <= 0:
+        return None
+    return float(expiration_time)
+
+
+def _encode_column_value(value: object) -> object:
+    """Convert non-primitive column values into msgspec-serializable markers."""
+    if isinstance(value, uuid.UUID):
+        return {"__vtb_uuid__": str(value)}
+    if isinstance(value, dt.datetime):
+        return {"__vtb_dt__": value.isoformat()}
+    if isinstance(value, dt.date):
+        return {"__vtb_date__": value.isoformat()}
+    if isinstance(value, dt.time):
+        return {"__vtb_time__": value.isoformat()}
+    if isinstance(value, decimal.Decimal):
+        return {"__vtb_dec__": str(value)}
+    return value
+
+
+def _decode_column_value(value: object) -> object:
+    """Restore special column markers back to Python domain types."""
+    if isinstance(value, dict) and len(value) == 1:
+        typed_dict = cast("dict[str, object]", value)
+        if "__vtb_uuid__" in typed_dict:
+            return uuid.UUID(str(typed_dict["__vtb_uuid__"]))
+        if "__vtb_dt__" in typed_dict:
+            return dt.datetime.fromisoformat(str(typed_dict["__vtb_dt__"]))
+        if "__vtb_date__" in typed_dict:
+            return dt.date.fromisoformat(str(typed_dict["__vtb_date__"]))
+        if "__vtb_time__" in typed_dict:
+            return dt.time.fromisoformat(str(typed_dict["__vtb_time__"]))
+        if "__vtb_dec__" in typed_dict:
+            return decimal.Decimal(str(typed_dict["__vtb_dec__"]))
+    return value
+
+
+def _build_pagination[T](
+    items: list[T],
+    filters: Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None,
+    total: int | None,
+) -> OffsetPagination[T]:
+    """Build an ``OffsetPagination`` using ``LimitOffsetFilter`` from ``filters`` and explicit ``total``."""
+    limit_offset = find_filter(LimitOffsetFilter, filters=filters or ())
+    limit = limit_offset.limit if limit_offset is not None else len(items)
+    offset = limit_offset.offset if limit_offset is not None else 0
+    resolved_total = len(items) if total is None else total
+    return OffsetPagination(
+        items=items,
+        limit=limit,
+        offset=offset,
+        total=resolved_total,
     )
 
 

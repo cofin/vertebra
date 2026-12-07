@@ -135,6 +135,35 @@ async def test_task_decorator_forms_direct_call_and_thread_offload() -> None:
 
 
 @pytest.mark.anyio
+async def test_worker_execution_offloads_default_sync_task_to_thread() -> None:
+    """Verify QueueService runs default sync @task in a worker thread unless sync_to_thread=False."""
+    service = QueueService(QueueConfig(backend_url="memory://"))
+
+    @task
+    def default_sync_job(value: int) -> tuple[int, int]:
+        return value * 2, threading.get_ident()
+
+    @task(sync_to_thread=False)
+    def inline_sync_job(value: int) -> tuple[int, int]:
+        return value * 3, threading.get_ident()
+
+    service.register(default_sync_job)
+    service.register(inline_sync_job)
+
+    loop_tid = threading.get_ident()
+    await service.enqueue("default_sync_job", 21)
+    doubled, worker_tid = await service.run_next()
+    assert doubled == 42
+    assert worker_tid != loop_tid
+
+    await service.enqueue("inline_sync_job", 7)
+    tripled, inline_tid = await service.run_next()
+    assert tripled == 21
+    assert inline_tid == loop_tid
+    await service.close()
+
+
+@pytest.mark.anyio
 async def test_task_enqueue_aenqueue_enqueue_sync_using_and_wait() -> None:
     """Verify Task.enqueue, aenqueue, enqueue_sync, immutable using() clones, and TaskResult.wait()."""
     service = QueueService(QueueConfig(backend_url="memory://"))
@@ -377,9 +406,19 @@ async def test_unique_by_arguments_excludes_di_and_respects_unique_until() -> No
     with pytest.raises(TaskIdentityError):
         arguments_identity("dedup_terminal", dedup_terminal.payload_signature, (math.nan,), {})
     with pytest.raises(TaskIdentityError):
+        arguments_identity("dedup_terminal", dedup_terminal.payload_signature, (math.inf,), {})
+    with pytest.raises(TaskIdentityError):
+        arguments_identity("dedup_terminal", dedup_terminal.payload_signature, (-math.inf,), {})
+    with pytest.raises(TaskIdentityError):
+        arguments_identity("dedup_terminal", dedup_terminal.payload_signature, ({"nested": [math.nan]},), {})
+    with pytest.raises(TaskIdentityError):
         arguments_identity("dedup_terminal", dedup_terminal.payload_signature, (object(),), {})
     with pytest.raises(TaskIdentityTooLargeError):
         arguments_identity("dedup_terminal", dedup_terminal.payload_signature, (1, "a" * 200), {}, max_bytes=32)
+
+    key_dict_a = arguments_identity("dedup_terminal", dedup_terminal.payload_signature, ({"z": 1, "a": 2},), {})
+    key_dict_b = arguments_identity("dedup_terminal", dedup_terminal.payload_signature, ({"a": 2, "z": 1},), {})
+    assert key_dict_a == key_dict_b
 
     e1 = await service.enqueue("dedup_terminal", 1)
     e2 = await service.enqueue("dedup_terminal", a=1, b="x")
@@ -490,3 +529,70 @@ async def test_sqlite_backend_registration_and_legacy_envelope_decode() -> None:
     assert decoded.queue is None
     assert decoded.expires_at is None
     assert TaskRetryPolicy().max_retries == 3
+
+
+@pytest.mark.anyio
+async def test_enqueue_sync_reserves_sqlite_identity_and_emits_enqueued_event(tmp_path: Path) -> None:
+    """Verify enqueue_sync invokes sync backend identity reservation and records the enqueued event."""
+    db_file = tmp_path / "sync_identity.db"
+    cfg = QueueConfig(backend=QueueBackendSettings(kind="sqlite", dsn=f"sqlite:///{db_file}"))
+    svc_a = QueueService(cfg)
+    svc_b = QueueService(cfg)
+
+    @task(lane="io", unique_by="arguments", unique_until="terminal")
+    async def sync_unique_job(item: str) -> str:
+        return f"done:{item}"
+
+    svc_a.register(sync_unique_job)
+    svc_b.register(sync_unique_job)
+
+    env_a = svc_a.enqueue_sync("sync_unique_job", "order-1")
+    events_a = await svc_a.list_events(env_a.task_id, event_type="enqueued")
+    assert len(events_a) == 1
+    assert events_a[0].task_name == "sync_unique_job"
+
+    env_b = svc_b.enqueue_sync("sync_unique_job", "order-1")
+    assert env_b.idempotency_key == env_a.idempotency_key
+    stats = await svc_a.get_statistics()
+    assert stats.total == 1
+
+    await svc_a.close()
+    await svc_b.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "config",
+    [
+        QueueConfig(backend_url="memory://"),
+        QueueConfig(backend=QueueBackendSettings(kind="sqlite", dsn="sqlite:///:memory:")),
+    ],
+    ids=["memory", "sqlite"],
+)
+async def test_run_next_retries_and_acks_with_fencing_across_backends(config: QueueConfig) -> None:
+    """Verify deduplicated run_next retries transient failures and settles cleanly on success."""
+    service = QueueService(config)
+    attempts = 0
+
+    @task(lane="io", retry_policy=TaskRetryPolicy(max_retries=2, initial_backoff_seconds=0.0))
+    async def flaky_job(value: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            msg = "transient"
+            raise RuntimeError(msg)
+        return f"ok:{value}:{attempts}"
+
+    service.register(flaky_job)
+    env = await service.enqueue("flaky_job", "item")
+    assert await service.run_next() == "ok:item:2"
+    assert attempts == 2
+
+    rec = await service.get_task(env.task_id)
+    assert rec is not None
+    assert rec.status == "completed"
+    events = await service.list_events(env.task_id)
+    event_types = [evt.event_type for evt in events]
+    assert "failed" in event_types
+    assert event_types[-1] == "completed"
+    await service.close()

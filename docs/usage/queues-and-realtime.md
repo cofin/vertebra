@@ -95,7 +95,7 @@ One `QueuePlugin` instance serves one application; create a plugin for each app.
 
 ### Callable `@task`, DI-in-Tasks & Execution Context
 
-`@task` returns a callable `Task[P, T]` object registered automatically with the task registry (use `discover_tasks("myapp.tasks")` to import task modules at startup). Calling the decorated function directly runs its underlying body synchronously or asynchronously for unit tests. Dispatch jobs through the bound or default `QueueService` using:
+`@task` returns a callable `Task[P, T]` object registered automatically with the task registry (use `discover_tasks("myapp.tasks")` to import task modules at startup). Direct calls to the decorated function are always awaited (`async def`), offloading synchronous task bodies to a worker thread unless `sync_to_thread=False`. Dispatch jobs through the bound or default `QueueService` using:
 
 - `await my_task.enqueue(...)` / `await my_task.aenqueue(...)` — async enqueue returning `TaskResult[T]`.
 - `my_task.enqueue_sync(...)` — sync enqueue for non-async callers.
@@ -104,7 +104,7 @@ One `QueuePlugin` instance serves one application; create a plugin for each app.
 
 Tasks participate directly in Vertebra's DI container: declare `TypeDependency[T]` or `NamedDependency[T]` parameters on any `@task` function. `QueueService` resolves request- and app-scoped providers per attempt (including in `run_next()`), excludes DI parameters from serialized payloads and `unique_by="arguments"` deduplication hashes, and raises `TypeError` if a caller attempts to pass a DI parameter at enqueue time.
 
-Inside a running task, inspect or update the active attempt with `get_current_task_context()` (`TaskExecutionContext`): call `ctx.beat()` to extend heartbeats, `ctx.progress(0.5, "halfway")` and `ctx.log("started")` to record structured events, and `ctx.raise_if_cancelled()` to honor cooperative cancellation (`JobCancelledError`). Raise `NonRetryableError` to route permanent failures straight to dead-letter storage without retrying.
+Inside a running task, inspect or update the active attempt with `get_current_task_context()` (`TaskExecutionContext`): call `ctx.beat()` to extend heartbeats, `await ctx.progress(current=1, total=2, message="halfway")` and `await ctx.log("started")` to record structured events, and `ctx.raise_if_cancelled()` to honor cooperative cancellation (`JobCancelledError`). Raise `NonRetryableError` to route permanent failures straight to dead-letter storage without retrying.
 
 ```python
 from vertebra import TypeDependency
@@ -129,7 +129,10 @@ async def send_receipt(
     if order_id <= 0:
         raise NonRetryableError("invalid order_id")
     if ctx is not None:
-        ctx.progress(0.5, f"sending:{order_id}")
+        await ctx.progress(
+            current=1, total=2, message=f"sending:{order_id}"
+        )
+        await ctx.log("started")
         ctx.raise_if_cancelled()
     return await mailer.send(order_id)
 ```
@@ -138,7 +141,7 @@ async def send_receipt(
 
 `QueueService` exposes runtime inspection, control, dead-letter recovery, and event streaming across backends (including `SQLiteQueueBackend`, which provides durable single-node WAL storage via `QueueBackendSettings(kind="sqlite", dsn="sqlite:///jobs.db")` or `SQLiteQueueBackend("jobs.db")`):
 
-- **Inspect & control**: `get_statistics()`, `list_tasks(status=..., queue=..., lane=..., task_name=..., key=...)`, `get_task(task_id)`, `cancel_task(task_id, include_running=True)`, `retry_task(task_id)`, and `purge_terminal(older_than=...)`.
+- **Inspect & control**: `get_statistics()`, `list_tasks(status=..., queue=..., lane=..., task_name=..., key=...)`, `get_task(task_id)`, `cancel_task(task_id, include_running=True)`, `retry_task(task_id)`, and `purge_terminal(older_than_seconds=86400)`.
 - **Dead-letter queue**: `list_dlq(limit=...)` and `replay_dlq(dlq_id)`.
 - **Events & SSE**: `list_events(task_id)` and `stream_events(task_id, replay=True, stop_on_terminal=True)` paired with `format_sse_event(event)` to stream task progress and logs over Server-Sent Events.
 - **After-response enqueue**: return `BackgroundResponse(content=..., background=send_receipt.defer(order_id=42))` from any HTTP route handler to enqueue tasks immediately after the HTTP response is submitted.
@@ -148,8 +151,9 @@ async def send_receipt(
 from vertebra import Vertebra, post
 from vertebra.framework.queues import (
     BackgroundResponse,
+    QueueBackendSettings,
+    QueueConfig,
     QueuePlugin,
-    SQLiteQueueBackend,
     task,
 )
 
@@ -172,7 +176,11 @@ app = Vertebra(
     route_handlers=[request_invoice],
     plugins=[
         QueuePlugin(
-            SQLiteQueueBackend("jobs.db"),
+            QueueConfig(
+                backend=QueueBackendSettings(
+                    kind="sqlite", dsn="sqlite:///jobs.db"
+                ),
+            ),
             tasks=[generate_invoice],
         ),
     ],

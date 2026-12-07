@@ -89,6 +89,14 @@ fn default_obfuscate_headers() -> Vec<String> {
     ]
 }
 
+fn default_obfuscate_cookies() -> Vec<String> {
+    vec![
+        "session".to_string(),
+        "__host-session".to_string(),
+        "csrf_token".to_string(),
+    ]
+}
+
 fn default_request_fields() -> Vec<String> {
     vec![
         "method".to_string(),
@@ -123,6 +131,7 @@ pub struct RequestLoggingOffloadConfig {
     pub response_fields: Vec<String>,
     #[serde(default = "default_obfuscate_headers")]
     pub obfuscate_headers: Vec<String>,
+    #[serde(default = "default_obfuscate_cookies")]
     pub obfuscate_cookies: Vec<String>,
     #[serde(default = "default_redacted_value")]
     pub redacted_value: String,
@@ -137,7 +146,7 @@ impl Default for RequestLoggingOffloadConfig {
             request_fields: default_request_fields(),
             response_fields: default_response_fields(),
             obfuscate_headers: default_obfuscate_headers(),
-            obfuscate_cookies: Vec::new(),
+            obfuscate_cookies: default_obfuscate_cookies(),
             redacted_value: default_redacted_value(),
             exclude_paths: Vec::new(),
             format: None,
@@ -435,6 +444,125 @@ impl CompiledRequestLogging {
         out
     }
 
+    /// Format a structured single-line `key=value` text log record with configured fields and redactions.
+    pub fn format_text(&self, ctx: &StructuredLogContext<'_>) -> String {
+        let mut out = String::with_capacity(256);
+        let mut first = true;
+        let push_key = |buf: &mut String, is_first: &mut bool, key: &str| {
+            if !*is_first {
+                buf.push(' ');
+            }
+            *is_first = false;
+            buf.push_str(key);
+            buf.push('=');
+        };
+
+        if (self.req_flags & REQ_METHOD) != 0 {
+            push_key(&mut out, &mut first, "method");
+            push_token_escaped(&mut out, ctx.method);
+        }
+        if (self.req_flags & REQ_PATH) != 0 {
+            push_key(&mut out, &mut first, "path");
+            push_token_escaped(&mut out, ctx.path);
+        }
+        if (self.req_flags & REQ_QUERY) != 0 {
+            push_key(&mut out, &mut first, "query");
+            push_token_escaped(&mut out, ctx.query.unwrap_or(""));
+        }
+        if (self.req_flags & REQ_CLIENT_IP) != 0 {
+            push_key(&mut out, &mut first, "client_ip");
+            push_token_escaped(&mut out, ctx.client_ip);
+        }
+        if (self.req_flags & REQ_SCHEME) != 0 {
+            push_key(&mut out, &mut first, "scheme");
+            push_token_escaped(&mut out, ctx.scheme);
+        }
+        if (self.req_flags & REQ_HOST) != 0 {
+            push_key(&mut out, &mut first, "host");
+            push_token_escaped(&mut out, ctx.host);
+        }
+        if (self.req_flags & REQ_PROTOCOL) != 0 {
+            push_key(&mut out, &mut first, "protocol");
+            push_token_escaped(&mut out, ctx.protocol);
+        }
+        if (self.req_flags & REQ_REFERER) != 0 {
+            push_key(&mut out, &mut first, "referer");
+            push_token_escaped(&mut out, ctx.referer);
+        }
+        if (self.req_flags & REQ_USER_AGENT) != 0 {
+            push_key(&mut out, &mut first, "user_agent");
+            push_token_escaped(&mut out, ctx.user_agent);
+        }
+        if (self.req_flags & REQ_REQUEST_ID) != 0
+            && let Some(req_id) = ctx.request_id
+        {
+            push_key(&mut out, &mut first, "request_id");
+            push_token_escaped(&mut out, req_id);
+        }
+        if (self.req_flags & REQ_TRACE_ID) != 0
+            && let Some(tc) = ctx.trace_context
+        {
+            push_key(&mut out, &mut first, "trace_id");
+            push_hex_bytes(&mut out, &tc.trace_id);
+        }
+        if (self.req_flags & REQ_SPAN_ID) != 0
+            && let Some(tc) = ctx.trace_context
+        {
+            push_key(&mut out, &mut first, "span_id");
+            push_hex_bytes(&mut out, &tc.span_id);
+        }
+        if (self.req_flags & REQ_HEADERS) != 0 {
+            push_key(&mut out, &mut first, "headers");
+            if let Some(hdrs) = ctx.request_headers {
+                self.push_headers_json(&mut out, hdrs);
+            } else {
+                out.push_str("{}");
+            }
+        }
+        if (self.req_flags & REQ_COOKIES) != 0 {
+            push_key(&mut out, &mut first, "cookies");
+            if let Some(hdrs) = ctx.request_headers {
+                self.push_request_cookies_json(&mut out, hdrs);
+            } else {
+                out.push_str("{}");
+            }
+        }
+        if (self.resp_flags & RESP_STATUS) != 0 {
+            push_key(&mut out, &mut first, "status");
+            let _ = write!(out, "{}", ctx.status);
+        }
+        if (self.resp_flags & RESP_BODY_SIZE) != 0 {
+            push_key(&mut out, &mut first, "body_size");
+            let _ = write!(out, "{}", ctx.response_bytes);
+        }
+        if (self.resp_flags & RESP_DURATION_MS) != 0 {
+            push_key(&mut out, &mut first, "duration_ms");
+            let _ = write!(out, "{:.3}", ctx.duration_micros as f64 / 1_000.0);
+        }
+        if (self.resp_flags & RESP_DURATION_US) != 0 {
+            push_key(&mut out, &mut first, "duration_us");
+            let _ = write!(out, "{}", ctx.duration_micros);
+        }
+        if (self.resp_flags & RESP_HEADERS) != 0 {
+            push_key(&mut out, &mut first, "response_headers");
+            if let Some(hdrs) = ctx.response_headers {
+                self.push_headers_json(&mut out, hdrs);
+            } else {
+                out.push_str("{}");
+            }
+        }
+        if (self.resp_flags & RESP_COOKIES) != 0 {
+            push_key(&mut out, &mut first, "response_cookies");
+            if let Some(hdrs) = ctx.response_headers {
+                self.push_response_cookies_json(&mut out, hdrs);
+            } else {
+                out.push_str("{}");
+            }
+        }
+
+        out
+    }
+
     fn push_headers_json(&self, out: &mut String, headers: &HeaderMap) {
         out.push('{');
         let mut first = true;
@@ -623,6 +751,8 @@ pub enum AccessLogFormat {
     Combined,
     /// Structured single-line JSON log record.
     Json,
+    /// Structured single-line `key=value` text log record.
+    Text,
     /// Custom format pattern using `%h`, `%m`, `%U`, `%H`, `%s`, `%b`, `%D`, `%R`, `%A`.
     Custom(String),
     /// Concise terminal line (`INFO  GET /items 200 1.4ms`) with optional ANSI styling.
@@ -635,6 +765,7 @@ pub enum AccessLogFormat {
 #[derive(Debug, Clone)]
 enum AccessLogMode {
     Json,
+    Text,
     Tty { color: bool },
     Tokens(Vec<LogToken>),
 }
@@ -713,6 +844,7 @@ impl AccessLogger {
     ) -> Self {
         let mode = match format {
             AccessLogFormat::Json => AccessLogMode::Json,
+            AccessLogFormat::Text => AccessLogMode::Text,
             AccessLogFormat::Tty { color } => AccessLogMode::Tty { color },
             AccessLogFormat::Common => {
                 AccessLogMode::Tokens(Self::compile_pattern("%h - - \"%m %U %H\" %s %b"))
@@ -753,10 +885,13 @@ impl AccessLogger {
 
     /// Format a [`StructuredLogContext`] using compiled structured logging or the fallback access format.
     pub fn format_structured(&self, ctx: &StructuredLogContext<'_>) -> String {
-        if let Some(ref compiled) = self.structured
-            && matches!(self.mode, AccessLogMode::Json)
-        {
-            return compiled.format_json(ctx);
+        if let Some(ref compiled) = self.structured {
+            if matches!(self.mode, AccessLogMode::Json) {
+                return compiled.format_json(ctx);
+            }
+            if matches!(self.mode, AccessLogMode::Text) {
+                return compiled.format_text(ctx);
+            }
         }
         let entry = AccessLogEntry {
             remote_addr: ctx.client_ip,
@@ -822,9 +957,32 @@ impl AccessLogger {
     pub fn format_entry(&self, entry: &AccessLogEntry<'_>) -> String {
         match &self.mode {
             AccessLogMode::Json => Self::format_json(entry),
+            AccessLogMode::Text => Self::format_text_entry(entry),
             AccessLogMode::Tty { color } => Self::format_tty(entry, *color),
             AccessLogMode::Tokens(tokens) => Self::format_tokens(tokens, entry),
         }
+    }
+
+    fn format_text_entry(entry: &AccessLogEntry<'_>) -> String {
+        let mut out = String::with_capacity(192);
+        out.push_str("remote_addr=");
+        push_token_escaped(&mut out, entry.remote_addr);
+        out.push_str(" method=");
+        push_token_escaped(&mut out, entry.method);
+        out.push_str(" path=");
+        push_token_escaped(&mut out, entry.path);
+        out.push_str(" protocol=");
+        push_token_escaped(&mut out, entry.protocol);
+        let _ = write!(
+            out,
+            " status={} bytes={} duration_us={}",
+            entry.status, entry.response_bytes, entry.duration_micros
+        );
+        out.push_str(" referer=");
+        push_token_escaped(&mut out, entry.referer);
+        out.push_str(" user_agent=");
+        push_token_escaped(&mut out, entry.user_agent);
+        out
     }
 
     fn format_json(entry: &AccessLogEntry<'_>) -> String {
@@ -1472,5 +1630,68 @@ mod tests {
             "sessionid=[REDACTED]; Path=/; HttpOnly"
         );
         assert_eq!(parsed["response_cookies"]["sessionid"], "[REDACTED]");
+    }
+
+    #[test]
+    fn request_logging_default_obfuscates_standard_cookies_and_supports_text_format() {
+        let defaults = RequestLoggingOffloadConfig::default();
+        assert_eq!(
+            defaults.obfuscate_cookies,
+            vec![
+                "session".to_string(),
+                "__host-session".to_string(),
+                "csrf_token".to_string(),
+            ]
+        );
+
+        let cfg = RequestLoggingOffloadConfig {
+            request_fields: vec![
+                "method".to_string(),
+                "path".to_string(),
+                "client_ip".to_string(),
+                "cookies".to_string(),
+            ],
+            response_fields: vec!["status".to_string(), "body_size".to_string()],
+            format: Some("text".to_string()),
+            ..RequestLoggingOffloadConfig::default()
+        };
+        let logger =
+            AccessLogger::with_request_logging_writer(AccessLogFormat::Text, cfg, io::sink());
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(
+            header::COOKIE,
+            http::HeaderValue::from_static(
+                "session=s1; __host-session=s2; csrf_token=c3; theme=dark",
+            ),
+        );
+        let ctx = StructuredLogContext {
+            method: "GET",
+            path: "/dashboard",
+            query: None,
+            protocol: "HTTP/1.1",
+            scheme: "https",
+            host: "app.example.com",
+            client_ip: "203.0.113.5",
+            referer: "-",
+            user_agent: "test",
+            request_id: None,
+            trace_context: None,
+            request_headers: Some(&req_headers),
+            status: 200,
+            response_bytes: 42,
+            duration_micros: 500,
+            response_headers: None,
+        };
+        let line = logger.format_structured(&ctx);
+        assert!(line.contains("method=GET"), "{line}");
+        assert!(line.contains("path=/dashboard"), "{line}");
+        assert!(line.contains("client_ip=203.0.113.5"), "{line}");
+        assert!(line.contains("status=200"), "{line}");
+        assert!(line.contains("body_size=42"), "{line}");
+        assert!(line.contains("\"session\":\"***\""), "{line}");
+        assert!(line.contains("\"__host-session\":\"***\""), "{line}");
+        assert!(line.contains("\"csrf_token\":\"***\""), "{line}");
+        assert!(line.contains("\"theme\":\"dark\""), "{line}");
+        assert!(!line.contains("s1") && !line.contains("s2") && !line.contains("c3"));
     }
 }

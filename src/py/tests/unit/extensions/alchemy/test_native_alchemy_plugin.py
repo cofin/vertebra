@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import sys
 import types
 from collections.abc import Sequence
@@ -56,6 +57,7 @@ from vertebra.extensions.alchemy import (
     create_service_dependencies,
     create_service_provider,
     create_sync_alchemy_config,
+    normalize_alchemy_url,
 )
 from vertebra.extensions.alchemy.cli import db_group
 from vertebra.framework._app import Vertebra
@@ -203,6 +205,12 @@ def test_alchemy_config_url_normalization_routing_and_broker_guard() -> None:
 
     sync_cfg = AlchemySyncConfig(connection_string="sqlite:///:memory:")
     assert sync_cfg.connection_string == "sqlite+vtb:///:memory:"
+    assert normalize_alchemy_url("sqlite+vtb:///:memory:", is_async=False) == "sqlite+vtb:///:memory:"
+    assert normalize_alchemy_url("sqlite+vtb_async:///:memory:", is_async=True) == "sqlite+vtb_async:///:memory:"
+
+    already_normalized_routing = RoutingConfig(engines={"default": ["sqlite+vtb:///:memory:"]})
+    routed_unchanged = AlchemySyncConfig(routing_config=already_normalized_routing)
+    assert routed_unchanged.routing_config is already_normalized_routing
 
     routing = RoutingConfig(
         engines={
@@ -540,9 +548,9 @@ async def test_rfc9457_repository_error_mapping_and_debug_sanitization() -> None
         expected = [
             ("/err/not-found", 404, "Author 99 not found"),
             ("/err/cursor", 400, "Expired cursor token"),
-            ("/err/dup", 409, "Duplicate author name"),
-            ("/err/fk", 422, "Referenced author does not exist"),
-            ("/err/integrity", 409, "Check constraint violated"),
+            ("/err/dup", 409, "Resource already exists"),
+            ("/err/fk", 422, "Referenced resource constraint failed"),
+            ("/err/integrity", 409, "Integrity constraint failed"),
             ("/err/multiple", 500, "Internal Server Error"),
             ("/err/base", 500, "Internal Server Error"),
         ]
@@ -555,17 +563,42 @@ async def test_rfc9457_repository_error_mapping_and_debug_sanitization() -> None
             assert body["detail"] == expected_detail
             assert body["type"] == "about:blank"
 
-    cfg_debug = _make_async_sqlite_config()
+    cfg_debug = _make_async_sqlite_config(foreign_key_error_status_code=422)
     app_debug = Vertebra(plugins=[AlchemyPlugin(config=cfg_debug)], debug=True)
+
+    @app_debug.get("/err/dup")
+    async def err_dup_debug() -> dict[str, str]:
+        raise DuplicateKeyError("Duplicate author name (UNIQUE constraint failed: native_authors.name)")
+
+    @app_debug.get("/err/fk")
+    async def err_fk_debug() -> dict[str, str]:
+        raise ForeignKeyError("Referenced author does not exist (FOREIGN KEY constraint failed)")
+
+    @app_debug.get("/err/integrity")
+    async def err_integrity_debug() -> dict[str, str]:
+        raise IntegrityError("Check constraint violated (CHECK constraint failed)")
+
+    @app_debug.get("/err/multiple")
+    async def err_multiple_debug() -> dict[str, str]:
+        raise MultipleResultsFoundError("Sensitive SQL leak: SELECT * FROM secrets")
 
     @app_debug.get("/err/base")
     async def err_base_debug() -> dict[str, str]:
         raise RepositoryError("Detailed debug repository failure")
 
     async with AsyncTestClient(app_debug, raise_server_exceptions=False) as client:
-        resp = await client.get("/err/base")
-        assert resp.status_code == 500
-        assert resp.json()["detail"] == "Detailed debug repository failure"
+        debug_expected = [
+            ("/err/dup", 409, "Duplicate author name (UNIQUE constraint failed: native_authors.name)"),
+            ("/err/fk", 422, "Referenced author does not exist (FOREIGN KEY constraint failed)"),
+            ("/err/integrity", 409, "Check constraint violated (CHECK constraint failed)"),
+            ("/err/multiple", 500, "Sensitive SQL leak: SELECT * FROM secrets"),
+            ("/err/base", 500, "Detailed debug repository failure"),
+        ]
+        for path, status, expected_detail in debug_expected:
+            resp = await client.get(path)
+            assert resp.status_code == status
+            assert PROBLEM_DETAILS_MEDIA_TYPE in resp.headers.get("content-type", "")
+            assert resp.json()["detail"] == expected_detail
 
 
 @pytest.mark.anyio
@@ -895,6 +928,8 @@ async def test_commit_modes_direct_submit_user_exc_handler_and_filter_variants()
         plugins=[plugin],
         exception_handlers={RepositoryError: custom_repo_handler},
     )
+    direct_hooks = [getattr(hook, "on_direct_submit", None) for hook in app._before_send]
+    assert any(inspect.iscoroutinefunction(fn) for fn in direct_hooks)
 
     @app.post(
         "/redirect-create",

@@ -502,22 +502,22 @@ fn walk_forwarded_ip_chain(
         return (None, 0);
     }
     let mut idx = entries.len() - 1;
+    let Some(mut current) = parse_forwarded_ip(entries[idx]) else {
+        return (None, 0);
+    };
     let mut skipped = 0usize;
-    let mut last_valid: Option<IpAddr> = None;
 
-    while let Some(ip) = parse_forwarded_ip(entries[idx]) {
-        last_valid = Some(ip);
-        let can_step =
-            idx > 0 && trusted.is_trusted_ip(ip) && max_skips.is_none_or(|limit| skipped < limit);
-        if can_step {
-            skipped += 1;
-            idx -= 1;
-        } else {
+    while idx > 0 && trusted.is_trusted_ip(current) && max_skips.is_none_or(|limit| skipped < limit)
+    {
+        let Some(prev_ip) = parse_forwarded_ip(entries[idx - 1]) else {
             break;
-        }
+        };
+        current = prev_ip;
+        skipped += 1;
+        idx -= 1;
     }
 
-    (last_valid, skipped)
+    (Some(current), skipped)
 }
 
 fn is_valid_forwarded_host(host: &str) -> bool {
@@ -1394,5 +1394,36 @@ mod tests {
         assert!(!headers.contains_key("x-forwarded-for"));
         assert!(!headers.contains_key("x-forwarded-proto"));
         assert!(!headers.contains_key("x-forwarded-host"));
+    }
+
+    #[test]
+    fn compiled_proxy_headers_does_not_increment_skipped_on_unparseable_xff_entry() {
+        let cfg = ProxyHeadersOffloadConfig {
+            trusted_hosts: vec!["10.0.0.0/8".to_string()],
+            trusted_proxy_hops: None,
+            strip_untrusted: true,
+        };
+        let compiled = CompiledProxyHeaders::from_config(&cfg, &TrustedProxyConfig::default());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("garbage, 10.0.0.1"),
+        );
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
+        headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("spoof.example.com, edge.example.com"),
+        );
+        headers.insert(http::header::HOST, HeaderValue::from_static("origin.local"));
+
+        let trusted_peer: SocketAddr = "10.0.0.9:43210".parse().unwrap();
+        let outcome = compiled.apply(&mut headers, trusted_peer, true);
+        assert_eq!(
+            outcome.effective_peer,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 0)
+        );
+        assert!(!outcome.effective_secure);
+        assert_eq!(headers[http::header::HOST], "edge.example.com");
     }
 }

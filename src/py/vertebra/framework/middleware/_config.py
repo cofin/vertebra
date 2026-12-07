@@ -24,7 +24,7 @@ __all__ = (
 type CompressionBackend = Literal["gzip", "brotli", "zstd"]
 
 
-class CORSConfig(msgspec.Struct, frozen=True, kw_only=True):
+class CORSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Cross-Origin Resource Sharing policy offloaded to Rust or enforced in Python fallback."""
 
     allow_origins: tuple[str, ...] = ("*",)
@@ -61,7 +61,7 @@ class CORSConfig(msgspec.Struct, frozen=True, kw_only=True):
         )
 
 
-class CompressionConfig(msgspec.Struct, frozen=True, kw_only=True):
+class CompressionConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """HTTP response compression policy offloaded to Rust or enforced in Python fallback."""
 
     backend: CompressionBackend = "gzip"
@@ -119,10 +119,11 @@ class CompressionConfig(msgspec.Struct, frozen=True, kw_only=True):
             exclude_patterns=tuple(exclude_patterns),
             exclude_opt_key=None,
             excluded_paths=tuple(excluded_paths),
+            exclude_content_types=self.exclude_content_types,
         )
 
 
-class ProxyHeadersConfig(msgspec.Struct, frozen=True, kw_only=True):
+class ProxyHeadersConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Reverse-proxy forwarding trust and header-stripping policy."""
 
     trusted_hosts: tuple[str, ...] = ()
@@ -147,7 +148,7 @@ class ProxyHeadersConfig(msgspec.Struct, frozen=True, kw_only=True):
         )
 
 
-class AllowedHostsConfig(msgspec.Struct, frozen=True, kw_only=True):
+class AllowedHostsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Incoming HTTP Host header validation and www-redirect policy."""
 
     allowed_hosts: tuple[str, ...] = ("*",)

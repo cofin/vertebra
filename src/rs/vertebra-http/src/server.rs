@@ -327,6 +327,7 @@ impl ServerState {
         {
             let fmt = match rl.format.as_deref().map(str::trim) {
                 Some(raw) if raw.eq_ignore_ascii_case("json") => AccessLogFormat::Json,
+                Some(raw) if raw.eq_ignore_ascii_case("text") => AccessLogFormat::Text,
                 Some(raw) if raw.eq_ignore_ascii_case("common") => AccessLogFormat::Common,
                 Some(raw) if raw.eq_ignore_ascii_case("combined") => AccessLogFormat::Combined,
                 Some(raw)

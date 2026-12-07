@@ -59,18 +59,23 @@ def repository_error_to_problem_details(
             status_code=400,
         )
     if isinstance(exc, DuplicateKeyError):
+        detail = raw_detail or "Resource already exists" if debug else "Resource already exists"
         return ProblemDetailsException(
-            detail=raw_detail or "Duplicate key conflict",
+            detail=detail,
             status_code=409,
         )
     if isinstance(exc, ForeignKeyError):
+        detail = (
+            raw_detail or "Referenced resource constraint failed" if debug else "Referenced resource constraint failed"
+        )
         return ProblemDetailsException(
-            detail=raw_detail or "Foreign key constraint violation",
+            detail=detail,
             status_code=foreign_key_error_status_code,
         )
     if isinstance(exc, IntegrityError):
+        detail = raw_detail or "Integrity constraint failed" if debug else "Integrity constraint failed"
         return ProblemDetailsException(
-            detail=raw_detail or "Integrity constraint violation",
+            detail=detail,
             status_code=409,
         )
     if isinstance(exc, MultipleResultsFoundError):

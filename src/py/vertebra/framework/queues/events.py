@@ -6,8 +6,11 @@ import asyncio
 import collections
 import contextlib
 import contextvars
+import inspect
+import logging
 import time
 import uuid
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
@@ -16,7 +19,7 @@ from vertebra.framework.queues.base import JobCancelledError, TaskLane
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+    from collections.abc import AsyncIterator, Callable, Iterator
 
 __all__ = (
     "QueueEvent",
@@ -31,6 +34,8 @@ __all__ = (
     "publish_task_progress",
     "require_current_task_context",
 )
+
+logger = logging.getLogger(__name__)
 
 _TERMINAL_EVENT_TYPES: Final[frozenset[str]] = frozenset(
     {"completed", "failed", "dead_lettered", "cancelled", "expired"}
@@ -299,18 +304,94 @@ class QueueEventLog:
                 "attempt": attempt,
                 "data": payload_dict,
             }
-            with contextlib.suppress(Exception):
+            try:
                 persisted = await append_fn(
                     task_id,
                     event_type,
                     persisted_payload,
                     event_id=event_id,
-                    sequence=seq,
+                    sequence=None,
                     created_at_ms=int(now * 1000),
                 )
                 if isinstance(persisted, Mapping) and persisted.get("sequence") is not None:
                     seq = int(persisted["sequence"])
                     self._sequence = max(self._sequence, seq)
+            except Exception:
+                logger.exception(
+                    "Failed to persist queue event %r for task %r",
+                    event_type,
+                    task_id,
+                )
+
+        event = QueueEvent(
+            event_id=event_id,
+            task_id=task_id,
+            event_type=event_type,
+            sequence=seq,
+            task_name=task_name,
+            queue=queue,
+            lane=lane,
+            worker_id=worker_id,
+            attempt=attempt,
+            payload=payload_dict,
+            created_at=now,
+        )
+        self._events.append(event)
+        self._fanout(event)
+        return event
+
+    def emit_sync(
+        self,
+        task_id: str,
+        event_type: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        task_name: str = "",
+        queue: str | None = None,
+        lane: str | None = None,
+        worker_id: str | None = None,
+        attempt: int = 1,
+    ) -> QueueEvent:
+        """Synchronously append an event to the ring, persist to sync-capable backends, and fan out."""
+        self._sequence += 1
+        seq = self._sequence
+        event_id = uuid.uuid4().hex
+        now = time.time()
+        payload_dict = dict(payload or {})
+
+        append_sync_fn: Callable[..., Any] | None = getattr(self._backend, "append_event_sync", None)
+        if not callable(append_sync_fn):
+            sync_store = getattr(self._backend, "sync_store", None)
+            candidate = getattr(sync_store, "append_event", None) if sync_store is not None else None
+            if callable(candidate) and not inspect.iscoroutinefunction(candidate):
+                append_sync_fn = candidate
+        if callable(append_sync_fn):
+            persisted_payload = {
+                "task_name": task_name,
+                "queue": queue,
+                "lane": lane,
+                "worker_id": worker_id,
+                "attempt": attempt,
+                "data": payload_dict,
+            }
+            try:
+                persisted = append_sync_fn(
+                    task_id,
+                    event_type,
+                    persisted_payload,
+                    event_id=event_id,
+                    sequence=None,
+                    created_at_ms=int(now * 1000),
+                )
+                if isinstance(persisted, Mapping) and persisted.get("sequence") is not None:
+                    seq = int(persisted["sequence"])
+                    self._sequence = max(self._sequence, seq)
+            except Exception:
+                logger.exception(
+                    "Failed to synchronously persist queue event %r for task %r",
+                    event_type,
+                    task_id,
+                )
 
         event = QueueEvent(
             event_id=event_id,

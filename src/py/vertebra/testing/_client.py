@@ -419,7 +419,8 @@ class _BaseTestClient:
                 effective_ctx=effective_ctx,
             )
             if bg_tasks:
-                self._pending_background[id(request)] = bg_tasks
+                existing = self._pending_background.get(req_id)
+                self._pending_background[req_id] = (*existing, *bg_tasks) if existing else bg_tasks
             return inner_response
 
         if not inspect.isgenerator(raw) and effective_ctx.before_send and _runs_before_send(raw):
@@ -545,7 +546,7 @@ class _BaseTestClient:
                 self._coerce_buffered_response,
                 type_encoders=self._exception_context.type_encoders,
             )
-            req_key = id(request)
+            req_key = request.request_id
             try:
                 try:
                     mw_response = await self._app_middleware_pipeline(request)

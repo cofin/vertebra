@@ -60,11 +60,14 @@ from vertebra.server._guards import (
 from vertebra.server._responses import (
     _DEFAULT_EXCEPTION_CONTEXT,
     _RAW_BUFFER_TYPES,
+    _apply_background_overrides,
     _build_route_exception_context,
     _extract_unary_tuple_response,
+    _is_background_response,
     _to_str_header_pairs,
     get_worker_executor,
 )
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes_with_encoders
 
 __all__ = (
@@ -959,13 +962,37 @@ def _is_server_exception(exc: Exception) -> bool:
     return not isinstance(collapsed, (HTTPException, msgspec.ValidationError))
 
 
+_ROUTE_MW_BG_TASKS: contextvars.ContextVar[list[Any] | None] = contextvars.ContextVar(
+    "_vertebra_route_mw_bg_tasks",
+    default=None,
+)
+
+
 def _coerce_middleware_response(
     raw: Any,
     request_id: int,
     *,
     status_code: int = 200,
     type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
+    background_tasks: list[Any] | None = None,
 ) -> Response:
+    if _is_background_response(raw):
+        if background_tasks is not None:
+            background_tasks.extend(raw.iter_tasks())
+        effective_status = raw.status_code if raw.status_code is not None else status_code
+        inner = _coerce_middleware_response(
+            raw.content,
+            request_id,
+            status_code=effective_status,
+            type_encoders=type_encoders,
+            background_tasks=background_tasks,
+        )
+        return _apply_background_overrides(
+            inner,
+            status_code=raw.status_code,
+            headers=raw.headers,
+            request_id=request_id,
+        )
     if isinstance(raw, Response):
         if raw.request_id == 0:
             raw.request_id = request_id
@@ -1011,9 +1038,14 @@ def _wrap_route_middleware_spec(
     status_code = spec.status_code
     effective_ctx = spec.exception_context if spec.exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
     type_encoders = effective_ctx.type_encoders
-    coercer = functools.partial(_coerce_middleware_response, type_encoders=type_encoders)
 
     async def _route_endpoint(request: Request) -> Response:
+        collected = _ROUTE_MW_BG_TASKS.get()
+        coercer = functools.partial(
+            _coerce_middleware_response,
+            type_encoders=type_encoders,
+            background_tasks=collected,
+        )
         try:
             if base_is_async:
                 raw = await base_invoker(request)
@@ -1044,12 +1076,34 @@ def _wrap_route_middleware_spec(
             request.request_id,
             status_code=status_code,
             type_encoders=type_encoders,
+            background_tasks=collected,
         )
 
     compiled_chain = compile_middleware_chain(middlewares, _route_endpoint)
+
+    async def _invoke_route_middleware(request: Request) -> Any:
+        collected: list[Any] = []
+        token = _ROUTE_MW_BG_TASKS.set(collected)
+        try:
+            response: Any = await compiled_chain(request)
+            if _is_background_response(response):
+                response = _coerce_middleware_response(
+                    response,
+                    request.request_id,
+                    status_code=status_code,
+                    type_encoders=type_encoders,
+                    background_tasks=collected,
+                )
+        finally:
+            _ROUTE_MW_BG_TASKS.reset(token)
+        if collected:
+            bg_cls = ensure_module("vertebra.framework.queues.background").BackgroundResponse
+            return bg_cls(content=response, background=tuple(collected))
+        return response
+
     return msgspec.structs.replace(
         spec,
         is_async=True,
         sync_to_thread=False,
-        invoker=compiled_chain,
+        invoker=_invoke_route_middleware,
     )

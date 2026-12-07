@@ -281,10 +281,18 @@ class QueueService:
         di_registry: DIRegistry | None = None,
         app_di_context: DIContext | None = None,
         outcome: EnvelopeOutcome | None = None,
+        _attempt_override: int | None = None,
+        _nack_on_retry: bool = True,
     ) -> Any:
         """Execute callable bound to envelope while recording settlement outcome metadata."""
         tdef = self._tasks[envelope.task_name]
-        task_ctx = self._create_execution_context(envelope)
+        effective_attempt = _attempt_override if _attempt_override is not None else envelope.attempt
+        exec_envelope = (
+            msgspec.structs.replace(envelope, attempt=effective_attempt)
+            if effective_attempt != envelope.attempt
+            else envelope
+        )
+        task_ctx = self._create_execution_context(exec_envelope)
         self._running_contexts[envelope.task_id] = task_ctx
         current_async_task = asyncio.current_task()
         if current_async_task is not None:
@@ -293,18 +301,18 @@ class QueueService:
         await self._event_log.emit(
             envelope.task_id,
             "started",
-            {"attempt": envelope.attempt},
+            {"attempt": effective_attempt},
             task_name=envelope.task_name,
             queue=envelope.queue,
             lane=envelope.lane,
             worker_id=task_ctx.worker_id,
-            attempt=envelope.attempt,
+            attempt=effective_attempt,
         )
 
         try:
             result = await self._invoke_task_body(
                 tdef,
-                envelope,
+                exec_envelope,
                 task_ctx,
                 di_registry=di_registry,
                 app_di_context=app_di_context,
@@ -333,7 +341,7 @@ class QueueService:
                     queue=envelope.queue,
                     lane=envelope.lane,
                     worker_id=task_ctx.worker_id,
-                    attempt=envelope.attempt,
+                    attempt=effective_attempt,
                 )
             if outcome is not None:
                 outcome.status = "fenced" if ack_res is False else "acked"
@@ -370,7 +378,7 @@ class QueueService:
                 queue=envelope.queue,
                 lane=envelope.lane,
                 worker_id=task_ctx.worker_id,
-                attempt=envelope.attempt,
+                attempt=effective_attempt,
             )
             if outcome is not None:
                 outcome.status = "failed"
@@ -400,22 +408,24 @@ class QueueService:
                             queue=envelope.queue,
                             lane=envelope.lane,
                             worker_id=task_ctx.worker_id,
-                            attempt=envelope.attempt,
+                            attempt=effective_attempt,
                         )
                     )
             if outcome is not None:
                 outcome.status = "cancelled"
             raise
         except Exception as exc:
-            delay = tdef.retry_policy.compute_delay(envelope.attempt)
-            send_dlq = envelope.attempt >= envelope.max_retries
-            dlq_entry = await self._backend.nack(
-                envelope,
-                error=exc,
-                delay_seconds=delay,
-                send_to_dlq=send_dlq,
-            )
-            if send_dlq or dlq_entry is not None:
+            delay = tdef.retry_policy.compute_delay(effective_attempt)
+            send_dlq = effective_attempt >= max(1, envelope.max_retries)
+            retry_dlq_entry: DeadLetterEntry | None = None
+            if send_dlq or _nack_on_retry:
+                retry_dlq_entry = await self._backend.nack(
+                    envelope,
+                    error=exc,
+                    delay_seconds=delay,
+                    send_to_dlq=send_dlq,
+                )
+            if send_dlq or retry_dlq_entry is not None:
                 await self._persist_result(
                     TaskResultRecord(
                         task_id=envelope.task_id,
@@ -433,7 +443,7 @@ class QueueService:
                     queue=envelope.queue,
                     lane=envelope.lane,
                     worker_id=task_ctx.worker_id,
-                    attempt=envelope.attempt,
+                    attempt=effective_attempt,
                 )
             else:
                 await self._event_log.emit(
@@ -444,11 +454,11 @@ class QueueService:
                     queue=envelope.queue,
                     lane=envelope.lane,
                     worker_id=task_ctx.worker_id,
-                    attempt=envelope.attempt,
+                    attempt=effective_attempt,
                 )
             if outcome is not None:
                 outcome.status = "failed"
-                outcome.dead_lettered = dlq_entry is not None
+                outcome.dead_lettered = retry_dlq_entry is not None
             raise
         else:
             return result
@@ -489,139 +499,25 @@ class QueueService:
         attempt = envelope.attempt
         max_attempts = max(1, envelope.max_retries)
         while True:
-            attempt_env = (
-                msgspec.structs.replace(envelope, attempt=attempt) if attempt != envelope.attempt else envelope
-            )
-            task_ctx = self._create_execution_context(attempt_env)
-            self._running_contexts[envelope.task_id] = task_ctx
-            current_async_task = asyncio.current_task()
-            if current_async_task is not None:
-                self._running_tasks[envelope.task_id] = current_async_task
-            await self._event_log.emit(
-                envelope.task_id,
-                "started",
-                {"attempt": attempt},
-                task_name=envelope.task_name,
-                queue=envelope.queue,
-                lane=envelope.lane,
-                worker_id=task_ctx.worker_id,
-                attempt=attempt,
-            )
+            outcome = self.new_envelope_outcome()
             try:
-                result = await self._invoke_task_body(
-                    tdef,
-                    attempt_env,
-                    task_ctx,
+                return await self.process_envelope_with_outcome(
+                    envelope,
                     di_registry=di_registry,
                     app_di_context=app_di_context,
+                    outcome=outcome,
+                    _attempt_override=attempt,
+                    _nack_on_retry=False,
                 )
-                if result is TASK_RELEASED:
-                    return TASK_RELEASED
-                await self._backend.ack(envelope)
-                await self._persist_result(
-                    TaskResultRecord(
-                        task_id=envelope.task_id,
-                        status="completed",
-                        result=result,
-                        error=None,
-                        completed_at=time.time(),
-                    )
-                )
-                await self._release_terminal_identity(envelope.task_id)
-                await self._event_log.emit(
-                    envelope.task_id,
-                    "completed",
-                    {"status": "completed"},
-                    task_name=envelope.task_name,
-                    queue=envelope.queue,
-                    lane=envelope.lane,
-                    worker_id=task_ctx.worker_id,
-                    attempt=attempt,
-                )
-            except TaskReleasedError:
-                return TASK_RELEASED
-            except JobCancelledError as exc:
-                await self._settle_job_cancelled(envelope, task_ctx, exc)
+            except (JobCancelledError, NonRetryableError, asyncio.CancelledError):
                 raise
-            except NonRetryableError as exc:
-                await self._backend.nack(envelope, error=exc, delay_seconds=None, send_to_dlq=True)
-                await self._persist_result(
-                    TaskResultRecord(
-                        task_id=envelope.task_id,
-                        status="dead_letter",
-                        error=f"{type(exc).__name__}: {exc}",
-                        completed_at=time.time(),
-                    )
-                )
-                await self._release_terminal_identity(envelope.task_id)
-                await self._event_log.emit(
-                    envelope.task_id,
-                    "dead_lettered",
-                    {"error_type": type(exc).__name__, "error": str(exc), "non_retryable": True},
-                    task_name=envelope.task_name,
-                    queue=envelope.queue,
-                    lane=envelope.lane,
-                    worker_id=task_ctx.worker_id,
-                    attempt=attempt,
-                )
-                raise
-            except asyncio.CancelledError:
-                if task_ctx.is_cancelled:
-                    await self._settle_job_cancelled(
-                        envelope,
-                        task_ctx,
-                        JobCancelledError(task_ctx.cancel_reason or "Task cancelled", task_id=envelope.task_id),
-                    )
-                else:
-                    release_fn = getattr(self._backend, "release", None)
-                    if callable(release_fn):
-                        with contextlib.suppress(Exception, asyncio.CancelledError):
-                            rel_res = release_fn(envelope)
-                            if inspect.isawaitable(rel_res):
-                                await asyncio.shield(rel_res)
-                raise
-            except Exception as exc:
-                if attempt >= max_attempts:
-                    await self._backend.nack(envelope, error=exc, send_to_dlq=True)
-                    await self._persist_result(
-                        TaskResultRecord(
-                            task_id=envelope.task_id,
-                            status="dead_letter",
-                            error=f"{type(exc).__name__}: {exc}",
-                            completed_at=time.time(),
-                        )
-                    )
-                    await self._release_terminal_identity(envelope.task_id)
-                    await self._event_log.emit(
-                        envelope.task_id,
-                        "dead_lettered",
-                        {"error_type": type(exc).__name__, "error": str(exc)},
-                        task_name=envelope.task_name,
-                        queue=envelope.queue,
-                        lane=envelope.lane,
-                        worker_id=task_ctx.worker_id,
-                        attempt=attempt,
-                    )
+            except Exception:
+                if outcome.dead_lettered or attempt >= max_attempts:
                     raise
                 delay = tdef.retry_policy.compute_delay(attempt)
-                await self._event_log.emit(
-                    envelope.task_id,
-                    "failed",
-                    {"error_type": type(exc).__name__, "error": str(exc), "retry_delay_seconds": delay},
-                    task_name=envelope.task_name,
-                    queue=envelope.queue,
-                    lane=envelope.lane,
-                    worker_id=task_ctx.worker_id,
-                    attempt=attempt,
-                )
                 if delay > 0:
                     await asyncio.sleep(delay)
                 attempt += 1
-            else:
-                return result
-            finally:
-                self._running_contexts.pop(envelope.task_id, None)
-                self._running_tasks.pop(envelope.task_id, None)
 
     async def get_task(self, task_id: str) -> TaskRecord | None:
         """Retrieve a ``TaskRecord`` snapshot for ``task_id`` from the backend or local result cache."""
@@ -889,7 +785,8 @@ class QueueService:
             msg = f"Task {task_name!r} is not registered"
             raise KeyError(msg)
         tdef = self._tasks[task_name]
-        di_params = extract_task_dependency_parameter_names(tdef.fn)
+        di_plugins = self._di_registry.di_plugins if self._di_registry is not None else ()
+        di_params = extract_task_dependency_parameter_names(tdef.fn, di_plugins=di_plugins)
         forbidden = sorted(k for k in kwargs if k in di_params)
         if forbidden:
             msg = (
@@ -966,7 +863,7 @@ class QueueService:
     ) -> TaskEnvelope:
         envelope, unique_by, unique_until = self._prepare_envelope(task_name, args, kwargs, options=options)
         if envelope.idempotency_key is not None:
-            existing = self._check_local_identity_sync(envelope, unique_by=unique_by, unique_until=unique_until)
+            existing = self._reserve_identity_sync(envelope, unique_by=unique_by, unique_until=unique_until)
             if existing is not None:
                 return existing
 
@@ -974,6 +871,15 @@ class QueueService:
         if callable(sync_fn):
             enqueued = cast("TaskEnvelope", sync_fn(envelope))
             self._record_identity_sync(enqueued, unique_by=unique_by, unique_until=unique_until)
+            self._event_log.emit_sync(
+                enqueued.task_id,
+                "enqueued",
+                {"lane": enqueued.lane, "queue": enqueued.queue, "priority": enqueued.priority},
+                task_name=enqueued.task_name,
+                queue=enqueued.queue,
+                lane=enqueued.lane,
+                attempt=enqueued.attempt,
+            )
             return enqueued
         store = getattr(self._backend, "sync_store", None) or getattr(self._backend, "store", None)
         if store is not None and hasattr(store, "enqueue") and callable(store.enqueue):
@@ -999,6 +905,15 @@ class QueueService:
             )
             store.enqueue(entry)
             self._record_identity_sync(envelope, unique_by=unique_by, unique_until=unique_until)
+            self._event_log.emit_sync(
+                envelope.task_id,
+                "enqueued",
+                {"lane": envelope.lane, "queue": envelope.queue, "priority": envelope.priority},
+                task_name=envelope.task_name,
+                queue=envelope.queue,
+                lane=envelope.lane,
+                attempt=envelope.attempt,
+            )
             return envelope
         msg = f"Queue backend {type(self._backend).__name__} does not support synchronous enqueue"
         raise UnsupportedBackendError(msg)
@@ -1044,6 +959,42 @@ class QueueService:
             return self._forever_identities[key]
         if (unique_by is not None or unique_until == "forever") and key in self._active_identities:
             return self._active_identities[key]
+        return None
+
+    def _reserve_identity_sync(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        unique_by: UniqueBy | None,
+        unique_until: UniqueUntil,
+    ) -> TaskEnvelope | None:
+        existing = self._check_local_identity_sync(envelope, unique_by=unique_by, unique_until=unique_until)
+        if existing is not None:
+            return existing
+        key = envelope.idempotency_key
+        if key is None or (unique_by is None and unique_until != "forever"):
+            return None
+        reserve_sync_fn: Callable[..., Any] | None = getattr(self._backend, "reserve_identity_sync", None)
+        if callable(reserve_sync_fn):
+            acquired = bool(reserve_sync_fn(key, envelope.task_id, ttl_seconds=None))
+            if not acquired:
+                return self._forever_identities.get(key) or self._active_identities.get(key) or envelope
+            return None
+        reserve_fn: Callable[..., Any] | None = getattr(self._backend, "reserve_identity", None)
+        if callable(reserve_fn) and not inspect.iscoroutinefunction(reserve_fn):
+            acquired = bool(reserve_fn(key, envelope.task_id, ttl_seconds=None))
+            if not acquired:
+                return self._forever_identities.get(key) or self._active_identities.get(key) or envelope
+            return None
+        store = getattr(self._backend, "sync_store", None) or getattr(self._backend, "store", None)
+        store_reserve: Callable[..., Any] | None = (
+            getattr(store, "reserve_identity", None) if store is not None else None
+        )
+        if callable(store_reserve) and not inspect.iscoroutinefunction(store_reserve):
+            existing_res = store_reserve(key, job_id=envelope.task_id, ttl_seconds=None)
+            acquired = existing_res is None or existing_res is True
+            if not acquired:
+                return self._forever_identities.get(key) or self._active_identities.get(key) or envelope
         return None
 
     async def _reserve_identity_async(
@@ -1092,13 +1043,26 @@ class QueueService:
         self._active_identities.pop(key, None)
         reset_fn: Callable[..., Any] | None = getattr(self._backend, "reset_identity", None)
         if callable(reset_fn):
-            with contextlib.suppress(Exception):
+            try:
                 await reset_fn(key, expected_task_id=task_id)
+            except Exception:
+                _logger.exception(
+                    "Failed to reset terminal identity %r for task %r",
+                    key,
+                    task_id,
+                )
+            else:
                 return
         release_fn: Callable[..., Any] | None = getattr(self._backend, "release_identity", None)
         if callable(release_fn):
-            with contextlib.suppress(Exception):
+            try:
                 await release_fn(key, owner_id=task_id)
+            except Exception:
+                _logger.exception(
+                    "Failed to release terminal identity %r for task %r",
+                    key,
+                    task_id,
+                )
 
     def _create_execution_context(self, envelope: TaskEnvelope) -> TaskExecutionContext:
         worker_id = str(getattr(self._backend, "claim_id", None) or self._config.consumer_name)
@@ -1209,7 +1173,7 @@ class QueueService:
     ) -> Any:
         if inspect.iscoroutinefunction(tdef.fn):
             return await tdef.fn(*args, **kwargs)
-        if tdef.sync_to_thread is True:
+        if tdef.sync_to_thread is not False:
             result = await asyncio.to_thread(tdef.fn, *args, **kwargs)
         else:
             result = tdef.fn(*args, **kwargs)
@@ -1226,11 +1190,21 @@ class QueueService:
         cancel_fn: Callable[..., Any] | None = getattr(self._backend, "cancel_task", None)
         backend_settled = False
         if callable(cancel_fn):
-            with contextlib.suppress(Exception):
+            try:
                 backend_settled = bool(await cancel_fn(envelope.task_id, include_running=True))
+            except Exception:
+                _logger.exception(
+                    "Failed to cancel task %r in queue backend",
+                    envelope.task_id,
+                )
         if not backend_settled:
-            with contextlib.suppress(Exception):
+            try:
                 await self._backend.ack(envelope)
+            except Exception:
+                _logger.exception(
+                    "Failed to acknowledge cancelled task %r in queue backend",
+                    envelope.task_id,
+                )
         await self._persist_result(
             TaskResultRecord(
                 task_id=envelope.task_id,
@@ -1255,15 +1229,26 @@ class QueueService:
         self._results_cache[record.task_id] = record
         astore_fn: Callable[..., Any] | None = getattr(self._backend, "astore_result", None)
         if callable(astore_fn):
-            with contextlib.suppress(Exception):
+            try:
                 await astore_fn(record)
+            except Exception:
+                _logger.exception(
+                    "Failed to persist result for task %r via astore_result",
+                    record.task_id,
+                )
+            else:
                 return
         store_fn: Callable[..., Any] | None = getattr(self._backend, "store_result", None)
         if callable(store_fn):
-            with contextlib.suppress(Exception):
+            try:
                 res = store_fn(record)
                 if inspect.isawaitable(res):
                     await res
+            except Exception:
+                _logger.exception(
+                    "Failed to persist result for task %r via store_result",
+                    record.task_id,
+                )
 
     def _get_task_registry(self, registry: DIRegistry) -> DIRegistry:
         """Return a cached frozen registry containing request-scope TaskEnvelope, context, and task_id seeds."""

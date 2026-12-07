@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import anyio
 import pytest
-from sqlalchemy import MetaData, create_engine
+from sqlalchemy import MetaData, create_engine, select
 from sqlalchemy.dialects import registry as sa_dialect_registry
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -100,14 +102,111 @@ class _CustomExpirableStore(_CustomInMemoryStore):
         return len(expired)
 
 
-class _StubSQLSpecConfig:
-    """Minimal config stub exposing dialect metadata for SQL generation checks."""
+class _RecordingSQLSpecDriver:
+    """Fake async SQLSpec driver recording executed SQL statements and parameters."""
 
-    def __init__(self, *, dialect: str | None = None, spanner_dialect: str | None = None) -> None:
+    def __init__(self, *, select_row: dict[str, Any] | None = None) -> None:
+        self.executed: list[tuple[str, tuple[Any, ...]]] = []
+        self.selected: list[tuple[str, tuple[Any, ...]]] = []
+        self.commits = 0
+        self._select_row = select_row
+
+    async def execute(self, sql: str, *params: Any) -> Any:
+        self.executed.append((sql, params))
+        return None
+
+    async def select_one_or_none(self, sql: str, *params: Any) -> Any:
+        self.selected.append((sql, params))
+        return self._select_row
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+
+class _RecordingSQLSpecConfig:
+    """Fake async SQLSpec config exposing dialect metadata and yielding a recording driver."""
+
+    def __init__(
+        self,
+        *,
+        dialect: str | None = None,
+        spanner_dialect: str | None = None,
+        select_row: dict[str, Any] | None = None,
+    ) -> None:
         self.is_async = True
         self.dialect = dialect
         if spanner_dialect is not None:
             self.spanner_dialect = spanner_dialect
+        self.driver = _RecordingSQLSpecDriver(select_row=select_row)
+        self.session_kwargs: list[dict[str, Any]] = []
+
+    @asynccontextmanager
+    async def provide_session(
+        self,
+        *,
+        transaction: bool = True,
+        read_only: bool = False,
+    ) -> AsyncIterator[_RecordingSQLSpecDriver]:
+        self.session_kwargs.append({"transaction": transaction, "read_only": read_only})
+        yield self.driver
+
+
+class _RacingSyncExecutor:
+    """Session wrapper simulating a concurrent insert between UPDATE and INSERT in fallback upserts."""
+
+    def __init__(self, session: Any, table: Any, key: str, raced_value: bytes) -> None:
+        self._session = session
+        self._table = table
+        self._key = key
+        self._raced_value = raced_value
+        self._injected = False
+        self.nested_calls = 0
+        self.integrity_errors = 0
+
+    def begin_nested(self) -> Any:
+        self.nested_calls += 1
+        return self._session.begin_nested()
+
+    def execute(self, stmt: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            result = self._session.execute(stmt, *args, **kwargs)
+        except IntegrityError:
+            self.integrity_errors += 1
+            raise
+        if not self._injected:
+            self._injected = True
+            self._session.execute(self._table.insert().values(key=self._key, value=self._raced_value, expires_at=None))
+        return result
+
+
+class _RacingAsyncExecutor:
+    """AsyncSession wrapper simulating a concurrent insert between UPDATE and INSERT in fallback upserts."""
+
+    def __init__(self, session: Any, table: Any, key: str, raced_value: bytes) -> None:
+        self._session = session
+        self._table = table
+        self._key = key
+        self._raced_value = raced_value
+        self._injected = False
+        self.nested_calls = 0
+        self.integrity_errors = 0
+
+    def begin_nested(self) -> Any:
+        self.nested_calls += 1
+        return self._session.begin_nested()
+
+    async def execute(self, stmt: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            result = await self._session.execute(stmt, *args, **kwargs)
+        except IntegrityError:
+            self.integrity_errors += 1
+            raise
+        if not self._injected:
+            self._injected = True
+            await self._session.execute(
+                self._table.insert().values(key=self._key, value=self._raced_value, expires_at=None)
+            )
+        return result
 
 
 async def _exercise_expirable_store(store: ExpirableStoreProtocol) -> None:
@@ -140,14 +239,14 @@ async def _exercise_expirable_store(store: ExpirableStoreProtocol) -> None:
     assert extended >= 75
 
     await store.set("short-lived", b"gone-soon", expires_in=timedelta(milliseconds=40))
-    await store.set("already-expired", b"stale", expires_in=0)
+    await store.set("also-short-lived", b"stale", expires_in=timedelta(milliseconds=25))
     await anyio.sleep(0.08)
 
     assert await store.get("short-lived") is None
     assert await store.exists("short-lived") is False
     assert await store.expires_in("short-lived") is None
-    assert await store.get("already-expired") is None
-    assert await store.exists("already-expired") is False
+    assert await store.get("also-short-lived") is None
+    assert await store.exists("also-short-lived") is False
 
     removed = await store.delete_expired()
     assert removed == 2
@@ -280,72 +379,189 @@ async def test_sqlspec_store_sqlite_end_to_end(config_factory: Callable[[], Any]
         assert await store.get("after-recreate") == b"ok"
 
 
-def test_sqlspec_store_dialect_ddl_and_queries() -> None:
-    """Verify dialect-specific DDL and upsert/delete SQL generation across all supported engines."""
-    pg_store = SQLSpecStore(_StubSQLSpecConfig(dialect="postgres"), table_name="app.kv_store")
-    assert pg_store.dialect == "postgres"
-    pg_ddl = pg_store.ddl()
-    assert "BYTEA NOT NULL" in pg_ddl[0]
-    assert "TIMESTAMPTZ" in pg_ddl[0]
-    assert "WHERE expires_at IS NOT NULL" in pg_ddl[1]
-    pg_set_sql, pg_set_params = pg_store._set_query("k", b"v", None)
-    assert "$1, $2, $3" in pg_set_sql
-    assert "ON CONFLICT (key) DO UPDATE" in pg_set_sql
-    assert pg_set_params == ("k", b"v", None)
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    (
+        "config_kwargs",
+        "table_name",
+        "expected_dialect",
+        "ddl_fragments",
+        "drop_fragments",
+        "set_fragments",
+        "expected_set_params",
+        "get_fragment",
+        "expected_delete_all",
+    ),
+    [
+        pytest.param(
+            {"dialect": "postgres"},
+            "app.kv_store",
+            "postgres",
+            ("BYTEA NOT NULL", "TIMESTAMPTZ", "WHERE expires_at IS NOT NULL"),
+            ("DROP INDEX IF EXISTS app.idx_app_kv_store_expires_at", "DROP TABLE IF EXISTS app.kv_store"),
+            ("$1, $2, $3", "ON CONFLICT (key) DO UPDATE"),
+            ("k", b"v", None),
+            "WHERE key = $1",
+            "DELETE FROM app.kv_store",
+            id="postgres",
+        ),
+        pytest.param(
+            {"dialect": "oracle"},
+            "kv_store",
+            "oracle",
+            ("EXECUTE IMMEDIATE", "VARCHAR2(255)", "BLOB NOT NULL"),
+            ("DROP INDEX idx_kv_store_expires_at", "DROP TABLE kv_store"),
+            ("MERGE INTO kv_store target", ":key"),
+            ({"key": "k", "value": b"v", "expires_at": None},),
+            "WHERE key = :key",
+            "DELETE FROM kv_store",
+            id="oracle",
+        ),
+        pytest.param(
+            {"spanner_dialect": "googlesql"},
+            "kv_store",
+            "spanner",
+            ("STRING(255)", "BYTES(MAX)", "ROW DELETION POLICY", "CREATE NULL_FILTERED INDEX"),
+            ("DROP INDEX IF EXISTS idx_kv_store_expires_at", "DROP TABLE IF EXISTS kv_store"),
+            ("MERGE INTO kv_store AS target", "@key"),
+            ({"key": "k", "value": b"v", "expires_at": None},),
+            "WHERE key = @key",
+            "DELETE FROM kv_store WHERE TRUE",
+            id="spanner",
+        ),
+        pytest.param(
+            {"spanner_dialect": "spangres"},
+            "kv_store",
+            "spangres",
+            ("TTL INTERVAL '0 days' ON expires_at", "WHERE expires_at IS NOT NULL"),
+            ("DROP INDEX IF EXISTS idx_kv_store_expires_at", "DROP TABLE IF EXISTS kv_store"),
+            ("ON CONFLICT (key) DO UPDATE", "@key"),
+            ({"key": "k", "value": b"v", "expires_at": None},),
+            "WHERE key = @key",
+            "DELETE FROM kv_store WHERE TRUE",
+            id="spangres",
+        ),
+        pytest.param(
+            {"dialect": "mariadb"},
+            "kv_store",
+            "mysql",
+            ("`key` VARCHAR(255) PRIMARY KEY", "LONGBLOB NOT NULL", "DATETIME(6)"),
+            ("DROP TABLE IF EXISTS kv_store",),
+            ("ON DUPLICATE KEY UPDATE", "`key`"),
+            ("k", b"v", None),
+            "WHERE `key` = ?",
+            "DELETE FROM kv_store",
+            id="mysql",
+        ),
+        pytest.param(
+            {"dialect": "duckdb"},
+            "kv_store",
+            "standard",
+            ("CREATE TABLE IF NOT EXISTS kv_store", "CREATE INDEX IF NOT EXISTS idx_kv_store_expires_at"),
+            ("DROP INDEX IF EXISTS idx_kv_store_expires_at", "DROP TABLE IF EXISTS kv_store"),
+            ("ON CONFLICT", '"key"'),
+            ("k", b"v", None),
+            'WHERE "key" = ?',
+            "DELETE FROM kv_store",
+            id="standard",
+        ),
+    ],
+)
+async def test_sqlspec_store_dialect_ddl_and_queries(
+    config_kwargs: dict[str, Any],
+    table_name: str,
+    expected_dialect: str,
+    ddl_fragments: tuple[str, ...],
+    drop_fragments: tuple[str, ...],
+    set_fragments: tuple[str, ...],
+    expected_set_params: tuple[Any, ...],
+    get_fragment: str,
+    expected_delete_all: str,
+) -> None:
+    """Verify dialect-specific DDL, drop DDL, and executed SQL across supported engines via public APIs."""
+    cfg = _RecordingSQLSpecConfig(**config_kwargs, select_row={"value": b"v", "expires_at": None})
+    store = SQLSpecStore(cfg, table_name=table_name)
+    assert store.dialect == expected_dialect
 
-    oracle_store = SQLSpecStore(_StubSQLSpecConfig(dialect="oracle"), table_name="kv_store")
-    assert oracle_store.dialect == "oracle"
-    oracle_ddl = oracle_store.ddl()
-    assert "EXECUTE IMMEDIATE" in oracle_ddl[0]
-    assert "VARCHAR2(255)" in oracle_ddl[0]
-    assert "BLOB NOT NULL" in oracle_ddl[0]
-    oracle_set_sql, oracle_set_params = oracle_store._set_query("k", b"v", None)
-    assert "MERGE INTO kv_store target" in oracle_set_sql
-    assert ":key" in oracle_set_sql
-    assert oracle_set_params == ({"key": "k", "value": b"v", "expires_at": None},)
+    ddl_sql = "\n".join(store.ddl())
+    for fragment in ddl_fragments:
+        assert fragment in ddl_sql
 
-    spanner_store = SQLSpecStore(_StubSQLSpecConfig(spanner_dialect="googlesql"), table_name="kv_store")
-    assert spanner_store.dialect == "spanner"
-    spanner_ddl = spanner_store.ddl()
-    assert "STRING(255)" in spanner_ddl[0]
-    assert "BYTES(MAX)" in spanner_ddl[0]
-    assert "ROW DELETION POLICY" in spanner_ddl[0]
-    assert "CREATE NULL_FILTERED INDEX" in spanner_ddl[1]
-    spanner_set_sql, _ = spanner_store._set_query("k", b"v", None)
-    assert "MERGE INTO kv_store AS target" in spanner_set_sql
-    assert "@key" in spanner_set_sql
-    assert spanner_store._delete_all_query()[0] == "DELETE FROM kv_store WHERE TRUE"
+    drop_sql = "\n".join(store.drop_ddl())
+    for fragment in drop_fragments:
+        assert fragment in drop_sql
 
-    spangres_store = SQLSpecStore(_StubSQLSpecConfig(spanner_dialect="spangres"), table_name="kv_store")
-    assert spangres_store.dialect == "spangres"
-    spangres_ddl = spangres_store.ddl()
-    assert "TTL INTERVAL '0 days' ON expires_at" in spangres_ddl[0]
-    spangres_set_sql, _ = spangres_store._set_query("k", b"v", None)
-    assert "ON CONFLICT (key) DO UPDATE" in spangres_set_sql
-    assert "@key" in spangres_set_sql
-    assert spangres_store._delete_all_query()[0] == "DELETE FROM kv_store WHERE TRUE"
+    await store.set("k", b"v")
+    set_sql, set_params = cfg.driver.executed[-1]
+    for fragment in set_fragments:
+        assert fragment in set_sql
+    assert set_params == expected_set_params
 
-    mysql_store = SQLSpecStore(_StubSQLSpecConfig(dialect="mariadb"), table_name="kv_store")
-    assert mysql_store.dialect == "mysql"
-    mysql_ddl = mysql_store.ddl()
-    assert "`key` VARCHAR(255) PRIMARY KEY" in mysql_ddl[0]
-    assert "LONGBLOB NOT NULL" in mysql_ddl[0]
-    assert "DATETIME(6)" in mysql_ddl[0]
-    mysql_set_sql, _ = mysql_store._set_query("k", b"v", None)
-    assert "ON DUPLICATE KEY UPDATE" in mysql_set_sql
+    assert await store.get("k") == b"v"
+    get_sql, _get_params = cfg.driver.selected[-1]
+    assert get_fragment in get_sql
 
-    std_store = SQLSpecStore(_StubSQLSpecConfig(dialect="duckdb"), table_name="kv_store")
-    assert std_store.dialect == "standard"
-    assert "CREATE TABLE IF NOT EXISTS kv_store" in std_store.ddl()[0]
-    assert "ON CONFLICT" in std_store._set_query("k", b"v", None)[0]
+    await store.delete_all()
+    delete_all_sql, delete_all_params = cfg.driver.executed[-1]
+    assert delete_all_sql == expected_delete_all
+    assert delete_all_params == ()
 
 
-def test_sqlspec_store_rejects_unsafe_table_names() -> None:
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("kv; DROP TABLE users", id="sql-injection"),
+        pytest.param("bad name", id="whitespace"),
+        pytest.param("123starts_with_digit", id="leading-digit"),
+    ],
+)
+def test_sqlspec_store_rejects_unsafe_table_names(bad_name: str) -> None:
     """SQLSpecStore rejects invalid or SQL-injection table names at construction time."""
-    cfg = _StubSQLSpecConfig(dialect="sqlite")
-    for bad_name in ("", "kv; DROP TABLE users", "bad name", "123starts_with_digit"):
-        with pytest.raises(ValueError, match="table_name"):
-            SQLSpecStore(cfg, table_name=bad_name)
+    cfg = _RecordingSQLSpecConfig(dialect="sqlite")
+    with pytest.raises(ValueError, match="table_name"):
+        SQLSpecStore(cfg, table_name=bad_name)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "bad_duration",
+    [
+        pytest.param(0, id="zero-int"),
+        pytest.param(-5, id="negative-int"),
+        pytest.param(0.0, id="zero-float"),
+        pytest.param(-0.5, id="negative-float"),
+        pytest.param(timedelta(0), id="zero-timedelta"),
+        pytest.param(timedelta(seconds=-1), id="negative-timedelta"),
+    ],
+)
+async def test_sql_stores_reject_non_positive_ttl_and_renew_for(bad_duration: int | float | timedelta) -> None:
+    """SQLSpecStore and SQLAlchemyStore reject non-positive expires_in and renew_for durations."""
+    sqlspec_cfg = AiosqliteConfig(connection_config={"database": ":memory:"})
+    async with SQLSpecStore(sqlspec_cfg, table_name="ttl_validation") as sqlspec_store:
+        await sqlspec_store.create_table()
+        await sqlspec_store.set("existing", b"ok", expires_in=30)
+
+        with pytest.raises(ValueError, match="expires_in"):
+            await sqlspec_store.set("k", b"v", expires_in=bad_duration)
+        with pytest.raises(ValueError, match="renew_for"):
+            await sqlspec_store.get("existing", renew_for=bad_duration)
+        with pytest.raises(ValueError, match="renew_for"):
+            await sqlspec_store.get("missing", renew_for=bad_duration)
+
+    sa_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with SQLAlchemyStore(sa_engine, table_name="ttl_validation", create_table_if_not_exists=True) as sa_store:
+            await sa_store.set("existing", b"ok", expires_in=30)
+
+            with pytest.raises(ValueError, match="expires_in"):
+                await sa_store.set("k", b"v", expires_in=bad_duration)
+            with pytest.raises(ValueError, match="renew_for"):
+                await sa_store.get("existing", renew_for=bad_duration)
+            with pytest.raises(ValueError, match="renew_for"):
+                await sa_store.get("missing", renew_for=bad_duration)
+    finally:
+        await sa_engine.dispose()
 
 
 def test_sqlspec_and_sqlalchemy_stores_import_isolation() -> None:
@@ -562,3 +778,49 @@ async def test_sqlalchemy_store_portable_upsert_fallback() -> None:
         assert await store.get("k1") == b"second"
     finally:
         engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_sqlalchemy_store_fallback_upsert_savepoint_rollback_sync() -> None:
+    """Sync fallback upsert isolates IntegrityError inside a savepoint so outer Session stays healthy."""
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    try:
+        store = SQLAlchemyStore(factory, table_name="portable_race_sync")
+        await store.create_table()
+        with factory() as session, session.begin():
+            racing = _RacingSyncExecutor(session, store.table, "k1", b"raced")
+            store._upsert_sync(racing, "k1", b"winner", None, "oracle")
+            assert racing.nested_calls == 1
+            assert racing.integrity_errors == 1
+            in_tx_val = session.execute(select(store.table.c.value).where(store.table.c.key == "k1")).scalar_one()
+            assert in_tx_val == b"winner"
+        assert await store.get("k1") == b"winner"
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_sqlalchemy_store_fallback_upsert_savepoint_rollback_async() -> None:
+    """Async fallback upsert isolates IntegrityError inside a savepoint so outer AsyncSession stays healthy."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    factory = async_sessionmaker(bind=engine, expire_on_commit=False)
+    try:
+        store = SQLAlchemyStore(factory, table_name="portable_race_async")
+        await store.create_table()
+        async with factory() as session, session.begin():
+            racing = _RacingAsyncExecutor(session, store.table, "k1", b"raced")
+            await store._upsert_async(racing, "k1", b"winner", None, "oracle")
+            assert racing.nested_calls == 1
+            assert racing.integrity_errors == 1
+            in_tx_val = (
+                await session.execute(select(store.table.c.value).where(store.table.c.key == "k1"))
+            ).scalar_one()
+            assert in_tx_val == b"winner"
+        assert await store.get("k1") == b"winner"
+    finally:
+        await engine.dispose()

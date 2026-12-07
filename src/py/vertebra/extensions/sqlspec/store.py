@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import inspect
-import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Self
 
 import anyio
 
-from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.framework._store_utils import (
+    calculate_expires_at,
+    coerce_bytes,
+    ensure_utc,
+    register_with_litestar_store,
+    validate_ttl_seconds,
+    value_to_bytes,
+)
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.text import validate_identifier
 
 __all__ = ("SQLSpecStore",)
@@ -26,7 +33,7 @@ class SQLSpecStore:
     def __init__(self, config: Any, *, table_name: str = "vertebra_kv_store") -> None:
         """Initialize the SQLSpec key-value store for a sync or async SQLSpec configuration."""
         ensure_module("sqlspec", package="sqlspec", install_package="sqlspec")
-        _register_with_litestar()
+        register_with_litestar_store(SQLSpecStore)
         self._table_name = validate_identifier(table_name, "table_name", allow_dots=True, allow_hyphens=False)
         self._config = config
         self._is_async = bool(getattr(config, "is_async", False))
@@ -189,8 +196,10 @@ class SQLSpecStore:
                 await driver.execute(statement)
             await self._commit_async(driver)
 
-    async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+    async def get(self, key: str, renew_for: int | float | timedelta | None = None) -> bytes | None:
         """Retrieve value bytes for an unexpired key, optionally sliding its expiration timestamp."""
+        if renew_for is not None:
+            validate_ttl_seconds(renew_for, param_name="renew_for")
         if not self._is_async:
             return await anyio.to_thread.run_sync(self._get_sync, key, renew_for)
         now = datetime.now(UTC)
@@ -200,23 +209,23 @@ class SQLSpecStore:
             row = await driver.select_one_or_none(select_sql, *select_params)
             if row is None:
                 return None
-            expires_dt = self._decode_expires_at(_row_value(row, "expires_at", 1))
+            expires_dt = ensure_utc(_row_value(row, "expires_at", 1))
             if expires_dt is not None and expires_dt <= now:
                 return None
             if renew_for is not None:
-                new_expires = _calculate_expires_at(renew_for, now)
+                new_expires = calculate_expires_at(renew_for, now, param_name="renew_for")
                 renew_sql, renew_params = self._renew_query(key, self._encode_expires_at(new_expires), now)
                 await driver.execute(renew_sql, *renew_params)
                 await self._commit_async(driver)
-            return _coerce_bytes(_row_value(row, "value", 0))
+            return coerce_bytes(_row_value(row, "value", 0))
 
-    async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
+    async def set(self, key: str, value: str | bytes, expires_in: int | float | timedelta | None = None) -> None:
         """Insert or update a key-value entry with optional TTL expiration."""
+        payload = value_to_bytes(value)
+        expires_at = self._encode_expires_at(calculate_expires_at(expires_in))
         if not self._is_async:
-            await anyio.to_thread.run_sync(self._set_sync, key, value, expires_in)
+            await anyio.to_thread.run_sync(self._set_sync, key, payload, expires_at)
             return
-        payload = _value_to_bytes(value)
-        expires_at = self._encode_expires_at(_calculate_expires_at(expires_in))
         sql, params = self._set_query(key, payload, expires_at)
         async with self._config.provide_session(**self._write_session_kwargs()) as driver:
             await driver.execute(sql, *params)
@@ -252,7 +261,7 @@ class SQLSpecStore:
             row = await driver.select_one_or_none(sql, *params)
         if row is None:
             return False
-        expires_dt = self._decode_expires_at(_row_value(row, "expires_at", 0))
+        expires_dt = ensure_utc(_row_value(row, "expires_at", 0))
         return expires_dt is None or expires_dt > now
 
     async def expires_in(self, key: str) -> int | None:
@@ -265,7 +274,7 @@ class SQLSpecStore:
             row = await driver.select_one_or_none(sql, *params)
         if row is None:
             return None
-        expires_dt = self._decode_expires_at(_row_value(row, "expires_at", 0))
+        expires_dt = ensure_utc(_row_value(row, "expires_at", 0))
         if expires_dt is None:
             return None
         remaining = (expires_dt - datetime.now(UTC)).total_seconds()
@@ -329,21 +338,6 @@ class SQLSpecStore:
         if self._dialect in {"spanner", "spangres"}:
             return utc_dt.isoformat()
         return utc_dt
-
-    def _decode_expires_at(self, raw: Any) -> datetime | None:
-        if raw is None:
-            return None
-        if isinstance(raw, datetime):
-            return raw.replace(tzinfo=UTC) if raw.tzinfo is None else raw.astimezone(UTC)
-        if isinstance(raw, (int, float)):
-            return datetime.fromtimestamp(float(raw), tz=UTC)
-        text = str(raw).strip()
-        if not text:
-            return None
-        if text.endswith("Z"):
-            text = f"{text[:-1]}+00:00"
-        parsed = datetime.fromisoformat(text)
-        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
     def _get_query(self, key: str, now: datetime) -> tuple[str, tuple[Any, ...]]:
         table = self._table_name
@@ -575,7 +569,9 @@ class SQLSpecStore:
                 driver.execute(statement)
             self._commit_sync(driver)
 
-    def _get_sync(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+    def _get_sync(self, key: str, renew_for: int | float | timedelta | None = None) -> bytes | None:
+        if renew_for is not None:
+            validate_ttl_seconds(renew_for, param_name="renew_for")
         now = datetime.now(UTC)
         select_sql, select_params = self._get_query(key, now)
         session_kwargs = self._write_session_kwargs() if renew_for is not None else self._read_session_kwargs()
@@ -583,19 +579,17 @@ class SQLSpecStore:
             row = driver.select_one_or_none(select_sql, *select_params)
             if row is None:
                 return None
-            expires_dt = self._decode_expires_at(_row_value(row, "expires_at", 1))
+            expires_dt = ensure_utc(_row_value(row, "expires_at", 1))
             if expires_dt is not None and expires_dt <= now:
                 return None
             if renew_for is not None:
-                new_expires = _calculate_expires_at(renew_for, now)
+                new_expires = calculate_expires_at(renew_for, now, param_name="renew_for")
                 renew_sql, renew_params = self._renew_query(key, self._encode_expires_at(new_expires), now)
                 driver.execute(renew_sql, *renew_params)
                 self._commit_sync(driver)
-            return _coerce_bytes(_row_value(row, "value", 0))
+            return coerce_bytes(_row_value(row, "value", 0))
 
-    def _set_sync(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
-        payload = _value_to_bytes(value)
-        expires_at = self._encode_expires_at(_calculate_expires_at(expires_in))
+    def _set_sync(self, key: str, payload: bytes, expires_at: Any) -> None:
         sql, params = self._set_query(key, payload, expires_at)
         with self._config.provide_session(**self._write_session_kwargs()) as driver:
             driver.execute(sql, *params)
@@ -620,7 +614,7 @@ class SQLSpecStore:
             row = driver.select_one_or_none(sql, *params)
         if row is None:
             return False
-        expires_dt = self._decode_expires_at(_row_value(row, "expires_at", 0))
+        expires_dt = ensure_utc(_row_value(row, "expires_at", 0))
         return expires_dt is None or expires_dt > now
 
     def _expires_in_sync(self, key: str) -> int | None:
@@ -630,7 +624,7 @@ class SQLSpecStore:
             row = driver.select_one_or_none(sql, *params)
         if row is None:
             return None
-        expires_dt = self._decode_expires_at(_row_value(row, "expires_at", 0))
+        expires_dt = ensure_utc(_row_value(row, "expires_at", 0))
         if expires_dt is None:
             return None
         remaining = (expires_dt - datetime.now(UTC)).total_seconds()
@@ -672,8 +666,6 @@ _DIALECT_ALIASES: dict[str, SQLSpecStoreDialect] = {
     "aiomysql": "mysql",
     "asyncmy": "mysql",
 }
-
-_LITESTAR_REGISTERED = False
 
 
 def _normalize_dialect(raw: str) -> SQLSpecStoreDialect:
@@ -731,40 +723,6 @@ def _escape_oracle_literal(statement: str) -> str:
     return statement.replace("'", "''")
 
 
-def _calculate_expires_at(
-    expires_in: int | timedelta | None,
-    now: datetime | None = None,
-) -> datetime | None:
-    """Compute a UTC expiration timestamp from a duration, returning an expired timestamp for non-positive values."""
-    if expires_in is None:
-        return None
-    base = datetime.now(UTC) if now is None else now
-    seconds = expires_in.total_seconds() if isinstance(expires_in, timedelta) else float(expires_in)
-    if seconds <= 0:
-        return base - timedelta(seconds=1)
-    return base + timedelta(seconds=seconds)
-
-
-def _value_to_bytes(value: str | bytes) -> bytes:
-    """Encode string or bytes-like input values to UTF-8 ``bytes``."""
-    if isinstance(value, str):
-        return value.encode("utf-8")
-    return bytes(value)
-
-
-def _coerce_bytes(value: Any) -> bytes:
-    """Coerce a database binary value to ``bytes``."""
-    if value is None:
-        return b""
-    if isinstance(value, bytes):
-        return value
-    if isinstance(value, (bytearray, memoryview)):
-        return bytes(value)
-    if isinstance(value, str):
-        return value.encode("utf-8")
-    return bytes(value)
-
-
 def _row_value(row: Any, column: str, index: int) -> Any:
     """Extract a column from either a mapping or positional sequence row."""
     if isinstance(row, Mapping):
@@ -787,17 +745,4 @@ def _extract_row_count(result: Any) -> int:
     return int(raw)
 
 
-def _register_with_litestar() -> None:
-    """Register ``SQLSpecStore`` with ``litestar.stores.base.Store`` only when Litestar is already loaded."""
-    global _LITESTAR_REGISTERED
-    if _LITESTAR_REGISTERED or "litestar" not in sys.modules:
-        return
-    base_mod = import_optional("litestar.stores.base")
-    if base_mod is not None:
-        register_fn = getattr(base_mod.Store, "register", None)
-        if callable(register_fn):
-            register_fn(SQLSpecStore)
-            _LITESTAR_REGISTERED = True
-
-
-_register_with_litestar()
+register_with_litestar_store(SQLSpecStore)

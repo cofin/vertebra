@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import logging
+import threading
 import warnings
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
@@ -16,19 +18,31 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.pool import StaticPool
 
-from vertebra import Provider, TypeDependency, Vertebra, get, post
+from vertebra import Provider, ProxyHeadersConfig, TypeDependency, Vertebra, get, post
 from vertebra._vertebra import Request, Response
 from vertebra.extensions.alchemy import AlchemyAsyncConfig, AlchemyPlugin
 from vertebra.framework.middleware._types import NextHandler
 from vertebra.framework.queues import BackgroundResponse, QueueConfig, QueuePlugin, task
+from vertebra.server import _dispatch as dispatch_mod
+from vertebra.server._dispatch import (
+    _compile_worker_middleware_pipeline,
+    _run_worker_middleware_request,
+    _try_submit_native_special_return,
+    dispatch_batch,
+    partition_batch,
+)
 from vertebra.server._exception_policy import ExceptionDispatchContext
+from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
+from vertebra.server._loops import EventLoopPool
 from vertebra.server._responses import (
     _await_async_item,
     _notify_direct_submit,
     _submit_coerced,
     _submit_with_before_send,
 )
+from vertebra.server.worker import Worker, _resolve_app_middlewares
 from vertebra.testing import AsyncTestClient, TestClient
+from vertebra.utils.serializers import decode_json
 
 
 class _MailerConfig:
@@ -66,19 +80,24 @@ class _AsyncDirectSubmitHook:
         self._events.append(("on_direct_submit", request.request_id, status_code))
 
 
-def test_background_response_defer_sync_and_async_handlers_via_test_client() -> None:
-    """Verify sync and async handlers returning BackgroundResponse enqueue deferred tasks and drain with DI."""
+def _build_background_defer_app(
+    *,
+    task_name: str,
+    sender: str,
+    with_middleware: bool = False,
+) -> tuple[Vertebra, QueuePlugin, list[str]]:
+    """Build a shared app with sync and async BackgroundResponse handlers deferring a DI-injected queue task."""
     delivered: list[str] = []
 
-    @task(name="bg_test.sync_client.send_welcome", lane="io")
-    async def send_welcome(email: str, mailer: TypeDependency[_MailerConfig]) -> str:
-        msg = f"{mailer.sender}->{email}"
+    @task(name=task_name, lane="io")
+    async def send_notice(target: str, mailer: TypeDependency[_MailerConfig]) -> str:
+        msg = f"{mailer.sender}->{target}"
         delivered.append(msg)
         return msg
 
     queue_plugin = QueuePlugin(
         QueueConfig(backend_url="memory://"),
-        tasks=[send_welcome],
+        tasks=[send_notice],
         auto_register_tasks=False,
     )
 
@@ -86,7 +105,7 @@ def test_background_response_defer_sync_and_async_handlers_via_test_client() -> 
     def signup_sync() -> BackgroundResponse:
         return BackgroundResponse(
             content={"created": True, "mode": "sync"},
-            background=send_welcome.defer("sync@example.com"),
+            background=send_notice.defer("sync@example.com"),
             status_code=201,
             headers={"X-Enqueue-Mode": "sync"},
         )
@@ -95,118 +114,40 @@ def test_background_response_defer_sync_and_async_handlers_via_test_client() -> 
     async def signup_async() -> BackgroundResponse:
         return BackgroundResponse(
             content={"created": True, "mode": "async"},
-            background=send_welcome.defer("async@example.com"),
+            background=send_notice.defer("async@example.com"),
             status_code=201,
             headers={"X-Enqueue-Mode": "async"},
         )
-
-    app = Vertebra(
-        route_handlers=[signup_sync, signup_async],
-        dependencies={
-            _MailerConfig: Provider.value(_MailerConfig("noreply@vertebra.dev"), key=_MailerConfig, scope="app")
-        },
-        plugins=[queue_plugin],
-    )
-
-    with TestClient(app) as client:
-        sync_res = client.post("/signup-sync")
-        assert sync_res.status_code == 201
-        assert sync_res.headers.get("x-enqueue-mode") == "sync"
-        assert sync_res.json() == {"created": True, "mode": "sync"}
-
-        async_res = client.post("/signup-async")
-        assert async_res.status_code == 201
-        assert async_res.headers.get("x-enqueue-mode") == "async"
-        assert async_res.json() == {"created": True, "mode": "async"}
-
-        assert delivered == []
-        drained = client._run_coro(queue_plugin.service.drain_once(lanes=("io",)))
-        assert drained == [
-            "noreply@vertebra.dev->sync@example.com",
-            "noreply@vertebra.dev->async@example.com",
-        ]
-        assert delivered == drained
-
-
-@pytest.mark.anyio
-async def test_background_response_defer_sync_and_async_handlers_via_async_test_client() -> None:
-    """Verify AsyncTestClient executes BackgroundResponse deferred enqueue and drains tasks with DI."""
-    delivered: list[str] = []
-
-    @task(name="bg_test.async_client.send_receipt", lane="io")
-    async def send_receipt(order_id: str, mailer: TypeDependency[_MailerConfig]) -> str:
-        msg = f"{mailer.sender}:{order_id}"
-        delivered.append(msg)
-        return msg
-
-    queue_plugin = QueuePlugin(
-        QueueConfig(backend_url="memory://"),
-        tasks=[send_receipt],
-        auto_register_tasks=False,
-    )
 
     async def add_trace_middleware(request: Request, call_next: NextHandler) -> Response:
         response = await call_next(request)
         response.append_header("x-middleware", "applied")
         return response
 
-    @post("/orders-sync")
-    def create_order_sync() -> BackgroundResponse:
-        return BackgroundResponse(
-            content={"order_id": "ord-sync"},
-            background=send_receipt.defer("ord-sync"),
-            status_code=201,
-            headers={"X-Order": "sync"},
-        )
-
-    @post("/orders-async")
-    async def create_order_async() -> BackgroundResponse:
-        return BackgroundResponse(
-            content={"order_id": "ord-async"},
-            background=send_receipt.defer("ord-async"),
-            status_code=201,
-            headers={"X-Order": "async"},
-        )
-
     app = Vertebra(
-        route_handlers=[create_order_sync, create_order_async],
+        route_handlers=[signup_sync, signup_async],
         dependencies={
-            _MailerConfig: Provider.value(_MailerConfig("billing@vertebra.dev"), key=_MailerConfig, scope="app")
+            _MailerConfig: Provider.value(_MailerConfig(sender), key=_MailerConfig, scope="app"),
         },
         plugins=[queue_plugin],
-        middleware=[add_trace_middleware],
+        middleware=[add_trace_middleware] if with_middleware else None,
     )
-
-    async with AsyncTestClient(app) as client:
-        sync_res = await client.post("/orders-sync")
-        assert sync_res.status_code == 201
-        assert sync_res.headers.get("x-order") == "sync"
-        assert sync_res.headers.get("x-middleware") == "applied"
-        assert sync_res.json() == {"order_id": "ord-sync"}
-
-        async_res = await client.post("/orders-async")
-        assert async_res.status_code == 201
-        assert async_res.headers.get("x-order") == "async"
-        assert async_res.headers.get("x-middleware") == "applied"
-        assert async_res.json() == {"order_id": "ord-async"}
-
-        drained = await queue_plugin.service.drain_once(lanes=("io",))
-        assert drained == [
-            "billing@vertebra.dev:ord-sync",
-            "billing@vertebra.dev:ord-async",
-        ]
-        assert delivered == drained
+    return app, queue_plugin, delivered
 
 
-@pytest.mark.anyio
-async def test_background_response_multiple_tasks_and_exception_isolation(caplog: pytest.LogCaptureFixture) -> None:
-    """Verify multiple background tasks run in order and task failures log without breaking the HTTP response."""
+def _build_multi_task_app(
+    *,
+    task_name: str,
+    async_handler: bool,
+    tag: str,
+) -> tuple[Vertebra, QueuePlugin, list[str]]:
+    """Build a shared app returning a BackgroundResponse with mixed sync/async and failing background tasks."""
     events: list[str] = []
 
-    @task(name="bg_test.multi.audit", lane="io")
-    async def record_audit(tag: str) -> str:
-        events.append(f"drained:{tag}")
-        return tag
+    @task(name=task_name, lane="io")
+    async def record_audit(label: str) -> str:
+        events.append(f"drained:{label}")
+        return label
 
     queue_plugin = QueuePlugin(
         QueueConfig(backend_url="memory://"),
@@ -232,28 +173,107 @@ async def test_background_response_multiple_tasks_and_exception_isolation(caplog
         await asyncio.sleep(0)
         events.append("async_after")
 
-    @post("/multi-async")
-    async def multi_async() -> BackgroundResponse:
+    def _make_response() -> BackgroundResponse:
         return BackgroundResponse(
             content={"accepted": True},
             background=[
-                record_audit.defer("from-async"),
+                record_audit.defer(tag),
                 sync_ok,
                 sync_boom,
                 async_boom,
                 async_after,
             ],
             status_code=202,
-            headers={"X-Multi": "yes"},
+            headers={"X-Multi": tag},
         )
 
-    app = Vertebra(route_handlers=[multi_async], plugins=[queue_plugin])
+    if async_handler:
+
+        @post("/multi")
+        async def multi_handler() -> BackgroundResponse:
+            return _make_response()
+
+    else:
+
+        @post("/multi")
+        def multi_handler() -> BackgroundResponse:
+            return _make_response()
+
+    app = Vertebra(route_handlers=[multi_handler], plugins=[queue_plugin])
+    return app, queue_plugin, events
+
+
+def test_background_response_defer_sync_and_async_handlers_via_test_client() -> None:
+    """Verify sync TestClient executes BackgroundResponse deferred enqueue and drains tasks with DI."""
+    app, queue_plugin, delivered = _build_background_defer_app(
+        task_name="bg_test.sync_client.send_welcome",
+        sender="noreply@vertebra.dev",
+    )
+
+    with TestClient(app) as client:
+        sync_res = client.post("/signup-sync")
+        assert sync_res.status_code == 201
+        assert sync_res.headers.get("x-enqueue-mode") == "sync"
+        assert sync_res.json() == {"created": True, "mode": "sync"}
+
+        async_res = client.post("/signup-async")
+        assert async_res.status_code == 201
+        assert async_res.headers.get("x-enqueue-mode") == "async"
+        assert async_res.json() == {"created": True, "mode": "async"}
+
+        assert delivered == []
+        drained = asyncio.run(queue_plugin.service.drain_once(lanes=("io",)))
+        assert drained == [
+            "noreply@vertebra.dev->sync@example.com",
+            "noreply@vertebra.dev->async@example.com",
+        ]
+        assert delivered == drained
+
+
+@pytest.mark.anyio
+async def test_background_response_defer_sync_and_async_handlers_via_async_test_client() -> None:
+    """Verify AsyncTestClient executes BackgroundResponse deferred enqueue with middleware and drains with DI."""
+    app, queue_plugin, delivered = _build_background_defer_app(
+        task_name="bg_test.async_client.send_receipt",
+        sender="billing@vertebra.dev",
+        with_middleware=True,
+    )
+
+    async with AsyncTestClient(app) as client:
+        sync_res = await client.post("/signup-sync")
+        assert sync_res.status_code == 201
+        assert sync_res.headers.get("x-enqueue-mode") == "sync"
+        assert sync_res.headers.get("x-middleware") == "applied"
+        assert sync_res.json() == {"created": True, "mode": "sync"}
+
+        async_res = await client.post("/signup-async")
+        assert async_res.status_code == 201
+        assert async_res.headers.get("x-enqueue-mode") == "async"
+        assert async_res.headers.get("x-middleware") == "applied"
+        assert async_res.json() == {"created": True, "mode": "async"}
+
+        drained = await queue_plugin.service.drain_once(lanes=("io",))
+        assert drained == [
+            "billing@vertebra.dev->sync@example.com",
+            "billing@vertebra.dev->async@example.com",
+        ]
+        assert delivered == drained
+
+
+@pytest.mark.anyio
+async def test_background_response_multiple_tasks_and_exception_isolation(caplog: pytest.LogCaptureFixture) -> None:
+    """Verify AsyncTestClient runs multiple background tasks in order and logs failures without breaking response."""
+    app, queue_plugin, events = _build_multi_task_app(
+        task_name="bg_test.multi.audit",
+        async_handler=True,
+        tag="from-async",
+    )
 
     with caplog.at_level(logging.ERROR, logger="vertebra.server._responses"):
         async with AsyncTestClient(app) as client:
-            res_async = await client.post("/multi-async")
+            res_async = await client.post("/multi")
             assert res_async.status_code == 202
-            assert res_async.headers.get("x-multi") == "yes"
+            assert res_async.headers.get("x-multi") == "from-async"
             assert res_async.json() == {"accepted": True}
             assert events == ["sync_ok", "sync_boom", "async_boom", "async_after"]
 
@@ -265,62 +285,20 @@ async def test_background_response_multiple_tasks_and_exception_isolation(caplog
 
 
 def test_background_response_multiple_tasks_and_exception_isolation_sync(caplog: pytest.LogCaptureFixture) -> None:
-    """Verify sync TestClient executes mixed background tasks in order and logs failures without breaking response."""
-    events: list[str] = []
-
-    @task(name="bg_test.multi.audit_sync", lane="io")
-    async def record_audit_sync(tag: str) -> str:
-        events.append(f"drained:{tag}")
-        return tag
-
-    queue_plugin = QueuePlugin(
-        QueueConfig(backend_url="memory://"),
-        tasks=[record_audit_sync],
-        auto_register_tasks=False,
+    """Verify sync TestClient runs mixed background tasks in order and logs failures without breaking response."""
+    app, queue_plugin, events = _build_multi_task_app(
+        task_name="bg_test.multi.audit_sync",
+        async_handler=False,
+        tag="from-sync",
     )
 
-    def sync_ok() -> None:
-        events.append("sync_ok")
-
-    def sync_boom() -> None:
-        events.append("sync_boom")
-        msg = "sync background task failed"
-        raise RuntimeError(msg)
-
-    async def async_boom() -> None:
-        await asyncio.sleep(0)
-        events.append("async_boom")
-        msg = "async background task failed"
-        raise ValueError(msg)
-
-    async def async_after() -> None:
-        await asyncio.sleep(0)
-        events.append("async_after")
-
-    @post("/multi-sync")
-    def multi_sync() -> BackgroundResponse:
-        return BackgroundResponse(
-            content={"accepted": True},
-            background=[
-                record_audit_sync.defer("from-sync"),
-                sync_ok,
-                sync_boom,
-                async_boom,
-                async_after,
-            ],
-            status_code=202,
-            headers={"X-Multi": "sync"},
-        )
-
-    app = Vertebra(route_handlers=[multi_sync], plugins=[queue_plugin])
-
     with caplog.at_level(logging.ERROR, logger="vertebra.server._responses"), TestClient(app) as sync_client:
-        res_sync = sync_client.post("/multi-sync")
+        res_sync = sync_client.post("/multi")
         assert res_sync.status_code == 202
-        assert res_sync.headers.get("x-multi") == "sync"
+        assert res_sync.headers.get("x-multi") == "from-sync"
         assert res_sync.json() == {"accepted": True}
         assert events == ["sync_ok", "sync_boom", "async_boom", "async_after"]
-        drained_sync = sync_client._run_coro(queue_plugin.service.drain_once(lanes=("io",)))
+        drained_sync = asyncio.run(queue_plugin.service.drain_once(lanes=("io",)))
         assert drained_sync == ["from-sync"]
 
     assert "sync background task failed" in caplog.text
@@ -638,3 +616,292 @@ async def test_alchemy_plugin_direct_response_and_background_response_commit_wit
 
     runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert runtime_warnings == []
+
+
+@pytest.mark.anyio
+async def test_background_response_native_special_return_fastpath(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _try_submit_native_special_return handles BackgroundResponse on the bare drive_native_batch path."""
+    events: list[str] = []
+    submitted: list[Response] = []
+
+    def fake_submit(response: Response) -> None:
+        events.append(f"submit:{response.request_id}")
+        submitted.append(response)
+
+    monkeypatch.setattr(dispatch_mod, "submit_response", fake_submit)
+
+    def sync_task() -> None:
+        events.append("sync_task")
+
+    async def async_task() -> None:
+        await asyncio.sleep(0)
+        events.append("async_task")
+
+    sync_outcome = _try_submit_native_special_return(
+        BackgroundResponse(
+            content={"mode": "sync"},
+            background=sync_task,
+            status_code=201,
+            headers={"X-Fastpath": "sync"},
+        ),
+        request_id=401,
+        default_status=200,
+    )
+    assert sync_outcome is True
+    assert events == ["submit:401", "sync_task"]
+    assert submitted[0].status == 201
+    assert decode_json(submitted[0].body) == {"mode": "sync"}
+    assert {k.lower(): v for k, v in submitted[0].headers}[b"x-fastpath"] == b"sync"
+
+    async_outcome = _try_submit_native_special_return(
+        BackgroundResponse(
+            content={"mode": "async"},
+            background=async_task,
+            status_code=202,
+            headers={"X-Fastpath": "async"},
+        ),
+        request_id=402,
+        default_status=200,
+    )
+    assert inspect.iscoroutine(async_outcome)
+    assert events == ["submit:401", "sync_task", "submit:402"]
+    await async_outcome
+    assert events == ["submit:401", "sync_task", "submit:402", "async_task"]
+    assert submitted[1].status == 202
+    assert decode_json(submitted[1].body) == {"mode": "async"}
+    assert {k.lower(): v for k, v in submitted[1].headers}[b"x-fastpath"] == b"async"
+
+
+@pytest.mark.anyio
+async def test_background_response_worker_app_and_route_middleware_runs_after_submit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify Worker middleware pipelines unwrap BackgroundResponse for outer middleware and run tasks after submit."""
+    events: list[str] = []
+
+    async def app_mw(request: Request, call_next: NextHandler) -> Response:
+        events.append("app_mw:before")
+        response = await call_next(request)
+        response.append_header("x-app-mw", "ran")
+        events.append("app_mw:after")
+        return response
+
+    async def route_mw(request: Request, call_next: NextHandler) -> Response:
+        events.append("route_mw:before")
+        response = await call_next(request)
+        response.append_header("x-route-mw", "ran")
+        events.append("route_mw:after")
+        return response
+
+    def failing_bg() -> None:
+        events.append("bg:boom")
+        msg = "worker middleware bg failure"
+        raise RuntimeError(msg)
+
+    async def async_bg() -> None:
+        await asyncio.sleep(0)
+        events.append("bg:async")
+
+    @post("/stacked", middleware=[route_mw])
+    async def stacked() -> BackgroundResponse:
+        events.append("handler")
+        return BackgroundResponse(
+            content={"stacked": True},
+            background=[failing_bg, async_bg],
+            status_code=201,
+            headers={"X-Bg": "yes"},
+        )
+
+    app = Vertebra(route_handlers=[stacked], middleware=[app_mw])
+    worker = Worker(app)
+    compiled = compile_handler_table(app._handlers, exception_context=worker._exception_context)
+    app_mws = _resolve_app_middlewares(app)
+    pipeline = _compile_worker_middleware_pipeline(app_mws, compiled, worker._exception_context, None)
+
+    hid = next(iter(compiled))
+    submitted: list[Response] = []
+
+    def record_submit(response: Response) -> None:
+        events.append("submit")
+        submitted.append(response)
+
+    with caplog.at_level(logging.ERROR, logger="vertebra.server._responses"):
+        req = Request.from_parts("POST", "/stacked", request_id=501, handler_id=hid, app=app)
+        await _run_worker_middleware_request(pipeline, req, worker._exception_context, record_submit)
+
+    assert events == [
+        "app_mw:before",
+        "route_mw:before",
+        "handler",
+        "route_mw:after",
+        "app_mw:after",
+        "submit",
+        "bg:boom",
+        "bg:async",
+    ]
+    assert len(submitted) == 1
+    assert submitted[0].status == 201
+    assert decode_json(submitted[0].body) == {"stacked": True}
+    resp_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in submitted[0].headers}
+    assert resp_headers["x-bg"] == "yes"
+    assert resp_headers["x-route-mw"] == "ran"
+    assert resp_headers["x-app-mw"] == "ran"
+    assert "worker middleware bg failure" in caplog.text
+
+    batch_events: list[str] = []
+    batch_submitted: list[Response] = []
+    batch_done = threading.Event()
+
+    async def batch_bg() -> None:
+        await asyncio.sleep(0)
+        batch_events.append("batch_bg")
+        batch_done.set()
+
+    @post("/batch-bg", middleware=[route_mw])
+    def batch_bg_handler() -> BackgroundResponse:
+        batch_events.append("batch_handler")
+        return BackgroundResponse(content={"batch": True}, background=batch_bg, status_code=202)
+
+    batch_app = Vertebra(route_handlers=[batch_bg_handler], middleware=[app_mw])
+    batch_worker = Worker(batch_app)
+    batch_compiled = compile_handler_table(batch_app._handlers, exception_context=batch_worker._exception_context)
+    batch_mws = _resolve_app_middlewares(batch_app)
+    batch_hid = next(iter(batch_compiled))
+
+    def batch_submit(response: Response) -> None:
+        batch_events.append("batch_submit")
+        batch_submitted.append(response)
+
+    loop_pool = EventLoopPool(size=1, inline_single_loop=False)
+    try:
+        batch_req = Request.from_parts("POST", "/batch-bg", request_id=502, handler_id=batch_hid, app=batch_app)
+        plan = partition_batch([batch_req], batch_compiled, ())
+        dispatch_batch(
+            plan,
+            (),
+            loop_pool,
+            submit=batch_submit,
+            exception_context=batch_worker._exception_context,
+            contexts_premerged=True,
+            app_middleware=batch_mws,
+        )
+        assert batch_done.wait(timeout=2.0)
+    finally:
+        loop_pool.stop()
+
+    assert batch_events == ["batch_handler", "batch_submit", "batch_bg"]
+    assert len(batch_submitted) == 1
+    assert batch_submitted[0].status == 202
+
+
+@pytest.mark.anyio
+async def test_background_response_route_middleware_without_app_middleware() -> None:
+    """Verify route-level middleware without app middleware preserves headers and runs tasks after submit."""
+    events: list[str] = []
+
+    async def route_mw(request: Request, call_next: NextHandler) -> Response:
+        response = await call_next(request)
+        response.append_header("x-route-only", "yes")
+        events.append("route_mw:after")
+        return response
+
+    async def bg_work() -> None:
+        await asyncio.sleep(0)
+        events.append("bg_work")
+
+    @post("/route-only", middleware=[route_mw])
+    def route_only() -> BackgroundResponse:
+        events.append("handler")
+        return BackgroundResponse(
+            content={"route": "only"},
+            background=bg_work,
+            status_code=201,
+            headers={"X-Bg": "1"},
+        )
+
+    app = Vertebra(route_handlers=[route_only])
+    spec = compile_handler_spec(next(iter(app._handlers.values())))
+    submitted: list[Response] = []
+
+    def record_submit(response: Response) -> None:
+        events.append("submit")
+        submitted.append(response)
+
+    req = Request.from_parts("POST", "/route-only", request_id=601, app=app)
+    await _await_async_item(spec.invoker(req), 601, req, record_submit, None, status_code=spec.status_code)
+
+    assert events == ["handler", "route_mw:after", "submit", "bg_work"]
+    assert len(submitted) == 1
+    assert submitted[0].status == 201
+    resp_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in submitted[0].headers}
+    assert resp_headers["x-route-only"] == "yes"
+    assert resp_headers["x-bg"] == "1"
+
+    events.clear()
+    async with AsyncTestClient(app) as client:
+        res = await client.post("/route-only")
+        assert res.status_code == 201
+        assert res.headers["x-route-only"] == "yes"
+        assert res.headers["x-bg"] == "1"
+        assert res.json() == {"route": "only"}
+    assert events == ["handler", "route_mw:after", "bg_work"]
+
+
+@pytest.mark.anyio
+async def test_background_response_preserved_when_proxy_headers_middleware_rebuilds_request() -> None:
+    """Verify ProxyHeadersMiddleware rebuilding Request preserves BackgroundResponse tasks in TestClient and Worker."""
+    executed: list[str] = []
+
+    async def record_bg(label: str) -> None:
+        await asyncio.sleep(0)
+        executed.append(label)
+
+    @post("/proxied-bg")
+    def proxied_bg(request: Request) -> BackgroundResponse:
+        client_ip = request.client[0] if request.client else ""
+        label = f"{client_ip}:{request.scheme}:{request.host}"
+        return BackgroundResponse(
+            content={"seen": label},
+            background=functools.partial(record_bg, label),
+            status_code=201,
+        )
+
+    app = Vertebra(
+        route_handlers=[proxied_bg],
+        proxy_headers_config=ProxyHeadersConfig(trusted_hosts=("10.0.0.0/8",)),
+    )
+    proxy_headers = {
+        "X-Forwarded-For": "203.0.113.42",
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-Host": "public.example.com",
+    }
+
+    async with AsyncTestClient(app, client=("10.0.0.5", 44321)) as client:
+        res = await client.post("/proxied-bg", headers=proxy_headers)
+        assert res.status_code == 201
+        assert res.json() == {"seen": "203.0.113.42:https:public.example.com"}
+
+    assert executed == ["203.0.113.42:https:public.example.com"]
+
+    worker = Worker(app)
+    compiled = compile_handler_table(app._handlers, exception_context=worker._exception_context)
+    app_mws = _resolve_app_middlewares(app)
+    pipeline = _compile_worker_middleware_pipeline(app_mws, compiled, worker._exception_context, None)
+    hid = next(iter(compiled))
+    worker_submitted: list[Response] = []
+    req = Request.from_parts(
+        "POST",
+        "/proxied-bg",
+        request_id=701,
+        handler_id=hid,
+        headers=list(proxy_headers.items()),
+        client=("10.0.0.5", 44321),
+        app=app,
+    )
+    await _run_worker_middleware_request(pipeline, req, worker._exception_context, worker_submitted.append)
+    assert len(worker_submitted) == 1
+    assert decode_json(worker_submitted[0].body) == {"seen": "203.0.113.42:https:public.example.com"}
+    assert executed == [
+        "203.0.113.42:https:public.example.com",
+        "203.0.113.42:https:public.example.com",
+    ]

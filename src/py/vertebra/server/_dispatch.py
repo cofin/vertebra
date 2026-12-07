@@ -43,8 +43,10 @@ from vertebra.server._responses import (
     _dispatch_special_return,
     _guard_native_coro,
     _has_custom_not_found,
+    _is_background_response,
     _is_potential_special_return,
     _notify_direct_submit,
+    _run_background_tasks_async,
     _runs_before_send,
     _schedule_coros,
     _submit_coerced,
@@ -472,12 +474,20 @@ def _dispatch_unmatched_items(
                 active_submit(Response.error(404, req_id))
 
 
+_WORKER_MW_BG_TASKS: contextvars.ContextVar[list[Any] | None] = contextvars.ContextVar(
+    "_vertebra_worker_mw_bg_tasks",
+    default=None,
+)
+
+
 def _try_submit_native_special_return(
     raw: Any,
     request_id: int,
     default_status: int = 200,
 ) -> bool | Coroutine[Any, Any, None]:
-    """Handle streaming, Arrow, storage, buffered struct, or tuple native handler returns from drive_native_batch."""
+    """Handle streaming, Arrow, storage, background, buffered struct, or tuple returns from drive_native_batch."""
+    if _is_background_response(raw):
+        return _dispatch_special_return(raw, request_id, submit_response, status_code=default_status)
     if isinstance(raw, _DIRECT_SUBMIT_TYPES):
         return _dispatch_special_return(raw, request_id, submit_response, status_code=default_status)
     if isinstance(raw, msgspec.Struct):
@@ -519,14 +529,21 @@ def _compile_worker_middleware_pipeline(
     compiled_handlers: Mapping[int, HandlerSpec],
     base_ctx: ExceptionDispatchContext,
     executor: ThreadPoolExecutor | None,
+    *,
+    contexts_premerged: bool = True,
 ) -> NextHandler:
     """Compile a worker-wide outer-to-inner middleware pipeline around route dispatch."""
-    base_coercer = functools.partial(_coerce_middleware_response, type_encoders=base_ctx.type_encoders)
     get_spec = compiled_handlers.get
 
     async def _worker_endpoint(request: Request) -> Response:
+        bg_tasks = _WORKER_MW_BG_TASKS.get()
         spec = get_spec(request.handler_id)
         if spec is None:
+            base_coercer = functools.partial(
+                _coerce_middleware_response,
+                type_encoders=base_ctx.type_encoders,
+                background_tasks=bg_tasks,
+            )
             response = cast(
                 "Response",
                 await handle_exception_async(
@@ -541,8 +558,15 @@ def _compile_worker_middleware_pipeline(
                 response = cast("Response", await apply_before_send_async(response, request, base_ctx.before_send))
             return response
 
-        effective_ctx = spec.exception_context if spec.exception_context is not None else base_ctx
-        coercer = functools.partial(_coerce_middleware_response, type_encoders=effective_ctx.type_encoders)
+        route_ctx = spec.exception_context
+        effective_ctx = (
+            base_ctx if route_ctx is None else (route_ctx if contexts_premerged else base_ctx.merge_route(route_ctx))
+        )
+        coercer = functools.partial(
+            _coerce_middleware_response,
+            type_encoders=effective_ctx.type_encoders,
+            background_tasks=bg_tasks,
+        )
         try:
             if spec.is_async:
                 raw = await spec.invoker(request)
@@ -561,6 +585,7 @@ def _compile_worker_middleware_pipeline(
                 request.request_id,
                 status_code=spec.status_code,
                 type_encoders=effective_ctx.type_encoders,
+                background_tasks=bg_tasks,
             )
         except Exception as exc:
             response = cast(
@@ -586,24 +611,43 @@ async def _run_worker_middleware_request(
     base_ctx: ExceptionDispatchContext,
     submit: Callable[[Any], None],
 ) -> None:
-    """Execute one request through the compiled worker middleware pipeline and submit the response."""
-    base_coercer = functools.partial(_coerce_middleware_response, type_encoders=base_ctx.type_encoders)
+    """Execute one request through the compiled worker middleware pipeline, submit, then run background tasks."""
+    bg_tasks: list[Any] = []
+    base_coercer = functools.partial(
+        _coerce_middleware_response,
+        type_encoders=base_ctx.type_encoders,
+        background_tasks=bg_tasks,
+    )
+    token = _WORKER_MW_BG_TASKS.set(bg_tasks)
     try:
-        response = await pipeline(request)
-    except Exception as exc:
-        response = cast(
-            "Response",
-            await handle_exception_async(
-                exc,
-                request,
-                base_ctx,
-                coerce_response=base_coercer,
-                run_before_send=False,
-            ),
-        )
+        try:
+            response: Any = await pipeline(request)
+        except Exception as exc:
+            bg_tasks.clear()
+            response = cast(
+                "Response",
+                await handle_exception_async(
+                    exc,
+                    request,
+                    base_ctx,
+                    coerce_response=base_coercer,
+                    run_before_send=False,
+                ),
+            )
+        if _is_background_response(response):
+            response = _coerce_middleware_response(
+                response,
+                request.request_id,
+                type_encoders=base_ctx.type_encoders,
+                background_tasks=bg_tasks,
+            )
+    finally:
+        _WORKER_MW_BG_TASKS.reset(token)
     if response.request_id == 0:
         response.request_id = request.request_id
     submit(response)
+    if bg_tasks:
+        await _run_background_tasks_async(bg_tasks)
 
 
 def _build_middleware_batch_coros(
@@ -615,75 +659,21 @@ def _build_middleware_batch_coros(
     active_submit: Callable[[Any], None],
     executor: ThreadPoolExecutor | None,
 ) -> list[Coroutine[Any, Any, None]]:
-    coros: list[Coroutine[Any, Any, None]] = []
-    base_coercer = functools.partial(_coerce_middleware_response, type_encoders=dispatch_ctx.type_encoders)
-
-    def _schedule_item(request: Request, spec: HandlerSpec | None) -> None:
-        async def _endpoint(req: Request) -> Response:
-            if spec is None:
-                resp = cast(
-                    "Response",
-                    await handle_exception_async(
-                        NotFoundException(),
-                        req,
-                        dispatch_ctx,
-                        coerce_response=base_coercer,
-                        run_before_send=False,
-                    ),
-                )
-                if dispatch_ctx.before_send:
-                    resp = cast("Response", await apply_before_send_async(resp, req, dispatch_ctx.before_send))
-                return resp
-            route_ctx = spec.exception_context
-            effective_ctx = (
-                dispatch_ctx
-                if route_ctx is None
-                else (route_ctx if contexts_premerged else dispatch_ctx.merge_route(route_ctx))
-            )
-            coercer = functools.partial(_coerce_middleware_response, type_encoders=effective_ctx.type_encoders)
-            try:
-                if spec.is_async:
-                    raw = await spec.invoker(req)
-                elif spec.sync_to_thread:
-                    active_exec = executor or get_worker_executor()
-                    raw = await asyncio.get_running_loop().run_in_executor(
-                        active_exec,
-                        functools.partial(contextvars.copy_context().run, spec.invoker, req),
-                    )
-                else:
-                    raw = spec.invoker(req)
-                if inspect.isawaitable(raw):
-                    raw = await raw
-                resp = _coerce_middleware_response(
-                    raw,
-                    req.request_id,
-                    status_code=spec.status_code,
-                    type_encoders=effective_ctx.type_encoders,
-                )
-            except Exception as exc:
-                resp = cast(
-                    "Response",
-                    await handle_exception_async(
-                        exc,
-                        req,
-                        effective_ctx,
-                        coerce_response=coercer,
-                        run_before_send=False,
-                    ),
-                )
-            if effective_ctx.before_send:
-                resp = cast("Response", await apply_before_send_async(resp, req, effective_ctx.before_send))
-            return resp
-
-        pipeline: NextHandler = compile_middleware_chain(app_middleware, _endpoint)
-        coros.append(_run_worker_middleware_request(pipeline, request, dispatch_ctx, active_submit))
-
-    for _idx, request, spec in partitioned.sync_native:
-        _schedule_item(request, spec)
-    for _idx, request, spec in partitioned.sync_thread:
-        _schedule_item(request, spec)
-    for _idx, request, spec in partitioned.async_native:
-        _schedule_item(request, spec)
+    batch_handlers: dict[int, HandlerSpec] = {}
+    requests: list[Request] = []
+    for group in (partitioned.sync_native, partitioned.sync_thread, partitioned.async_native):
+        for _idx, request, spec in group:
+            batch_handlers[request.handler_id] = spec
+            requests.append(request)
     for _idx, request in partitioned.unmatched:
-        _schedule_item(request, None)
-    return coros
+        requests.append(request)
+    if not requests:
+        return []
+    pipeline = _compile_worker_middleware_pipeline(
+        app_middleware,
+        batch_handlers,
+        dispatch_ctx,
+        executor,
+        contexts_premerged=contexts_premerged,
+    )
+    return [_run_worker_middleware_request(pipeline, request, dispatch_ctx, active_submit) for request in requests]

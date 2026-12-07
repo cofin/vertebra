@@ -299,33 +299,53 @@ def _normalize_routing_entry(
     entry: str | RoutingEngineConfig,
     *,
     is_async: bool,
-) -> str | RoutingEngineConfig:
-    """Normalize a single RoutingConfig engine string or EngineConfig entry."""
+) -> tuple[str | RoutingEngineConfig, bool]:
+    """Normalize a single RoutingConfig engine string or EngineConfig entry and report whether it changed."""
     if isinstance(entry, str):
-        return normalize_alchemy_url(entry, is_async=is_async)
+        normalized_url = normalize_alchemy_url(entry, is_async=is_async)
+        return normalized_url, normalized_url != entry
     normalized_url = normalize_alchemy_url(entry.connection_string, is_async=is_async)
     if normalized_url == entry.connection_string:
-        return entry
+        return entry, False
     copied = copy.copy(entry)
     copied.connection_string = normalized_url
-    return copied
+    return copied, True
 
 
 def _normalize_routing_config(routing_config: RoutingConfig, *, is_async: bool) -> RoutingConfig:
-    """Return a shallow-copied RoutingConfig with all primary, replica, and group engine URLs normalized."""
+    """Return routing_config unchanged when no URLs need rewriting, or a shallow copy with normalized URLs."""
+    changed = False
+    new_primary = routing_config.primary_connection_string
+    if new_primary is not None:
+        normalized_primary = normalize_alchemy_url(new_primary, is_async=is_async)
+        if normalized_primary != new_primary:
+            new_primary = normalized_primary
+            changed = True
+
+    new_replicas: list[str | RoutingEngineConfig] = []
+    for item in routing_config.read_replicas:
+        norm_item, item_changed = _normalize_routing_entry(item, is_async=is_async)
+        new_replicas.append(norm_item)
+        if item_changed:
+            changed = True
+
+    new_engines: dict[str, list[str | RoutingEngineConfig]] = {}
+    for group_name, entries in routing_config.engines.items():
+        norm_entries: list[str | RoutingEngineConfig] = []
+        for item in entries:
+            norm_item, item_changed = _normalize_routing_entry(item, is_async=is_async)
+            norm_entries.append(norm_item)
+            if item_changed:
+                changed = True
+        new_engines[group_name] = norm_entries
+
+    if not changed:
+        return routing_config
+
     normalized = copy.copy(routing_config)
-    if normalized.primary_connection_string is not None:
-        normalized.primary_connection_string = normalize_alchemy_url(
-            normalized.primary_connection_string,
-            is_async=is_async,
-        )
-    normalized.read_replicas = [
-        _normalize_routing_entry(item, is_async=is_async) for item in routing_config.read_replicas
-    ]
-    normalized.engines = {
-        group_name: [_normalize_routing_entry(item, is_async=is_async) for item in entries]
-        for group_name, entries in routing_config.engines.items()
-    }
+    normalized.primary_connection_string = new_primary
+    normalized.read_replicas = new_replicas
+    normalized.engines = new_engines
     return normalized
 
 

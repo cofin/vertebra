@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
-import sys
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 import anyio
 
+from vertebra.framework._store_utils import (
+    calculate_expires_at,
+    coerce_bytes,
+    ensure_utc,
+    register_with_litestar_store,
+    validate_ttl_seconds,
+    value_to_bytes,
+)
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.text import validate_identifier
 
@@ -49,7 +56,7 @@ class SQLAlchemyStore:
         """Initialize a SQLAlchemy Core key-value store from an engine or sessionmaker."""
         sa = ensure_module("sqlalchemy", package="sqlalchemy", install_package="sqlalchemy")
         sa_exc = ensure_module("sqlalchemy.exc", package="sqlalchemy", install_package="sqlalchemy")
-        _register_with_litestar()
+        register_with_litestar_store(SQLAlchemyStore)
 
         resolved_schema, resolved_table = _parse_table_and_schema(table_name, schema)
         kind, dialect_name = _inspect_target(engine_or_sessionmaker)
@@ -151,8 +158,10 @@ class SQLAlchemyStore:
             await anyio.to_thread.run_sync(self._drop_table_sync_session)
         self._table_ensured = False
 
-    async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+    async def get(self, key: str, renew_for: int | float | timedelta | None = None) -> bytes | None:
         """Retrieve value bytes for an unexpired key, optionally extending its expiration timestamp."""
+        if renew_for is not None:
+            validate_ttl_seconds(renew_for, param_name="renew_for")
         await self._ensure_table()
         if self._kind == "async_engine":
             if renew_for is not None:
@@ -166,11 +175,11 @@ class SQLAlchemyStore:
                 return await self._get_async_exec(session, key, renew_for, dialect)
         return await anyio.to_thread.run_sync(self._get_sync, key, renew_for)
 
-    async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
+    async def set(self, key: str, value: str | bytes, expires_in: int | float | timedelta | None = None) -> None:
         """Insert or update a key-value entry with optional TTL expiration."""
+        payload = value_to_bytes(value)
+        expires_at = calculate_expires_at(expires_in)
         await self._ensure_table()
-        payload = _value_to_bytes(value)
-        expires_at = _calculate_expires_at(expires_in)
         if self._kind == "async_engine":
             async with self._target.begin() as conn:
                 await self._upsert_async(conn, key, payload, expires_at, conn.dialect.name)
@@ -350,7 +359,8 @@ class SQLAlchemyStore:
             return
         ins = self._sa.insert(self._table).values(key=key, value=payload, expires_at=bound_exp)
         try:
-            await executor.execute(ins)
+            async with executor.begin_nested():
+                await executor.execute(ins)
         except self._sa_exc.IntegrityError:
             await executor.execute(upd)
 
@@ -373,7 +383,8 @@ class SQLAlchemyStore:
             return
         ins = self._sa.insert(self._table).values(key=key, value=payload, expires_at=bound_exp)
         try:
-            executor.execute(ins)
+            with executor.begin_nested():
+                executor.execute(ins)
         except self._sa_exc.IntegrityError:
             executor.execute(upd)
 
@@ -381,7 +392,7 @@ class SQLAlchemyStore:
         self,
         executor: Any,
         key: str,
-        renew_for: int | timedelta | None,
+        renew_for: int | float | timedelta | None,
         dialect: str,
     ) -> bytes | None:
         now = datetime.now(UTC)
@@ -393,11 +404,11 @@ class SQLAlchemyStore:
         row = (await executor.execute(stmt)).first()
         if row is None:
             return None
-        expires_dt = _ensure_utc(row[1])
+        expires_dt = ensure_utc(row[1])
         if expires_dt is not None and expires_dt <= now:
             return None
         if renew_for is not None:
-            new_exp = _calculate_expires_at(renew_for, now)
+            new_exp = calculate_expires_at(renew_for, now, param_name="renew_for")
             bound_new_exp = _bind_timestamp(new_exp, dialect) if new_exp is not None else None
             upd = (
                 self._sa.update(self._table)
@@ -405,13 +416,13 @@ class SQLAlchemyStore:
                 .values(expires_at=bound_new_exp)
             )
             await executor.execute(upd)
-        return _coerce_bytes(row[0])
+        return coerce_bytes(row[0])
 
     def _get_sync_exec(
         self,
         executor: Any,
         key: str,
-        renew_for: int | timedelta | None,
+        renew_for: int | float | timedelta | None,
         dialect: str,
     ) -> bytes | None:
         now = datetime.now(UTC)
@@ -423,11 +434,11 @@ class SQLAlchemyStore:
         row = executor.execute(stmt).first()
         if row is None:
             return None
-        expires_dt = _ensure_utc(row[1])
+        expires_dt = ensure_utc(row[1])
         if expires_dt is not None and expires_dt <= now:
             return None
         if renew_for is not None:
-            new_exp = _calculate_expires_at(renew_for, now)
+            new_exp = calculate_expires_at(renew_for, now, param_name="renew_for")
             bound_new_exp = _bind_timestamp(new_exp, dialect) if new_exp is not None else None
             upd = (
                 self._sa.update(self._table)
@@ -435,7 +446,7 @@ class SQLAlchemyStore:
                 .values(expires_at=bound_new_exp)
             )
             executor.execute(upd)
-        return _coerce_bytes(row[0])
+        return coerce_bytes(row[0])
 
     async def _exists_async(self, executor: Any, key: str, dialect: str) -> bool:
         now = datetime.now(UTC)
@@ -447,7 +458,7 @@ class SQLAlchemyStore:
         row = (await executor.execute(stmt)).first()
         if row is None:
             return False
-        expires_dt = _ensure_utc(row[0])
+        expires_dt = ensure_utc(row[0])
         return expires_dt is None or expires_dt > now
 
     async def _expires_in_async(self, executor: Any, key: str, dialect: str) -> int | None:
@@ -460,7 +471,7 @@ class SQLAlchemyStore:
         row = (await executor.execute(stmt)).first()
         if row is None:
             return None
-        expires_dt = _ensure_utc(row[0])
+        expires_dt = ensure_utc(row[0])
         if expires_dt is None:
             return None
         remaining = (expires_dt - datetime.now(UTC)).total_seconds()
@@ -468,7 +479,7 @@ class SQLAlchemyStore:
             return None
         return int(remaining)
 
-    def _get_sync(self, key: str, renew_for: int | timedelta | None) -> bytes | None:
+    def _get_sync(self, key: str, renew_for: int | float | timedelta | None) -> bytes | None:
         if self._kind == "sync_engine":
             if renew_for is not None:
                 with self._target.begin() as conn:
@@ -517,7 +528,7 @@ class SQLAlchemyStore:
                 row = session.execute(stmt).first()
         if row is None:
             return False
-        expires_dt = _ensure_utc(row[0])
+        expires_dt = ensure_utc(row[0])
         return expires_dt is None or expires_dt > now
 
     def _expires_in_sync(self, key: str) -> int | None:
@@ -541,7 +552,7 @@ class SQLAlchemyStore:
                 row = session.execute(stmt).first()
         if row is None:
             return None
-        expires_dt = _ensure_utc(row[0])
+        expires_dt = ensure_utc(row[0])
         if expires_dt is None:
             return None
         remaining = (expires_dt - datetime.now(UTC)).total_seconds()
@@ -560,9 +571,6 @@ class SQLAlchemyStore:
             stmt = self._delete_expired_stmt(now, dialect)
             result = session.execute(stmt)
             return _normalize_rowcount(result.rowcount)
-
-
-_LITESTAR_REGISTERED = False
 
 
 def _parse_table_and_schema(table_name: str, schema: str | None) -> tuple[str | None, str]:
@@ -609,61 +617,12 @@ def _inspect_target(target: Any) -> tuple[_TargetKind, str | None]:
     raise TypeError(msg)
 
 
-def _calculate_expires_at(
-    expires_in: int | timedelta | None,
-    now: datetime | None = None,
-) -> datetime | None:
-    """Compute a UTC expiration timestamp from a duration, returning an expired timestamp for non-positive values."""
-    if expires_in is None:
-        return None
-    base = datetime.now(UTC) if now is None else now
-    seconds = expires_in.total_seconds() if isinstance(expires_in, timedelta) else float(expires_in)
-    if seconds <= 0:
-        return base - timedelta(seconds=1)
-    return base + timedelta(seconds=seconds)
-
-
 def _bind_timestamp(value: datetime, dialect: str) -> datetime:
     """Convert a UTC timestamp into the dialect's expected naive or aware representation."""
     utc_dt = value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
     if dialect.lower() in {"mysql", "mariadb"}:
         return utc_dt.replace(tzinfo=None)
     return utc_dt
-
-
-def _ensure_utc(value: Any) -> datetime | None:
-    """Normalize a database datetime value to timezone-aware UTC."""
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-    text = str(value).strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = f"{text[:-1]}+00:00"
-    parsed = datetime.fromisoformat(text)
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
-
-
-def _value_to_bytes(value: str | bytes) -> bytes:
-    """Encode string or bytes-like input values to UTF-8 ``bytes``."""
-    if isinstance(value, str):
-        return value.encode("utf-8")
-    return bytes(value)
-
-
-def _coerce_bytes(value: Any) -> bytes:
-    """Coerce a database binary value to ``bytes``."""
-    if value is None:
-        return b""
-    if isinstance(value, bytes):
-        return value
-    if isinstance(value, (bytearray, memoryview)):
-        return bytes(value)
-    if isinstance(value, str):
-        return value.encode("utf-8")
-    return bytes(value)
 
 
 def _normalize_rowcount(rowcount: Any) -> int:
@@ -673,17 +632,4 @@ def _normalize_rowcount(rowcount: Any) -> int:
     return int(rowcount)
 
 
-def _register_with_litestar() -> None:
-    """Register ``SQLAlchemyStore`` with ``litestar.stores.base.Store`` only when Litestar is already loaded."""
-    global _LITESTAR_REGISTERED
-    if _LITESTAR_REGISTERED or "litestar" not in sys.modules:
-        return
-    base_mod = import_optional("litestar.stores.base")
-    if base_mod is not None:
-        register_fn = getattr(base_mod.Store, "register", None)
-        if callable(register_fn):
-            register_fn(SQLAlchemyStore)
-            _LITESTAR_REGISTERED = True
-
-
-_register_with_litestar()
+register_with_litestar_store(SQLAlchemyStore)

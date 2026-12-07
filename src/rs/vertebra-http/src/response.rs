@@ -3373,4 +3373,49 @@ mod tests {
         assert_eq!(records[4]["status"], 405);
         assert_eq!(records[5]["status"], 204);
     }
+
+    #[test]
+    fn server_state_text_request_logging_formats_key_value_not_literal_text() {
+        use crate::access_log::{RequestLoggingOffloadConfig, StructuredLogContext};
+
+        let cfg = ServerConfig {
+            request_logging: Some(RequestLoggingOffloadConfig {
+                enabled: true,
+                request_fields: vec!["method".to_string(), "path".to_string()],
+                response_fields: vec!["status".to_string()],
+                format: Some("text".to_string()),
+                ..RequestLoggingOffloadConfig::default()
+            }),
+            ..ServerConfig::default()
+        };
+        let router = Router::from_entries(Vec::new()).unwrap();
+        let (dispatcher, _batch_rx) = Dispatcher::new_direct(4);
+        let (tx, _rx) = mpsc::channel(4);
+        let state = ServerState::new(
+            Arc::new(router),
+            Arc::new(dispatcher),
+            Arc::new(cfg),
+            vec![tx],
+        );
+        let logger = state.access_logger.as_ref().expect("access logger active");
+        let formatted = logger.format_structured(&StructuredLogContext {
+            method: "POST",
+            path: "/orders",
+            query: None,
+            protocol: "HTTP/1.1",
+            scheme: "https",
+            host: "api.example.com",
+            client_ip: "127.0.0.1",
+            referer: "-",
+            user_agent: "test",
+            request_id: None,
+            trace_context: None,
+            request_headers: None,
+            status: 201,
+            response_bytes: 12,
+            duration_micros: 200,
+            response_headers: None,
+        });
+        assert_eq!(formatted, "method=POST path=/orders status=201");
+    }
 }

@@ -429,41 +429,6 @@ class Vertebra:
         return self._request_logging_config
 
     @property
-    def _vertebra_offload_config_json(self) -> str | None:
-        """Serialized JSON offload plan consumed by ``vertebra-http`` via ``VERTEBRA_OFFLOAD_CONFIG``."""
-        plan = self.build_offload_plan()
-        return plan.to_server_config_json() if plan is not None else None
-
-    def build_offload_plan(self) -> OffloadPlan | None:
-        """Build a framework-neutral Rust ``OffloadPlan`` from configured native offload policies."""
-        cors_spec = self._cors_config.to_offload_spec() if self._cors_config is not None else None
-        compression_spec = self._compression_config.to_offload_spec() if self._compression_config is not None else None
-        proxy_spec = self._proxy_headers_config.to_offload_spec() if self._proxy_headers_config is not None else None
-        hosts_spec = self._allowed_hosts_config.to_offload_spec() if self._allowed_hosts_config is not None else None
-        logging_spec = (
-            self._request_logging_config.to_offload_spec()
-            if self._request_logging_config is not None and self._request_logging_config.enabled
-            else None
-        )
-        if (
-            cors_spec is None
-            and compression_spec is None
-            and proxy_spec is None
-            and hosts_spec is None
-            and logging_spec is None
-        ):
-            return None
-        return OffloadPlan(
-            compression=compression_spec,
-            cors=cors_spec,
-            static_mounts=(),
-            openapi=None,
-            proxy_headers=proxy_spec,
-            allowed_hosts=hosts_spec,
-            request_logging=logging_spec,
-        )
-
-    @property
     def exception_handlers(self) -> dict[int | type[Exception], Callable[..., Any]]:
         """Shallow copy of registered exception handlers keyed by status code or exception type."""
         return dict(self._exception_handlers)
@@ -527,6 +492,41 @@ class Vertebra:
     def debug(self) -> bool:
         """Whether debug/development mode is enabled on this application."""
         return self._debug
+
+    @property
+    def _vertebra_offload_config_json(self) -> str | None:
+        """Serialized JSON offload plan consumed by ``vertebra-http`` via ``VERTEBRA_OFFLOAD_CONFIG``."""
+        plan = self.build_offload_plan()
+        return plan.to_server_config_json() if plan is not None else None
+
+    def build_offload_plan(self) -> OffloadPlan | None:
+        """Build a framework-neutral Rust ``OffloadPlan`` from configured native offload policies."""
+        cors_spec = self._cors_config.to_offload_spec() if self._cors_config is not None else None
+        compression_spec = self._compression_config.to_offload_spec() if self._compression_config is not None else None
+        proxy_spec = self._proxy_headers_config.to_offload_spec() if self._proxy_headers_config is not None else None
+        hosts_spec = self._allowed_hosts_config.to_offload_spec() if self._allowed_hosts_config is not None else None
+        logging_spec = (
+            self._request_logging_config.to_offload_spec()
+            if self._request_logging_config is not None and self._request_logging_config.can_offload_to_rust
+            else None
+        )
+        if (
+            cors_spec is None
+            and compression_spec is None
+            and proxy_spec is None
+            and hosts_spec is None
+            and logging_spec is None
+        ):
+            return None
+        return OffloadPlan(
+            compression=compression_spec,
+            cors=cors_spec,
+            static_mounts=(),
+            openapi=None,
+            proxy_headers=proxy_spec,
+            allowed_hosts=hosts_spec,
+            request_logging=logging_spec,
+        )
 
     def publish_discovery_document(self, document: DiscoveryDocument) -> bool:
         """Store a discovery document and hand it to the ingress when one is running.

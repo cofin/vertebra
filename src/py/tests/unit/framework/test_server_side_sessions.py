@@ -233,13 +233,9 @@ def test_session_mutable_mapping_and_state_flags() -> None:
 
 
 def test_server_side_session_config_validation() -> None:
-    """Verify required secret, default __Host- naming, RFC 6265bis rules, SameSite, and max_age checks."""
+    """Verify required secret, default __Host- naming, RFC 6265bis rules, SameSite, and middleware factory."""
     with pytest.raises(TypeError):
         cast("Any", ServerSideSessionConfig)()
-
-    for bad_secret in ("", "   ", b"", b" \t\n "):
-        with pytest.raises(ValueError, match="secret"):
-            ServerSideSessionConfig(secret=bad_secret)
 
     bytes_cfg = ServerSideSessionConfig(secret=b"raw-secret-bytes")
     assert bytes_cfg.effective_cookie_name == "__Host-session"
@@ -259,18 +255,6 @@ def test_server_side_session_config_validation() -> None:
     scoped_domain_cfg = ServerSideSessionConfig(secret=_TEST_SECRET, secure=True, domain="example.com")
     assert scoped_domain_cfg.effective_cookie_name == "session"
 
-    with pytest.raises(ValueError, match="__Host-"):
-        ServerSideSessionConfig(secret=_TEST_SECRET, cookie_name="__Host-sid", secure=False)
-
-    with pytest.raises(ValueError, match="__Host-"):
-        ServerSideSessionConfig(secret=_TEST_SECRET, cookie_name="__Host-sid", secure=True, path="/app")
-
-    with pytest.raises(ValueError, match="__Host-"):
-        ServerSideSessionConfig(secret=_TEST_SECRET, cookie_name="__Host-sid", secure=True, domain="example.com")
-
-    with pytest.raises(ValueError, match="__Secure-"):
-        ServerSideSessionConfig(secret=_TEST_SECRET, cookie_name="__Secure-sid", secure=False)
-
     secure_prefix_cfg = ServerSideSessionConfig(
         secret=_TEST_SECRET,
         cookie_name="__Secure-sid",
@@ -280,27 +264,8 @@ def test_server_side_session_config_validation() -> None:
     )
     assert secure_prefix_cfg.effective_cookie_name == "__Secure-sid"
 
-    with pytest.raises(ValueError, match="samesite"):
-        ServerSideSessionConfig(secret=_TEST_SECRET, samesite="none", secure=False)
-
     none_samesite_cfg = ServerSideSessionConfig(secret=_TEST_SECRET, samesite="none", secure=True)
     assert none_samesite_cfg.samesite == "none"
-
-    for bad_max_age in (0, -10, False, True):
-        with pytest.raises(ValueError, match="max_age"):
-            ServerSideSessionConfig(secret=_TEST_SECRET, max_age=bad_max_age)
-
-    with pytest.raises(ValueError, match="store"):
-        ServerSideSessionConfig(secret=_TEST_SECRET, store="   ")
-
-    with pytest.raises(ValueError, match="cookie_name"):
-        ServerSideSessionConfig(secret=_TEST_SECRET, cookie_name="bad;name")
-
-    with pytest.raises(ValueError, match="path"):
-        ServerSideSessionConfig(secret=_TEST_SECRET, path="/;bad")
-
-    with pytest.raises(ValueError, match="domain"):
-        ServerSideSessionConfig(secret=_TEST_SECRET, domain="bad.com; Path=/")
 
     list_excludes = ServerSideSessionConfig(
         secret=_TEST_SECRET,
@@ -311,6 +276,60 @@ def test_server_side_session_config_validation() -> None:
     mw = list_excludes.middleware()
     assert isinstance(mw, ServerSideSessionMiddleware)
     assert isinstance(mw, MiddlewareProtocol)
+
+
+@pytest.mark.parametrize(
+    "bad_secret",
+    [
+        pytest.param("", id="empty-str"),
+        pytest.param("   ", id="whitespace-str"),
+        pytest.param(b"", id="empty-bytes"),
+        pytest.param(b" \t\n ", id="whitespace-bytes"),
+    ],
+)
+def test_server_side_session_config_rejects_invalid_secret(bad_secret: str | bytes) -> None:
+    """ServerSideSessionConfig rejects empty or whitespace-only secrets."""
+    with pytest.raises(ValueError, match="secret"):
+        ServerSideSessionConfig(secret=bad_secret)
+
+
+@pytest.mark.parametrize(
+    "bad_max_age",
+    [
+        pytest.param(0, id="zero"),
+        pytest.param(-10, id="negative"),
+        pytest.param(False, id="bool-false"),
+        pytest.param(True, id="bool-true"),
+    ],
+)
+def test_server_side_session_config_rejects_invalid_max_age(bad_max_age: int) -> None:
+    """ServerSideSessionConfig rejects non-positive or boolean max_age values."""
+    with pytest.raises(ValueError, match="max_age"):
+        ServerSideSessionConfig(secret=_TEST_SECRET, max_age=bad_max_age)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error_match"),
+    [
+        pytest.param({"cookie_name": "__Host-sid", "secure": False}, "__Host-", id="host-insecure"),
+        pytest.param({"cookie_name": "__Host-sid", "secure": True, "path": "/app"}, "__Host-", id="host-scoped-path"),
+        pytest.param(
+            {"cookie_name": "__Host-sid", "secure": True, "domain": "example.com"},
+            "__Host-",
+            id="host-domain",
+        ),
+        pytest.param({"cookie_name": "__Secure-sid", "secure": False}, "__Secure-", id="secure-insecure"),
+        pytest.param({"samesite": "none", "secure": False}, "samesite", id="samesite-none-insecure"),
+        pytest.param({"store": "   "}, "store", id="blank-store"),
+        pytest.param({"cookie_name": "bad;name"}, "cookie_name", id="invalid-cookie-name"),
+        pytest.param({"path": "/;bad"}, "path", id="invalid-path"),
+        pytest.param({"domain": "bad.com; Path=/"}, "domain", id="invalid-domain"),
+    ],
+)
+def test_server_side_session_config_rejects_invalid_options(kwargs: dict[str, Any], error_match: str) -> None:
+    """ServerSideSessionConfig enforces RFC 6265bis cookie rules and field validation."""
+    with pytest.raises(ValueError, match=error_match):
+        ServerSideSessionConfig(secret=_TEST_SECRET, **kwargs)
 
 
 def test_memory_store_end_to_end_sync_test_client() -> None:
@@ -420,7 +439,18 @@ def test_emptying_existing_session_deletes_store_key_and_expires_cookie() -> Non
         assert "session" not in client.cookies
 
 
-def test_tampered_and_malformed_cookies_ignored_without_store_lookup() -> None:
+@pytest.mark.parametrize(
+    "cookie_case",
+    [
+        pytest.param("tampered-sig", id="tampered-sig"),
+        pytest.param("forged-sid", id="forged-sid"),
+        pytest.param("unsigned", id="unsigned"),
+        pytest.param("missing-sid", id="missing-sid"),
+        pytest.param("missing-sig", id="missing-sig"),
+        pytest.param("empty", id="empty"),
+    ],
+)
+def test_tampered_and_malformed_cookies_ignored_without_store_lookup(cookie_case: str) -> None:
     """Tampered, unsigned, or malformed cookies are silently ignored and never passed to store.get."""
     spy = _SpyStore()
     app = _build_session_app(spy, secure=False)
@@ -430,22 +460,19 @@ def test_tampered_and_malformed_cookies_ignored_without_store_lookup() -> None:
         valid_cookie = client.cookies["session"]
         valid_sid, _dot, valid_sig = valid_cookie.rpartition(".")
         tampered_sig = ("0" if valid_sig[0] != "0" else "1") + valid_sig[1:]
-
+        cookie_values = {
+            "tampered-sig": f"{valid_sid}.{tampered_sig}",
+            "forged-sid": f"forged-sid.{valid_sig}",
+            "unsigned": "unsigned-only-value",
+            "missing-sid": ".missing-sid",
+            "missing-sig": "missing-sig.",
+            "empty": "",
+        }
         spy.get_calls.clear()
-        bad_cookies = [
-            f"{valid_sid}.{tampered_sig}",
-            f"forged-sid.{valid_sig}",
-            "unsigned-only-value",
-            ".missing-sid",
-            "missing-sig.",
-            "",
-        ]
-        for bad in bad_cookies:
-            resp = client.get("/me", headers={"cookie": f"session={bad}"})
-            assert resp.status_code == 200
-            assert resp.json() == {"data": {}, "sid": None}
-            assert resp.get_headers("set-cookie") == []
-
+        resp = client.get("/me", headers={"cookie": f"session={cookie_values[cookie_case]}"})
+        assert resp.status_code == 200
+        assert resp.json() == {"data": {}, "sid": None}
+        assert resp.get_headers("set-cookie") == []
         assert spy.get_calls == []
 
 
