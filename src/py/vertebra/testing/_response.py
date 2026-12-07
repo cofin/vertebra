@@ -13,6 +13,7 @@ from vertebra.utils.serializers import decode_json
 __all__ = (
     "ResponseHeaders",
     "TestResponse",
+    "apply_set_cookies",
     "parse_set_cookie",
 )
 
@@ -84,7 +85,8 @@ class TestResponse:
             raw_content = bytes(content)
             self._content = raw_content
             self._chunks = (raw_content,) if raw_content else ()
-        self._cookies: dict[str, str] = _extract_response_cookies(self._headers.get_all("set-cookie"))
+        self._cookies: dict[str, str] = {}
+        apply_set_cookies(self._cookies, self._headers.get_all("set-cookie"))
 
     @property
     def status_code(self) -> int:
@@ -207,6 +209,19 @@ class TestResponse:
             yield trailing
 
 
+def apply_set_cookies(cookies: dict[str, str], set_cookie_headers: Sequence[str]) -> None:
+    """Apply ``Set-Cookie`` header mutations in order onto ``cookies``, removing expired entries."""
+    for header in set_cookie_headers:
+        parsed = parse_set_cookie(header)
+        if parsed is None:
+            continue
+        name, value, expired = parsed
+        if expired:
+            cookies.pop(name, None)
+        else:
+            cookies[name] = value
+
+
 def parse_set_cookie(header_value: str) -> tuple[str, str, bool] | None:
     """Parse a ``Set-Cookie`` header value into ``(name, value, expired)`` or ``None`` if malformed."""
     parts = header_value.split(";")
@@ -249,21 +264,6 @@ def _parse_http_datetime(value: str) -> datetime.datetime | None:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=datetime.UTC)
     return parsed.astimezone(datetime.UTC)
-
-
-def _extract_response_cookies(set_cookie_headers: Sequence[str]) -> dict[str, str]:
-    """Parse ``Set-Cookie`` response headers into active cookie key/value pairs."""
-    cookies: dict[str, str] = {}
-    for header in set_cookie_headers:
-        parsed = parse_set_cookie(header)
-        if parsed is None:
-            continue
-        name, value, expired = parsed
-        if expired:
-            cookies.pop(name, None)
-        else:
-            cookies[name] = value
-    return cookies
 
 
 def _build_sse_event(

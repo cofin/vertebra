@@ -831,3 +831,129 @@ def test_http_exception_raises_no_server_exception_in_strict_mode() -> None:
         assert denied.json()["detail"] == "forbidden"
         with pytest.raises(ValueError, match="kaboom"):
             client.get("/explode")
+
+
+def _build_unserializable_app(seen_after: list[str]) -> Vertebra:
+    """Construct an app with sync, async, and awaitable-returning handlers producing unserializable values."""
+
+    def record_after(exc: Exception, _request: Request) -> None:
+        seen_after.append(type(exc).__name__)
+
+    def add_trace_header(response: Response, _request: Request) -> Response:
+        response.set_header_if_absent("x-hook", "ran")
+        return response
+
+    @get("/bad-sync")
+    def bad_sync() -> Any:
+        return object()
+
+    @get("/bad-async")
+    async def bad_async() -> Any:
+        return object()
+
+    async def _produce_unserializable() -> Any:
+        return object()
+
+    @get("/bad-awaitable")
+    def bad_awaitable() -> Any:
+        return _produce_unserializable()
+
+    return Vertebra(
+        route_handlers=[bad_sync, bad_async, bad_awaitable],
+        after_exception=[record_after],
+        before_send=[add_trace_header],
+    )
+
+
+def test_sync_client_unserializable_response_policy_and_strict_mode() -> None:
+    """Verify coercion failures route through exception hooks when lenient and raise ``TypeError`` when strict."""
+    seen_after: list[str] = []
+    app = _build_unserializable_app(seen_after)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        for path in ("/bad-sync", "/bad-async", "/bad-awaitable"):
+            res = client.get(path)
+            assert res.status_code == 500
+            assert res.headers["x-hook"] == "ran"
+
+    assert seen_after == ["TypeError", "TypeError", "TypeError"]
+
+    with TestClient(app, raise_server_exceptions=True) as strict_client:
+        for path in ("/bad-sync", "/bad-async", "/bad-awaitable"):
+            with pytest.raises(TypeError):
+                strict_client.get(path)
+
+
+@pytest.mark.anyio
+async def test_async_client_unserializable_response_policy_and_strict_mode() -> None:
+    """Verify ``AsyncTestClient`` routes coercion failures to 500 + hooks or raises ``TypeError`` when strict."""
+    seen_after: list[str] = []
+    app = _build_unserializable_app(seen_after)
+
+    async with AsyncTestClient(app, raise_server_exceptions=False) as client:
+        for path in ("/bad-sync", "/bad-async", "/bad-awaitable"):
+            res = await client.get(path)
+            assert res.status_code == 500
+            assert res.headers["x-hook"] == "ran"
+
+    assert seen_after == ["TypeError", "TypeError", "TypeError"]
+
+    async with AsyncTestClient(app, raise_server_exceptions=True) as strict_client:
+        for path in ("/bad-sync", "/bad-async", "/bad-awaitable"):
+            with pytest.raises(TypeError):
+                await strict_client.get(path)
+
+
+def test_stream_errors_surface_when_raise_server_exceptions_enabled() -> None:
+    """Verify mid-stream sync and async generator errors surface when ``raise_server_exceptions=True``."""
+
+    @get("/broken-sync-stream")
+    def broken_sync_stream() -> Iterator[bytes]:
+        yield b"part-1"
+        msg = "sync stream failed"
+        raise RuntimeError(msg)
+
+    @get("/broken-async-stream")
+    async def broken_async_stream() -> AsyncIterator[bytes]:
+        yield b"part-1"
+        msg = "async stream failed"
+        raise RuntimeError(msg)
+
+    app = Vertebra(route_handlers=[broken_sync_stream, broken_async_stream])
+
+    with TestClient(app, raise_server_exceptions=False) as lenient:
+        sync_res = lenient.get("/broken-sync-stream")
+        assert sync_res.status_code == 200
+        assert sync_res.content == b"part-1"
+
+        async_res = lenient.get("/broken-async-stream")
+        assert async_res.status_code == 200
+        assert async_res.content == b"part-1"
+
+    with TestClient(app, raise_server_exceptions=True) as strict:
+        with pytest.raises(RuntimeError, match="Streaming response terminated with an error"):
+            strict.get("/broken-sync-stream")
+        with pytest.raises(RuntimeError, match="Streaming response terminated with an error"):
+            strict.get("/broken-async-stream")
+
+
+@pytest.mark.anyio
+async def test_async_client_stream_errors_surface_when_strict() -> None:
+    """Verify ``AsyncTestClient`` surfaces mid-stream generator errors when ``raise_server_exceptions=True``."""
+
+    @get("/broken-async-stream")
+    async def broken_async_stream() -> AsyncIterator[bytes]:
+        yield b"chunk-1"
+        msg = "async stream failed"
+        raise RuntimeError(msg)
+
+    app = Vertebra(route_handlers=[broken_async_stream])
+
+    async with AsyncTestClient(app, raise_server_exceptions=False) as lenient:
+        res = await lenient.get("/broken-async-stream")
+        assert res.status_code == 200
+        assert res.content == b"chunk-1"
+
+    async with AsyncTestClient(app, raise_server_exceptions=True) as strict:
+        with pytest.raises(RuntimeError, match="Streaming response terminated with an error"):
+            await strict.get("/broken-async-stream")

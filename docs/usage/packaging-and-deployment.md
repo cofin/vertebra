@@ -121,13 +121,19 @@ COPY --from=builder /app/pyproject.toml /app/
 COPY --from=builder /app/app /app/app
 
 EXPOSE 8000
-CMD ["vtb", "run", "app:app", "--topology", "embedded", "--host", "0.0.0.0", "--port", "8000"]
+CMD [
+    "vtb", "run", "app:app",
+    "--topology", "embedded",
+    "--host", "0.0.0.0",
+    "--port", "8000",
+]
 ```
 
 Verify the container keeps the GIL disabled at runtime:
 
 ```bash
-docker run --rm myapp:3.15t python -c "import sys; assert sys._is_gil_enabled() is False"
+docker run --rm myapp:3.15t \
+    python -c "import sys; assert sys._is_gil_enabled() is False"
 ```
 
 Setting `PYTHON_GIL=0` prevents CPython from re-enabling the GIL if a third-party C extension does not declare `Py_MOD_GIL_NOT_USED`. Before building containers, run `vtb build --standalone --target linux-x86_64 --python-version 3.15t`: Vertebra inspects `uv.lock` and `pylock.toml` before staging and prints an early warning (while exiting `0`, and recording `freethreaded_sdist_warnings` in `manifest.json`) for any dependency that lacks compatible pure-Python or free-threaded (`cp315t` / `abi3t`) wheels.

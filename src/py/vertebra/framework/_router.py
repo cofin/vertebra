@@ -234,98 +234,124 @@ class Route(msgspec.Struct, frozen=True, gc=False):
             result = f"{result}/"
         return result
 
-    @staticmethod
-    def _format_param(spec: ParamSpec, value: Any) -> str:
+    @classmethod
+    def _format_param(cls, spec: ParamSpec, value: Any) -> str:
         """Validate and percent-encode a single path parameter value according to its ParamSpec."""
         param_type = spec.param_type
         if param_type in {"int", "i64", "u64"}:
-            if isinstance(value, bool):
-                msg = f"Invalid {param_type} path parameter {spec.name!r}: booleans are not valid integers"
-                raise NoRouteMatchFoundException(msg)
-            if isinstance(value, int):
-                int_val = value
-            elif isinstance(value, str):
-                if not value or value != value.strip() or "_" in value:
-                    msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
-                    raise NoRouteMatchFoundException(msg)
-                try:
-                    int_val = int(value, 10)
-                except ValueError as exc:
-                    msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
-                    raise NoRouteMatchFoundException(msg) from exc
-            else:
-                msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
-                raise NoRouteMatchFoundException(msg)
-            if param_type == "u64" and (int_val < 0 or int_val > _U64_MAX):
-                msg = f"Invalid u64 path parameter {spec.name!r}: {int_val!r} out of range"
-                raise NoRouteMatchFoundException(msg)
-            if param_type == "i64" and (int_val < _I64_MIN or int_val > _I64_MAX):
-                msg = f"Invalid i64 path parameter {spec.name!r}: {int_val!r} out of range"
-                raise NoRouteMatchFoundException(msg)
-            return str(int_val)
-
+            return cls._format_int_param(spec, value)
         if param_type in {"float", "f64"}:
-            if isinstance(value, bool):
-                msg = f"Invalid {param_type} path parameter {spec.name!r}: booleans are not valid floats"
-                raise NoRouteMatchFoundException(msg)
-            if isinstance(value, (int, float)):
-                float_val = float(value)
-            elif isinstance(value, str):
-                if not value or value != value.strip() or "_" in value:
-                    msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
-                    raise NoRouteMatchFoundException(msg)
-                try:
-                    float_val = float(value)
-                except ValueError as exc:
-                    msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
-                    raise NoRouteMatchFoundException(msg) from exc
-            else:
-                msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
-                raise NoRouteMatchFoundException(msg)
-            if not math.isfinite(float_val):
-                msg = f"Invalid {param_type} path parameter {spec.name!r}: non-finite float {value!r}"
-                raise NoRouteMatchFoundException(msg)
-            return str(float_val)
-
+            return cls._format_float_param(spec, value)
         if param_type == "bool":
-            if not isinstance(value, bool):
-                msg = f"Invalid bool path parameter {spec.name!r}: {value!r}"
-                raise NoRouteMatchFoundException(msg)
-            return "true" if value else "false"
-
+            return cls._format_bool_param(spec, value)
         if param_type == "uuid":
-            if isinstance(value, UUID):
-                return str(value)
-            if isinstance(value, str):
-                try:
-                    return str(UUID(value))
-                except ValueError as exc:
-                    msg = f"Invalid uuid path parameter {spec.name!r}: {value!r}"
-                    raise NoRouteMatchFoundException(msg) from exc
-            msg = f"Invalid uuid path parameter {spec.name!r}: {value!r}"
-            raise NoRouteMatchFoundException(msg)
-
+            return cls._format_uuid_param(spec, value)
         if param_type in {"str", "string"}:
-            raw = str(value)
-            decoded = urllib.parse.unquote(raw)
-            if not raw or raw in {".", ".."} or decoded in {".", ".."} or "/" in raw or "/" in decoded:
-                msg = f"Invalid string path parameter {spec.name!r}: {value!r}"
-                raise NoRouteMatchFoundException(msg)
-            return urllib.parse.quote(raw, safe="")
-
+            return cls._format_str_param(spec, value)
         if param_type == "path":
-            raw = str(value)
-            encoded_parts: list[str] = []
-            for part in raw.split("/"):
-                decoded_part = urllib.parse.unquote(part)
-                if not part or part in {".", ".."} or decoded_part in {".", ".."} or "/" in decoded_part:
-                    msg = f"Invalid path parameter {spec.name!r}: {value!r}"
-                    raise NoRouteMatchFoundException(msg)
-                encoded_parts.append(urllib.parse.quote(part, safe=""))
-            return "/".join(encoded_parts)
-
+            return cls._format_path_param(spec, value)
         msg = f"Unsupported path parameter type {param_type!r} for {spec.name!r}"
         raise NoRouteMatchFoundException(msg)
+
+    @staticmethod
+    def _format_int_param(spec: ParamSpec, value: Any) -> str:
+        """Validate and format an integer path parameter (int, i64, or u64)."""
+        param_type = spec.param_type
+        if isinstance(value, bool):
+            msg = f"Invalid {param_type} path parameter {spec.name!r}: booleans are not valid integers"
+            raise NoRouteMatchFoundException(msg)
+        if isinstance(value, int):
+            int_val = value
+        elif isinstance(value, str):
+            if not value or value != value.strip() or "_" in value:
+                msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
+                raise NoRouteMatchFoundException(msg)
+            try:
+                int_val = int(value, 10)
+            except ValueError as exc:
+                msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
+                raise NoRouteMatchFoundException(msg) from exc
+        else:
+            msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
+            raise NoRouteMatchFoundException(msg)
+        if param_type == "u64" and (int_val < 0 or int_val > _U64_MAX):
+            msg = f"Invalid u64 path parameter {spec.name!r}: {int_val!r} out of range"
+            raise NoRouteMatchFoundException(msg)
+        if param_type == "i64" and (int_val < _I64_MIN or int_val > _I64_MAX):
+            msg = f"Invalid i64 path parameter {spec.name!r}: {int_val!r} out of range"
+            raise NoRouteMatchFoundException(msg)
+        return str(int_val)
+
+    @staticmethod
+    def _format_float_param(spec: ParamSpec, value: Any) -> str:
+        """Validate and format a finite floating-point path parameter (float or f64)."""
+        param_type = spec.param_type
+        if isinstance(value, bool):
+            msg = f"Invalid {param_type} path parameter {spec.name!r}: booleans are not valid floats"
+            raise NoRouteMatchFoundException(msg)
+        if isinstance(value, (int, float)):
+            float_val = float(value)
+        elif isinstance(value, str):
+            if not value or value != value.strip() or "_" in value:
+                msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
+                raise NoRouteMatchFoundException(msg)
+            try:
+                float_val = float(value)
+            except ValueError as exc:
+                msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
+                raise NoRouteMatchFoundException(msg) from exc
+        else:
+            msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
+            raise NoRouteMatchFoundException(msg)
+        if not math.isfinite(float_val):
+            msg = f"Invalid {param_type} path parameter {spec.name!r}: non-finite float {value!r}"
+            raise NoRouteMatchFoundException(msg)
+        return str(float_val)
+
+    @staticmethod
+    def _format_bool_param(spec: ParamSpec, value: Any) -> str:
+        """Validate and format a boolean path parameter."""
+        if not isinstance(value, bool):
+            msg = f"Invalid bool path parameter {spec.name!r}: {value!r}"
+            raise NoRouteMatchFoundException(msg)
+        return "true" if value else "false"
+
+    @staticmethod
+    def _format_uuid_param(spec: ParamSpec, value: Any) -> str:
+        """Validate and format a UUID path parameter."""
+        if isinstance(value, UUID):
+            return str(value)
+        if isinstance(value, str):
+            try:
+                return str(UUID(value))
+            except ValueError as exc:
+                msg = f"Invalid uuid path parameter {spec.name!r}: {value!r}"
+                raise NoRouteMatchFoundException(msg) from exc
+        msg = f"Invalid uuid path parameter {spec.name!r}: {value!r}"
+        raise NoRouteMatchFoundException(msg)
+
+    @staticmethod
+    def _format_str_param(spec: ParamSpec, value: Any) -> str:
+        """Validate and percent-encode a single-segment string path parameter."""
+        raw = str(value)
+        decoded = urllib.parse.unquote(raw)
+        if not raw or raw in {".", ".."} or decoded in {".", ".."} or "/" in raw or "/" in decoded:
+            msg = f"Invalid string path parameter {spec.name!r}: {value!r}"
+            raise NoRouteMatchFoundException(msg)
+        return urllib.parse.quote(raw, safe="")
+
+    @staticmethod
+    def _format_path_param(spec: ParamSpec, value: Any) -> str:
+        """Validate and percent-encode a multi-segment catch-all path parameter."""
+        raw = str(value)
+        encoded_parts: list[str] = []
+        for part in raw.split("/"):
+            decoded_part = urllib.parse.unquote(part)
+            if not part or part in {".", ".."} or decoded_part in {".", ".."} or "/" in decoded_part:
+                msg = f"Invalid path parameter {spec.name!r}: {value!r}"
+                raise NoRouteMatchFoundException(msg)
+            encoded_parts.append(urllib.parse.quote(part, safe=""))
+        return "/".join(encoded_parts)
 
 
 class Controller:

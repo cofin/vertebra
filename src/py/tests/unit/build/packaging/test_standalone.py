@@ -486,8 +486,12 @@ def test_standalone_builder_include_agent_skills_staging_and_refusal(
     assert proc.returncode == 0, proc.stderr
 
 
-def test_detect_freethreaded_sdist_packages_compatible_wheels(tmp_path: Path) -> None:
-    """Verify pure-Python, matching cp315t, abi3t, universal2, musl, and editable entries produce no warnings."""
+@pytest.mark.parametrize(
+    "target_spec",
+    ["linux-x86_64", "linux-x86_64-musl", "darwin-aarch64", "darwin-x86_64", "windows-x86_64"],
+)
+def test_detect_freethreaded_sdist_packages_compatible_wheels(tmp_path: Path, target_spec: str) -> None:
+    """Verify pure-Python, matching cp315t, abi3t, none-platform, universal2, musl, and editable entries pass."""
     project_dir = tmp_path / "ft_compatible"
     project_dir.mkdir()
     (project_dir / "uv.lock").write_text(
@@ -502,6 +506,17 @@ def test_detect_freethreaded_sdist_packages_compatible_wheels(tmp_path: Path) ->
         'sdist = { url = "https://files.pythonhosted.org/pure_lib-1.2.3.tar.gz" }\n'
         "wheels = [\n"
         '    { url = "https://files.pythonhosted.org/pure_lib-1.2.3-py3-none-any.whl" },\n'
+        "]\n\n"
+        "[[package]]\n"
+        'name = "native-cli-tool"\n'
+        'version = "0.8.0"\n'
+        'sdist = { url = "https://files.pythonhosted.org/native_cli_tool-0.8.0.tar.gz" }\n'
+        "wheels = [\n"
+        '    { url = "https://files.pythonhosted.org/native_cli_tool-0.8.0-py3-none-manylinux_2_17_x86_64.whl" },\n'
+        '    { url = "https://files.pythonhosted.org/native_cli_tool-0.8.0-py3-none-musllinux_1_2_x86_64.whl" },\n'
+        '    { url = "https://files.pythonhosted.org/native_cli_tool-0.8.0-py3-none-macosx_11_0_arm64.whl" },\n'
+        '    { url = "https://files.pythonhosted.org/native_cli_tool-0.8.0-py3-none-macosx_10_13_x86_64.whl" },\n'
+        '    { url = "https://files.pythonhosted.org/native_cli_tool-0.8.0-py3-none-win_amd64.whl" },\n'
         "]\n\n"
         "[[package]]\n"
         'name = "native-ft"\n'
@@ -528,13 +543,12 @@ def test_detect_freethreaded_sdist_packages_compatible_wheels(tmp_path: Path) ->
         encoding="utf-8",
     )
 
-    for target_spec in ("linux-x86_64", "linux-x86_64-musl", "darwin-aarch64", "darwin-x86_64", "windows-x86_64"):
-        target = BuildTarget.resolve(target_spec, python_version="3.15t")
-        assert detect_freethreaded_sdist_packages(project_dir, target) == ()
+    target = BuildTarget.resolve(target_spec, python_version="3.15t")
+    assert detect_freethreaded_sdist_packages(project_dir, target) == ()
 
 
-def test_detect_freethreaded_sdist_packages_flags_incompatible_and_skips_gil_targets(tmp_path: Path) -> None:
-    """Verify sdist-only, GIL-only, abi3, and wrong-platform wheels are flagged on 3.14t/3.15t only."""
+def test_detect_freethreaded_sdist_packages_flags_incompatible_wheels(tmp_path: Path) -> None:
+    """Verify sdist-only, GIL-only, abi3, future abi3t, and wrong-platform wheels are flagged on 3.14t/3.15t."""
     project_dir = tmp_path / "ft_incompatible"
     project_dir.mkdir()
     (project_dir / "uv.lock").write_text(
@@ -564,6 +578,20 @@ def test_detect_freethreaded_sdist_packages_flags_incompatible_and_skips_gil_tar
         '    { url = "https://files.pythonhosted.org/gil_abi3-2.2.0-cp312-abi3-manylinux_2_28_x86_64.whl" },\n'
         "]\n\n"
         "[[package]]\n"
+        'name = "future-abi3t"\n'
+        'version = "2.5.0"\n'
+        'sdist = { url = "https://files.pythonhosted.org/future_abi3t-2.5.0.tar.gz" }\n'
+        "wheels = [\n"
+        '    { url = "https://files.pythonhosted.org/future_abi3t-2.5.0-cp315-abi3t-manylinux_2_28_x86_64.whl" },\n'
+        "]\n\n"
+        "[[package]]\n"
+        'name = "mac-cli-bin"\n'
+        'version = "1.0.0"\n'
+        'sdist = { url = "https://files.pythonhosted.org/mac_cli_bin-1.0.0.tar.gz" }\n'
+        "wheels = [\n"
+        '    { url = "https://files.pythonhosted.org/mac_cli_bin-1.0.0-py3-none-macosx_11_0_arm64.whl" },\n'
+        "]\n\n"
+        "[[package]]\n"
         'name = "mac-only-ft"\n'
         'version = "3.3.0"\n'
         'sdist = { url = "https://files.pythonhosted.org/mac_only_ft-3.3.0.tar.gz" }\n'
@@ -584,15 +612,18 @@ def test_detect_freethreaded_sdist_packages_flags_incompatible_and_skips_gil_tar
     assert detect_freethreaded_sdist_packages(project_dir, linux_315t) == (
         "gil-abi3==2.2.0",
         "gil-cp315==1.1.0",
+        "mac-cli-bin==1.0.0",
         "mac-only-ft==3.3.0",
         "sdist-only==0.4.0",
     )
 
     linux_314t = BuildTarget.resolve("linux-x86_64", python_version="3.14t")
     assert detect_freethreaded_sdist_packages(project_dir, linux_314t) == (
+        "future-abi3t==2.5.0",
         "gil-abi3==2.2.0",
         "gil-cp315==1.1.0",
         "linux-gnu-ft==4.4.0",
+        "mac-cli-bin==1.0.0",
         "mac-only-ft==3.3.0",
         "sdist-only==0.4.0",
     )
@@ -600,9 +631,36 @@ def test_detect_freethreaded_sdist_packages_flags_incompatible_and_skips_gil_tar
     linux_musl_315t = BuildTarget.resolve("linux-x86_64-musl", python_version="3.15t")
     assert "linux-gnu-ft==4.4.0" in detect_freethreaded_sdist_packages(project_dir, linux_musl_315t)
 
-    for gil_version in ("3.12", "3.15"):
-        gil_target = BuildTarget.resolve("linux-x86_64", python_version=gil_version)
-        assert detect_freethreaded_sdist_packages(project_dir, gil_target) == ()
+    mac_arm_315t = BuildTarget.resolve("darwin-aarch64", python_version="3.15t")
+    assert "mac-cli-bin==1.0.0" not in detect_freethreaded_sdist_packages(project_dir, mac_arm_315t)
+
+
+@pytest.mark.parametrize("gil_version", ["3.12", "3.15"])
+def test_detect_freethreaded_sdist_packages_skips_gil_targets(tmp_path: Path, gil_version: str) -> None:
+    """Verify GIL-enabled Python targets skip free-threaded sdist warnings."""
+    project_dir = tmp_path / "gil_skip"
+    project_dir.mkdir()
+    (project_dir / "uv.lock").write_text(
+        "version = 1\n\n"
+        "[[package]]\n"
+        'name = "sdist-only"\n'
+        'version = "0.4.0"\n'
+        'sdist = { url = "https://files.pythonhosted.org/sdist_only-0.4.0.tar.gz" }\n',
+        encoding="utf-8",
+    )
+    gil_target = BuildTarget.resolve("linux-x86_64", python_version=gil_version)
+    assert detect_freethreaded_sdist_packages(project_dir, gil_target) == ()
+
+
+def test_detect_freethreaded_sdist_packages_warns_on_corrupt_lockfile(tmp_path: Path) -> None:
+    """Verify corrupt TOML lockfiles emit a UserWarning instead of failing silently."""
+    project_dir = tmp_path / "corrupt_lock"
+    project_dir.mkdir()
+    (project_dir / "uv.lock").write_text("[[package\nbroken = [", encoding="utf-8")
+
+    ft_target = BuildTarget.resolve("linux-x86_64", python_version="3.15t")
+    with pytest.warns(UserWarning, match="Skipping unreadable lockfile"):
+        assert detect_freethreaded_sdist_packages(project_dir, ft_target) == ()
 
 
 def test_detect_freethreaded_sdist_packages_pylock_toml(tmp_path: Path) -> None:
@@ -675,6 +733,7 @@ def test_standalone_builder_and_cli_freethreaded_sdist_warning(tmp_path: Path) -
     with pytest.warns(UserWarning, match="c-ext-sdist==1.5.0.*gil-only-ext==2.1.0") as recorded:
         StandaloneBuilder(project_dir=project_dir, target=ft_target, entrypoint="app.main:run").build(ft_dist)
     assert any("Py_MOD_GIL_NOT_USED" in str(item.message) and "3.15t" in str(item.message) for item in recorded)
+    assert recorded[0].filename == __file__
 
     for manifest_name in ("manifest.json", "build-manifest.json"):
         manifest = decode_json((ft_dist / manifest_name).read_bytes())
@@ -691,8 +750,8 @@ def test_standalone_builder_and_cli_freethreaded_sdist_warning(tmp_path: Path) -
 
     runner = CliRunner()
     cli_ft_dist = tmp_path / "cli_dist_ft"
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
+    with warnings.catch_warnings(record=True) as cli_warnings:
+        warnings.simplefilter("always")
         cli_result = runner.invoke(
             build_command,
             [
@@ -710,10 +769,13 @@ def test_standalone_builder_and_cli_freethreaded_sdist_warning(tmp_path: Path) -
             ],
         )
     assert cli_result.exit_code == 0, cli_result.output
+    assert not any(issubclass(item.category, UserWarning) for item in cli_warnings)
     assert "c-ext-sdist==1.5.0" in cli_result.output
     assert "gil-only-ext==2.1.0" in cli_result.output
     assert "3.15t" in cli_result.output
     assert "Py_MOD_GIL_NOT_USED" in cli_result.output
+    cli_manifest = decode_json((cli_ft_dist / "manifest.json").read_bytes())
+    assert cli_manifest["freethreaded_sdist_warnings"] == ["c-ext-sdist==1.5.0", "gil-only-ext==2.1.0"]
 
     cli_gil_dist = tmp_path / "cli_dist_gil"
     cli_gil_result = runner.invoke(

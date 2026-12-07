@@ -9,7 +9,7 @@ This guide covers the breaking changes between Vertebra `0.6` and `0.11`, organi
 `App` is renamed to `Vertebra` with no compatibility alias. Route handlers and providers no longer resolve parameters by reserved names (`request`, `req`, `body`, `headers`, `query`, `path`, `method`) or bare parameter names. Annotate framework types (`Request`, `State`, `SecurityContext`, `Principal`) or use explicit parameter and dependency markers (`FromPath`, `FromQuery`, `FromHeader`, `FromCookie`, `RequestBody`, `JSONBody`, `NamedDependency`, `TypeDependency`).
 
 === "Before (0.6)"
-    ```python
+    ```py
     from vertebra import App, get, post
 
     app = App()
@@ -60,7 +60,10 @@ This guide covers the breaking changes between Vertebra `0.6` and `0.11`, organi
         state: State,
         item_id: FromPath[int],
         limit: FromQuery[int] = 20,
-        trace_id: Annotated[FromHeader[str | None], HeaderParameter("x-trace-id")] = None,
+        trace_id: Annotated[
+            FromHeader[str | None],
+            HeaderParameter("x-trace-id"),
+        ] = None,
     ) -> dict[str, object]:
         return {
             "id": item_id,
@@ -93,7 +96,7 @@ Additional application and routing changes from `0.6` to `0.8`:
 `Provide`, `Inject`, and `Container` are replaced by `Provider(fn=..., scope=...)`, the `@provide(scope=...)` decorator, `DIRegistry`, and `DIContext`. Inspect the application's DI registry and app-scoped context via `app.dependency_registry` and `app.dependency_context`. Mapping-keyed anonymous lambdas bind directly to their dictionary key.
 
 === "Before (0.6)"
-    ```python
+    ```py
     from vertebra import App, Container, Inject, Provide, get
 
 
@@ -196,7 +199,7 @@ Vertebra `0.11` aligns `vertebra.framework.di` and `vertebra.framework.params` w
 | `Parameter(...)` / `ParameterMarker(...)` | `QueryParameter`, `HeaderParameter`, `CookieParameter`, `PathParameter`, `LayerParameters` |
 
 === "Before (0.10)"
-    ```python
+    ```py
     from typing import Annotated
 
     import msgspec
@@ -223,7 +226,9 @@ Vertebra `0.11` aligns `vertebra.framework.di` and `vertebra.framework.params` w
     router = Router(
         prefix="/api",
         route_handlers=[create_item],
-        dependencies={"req_id": Provider(dependency=request_id_factory, use_cache=False)},
+        dependencies={
+            "req_id": Provider(dependency=request_id_factory, use_cache=False),
+        },
     )
     app = Vertebra(route_handlers=[router])
     registry = app.di_registry
@@ -265,7 +270,9 @@ Vertebra `0.11` aligns `vertebra.framework.di` and `vertebra.framework.params` w
     router = Router(
         path="/api",
         route_handlers=[create_item],
-        parameters=LayerParameters([HeaderParameter("x-tenant", default="default")]),
+        parameters=LayerParameters(
+            [HeaderParameter("x-tenant", default="default")]
+        ),
         dependencies={"req_id": Provider(fn=request_id_factory, scope="handler")},
     )
     app = Vertebra(route_handlers=[router])

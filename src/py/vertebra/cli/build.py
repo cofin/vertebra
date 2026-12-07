@@ -13,7 +13,10 @@ from vertebra.build.packaging import (
     OnefileBuilder,
     StandaloneBuilder,
 )
-from vertebra.build.packaging.standalone import detect_freethreaded_sdist_packages
+from vertebra.build.packaging.standalone import (
+    _format_freethreaded_sdist_warning,
+    detect_freethreaded_sdist_packages,
+)
 from vertebra.cli.theme import console
 from vertebra.typing import MissingDependencyError
 
@@ -154,7 +157,7 @@ def build(
             platform_spec = None if target in _SCOPE_TARGETS else target
             native_target = BuildTarget.resolve(platform_spec, python_version=python_version)
             native_target.require_native_sidecar_staging()
-            _warn_freethreaded_sdist_packages(resolved_project, native_target)
+            sdist_packages = _warn_freethreaded_sdist_packages(resolved_project, native_target)
             builder = StandaloneBuilder(
                 resolved_project,
                 native_target,
@@ -174,6 +177,8 @@ def build(
                     server_sha256=server_sha256,
                     excluded_paths=(artifact_dir, resolved_project / "src-tauri"),
                     entry_kind=entry_kind or "auto",
+                    emit_warnings=False,
+                    freethreaded_sdist_packages=sdist_packages,
                 )
                 created = OnefileBuilder(staged, native_target, compression=payload_compression).build_native_sidecar(
                     artifact_dir / filename
@@ -257,18 +262,13 @@ def _project_name(directory: Path) -> str:
     return directory.name
 
 
-def _warn_freethreaded_sdist_packages(project_dir: Path, target: BuildTarget) -> None:
+def _warn_freethreaded_sdist_packages(project_dir: Path, target: BuildTarget) -> tuple[str, ...]:
     if not target.is_freethreaded:
-        return
+        return ()
     sdist_packages = detect_freethreaded_sdist_packages(project_dir, target)
-    if not sdist_packages:
-        return
-    pkg_list = ", ".join(sdist_packages)
-    console.warning(
-        f"Free-threaded Python {target.python_version} ({target.rust_triple}) has no compatible pre-built wheels "
-        f"for: {pkg_list}. Installing may require a C compiler to build from source, and extensions without "
-        "Py_MOD_GIL_NOT_USED will re-enable the GIL."
-    )
+    if sdist_packages:
+        console.warning(_format_freethreaded_sdist_warning(sdist_packages, target))
+    return sdist_packages
 
 
 def _stage_standalone_distribution(
@@ -282,7 +282,7 @@ def _stage_standalone_distribution(
     dist_dir: Path,
 ) -> Path:
     """Build a standalone distribution directory, mapping validation failures to ClickException."""
-    _warn_freethreaded_sdist_packages(project_dir, target_tuple)
+    sdist_packages = _warn_freethreaded_sdist_packages(project_dir, target_tuple)
     builder = StandaloneBuilder(
         project_dir=project_dir,
         target=target_tuple,
@@ -292,6 +292,12 @@ def _stage_standalone_distribution(
         include_agent_skills=include_agent_skills,
     )
     try:
+        if target_tuple.is_freethreaded:
+            return builder.build(
+                dist_dir,
+                emit_warnings=False,
+                freethreaded_sdist_packages=sdist_packages,
+            )
         return builder.build(dist_dir)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc

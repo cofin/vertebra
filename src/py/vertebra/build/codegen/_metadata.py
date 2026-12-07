@@ -132,7 +132,45 @@ class RouteCollector:
     @staticmethod
     def _deduplicate_collected(routes: list[RouteMetadata]) -> list[RouteMetadata]:
         """Collapse trailing-slash duplicates, reject explicit name collisions, and ensure unique operation IDs."""
-        return _deduplicate_collected(routes)
+        deduped: list[RouteMetadata] = []
+        index_by_route: dict[tuple[str, str, str], int] = {}
+        for route in routes:
+            key = (route.protocol, route.method.upper(), _normalize_route_path(route.path))
+            existing_idx = index_by_route.get(key)
+            if existing_idx is None:
+                index_by_route[key] = len(deduped)
+                deduped.append(route)
+            elif _is_trailing_slash_path(deduped[existing_idx].path) and not _is_trailing_slash_path(route.path):
+                deduped[existing_idx] = route
+
+        explicit_routes: dict[str, RouteMetadata] = {}
+        for route in deduped:
+            if route.explicit_name:
+                existing = explicit_routes.get(route.operation_id)
+                if existing is not None:
+                    msg = (
+                        f"Duplicate explicit route name {route.operation_id!r} "
+                        f"between {existing.method} {existing.path!r} and {route.method} {route.path!r}"
+                    )
+                    raise RouteNameCollisionError(msg)
+                explicit_routes[route.operation_id] = route
+
+        result: list[RouteMetadata] = []
+        used_ids: set[str] = set(explicit_routes)
+        for route in deduped:
+            if route.explicit_name:
+                result.append(route)
+                continue
+            candidate = route.operation_id
+            if candidate in used_ids:
+                suffix = 2
+                while f"{route.operation_id}_{suffix}" in used_ids:
+                    suffix += 1
+                candidate = f"{route.operation_id}_{suffix}"
+                route = msgspec.structs.replace(route, operation_id=candidate)
+            used_ids.add(candidate)
+            result.append(route)
+        return result
 
     def _collect_vertebra(self, app: Vertebra, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:
         selected_routes: list[tuple[Route, bool, str | None]] = []
@@ -469,49 +507,6 @@ def _sanitize_identifier_segment(segment: str) -> str:
     if cleaned[0].isdigit():
         return f"_{cleaned}"
     return cleaned
-
-
-def _deduplicate_collected(routes: list[RouteMetadata]) -> list[RouteMetadata]:
-    """Drop trailing-slash duplicates, reject explicit name collisions, and ensure unique operation IDs."""
-    deduped: list[RouteMetadata] = []
-    index_by_route: dict[tuple[str, str, str], int] = {}
-    for route in routes:
-        key = (route.protocol, route.method.upper(), _normalize_route_path(route.path))
-        existing_idx = index_by_route.get(key)
-        if existing_idx is None:
-            index_by_route[key] = len(deduped)
-            deduped.append(route)
-        elif _is_trailing_slash_path(deduped[existing_idx].path) and not _is_trailing_slash_path(route.path):
-            deduped[existing_idx] = route
-
-    explicit_routes: dict[str, RouteMetadata] = {}
-    for route in deduped:
-        if route.explicit_name:
-            existing = explicit_routes.get(route.operation_id)
-            if existing is not None:
-                msg = (
-                    f"Duplicate explicit route name {route.operation_id!r} "
-                    f"between {existing.method} {existing.path!r} and {route.method} {route.path!r}"
-                )
-                raise RouteNameCollisionError(msg)
-            explicit_routes[route.operation_id] = route
-
-    result: list[RouteMetadata] = []
-    used_ids: set[str] = set(explicit_routes)
-    for route in deduped:
-        if route.explicit_name:
-            result.append(route)
-            continue
-        candidate = route.operation_id
-        if candidate in used_ids:
-            suffix = 2
-            while f"{route.operation_id}_{suffix}" in used_ids:
-                suffix += 1
-            candidate = f"{route.operation_id}_{suffix}"
-            route = msgspec.structs.replace(route, operation_id=candidate)
-        used_ids.add(candidate)
-        result.append(route)
-    return result
 
 
 def _is_seed_type(annotation: Any, seed_types: tuple[type[Any], ...]) -> bool:

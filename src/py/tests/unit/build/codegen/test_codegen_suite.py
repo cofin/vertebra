@@ -463,36 +463,16 @@ def test_openapi_excludes_schema_hidden_opt_in_and_websocket_routes() -> None:
 
 
 def test_route_collector_deduplicate_rejects_explicit_name_collision() -> None:
-    """RouteCollector._deduplicate_collected rejects distinct routes with identical explicit names."""
+    """RouteCollector.collect rejects distinct routes with identical explicit names."""
+    app = Vertebra()
 
+    @app.get("/a", opt={"vertebra_route": "custom:route"})
     def handler_a() -> str:
         return "a"
 
+    @app.get("/b", opt={"vertebra_route": "custom:route"})
     def handler_b() -> str:
         return "b"
 
-    first = RouteMetadata(
-        operation_id="custom:route",
-        handler_fn=handler_a,
-        source_file=Path("a.py"),
-        params={},
-        return_type=PrimitiveType("string"),
-        path="/a",
-        method="GET",
-        handler_name="handler_a",
-        explicit_name=True,
-    )
-    second = RouteMetadata(
-        operation_id="custom:route",
-        handler_fn=handler_b,
-        source_file=Path("b.py"),
-        params={},
-        return_type=PrimitiveType("string"),
-        path="/b",
-        method="GET",
-        handler_name="handler_b",
-        explicit_name=True,
-    )
-
     with pytest.raises(RouteNameCollisionError, match="custom:route"):
-        RouteCollector._deduplicate_collected([first, second])
+        RouteCollector().collect(app)

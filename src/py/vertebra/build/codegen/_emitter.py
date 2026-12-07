@@ -168,6 +168,7 @@ class _BaseValidatorEmitter(SchemaEmitter):
             lines.append(self._emit_type_alias(name))
             lines.append("")
 
+        resolved_routes.sort(key=lambda item: item[0].operation_id)
         used_safe_ids: set[str] = set()
         for route, resolutions in resolved_routes:
             safe_id = allocate_safe_ts_identifier(route.operation_id, used_safe_ids)

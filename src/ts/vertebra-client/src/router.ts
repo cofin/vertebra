@@ -93,19 +93,26 @@ export interface RouteHelpers<R extends RouteRegistry, W extends RouteRegistry =
 const PLACEHOLDER_PATTERN =
   /\{\*([^{}:/\s]+)\}|\{([^{}:/\s]+)(?::([^{}\s]+))?\}|(^|\/):([A-Za-z_][A-Za-z0-9_]*)(?=\/|$)/g;
 
+function decodeSegmentSafely(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
 function isDotSegment(segment: string): boolean {
   if (segment === "." || segment === "..") {
     return true;
   }
-  try {
-    const decoded = decodeURIComponent(segment);
-    return decoded === "." || decoded === "..";
-  } catch {
-    return false;
-  }
+  const decoded = decodeSegmentSafely(segment);
+  return decoded === "." || decoded === "..";
 }
 
 function encodeSingleSegment(name: string, rawValue: string): string {
+  if (rawValue.length === 0) {
+    throw new Error(`Invalid route parameter "${name}": value must not be empty`);
+  }
   if (isDotSegment(rawValue)) {
     throw new Error(`Invalid route parameter "${name}": path traversal segment "${rawValue}" is not allowed`);
   }
@@ -119,7 +126,8 @@ function encodeCatchAllPath(name: string, rawValue: string): string {
     if (segment.length === 0) {
       throw new Error(`Invalid route parameter "${name}": catch-all path must not contain empty segments`);
     }
-    if (isDotSegment(segment)) {
+    const decoded = decodeSegmentSafely(segment);
+    if (segment === "." || segment === ".." || decoded === "." || decoded === ".." || decoded.includes("/")) {
       throw new Error(`Invalid route parameter "${name}": path traversal segment "${segment}" is not allowed`);
     }
     encoded.push(encodeURIComponent(segment));
@@ -206,7 +214,7 @@ export function routeUrl<R extends RouteRegistry, K extends keyof R & string>(
   params?: Record<string, RouteParamValue>,
   options?: RouteUrlOptions,
 ): string {
-  const entry = routes[name];
+  const entry = Object.hasOwn(routes, name) ? routes[name] : undefined;
   if (!entry) {
     throw new Error(`Unknown route: ${name}`);
   }
@@ -228,7 +236,7 @@ export function wsUrl<R extends RouteRegistry, K extends keyof R & string>(
   params?: Record<string, RouteParamValue>,
   options?: RouteUrlOptions,
 ): string {
-  const entry = wsRoutes[name];
+  const entry = Object.hasOwn(wsRoutes, name) ? wsRoutes[name] : undefined;
   if (!entry) {
     throw new Error(`Unknown WebSocket route: ${name}`);
   }

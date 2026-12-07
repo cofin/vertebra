@@ -66,16 +66,20 @@ describe("interpolateRoutePath", () => {
     expect(() => interpolateRoutePath("/items/{toString}", {})).toThrow(/Missing required route parameter.*"toString"/);
   });
 
-  it("rejects dot-segment path traversal on single-segment placeholders", () => {
+  it("rejects dot-segment path traversal and empty values on single-segment placeholders", () => {
     const traversalInputs = [".", "..", "%2e", "%2E", "%2e%2e", "%2E%2E", ".%2e", "%2e.", ".%2E", "%2E."];
     for (const bad of traversalInputs) {
       expect(() => interpolateRoutePath("/users/{id}", { id: bad })).toThrow(/path traversal/i);
       expect(() => interpolateRoutePath("/users/{id:str}", { id: bad })).toThrow(/path traversal/i);
       expect(() => interpolateRoutePath("/users/:id", { id: bad })).toThrow(/path traversal/i);
     }
+
+    expect(() => interpolateRoutePath("/users/{id}", { id: "" })).toThrow(/must not be empty/i);
+    expect(() => interpolateRoutePath("/users/{id:str}", { id: "" })).toThrow(/must not be empty/i);
+    expect(() => interpolateRoutePath("/users/:id", { id: "" })).toThrow(/must not be empty/i);
   });
 
-  it("rejects traversal and empty segments on catch-all :path and * placeholders", () => {
+  it("rejects traversal, percent-encoded slashes, and empty segments on catch-all :path and * placeholders", () => {
     const badPaths = [
       ".",
       "..",
@@ -87,6 +91,10 @@ describe("interpolateRoutePath", () => {
       "docs/%2E%2E/secret.txt",
       "docs/.%2e/secret.txt",
       "docs/%2e./secret.txt",
+      "docs/%2e%2e%2fsecret",
+      "docs/%2E%2E%2Fsecret",
+      "a/%2f/b",
+      "a/%2F/b",
     ];
     for (const bad of badPaths) {
       expect(() => interpolateRoutePath("/files/{file:path}", { file: bad })).toThrow(/path traversal/i);
@@ -127,6 +135,8 @@ describe("routeUrl and wsUrl backward compatibility", () => {
 
     expect(() => routeUrl(httpRoutes, "missing" as keyof typeof httpRoutes)).toThrow("Unknown route: missing");
     expect(() => wsUrl(wsRoutes, "missing_ws" as keyof typeof wsRoutes)).toThrow("Unknown WebSocket route: missing_ws");
+    expect(() => routeUrl(httpRoutes, "toString" as keyof typeof httpRoutes)).toThrow("Unknown route: toString");
+    expect(() => wsUrl(wsRoutes, "toString" as keyof typeof wsRoutes)).toThrow("Unknown WebSocket route: toString");
   });
 });
 
@@ -191,6 +201,8 @@ describe("createRoutes", () => {
 
     expect(() => api.route("files.serve", { file: "docs/../etc/passwd" })).toThrow(/path traversal/i);
     expect(() => api.wsUrl("missing" as keyof typeof wsRoutes)).toThrow("Unknown WebSocket route: missing");
+    expect(() => (api.route as (name: string) => string)("toString")).toThrow("Unknown route: toString");
+    expect(() => (api.wsUrl as (name: string) => string)("toString")).toThrow("Unknown WebSocket route: toString");
 
     const relativeApi = createRoutes({
       "posts.get": { method: "GET", path: "/tenants/{tenant:str}/posts/{id:int}" },

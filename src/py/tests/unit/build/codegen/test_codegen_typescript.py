@@ -561,16 +561,20 @@ def test_non_identifier_explicit_route_names_emit_valid_artifacts() -> None:
     _assert_no_duplicate_namespace_types(types_dts)
 
     zod_out = ZodGenerator().generate(routes)
-    assert "export const users_detailParams =" in zod_out
-    assert "export const users_detail_2Params =" in zod_out
-    assert "export const admin_panelParams =" in zod_out
-    assert "export const _deleteParams =" in zod_out
+    assert "export const users_detailParams = z.object({});" in zod_out
+    assert "export const users_detailResponse = z.array(z.string());" in zod_out
+    assert "export const users_detail_2Params = z.object({id: z.int()});" in zod_out
+    assert "export const users_detail_2Response = UserSchema;" in zod_out
+    assert "export const admin_panelParams = z.object({});" in zod_out
+    assert "export const _deleteParams = z.object({id: z.int()});" in zod_out
 
     valibot_out = ValibotGenerator().generate(routes)
-    assert "export const users_detailParams =" in valibot_out
-    assert "export const users_detail_2Params =" in valibot_out
-    assert "export const admin_panelParams =" in valibot_out
-    assert "export const _deleteParams =" in valibot_out
+    assert "export const users_detailParams = v.object({});" in valibot_out
+    assert "export const users_detailResponse = v.array(v.string());" in valibot_out
+    assert "export const users_detail_2Params = v.object({id: v.pipe(v.number(), v.integer())});" in valibot_out
+    assert "export const users_detail_2Response = UserSchema;" in valibot_out
+    assert "export const admin_panelParams = v.object({});" in valibot_out
+    assert "export const _deleteParams = v.object({id: v.pipe(v.number(), v.integer())});" in valibot_out
 
 
 def test_explicit_route_name_collision_raises_before_codegen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -670,6 +674,18 @@ def test_generated_routes_ts_passes_strict_tsc_and_runtime_checks(tmp_path: Path
     def internal_sync() -> str:
         return "synced"
 
+    @app.get("/legacy/:id", name="legacy.detail")
+    def legacy_detail() -> str:
+        return "legacy"
+
+    @app.get("/api/v1:custom", name="api.custom")
+    def api_custom() -> str:
+        return "custom"
+
+    @app.get("/proto/{toString}", name="proto.key")
+    def proto_key(toString: str) -> str:
+        return toString
+
     async def chat_room(room_id: str, data: CreateUserInput) -> User:
         return User(id=1, name=f"{room_id}:{data.name}")
 
@@ -681,6 +697,9 @@ def test_generated_routes_ts_passes_strict_tsc_and_runtime_checks(tmp_path: Path
 
     routes = RouteCollector().collect(app)
     populated_ts = render_routes_ts(routes)
+    assert '"legacy.detail": { readonly id: string };' in populated_ts
+    assert '"api.custom": Record<string, never>;' in populated_ts
+    assert '"proto.key": { readonly toString: string };' in populated_ts
     empty_ts = render_routes_ts([])
     types_dts = TypeScriptGenerator().generate(routes)
 
@@ -705,6 +724,9 @@ def test_generated_routes_ts_passes_strict_tsc_and_runtime_checks(tmp_path: Path
             const f: string = route("assets.serve", { asset_path: "img/logo.svg" });
             const g: string = route("delete", { id: 9 });
             const h: string = route("internal/sync");
+            const i: string = route("legacy.detail", { id: "abc" });
+            const j: string = route("api.custom");
+            const k: string = route("proto.key", { toString: "safe" });
             const w1: string = wsUrl("ws:chat", { room_id: "lobby" });
             const w2: string = wsUrl("ws:events");
             const client = createRoutes({ baseUrl: "https://api.example.com/" });
@@ -713,12 +735,14 @@ def test_generated_routes_ts_passes_strict_tsc_and_runtime_checks(tmp_path: Path
 
             // @ts-expect-error missing required parameter
             route("users:detail");
+            // @ts-expect-error missing required colon parameter
+            route("legacy.detail");
             // @ts-expect-error wrong parameter type
             route("users:detail", { id: "not-a-number" });
             // @ts-expect-error unknown route name
             route("does.not.exist");
 
-            void [a, b, c, d, e, f, g, h, w1, w2, c1, c2];
+            void [a, b, c, d, e, f, g, h, i, j, k, w1, w2, c1, c2];
             """
         ),
         encoding="utf-8",
@@ -785,6 +809,9 @@ def test_generated_routes_ts_passes_strict_tsc_and_runtime_checks(tmp_path: Path
                 assertEqual(route("flags.check", { enabled: false }), "/flags/false");
                 assertEqual(route("files.read", { filepath: "docs/my file.md" }), "/files/docs/my%20file.md");
                 assertEqual(route("assets.serve", { asset_path: "img/2026/hero image.png" }), "/assets/img/2026/hero%20image.png");
+                assertEqual(route("legacy.detail", { id: "abc 1" }), "/legacy/abc%201");
+                assertEqual(route("api.custom"), "/api/v1:custom");
+                assertEqual(route("proto.key", { toString: "safe" }), "/proto/safe");
                 assertEqual(wsUrl("ws:chat", { room_id: "room 1" }, { baseUrl: "https://example.com/" }), "wss://example.com/ws/rooms/room%201");
                 assertEqual(wsUrl("ws:events", undefined, { baseUrl: "http://localhost:8000" }), "ws://localhost:8000/ws/events");
 
@@ -799,10 +826,17 @@ def test_generated_routes_ts_passes_strict_tsc_and_runtime_checks(tmp_path: Path
                 assertThrows(() => route("files.read", { filepath: "docs/../secret" }), /traversal/i);
                 assertThrows(() => route("files.read", { filepath: "docs/%2e%2e/secret" }), /traversal/i);
                 assertThrows(() => route("files.read", { filepath: "docs/%2E/secret" }), /traversal/i);
+                assertThrows(() => route("files.read", { filepath: "" }), /empty segment/i);
+                assertThrows(() => route("files.read", { filepath: "/docs/intro.md" }), /empty segment/i);
+                assertThrows(() => route("files.read", { filepath: "docs//intro.md" }), /empty segment/i);
+                assertThrows(() => route("files.read", { filepath: "docs/intro.md/" }), /empty segment/i);
                 assertThrows(() => wsUrl("ws:chat", { room_id: ".." }), /Invalid path parameter/i);
                 assertThrows(() => wsUrl("ws:chat", { room_id: "%2e%2e" }), /Invalid path parameter/i);
                 assertThrows(() => wsUrl("ws:chat", { room_id: "." }), /Invalid path parameter/i);
                 assertThrows(() => (route as (n: string, p?: Record<string, string>) => string)("users:detail", {}), /Missing required path parameter/i);
+                assertThrows(() => (route as (n: string, p?: Record<string, string>) => string)("proto.key", {}), /Missing required path parameter "toString"/);
+                assertThrows(() => (route as (n: string) => string)("toString"), /Unknown route: toString/);
+                assertThrows(() => (wsUrl as (n: string) => string)("toString"), /Unknown WebSocket route: toString/);
                 """
             ),
             encoding="utf-8",

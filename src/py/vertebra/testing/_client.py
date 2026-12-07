@@ -44,7 +44,7 @@ from vertebra.server._responses import (
     _to_str_header_pairs,
 )
 from vertebra.server.worker import _build_exception_context
-from vertebra.testing._response import TestResponse, parse_set_cookie
+from vertebra.testing._response import TestResponse, apply_set_cookies
 from vertebra.testing._routing import (
     DiscoveryMatch,
     MethodNotAllowedMatch,
@@ -63,18 +63,6 @@ __all__ = (
     "create_async_test_client",
     "create_test_client",
 )
-
-type QueryParamsInput = Mapping[str, Any] | Sequence[tuple[str, Any]] | str | None
-type HeadersInput = Mapping[str, str] | Sequence[tuple[str, str]] | None
-type CookiesInput = Mapping[str, str] | None
-type BodyContentInput = bytes | bytearray | memoryview | str | None
-type FormDataInput = Mapping[str, Any] | bytes | bytearray | memoryview | str | None
-
-
-class _CoroRunner(Protocol):
-    """Callable executing a coroutine and returning its typed result."""
-
-    def __call__[T](self, coro: Coroutine[Any, Any, T], /) -> T: ...
 
 
 class _BaseTestClient:
@@ -119,10 +107,10 @@ class _BaseTestClient:
         self._raise_server_exceptions: bool = bool(raise_server_exceptions)
         self._run_lifespan: bool = bool(run_lifespan)
         self._lifespan_entered: bool = False
-        self._exception_context: ExceptionDispatchContext = _build_exception_context(app, None)
-        self._compiled_handlers: dict[int, HandlerSpec] = {}
-        self._router: TestRouter = TestRouter.from_app(app)
-        self._table_signature: tuple[int, int] = (-1, -1)
+        self._exception_context: ExceptionDispatchContext
+        self._compiled_handlers: dict[int, HandlerSpec]
+        self._router: TestRouter
+        self._table_signature: tuple[int, int]
         self._compile_tables()
 
     @property
@@ -175,18 +163,18 @@ class _BaseTestClient:
         method: str,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
-        content: BodyContentInput = None,
-        data: FormDataInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
+        content: _BodyContentInput = None,
+        data: _FormDataInput = None,
         json: Any = None,
     ) -> tuple[str, RouteResolution, Request]:
         """Build the resolved route match and native ``Request`` for one HTTP call."""
         self._refresh_tables_if_changed()
         method_upper = method.upper()
         scheme, netloc, path, path_with_query = self._resolve_url(url, params=params)
-        body_bytes, default_content_type = _encode_request_body(content=content, data=data, json=json)
+        body_bytes, default_content_type = self._encode_request_body(content=content, data=data, json=json)
         merged_headers = self._merge_headers(
             netloc=netloc,
             request_headers=headers,
@@ -213,7 +201,7 @@ class _BaseTestClient:
         )
         return method_upper, resolution, request
 
-    def _resolve_url(self, url: str, *, params: QueryParamsInput) -> tuple[str, str, str, str]:
+    def _resolve_url(self, url: str, *, params: _QueryParamsInput) -> tuple[str, str, str, str]:
         """Resolve a relative or absolute URL against ``base_url`` and merge query parameters."""
         parsed = urllib.parse.urlsplit(url)
         if parsed.scheme:
@@ -234,7 +222,7 @@ class _BaseTestClient:
             urllib.parse.parse_qsl(parsed.query, keep_blank_values=True) if parsed.query else []
         )
         if params is not None:
-            query_pairs.extend(_normalize_query_params(params))
+            query_pairs.extend(self._normalize_query_params(params))
         encoded_query = urllib.parse.urlencode(query_pairs, doseq=True) if query_pairs else ""
         path_with_query = f"{path}?{encoded_query}" if encoded_query else path
         return scheme, netloc, path, path_with_query
@@ -243,12 +231,12 @@ class _BaseTestClient:
         self,
         *,
         netloc: str,
-        request_headers: HeadersInput,
-        request_cookies: CookiesInput,
+        request_headers: _HeadersInput,
+        request_cookies: _CookiesInput,
         default_content_type: str | None,
     ) -> list[tuple[str, str]]:
         """Combine host, default client headers, body content-type, cookies, and per-request headers."""
-        req_pairs = _normalize_request_headers(request_headers)
+        req_pairs = self._normalize_request_headers(request_headers)
         req_lower_keys = {name.lower() for name, _ in req_pairs}
 
         merged: list[tuple[str, str]] = []
@@ -286,12 +274,15 @@ class _BaseTestClient:
 
     def _finalize_native_response(self, response: Response, *, method: str) -> TestResponse:
         """Convert a native ``Response`` into a ``TestResponse`` and update the cookie jar."""
-        str_headers = _decode_native_headers(response.headers)
+        str_headers = _to_str_header_pairs(response.headers)
         body = b"" if method == "HEAD" else bytes(response.body)
         return self._build_test_response(response.status, str_headers, body, None)
 
     def _finalize_capture(self, capture: _ResponseCapture, *, method: str) -> TestResponse:
-        """Convert an in-memory ``_ResponseCapture`` into a ``TestResponse`` and update the cookie jar."""
+        """Convert an in-memory ``_ResponseCapture`` into a ``TestResponse`` and surface stream errors if configured."""
+        if capture.errored and self._raise_server_exceptions:
+            msg = "Streaming response terminated with an error"
+            raise RuntimeError(msg)
         if capture.response is not None:
             return self._finalize_native_response(capture.response, method=method)
         if method == "HEAD":
@@ -307,15 +298,7 @@ class _BaseTestClient:
     ) -> TestResponse:
         """Instantiate a ``TestResponse`` and apply ``Set-Cookie`` mutations to the client jar."""
         test_response = TestResponse(status_code, content=content, headers=headers, chunks=chunks)
-        for header_value in test_response.get_headers("set-cookie"):
-            parsed = parse_set_cookie(header_value)
-            if parsed is None:
-                continue
-            cookie_name, cookie_value, expired = parsed
-            if expired:
-                self._cookies.pop(cookie_name, None)
-            else:
-                self._cookies[cookie_name] = cookie_value
+        apply_set_cookies(self._cookies, test_response.get_headers("set-cookie"))
         return test_response
 
     async def _dispatch_async(
@@ -340,37 +323,42 @@ class _BaseTestClient:
 
         if isinstance(resolution, MethodNotAllowedMatch):
             exc: Exception = MethodNotAllowedException(headers={"allow": ", ".join(resolution.allowed)})
-            coercer = functools.partial(_coerce_buffered_response, type_encoders=self._exception_context.type_encoders)
+            coercer = functools.partial(
+                self._coerce_buffered_response,
+                type_encoders=self._exception_context.type_encoders,
+            )
             err_response = await handle_exception_async(exc, request, self._exception_context, coerce_response=coercer)
             return self._finalize_native_response(err_response, method=method_upper)
 
         if not isinstance(resolution, RouteMatch):
             exc = NotFoundException()
-            coercer = functools.partial(_coerce_buffered_response, type_encoders=self._exception_context.type_encoders)
+            coercer = functools.partial(
+                self._coerce_buffered_response,
+                type_encoders=self._exception_context.type_encoders,
+            )
             err_response = await handle_exception_async(exc, request, self._exception_context, coerce_response=coercer)
             return self._finalize_native_response(err_response, method=method_upper)
 
         spec = self._compiled_handlers[resolution.handler_id]
         effective_ctx = spec.exception_context if spec.exception_context is not None else self._exception_context
-        coercer = functools.partial(_coerce_buffered_response, type_encoders=effective_ctx.type_encoders)
+        coercer = functools.partial(self._coerce_buffered_response, type_encoders=effective_ctx.type_encoders)
 
         try:
             raw = spec.invoker(request)
             if inspect.isawaitable(raw):
                 raw = await raw
+            return await self._handle_raw_result_async(
+                raw,
+                request=request,
+                spec=spec,
+                effective_ctx=effective_ctx,
+                method=method_upper,
+            )
         except Exception as exc:
             if self._should_reraise(exc):
                 raise
             err_response = await handle_exception_async(exc, request, effective_ctx, coerce_response=coercer)
             return self._finalize_native_response(err_response, method=method_upper)
-
-        return await self._handle_raw_result_async(
-            raw,
-            request=request,
-            spec=spec,
-            effective_ctx=effective_ctx,
-            method=method_upper,
-        )
 
     async def _handle_raw_result_async(
         self,
@@ -382,61 +370,33 @@ class _BaseTestClient:
         method: str,
     ) -> TestResponse:
         """Materialize or stream a handler return value asynchronously."""
-        req_id = request.request_id
         status_code = spec.status_code
-
-        if inspect.isgenerator(raw):
-            capture = _ResponseCapture(default_status=status_code)
-            try:
-                _stream_sync_iterable(req_id, status_code, [], raw, stream_submitter=capture.submit_frame)
-            finally:
-                if effective_ctx.before_send:
-                    _notify_direct_submit(effective_ctx, request, capture.status)
-            return self._finalize_capture(capture, method=method)
-
-        if effective_ctx.before_send and _runs_before_send(raw):
-            materialized = _coerce_buffered_response(
+        if not inspect.isgenerator(raw) and effective_ctx.before_send and _runs_before_send(raw):
+            materialized = self._coerce_buffered_response(
                 raw,
-                req_id,
+                request.request_id,
                 status_code=status_code,
                 type_encoders=effective_ctx.type_encoders,
             )
             final_response = await self._run_before_send_async(materialized, request, effective_ctx)
             return self._finalize_native_response(final_response, method=method)
 
-        if isinstance(raw, Response):
-            if raw.request_id == 0:
-                raw.request_id = req_id
-            return self._finalize_native_response(raw, method=method)
-
-        if _is_potential_special_return(raw):
-            capture = _ResponseCapture(default_status=status_code)
-            outcome = _dispatch_special_return(
-                raw,
-                req_id,
-                capture.submit_response,
-                status_code=status_code,
-                stream_submitter=capture.submit_frame,
-            )
-            if outcome is True:
-                if effective_ctx.before_send:
-                    _notify_direct_submit(effective_ctx, request, _direct_submit_status(raw, status_code))
-                return self._finalize_capture(capture, method=method)
-            if inspect.iscoroutine(outcome):
-                try:
-                    await outcome
-                finally:
-                    if effective_ctx.before_send:
-                        _notify_direct_submit(effective_ctx, request, _direct_submit_status(raw, status_code))
-                return self._finalize_capture(capture, method=method)
-
-        response = _coerce_buffered_response(
+        pending = self._materialize_raw_result(
             raw,
-            req_id,
+            request=request,
             status_code=status_code,
-            type_encoders=effective_ctx.type_encoders,
+            effective_ctx=effective_ctx,
+            method=method,
         )
-        return self._finalize_native_response(response, method=method)
+        if isinstance(pending, TestResponse):
+            return pending
+        outcome, capture = pending
+        try:
+            await outcome
+        finally:
+            if effective_ctx.before_send:
+                _notify_direct_submit(effective_ctx, request, _direct_submit_status(raw, status_code))
+        return self._finalize_capture(capture, method=method)
 
     def _dispatch_sync(
         self,
@@ -465,7 +425,10 @@ class _BaseTestClient:
             if self._exception_context.has_async_exception_hooks:
                 return run_coro(self._dispatch_async(method_upper, resolution, request))
             exc: Exception = MethodNotAllowedException(headers={"allow": ", ".join(resolution.allowed)})
-            coercer = functools.partial(_coerce_buffered_response, type_encoders=self._exception_context.type_encoders)
+            coercer = functools.partial(
+                self._coerce_buffered_response,
+                type_encoders=self._exception_context.type_encoders,
+            )
             err_response = handle_exception_sync(exc, request, self._exception_context, coerce_response=coercer)
             return self._finalize_native_response(err_response, method=method_upper)
 
@@ -473,7 +436,10 @@ class _BaseTestClient:
             if self._exception_context.has_async_exception_hooks:
                 return run_coro(self._dispatch_async(method_upper, resolution, request))
             exc = NotFoundException()
-            coercer = functools.partial(_coerce_buffered_response, type_encoders=self._exception_context.type_encoders)
+            coercer = functools.partial(
+                self._coerce_buffered_response,
+                type_encoders=self._exception_context.type_encoders,
+            )
             err_response = handle_exception_sync(exc, request, self._exception_context, coerce_response=coercer)
             return self._finalize_native_response(err_response, method=method_upper)
 
@@ -482,25 +448,27 @@ class _BaseTestClient:
         if spec.is_async or effective_ctx.has_async_exception_hooks or effective_ctx.has_async_before_send:
             return run_coro(self._dispatch_async(method_upper, resolution, request))
 
-        coercer = functools.partial(_coerce_buffered_response, type_encoders=effective_ctx.type_encoders)
+        coercer = functools.partial(self._coerce_buffered_response, type_encoders=effective_ctx.type_encoders)
         try:
             raw = spec.invoker(request)
+            if not inspect.isawaitable(raw):
+                return self._handle_raw_result_sync(
+                    raw,
+                    request=request,
+                    spec=spec,
+                    effective_ctx=effective_ctx,
+                    method=method_upper,
+                    run_coro=run_coro,
+                )
         except Exception as exc:
             if self._should_reraise(exc):
                 raise
             err_response = handle_exception_sync(exc, request, effective_ctx, coerce_response=coercer)
             return self._finalize_native_response(err_response, method=method_upper)
 
-        if inspect.isawaitable(raw):
-
-            async def _finish_awaitable(awaitable: Any) -> TestResponse:
-                try:
-                    resolved = await awaitable
-                except Exception as exc:
-                    if self._should_reraise(exc):
-                        raise
-                    err_resp = await handle_exception_async(exc, request, effective_ctx, coerce_response=coercer)
-                    return self._finalize_native_response(err_resp, method=method_upper)
+        async def _finish_awaitable(awaitable: Any) -> TestResponse:
+            try:
+                resolved = await awaitable
                 return await self._handle_raw_result_async(
                     resolved,
                     request=request,
@@ -508,17 +476,13 @@ class _BaseTestClient:
                     effective_ctx=effective_ctx,
                     method=method_upper,
                 )
+            except Exception as exc:
+                if self._should_reraise(exc):
+                    raise
+                err_resp = await handle_exception_async(exc, request, effective_ctx, coerce_response=coercer)
+                return self._finalize_native_response(err_resp, method=method_upper)
 
-            return run_coro(_finish_awaitable(raw))
-
-        return self._handle_raw_result_sync(
-            raw,
-            request=request,
-            spec=spec,
-            effective_ctx=effective_ctx,
-            method=method_upper,
-            run_coro=run_coro,
-        )
+        return run_coro(_finish_awaitable(raw))
 
     def _handle_raw_result_sync(
         self,
@@ -531,9 +495,45 @@ class _BaseTestClient:
         run_coro: _CoroRunner,
     ) -> TestResponse:
         """Materialize or stream a synchronous handler return value, running async streams via ``run_coro``."""
-        req_id = request.request_id
         status_code = spec.status_code
+        if not inspect.isgenerator(raw) and effective_ctx.before_send and _runs_before_send(raw):
+            materialized = self._coerce_buffered_response(
+                raw,
+                request.request_id,
+                status_code=status_code,
+                type_encoders=effective_ctx.type_encoders,
+            )
+            final_response = self._run_before_send_sync(materialized, request, effective_ctx)
+            return self._finalize_native_response(final_response, method=method)
 
+        pending = self._materialize_raw_result(
+            raw,
+            request=request,
+            status_code=status_code,
+            effective_ctx=effective_ctx,
+            method=method,
+        )
+        if isinstance(pending, TestResponse):
+            return pending
+        outcome, capture = pending
+        try:
+            run_coro(outcome)
+        finally:
+            if effective_ctx.before_send:
+                _notify_direct_submit(effective_ctx, request, _direct_submit_status(raw, status_code))
+        return self._finalize_capture(capture, method=method)
+
+    def _materialize_raw_result(
+        self,
+        raw: Any,
+        *,
+        request: Request,
+        status_code: int,
+        effective_ctx: ExceptionDispatchContext,
+        method: str,
+    ) -> TestResponse | tuple[Coroutine[Any, Any, None], _ResponseCapture]:
+        """Materialize synchronous returns immediately or return ``(coroutine, capture)`` for async streams."""
+        req_id = request.request_id
         if inspect.isgenerator(raw):
             capture = _ResponseCapture(default_status=status_code)
             try:
@@ -542,16 +542,6 @@ class _BaseTestClient:
                 if effective_ctx.before_send:
                     _notify_direct_submit(effective_ctx, request, capture.status)
             return self._finalize_capture(capture, method=method)
-
-        if effective_ctx.before_send and _runs_before_send(raw):
-            materialized = _coerce_buffered_response(
-                raw,
-                req_id,
-                status_code=status_code,
-                type_encoders=effective_ctx.type_encoders,
-            )
-            final_response = self._run_before_send_sync(materialized, request, effective_ctx)
-            return self._finalize_native_response(final_response, method=method)
 
         if isinstance(raw, Response):
             if raw.request_id == 0:
@@ -572,14 +562,9 @@ class _BaseTestClient:
                     _notify_direct_submit(effective_ctx, request, _direct_submit_status(raw, status_code))
                 return self._finalize_capture(capture, method=method)
             if inspect.iscoroutine(outcome):
-                try:
-                    run_coro(outcome)
-                finally:
-                    if effective_ctx.before_send:
-                        _notify_direct_submit(effective_ctx, request, _direct_submit_status(raw, status_code))
-                return self._finalize_capture(capture, method=method)
+                return outcome, capture
 
-        response = _coerce_buffered_response(
+        response = self._coerce_buffered_response(
             raw,
             req_id,
             status_code=status_code,
@@ -599,7 +584,7 @@ class _BaseTestClient:
         except Exception as exc:
             if self._should_reraise(exc):
                 raise
-            coercer = functools.partial(_coerce_buffered_response, type_encoders=ctx.type_encoders)
+            coercer = functools.partial(self._coerce_buffered_response, type_encoders=ctx.type_encoders)
             fallback: Response = await handle_exception_async(
                 exc,
                 request,
@@ -623,7 +608,7 @@ class _BaseTestClient:
         except Exception as exc:
             if self._should_reraise(exc):
                 raise
-            coercer = functools.partial(_coerce_buffered_response, type_encoders=ctx.type_encoders)
+            coercer = functools.partial(self._coerce_buffered_response, type_encoders=ctx.type_encoders)
             fallback: Response = handle_exception_sync(
                 exc,
                 request,
@@ -634,6 +619,98 @@ class _BaseTestClient:
             return fallback
         else:
             return updated
+
+    @staticmethod
+    def _coerce_buffered_response(
+        raw: Any,
+        request_id: int,
+        *,
+        status_code: int = 200,
+        type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
+    ) -> Response:
+        """Materialize a buffered handler return value into a native ``Response`` with custom ``type_encoders``."""
+        if isinstance(raw, Response):
+            if raw.request_id == 0:
+                raw.request_id = request_id
+            return raw
+        if isinstance(raw, bytes):
+            return Response(status=status_code, body=raw, request_id=request_id)
+        if isinstance(raw, _RAW_BUFFER_TYPES):
+            return Response.from_buffer(status_code, raw, None, request_id)
+        if isinstance(raw, str):
+            return Response(status=status_code, body=raw.encode("utf-8"), request_id=request_id)
+        if raw is None and status_code in {204, 304}:
+            return Response(status=status_code, body=b"", request_id=request_id)
+
+        unary_tuple = _extract_unary_tuple_response(raw)
+        if unary_tuple is not None:
+            tup_status, tup_headers, tup_body = unary_tuple
+            return Response(status=tup_status, body=tup_body, headers=tup_headers or None, request_id=request_id)
+
+        special = serialize_fastpath_special_result(raw, default_status=status_code)
+        if special is not None:
+            sp_status, sp_headers, sp_body = special
+            sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
+            if isinstance(sp_body, memoryview):
+                return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
+            return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
+
+        body = encode_json_bytes_with_encoders(raw, type_encoders)
+        return Response(
+            status=status_code,
+            body=body,
+            headers=[("content-type", "application/json")],
+            request_id=request_id,
+        )
+
+    @staticmethod
+    def _encode_request_body(
+        *,
+        content: _BodyContentInput,
+        data: _FormDataInput,
+        json: Any,
+    ) -> tuple[bytes, str | None]:
+        """Encode request body bytes and return an optional default ``content-type`` header."""
+        provided = sum(item is not None for item in (content, data, json))
+        if provided > 1:
+            msg = "Specify at most one of 'content', 'data', or 'json'"
+            raise ValueError(msg)
+        if json is not None:
+            return encode_json_bytes(json), "application/json"
+        if content is not None:
+            if isinstance(content, str):
+                return content.encode("utf-8"), None
+            return bytes(content), None
+        if data is not None:
+            if isinstance(data, Mapping):
+                return urllib.parse.urlencode(data, doseq=True).encode("utf-8"), "application/x-www-form-urlencoded"
+            if isinstance(data, str):
+                return data.encode("utf-8"), None
+            return bytes(data), None
+        return b"", None
+
+    @staticmethod
+    def _normalize_query_params(params: Mapping[str, Any] | Sequence[tuple[str, Any]] | str) -> list[tuple[str, str]]:
+        """Normalize mapping, pair sequence, or query string parameters into ``(key, value)`` string pairs."""
+        if isinstance(params, str):
+            return urllib.parse.parse_qsl(params, keep_blank_values=True)
+        pairs: list[tuple[str, str]] = []
+        items = params.items() if isinstance(params, Mapping) else params
+        for key, value in items:
+            if isinstance(value, (list, tuple)):
+                pairs.extend((str(key), str(item)) for item in value)
+            else:
+                pairs.append((str(key), str(value)))
+        return pairs
+
+    @staticmethod
+    def _normalize_request_headers(headers: _HeadersInput) -> list[tuple[str, str]]:
+        """Normalize a mapping or pair sequence of request headers into ``(name, value)`` string tuples."""
+        if headers is None:
+            return []
+        if isinstance(headers, Mapping):
+            return [(str(name), str(value)) for name, value in headers.items()]
+        return [(str(name), str(value)) for name, value in headers]
 
 
 class TestClient(_BaseTestClient):
@@ -718,11 +795,11 @@ class TestClient(_BaseTestClient):
         method: str,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
-        content: BodyContentInput = None,
-        data: FormDataInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
+        content: _BodyContentInput = None,
+        data: _FormDataInput = None,
         json: Any = None,
     ) -> TestResponse:
         """Dispatch a single HTTP request synchronously and return a ``TestResponse``."""
@@ -742,9 +819,9 @@ class TestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
     ) -> TestResponse:
         """Send an HTTP ``GET`` request."""
         return self.request("GET", url, params=params, headers=headers, cookies=cookies)
@@ -753,11 +830,11 @@ class TestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
-        content: BodyContentInput = None,
-        data: FormDataInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
+        content: _BodyContentInput = None,
+        data: _FormDataInput = None,
         json: Any = None,
     ) -> TestResponse:
         """Send an HTTP ``POST`` request."""
@@ -776,11 +853,11 @@ class TestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
-        content: BodyContentInput = None,
-        data: FormDataInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
+        content: _BodyContentInput = None,
+        data: _FormDataInput = None,
         json: Any = None,
     ) -> TestResponse:
         """Send an HTTP ``PUT`` request."""
@@ -799,11 +876,11 @@ class TestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
-        content: BodyContentInput = None,
-        data: FormDataInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
+        content: _BodyContentInput = None,
+        data: _FormDataInput = None,
         json: Any = None,
     ) -> TestResponse:
         """Send an HTTP ``PATCH`` request."""
@@ -822,11 +899,11 @@ class TestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
-        content: BodyContentInput = None,
-        data: FormDataInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
+        content: _BodyContentInput = None,
+        data: _FormDataInput = None,
         json: Any = None,
     ) -> TestResponse:
         """Send an HTTP ``DELETE`` request."""
@@ -845,9 +922,9 @@ class TestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
     ) -> TestResponse:
         """Send an HTTP ``HEAD`` request."""
         return self.request("HEAD", url, params=params, headers=headers, cookies=cookies)
@@ -856,9 +933,9 @@ class TestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
     ) -> TestResponse:
         """Send an HTTP ``OPTIONS`` request."""
         return self.request("OPTIONS", url, params=params, headers=headers, cookies=cookies)
@@ -910,11 +987,11 @@ class AsyncTestClient(_BaseTestClient):
         method: str,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
-        content: BodyContentInput = None,
-        data: FormDataInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
+        content: _BodyContentInput = None,
+        data: _FormDataInput = None,
         json: Any = None,
     ) -> TestResponse:
         """Dispatch a single HTTP request asynchronously and return a ``TestResponse``."""
@@ -934,9 +1011,9 @@ class AsyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
     ) -> TestResponse:
         """Send an asynchronous HTTP ``GET`` request."""
         return await self.request("GET", url, params=params, headers=headers, cookies=cookies)
@@ -945,11 +1022,11 @@ class AsyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
-        content: BodyContentInput = None,
-        data: FormDataInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
+        content: _BodyContentInput = None,
+        data: _FormDataInput = None,
         json: Any = None,
     ) -> TestResponse:
         """Send an asynchronous HTTP ``POST`` request."""
@@ -968,11 +1045,11 @@ class AsyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
-        content: BodyContentInput = None,
-        data: FormDataInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
+        content: _BodyContentInput = None,
+        data: _FormDataInput = None,
         json: Any = None,
     ) -> TestResponse:
         """Send an asynchronous HTTP ``PUT`` request."""
@@ -991,11 +1068,11 @@ class AsyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
-        content: BodyContentInput = None,
-        data: FormDataInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
+        content: _BodyContentInput = None,
+        data: _FormDataInput = None,
         json: Any = None,
     ) -> TestResponse:
         """Send an asynchronous HTTP ``PATCH`` request."""
@@ -1014,11 +1091,11 @@ class AsyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
-        content: BodyContentInput = None,
-        data: FormDataInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
+        content: _BodyContentInput = None,
+        data: _FormDataInput = None,
         json: Any = None,
     ) -> TestResponse:
         """Send an asynchronous HTTP ``DELETE`` request."""
@@ -1037,9 +1114,9 @@ class AsyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
     ) -> TestResponse:
         """Send an asynchronous HTTP ``HEAD`` request."""
         return await self.request("HEAD", url, params=params, headers=headers, cookies=cookies)
@@ -1048,9 +1125,9 @@ class AsyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: QueryParamsInput = None,
-        headers: HeadersInput = None,
-        cookies: CookiesInput = None,
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
     ) -> TestResponse:
         """Send an asynchronous HTTP ``OPTIONS`` request."""
         return await self.request("OPTIONS", url, params=params, headers=headers, cookies=cookies)
@@ -1096,6 +1173,19 @@ def create_async_test_client(
     )
 
 
+type _QueryParamsInput = Mapping[str, Any] | Sequence[tuple[str, Any]] | str | None
+type _HeadersInput = Mapping[str, str] | Sequence[tuple[str, str]] | None
+type _CookiesInput = Mapping[str, str] | None
+type _BodyContentInput = bytes | bytearray | memoryview | str | None
+type _FormDataInput = Mapping[str, Any] | bytes | bytearray | memoryview | str | None
+
+
+class _CoroRunner(Protocol):
+    """Callable executing a coroutine and returning its typed result."""
+
+    def __call__[T](self, coro: Coroutine[Any, Any, T], /) -> T: ...
+
+
 class _ResponseCapture:
     """In-memory sink capturing direct-submitted native responses and progressive stream frames."""
 
@@ -1124,105 +1214,8 @@ class _ResponseCapture:
         del request_id
         self.status = status
         if flags & STREAM_FLAG_HEADERS_SENT and headers:
-            self.headers.extend((key.decode("latin-1"), value.decode("latin-1")) for key, value in headers)
+            self.headers.extend(_to_str_header_pairs(headers))
         if flags & STREAM_FLAG_ERROR:
             self.errored = True
         if payload:
             self.chunks.append(bytes(payload))
-
-
-def _coerce_buffered_response(
-    raw: Any,
-    request_id: int,
-    *,
-    status_code: int = 200,
-    type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
-) -> Response:
-    """Materialize a buffered handler return value into a native ``Response`` with custom ``type_encoders``."""
-    if isinstance(raw, Response):
-        if raw.request_id == 0:
-            raw.request_id = request_id
-        return raw
-    if isinstance(raw, bytes):
-        return Response(status=status_code, body=raw, request_id=request_id)
-    if isinstance(raw, _RAW_BUFFER_TYPES):
-        return Response.from_buffer(status_code, raw, None, request_id)
-    if isinstance(raw, str):
-        return Response(status=status_code, body=raw.encode("utf-8"), request_id=request_id)
-    if raw is None and status_code in {204, 304}:
-        return Response(status=status_code, body=b"", request_id=request_id)
-
-    unary_tuple = _extract_unary_tuple_response(raw)
-    if unary_tuple is not None:
-        tup_status, tup_headers, tup_body = unary_tuple
-        return Response(status=tup_status, body=tup_body, headers=tup_headers or None, request_id=request_id)
-
-    special = serialize_fastpath_special_result(raw, default_status=status_code)
-    if special is not None:
-        sp_status, sp_headers, sp_body = special
-        sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
-        if isinstance(sp_body, memoryview):
-            return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
-        return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
-
-    body = encode_json_bytes_with_encoders(raw, type_encoders)
-    return Response(
-        status=status_code,
-        body=body,
-        headers=[("content-type", "application/json")],
-        request_id=request_id,
-    )
-
-
-def _encode_request_body(
-    *,
-    content: BodyContentInput,
-    data: FormDataInput,
-    json: Any,
-) -> tuple[bytes, str | None]:
-    """Encode request body bytes and return an optional default ``content-type`` header."""
-    provided = sum(item is not None for item in (content, data, json))
-    if provided > 1:
-        msg = "Specify at most one of 'content', 'data', or 'json'"
-        raise ValueError(msg)
-    if json is not None:
-        return encode_json_bytes(json), "application/json"
-    if content is not None:
-        if isinstance(content, str):
-            return content.encode("utf-8"), None
-        return bytes(content), None
-    if data is not None:
-        if isinstance(data, Mapping):
-            return urllib.parse.urlencode(data, doseq=True).encode("utf-8"), "application/x-www-form-urlencoded"
-        if isinstance(data, str):
-            return data.encode("utf-8"), None
-        return bytes(data), None
-    return b"", None
-
-
-def _normalize_query_params(params: Mapping[str, Any] | Sequence[tuple[str, Any]] | str) -> list[tuple[str, str]]:
-    """Normalize mapping, pair sequence, or query string parameters into ``(key, value)`` string pairs."""
-    if isinstance(params, str):
-        return urllib.parse.parse_qsl(params, keep_blank_values=True)
-    pairs: list[tuple[str, str]] = []
-    items = params.items() if isinstance(params, Mapping) else params
-    for key, value in items:
-        if isinstance(value, (list, tuple)):
-            pairs.extend((str(key), str(item)) for item in value)
-        else:
-            pairs.append((str(key), str(value)))
-    return pairs
-
-
-def _normalize_request_headers(headers: HeadersInput) -> list[tuple[str, str]]:
-    """Normalize a mapping or pair sequence of request headers into ``(name, value)`` string tuples."""
-    if headers is None:
-        return []
-    if isinstance(headers, Mapping):
-        return [(str(name), str(value)) for name, value in headers.items()]
-    return [(str(name), str(value)) for name, value in headers]
-
-
-def _decode_native_headers(raw_headers: Sequence[tuple[bytes, bytes]]) -> list[tuple[str, str]]:
-    """Decode raw latin-1 byte header pairs from a native ``Response`` into string pairs."""
-    return [(name.decode("latin-1"), value.decode("latin-1")) for name, value in raw_headers]

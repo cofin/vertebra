@@ -205,9 +205,11 @@ def render_routes_ts(routes: Sequence[RouteMetadata]) -> str:
             lines.append(f"  {key}: {_render_route_params_type(route.path)};")
         lines.append("}")
         lines.extend(_WS_RUNTIME_HELPERS)
-        lines.extend(_CREATE_ROUTES_WITH_WS)
-    else:
-        lines.extend(_CREATE_ROUTES_HTTP_ONLY)
+
+    lines.extend(_CREATE_ROUTES_HEADER)
+    if ws_routes:
+        lines.extend(_CREATE_ROUTES_WS_MEMBERS)
+    lines.extend(_CREATE_ROUTES_FOOTER)
 
     lines.append("")
     return "\n".join(lines)
@@ -224,7 +226,9 @@ class _NamespaceNode:
 
 
 _PATH_PARAM_RE = re.compile(
-    r"\{(\*?)([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z0-9_]+))?\}|<([A-Za-z0-9_]+:)?([A-Za-z_][A-Za-z0-9_]*)>"
+    r"\{(\*?)([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z0-9_]+))?\}"
+    r"|<([A-Za-z0-9_]+:)?([A-Za-z_][A-Za-z0-9_]*)>"
+    r"|:([A-Za-z_][A-Za-z0-9_]*)(?=/|$)"
 )
 _NUMERIC_PARAM_TYPES: frozenset[str] = frozenset({"int", "i64", "u64", "float", "f64", "number"})
 _BOOLEAN_PARAM_TYPES: frozenset[str] = frozenset({"bool", "boolean"})
@@ -272,7 +276,10 @@ _ROUTES_RUNTIME_PREAMBLE: tuple[str, ...] = (
     "        return match;",
     "      }",
     '      const paramName = curlyName ?? angleName ?? colonName ?? "";',
-    "      const rawValue = params?.[paramName];",
+    "      if (!params || !Object.hasOwn(params, paramName)) {",
+    '        throw new Error(`Missing required path parameter "${paramName}" for route "${template}"`);',
+    "      }",
+    "      const rawValue = params[paramName];",
     "      if (rawValue === undefined || rawValue === null) {",
     '        throw new Error(`Missing required path parameter "${paramName}" for route "${template}"`);',
     "      }",
@@ -282,7 +289,7 @@ _ROUTES_RUNTIME_PREAMBLE: tuple[str, ...] = (
     "        const segments: string[] = [];",
     '        for (const segment of raw.split("/")) {',
     "          if (segment.length === 0) {",
-    "            continue;",
+    '            throw new Error(`Invalid path parameter "${paramName}": empty segment is not allowed`);',
     "          }",
     "          const decoded = decodeSegmentSafely(segment);",
     "          if (",
@@ -295,9 +302,6 @@ _ROUTES_RUNTIME_PREAMBLE: tuple[str, ...] = (
     '            throw new Error(`Invalid path parameter "${paramName}": path traversal is not allowed`);',
     "          }",
     "          segments.push(encodeURIComponent(segment));",
-    "        }",
-    "        if (segments.length === 0) {",
-    '          throw new Error(`Invalid path parameter "${paramName}": value must not be empty`);',
     "        }",
     '        return segments.join("/");',
     "      }",
@@ -338,7 +342,9 @@ _ROUTES_RUNTIME_PREAMBLE: tuple[str, ...] = (
     "  params?: Readonly<Record<string, string | number | boolean>>,",
     "  options?: RouteOptions,",
     "): string {",
-    "  const entry = (routes as Readonly<Record<string, { readonly method: string; readonly path: string }>>)[name];",
+    "  const entry = Object.hasOwn(routes, name)",
+    "    ? (routes as Readonly<Record<string, { readonly method: string; readonly path: string }>>)[name]",
+    "    : undefined;",
     "  if (!entry) {",
     "    throw new Error(`Unknown route: ${name}`);",
     "  }",
@@ -369,9 +375,9 @@ _WS_RUNTIME_HELPERS: tuple[str, ...] = (
     "  params?: Readonly<Record<string, string | number | boolean>>,",
     "  options?: RouteOptions,",
     "): string {",
-    "  const entry = (websocketRoutes as Readonly<Record<string, { readonly method: string; readonly path: string }>>)[",
-    "    name",
-    "  ];",
+    "  const entry = Object.hasOwn(websocketRoutes, name)",
+    "    ? (websocketRoutes as Readonly<Record<string, { readonly method: string; readonly path: string }>>)[name]",
+    "    : undefined;",
     "  if (!entry) {",
     "    throw new Error(`Unknown WebSocket route: ${name}`);",
     "  }",
@@ -397,59 +403,39 @@ _WS_RUNTIME_HELPERS: tuple[str, ...] = (
     "}",
 )
 
-_CREATE_ROUTES_HTTP_ONLY: tuple[str, ...] = (
+_CREATE_ROUTES_HEADER: tuple[str, ...] = (
     "",
     "export function createRoutes(options?: { readonly baseUrl?: string }) {",
     "  const defaultBaseUrl = options?.baseUrl;",
+    "  const mergeOptions = (callOptions?: RouteOptions): RouteOptions | undefined =>",
+    "    defaultBaseUrl !== undefined && callOptions?.baseUrl === undefined",
+    "      ? { ...callOptions, baseUrl: defaultBaseUrl }",
+    "      : callOptions;",
     "  return {",
     "    routes,",
     "    route<K extends RouteName>(name: K, ...args: RouteArgs<K>): string {",
     "      const [params, callOptions] = args;",
-    "      const mergedOptions: RouteOptions | undefined =",
-    "        defaultBaseUrl !== undefined && callOptions?.baseUrl === undefined",
-    "          ? { ...callOptions, baseUrl: defaultBaseUrl }",
-    "          : callOptions;",
     "      return resolveRoute(",
     "        name,",
     "        params as Readonly<Record<string, string | number | boolean>> | undefined,",
-    "        mergedOptions,",
+    "        mergeOptions(callOptions),",
     "      );",
     "    },",
-    "  } as const;",
-    "}",
 )
 
-_CREATE_ROUTES_WITH_WS: tuple[str, ...] = (
-    "",
-    "export function createRoutes(options?: { readonly baseUrl?: string }) {",
-    "  const defaultBaseUrl = options?.baseUrl;",
-    "  return {",
-    "    routes,",
-    "    route<K extends RouteName>(name: K, ...args: RouteArgs<K>): string {",
-    "      const [params, callOptions] = args;",
-    "      const mergedOptions: RouteOptions | undefined =",
-    "        defaultBaseUrl !== undefined && callOptions?.baseUrl === undefined",
-    "          ? { ...callOptions, baseUrl: defaultBaseUrl }",
-    "          : callOptions;",
-    "      return resolveRoute(",
-    "        name,",
-    "        params as Readonly<Record<string, string | number | boolean>> | undefined,",
-    "        mergedOptions,",
-    "      );",
-    "    },",
+_CREATE_ROUTES_WS_MEMBERS: tuple[str, ...] = (
     "    websocketRoutes,",
     "    wsUrl<K extends WebSocketRouteName>(name: K, ...args: WebSocketRouteArgs<K>): string {",
     "      const [params, callOptions] = args;",
-    "      const mergedOptions: RouteOptions | undefined =",
-    "        defaultBaseUrl !== undefined && callOptions?.baseUrl === undefined",
-    "          ? { ...callOptions, baseUrl: defaultBaseUrl }",
-    "          : callOptions;",
     "      return resolveWsUrl(",
     "        name,",
     "        params as Readonly<Record<string, string | number | boolean>> | undefined,",
-    "        mergedOptions,",
+    "        mergeOptions(callOptions),",
     "      );",
     "    },",
+)
+
+_CREATE_ROUTES_FOOTER: tuple[str, ...] = (
     "  } as const;",
     "}",
 )
@@ -460,9 +446,15 @@ def _extract_route_path_params(path: str) -> list[tuple[str, str]]:
     params: dict[str, str] = {}
     for match in _PATH_PARAM_RE.finditer(path):
         curly_name = match.group(2)
+        colon_name = match.group(6)
         if curly_name:
             raw_type = (match.group(3) or "str").lower()
             name = curly_name
+        elif colon_name:
+            if match.start() > 0 and path[match.start() - 1] != "/":
+                continue
+            raw_type = "str"
+            name = colon_name
         else:
             raw_angle_type = match.group(4) or "str:"
             raw_type = raw_angle_type.rstrip(":").lower()

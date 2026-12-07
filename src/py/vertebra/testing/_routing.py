@@ -21,8 +21,6 @@ __all__ = (
     "TestRouter",
 )
 
-_DISCOVERY_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
-
 
 class RouteMatch(msgspec.Struct, frozen=True, gc=False):
     """Successful route resolution carrying the matched route, handler ID, and raw path parameters."""
@@ -61,6 +59,7 @@ class TestRouter:
 
     __test__: ClassVar[bool] = False
     __slots__ = ("_discovery_docs", "_trees")
+    _DISCOVERY_METHODS: ClassVar[frozenset[str]] = frozenset({"GET", "HEAD", "OPTIONS"})
 
     def __init__(
         self,
@@ -97,7 +96,7 @@ class TestRouter:
             if matched is not None:
                 return matched
 
-        if method_upper in _DISCOVERY_METHODS:
+        if method_upper in self._DISCOVERY_METHODS:
             doc = self._discovery_docs.get(normalized_path)
             if doc is not None:
                 return DiscoveryMatch(document=doc)

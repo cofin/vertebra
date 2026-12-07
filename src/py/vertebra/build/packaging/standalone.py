@@ -40,6 +40,7 @@ _EXCLUDED_DIRS: frozenset[str] = frozenset(
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _REQUIREMENT = re.compile(r"[A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_., -]+\])?==[A-Za-z0-9_.+!-]+(?:\s*;\s*[^#]+)?")
 _LIBPYTHON = re.compile(r"libpython(3\.\d+t?)(?:\.so(?:\.\d+)*|\.dylib)")
+_CPYTHON_TAG = re.compile(r"cp(\d)(\d+)t?")
 _RUNTIME_PYTHON = "runtime/bin/python3"
 _RUNTIME_SERVER = "bin/vertebra-server"
 _STAGE_MANIFESTS = ("manifest.json", "build-manifest.json")
@@ -141,7 +142,12 @@ def detect_freethreaded_sdist_packages(project_dir: Path, target: BuildTarget) -
         try:
             with lock_path.open("rb") as stream:
                 payload = tomllib.load(stream)
-        except (OSError, tomllib.TOMLDecodeError):
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            warnings.warn(
+                f"Skipping unreadable lockfile {lock_path}: {exc}",
+                UserWarning,
+                stacklevel=2,
+            )
             continue
         entries = payload.get(table_key)
         if not isinstance(entries, list):
@@ -197,7 +203,13 @@ class StandaloneBuilder:
         self.profile = profile
         self.include_agent_skills = include_agent_skills
 
-    def build(self, output_dir: Path) -> Path:
+    def build(
+        self,
+        output_dir: Path,
+        *,
+        emit_warnings: bool = True,
+        freethreaded_sdist_packages: tuple[str, ...] | None = None,
+    ) -> Path:
         """Stage application sources, compile hash-checked bytecode, and write manifest.json and __main__.py.
 
         Bytecode goes to `__pycache__/<name>.<tag>.pyc` for the building interpreter's cache tag, where
@@ -207,7 +219,11 @@ class StandaloneBuilder:
         Lockfiles (`*.lock`, `pylock.toml`, `pyproject.toml`) are staged as-is for whichever
         package manager the project uses.
         """
-        return self._build(output_dir)
+        return self._build(
+            output_dir,
+            emit_warnings=emit_warnings,
+            freethreaded_sdist_packages=freethreaded_sdist_packages,
+        )
 
     def build_sidecar(
         self,
@@ -220,6 +236,8 @@ class StandaloneBuilder:
         server_sha256: str,
         excluded_paths: tuple[Path, ...] = (),
         entry_kind: EntryKind | Literal["auto"] = "auto",
+        emit_warnings: bool = True,
+        freethreaded_sdist_packages: tuple[str, ...] | None = None,
     ) -> Path:
         """Stage a verified native Python, offline wheels and matching server for a Tauri sidecar.
 
@@ -250,15 +268,11 @@ class StandaloneBuilder:
         ):
             raise ValueError("Sidecar staging output must be a dedicated directory away from build inputs")
         output.parent.mkdir(parents=True, exist_ok=True)
-        sdist_warnings: tuple[str, ...] = ()
-        if self.target.is_freethreaded:
-            sdist_warnings = detect_freethreaded_sdist_packages(self.project_dir, self.target)
-            if sdist_warnings:
-                warnings.warn(
-                    _format_freethreaded_sdist_warning(sdist_warnings, self.target),
-                    UserWarning,
-                    stacklevel=2,
-                )
+        sdist_warnings = self._resolve_freethreaded_sdist_warnings(
+            emit_warnings=emit_warnings,
+            freethreaded_sdist_packages=freethreaded_sdist_packages,
+            stacklevel=3,
+        )
         with TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as workspace:
             scratch = Path(workspace)
             stage = scratch / "staged"
@@ -300,17 +314,41 @@ class StandaloneBuilder:
             _publish_directory(stage, output, scratch / "previous")
         return output
 
-    def _build(self, output_dir: Path) -> Path:
+    def _resolve_freethreaded_sdist_warnings(
+        self,
+        *,
+        emit_warnings: bool,
+        freethreaded_sdist_packages: tuple[str, ...] | None,
+        stacklevel: int,
+    ) -> tuple[str, ...]:
+        if not self.target.is_freethreaded:
+            return ()
+        packages = (
+            detect_freethreaded_sdist_packages(self.project_dir, self.target)
+            if freethreaded_sdist_packages is None
+            else freethreaded_sdist_packages
+        )
+        if packages and emit_warnings:
+            warnings.warn(
+                _format_freethreaded_sdist_warning(packages, self.target),
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+        return packages
+
+    def _build(
+        self,
+        output_dir: Path,
+        *,
+        emit_warnings: bool = True,
+        freethreaded_sdist_packages: tuple[str, ...] | None = None,
+    ) -> Path:
         self._project_root()
-        sdist_warnings: tuple[str, ...] = ()
-        if self.target.is_freethreaded:
-            sdist_warnings = detect_freethreaded_sdist_packages(self.project_dir, self.target)
-            if sdist_warnings:
-                warnings.warn(
-                    _format_freethreaded_sdist_warning(sdist_warnings, self.target),
-                    UserWarning,
-                    stacklevel=2,
-                )
+        sdist_warnings = self._resolve_freethreaded_sdist_warnings(
+            emit_warnings=emit_warnings,
+            freethreaded_sdist_packages=freethreaded_sdist_packages,
+            stacklevel=4,
+        )
         dist_root = output_dir.resolve()
         if dist_root.exists():
             shutil.rmtree(dist_root)
@@ -647,6 +685,22 @@ def _platform_tag_matches(plat: str, target: BuildTarget) -> bool:
     return False
 
 
+def _target_python_tuple(python_version: str) -> tuple[int, int]:
+    major, _, minor = python_version.rstrip("t").partition(".")
+    return int(major), int(minor)
+
+
+def _abi3t_py_tags_compatible(py_tags: tuple[str, ...], target: BuildTarget) -> bool:
+    target_version = _target_python_tuple(target.python_version)
+    for tag in py_tags:
+        match = _CPYTHON_TAG.fullmatch(tag)
+        if match is None:
+            continue
+        if (int(match.group(1)), int(match.group(2))) <= target_version:
+            return True
+    return False
+
+
 def _wheel_entry_compatible(wheel: object, expected_abi: str, target: BuildTarget) -> bool:
     filename = _wheel_filename(wheel)
     if filename is None:
@@ -654,10 +708,11 @@ def _wheel_entry_compatible(wheel: object, expected_abi: str, target: BuildTarge
     parsed = _parse_wheel_tags(filename)
     if parsed is None:
         return False
-    _py_tags, abi_tags, plat_tags = parsed
-    if "none" in abi_tags and "any" in plat_tags:
-        return True
-    if not any(abi in {expected_abi, "abi3t"} for abi in abi_tags):
+    py_tags, abi_tags, plat_tags = parsed
+    if "none" in abi_tags:
+        return "any" in plat_tags or any(_platform_tag_matches(plat, target) for plat in plat_tags)
+    abi_compatible = expected_abi in abi_tags or ("abi3t" in abi_tags and _abi3t_py_tags_compatible(py_tags, target))
+    if not abi_compatible:
         return False
     return any(_platform_tag_matches(plat, target) for plat in plat_tags)
 
