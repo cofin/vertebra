@@ -24,6 +24,7 @@ import pytest
 
 import vertebra.server.platform as platform_module
 from vertebra.framework import Vertebra
+from vertebra.server._dispatch import _MOUNT_HANDLER_MASK, _ZPAGES_HANDLER_ID
 from vertebra.server._loops import EventLoopPool, LoopBackend
 from vertebra.server.platform import (
     CgroupQuota,
@@ -944,3 +945,9 @@ def test_platform_adapter_discovery_scans_entry_points_once_across_plugin_inits(
     adapters = [adapter for adapter, _registry in _RecordingAdapter.configured]
     assert [registry for _adapter, registry in _RecordingAdapter.configured] == [plugin.registry for plugin in plugins]
     assert adapters[0] is not adapters[1]
+
+
+def test_zpages_handler_id_distinct_from_mount_mask() -> None:
+    """Verify _ZPAGES_HANDLER_ID matches Rust ZPAGES_HANDLER_ID and never collides with mount masks."""
+    assert _ZPAGES_HANDLER_ID == 0xFFFE_0000_0000_0001
+    assert (_ZPAGES_HANDLER_ID & _MOUNT_HANDLER_MASK) != _MOUNT_HANDLER_MASK

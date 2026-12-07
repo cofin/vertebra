@@ -77,7 +77,7 @@ make lint-ts                                                          # Read-onl
 make stubtest                                                         # Run 13-extension fail-loud mypy.stubtest against already-built extensions
 make review-check                                                     # Validate review capability manifests, skills, agents, OKF bundles, and privacy constraints
 make review-route                                                     # Route changed files to owning review areas and shards (BASE=origin/main)
-uv run --no-sync pytest src/py/tests/unit/server/test_runner.py -q    # Targeted Python unit test file
+uv run --no-sync pytest src/py/tests/unit/server/test_dispatch.py -q  # Targeted Python unit test file
 cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core         # Targeted Rust crate test suite
 make ts-test                                                          # Vitest suite with isolated --localstorage-file
 

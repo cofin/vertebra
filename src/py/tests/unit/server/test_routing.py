@@ -12,6 +12,7 @@ import pytest
 
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.db.arrow import ArrowCursor
+from vertebra.framework._app import _make_handler_id
 from vertebra.framework._router import (
     Router,
     delete,
@@ -652,3 +653,21 @@ def test_fastpath_core_delete_body_quart_exclusion_converters_and_http_exception
     exc_ct = StarletteHTTPException(status_code=400, detail="bad", headers={"Content-Type": "application/problem+json"})
     _, hdrs_ct, _ = serialize_starlette_http_exception(exc_ct) or (0, [], b"")
     assert [v for k, v in hdrs_ct if k == b"content-type"] == [b"application/problem+json"]
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "expected"),
+    [
+        ("GET", "/hello", 13629070520106334972),
+        ("POST", "/api/users", 5612694501581302581),
+        ("GET", "/", 14915177997962173262),
+        ("DELETE", "/items/{id}", 9853804240848949641),
+    ],
+)
+def test_handler_id_cross_language(method: str, path: str, expected: int) -> None:
+    """Verify Python handler IDs match Rust reference values."""
+    assert _make_handler_id(method, path) == expected
+
+
+def test_handler_id_cross_language_routing_module_matches() -> None:
+    assert handler_id("GET", "/hello") == _make_handler_id("GET", "/hello")
