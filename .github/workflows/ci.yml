@@ -79,6 +79,7 @@ jobs:
               - 'src/rs/vertebra-valkey/**'
               - 'src/rs/vertebra-bigquery/**'
               - 'src/rs/vertebra-databricks/**'
+              - 'src/rs/vertebra-mongodb/**'
               - 'src/rs/vertebra-spanner/**'
               - 'uv.lock'
             rust:
@@ -154,11 +155,11 @@ jobs:
           if [ "$full_matrix" = "true" ]; then
             python_matrix='["3.12","3.13","3.14","3.14t","3.15","3.15t"]'
             pg_matrix='["14","15","16","17","18"]'
-            db_matrix='[{"engine":"duckdb","package":"duckdb","version":"","python-version":"3.12"},{"engine":"duckdb","package":"duckdb","version":"","python-version":"3.14t"},{"engine":"sqlite","package":"sqlite","version":"","python-version":"3.12"},{"engine":"sqlite","package":"sqlite","version":"","python-version":"3.14t"},{"engine":"mysql","package":"mysql","version":"8.0","python-version":"3.12"},{"engine":"mysql","package":"mysql","version":"8.4","python-version":"3.12"},{"engine":"mysql","package":"mysql","version":"9.7","python-version":"3.12"},{"engine":"mysql","package":"mysql","version":"8.4","python-version":"3.14t"},{"engine":"mariadb","package":"mysql","version":"11.4","python-version":"3.12"},{"engine":"mariadb","package":"mysql","version":"11.8","python-version":"3.12"},{"engine":"mssql","package":"mssql","version":"2022","python-version":"3.12"},{"engine":"mssql","package":"mssql","version":"2025","python-version":"3.12"},{"engine":"redis","package":"redis","version":"","python-version":"3.12"},{"engine":"redis","package":"redis","version":"","python-version":"3.14t"},{"engine":"valkey","package":"valkey","version":"","python-version":"3.12"},{"engine":"valkey","package":"valkey","version":"","python-version":"3.14t"}]'
+            db_matrix='[{"engine":"duckdb","package":"duckdb","version":"","python-version":"3.12"},{"engine":"duckdb","package":"duckdb","version":"","python-version":"3.14t"},{"engine":"sqlite","package":"sqlite","version":"","python-version":"3.12"},{"engine":"sqlite","package":"sqlite","version":"","python-version":"3.14t"},{"engine":"mysql","package":"mysql","version":"8.0","python-version":"3.12"},{"engine":"mysql","package":"mysql","version":"8.4","python-version":"3.12"},{"engine":"mysql","package":"mysql","version":"9.7","python-version":"3.12"},{"engine":"mysql","package":"mysql","version":"8.4","python-version":"3.14t"},{"engine":"mariadb","package":"mysql","version":"11.4","python-version":"3.12"},{"engine":"mariadb","package":"mysql","version":"11.8","python-version":"3.12"},{"engine":"mssql","package":"mssql","version":"2022","python-version":"3.12"},{"engine":"mssql","package":"mssql","version":"2025","python-version":"3.12"},{"engine":"redis","package":"redis","version":"","python-version":"3.12"},{"engine":"redis","package":"redis","version":"","python-version":"3.14t"},{"engine":"valkey","package":"valkey","version":"","python-version":"3.12"},{"engine":"valkey","package":"valkey","version":"","python-version":"3.14t"},{"engine":"mongodb","package":"mongodb","version":"","python-version":"3.12"},{"engine":"mongodb","package":"mongodb","version":"","python-version":"3.14t"}]'
           else
             python_matrix='["3.12","3.14t","3.15t"]'
             pg_matrix='["14","18"]'
-            db_matrix='[{"engine":"duckdb","package":"duckdb","version":"","python-version":"3.12"},{"engine":"sqlite","package":"sqlite","version":"","python-version":"3.12"},{"engine":"mysql","package":"mysql","version":"8.4","python-version":"3.12"},{"engine":"mariadb","package":"mysql","version":"11.8","python-version":"3.12"},{"engine":"mssql","package":"mssql","version":"2025","python-version":"3.12"},{"engine":"redis","package":"redis","version":"","python-version":"3.12"},{"engine":"valkey","package":"valkey","version":"","python-version":"3.12"}]'
+            db_matrix='[{"engine":"duckdb","package":"duckdb","version":"","python-version":"3.12"},{"engine":"sqlite","package":"sqlite","version":"","python-version":"3.12"},{"engine":"mysql","package":"mysql","version":"8.4","python-version":"3.12"},{"engine":"mariadb","package":"mysql","version":"11.8","python-version":"3.12"},{"engine":"mssql","package":"mssql","version":"2025","python-version":"3.12"},{"engine":"redis","package":"redis","version":"","python-version":"3.12"},{"engine":"valkey","package":"valkey","version":"","python-version":"3.12"},{"engine":"mongodb","package":"mongodb","version":"","python-version":"3.12"}]'
           fi
 
           {
@@ -541,7 +542,7 @@ jobs:
           path: dist/sdist
       - name: Install runtime verification tools without compiling Rust
         run: uv sync --frozen --no-install-local --group build
-      - name: Verify all 14 prebuilt wheels, sdists, linkage, isolation, and vtb smoke
+      - name: Verify all 15 prebuilt wheels, sdists, linkage, isolation, and vtb smoke
         run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py verify --wheel-dir dist/wheels --sdist-dir dist/sdist
 
   test-rust:

@@ -78,6 +78,11 @@ def _make_report(
             frozenset({"mysql", "mariadb", "mssql", "oracle", "sqlite"}),
         ),
         (
+            {"VERTEBRA_CONFORMANCE_ENGINES": "mongodb"},
+            True,
+            frozenset({"mongodb"}),
+        ),
+        (
             {"VERTEBRA_CONFORMANCE_ENGINES": "redis"},
             True,
             frozenset({"redis"}),
@@ -129,7 +134,7 @@ def test_conformance_gate_from_environ_valid_inputs(
         ),
         (
             {"VERTEBRA_CONFORMANCE_ENGINES": "mysql, informix"},
-            r"Allowed engines: duckdb, mariadb, mssql, mysql, oracle, redis, sqlite, valkey",
+            r"Allowed engines: duckdb, mariadb, mongodb, mssql, mysql, oracle, redis, sqlite, valkey",
         ),
     ],
 )

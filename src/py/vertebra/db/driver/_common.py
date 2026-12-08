@@ -28,6 +28,7 @@ __all__ = (
     "DATABRICKS_DIALECT_TAG",
     "DATAFUSION_DIALECT_TAG",
     "DUCKDB_DIALECT_TAG",
+    "MONGODB_DIALECT_TAG",
     "MSSQL_DIALECT_TAG",
     "MYSQL_DIALECT_TAG",
     "ORACLE_DIALECT_TAG",
@@ -60,6 +61,7 @@ REDIS_DIALECT_TAG: Final[int] = 10
 VALKEY_DIALECT_TAG: Final[int] = 11
 DATAFUSION_DIALECT_TAG: Final[int] = 12
 DATABRICKS_DIALECT_TAG: Final[int] = 13
+MONGODB_DIALECT_TAG: Final[int] = 14
 
 
 class BaseDatabaseConfig(FrozenBaseStruct, frozen=True, gc=False):

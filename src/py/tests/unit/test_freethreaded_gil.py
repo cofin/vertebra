@@ -22,6 +22,7 @@ _GIL_EXEMPT_MODULES: tuple[str, ...] = (
     "vertebra._mysql",
     "vertebra._bigquery",
     "vertebra._databricks",
+    "vertebra._mongodb",
     "vertebra._mssql",
     "vertebra._oracle",
     "vertebra._postgres",
@@ -64,6 +65,26 @@ _POSTGRES_CLASSES: tuple[str, ...] = (
     "SyncPostgresListener",
     "AsyncPostgresListener",
     "AsyncPostgresReplication",
+)
+_MONGODB_CLASSES: tuple[str, ...] = (
+    "SyncMongoDBClient",
+    "AsyncMongoDBClient",
+    "SyncMongoDBCursor",
+    "AsyncMongoDBCursor",
+    "SyncMongoDBRawCursor",
+    "AsyncMongoDBRawCursor",
+    "ObjectId",
+    "Decimal128",
+    "Int64",
+    "Int32",
+    "BsonBinary",
+    "BsonTimestamp",
+    "BsonRegex",
+    "BsonJavaScript",
+    "BsonSymbol",
+    "MinKey",
+    "MaxKey",
+    "BsonUndefined",
 )
 _ORACLE_CLASSES: tuple[str, ...] = (
     "SyncOracleClient",
@@ -113,6 +134,7 @@ _IMMUTABLE_PYCLASSES: tuple[tuple[str, str], ...] = (
         )
     ),
     *(("vertebra._mssql", cls_name) for cls_name in ("SyncMSSQLClient", "AsyncMSSQLClient")),
+    *(("vertebra._mongodb", cls_name) for cls_name in _MONGODB_CLASSES),
     *(("vertebra._oracle", cls_name) for cls_name in _ORACLE_CLASSES),
     *(("vertebra._postgres", cls_name) for cls_name in _POSTGRES_CLASSES),
     *(("vertebra._spanner", cls_name) for cls_name in ("SyncSpannerClient", "AsyncSpannerClient")),

@@ -6,6 +6,7 @@ import asyncio
 import datetime
 import decimal
 import importlib
+import importlib.util
 import re
 import sqlite3
 import sys
@@ -66,7 +67,7 @@ from vertebra.db.dbapi import (
     InterfaceError,
     SyncDBAPIConnection,
 )
-from vertebra.db.driver import DATABRICKS_DIALECT_TAG
+from vertebra.db.driver import DATABRICKS_DIALECT_TAG, MONGODB_DIALECT_TAG
 from vertebra.db.driver._common import (
     SPANGRES_DIALECT_TAG,
 )
@@ -1203,9 +1204,10 @@ async def test_dialect_tag_uniqueness_deterministic_file_urls_and_spanner_cdc_pr
     tags = [tag for cfg_cls in REGISTERED_CONFIG_TYPES if (tag := getattr(cfg_cls, "dialect_tag", 0)) != 0]
     tags.append(SPANGRES_DIALECT_TAG)
     assert DATABRICKS_DIALECT_TAG in tags
-    assert len(tags) == 13
-    assert len(set(tags)) == 13
-    assert set(tags) == set(range(1, 14))
+    assert MONGODB_DIALECT_TAG in tags
+    assert len(tags) == 14
+    assert len(set(tags)) == 14
+    assert set(tags) == set(range(1, 15))
 
     assert SQLiteConfig.from_url("sqlite:///tmp.db").path == "tmp.db"
     assert SQLiteConfig.from_url("sqlite:////tmp/abs.db").path == "/tmp/abs.db"

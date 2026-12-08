@@ -46,6 +46,7 @@ COMPANION_PACKAGES: tuple[str, ...] = (
     "sqlite",
     "redis",
     "valkey",
+    "mongodb",
 )
 ALL_PACKAGES: tuple[str, ...] = ("core", *COMPANION_PACKAGES)
 SDIST_VERIFIED_PACKAGES: tuple[str, ...] = (
@@ -423,7 +424,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     install_parser.add_argument("--python", type=Path, default=None)
     install_parser.add_argument("--no-stage-editable", action="store_true")
 
-    verify_parser = subparsers.add_parser("verify", help="Verify all 14 prebuilt wheels and isolation contracts.")
+    verify_parser = subparsers.add_parser("verify", help="Verify all 15 prebuilt wheels and isolation contracts.")
     verify_parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     verify_parser.add_argument("--wheel-dir", type=Path, required=True)
     verify_parser.add_argument("--sdist-dir", type=Path, required=True)

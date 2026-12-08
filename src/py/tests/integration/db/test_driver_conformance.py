@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
+import time
+import uuid
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -25,6 +28,7 @@ from vertebra.db import (
     DatabaseError,
     DatabaseRegistry,
     IntegrityError,
+    InterfaceError,
     NotFoundError,
     OperationalError,
     ProgrammingError,
@@ -52,6 +56,13 @@ from vertebra.db.adapters.duckdb import (
     AsyncDuckDBDriver,
     DuckDBConfig,
     SyncDuckDBDriver,
+)
+from vertebra.db.adapters.mongodb import (
+    AsyncMongoDBDriver,
+    MongoDBConfig,
+    SyncMongoDBDriver,
+    bson_size,
+    encode_bson,
 )
 from vertebra.db.adapters.mssql import (
     AsyncMSSQLDriver,
@@ -403,6 +414,29 @@ class CacheConformanceSpec(FrozenBaseStruct, frozen=True, gc=False):
     """Optional native PyO3 extension module required for live conformance."""
 
 
+class DocumentConformanceSpec(FrozenBaseStruct, frozen=True, gc=False):
+    """Declarative specification for a non-SQL document database adapter pair."""
+
+    engine: str
+    """Document adapter identifier (`mongodb`)."""
+    config_cls: type[Any]
+    """Configuration class (`MongoDBConfig`)."""
+    sync_driver_cls: type[Any]
+    """Synchronous document driver class."""
+    async_driver_cls: type[Any]
+    """Asynchronous document driver class."""
+    tcp_url: str
+    """Canonical TCP URL used to verify URL parsing and shared pool keys."""
+    srv_url: str
+    """Canonical SRV URL used to verify URL parsing and shared pool keys."""
+    env_dsn_vars: tuple[str, ...] = ()
+    """Environment variables holding a live server URL, checked in order."""
+    container_fixture: str | None = None
+    """Optional `pytest-databases` configuration fixture in `conftest.py` used when `VERTEBRA_CONFORMANCE_DOCKER=1`."""
+    native_extension_module: str | None = None
+    """Optional native PyO3 extension module required for live conformance."""
+
+
 class _StubDataFusionFrame:
     """Minimal DataFusion DataFrame stand-in returning a registered `pyarrow.Table`."""
 
@@ -674,6 +708,20 @@ CACHE_ENGINE_SPECS: tuple[CacheConformanceSpec, ...] = (
         env_dsn_vars=("VERTEBRA_CONFORMANCE_VALKEY_DSN",),
         container_fixture="vtb_valkey_config",
         native_extension_module="vertebra._valkey",
+    ),
+)
+
+DOCUMENT_ENGINE_SPECS: tuple[DocumentConformanceSpec, ...] = (
+    DocumentConformanceSpec(
+        engine="mongodb",
+        config_cls=MongoDBConfig,
+        sync_driver_cls=SyncMongoDBDriver,
+        async_driver_cls=AsyncMongoDBDriver,
+        tcp_url="mongodb://127.0.0.1:27017/vtb_conformance",
+        srv_url="mongodb+srv://cluster.example.net/vtb_conformance?retryWrites=false",
+        env_dsn_vars=("VERTEBRA_CONFORMANCE_MONGODB_DSN",),
+        container_fixture="vtb_mongodb_config",
+        native_extension_module="vertebra._mongodb",
     ),
 )
 
@@ -1535,6 +1583,7 @@ async def test_cache_config_url_pool_key_and_provide_driver(cache_spec: CacheCon
     if cache_spec.native_extension_module is not None and import_optional(cache_spec.native_extension_module) is None:
         pytest.skip(f"{cache_spec.engine} conformance requires the {cache_spec.native_extension_module} native module")
     parsed = DatabaseRegistry.parse_url(cache_spec.tcp_url)
+    assert isinstance(parsed, BaseDatabaseConfig)
     assert isinstance(parsed, cache_spec.config_cls)
     assert parsed == cache_spec.config_cls.from_url(cache_spec.tcp_url)
     key = parsed.pool_key()
@@ -1652,6 +1701,358 @@ async def test_async_cache_roundtrip_and_pipeline(
         await driver.delete("vtb:gamma")
     finally:
         await driver.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("url_attr", ["tcp_url", "srv_url"])
+@pytest.mark.parametrize("doc_spec", DOCUMENT_ENGINE_SPECS, ids=[s.engine for s in DOCUMENT_ENGINE_SPECS])
+async def test_document_config_url_pool_key_and_provide_driver(
+    doc_spec: DocumentConformanceSpec,
+    url_attr: str,
+) -> None:
+    """`MongoDBConfig` parses TCP and SRV URLs, exposes `pool_key`, and resolves drivers via `provide_driver`."""
+    url: str = getattr(doc_spec, url_attr)
+    parsed = DatabaseRegistry.parse_url(url)
+    assert isinstance(parsed, BaseDatabaseConfig)
+    assert isinstance(parsed, doc_spec.config_cls)
+    assert parsed == doc_spec.config_cls.from_url(url)
+    key = parsed.pool_key()
+    assert key is not None
+    assert key[0] == doc_spec.engine
+    assert parsed.resolve_driver_classes() == (doc_spec.sync_driver_cls, doc_spec.async_driver_cls)
+
+    registry = DatabaseRegistry()
+    sync_first = provide_driver(parsed, sync=True, registry=registry)
+    sync_second = provide_driver(parsed, sync=True, registry=registry)
+    async_driver = provide_driver(parsed, sync=False, registry=registry)
+    try:
+        assert isinstance(sync_first, doc_spec.sync_driver_cls)
+        assert isinstance(async_driver, doc_spec.async_driver_cls)
+        assert sync_first is sync_second
+    finally:
+        sync_first.close()
+        await async_driver.close()
+
+
+def _resolve_document_config(
+    doc_spec: DocumentConformanceSpec,
+    request: pytest.FixtureRequest,
+) -> BaseDatabaseConfig:
+    """Resolve a live `MongoDBConfig` from an env DSN or `pytest-databases` container, skipping otherwise."""
+    selected_engines = _parse_conformance_env_filter(os.environ, "VERTEBRA_CONFORMANCE_ENGINES")
+    if selected_engines and doc_spec.engine not in selected_engines:
+        pytest.skip(f"{doc_spec.engine} conformance excluded by VERTEBRA_CONFORMANCE_ENGINES")
+    if doc_spec.native_extension_module is not None:
+        try:
+            ensure_module(doc_spec.native_extension_module)
+        except MissingDependencyError:
+            reason = f"{doc_spec.engine} conformance requires the {doc_spec.native_extension_module} native module"
+            if os.environ.get(_CONFORMANCE_DOCKER_ENV) == "1":
+                pytest.fail(reason, pytrace=False)
+            pytest.skip(reason)
+    for env_key in doc_spec.env_dsn_vars:
+        value = os.environ.get(env_key, "").strip()
+        if value:
+            return cast("BaseDatabaseConfig", doc_spec.config_cls.from_url(value))
+    if doc_spec.container_fixture is not None and os.environ.get(_CONFORMANCE_DOCKER_ENV) == "1":
+        fixture_cfg = request.getfixturevalue(doc_spec.container_fixture)
+        assert isinstance(fixture_cfg, doc_spec.config_cls)
+        return cast("BaseDatabaseConfig", fixture_cfg)
+    pytest.skip(
+        f"{doc_spec.engine} conformance requires {' or '.join(doc_spec.env_dsn_vars)} or {_CONFORMANCE_DOCKER_ENV}=1"
+    )
+
+
+def _build_typed_bson_document(native: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Construct a typed BSON payload and its expected round-trip values."""
+    oid = native.ObjectId()
+    dec = native.Decimal128("12345.6789")
+    i64_value = 1 << 40
+    ts = datetime(2026, 11, 4, 20, 30, 15, tzinfo=UTC)
+    uid = uuid.uuid4()
+    doc: dict[str, Any] = {
+        "kind": "typed",
+        "oid": oid,
+        "dec": dec,
+        "i64": native.Int64(i64_value),
+        "ts": ts,
+        "uid": uid,
+    }
+    expected: dict[str, Any] = {
+        "oid": oid,
+        "dec": dec,
+        "i64_value": i64_value,
+        "ts": ts,
+        "uid": uid,
+    }
+    return doc, expected
+
+
+def _assert_typed_bson_roundtrip(fetched: Mapping[str, Any], expected: Mapping[str, Any]) -> None:
+    """Assert typed BSON values round-tripped without loss."""
+    assert fetched["oid"] == expected["oid"]
+    assert fetched["dec"] == expected["dec"]
+    assert int(fetched["i64"]) == expected["i64_value"]
+    assert fetched["ts"] == expected["ts"]
+    assert fetched["uid"] == expected["uid"]
+
+
+@pytest.mark.parametrize("doc_spec", DOCUMENT_ENGINE_SPECS, ids=[s.engine for s in DOCUMENT_ENGINE_SPECS])
+def test_sync_document_roundtrip_and_arrow(
+    doc_spec: DocumentConformanceSpec,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Synchronous document drivers support commands, cursors, raw BSON, typed BSON, listing, and Arrow export."""
+    cfg = _resolve_document_config(doc_spec, request)
+    native = ensure_module(doc_spec.native_extension_module or "vertebra._mongodb")
+    collection = f"vtb_conformance_sync_{uuid.uuid4().hex[:12]}"
+    driver = doc_spec.sync_driver_cls(cfg)
+    try:
+        assert driver.ping() is True
+        raw_ping = driver.run_raw_command(encode_bson({"ping": 1}))
+        assert isinstance(raw_ping, bytes)
+        assert len(raw_ping) >= 5
+
+        typed_doc, expected_typed = _build_typed_bson_document(native)
+        assert bson_size(typed_doc) == len(encode_bson(typed_doc))
+
+        item_docs = [
+            {"kind": "item", "idx": 1, "label": "alpha"},
+            {"kind": "item", "idx": 2, "label": "beta"},
+            {"kind": "item", "idx": 3, "label": "gamma"},
+        ]
+        insert_res = driver.run_command({"insert": collection, "documents": [*item_docs, typed_doc]})
+        assert insert_res.get("n") == 4
+
+        with driver.run_cursor_command({"find": collection, "filter": {"kind": "item"}}, batch_size=2) as cmd_cur:
+            cmd_docs = cmd_cur.fetch_all()
+        assert len(cmd_docs) == 3
+
+        with driver.find(
+            collection,
+            {"kind": "item"},
+            projection={"_id": 0, "idx": 1, "label": 1},
+            sort={"idx": -1},
+            limit=2,
+        ) as ordered_cur:
+            ordered = ordered_cur.fetch_all()
+        assert ordered == [
+            {"idx": 3, "label": "gamma"},
+            {"idx": 2, "label": "beta"},
+        ]
+
+        with driver.find(collection, {"kind": "typed"}) as typed_cur:
+            fetched_typed = typed_cur.fetch_one()
+        assert fetched_typed is not None
+        _assert_typed_bson_roundtrip(fetched_typed, expected_typed)
+
+        with driver.find(collection, {"kind": "item"}, raw=True) as raw_cur:
+            raw_docs = raw_cur.fetch_all()
+        assert len(raw_docs) == 3
+        assert all(isinstance(entry, bytes) for entry in raw_docs)
+
+        pipeline = [
+            {"$match": {"kind": "item"}},
+            {"$project": {"_id": 0, "idx": 1, "doubled": {"$multiply": ["$idx", 2]}}},
+            {"$sort": {"idx": 1}},
+        ]
+        with driver.aggregate(collection, pipeline, max_time_ms=5000, allow_disk_use=True) as agg_cur:
+            agg_docs = agg_cur.fetch_all()
+        assert agg_docs == [
+            {"idx": 1, "doubled": 2},
+            {"idx": 2, "doubled": 4},
+            {"idx": 3, "doubled": 6},
+        ]
+
+        assert driver.list_databases(name_only=True)
+        listed_collections = driver.list_collections(name_only=True)
+        assert any(entry.get("name") == collection for entry in listed_collections)
+        assert collection in driver.list_collection_names()
+
+        with driver.find_arrow(
+            collection,
+            {"kind": "item"},
+            schema={"idx": "int64", "label": "utf8"},
+            sort={"idx": 1},
+        ) as arrow_cur:
+            assert isinstance(arrow_cur, ArrowCursor)
+            assert arrow_cur.columns == ["idx", "label"]
+            assert arrow_cur.row_count == 3
+            assert arrow_cur.to_pylist() == [
+                {"idx": 1, "label": "alpha"},
+                {"idx": 2, "label": "beta"},
+                {"idx": 3, "label": "gamma"},
+            ]
+
+        with driver.find_arrow(
+            collection,
+            {"kind": "missing"},
+            schema={"idx": "int64", "label": "utf8"},
+        ) as empty_cur:
+            assert isinstance(empty_cur, ArrowCursor)
+            assert empty_cur.columns == ["idx", "label"]
+            assert empty_cur.row_count == 0
+            assert empty_cur.to_pylist() == []
+    finally:
+        with contextlib.suppress(DatabaseError):
+            driver.run_command({"drop": collection})
+        driver.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("doc_spec", DOCUMENT_ENGINE_SPECS, ids=[s.engine for s in DOCUMENT_ENGINE_SPECS])
+async def test_async_document_roundtrip_and_arrow(
+    doc_spec: DocumentConformanceSpec,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Asynchronous document drivers mirror commands, async iteration, typed BSON, listing, and Arrow export."""
+    cfg = _resolve_document_config(doc_spec, request)
+    native = ensure_module(doc_spec.native_extension_module or "vertebra._mongodb")
+    collection = f"vtb_conformance_async_{uuid.uuid4().hex[:12]}"
+    driver = doc_spec.async_driver_cls(cfg)
+    try:
+        assert await driver.ping() is True
+        raw_ping = await driver.run_raw_command(encode_bson({"ping": 1}))
+        assert isinstance(raw_ping, bytes)
+        assert len(raw_ping) >= 5
+
+        typed_doc, expected_typed = _build_typed_bson_document(native)
+        assert bson_size(typed_doc) == len(encode_bson(typed_doc))
+
+        item_docs = [
+            {"kind": "item", "idx": 1, "label": "alpha"},
+            {"kind": "item", "idx": 2, "label": "beta"},
+            {"kind": "item", "idx": 3, "label": "gamma"},
+        ]
+        insert_res = await driver.run_command({"insert": collection, "documents": [*item_docs, typed_doc]})
+        assert insert_res.get("n") == 4
+
+        async with await driver.run_cursor_command(
+            {"find": collection, "filter": {"kind": "item"}}, batch_size=2
+        ) as cmd_cur:
+            cmd_docs = await cmd_cur.fetch_all()
+        assert len(cmd_docs) == 3
+
+        async with await driver.find(
+            collection,
+            {"kind": "item"},
+            projection={"_id": 0, "idx": 1, "label": 1},
+            sort={"idx": 1},
+            limit=2,
+        ) as find_cur:
+            iterated = [doc async for doc in find_cur]
+        assert iterated == [
+            {"idx": 1, "label": "alpha"},
+            {"idx": 2, "label": "beta"},
+        ]
+
+        async with await driver.find(collection, {"kind": "typed"}) as typed_cur:
+            fetched_typed = await typed_cur.fetch_one()
+        assert fetched_typed is not None
+        _assert_typed_bson_roundtrip(fetched_typed, expected_typed)
+
+        async with await driver.find(collection, {"kind": "item"}, raw=True) as raw_cur:
+            raw_docs = await raw_cur.fetch_all()
+        assert len(raw_docs) == 3
+        assert all(isinstance(entry, bytes) for entry in raw_docs)
+
+        pipeline = [
+            {"$match": {"kind": "item"}},
+            {"$project": {"_id": 0, "idx": 1, "label": 1}},
+            {"$sort": {"idx": 1}},
+        ]
+        async with await driver.aggregate(collection, pipeline, max_time_ms=5000, allow_disk_use=True) as agg_cur:
+            agg_docs = await agg_cur.fetch_all()
+        assert agg_docs == [
+            {"idx": 1, "label": "alpha"},
+            {"idx": 2, "label": "beta"},
+            {"idx": 3, "label": "gamma"},
+        ]
+
+        assert await driver.list_databases(name_only=True)
+        listed_collections = await driver.list_collections(name_only=True)
+        assert any(entry.get("name") == collection for entry in listed_collections)
+        assert collection in await driver.list_collection_names()
+
+        with await driver.aggregate_arrow(
+            collection,
+            pipeline,
+            schema={"idx": "int64", "label": "utf8"},
+            max_time_ms=5000,
+            allow_disk_use=True,
+        ) as arrow_cur:
+            assert isinstance(arrow_cur, ArrowCursor)
+            assert arrow_cur.columns == ["idx", "label"]
+            assert arrow_cur.row_count == 3
+            assert arrow_cur.to_pylist() == [
+                {"idx": 1, "label": "alpha"},
+                {"idx": 2, "label": "beta"},
+                {"idx": 3, "label": "gamma"},
+            ]
+
+        with await driver.aggregate_arrow(
+            collection,
+            [{"$match": {"kind": "missing"}}],
+            schema={"idx": "int64", "label": "utf8"},
+        ) as empty_cur:
+            assert isinstance(empty_cur, ArrowCursor)
+            assert empty_cur.columns == ["idx", "label"]
+            assert empty_cur.row_count == 0
+            assert empty_cur.to_pylist() == []
+    finally:
+        with contextlib.suppress(DatabaseError):
+            await driver.run_command({"drop": collection})
+        await driver.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("doc_spec", DOCUMENT_ENGINE_SPECS, ids=[s.engine for s in DOCUMENT_ENGINE_SPECS])
+async def test_close_with_open_cursor_returns_promptly(
+    doc_spec: DocumentConformanceSpec,
+    mode: str,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Closing a document driver while a `batch_size=1` server cursor is open returns within 5 seconds."""
+    cfg = _resolve_document_config(doc_spec, request)
+    collection = f"vtb_conformance_close_{mode}_{uuid.uuid4().hex[:12]}"
+    seed_docs = [
+        {"kind": "close_probe", "seq": 1},
+        {"kind": "close_probe", "seq": 2},
+        {"kind": "close_probe", "seq": 3},
+    ]
+    try:
+        if mode == "sync":
+            driver = doc_spec.sync_driver_cls(cfg)
+            driver.run_command({"insert": collection, "documents": seed_docs})
+            cursor = driver.find(collection, {"kind": "close_probe"}, batch_size=1)
+            first_doc = cursor.fetch_one()
+            assert first_doc is not None
+            started = time.monotonic()
+            driver.close()
+            elapsed = time.monotonic() - started
+            assert elapsed < 5.0
+            with pytest.raises(InterfaceError):
+                cursor.fetch_all()
+        else:
+            async_driver = doc_spec.async_driver_cls(cfg)
+            await async_driver.run_command({"insert": collection, "documents": seed_docs})
+            async_cursor = await async_driver.find(collection, {"kind": "close_probe"}, batch_size=1)
+            first_async_doc = await async_cursor.fetch_one()
+            assert first_async_doc is not None
+            started = time.monotonic()
+            await async_driver.aclose()
+            elapsed = time.monotonic() - started
+            assert elapsed < 5.0
+            with pytest.raises(InterfaceError):
+                await async_cursor.fetch_all()
+    finally:
+        cleanup_driver = doc_spec.sync_driver_cls(cfg)
+        try:
+            with contextlib.suppress(DatabaseError):
+                cleanup_driver.run_command({"drop": collection})
+        finally:
+            cleanup_driver.close()
 
 
 def test_gcp_conformance_specs_encode_typed_null_json_and_error_contracts() -> None:
@@ -1914,6 +2315,34 @@ def test_resolve_cache_config_honors_engine_env_filter(
     resolved = _resolve_cache_config(cache_spec, request)
     assert isinstance(resolved, cache_spec.config_cls)
     assert resolved == cache_spec.config_cls.from_url(cache_spec.tcp_url)
+
+
+@pytest.mark.parametrize(
+    ("doc_spec", "engines_env", "should_skip"),
+    [
+        (DOCUMENT_ENGINE_SPECS[0], "postgres", True),
+        (DOCUMENT_ENGINE_SPECS[0], "mongodb", False),
+        (DOCUMENT_ENGINE_SPECS[0], "postgres,mongodb", False),
+    ],
+)
+def test_resolve_document_config_honors_engine_env_filter(
+    doc_spec: DocumentConformanceSpec,
+    engines_env: str,
+    should_skip: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Verify `_resolve_document_config` skips non-selected document engines before starting Docker fixtures."""
+    monkeypatch.setattr(sys.modules[__name__], "ensure_module", lambda _module_name: None)
+    monkeypatch.setenv("VERTEBRA_CONFORMANCE_ENGINES", engines_env)
+    monkeypatch.setenv(doc_spec.env_dsn_vars[0], doc_spec.tcp_url)
+    if should_skip:
+        with pytest.raises(pytest.skip.Exception, match="excluded by VERTEBRA_CONFORMANCE_ENGINES"):
+            _resolve_document_config(doc_spec, request)
+        return
+    resolved = _resolve_document_config(doc_spec, request)
+    assert isinstance(resolved, doc_spec.config_cls)
+    assert resolved == doc_spec.config_cls.from_url(doc_spec.tcp_url)
 
 
 @pytest.mark.parametrize(

@@ -21,7 +21,7 @@ from tools.scripts._wheel_verify import (
 )
 
 CompanionPackage = Literal["storage", "bigquery", "databricks", "spanner", "bundler", "oracle", "postgres"]
-StandalonePackage = Literal["sqlite", "duckdb", "mysql", "mssql", "redis", "valkey"]
+StandalonePackage = Literal["sqlite", "duckdb", "mysql", "mssql", "redis", "valkey", "mongodb"]
 WheelPackage = Literal[
     "storage",
     "bigquery",
@@ -36,6 +36,7 @@ WheelPackage = Literal[
     "mssql",
     "redis",
     "valkey",
+    "mongodb",
 ]
 
 POSTGRES_EXPORTED_CLASSES: tuple[str, ...] = (
@@ -440,6 +441,13 @@ STANDALONE_SPECS: dict[StandalonePackage, StandaloneWheelSpec] = {
         crate_dir="src/rs/vertebra-valkey",
         wheel_glob="vertebra_valkey-*.whl",
         extension_prefix="vertebra/_valkey",
+        forbid_python_files=True,
+    ),
+    "mongodb": StandaloneWheelSpec(
+        package="mongodb",
+        crate_dir="src/rs/vertebra-mongodb",
+        wheel_glob="vertebra_mongodb-*.whl",
+        extension_prefix="vertebra/_mongodb",
         forbid_python_files=True,
     ),
 }

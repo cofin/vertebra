@@ -47,7 +47,7 @@ OK := $(shell printf "$(GREEN)✓$(NC)")
 WARN := $(shell printf "$(YELLOW)⚠$(NC)")
 ERROR := $(shell printf "$(RED)✖$(NC)")
 RUST_ENV := $(HOME)/.cargo/env
-EXTENSIONS := bundler storage mysql bigquery databricks mssql spanner duckdb oracle postgres sqlite redis valkey
+EXTENSIONS := bundler storage mysql bigquery databricks mssql spanner duckdb oracle postgres sqlite redis valkey mongodb
 STUBTEST_MODULES := vertebra._vertebra $(addprefix vertebra._,$(EXTENSIONS))
 WORKSPACE_EXCLUDES := $(addprefix --exclude vertebra-,py $(EXTENSIONS))
 DEV_EXT_FLAGS_mysql := --features test-server
@@ -253,9 +253,9 @@ else
 endif
 
 .PHONY: db-conformance
-db-conformance:                                     ## Run live zero-skip conformance lane (ENGINE=duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey [VERSION=<v>])
+db-conformance:                                     ## Run live zero-skip conformance lane (ENGINE=duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey|mongodb [VERSION=<v>])
 ifeq ($(strip $(ENGINE)),)
-	@echo "ENGINE is required: duckdb, mysql, mariadb, mssql, oracle, redis, sqlite, valkey" >&2; exit 2
+	@echo "ENGINE is required: duckdb, mysql, mariadb, mssql, oracle, redis, sqlite, valkey, mongodb" >&2; exit 2
 else
 	@export VERTEBRA_CONFORMANCE_DOCKER=1 \
 		VERTEBRA_CONFORMANCE_ENGINES=$(strip $(ENGINE))$(if $(strip $(VERSION)), \
@@ -334,6 +334,14 @@ databricks-test:                                    ## Run vertebra-databricks R
 	@uv run --no-sync python -m mypy.stubtest vertebra._databricks
 	@uv run --no-sync pytest src/py/tests/unit/db/adapters/databricks/ -q --tb=short
 	@echo "${OK} Databricks tests passed"
+
+.PHONY: mongodb-test
+mongodb-test:                                       ## Run vertebra-mongodb Rust tests, stubtest, and Python unit and document conformance tests
+	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
+	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --locked
+	@uv run --no-sync python -m mypy.stubtest vertebra._mongodb
+	@uv run --no-sync pytest src/py/tests/unit/db/adapters/mongodb/ src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py -k "mongodb or document" -q --tb=short
+	@echo "${OK} MongoDB tests passed"
 
 .PHONY: core-wheel-check
 core-wheel-check:                                   ## Build relocatable vertebra-server + vertebra-core wheel and smoke test vtb run
@@ -699,4 +707,4 @@ _release-finish:
 	@echo "  2. Commit: git commit -S -am 'chore(release): bump to v$$version'"
 	@echo "  3. Push the branch and open a pull request"
 	@echo "  4. After it merges, publish: gh release create v$$version --target main --generate-notes$$prerelease --title v$$version"
-	@echo "     The Release workflow builds every wheel and publishes all 14 packages to PyPI"
+	@echo "     The Release workflow builds every wheel and publishes all 15 packages to PyPI"

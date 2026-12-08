@@ -30,6 +30,7 @@ from vertebra.db.adapters.bigquery import BigQueryConfig
 from vertebra.db.adapters.databricks import DatabricksConfig
 from vertebra.db.adapters.datafusion import DataFusionConfig, DataFusionEngine
 from vertebra.db.adapters.duckdb import DuckDBConfig
+from vertebra.db.adapters.mongodb import MongoDBConfig
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
 from vertebra.db.adapters.oracle import OracleConfig
@@ -62,6 +63,8 @@ from vertebra.typing import reset_dependency_cache
         ("bigquery+vtb://proj/ds", BigQueryConfig),
         ("databricks://tok@adb-1.azuredatabricks.net/main/default?http_path=/sql/1.0/warehouses/wh1", DatabricksConfig),
         ("databricks+vtb://tok@adb-1.azuredatabricks.net?warehouse_id=wh1", DatabricksConfig),
+        ("mongodb://localhost:27017/appdb", MongoDBConfig),
+        ("mongodb+srv://cluster0.example.mongodb.net/appdb", MongoDBConfig),
         ("spanner://projects/p/instances/i/databases/d", SpannerConfig),
         ("spangres://projects/p/instances/i/databases/d", SpannerConfig),
         ("spanner+googlesql://projects/p/instances/i/databases/d", SpannerConfig),
@@ -101,6 +104,7 @@ def test_registry_parse_url_executes_zero_eager_driver_imports() -> None:
         "duckdb:///tmp.duckdb",
         "bigquery://proj/ds",
         "databricks://tok@adb-1.azuredatabricks.net?http_path=/sql/1.0/warehouses/wh1",
+        "mongodb://localhost:27017/appdb",
         "spanner://projects/p/instances/i/databases/d",
         "redis://localhost:6379/0",
         "valkey://localhost:6379/0",
@@ -135,6 +139,7 @@ def test_registry_parse_url_executes_zero_eager_driver_imports() -> None:
         assert "vertebra.db.adapters.postgres.driver" not in sys.modules
         assert "vertebra.db.adapters.bigquery.driver" not in sys.modules
         assert "vertebra.db.adapters.databricks.driver" not in sys.modules
+        assert "vertebra.db.adapters.mongodb.driver" not in sys.modules
     finally:
         for name in list(sys.modules):
             if name == "vertebra.db" or name.startswith("vertebra.db."):
@@ -316,6 +321,7 @@ _ADAPTER_ENGINES: tuple[str, ...] = (
     "duckdb",
     "bigquery",
     "databricks",
+    "mongodb",
     "spanner",
     "redis",
     "valkey",
@@ -558,3 +564,54 @@ def test_databricks_adapter_lazy_exports_and_registry_dispatch(
         assert isinstance(async_drv, async_cls)
     finally:
         reset_dependency_cache("vertebra._databricks")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "mongodb://localhost:27017/appdb",
+        "mongodb+srv://cluster0.example.mongodb.net/appdb",
+    ],
+    ids=["mongodb", "mongodb+srv"],
+)
+def test_mongodb_registry_url_dispatch(
+    url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MongoDB adapter exports and registry dispatch resolve both schemes lazily without importing vertebra._mongodb."""
+    monkeypatch.setitem(sys.modules, "vertebra._mongodb", None)
+    reset_dependency_cache("vertebra._mongodb")
+    try:
+        adapter_mod = importlib.import_module("vertebra.db.adapters.mongodb")
+        assert adapter_mod.__all__ == (
+            "AsyncMongoDBDriver",
+            "MongoDBConfig",
+            "SyncMongoDBDriver",
+            "bson_size",
+            "bson_type_name",
+            "decode_bson",
+            "encode_bson",
+            "is_documentdb_host",
+            "is_mongodb_auth_error",
+            "redact_mongodb_url",
+        )
+        assert SCHEME_REGISTRY["mongodb"] is MongoDBConfig
+        assert SCHEME_REGISTRY["mongodb+srv"] is MongoDBConfig
+
+        parsed = DatabaseRegistry.parse_url(url)
+        assert isinstance(parsed, MongoDBConfig)
+        assert parsed.dialect_tag == 14
+        assert parsed.database == "appdb"
+
+        sync_cls, async_cls = parsed.resolve_driver_classes()
+        assert sync_cls.__name__ == "SyncMongoDBDriver"
+        assert async_cls.__name__ == "AsyncMongoDBDriver"
+
+        reg = DatabaseRegistry()
+        reg.register("mongo", url)
+        sync_drv = reg.get_sync_driver("mongo")
+        async_drv = reg.get_driver("mongo")
+        assert isinstance(sync_drv, sync_cls)
+        assert isinstance(async_drv, async_cls)
+    finally:
+        reset_dependency_cache("vertebra._mongodb")

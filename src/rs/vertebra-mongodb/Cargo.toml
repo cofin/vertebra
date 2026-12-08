@@ -1,0 +1,46 @@
+[package]
+name = "vertebra-mongodb"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust MongoDB and wire-compatible document database client for Vertebra"
+
+[lib]
+name = "_mongodb"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+aws-auth = ["mongodb/aws-auth"]
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
+bson = { version = "=3.1.0", features = ["serde", "serde_json-1"] }
+bytes = { workspace = true }
+chrono = { workspace = true }
+futures-util = { workspace = true }
+mongodb = { version = "=3.10.2", default-features = false, features = ["rustls-tls-aws-lc", "dns-resolver", "compat-3-3-0", "bson-3"] }
+parking_lot = "0.12"
+pyo3 = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+vertebra-core = { path = "../vertebra-core", default-features = false }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["pyo3", "rustls-provider", "arrow-shm"] }
+
+[build-dependencies]
+pyo3-build-config = { workspace = true }
+
+[dev-dependencies]
+pyo3 = { workspace = true, features = ["auto-initialize"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

@@ -19,6 +19,7 @@ from vertebra.db.adapters.bigquery.config import BigQueryConfig
 from vertebra.db.adapters.databricks.config import DatabricksConfig
 from vertebra.db.adapters.datafusion.config import DataFusionConfig
 from vertebra.db.adapters.duckdb.config import DuckDBConfig
+from vertebra.db.adapters.mongodb.config import MongoDBConfig
 from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.adapters.mysql.config import MySQLConfig
 from vertebra.db.adapters.oracle.config import OracleConfig
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.databricks.driver import AsyncDatabricksDriver, SyncDatabricksDriver
     from vertebra.db.adapters.datafusion.driver import DataFusionEngine
     from vertebra.db.adapters.duckdb.driver import AsyncDuckDBDriver, SyncDuckDBDriver
+    from vertebra.db.adapters.mongodb.driver import AsyncMongoDBDriver, SyncMongoDBDriver
     from vertebra.db.adapters.mssql.driver import AsyncMSSQLDriver, SyncMSSQLDriver
     from vertebra.db.adapters.mysql.driver import AsyncMySQLDriver, SyncMySQLDriver
     from vertebra.db.adapters.oracle.driver import AsyncOracleDriver, SyncOracleDriver
@@ -75,6 +77,7 @@ type AnyDatabaseConfig = (
     | DuckDBConfig
     | BigQueryConfig
     | DatabricksConfig
+    | MongoDBConfig
     | SpannerConfig
     | RedisConfig
     | ValkeyConfig
@@ -92,6 +95,7 @@ type AnyDatabaseDriver = (
     | AsyncDuckDBDriver
     | AsyncBigQueryDriver
     | AsyncDatabricksDriver
+    | AsyncMongoDBDriver
     | AsyncSpannerDriver
     | AsyncRedisDriver
     | AsyncValkeyDriver
@@ -109,6 +113,7 @@ type AnySyncDatabaseDriver = (
     | SyncDuckDBDriver
     | SyncBigQueryDriver
     | SyncDatabricksDriver
+    | SyncMongoDBDriver
     | SyncSpannerDriver
     | SyncRedisDriver
     | SyncValkeyDriver
@@ -126,6 +131,7 @@ REGISTERED_CONFIG_TYPES: tuple[type[AnyDatabaseConfig], ...] = (
     DuckDBConfig,
     BigQueryConfig,
     DatabricksConfig,
+    MongoDBConfig,
     SpannerConfig,
     RedisConfig,
     ValkeyConfig,
