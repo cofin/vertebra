@@ -5,7 +5,6 @@
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use arrow_array::RecordBatch;
 use tokio::sync::Mutex as AsyncMutex;
 use vertebra_db::Connection;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
@@ -331,22 +330,6 @@ impl MssqlClient {
     ) -> Result<Vec<ShmArrowBatchPart>, MssqlError> {
         let res = self.query(sql, params).await?;
         query_result_to_shm_arrow_batches(&res, batch_size)
-    }
-
-    /// Stream Arrow [`RecordBatch`]es into `table` via TDS `0x07` `BulkLoadRequest`.
-    pub async fn load_from_arrow_batches(
-        &self,
-        table: String,
-        batches: Vec<RecordBatch>,
-        columns: Option<Vec<String>>,
-    ) -> Result<u64, MssqlError> {
-        self.with_session(|sess| {
-            Box::pin(async move {
-                sess.bulk_load_batches(&table, &batches, columns.as_deref())
-                    .await
-            })
-        })
-        .await
     }
 
     /// Stream an [`ArrowFfiInput`] directly into `table` via TDS `0x07` `BulkLoadRequest`.

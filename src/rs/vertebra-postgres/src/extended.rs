@@ -16,9 +16,6 @@ use crate::metadata::ensure_no_temporal_text;
 use crate::query::{parse_command_tag_affected_rows, parse_row_description};
 use crate::result::{Column, Format, PgValue, QueryResult, TransactionStatus};
 
-/// Backend `DataRow` frame body alias used by zero-materialization streaming row sinks.
-pub type RowBody = DataRowBody;
-
 /// Bound parameter value and optional explicit PostgreSQL type OID.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Parameter {

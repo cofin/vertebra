@@ -6,6 +6,7 @@ pub mod codecs;
 pub mod config;
 mod cursor;
 pub mod errors;
+#[cfg(any(test, feature = "test-server"))]
 pub mod loopback;
 pub mod protocol;
 
@@ -35,6 +36,7 @@ pub use arrow_ipc::{
 pub use client::{AsyncMySQLClient, MYSQL_COMPLETION_DRAINER_ATTR, SyncMySQLClient};
 pub use config::{MySQLConnectConfig, MySQLSslMode};
 pub use errors::{MySQLError, MySQLErrorKind, classify_mysql_error, map_mysql_error};
+#[cfg(feature = "test-server")]
 pub use loopback::MySQLWireTestServer;
 pub use protocol::{
     HandshakeV10, PlaceholderPlan, compute_caching_sha2_scramble,
@@ -292,6 +294,7 @@ fn _mysql(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("GIL_USED", false)?;
     m.add_class::<SyncMySQLClient>()?;
     m.add_class::<AsyncMySQLClient>()?;
+    #[cfg(feature = "test-server")]
     m.add_class::<MySQLWireTestServer>()?;
     m.add_function(wrap_pyfunction!(compute_caching_sha2_scramble, m)?)?;
     m.add_function(wrap_pyfunction!(compute_mysql_native_scramble, m)?)?;

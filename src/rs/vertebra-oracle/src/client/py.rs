@@ -1,0 +1,1197 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use pyo3::prelude::*;
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
+use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
+use vertebra_db::lease_guard::LeaseGuard;
+use vertebra_db::oracle::OracleSessionAttrs;
+use vertebra_db::py_async::{
+    TaskAwaitable, construct_py_arrow_cursor, spawn_rust_db_task_with_attr,
+};
+use vertebra_db::py_broker::next_shm_name;
+
+use super::{
+    ORACLE_COMPLETION_DRAINER_ATTR, OracleWorkerHandle, WorkerCommand, WorkerPipelineStepOutcome,
+    WorkerReply, build_raw_oracle_options, extract_bind_args, extract_bind_seq,
+    extract_oracle_arrow_input, extract_out_bind_spec, extract_pipeline_ops,
+    validate_savepoint_identifier,
+};
+use crate::config::NativeOracleConfig;
+use crate::cursor::{
+    AsyncOracleCursor, BuiltReply, SyncOracleCursor, prepare_execute, reply_dicts, reply_dml,
+    reply_first_value, reply_rows_and_names, run_single_call_sync, spawn_single_call,
+};
+use crate::errors::OracleError;
+use crate::notify::{
+    AsyncOracleListener, SyncOracleListener, enqueue_notification_sync, validate_aq_identifier,
+};
+use crate::types::{OracleQueryResult, OracleValueOptions, VectorReturnFormat};
+
+const ARROW_SHM_THRESHOLD_ROWS: usize = 256;
+
+/// Per-operation outcome returned by [`SyncOracleClient::execute_pipeline_batch`] and [`AsyncOracleClient::execute_pipeline_batch`].
+#[pyclass(
+    name = "OraclePipelineOutcome",
+    module = "vertebra._oracle",
+    frozen,
+    immutable_type
+)]
+pub struct OraclePipelineOutcome {
+    #[pyo3(get)]
+    pub status: String,
+    #[pyo3(get)]
+    pub result: Option<Py<OracleQueryResult>>,
+    #[pyo3(get)]
+    pub error: Option<Py<PyAny>>,
+}
+
+#[pymethods]
+impl OraclePipelineOutcome {
+    #[new]
+    #[pyo3(signature = (status, result=None, error=None))]
+    pub fn new(
+        status: String,
+        result: Option<Py<OracleQueryResult>>,
+        error: Option<Py<PyAny>>,
+    ) -> Self {
+        Self {
+            status,
+            result,
+            error,
+        }
+    }
+}
+
+fn build_py_arrow_cursor(
+    py: Python<'_>,
+    ipc_bytes: Vec<u8>,
+    row_count: usize,
+    force_shm: Option<bool>,
+) -> PyResult<Py<PyAny>> {
+    let use_shm = force_shm
+        .unwrap_or(row_count >= ARROW_SHM_THRESHOLD_ROWS || ipc_bytes.len() >= 65_536)
+        && !ipc_bytes.is_empty();
+    let arrow_mod = py.import("vertebra.db.arrow")?;
+    let arrow_cls = arrow_mod.getattr("ArrowCursor")?;
+    if use_shm {
+        let shm_name = next_shm_name("/vtb-ora-arrow", '-');
+        let (norm_name, byte_len, region) =
+            write_shm_arrow_region_unregistered(&shm_name, &ipc_bytes)
+                .map_err(|e| OracleError::operational(e).to_py_err(py))?;
+        let native_cur = construct_py_arrow_cursor(py, &norm_name, byte_len, row_count, region)?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("used_shm", true)?;
+        kwargs.set_item("shm_cursor", native_cur.bind(py))?;
+        let cur = arrow_cls.call((native_cur.bind(py),), Some(&kwargs))?;
+        Ok(cur.unbind())
+    } else {
+        let py_bytes = PyBytes::new(py, &ipc_bytes);
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("used_shm", false)?;
+        let cur = arrow_cls.call((py_bytes,), Some(&kwargs))?;
+        Ok(cur.unbind())
+    }
+}
+
+fn session_attrs_to_py_dict(py: Python<'_>, attrs: &OracleSessionAttrs) -> PyResult<Py<PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("client_identifier", attrs.client_identifier.as_deref())?;
+    dict.set_item("module", attrs.module.as_deref())?;
+    dict.set_item("action", attrs.action.as_deref())?;
+    dict.set_item("ecid", attrs.ecid.as_deref())?;
+    Ok(dict.unbind())
+}
+
+fn reply_to_query_result(py: Python<'_>, reply: WorkerReply) -> PyResult<OracleQueryResult> {
+    match reply {
+        WorkerReply::QueryOutcome(outcome) => outcome.into_py_query_result(py),
+        WorkerReply::RowCount(n) => Ok(OracleQueryResult::new(
+            py,
+            Vec::new(),
+            Vec::new(),
+            n,
+            None,
+            None,
+        )),
+        _ => Ok(OracleQueryResult::new(
+            py,
+            Vec::new(),
+            Vec::new(),
+            0,
+            None,
+            None,
+        )),
+    }
+}
+
+macro_rules! impl_oracle_client_pymethods {
+    (
+        $client:ident,
+        cursor = $cursor:ident,
+        unit_ret = $unit_ret:ty,
+        single_ret = $single_ret:ty,
+        pipeline_ret = $pipeline_ret:ty,
+        single_calls = [ $( $sc_name:ident => $sc_shape:path ),* $(,)? ],
+        extra = { $($extra:tt)* }
+    ) => {
+        impl $client {
+            /// Construct a client wrapping an existing [`OracleWorkerHandle`].
+            #[must_use]
+            pub fn from_worker(worker: Arc<OracleWorkerHandle>) -> Self {
+                Self {
+                    worker,
+                    lease: Arc::new(Mutex::new(None)),
+                }
+            }
+
+            /// Return a reference to the underlying [`OracleWorkerHandle`].
+            #[must_use]
+            pub fn worker(&self) -> &Arc<OracleWorkerHandle> {
+                &self.worker
+            }
+        }
+
+        #[pymethods]
+        impl $client {
+            #[new]
+            #[pyo3(signature = (
+                *,
+                user=None,
+                password=None,
+                dsn=None,
+                host="localhost",
+                port=1521,
+                service_name="FREEPDB1",
+                sid=None,
+                tns_admin=None,
+                connect_descriptor=None,
+                protocol="tcp",
+                ssl_server_dn_match=true,
+                ssl_server_cert_dn=None,
+                tls_profile="compatible",
+                wallet_location=None,
+                wallet_password=None,
+                pem_cert_data=None,
+                cwallet_sso_data=None,
+                auth_mode="password",
+                externalauth=false,
+                access_token=None,
+                token_auth_options=None,
+                cclass=None,
+                purity="SELF",
+                connection_tag=None,
+                stmtcachesize=64,
+                prefetchrows=256,
+                arraysize=256,
+                call_timeout_ms=None,
+                connect_timeout=10.0,
+                enable_lowercase_column_names=true,
+                client_identifier=None,
+                module=None,
+                action=None,
+                ecid=None,
+                enable_reset_relay=true,
+            ))]
+            #[allow(clippy::too_many_arguments)]
+            pub fn new(
+                py: Python<'_>,
+                user: Option<String>,
+                password: Option<String>,
+                dsn: Option<String>,
+                host: &str,
+                port: i32,
+                service_name: &str,
+                sid: Option<String>,
+                tns_admin: Option<String>,
+                connect_descriptor: Option<String>,
+                protocol: &str,
+                ssl_server_dn_match: bool,
+                ssl_server_cert_dn: Option<String>,
+                tls_profile: &str,
+                wallet_location: Option<String>,
+                wallet_password: Option<String>,
+                pem_cert_data: Option<Vec<u8>>,
+                cwallet_sso_data: Option<Vec<u8>>,
+                auth_mode: &str,
+                externalauth: bool,
+                access_token: Option<String>,
+                token_auth_options: Option<BTreeMap<String, String>>,
+                cclass: Option<String>,
+                purity: &str,
+                connection_tag: Option<String>,
+                stmtcachesize: i32,
+                prefetchrows: i64,
+                arraysize: i64,
+                call_timeout_ms: Option<i64>,
+                connect_timeout: f64,
+                enable_lowercase_column_names: bool,
+                client_identifier: Option<String>,
+                module: Option<String>,
+                action: Option<String>,
+                ecid: Option<String>,
+                enable_reset_relay: bool,
+            ) -> PyResult<Self> {
+                let raw = build_raw_oracle_options(
+                    user,
+                    password,
+                    dsn,
+                    host.to_owned(),
+                    port,
+                    service_name.to_owned(),
+                    sid,
+                    tns_admin,
+                    connect_descriptor,
+                    protocol.to_owned(),
+                    ssl_server_dn_match,
+                    ssl_server_cert_dn,
+                    tls_profile.to_owned(),
+                    wallet_location,
+                    wallet_password,
+                    pem_cert_data,
+                    cwallet_sso_data,
+                    auth_mode.to_owned(),
+                    externalauth,
+                    access_token,
+                    token_auth_options,
+                    cclass,
+                    purity.to_owned(),
+                    connection_tag,
+                    stmtcachesize,
+                    prefetchrows,
+                    arraysize,
+                    call_timeout_ms,
+                    connect_timeout,
+                    enable_lowercase_column_names,
+                    client_identifier,
+                    module,
+                    action,
+                    ecid,
+                );
+                let mut cfg = NativeOracleConfig::validate(raw).map_err(|e| e.to_py_err(py))?;
+                cfg.enable_reset_relay = enable_reset_relay;
+                let worker = OracleWorkerHandle::spawn(cfg).map_err(|e| e.to_py_err(py))?;
+                Ok(Self {
+                    worker: Arc::new(worker),
+                    lease: Arc::new(Mutex::new(None)),
+                })
+            }
+
+            #[getter]
+            pub fn closed(&self) -> bool {
+                self.worker.is_closed()
+            }
+
+            #[getter]
+            pub fn in_transaction(&self) -> bool {
+                self.worker.is_in_transaction()
+            }
+
+            #[getter]
+            pub fn cclass(&self) -> Option<String> {
+                self.worker.cclass()
+            }
+
+            #[getter]
+            pub fn purity(&self) -> String {
+                self.worker.purity()
+            }
+
+            #[getter]
+            pub fn connection_tag(&self) -> Option<String> {
+                self.worker.connection_tag()
+            }
+
+            #[setter]
+            pub fn set_connection_tag(&self, tag: Option<String>) {
+                self.worker.set_connection_tag(tag);
+            }
+
+            #[getter]
+            pub fn tag(&self) -> Option<String> {
+                self.worker.connection_tag()
+            }
+
+            #[setter]
+            pub fn set_tag(&self, tag: Option<String>) {
+                self.worker.set_connection_tag(tag);
+            }
+
+            #[getter]
+            pub fn tag_matched(&self) -> bool {
+                self.worker.tag_matched()
+            }
+
+            #[getter]
+            pub fn was_created(&self) -> bool {
+                self.worker.was_created()
+            }
+
+            #[getter]
+            pub fn requested_tag(&self) -> Option<String> {
+                self.worker.requested_tag()
+            }
+
+            #[getter]
+            pub fn pending_session_attrs(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
+                match self.worker.pending_session_attrs() {
+                    Some(attrs) => Ok(Some(session_attrs_to_py_dict(py, &attrs)?)),
+                    None => Ok(None),
+                }
+            }
+
+            #[getter]
+            pub fn active_session_attrs(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+                let attrs = self.worker.active_session_attrs();
+                session_attrs_to_py_dict(py, &attrs)
+            }
+
+            #[getter]
+            pub fn last_piggyback_frame(&self, py: Python<'_>) -> Option<Py<PyBytes>> {
+                self.worker
+                    .last_piggyback_frame()
+                    .map(|bytes| PyBytes::new(py, &bytes).unbind())
+            }
+
+            #[pyo3(signature = (
+                *,
+                client_identifier=None,
+                module=None,
+                action=None,
+                ecid=None,
+            ))]
+            pub fn set_session_attrs(
+                &self,
+                client_identifier: Option<String>,
+                module: Option<String>,
+                action: Option<String>,
+                ecid: Option<String>,
+            ) {
+                self.worker
+                    .stage_session_attrs(client_identifier, module, action, ecid);
+            }
+
+            pub fn connect(&self, py: Python<'_>) -> PyResult<$unit_ret> {
+                self.dispatch_unit(py, WorkerCommand::Connect)
+            }
+
+            pub fn attach_lease(&self, py: Python<'_>, release: Py<PyAny>) {
+                let previous = {
+                    let mut slot = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+                    slot.replace(LeaseGuard::new(release))
+                };
+                if let Some(mut guard) = previous {
+                    guard.release(py);
+                }
+            }
+
+            pub fn release_lease(&self, py: Python<'_>) {
+                let previous = {
+                    let mut slot = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+                    slot.take()
+                };
+                if let Some(mut guard) = previous {
+                    guard.release(py);
+                }
+            }
+
+            #[pyo3(signature = (
+                *,
+                enable_uuid_binary = true,
+                fetch_decimals = false,
+                vector_return_format = "list",
+                enable_lowercase_column_names = true,
+                lazy_begin = false,
+            ))]
+            pub fn cursor(
+                &self,
+                py: Python<'_>,
+                enable_uuid_binary: bool,
+                fetch_decimals: bool,
+                vector_return_format: &str,
+                enable_lowercase_column_names: bool,
+                lazy_begin: bool,
+            ) -> PyResult<$cursor> {
+                let parsed_format = VectorReturnFormat::parse(vector_return_format)
+                    .map_err(|e| e.to_py_err(py))?;
+                let options = OracleValueOptions {
+                    enable_uuid_binary,
+                    fetch_decimals,
+                    vector_return_format: parsed_format,
+                };
+                Ok($cursor::new(
+                    Arc::clone(&self.worker),
+                    options,
+                    enable_lowercase_column_names,
+                    lazy_begin,
+                ))
+            }
+
+            $(
+                #[pyo3(
+                    signature = (
+                        sql,
+                        params = None,
+                        *,
+                        out_binds = None,
+                        enable_uuid_binary = true,
+                        fetch_decimals = false,
+                        vector_return_format = "list",
+                        enable_lowercase_column_names = true,
+                    ),
+                    text_signature = "($self, sql, params=(), *, out_binds=None, enable_uuid_binary=True, fetch_decimals=False, vector_return_format='list', enable_lowercase_column_names=True)"
+                )]
+                #[allow(clippy::too_many_arguments)]
+                pub fn $sc_name(
+                    &self,
+                    py: Python<'_>,
+                    sql: &str,
+                    params: Option<&Bound<'_, PyAny>>,
+                    out_binds: Option<&Bound<'_, PyAny>>,
+                    enable_uuid_binary: bool,
+                    fetch_decimals: bool,
+                    vector_return_format: &str,
+                    enable_lowercase_column_names: bool,
+                ) -> PyResult<$single_ret> {
+                    self.single_call(
+                        py,
+                        sql,
+                        params,
+                        out_binds,
+                        enable_uuid_binary,
+                        fetch_decimals,
+                        vector_return_format,
+                        enable_lowercase_column_names,
+                        $sc_shape,
+                    )
+                }
+            )*
+
+            pub fn ping(&self, py: Python<'_>) -> PyResult<$unit_ret> {
+                self.dispatch_unit(py, WorkerCommand::Ping)
+            }
+
+            pub fn cancel(&self) {
+                self.worker.cancel();
+            }
+
+            pub fn begin(&self, py: Python<'_>) -> PyResult<$unit_ret> {
+                self.dispatch_unit(py, WorkerCommand::Begin)
+            }
+
+            pub fn commit(&self, py: Python<'_>) -> PyResult<$unit_ret> {
+                self.dispatch_unit(py, WorkerCommand::Commit)
+            }
+
+            pub fn rollback(&self, py: Python<'_>) -> PyResult<$unit_ret> {
+                self.dispatch_unit(py, WorkerCommand::Rollback)
+            }
+
+            pub fn savepoint(&self, py: Python<'_>, name: String) -> PyResult<$unit_ret> {
+                validate_savepoint_identifier(&name).map_err(|e| e.to_py_err(py))?;
+                self.dispatch_unit(py, WorkerCommand::Savepoint(name))
+            }
+
+            pub fn rollback_to_savepoint(
+                &self,
+                py: Python<'_>,
+                name: String,
+            ) -> PyResult<$unit_ret> {
+                validate_savepoint_identifier(&name).map_err(|e| e.to_py_err(py))?;
+                self.dispatch_unit(py, WorkerCommand::RollbackToSavepoint(name))
+            }
+
+            #[pyo3(signature = (operations, *, continue_on_error=false))]
+            pub fn run_pipeline(
+                &self,
+                py: Python<'_>,
+                operations: &Bound<'_, PyAny>,
+                continue_on_error: bool,
+            ) -> PyResult<$pipeline_ret> {
+                self.execute_pipeline_batch(py, operations, continue_on_error)
+            }
+
+            $($extra)*
+        }
+    };
+}
+
+/// Synchronous physical Oracle session client (`vertebra._oracle.SyncOracleClient`).
+#[derive(Clone)]
+#[pyclass(
+    name = "SyncOracleClient",
+    module = "vertebra._oracle",
+    frozen,
+    immutable_type,
+    weakref
+)]
+pub struct SyncOracleClient {
+    worker: Arc<OracleWorkerHandle>,
+    lease: Arc<Mutex<Option<LeaseGuard>>>,
+}
+
+impl SyncOracleClient {
+    fn dispatch_unit(&self, py: Python<'_>, cmd: WorkerCommand) -> PyResult<()> {
+        let worker = Arc::clone(&self.worker);
+        py.detach(|| worker.dispatch_sync(cmd))
+            .map(|_| ())
+            .map_err(|e| e.to_py_err(py))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn single_call(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        out_binds: Option<&Bound<'_, PyAny>>,
+        enable_uuid_binary: bool,
+        fetch_decimals: bool,
+        vector_return_format: &str,
+        enable_lowercase_column_names: bool,
+        shape: fn(Python<'_>, BuiltReply) -> PyResult<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let parsed_format =
+            VectorReturnFormat::parse(vector_return_format).map_err(|e| e.to_py_err(py))?;
+        let options = OracleValueOptions {
+            enable_uuid_binary,
+            fetch_decimals,
+            vector_return_format: parsed_format,
+        };
+        let prepared = prepare_execute(
+            py,
+            sql,
+            params,
+            out_binds,
+            options,
+            enable_lowercase_column_names,
+        )?;
+        run_single_call_sync(py, &self.worker, prepared, shape)
+    }
+}
+
+impl_oracle_client_pymethods!(
+    SyncOracleClient,
+    cursor = SyncOracleCursor,
+    unit_ret = (),
+    single_ret = Py<PyAny>,
+    pipeline_ret = Vec<OraclePipelineOutcome>,
+    single_calls = [
+        fetch_rows => reply_rows_and_names,
+        fetch_dicts => reply_dicts,
+        fetch_value => reply_first_value,
+        execute_dml => reply_dml,
+    ],
+    extra = {
+        pub fn close(&self, py: Python<'_>) -> PyResult<()> {
+            let worker = Arc::clone(&self.worker);
+            let res = py
+                .detach(|| worker.close_sync())
+                .map_err(|e| e.to_py_err(py));
+            self.release_lease(py);
+            res
+        }
+
+        #[pyo3(signature = (
+            sql,
+            params=None,
+            *,
+            out_binds=None,
+            fetch_decimals=false,
+            enable_lowercase_column_names=None,
+        ))]
+        pub fn execute(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params: Option<&Bound<'_, PyAny>>,
+            out_binds: Option<&Bound<'_, PyAny>>,
+            fetch_decimals: bool,
+            enable_lowercase_column_names: Option<bool>,
+        ) -> PyResult<OracleQueryResult> {
+            let bind_args = extract_bind_args(params).map_err(|e| e.to_py_err(py))?;
+            let out_spec = extract_out_bind_spec(out_binds).map_err(|e| e.to_py_err(py))?;
+            let lowercase = enable_lowercase_column_names
+                .unwrap_or(self.worker.config().enable_lowercase_column_names);
+            let worker = Arc::clone(&self.worker);
+            let reply = py
+                .detach(|| {
+                    worker.dispatch_sync(WorkerCommand::Execute {
+                        sql,
+                        params: bind_args,
+                        out_binds: out_spec,
+                        fetch_decimals,
+                        lowercase_column_names: lowercase,
+                    })
+                })
+                .map_err(|e| e.to_py_err(py))?;
+            reply_to_query_result(py, reply)
+        }
+
+        pub fn execute_many(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_seq: &Bound<'_, PyAny>,
+        ) -> PyResult<usize> {
+            self.worker.ensure_open().map_err(|e| e.to_py_err(py))?;
+            let seq = extract_bind_seq(params_seq).map_err(|e| e.to_py_err(py))?;
+            if seq.is_empty() {
+                return Ok(0);
+            }
+            let worker = Arc::clone(&self.worker);
+            let reply = py
+                .detach(|| {
+                    worker.dispatch_sync(WorkerCommand::ExecuteMany {
+                        sql,
+                        params_seq: seq,
+                    })
+                })
+                .map_err(|e| e.to_py_err(py))?;
+            match reply {
+                WorkerReply::RowCount(n) => Ok(n),
+                _ => Ok(0),
+            }
+        }
+
+        #[pyo3(signature = (
+            sql,
+            params=None,
+            *,
+            batch_size=8192,
+            force_shm=None,
+            enable_lowercase_column_names=None,
+        ))]
+        pub fn query_arrow(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params: Option<&Bound<'_, PyAny>>,
+            batch_size: usize,
+            force_shm: Option<bool>,
+            enable_lowercase_column_names: Option<bool>,
+        ) -> PyResult<Py<PyAny>> {
+            let bind_args = extract_bind_args(params).map_err(|e| e.to_py_err(py))?;
+            let lowercase = enable_lowercase_column_names
+                .unwrap_or(self.worker.config().enable_lowercase_column_names);
+            let worker = Arc::clone(&self.worker);
+            let reply = py
+                .detach(|| {
+                    worker.dispatch_sync(WorkerCommand::QueryArrow {
+                        sql,
+                        params: bind_args,
+                        batch_size: batch_size.max(1),
+                        lowercase_column_names: lowercase,
+                    })
+                })
+                .map_err(|e| e.to_py_err(py))?;
+            match reply {
+                WorkerReply::ArrowIpc {
+                    ipc_bytes,
+                    row_count,
+                } => build_py_arrow_cursor(py, ipc_bytes, row_count, force_shm),
+                _ => build_py_arrow_cursor(py, Vec::new(), 0, force_shm),
+            }
+        }
+
+        #[pyo3(signature = (
+            table_name,
+            source,
+            *,
+            columns=None,
+            direct_path=false,
+            batch_size=16384,
+        ))]
+        pub fn load_from_arrow(
+            &self,
+            py: Python<'_>,
+            table_name: String,
+            source: &Bound<'_, PyAny>,
+            columns: Option<Vec<String>>,
+            direct_path: bool,
+            batch_size: usize,
+        ) -> PyResult<usize> {
+            self.worker.ensure_open().map_err(|e| e.to_py_err(py))?;
+            crate::arrow::validate_oracle_table_name(&table_name).map_err(|e| e.to_py_err(py))?;
+            if let Some(ref cols) = columns {
+                for col in cols {
+                    crate::arrow::validate_oracle_column_name(col)
+                        .map_err(|e| e.to_py_err(py))?;
+                }
+            }
+            let input = extract_oracle_arrow_input(py, source).map_err(|e| e.to_py_err(py))?;
+            let worker = Arc::clone(&self.worker);
+            let reply = py
+                .detach(|| {
+                    worker.dispatch_sync(WorkerCommand::LoadArrow {
+                        table_name,
+                        input,
+                        columns,
+                        direct_path,
+                        batch_size: batch_size.max(1),
+                    })
+                })
+                .map_err(|e| e.to_py_err(py))?;
+            match reply {
+                WorkerReply::RowCount(n) => Ok(n),
+                _ => Ok(0),
+            }
+        }
+
+        #[pyo3(signature = (operations, *, continue_on_error=false))]
+        pub fn execute_pipeline_batch(
+            &self,
+            py: Python<'_>,
+            operations: &Bound<'_, PyAny>,
+            continue_on_error: bool,
+        ) -> PyResult<Vec<OraclePipelineOutcome>> {
+            self.worker.ensure_open().map_err(|e| e.to_py_err(py))?;
+            let lowercase = self.worker.config().enable_lowercase_column_names;
+            let ops = extract_pipeline_ops(operations, false, lowercase)
+                .map_err(|e| e.to_py_err(py))?;
+            if ops.is_empty() {
+                return Ok(Vec::new());
+            }
+            let worker = Arc::clone(&self.worker);
+            let reply = py
+                .detach(|| {
+                    worker.dispatch_sync(WorkerCommand::PipelineBatch {
+                        ops,
+                        continue_on_error,
+                    })
+                })
+                .map_err(|e| e.to_py_err(py))?;
+            match reply {
+                WorkerReply::PipelineOutcomes(steps) => {
+                    let mut py_outcomes = Vec::with_capacity(steps.len());
+                    for step in steps {
+                        py_outcomes.push(step.into_py_outcome(py)?);
+                    }
+                    Ok(py_outcomes)
+                }
+                _ => Ok(Vec::new()),
+            }
+        }
+
+        #[pyo3(signature = (
+            *,
+            queue_name,
+            payload,
+            consumer_name=None,
+            correlation_id=None,
+        ))]
+        pub fn enqueue_notification<'py>(
+            &self,
+            py: Python<'py>,
+            queue_name: String,
+            payload: Vec<u8>,
+            consumer_name: Option<String>,
+            correlation_id: Option<String>,
+        ) -> PyResult<Bound<'py, PyBytes>> {
+            let worker = Arc::clone(&self.worker);
+            let msg_id = py
+                .detach(|| {
+                    enqueue_notification_sync(
+                        &worker,
+                        &queue_name,
+                        &payload,
+                        consumer_name.as_deref(),
+                        correlation_id.as_deref(),
+                    )
+                })
+                .map_err(|e| e.to_py_err(py))?;
+            Ok(PyBytes::new(py, &msg_id))
+        }
+
+        #[pyo3(signature = (
+            *,
+            queue_name,
+            consumer_name=None,
+            wait_timeout_seconds=5,
+            max_buffered=1024,
+        ))]
+        pub fn open_listener(
+            &self,
+            py: Python<'_>,
+            queue_name: String,
+            consumer_name: Option<String>,
+            wait_timeout_seconds: u32,
+            max_buffered: usize,
+        ) -> PyResult<SyncOracleListener> {
+            self.worker.ensure_open().map_err(|e| e.to_py_err(py))?;
+            validate_aq_identifier(&queue_name, "queue_name").map_err(|e| e.to_py_err(py))?;
+            if let Some(ref c) = consumer_name {
+                validate_aq_identifier(c, "consumer_name").map_err(|e| e.to_py_err(py))?;
+            }
+            if max_buffered == 0 {
+                return Err(OracleError::Config(
+                    "SyncOracleListener max_buffered must be >= 1".to_owned(),
+                )
+                .to_py_err(py));
+            }
+            let cfg = self.worker.config_arc();
+            SyncOracleListener::spawn(
+                cfg,
+                queue_name,
+                consumer_name,
+                wait_timeout_seconds,
+                max_buffered,
+            )
+            .map_err(|e| e.to_py_err(py))
+        }
+    }
+);
+
+/// Asynchronous physical Oracle session client (`vertebra._oracle.AsyncOracleClient`).
+#[derive(Clone)]
+#[pyclass(
+    name = "AsyncOracleClient",
+    module = "vertebra._oracle",
+    frozen,
+    immutable_type,
+    weakref
+)]
+pub struct AsyncOracleClient {
+    worker: Arc<OracleWorkerHandle>,
+    lease: Arc<Mutex<Option<LeaseGuard>>>,
+}
+
+impl AsyncOracleClient {
+    fn dispatch_unit(&self, py: Python<'_>, cmd: WorkerCommand) -> PyResult<TaskAwaitable> {
+        self.worker.dispatch_async(py, cmd, |py, _| Ok(py.None()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn single_call(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        out_binds: Option<&Bound<'_, PyAny>>,
+        enable_uuid_binary: bool,
+        fetch_decimals: bool,
+        vector_return_format: &str,
+        enable_lowercase_column_names: bool,
+        shape: fn(Python<'_>, BuiltReply) -> PyResult<Py<PyAny>>,
+    ) -> PyResult<TaskAwaitable> {
+        let parsed_format =
+            VectorReturnFormat::parse(vector_return_format).map_err(|e| e.to_py_err(py))?;
+        let options = OracleValueOptions {
+            enable_uuid_binary,
+            fetch_decimals,
+            vector_return_format: parsed_format,
+        };
+        let prepared = prepare_execute(
+            py,
+            sql,
+            params,
+            out_binds,
+            options,
+            enable_lowercase_column_names,
+        )?;
+        spawn_single_call(py, Arc::clone(&self.worker), prepared, shape)
+    }
+}
+
+impl_oracle_client_pymethods!(
+    AsyncOracleClient,
+    cursor = AsyncOracleCursor,
+    unit_ret = TaskAwaitable,
+    single_ret = TaskAwaitable,
+    pipeline_ret = TaskAwaitable,
+    single_calls = [
+        fetch_rows => reply_rows_and_names,
+        fetch_dicts => reply_dicts,
+        fetch_value => reply_first_value,
+        execute_dml => reply_dml,
+    ],
+    extra = {
+        pub fn close(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+            let previous = {
+                let mut slot = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+                slot.take()
+            };
+            self.worker
+                .dispatch_async(py, WorkerCommand::Close, move |py, _| {
+                    if let Some(mut guard) = previous {
+                        guard.release(py);
+                    }
+                    Ok(py.None())
+                })
+        }
+
+        #[pyo3(signature = (
+            sql,
+            params=None,
+            *,
+            out_binds=None,
+            fetch_decimals=false,
+            enable_lowercase_column_names=None,
+        ))]
+        pub fn execute(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params: Option<&Bound<'_, PyAny>>,
+            out_binds: Option<&Bound<'_, PyAny>>,
+            fetch_decimals: bool,
+            enable_lowercase_column_names: Option<bool>,
+        ) -> PyResult<TaskAwaitable> {
+            let bind_args = extract_bind_args(params).map_err(|e| e.to_py_err(py))?;
+            let out_spec = extract_out_bind_spec(out_binds).map_err(|e| e.to_py_err(py))?;
+            let lowercase = enable_lowercase_column_names
+                .unwrap_or(self.worker.config().enable_lowercase_column_names);
+            self.worker.dispatch_async(
+                py,
+                WorkerCommand::Execute {
+                    sql,
+                    params: bind_args,
+                    out_binds: out_spec,
+                    fetch_decimals,
+                    lowercase_column_names: lowercase,
+                },
+                |py, reply| {
+                    let qres = reply_to_query_result(py, reply)?;
+                    Ok(Py::new(py, qres)?.into_any())
+                },
+            )
+        }
+
+        pub fn execute_many(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_seq: &Bound<'_, PyAny>,
+        ) -> PyResult<TaskAwaitable> {
+            self.worker.ensure_open().map_err(|e| e.to_py_err(py))?;
+            let seq = extract_bind_seq(params_seq).map_err(|e| e.to_py_err(py))?;
+            if seq.is_empty() {
+                return spawn_rust_db_task_with_attr(
+                    py,
+                    async { Ok::<usize, OracleError>(0) },
+                    |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+                    |py, err| err.to_py_err(py),
+                    ORACLE_COMPLETION_DRAINER_ATTR,
+                );
+            }
+            self.worker.dispatch_async(
+                py,
+                WorkerCommand::ExecuteMany {
+                    sql,
+                    params_seq: seq,
+                },
+                |py, reply| match reply {
+                    WorkerReply::RowCount(n) => Ok(n.into_pyobject(py)?.into_any().unbind()),
+                    _ => Ok(0usize.into_pyobject(py)?.into_any().unbind()),
+                },
+            )
+        }
+
+        #[pyo3(signature = (
+            sql,
+            params=None,
+            *,
+            batch_size=8192,
+            force_shm=None,
+            enable_lowercase_column_names=None,
+        ))]
+        pub fn query_arrow(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params: Option<&Bound<'_, PyAny>>,
+            batch_size: usize,
+            force_shm: Option<bool>,
+            enable_lowercase_column_names: Option<bool>,
+        ) -> PyResult<TaskAwaitable> {
+            let bind_args = extract_bind_args(params).map_err(|e| e.to_py_err(py))?;
+            let lowercase = enable_lowercase_column_names
+                .unwrap_or(self.worker.config().enable_lowercase_column_names);
+            self.worker.dispatch_async(
+                py,
+                WorkerCommand::QueryArrow {
+                    sql,
+                    params: bind_args,
+                    batch_size: batch_size.max(1),
+                    lowercase_column_names: lowercase,
+                },
+                move |py, reply| match reply {
+                    WorkerReply::ArrowIpc {
+                        ipc_bytes,
+                        row_count,
+                    } => build_py_arrow_cursor(py, ipc_bytes, row_count, force_shm),
+                    _ => build_py_arrow_cursor(py, Vec::new(), 0, force_shm),
+                },
+            )
+        }
+
+        #[pyo3(signature = (
+            table_name,
+            source,
+            *,
+            columns=None,
+            direct_path=false,
+            batch_size=16384,
+        ))]
+        pub fn load_from_arrow(
+            &self,
+            py: Python<'_>,
+            table_name: String,
+            source: &Bound<'_, PyAny>,
+            columns: Option<Vec<String>>,
+            direct_path: bool,
+            batch_size: usize,
+        ) -> PyResult<TaskAwaitable> {
+            self.worker.ensure_open().map_err(|e| e.to_py_err(py))?;
+            crate::arrow::validate_oracle_table_name(&table_name).map_err(|e| e.to_py_err(py))?;
+            if let Some(ref cols) = columns {
+                for col in cols {
+                    crate::arrow::validate_oracle_column_name(col)
+                        .map_err(|e| e.to_py_err(py))?;
+                }
+            }
+            let input = extract_oracle_arrow_input(py, source).map_err(|e| e.to_py_err(py))?;
+            self.worker.dispatch_async(
+                py,
+                WorkerCommand::LoadArrow {
+                    table_name,
+                    input,
+                    columns,
+                    direct_path,
+                    batch_size: batch_size.max(1),
+                },
+                |py, reply| match reply {
+                    WorkerReply::RowCount(n) => Ok(n.into_pyobject(py)?.into_any().unbind()),
+                    _ => Ok(0usize.into_pyobject(py)?.into_any().unbind()),
+                },
+            )
+        }
+
+        #[pyo3(signature = (operations, *, continue_on_error=false))]
+        pub fn execute_pipeline_batch(
+            &self,
+            py: Python<'_>,
+            operations: &Bound<'_, PyAny>,
+            continue_on_error: bool,
+        ) -> PyResult<TaskAwaitable> {
+            self.worker.ensure_open().map_err(|e| e.to_py_err(py))?;
+            let lowercase = self.worker.config().enable_lowercase_column_names;
+            let ops = extract_pipeline_ops(operations, false, lowercase)
+                .map_err(|e| e.to_py_err(py))?;
+            if ops.is_empty() {
+                return spawn_rust_db_task_with_attr(
+                    py,
+                    async { Ok::<Vec<WorkerPipelineStepOutcome>, OracleError>(Vec::new()) },
+                    |py, _| Ok(PyList::empty(py).into_any().unbind()),
+                    |py, err| err.to_py_err(py),
+                    ORACLE_COMPLETION_DRAINER_ATTR,
+                );
+            }
+            self.worker.dispatch_async(
+                py,
+                WorkerCommand::PipelineBatch {
+                    ops,
+                    continue_on_error,
+                },
+                |py, reply| match reply {
+                    WorkerReply::PipelineOutcomes(steps) => {
+                        let mut py_outcomes = Vec::with_capacity(steps.len());
+                        for step in steps {
+                            let out = step.into_py_outcome(py)?;
+                            py_outcomes.push(Py::new(py, out)?);
+                        }
+                        let list = PyList::new(py, py_outcomes)?;
+                        Ok(list.into_any().unbind())
+                    }
+                    _ => Ok(PyList::empty(py).into_any().unbind()),
+                },
+            )
+        }
+
+        #[pyo3(signature = (
+            *,
+            queue_name,
+            consumer_name=None,
+            wait_timeout_seconds=5,
+            max_buffered=1024,
+        ))]
+        pub fn open_listener(
+            &self,
+            py: Python<'_>,
+            queue_name: String,
+            consumer_name: Option<String>,
+            wait_timeout_seconds: u32,
+            max_buffered: usize,
+        ) -> PyResult<TaskAwaitable> {
+            self.worker.ensure_open().map_err(|e| e.to_py_err(py))?;
+            validate_aq_identifier(&queue_name, "queue_name").map_err(|e| e.to_py_err(py))?;
+            if let Some(ref c) = consumer_name {
+                validate_aq_identifier(c, "consumer_name").map_err(|e| e.to_py_err(py))?;
+            }
+            if max_buffered == 0 {
+                return Err(OracleError::Config(
+                    "AsyncOracleListener max_buffered must be >= 1".to_owned(),
+                )
+                .to_py_err(py));
+            }
+            let cfg = self.worker.config_arc();
+            spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    AsyncOracleListener::spawn(
+                        cfg,
+                        queue_name,
+                        consumer_name,
+                        wait_timeout_seconds,
+                        max_buffered,
+                    )
+                },
+                |py, listener| Ok(Py::new(py, listener)?.into_any()),
+                |py, err| err.to_py_err(py),
+                ORACLE_COMPLETION_DRAINER_ATTR,
+            )
+        }
+
+        #[pyo3(signature = (
+            *,
+            queue_name,
+            payload,
+            consumer_name=None,
+            correlation_id=None,
+        ))]
+        pub fn enqueue_notification(
+            &self,
+            py: Python<'_>,
+            queue_name: String,
+            payload: Vec<u8>,
+            consumer_name: Option<String>,
+            correlation_id: Option<String>,
+        ) -> PyResult<TaskAwaitable> {
+            self.worker.ensure_open().map_err(|e| e.to_py_err(py))?;
+            validate_aq_identifier(&queue_name, "queue_name").map_err(|e| e.to_py_err(py))?;
+            if let Some(ref c) = consumer_name {
+                validate_aq_identifier(c, "consumer_name").map_err(|e| e.to_py_err(py))?;
+            }
+            let worker = Arc::clone(&self.worker);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        enqueue_notification_sync(
+                            &worker,
+                            &queue_name,
+                            &payload,
+                            consumer_name.as_deref(),
+                            correlation_id.as_deref(),
+                        )
+                    })
+                    .await
+                    .map_err(|e| OracleError::Interface(format!("enqueue task join error: {e}")))?
+                },
+                |py, msg_id| Ok(PyBytes::new(py, &msg_id).into_any().unbind()),
+                |py, err| err.to_py_err(py),
+                ORACLE_COMPLETION_DRAINER_ATTR,
+            )
+        }
+    }
+);

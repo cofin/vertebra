@@ -6,7 +6,7 @@ title: "Add close_on_err and use it in session.rs"
 description: "Add PostgresConnection::close_on_err and replace the hand-written mark_closed-then-return blocks in session.rs."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -27,8 +27,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: da2f301d
+last_verified_commit: 19dc7258
+verification_evidence: "mark_closed 128->49 + query_protocol/postgres_wire_tests"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

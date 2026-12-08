@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -125,12 +125,6 @@ impl CloudConnectorConfig {
         self.iam_auth_options = opts;
         self
     }
-
-    /// Override the refresh lead window in milliseconds (default `240_000`).
-    pub fn with_refresh_lead_ms(mut self, lead_ms: u64) -> Self {
-        self.refresh_lead_ms = lead_ms;
-        self
-    }
 }
 
 impl fmt::Debug for CloudConnectorConfig {
@@ -224,13 +218,16 @@ type KeySlot = Arc<tokio::sync::Mutex<Option<PreparedCloudMaterial>>>;
 
 /// Single-flight cache of [`PreparedCloudMaterial`] keyed by [`CloudMaterialKey`].
 pub struct CloudMaterialCache {
-    clock: Arc<dyn Clock>,
     slots: Mutex<HashMap<CloudMaterialKey, KeySlot>>,
 }
 
 impl fmt::Debug for CloudMaterialCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let len = self.slots.lock().map(|g| g.len()).unwrap_or(0);
+        let len = self
+            .slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
         f.debug_struct("CloudMaterialCache")
             .field("keys", &len)
             .finish()
@@ -238,19 +235,15 @@ impl fmt::Debug for CloudMaterialCache {
 }
 
 impl CloudMaterialCache {
-    /// Create an empty [`CloudMaterialCache`] using `clock`.
-    pub fn new(clock: Arc<dyn Clock>) -> Self {
+    /// Create an empty [`CloudMaterialCache`].
+    pub fn new(_clock: Arc<dyn Clock>) -> Self {
         Self {
-            clock,
             slots: Mutex::new(HashMap::new()),
         }
     }
 
     pub(crate) fn slot_for(&self, key: CloudMaterialKey) -> KeySlot {
-        let mut guard = self
-            .slots
-            .lock()
-            .expect("CloudMaterialCache slots lock poisoned");
+        let mut guard = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(
             guard
                 .entry(key)
@@ -258,31 +251,12 @@ impl CloudMaterialCache {
         )
     }
 
-    /// Return a cached [`PreparedCloudMaterial`] only if it is outside the refresh lead window.
-    pub fn get_if_fresh(
-        &self,
-        key: &CloudMaterialKey,
-        refresh_lead_ms: u64,
-    ) -> Option<PreparedCloudMaterial> {
-        let slot = {
-            let guard = self.slots.lock().ok()?;
-            Arc::clone(guard.get(key)?)
-        };
-        let entry_guard = slot.try_lock().ok()?;
-        let entry = entry_guard.as_ref()?;
-        let now_ms = self.clock.now_unix_ms();
-        if now_ms.saturating_add(refresh_lead_ms) < entry.effective_expiry_ms {
-            Some(entry.clone())
-        } else {
-            None
-        }
-    }
-
     /// Evict any cached material for `key`.
     pub fn invalidate(&self, key: &CloudMaterialKey) {
-        if let Ok(mut guard) = self.slots.lock() {
-            guard.remove(key);
-        }
+        self.slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
     }
 }
 

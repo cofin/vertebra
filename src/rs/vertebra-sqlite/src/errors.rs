@@ -59,6 +59,52 @@ pub enum SqliteClientError {
 }
 
 impl SqliteClientError {
+    /// Build a data error without a vendor code using default SQLSTATE `22000`.
+    #[must_use]
+    pub fn data(message: impl Into<String>) -> Self {
+        Self::data_with_state(message, "22000")
+    }
+
+    /// Build a data error without a vendor code using a specific SQLSTATE.
+    #[must_use]
+    pub fn data_with_state(message: impl Into<String>, sqlstate: &'static str) -> Self {
+        Self::Data {
+            message: message.into(),
+            code: None,
+            sqlstate: Some(sqlstate),
+        }
+    }
+
+    /// Build a programming error without a vendor code using default SQLSTATE `42000`.
+    #[must_use]
+    pub fn programming(message: impl Into<String>) -> Self {
+        Self::programming_with_state(message, Some("42000"))
+    }
+
+    /// Build a programming error without a vendor code and an optional SQLSTATE.
+    #[must_use]
+    pub fn programming_with_state(
+        message: impl Into<String>,
+        sqlstate: Option<&'static str>,
+    ) -> Self {
+        Self::Programming {
+            message: message.into(),
+            code: None,
+            sqlstate,
+        }
+    }
+
+    /// Build a non-transient operational error without a vendor code using SQLSTATE `08000`.
+    #[must_use]
+    pub fn operational(message: impl Into<String>) -> Self {
+        Self::Operational {
+            message: message.into(),
+            code: None,
+            sqlstate: Some("08000"),
+            is_transient: false,
+        }
+    }
+
     /// Return the canonical SQLSTATE code associated with this error variant.
     #[must_use]
     pub const fn sqlstate(&self) -> Option<&'static str> {
@@ -107,60 +153,40 @@ impl SqliteClientError {
             rusqlite::Error::SqlInputError { error, msg, .. } => {
                 Self::from_extended_code(error.extended_code, msg)
             }
-            rusqlite::Error::FromSqlConversionFailure(_, _, inner) => Self::Data {
-                message: format!("SQL conversion failure: {inner}"),
-                code: None,
-                sqlstate: Some("22000"),
-            },
-            rusqlite::Error::IntegralValueOutOfRange(col, val) => Self::Data {
-                message: format!("integral value {val} out of range at column {col}"),
-                code: None,
-                sqlstate: Some("22000"),
-            },
-            rusqlite::Error::Utf8Error(col, e) => Self::Data {
-                message: format!("invalid UTF-8 sequence at column {col}: {e}"),
-                code: None,
-                sqlstate: Some("22000"),
-            },
-            rusqlite::Error::NulError(e) => Self::InvalidInput(format!("string contains interior NUL: {e}")),
-            rusqlite::Error::InvalidParameterName(name) => Self::Programming {
-                message: format!("invalid SQL parameter name `{name}`"),
-                code: None,
-                sqlstate: Some("42000"),
-            },
-            rusqlite::Error::InvalidPath(path) => Self::Operational {
-                message: format!("invalid database file path `{}`", path.display()),
-                code: None,
-                sqlstate: Some("08000"),
-                is_transient: false,
-            },
-            rusqlite::Error::ExecuteReturnedResults => Self::Programming {
-                message: "execute() called on a statement that returns rows; use fetch_all or select_to_arrow instead".to_string(),
-                code: None,
-                sqlstate: Some("42000"),
-            },
-            rusqlite::Error::QueryReturnedNoRows => Self::NotFound("query returned no rows".to_string()),
-            rusqlite::Error::InvalidColumnIndex(idx) => Self::Programming {
-                message: format!("invalid column index {idx}"),
-                code: None,
-                sqlstate: Some("42000"),
-            },
-            rusqlite::Error::InvalidColumnName(name) => Self::Programming {
-                message: format!("invalid column name `{name}`"),
-                code: None,
-                sqlstate: Some("42000"),
-            },
-            rusqlite::Error::InvalidColumnType(idx, name, ty) => Self::Data {
-                message: format!("invalid column type {ty} for column {idx} ({name})"),
-                code: None,
-                sqlstate: Some("22000"),
-            },
-            other => Self::Operational {
-                message: other.to_string(),
-                code: None,
-                sqlstate: Some("08000"),
-                is_transient: false,
-            },
+            rusqlite::Error::FromSqlConversionFailure(_, _, inner) => {
+                Self::data(format!("SQL conversion failure: {inner}"))
+            }
+            rusqlite::Error::IntegralValueOutOfRange(col, val) => {
+                Self::data(format!("integral value {val} out of range at column {col}"))
+            }
+            rusqlite::Error::Utf8Error(col, e) => {
+                Self::data(format!("invalid UTF-8 sequence at column {col}: {e}"))
+            }
+            rusqlite::Error::NulError(e) => {
+                Self::InvalidInput(format!("string contains interior NUL: {e}"))
+            }
+            rusqlite::Error::InvalidParameterName(name) => {
+                Self::programming(format!("invalid SQL parameter name `{name}`"))
+            }
+            rusqlite::Error::InvalidPath(path) => {
+                Self::operational(format!("invalid database file path `{}`", path.display()))
+            }
+            rusqlite::Error::ExecuteReturnedResults => Self::programming(
+                "execute() called on a statement that returns rows; use fetch_all or select_to_arrow instead",
+            ),
+            rusqlite::Error::QueryReturnedNoRows => {
+                Self::NotFound("query returned no rows".to_string())
+            }
+            rusqlite::Error::InvalidColumnIndex(idx) => {
+                Self::programming(format!("invalid column index {idx}"))
+            }
+            rusqlite::Error::InvalidColumnName(name) => {
+                Self::programming(format!("invalid column name `{name}`"))
+            }
+            rusqlite::Error::InvalidColumnType(idx, name, ty) => Self::data(format!(
+                "invalid column type {ty} for column {idx} ({name})"
+            )),
+            other => Self::operational(other.to_string()),
         }
     }
 
@@ -316,5 +342,39 @@ mod tests {
         let datatype = SqliteClientError::from_extended_code(20, "datatype mismatch".to_string());
         assert!(matches!(datatype, SqliteClientError::Data { .. }));
         assert_eq!(datatype.sqlstate(), Some("22000"));
+    }
+
+    #[test]
+    fn test_constructors() {
+        let data = SqliteClientError::data("bad value");
+        assert!(matches!(data, SqliteClientError::Data { .. }));
+        assert_eq!(data.to_string(), "bad value");
+        assert_eq!(data.vendor_code(), None);
+        assert_eq!(data.sqlstate(), Some("22000"));
+
+        let data_state = SqliteClientError::data_with_state("overflow", "22003");
+        assert!(matches!(data_state, SqliteClientError::Data { .. }));
+        assert_eq!(data_state.to_string(), "overflow");
+        assert_eq!(data_state.vendor_code(), None);
+        assert_eq!(data_state.sqlstate(), Some("22003"));
+
+        let prog = SqliteClientError::programming("bad sql");
+        assert!(matches!(prog, SqliteClientError::Programming { .. }));
+        assert_eq!(prog.to_string(), "bad sql");
+        assert_eq!(prog.vendor_code(), None);
+        assert_eq!(prog.sqlstate(), Some("42000"));
+
+        let prog_none = SqliteClientError::programming_with_state("bad arraysize", None);
+        assert!(matches!(prog_none, SqliteClientError::Programming { .. }));
+        assert_eq!(prog_none.to_string(), "bad arraysize");
+        assert_eq!(prog_none.vendor_code(), None);
+        assert_eq!(prog_none.sqlstate(), None);
+
+        let op = SqliteClientError::operational("closed");
+        assert!(matches!(op, SqliteClientError::Operational { .. }));
+        assert_eq!(op.to_string(), "closed");
+        assert_eq!(op.vendor_code(), None);
+        assert_eq!(op.sqlstate(), Some("08000"));
+        assert!(!op.is_transient());
     }
 }

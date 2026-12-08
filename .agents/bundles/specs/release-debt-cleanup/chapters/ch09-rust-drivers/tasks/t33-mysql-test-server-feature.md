@@ -6,7 +6,7 @@ title: "Gate MySQLWireTestServer behind a Cargo feature"
 description: "Add a test-server Cargo feature to vertebra-mysql that compiles loopback.rs and registers MySQLWireTestServer, enabled by dev builds only."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -43,8 +43,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: c35466e5
+last_verified_commit: 663f8de1
+verification_evidence: "test-server Cargo feature + Makefile/CI + 36 mysql + 2 packaging tests"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

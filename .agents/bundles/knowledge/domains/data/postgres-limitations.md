@@ -37,7 +37,7 @@ sources:
     resource: src/py/vertebra/db/arrow.py::ArrowCursor
     title: Zero-copy VTBARROW cursor, Arrow C Stream export, and optional pyarrow/polars conversion
   - id: pg-session-rs
-    resource: src/rs/vertebra-postgres/src/session.rs::PostgresConnection::reset_for_pool_return
+    resource: src/rs/vertebra-postgres/src/session/connection_tx.rs::PostgresConnection::reset_for_pool_return
     title: CockroachDB RESET ALL / cockroach_restart and AlloyDB v1beta/v1alpha fallback contracts
 ---
 
@@ -79,4 +79,4 @@ sources:
 [^pg-queue-py]: `src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend` — Native PostgreSQL queue store integration.
 [^pg-sqlspec-py]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py::PostgresSyncConfig` — PostgreSQL SQLSpec adapter configs and `ParameterStyle.NUMERIC` driver.
 [^pg-arrow-py]: `src/py/vertebra/db/arrow.py::ArrowCursor` — Zero-copy `VTBARROW` cursor, Arrow C Stream export, and optional `pyarrow`/`polars` conversion.
-[^pg-session-rs]: `src/rs/vertebra-postgres/src/session.rs::PostgresConnection::reset_for_pool_return` — CockroachDB `RESET ALL` / `cockroach_restart` and AlloyDB `v1beta`/`v1alpha` fallback contracts.
+[^pg-session-rs]: `src/rs/vertebra-postgres/src/session/connection_tx.rs::PostgresConnection::reset_for_pool_return` — CockroachDB `RESET ALL` / `cockroach_restart` and AlloyDB `v1beta`/`v1alpha` fallback contracts.

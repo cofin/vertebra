@@ -1,7 +1,6 @@
 //! Zero-copy VTBARROW shared-memory Arrow IPC streaming and bulk Arrow table ingestion.
 
 use std::fmt::Write as _;
-use std::io::Cursor;
 use std::sync::Arc;
 
 use arrow_array::builder::{
@@ -23,15 +22,13 @@ use arrow_array::{
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use rusqlite::types::ValueRef;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, resolve_column_indices};
-use vertebra_db::arrow_shm::{
-    SHM_ARROW_MAGIC, ShmArrowFrameHeader, write_shm_arrow_region_unregistered,
-};
+use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
+use vertebra_db::civil::civil_from_days;
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::errors::SqliteClientError;
@@ -81,15 +78,11 @@ impl ColumnBuilder {
                 ValueRef::Integer(i) => b.append_value(i),
                 ValueRef::Real(r) => b.append_value(r as i64),
                 ValueRef::Text(t) => {
-                    let s = std::str::from_utf8(t).map_err(|e| SqliteClientError::Data {
-                        message: format!("invalid UTF-8 for integer: {e}"),
-                        code: None,
-                        sqlstate: Some("22000"),
+                    let s = std::str::from_utf8(t).map_err(|e| {
+                        SqliteClientError::data(format!("invalid UTF-8 for integer: {e}"))
                     })?;
-                    let i: i64 = s.trim().parse().map_err(|e| SqliteClientError::Data {
-                        message: format!("failed to parse integer `{s}`: {e}"),
-                        code: None,
-                        sqlstate: Some("22000"),
+                    let i: i64 = s.trim().parse().map_err(|e| {
+                        SqliteClientError::data(format!("failed to parse integer `{s}`: {e}"))
                     })?;
                     b.append_value(i);
                 }
@@ -100,15 +93,11 @@ impl ColumnBuilder {
                 ValueRef::Integer(i) => b.append_value(i as f64),
                 ValueRef::Real(r) => b.append_value(r),
                 ValueRef::Text(t) => {
-                    let s = std::str::from_utf8(t).map_err(|e| SqliteClientError::Data {
-                        message: format!("invalid UTF-8 for float: {e}"),
-                        code: None,
-                        sqlstate: Some("22000"),
+                    let s = std::str::from_utf8(t).map_err(|e| {
+                        SqliteClientError::data(format!("invalid UTF-8 for float: {e}"))
                     })?;
-                    let f: f64 = s.trim().parse().map_err(|e| SqliteClientError::Data {
-                        message: format!("failed to parse float `{s}`: {e}"),
-                        code: None,
-                        sqlstate: Some("22000"),
+                    let f: f64 = s.trim().parse().map_err(|e| {
+                        SqliteClientError::data(format!("failed to parse float `{s}`: {e}"))
                     })?;
                     b.append_value(f);
                 }
@@ -119,10 +108,8 @@ impl ColumnBuilder {
                 ValueRef::Integer(i) => b.append_value(i != 0),
                 ValueRef::Real(r) => b.append_value(r != 0.0),
                 ValueRef::Text(t) => {
-                    let s = std::str::from_utf8(t).map_err(|e| SqliteClientError::Data {
-                        message: format!("invalid UTF-8 for boolean: {e}"),
-                        code: None,
-                        sqlstate: Some("22000"),
+                    let s = std::str::from_utf8(t).map_err(|e| {
+                        SqliteClientError::data(format!("invalid UTF-8 for boolean: {e}"))
                     })?;
                     b.append_value(s.eq_ignore_ascii_case("true") || s == "1");
                 }
@@ -133,10 +120,8 @@ impl ColumnBuilder {
                 ValueRef::Integer(i) => b.append_value(i.to_string()),
                 ValueRef::Real(r) => b.append_value(r.to_string()),
                 ValueRef::Text(t) => {
-                    let s = std::str::from_utf8(t).map_err(|e| SqliteClientError::Data {
-                        message: format!("invalid UTF-8 for text: {e}"),
-                        code: None,
-                        sqlstate: Some("22000"),
+                    let s = std::str::from_utf8(t).map_err(|e| {
+                        SqliteClientError::data(format!("invalid UTF-8 for text: {e}"))
                     })?;
                     b.append_value(s);
                 }
@@ -346,24 +331,9 @@ pub fn execute_select_to_arrow(
     })
 }
 
-#[inline]
-fn civil_from_days(z: i32) -> (i32, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u32;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i32) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year, m, d)
-}
-
 fn format_date_days(days: i32, buf: &mut String) {
     buf.clear();
-    let (y, m, d) = civil_from_days(days);
+    let (y, m, d) = civil_from_days(i64::from(days));
     let _ = write!(buf, "{y:04}-{m:02}-{d:02}");
 }
 
@@ -371,7 +341,7 @@ fn format_timestamp_micros(total_us: i64, buf: &mut String) {
     buf.clear();
     let secs = total_us.div_euclid(1_000_000);
     let us = total_us.rem_euclid(1_000_000) as u32;
-    let days = secs.div_euclid(86_400) as i32;
+    let days = secs.div_euclid(86_400);
     let rem_secs = secs.rem_euclid(86_400) as u32;
     let hh = rem_secs / 3_600;
     let mm = (rem_secs % 3_600) / 60;
@@ -749,76 +719,7 @@ impl<'a> SqliteColumnBinder<'a> {
 
 /// Decode raw Arrow IPC stream/file bytes or a `VTBARROW` frame into an [`ArrowFfiInput`].
 pub fn decode_arrow_ipc_or_vtbarrow(bytes: &[u8]) -> Result<ArrowFfiInput, SqliteClientError> {
-    if bytes.is_empty() {
-        return Ok(ArrowFfiInput::from_batches(
-            Arc::new(Schema::empty()),
-            Vec::new(),
-        ));
-    }
-    let payload = if bytes.starts_with(SHM_ARROW_MAGIC) {
-        let header =
-            ShmArrowFrameHeader::from_slice(bytes).map_err(|msg| SqliteClientError::Data {
-                message: msg,
-                code: None,
-                sqlstate: Some("22000"),
-            })?;
-        let byte_len = usize::try_from(header.byte_len).map_err(|_| SqliteClientError::Data {
-            message: "VTBARROW frame byte_len overflows usize".to_string(),
-            code: None,
-            sqlstate: Some("22000"),
-        })?;
-        let end = ShmArrowFrameHeader::SIZE
-            .checked_add(byte_len)
-            .filter(|&e| e <= bytes.len())
-            .ok_or_else(|| SqliteClientError::Data {
-                message: "VTBARROW frame exceeds buffer length".to_string(),
-                code: None,
-                sqlstate: Some("22000"),
-            })?;
-        &bytes[ShmArrowFrameHeader::SIZE..end]
-    } else {
-        bytes
-    };
-
-    if payload.starts_with(b"ARROW1") {
-        let reader = FileReader::try_new(Cursor::new(payload), None).map_err(|e| {
-            SqliteClientError::Data {
-                message: format!("invalid Arrow IPC file: {e}"),
-                code: None,
-                sqlstate: Some("22000"),
-            }
-        })?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for batch_res in reader {
-            let batch = batch_res.map_err(|e| SqliteClientError::Data {
-                message: format!("failed to decode Arrow RecordBatch: {e}"),
-                code: None,
-                sqlstate: Some("22000"),
-            })?;
-            batches.push(batch);
-        }
-        Ok(ArrowFfiInput::from_batches(schema, batches))
-    } else {
-        let reader = StreamReader::try_new(Cursor::new(payload), None).map_err(|e| {
-            SqliteClientError::Data {
-                message: format!("invalid Arrow IPC stream: {e}"),
-                code: None,
-                sqlstate: Some("22000"),
-            }
-        })?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for batch_res in reader {
-            let batch = batch_res.map_err(|e| SqliteClientError::Data {
-                message: format!("failed to decode Arrow RecordBatch: {e}"),
-                code: None,
-                sqlstate: Some("22000"),
-            })?;
-            batches.push(batch);
-        }
-        Ok(ArrowFfiInput::from_batches(schema, batches))
-    }
+    vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow(bytes).map_err(SqliteClientError::data)
 }
 
 fn load_arrow_batches_on_conn(
@@ -832,11 +733,7 @@ fn load_arrow_batches_on_conn(
         return Ok(0);
     }
     let (target_names, col_indices) =
-        resolve_column_indices(&schema, columns).map_err(|msg| SqliteClientError::Programming {
-            message: msg,
-            code: None,
-            sqlstate: Some("42000"),
-        })?;
+        resolve_column_indices(&schema, columns).map_err(SqliteClientError::programming)?;
     if target_names.is_empty() {
         return Ok(0);
     }
@@ -908,10 +805,8 @@ fn load_arrow_batches_on_conn(
     let mut scratch = String::with_capacity(64);
 
     for batch_res in input {
-        let batch = batch_res.map_err(|e| SqliteClientError::Data {
-            message: format!("failed to decode Arrow RecordBatch: {e}"),
-            code: None,
-            sqlstate: Some("22000"),
+        let batch = batch_res.map_err(|e| {
+            SqliteClientError::data(format!("failed to decode Arrow RecordBatch: {e}"))
         })?;
         let num_rows = batch.num_rows();
         if num_rows == 0 {

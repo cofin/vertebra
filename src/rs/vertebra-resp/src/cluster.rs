@@ -126,11 +126,6 @@ impl ClusterTopology {
         Ok(topo)
     }
 
-    /// Parse legacy `CLUSTER SLOTS` response into a [`ClusterTopology`].
-    pub fn from_cluster_slots(resp: &RespValue) -> Result<Self, RespError> {
-        Self::from_cluster_slots_with_fallback(resp, None)
-    }
-
     /// Parse legacy `CLUSTER SLOTS` response, substituting `fallback_host` when a node reports an empty host.
     pub fn from_cluster_slots_with_fallback(
         resp: &RespValue,

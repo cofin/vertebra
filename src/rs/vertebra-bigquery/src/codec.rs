@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, STANDARD_NO_PAD as BASE64_NO_PAD};
 use serde_json::{Map, Value, json};
+use vertebra_db::sql_text::strip_leading_sql_comments;
 
 use crate::client::BigQueryError;
 
@@ -1024,27 +1025,6 @@ pub fn requires_jobs_insert_sql(sql: &str) -> bool {
         return true;
     }
     false
-}
-
-pub(crate) fn strip_leading_sql_comments(mut s: &str) -> &str {
-    loop {
-        s = s.trim_start();
-        if s.starts_with("--") {
-            if let Some(nl) = s.find('\n') {
-                s = &s[nl + 1..];
-            } else {
-                return "";
-            }
-        } else if s.starts_with("/*") {
-            if let Some(end) = s.find("*/") {
-                s = &s[end + 2..];
-            } else {
-                return "";
-            }
-        } else {
-            return s;
-        }
-    }
 }
 
 #[cfg(test)]

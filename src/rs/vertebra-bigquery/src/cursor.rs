@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pyo3::prelude::*;
@@ -11,7 +11,10 @@ use pyo3::types::{PyDict, PyList, PyMapping, PyString, PyTuple};
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, block_on_db, ready_ok, spawn_rust_db_task_with_attr,
 };
-use vertebra_db::py_cursor::{BufferedCursorState, build_description_7tuple};
+use vertebra_db::py_cursor::{
+    BufferedCursorState, BufferedExecutingGuard, CursorResultState, build_description_7tuple,
+    lock_state, rows_to_tuples,
+};
 #[cfg(test)]
 use vertebra_db::py_errors::cursor_programming_err;
 pub(crate) use vertebra_db::py_errors::{cursor_interface_err, cursor_not_supported_err};
@@ -110,7 +113,7 @@ impl CursorState {
             self.store(None, Vec::new(), rowcount, None);
         } else {
             let desc = describe_fields(py, &result.schema)?;
-            let rows = rows_to_tuples(py, result)?;
+            let rows = rows_to_tuples(py, &result.rows, cell_to_py)?;
             let rowcount = result
                 .num_dml_affected_rows
                 .unwrap_or_else(|| i64::try_from(rows.len()).unwrap_or(i64::MAX));
@@ -132,6 +135,12 @@ impl CursorState {
     }
 }
 
+impl CursorResultState for CursorState {
+    fn clear_result(&mut self) {
+        CursorState::clear_result(self);
+    }
+}
+
 /// Build the PEP 249 7-item `description` tuple from BigQuery field schemas.
 pub(crate) fn describe_fields(
     py: Python<'_>,
@@ -150,22 +159,6 @@ pub(crate) fn describe_fields(
         cols.push((field.name.as_str(), Some(type_code), null_ok));
     }
     build_description_7tuple(py, cols)
-}
-
-/// Convert every decoded row in a [`BigQueryQueryResult`] into a Python tuple once.
-pub(crate) fn rows_to_tuples(
-    py: Python<'_>,
-    result: &BigQueryQueryResult,
-) -> PyResult<Vec<Py<PyTuple>>> {
-    let mut out = Vec::with_capacity(result.rows.len());
-    for row in &result.rows {
-        let mut cells: Vec<Py<PyAny>> = Vec::with_capacity(row.len());
-        for cell in row {
-            cells.push(cell_to_py(py, cell)?);
-        }
-        out.push(PyTuple::new(py, cells)?.unbind());
-    }
-    Ok(out)
 }
 
 /// Build the Python metadata dictionary for a BigQuery query reply.
@@ -284,12 +277,14 @@ fn encode_sql_and_params(
     encode_with_encoder(py, sql, obj, encoder)
 }
 
+type EncodedBigQueryStatement = (String, Vec<BigQueryQueryParameter>);
+
 fn encode_executemany_statements(
     py: Python<'_>,
     sql: &str,
     seq_of_params: &Bound<'_, PyAny>,
     encoder: Option<&Py<PyAny>>,
-) -> PyResult<Vec<(String, Vec<BigQueryQueryParameter>)>> {
+) -> PyResult<Vec<EncodedBigQueryStatement>> {
     let iter = seq_of_params.try_iter().map_err(|err| {
         if err.is_instance_of::<pyo3::exceptions::PyTypeError>(py)
             || err.is_instance_of::<pyo3::exceptions::PyValueError>(py)
@@ -305,10 +300,6 @@ fn encode_executemany_statements(
         statements.push(encode_sql_and_params(py, sql, Some(&item), encoder)?);
     }
     Ok(statements)
-}
-
-fn lock_state(state: &Mutex<CursorState>) -> MutexGuard<'_, CursorState> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 enum BigQueryCursorOutcome {
@@ -386,24 +377,15 @@ async fn run_executemany_jobs(
     })
 }
 
-/// Synchronous PEP 249 cursor backed by a Google Cloud BigQuery client.
-#[pyclass(
-    name = "SyncBigQueryCursor",
-    module = "vertebra._bigquery",
-    frozen,
-    immutable_type,
-    weakref
-)]
-pub struct PySyncBigQueryCursor {
+struct BigQueryCursorCore {
     client: Arc<NativeBigQueryClient>,
     options: CursorQueryOptions,
     param_encoder: Option<Py<PyAny>>,
-    state: Mutex<CursorState>,
-    execute_lock: Mutex<()>,
+    state: Arc<Mutex<CursorState>>,
 }
 
-impl PySyncBigQueryCursor {
-    pub(crate) fn new(
+impl BigQueryCursorCore {
+    fn new(
         client: Arc<NativeBigQueryClient>,
         session_id: Option<String>,
         options: CursorQueryOptions,
@@ -413,13 +395,154 @@ impl PySyncBigQueryCursor {
             client,
             options,
             param_encoder,
-            state: Mutex::new(CursorState::with_session_id(session_id)),
-            execute_lock: Mutex::new(()),
+            state: Arc::new(Mutex::new(CursorState::with_session_id(session_id))),
         }
     }
 
     fn state(&self) -> MutexGuard<'_, CursorState> {
         lock_state(&self.state)
+    }
+
+    fn state_arc(&self) -> &Arc<Mutex<CursorState>> {
+        &self.state
+    }
+
+    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
+        self.state().description(py)
+    }
+
+    fn rowcount(&self) -> i64 {
+        self.state().rowcount()
+    }
+
+    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.state().lastrowid(py)
+    }
+
+    fn query_metadata(&self, py: Python<'_>) -> Option<Py<PyDict>> {
+        self.state()
+            .query_metadata
+            .as_ref()
+            .map(|m| m.clone_ref(py))
+    }
+
+    fn arraysize(&self) -> usize {
+        self.state().arraysize()
+    }
+
+    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
+        self.state().set_arraysize(py, value)
+    }
+
+    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
+        self.state().fetchone(py)
+    }
+
+    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
+        self.state().fetchmany(py, size)
+    }
+
+    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        self.state().fetchall(py)
+    }
+
+    fn close(&self) {
+        self.state().close();
+    }
+
+    fn prepare_execute(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(
+        Arc<NativeBigQueryClient>,
+        CursorQueryOptions,
+        String,
+        Vec<BigQueryQueryParameter>,
+    )> {
+        let (resolved_sql, encoded_params) =
+            match encode_sql_and_params(py, sql, params, self.param_encoder.as_ref()) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.state().clear_result();
+                    return Err(err);
+                }
+            };
+        Ok((
+            Arc::clone(&self.client),
+            self.options.clone(),
+            resolved_sql,
+            encoded_params,
+        ))
+    }
+
+    fn prepare_executemany(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        seq_of_params: &Bound<'_, PyAny>,
+    ) -> PyResult<(
+        Arc<NativeBigQueryClient>,
+        CursorQueryOptions,
+        Vec<EncodedBigQueryStatement>,
+    )> {
+        let statements = match encode_executemany_statements(
+            py,
+            sql,
+            seq_of_params,
+            self.param_encoder.as_ref(),
+        ) {
+            Ok(stmts) => stmts,
+            Err(err) => {
+                self.state().clear_result();
+                return Err(err);
+            }
+        };
+        Ok((Arc::clone(&self.client), self.options.clone(), statements))
+    }
+
+    fn install_outcome(
+        py: Python<'_>,
+        state: &mut CursorState,
+        outcome: BigQueryCursorOutcome,
+    ) -> PyResult<()> {
+        if state.closed {
+            state.clear_result();
+            Ok(())
+        } else if let Err(err) = outcome.install_into(py, state) {
+            state.clear_result();
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Synchronous PEP 249 cursor backed by a Google Cloud BigQuery client.
+#[pyclass(
+    name = "SyncBigQueryCursor",
+    module = "vertebra._bigquery",
+    frozen,
+    immutable_type,
+    weakref
+)]
+pub struct SyncBigQueryCursor {
+    core: BigQueryCursorCore,
+    execute_lock: Mutex<()>,
+}
+
+impl SyncBigQueryCursor {
+    pub(crate) fn new(
+        client: Arc<NativeBigQueryClient>,
+        session_id: Option<String>,
+        options: CursorQueryOptions,
+        param_encoder: Option<Py<PyAny>>,
+    ) -> Self {
+        Self {
+            core: BigQueryCursorCore::new(client, session_id, options, param_encoder),
+            execute_lock: Mutex::new(()),
+        }
     }
 
     fn run_and_install<F, Fut>(&self, py: Python<'_>, build_fut: F) -> PyResult<()>
@@ -428,7 +551,7 @@ impl PySyncBigQueryCursor {
         Fut: std::future::Future<Output = Result<BigQueryCursorOutcome, BigQueryError>> + Send,
     {
         let execute_lock = &self.execute_lock;
-        let state_lock = &self.state;
+        let state_lock = self.core.state_arc();
         py.detach(move || {
             let _serial = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
             let session_id = lock_state(state_lock).session_id.clone();
@@ -436,17 +559,7 @@ impl PySyncBigQueryCursor {
             Python::attach(|py| {
                 let mut state = lock_state(state_lock);
                 match outcome {
-                    Ok(result) => {
-                        if state.closed {
-                            state.clear_result();
-                            Ok(())
-                        } else if let Err(err) = result.install_into(py, &mut state) {
-                            state.clear_result();
-                            Err(err)
-                        } else {
-                            Ok(())
-                        }
-                    }
+                    Ok(result) => BigQueryCursorCore::install_outcome(py, &mut state, result),
                     Err(err) => {
                         state.clear_result();
                         Err(bigquery_error_to_py(py, err))
@@ -458,38 +571,35 @@ impl PySyncBigQueryCursor {
 }
 
 #[pymethods]
-impl PySyncBigQueryCursor {
+impl SyncBigQueryCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state().description.as_ref().map(|d| d.clone_ref(py))
+        self.core.description(py)
     }
 
     #[getter]
     fn rowcount(&self) -> i64 {
-        self.state().rowcount
+        self.core.rowcount()
     }
 
     #[getter]
     fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state().lastrowid.as_ref().map(|v| v.clone_ref(py))
+        self.core.lastrowid(py)
     }
 
     #[getter]
     fn query_metadata(&self, py: Python<'_>) -> Option<Py<PyDict>> {
-        self.state()
-            .query_metadata
-            .as_ref()
-            .map(|m| m.clone_ref(py))
+        self.core.query_metadata(py)
     }
 
     #[getter]
     fn arraysize(&self) -> usize {
-        self.state().arraysize
+        self.core.arraysize()
     }
 
     #[setter]
     fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state().set_arraysize(py, value)
+        self.core.set_arraysize(py, value)
     }
 
     #[pyo3(signature = (sql, params=None), text_signature = "($self, sql, params=())")]
@@ -500,17 +610,9 @@ impl PySyncBigQueryCursor {
     ) -> PyResult<Bound<'py, Self>> {
         let py = slf.py();
         let this = slf.get();
-        this.state().ensure_open(py)?;
-        let (resolved_sql, encoded_params) =
-            match encode_sql_and_params(py, sql, params, this.param_encoder.as_ref()) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    this.state().clear_result();
-                    return Err(err);
-                }
-            };
-        let client = Arc::clone(&this.client);
-        let options = this.options.clone();
+        this.core.state().ensure_open(py)?;
+        let (client, options, resolved_sql, encoded_params) =
+            this.core.prepare_execute(py, sql, params)?;
         this.run_and_install(py, move |session_id| {
             run_execute_job(client, options, session_id, resolved_sql, encoded_params)
         })?;
@@ -524,21 +626,9 @@ impl PySyncBigQueryCursor {
     ) -> PyResult<Bound<'py, Self>> {
         let py = slf.py();
         let this = slf.get();
-        this.state().ensure_open(py)?;
-        let statements = match encode_executemany_statements(
-            py,
-            sql,
-            seq_of_params,
-            this.param_encoder.as_ref(),
-        ) {
-            Ok(stmts) => stmts,
-            Err(err) => {
-                this.state().clear_result();
-                return Err(err);
-            }
-        };
-        let client = Arc::clone(&this.client);
-        let options = this.options.clone();
+        this.core.state().ensure_open(py)?;
+        let (client, options, statements) =
+            this.core.prepare_executemany(py, sql, seq_of_params)?;
         this.run_and_install(py, move |session_id| {
             run_executemany_jobs(client, options, session_id, statements)
         })?;
@@ -546,20 +636,20 @@ impl PySyncBigQueryCursor {
     }
 
     fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.state().fetchone(py)
+        self.core.fetchone(py)
     }
 
     #[pyo3(signature = (size=None))]
     fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        self.state().fetchmany(py, size)
+        self.core.fetchmany(py, size)
     }
 
     fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        self.state().fetchall(py)
+        self.core.fetchall(py)
     }
 
     fn close(&self) {
-        self.state().close();
+        self.core.close();
     }
 
     fn __enter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
@@ -574,33 +664,8 @@ impl PySyncBigQueryCursor {
         traceback: Option<&Bound<'_, PyAny>>,
     ) -> bool {
         let _ = (exc_type, exc_value, traceback);
-        self.state().close();
+        self.core.close();
         false
-    }
-}
-
-struct ExecutingGuard {
-    state: Arc<Mutex<CursorState>>,
-    executing: Arc<AtomicBool>,
-    settled: bool,
-}
-
-impl ExecutingGuard {
-    fn settle_with<R>(mut self, apply: impl FnOnce(&mut CursorState) -> R) -> R {
-        let out = apply(&mut lock_state(&self.state));
-        self.settled = true;
-        out
-    }
-}
-
-impl Drop for ExecutingGuard {
-    fn drop(&mut self) {
-        if !self.settled {
-            Python::attach(|_| {
-                lock_state(&self.state).clear_result();
-            });
-        }
-        self.executing.store(false, Ordering::Release);
     }
 }
 
@@ -612,15 +677,12 @@ impl Drop for ExecutingGuard {
     immutable_type,
     weakref
 )]
-pub struct PyAsyncBigQueryCursor {
-    client: Arc<NativeBigQueryClient>,
-    options: CursorQueryOptions,
-    param_encoder: Option<Py<PyAny>>,
-    state: Arc<Mutex<CursorState>>,
+pub struct AsyncBigQueryCursor {
+    core: BigQueryCursorCore,
     executing: Arc<AtomicBool>,
 }
 
-impl PyAsyncBigQueryCursor {
+impl AsyncBigQueryCursor {
     pub(crate) fn new(
         client: Arc<NativeBigQueryClient>,
         session_id: Option<String>,
@@ -628,37 +690,19 @@ impl PyAsyncBigQueryCursor {
         param_encoder: Option<Py<PyAny>>,
     ) -> Self {
         Self {
-            client,
-            options,
-            param_encoder,
-            state: Arc::new(Mutex::new(CursorState::with_session_id(session_id))),
+            core: BigQueryCursorCore::new(client, session_id, options, param_encoder),
             executing: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn state(&self) -> MutexGuard<'_, CursorState> {
-        lock_state(&self.state)
-    }
-
-    fn begin_statement(&self, py: Python<'_>) -> PyResult<ExecutingGuard> {
-        self.state().ensure_open(py)?;
-        if self
-            .executing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(cursor_interface_err(py, "cursor is already executing"));
-        }
-        Ok(ExecutingGuard {
-            state: Arc::clone(&self.state),
-            executing: Arc::clone(&self.executing),
-            settled: false,
-        })
+    fn begin_statement(&self, py: Python<'_>) -> PyResult<BufferedExecutingGuard<CursorState>> {
+        self.core.state().ensure_open(py)?;
+        BufferedExecutingGuard::try_acquire(py, self.core.state_arc(), &self.executing)
     }
 
     fn spawn_statement<Fut>(
         slf: &Bound<'_, Self>,
-        guard: ExecutingGuard,
+        guard: BufferedExecutingGuard<CursorState>,
         fut: Fut,
     ) -> PyResult<TaskAwaitable>
     where
@@ -675,23 +719,17 @@ impl PyAsyncBigQueryCursor {
                     Err(err) => Err((err, guard)),
                 }
             },
-            move |py, (outcome, guard): (BigQueryCursorOutcome, ExecutingGuard)| {
-                let install_res = guard.settle_with(|state| {
-                    if state.closed {
-                        state.clear_result();
-                        Ok(())
-                    } else if let Err(err) = outcome.install_into(py, state) {
-                        state.clear_result();
-                        Err(err)
-                    } else {
-                        Ok(())
-                    }
-                });
-                install_res?;
+            move |py,
+                  (outcome, guard): (
+                BigQueryCursorOutcome,
+                BufferedExecutingGuard<CursorState>,
+            )| {
+                guard
+                    .settle_with(|state| BigQueryCursorCore::install_outcome(py, state, outcome))?;
                 Ok(cursor.into_any())
             },
-            |py, (err, guard): (BigQueryError, ExecutingGuard)| {
-                guard.settle_with(CursorState::clear_result);
+            |py, (err, guard): (BigQueryError, BufferedExecutingGuard<CursorState>)| {
+                guard.clear_and_settle();
                 bigquery_error_to_py(py, err)
             },
             BIGQUERY_COMPLETION_DRAINER_ATTR,
@@ -700,38 +738,35 @@ impl PyAsyncBigQueryCursor {
 }
 
 #[pymethods]
-impl PyAsyncBigQueryCursor {
+impl AsyncBigQueryCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state().description.as_ref().map(|d| d.clone_ref(py))
+        self.core.description(py)
     }
 
     #[getter]
     fn rowcount(&self) -> i64 {
-        self.state().rowcount
+        self.core.rowcount()
     }
 
     #[getter]
     fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state().lastrowid.as_ref().map(|v| v.clone_ref(py))
+        self.core.lastrowid(py)
     }
 
     #[getter]
     fn query_metadata(&self, py: Python<'_>) -> Option<Py<PyDict>> {
-        self.state()
-            .query_metadata
-            .as_ref()
-            .map(|m| m.clone_ref(py))
+        self.core.query_metadata(py)
     }
 
     #[getter]
     fn arraysize(&self) -> usize {
-        self.state().arraysize
+        self.core.arraysize()
     }
 
     #[setter]
     fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state().set_arraysize(py, value)
+        self.core.set_arraysize(py, value)
     }
 
     #[pyo3(signature = (sql, params=None), text_signature = "($self, sql, params=())")]
@@ -743,11 +778,9 @@ impl PyAsyncBigQueryCursor {
         let py = slf.py();
         let this = slf.get();
         let guard = this.begin_statement(py)?;
-        let (resolved_sql, encoded_params) =
-            encode_sql_and_params(py, sql, params, this.param_encoder.as_ref())?;
-        let session_id = this.state().session_id.clone();
-        let client = Arc::clone(&this.client);
-        let options = this.options.clone();
+        let (client, options, resolved_sql, encoded_params) =
+            this.core.prepare_execute(py, sql, params)?;
+        let session_id = this.core.state().session_id.clone();
         Self::spawn_statement(
             slf,
             guard,
@@ -763,11 +796,9 @@ impl PyAsyncBigQueryCursor {
         let py = slf.py();
         let this = slf.get();
         let guard = this.begin_statement(py)?;
-        let statements =
-            encode_executemany_statements(py, sql, seq_of_params, this.param_encoder.as_ref())?;
-        let session_id = this.state().session_id.clone();
-        let client = Arc::clone(&this.client);
-        let options = this.options.clone();
+        let (client, options, statements) =
+            this.core.prepare_executemany(py, sql, seq_of_params)?;
+        let session_id = this.core.state().session_id.clone();
         Self::spawn_statement(
             slf,
             guard,
@@ -776,31 +807,31 @@ impl PyAsyncBigQueryCursor {
     }
 
     fn fetchone(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let row = self.state().fetchone(py)?;
+        let row = self.core.fetchone(py)?;
         ready_ok(py, row.map_or_else(|| py.None(), Py::into_any))
     }
 
     #[pyo3(signature = (size=None))]
     fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = self.state().fetchmany(py, size)?;
+        let rows = self.core.fetchmany(py, size)?;
         ready_ok(py, rows.into_any())
     }
 
     fn fetchall(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = self.state().fetchall(py)?;
+        let rows = self.core.fetchall(py)?;
         ready_ok(py, rows.into_any())
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        self.state().close();
+        self.core.close();
         ready_ok(py, py.None())
     }
 }
 
 /// Register BigQuery cursor classes on `vertebra._bigquery`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PySyncBigQueryCursor>()?;
-    m.add_class::<PyAsyncBigQueryCursor>()?;
+    m.add_class::<SyncBigQueryCursor>()?;
+    m.add_class::<AsyncBigQueryCursor>()?;
     Ok(())
 }
 
@@ -812,7 +843,7 @@ mod tests {
     use crate::codec::{BigQueryCellValue, BigQueryFieldSchema, BigQueryQueryResult};
 
     use super::{
-        CursorState, NEED_ENCODER_MSG, cursor_interface_err, cursor_programming_err,
+        CursorState, NEED_ENCODER_MSG, cell_to_py, cursor_interface_err, cursor_programming_err,
         describe_fields, encode_sql_and_params, query_metadata_to_py, rows_to_tuples,
     };
 
@@ -1045,7 +1076,7 @@ mod tests {
                 ]),
             ]];
 
-            let rows = rows_to_tuples(py, &result).unwrap();
+            let rows = rows_to_tuples(py, &result.rows, cell_to_py).unwrap();
             assert_eq!(rows.len(), 1);
             let row = rows[0].bind(py);
             let arr = row.get_item(0).unwrap().cast_into::<PyList>().unwrap();

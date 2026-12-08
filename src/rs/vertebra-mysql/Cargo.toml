@@ -14,6 +14,12 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = []
 extension-module = ["pyo3/extension-module"]
+test-server = []
+
+[[test]]
+name = "wire_conformance"
+path = "tests/wire_conformance.rs"
+required-features = ["test-server"]
 
 [dependencies]
 arrow-array = { version = "=60.1.0", default-features = false }

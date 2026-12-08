@@ -4,7 +4,6 @@
 //! `RecordBatch` streams into Arrow IPC stream bytes (`(Vec<u8>, usize)`), which are then framed
 //! into 16-byte `VTBARROW` shared-memory segments via `vertebra-db`.
 
-use std::io::Cursor;
 use std::sync::Arc;
 
 use arrow_array::builder::{
@@ -13,11 +12,9 @@ use arrow_array::builder::{
 use arrow_array::{
     Array, ArrayRef, Decimal128Array, Float64Array, Int8Array, Int16Array, Int32Array, RecordBatch,
 };
-use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use vertebra_db::arrow_ffi::{ArrowFfiInput, project_record_batch, unpack_dictionary_batch};
-use vertebra_db::arrow_shm::ShmArrowFrameHeader;
 
 use crate::errors::OracleError;
 use crate::types::{OracleCellValue, OracleColumn};
@@ -560,53 +557,12 @@ pub fn build_oracle_insert_sql(
 
 /// Decode raw Arrow IPC stream/file bytes or a `VTBARROW` framed buffer into an [`ArrowFfiInput`].
 pub fn decode_arrow_ipc_or_vtbarrow(bytes: &[u8]) -> Result<ArrowFfiInput, OracleError> {
-    let payload = if bytes.len() >= 8 && &bytes[..8] == b"VTBARROW" {
-        let header = ShmArrowFrameHeader::from_slice(bytes).map_err(OracleError::data_error)?;
-        let byte_len = usize::try_from(header.byte_len).map_err(|_| {
-            OracleError::data_error("VTBARROW frame byte_len overflows usize".to_owned())
-        })?;
-        let frame_end = ShmArrowFrameHeader::SIZE
-            .checked_add(byte_len)
-            .ok_or_else(|| OracleError::data_error("VTBARROW frame size overflow".to_owned()))?;
-        bytes
-            .get(ShmArrowFrameHeader::SIZE..frame_end)
-            .ok_or_else(|| {
-                OracleError::data_error(format!(
-                    "VTBARROW frame declares {frame_end} bytes but buffer holds {}",
-                    bytes.len()
-                ))
-            })?
-    } else {
-        bytes
-    };
-    if payload.is_empty() {
+    if bytes.is_empty() {
         return Err(OracleError::data_error(
             "Arrow IPC payload is empty".to_owned(),
         ));
     }
-    if payload.starts_with(b"ARROW1") {
-        let reader = FileReader::try_new(Cursor::new(payload), None)
-            .map_err(|e| OracleError::data_error(format!("Invalid Arrow IPC file: {e}")))?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for batch_res in reader {
-            let batch = batch_res
-                .map_err(|e| OracleError::data_error(format!("Invalid Arrow IPC batch: {e}")))?;
-            batches.push(batch);
-        }
-        Ok(ArrowFfiInput::from_batches(schema, batches))
-    } else {
-        let reader = StreamReader::try_new(Cursor::new(payload), None)
-            .map_err(|e| OracleError::data_error(format!("Invalid Arrow IPC stream: {e}")))?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for batch_res in reader {
-            let batch = batch_res
-                .map_err(|e| OracleError::data_error(format!("Invalid Arrow IPC batch: {e}")))?;
-            batches.push(batch);
-        }
-        Ok(ArrowFfiInput::from_batches(schema, batches))
-    }
+    vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow(bytes).map_err(OracleError::data_error)
 }
 
 /// Project `batch` to `column_indices` and unpack dictionary-encoded columns so `oracledb` can bind
@@ -713,5 +669,8 @@ mod tests {
         let decoded_batch = decoded.next().expect("batch").expect("ok");
         assert_eq!(decoded_batch.num_rows(), 4);
         assert_eq!(decoded_batch.num_columns(), 2);
+
+        let empty_err = decode_arrow_ipc_or_vtbarrow(b"").expect_err("empty payload");
+        assert!(empty_err.to_string().contains("Arrow IPC payload is empty"));
     }
 }

@@ -31,9 +31,6 @@ pub enum RespStream {
     Unix(UnixStream),
 }
 
-/// Backward-compatible alias for Valkey callers.
-pub type ValkeyStream = RespStream;
-
 impl AsyncRead for RespStream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -485,12 +482,6 @@ impl RespConnection {
             }
         }
         Ok(())
-    }
-
-    /// Read the next non-invalidation RESP3 reply frame, forwarding `>invalidate` pushes to tracking.
-    pub async fn read_reply(&mut self) -> Result<RespValue, RespError> {
-        self.read_reply_with_timeout(Some(self.command_timeout))
-            .await
     }
 
     /// Read the next non-invalidation RESP3 reply frame with an optional deadline (`None` = un-timed).

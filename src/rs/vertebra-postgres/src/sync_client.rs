@@ -5,6 +5,7 @@ use std::mem::MaybeUninit;
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use pyo3::exceptions::{PyBufferError, PyTypeError, PyValueError};
@@ -27,9 +28,12 @@ const _: () = assert!(crate::notifications::DEFAULT_NOTIFICATION_QUEUE_CAPACITY 
 use crate::config::{PostgresConfig, RawPostgresOptions};
 use crate::copy::{CopyFromStream, CopyOut};
 use crate::errors::{PostgresError, postgres_error_to_py};
+use crate::extended::Parameter;
+use crate::pipeline::PipelineBatch;
 use crate::portal::{ArrowPortalStream, Portal, execute_select_to_arrow};
 use crate::python_values::{extract_parameters, extract_pg_value, query_result_to_python};
-use crate::result::PgValue;
+use crate::result::{PgValue, QueryResult};
+use crate::session::cancel::OperationGeneration;
 use crate::session::pipeline_scope::{
     PipelineScopeToken, extract_pipeline_batch, outcomes_to_python, pipeline_error_to_py,
 };
@@ -724,6 +728,186 @@ pub(crate) fn build_validated_config(
     PostgresConfig::validate(raw).map_err(|e| postgres_error_to_py(py, e))
 }
 
+pub(crate) fn attach_client_lease(
+    py: Python<'_>,
+    lease: &Mutex<Option<LeaseGuard>>,
+    release: Py<PyAny>,
+) {
+    let prev = {
+        let mut guard = lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.replace(LeaseGuard::new(release))
+    };
+    if let Some(mut old) = prev {
+        old.release(py);
+    }
+}
+
+pub(crate) fn release_client_lease(py: Python<'_>, lease: &Mutex<Option<LeaseGuard>>) {
+    let prev = {
+        let mut guard = lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.take()
+    };
+    if let Some(mut old) = prev {
+        old.release(py);
+    }
+}
+
+pub(crate) fn session_parameters_dict<'py>(
+    py: Python<'py>,
+    session: &SessionHandle,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    for (k, v) in session.parameters() {
+        dict.set_item(k, v)?;
+    }
+    Ok(dict)
+}
+
+pub(crate) fn validate_no_nul_sql(py: Python<'_>, sql: &str) -> PyResult<()> {
+    if sql.as_bytes().contains(&0) {
+        return Err(postgres_error_to_py(
+            py,
+            PostgresError::Data("SQL query string cannot contain embedded NUL byte".to_string()),
+        ));
+    }
+    Ok(())
+}
+
+fn reserve_budgeted_generation(
+    py: Python<'_>,
+    session: &SessionHandle,
+    timeout_dur: Option<Duration>,
+) -> PyResult<(OperationGeneration, CommandBudget)> {
+    let op_gen = session.reserve_operation_generation();
+    let budget = match CommandBudget::start_from_duration(timeout_dur) {
+        Ok(b) => b,
+        Err(err) => {
+            session.unreserve_operation_generation(op_gen);
+            return Err(postgres_error_to_py(py, err));
+        }
+    };
+    Ok((op_gen, budget))
+}
+
+pub(crate) fn prepare_budgeted_op(
+    py: Python<'_>,
+    session: &SessionHandle,
+    timeout: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(OperationGeneration, CommandBudget)> {
+    let timeout_secs = extract_strict_opt_f64(timeout)?;
+    let timeout_dur = CommandBudget::validate_optional_seconds(timeout_secs)
+        .map_err(|e| postgres_error_to_py(py, e))?;
+    session
+        .ensure_ordinary_reservable()
+        .map_err(|e| postgres_error_to_py(py, e))?;
+    reserve_budgeted_generation(py, session, timeout_dur)
+}
+
+pub(crate) struct PreparedExtendedQuery {
+    pub(crate) op_gen: OperationGeneration,
+    pub(crate) budget: CommandBudget,
+    pub(crate) sql: String,
+    pub(crate) params: Vec<Parameter>,
+    pub(crate) oids: Option<Vec<u32>>,
+}
+
+pub(crate) fn prepare_extended_query(
+    py: Python<'_>,
+    session: &SessionHandle,
+    sql: &str,
+    parameters: Option<&Bound<'_, PyAny>>,
+    parameter_oids: Option<&Bound<'_, PyAny>>,
+    timeout: Option<&Bound<'_, PyAny>>,
+    reject_nul: bool,
+) -> PyResult<PreparedExtendedQuery> {
+    let timeout_secs = extract_strict_opt_f64(timeout)?;
+    let timeout_dur = CommandBudget::validate_optional_seconds(timeout_secs)
+        .map_err(|e| postgres_error_to_py(py, e))?;
+    if reject_nul {
+        validate_no_nul_sql(py, sql)?;
+    }
+    session
+        .ensure_ordinary_reservable()
+        .map_err(|e| postgres_error_to_py(py, e))?;
+    let none_bound = py.None().into_bound(py);
+    let params_ref = parameters.unwrap_or(&none_bound);
+    let (params, oids) = extract_parameters(py, params_ref, parameter_oids)
+        .map_err(|e| postgres_error_to_py(py, e))?;
+    let (op_gen, budget) = reserve_budgeted_generation(py, session, timeout_dur)?;
+    Ok(PreparedExtendedQuery {
+        op_gen,
+        budget,
+        sql: sql.to_owned(),
+        params,
+        oids,
+    })
+}
+
+pub(crate) fn query_results_to_py_tuple(
+    py: Python<'_>,
+    results: &[QueryResult],
+) -> PyResult<Py<PyAny>> {
+    let mut py_results = Vec::with_capacity(results.len());
+    for res in results {
+        py_results.push(query_result_to_python(py, res)?);
+    }
+    Ok(PyTuple::new(py, py_results)?.into_any().unbind())
+}
+
+pub(crate) fn extract_or_fail_pipeline_batch(
+    py: Python<'_>,
+    session: &SessionHandle,
+    scope_id: PipelineScopeToken,
+    operations: &Bound<'_, PyAny>,
+) -> PyResult<PipelineBatch> {
+    match extract_pipeline_batch(py, operations) {
+        Ok(batch) => Ok(batch),
+        Err(err) => {
+            let _ = session.mark_pipeline_scope_failed(scope_id, err.clone());
+            Err(pipeline_error_to_py(py, err))
+        }
+    }
+}
+
+pub(crate) fn resolve_arrow_load_input(
+    payload: ExtractedArrowPayload,
+    session: &SessionHandle,
+    op_gen: OperationGeneration,
+) -> Result<ArrowFfiInput, PostgresError> {
+    match payload {
+        ExtractedArrowPayload::Ffi(input) => Ok(input),
+        ExtractedArrowPayload::Ipc(ipc_bytes) => {
+            match decode_ipc_payload_to_ffi_input(&ipc_bytes) {
+                Ok(inp) => Ok(inp),
+                Err(err) => {
+                    session.unreserve_operation_generation(op_gen);
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn ensure_copy_in_open(
+    py: Python<'_>,
+    closed_flag: &AtomicBool,
+    method: &str,
+) -> PyResult<()> {
+    if closed_flag.load(Ordering::Acquire) {
+        return Err(postgres_error_to_py(
+            py,
+            PostgresError::Interface(format!(
+                "cannot call {method}() on a closed COPY FROM stream"
+            )),
+        ));
+    }
+    Ok(())
+}
+
 /// Physical synchronous native PostgreSQL client (`vertebra._postgres.SyncPostgresClient`).
 #[cfg_attr(
     not(Py_GIL_DISABLED),
@@ -746,12 +930,12 @@ pub(crate) fn build_validated_config(
         weakref
     )
 )]
-pub struct PySyncPostgresClient {
+pub struct SyncPostgresClient {
     pub(crate) session: Arc<SessionHandle>,
     lease: Mutex<Option<LeaseGuard>>,
 }
 
-impl PySyncPostgresClient {
+impl SyncPostgresClient {
     /// Wrap an existing [`SessionHandle`] (such as a checked-out pool lease).
     pub fn from_session(session: Arc<SessionHandle>) -> Self {
         Self {
@@ -763,12 +947,12 @@ impl PySyncPostgresClient {
     /// Register synchronous client, cursor, portal, Arrow stream, and COPY types on `vertebra._postgres`.
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<Self>()?;
-        m.add_class::<crate::cursor::PySyncPostgresCursor>()?;
-        m.add_class::<PySyncPostgresPortal>()?;
-        m.add_class::<PySyncPostgresArrowStream>()?;
-        m.add_class::<PySyncPostgresCopyOut>()?;
-        m.add_class::<PySyncPostgresCopyIn>()?;
-        m.add_class::<crate::async_client::PySyncPostgresListener>()
+        m.add_class::<crate::cursor::SyncPostgresCursor>()?;
+        m.add_class::<SyncPostgresPortal>()?;
+        m.add_class::<SyncPostgresArrowStream>()?;
+        m.add_class::<SyncPostgresCopyOut>()?;
+        m.add_class::<SyncPostgresCopyIn>()?;
+        m.add_class::<crate::async_client::SyncPostgresListener>()
     }
 }
 
@@ -779,14 +963,14 @@ impl PySyncPostgresClient {
     frozen,
     immutable_type
 )]
-pub struct PySyncPostgresCopyOut {
+pub struct SyncPostgresCopyOut {
     stream: tokio::sync::Mutex<CopyOut>,
     exhausted_flag: Arc<AtomicBool>,
     closed_flag: Arc<AtomicBool>,
     busy: AtomicBool,
 }
 
-impl PySyncPostgresCopyOut {
+impl SyncPostgresCopyOut {
     pub(crate) fn from_stream(stream: CopyOut) -> Self {
         let (exhausted_flag, closed_flag) = stream.status_flags();
         Self {
@@ -799,7 +983,7 @@ impl PySyncPostgresCopyOut {
 }
 
 #[pymethods]
-impl PySyncPostgresCopyOut {
+impl SyncPostgresCopyOut {
     /// Return the stream itself as a synchronous row iterator.
     pub fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
@@ -868,13 +1052,13 @@ impl PySyncPostgresCopyOut {
     frozen,
     immutable_type
 )]
-pub struct PySyncPostgresCopyIn {
+pub struct SyncPostgresCopyIn {
     stream: tokio::sync::Mutex<CopyFromStream>,
     closed_flag: Arc<AtomicBool>,
     busy: AtomicBool,
 }
 
-impl PySyncPostgresCopyIn {
+impl SyncPostgresCopyIn {
     pub(crate) fn from_stream(stream: CopyFromStream) -> Self {
         let closed_flag = stream.closed_flag();
         Self {
@@ -886,7 +1070,7 @@ impl PySyncPostgresCopyIn {
 }
 
 #[pymethods]
-impl PySyncPostgresCopyIn {
+impl SyncPostgresCopyIn {
     /// Encode and flush binary `COPY` rows against explicit PostgreSQL target `column_oids`.
     pub fn write(
         &self,
@@ -895,14 +1079,7 @@ impl PySyncPostgresCopyIn {
         column_oids: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let _busy = BorrowedBusyGuard::try_enter(py, &self.busy, "COPY FROM")?;
-        if self.closed_flag.load(Ordering::Acquire) {
-            return Err(postgres_error_to_py(
-                py,
-                PostgresError::Interface(
-                    "cannot call write() on a closed COPY FROM stream".to_string(),
-                ),
-            ));
-        }
+        ensure_copy_in_open(py, &self.closed_flag, "write")?;
         let (oids, pg_rows) = match extract_copy_rows_and_oids(py, rows, column_oids) {
             Ok(extracted) => extracted,
             Err(err) => {
@@ -929,14 +1106,7 @@ impl PySyncPostgresCopyIn {
     /// Encode and flush a bounded (`<= 16 MiB`) Arrow IPC stream chunk without materializing Python rows.
     pub fn write_arrow_ipc(&self, py: Python<'_>, batch_ipc: &Bound<'_, PyAny>) -> PyResult<()> {
         let _busy = BorrowedBusyGuard::try_enter(py, &self.busy, "COPY FROM")?;
-        if self.closed_flag.load(Ordering::Acquire) {
-            return Err(postgres_error_to_py(
-                py,
-                PostgresError::Interface(
-                    "cannot call write_arrow_ipc() on a closed COPY FROM stream".to_string(),
-                ),
-            ));
-        }
+        ensure_copy_in_open(py, &self.closed_flag, "write_arrow_ipc")?;
         let ipc_bytes = match extract_ipc_buffer_bytes(py, batch_ipc, "batch_ipc") {
             Ok(buf) => buf,
             Err(err) => {
@@ -963,14 +1133,7 @@ impl PySyncPostgresCopyIn {
     /// Encode and flush an Arrow C Data Interface array/stream (`__arrow_c_array__` / `__arrow_c_stream__` / `PyCapsule`) or IPC buffer directly without Python IPC serialization.
     pub fn write_arrow(&self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<()> {
         let _busy = BorrowedBusyGuard::try_enter(py, &self.busy, "COPY FROM")?;
-        if self.closed_flag.load(Ordering::Acquire) {
-            return Err(postgres_error_to_py(
-                py,
-                PostgresError::Interface(
-                    "cannot call write_arrow() on a closed COPY FROM stream".to_string(),
-                ),
-            ));
-        }
+        ensure_copy_in_open(py, &self.closed_flag, "write_arrow")?;
         let payload = match extract_arrow_payload(py, batch, "batch") {
             Ok(p) => p,
             Err(err) => {
@@ -1002,14 +1165,7 @@ impl PySyncPostgresCopyIn {
     /// Emit the binary `-1i16` trailer and `CopyDone`, commit COPY-owned scope, and return row count.
     pub fn finish(&self, py: Python<'_>) -> PyResult<u64> {
         let _busy = BorrowedBusyGuard::try_enter(py, &self.busy, "COPY FROM")?;
-        if self.closed_flag.load(Ordering::Acquire) {
-            return Err(postgres_error_to_py(
-                py,
-                PostgresError::Interface(
-                    "cannot call finish() on a closed COPY FROM stream".to_string(),
-                ),
-            ));
-        }
+        ensure_copy_in_open(py, &self.closed_flag, "finish")?;
         py.detach(|| {
             block_on_db(async {
                 let mut guard = self.stream.lock().await;
@@ -1064,13 +1220,13 @@ impl PySyncPostgresCopyIn {
     frozen,
     immutable_type
 )]
-pub struct PySyncPostgresPortal {
+pub struct SyncPostgresPortal {
     portal: tokio::sync::Mutex<Portal>,
     exhausted_flag: Arc<AtomicBool>,
     closed_flag: Arc<AtomicBool>,
 }
 
-impl PySyncPostgresPortal {
+impl SyncPostgresPortal {
     pub(crate) fn from_portal(portal: Portal) -> Self {
         let (exhausted_flag, closed_flag) = portal.status_flags();
         Self {
@@ -1082,7 +1238,7 @@ impl PySyncPostgresPortal {
 }
 
 #[pymethods]
-impl PySyncPostgresPortal {
+impl SyncPostgresPortal {
     /// Fetch up to `max_rows` rows (`>= 1`) from the suspended server portal as a `PostgresQueryResult`.
     pub fn fetch(
         &self,
@@ -1139,14 +1295,14 @@ impl PySyncPostgresPortal {
     frozen,
     immutable_type
 )]
-pub struct PySyncPostgresArrowStream {
+pub struct SyncPostgresArrowStream {
     stream: tokio::sync::Mutex<ArrowPortalStream>,
     exhausted_flag: Arc<AtomicBool>,
     closed_flag: Arc<AtomicBool>,
     busy: AtomicBool,
 }
 
-impl PySyncPostgresArrowStream {
+impl SyncPostgresArrowStream {
     pub(crate) fn from_stream(stream: ArrowPortalStream) -> Self {
         let (exhausted_flag, closed_flag) = stream.status_flags();
         Self {
@@ -1159,7 +1315,7 @@ impl PySyncPostgresArrowStream {
 }
 
 #[pymethods]
-impl PySyncPostgresArrowStream {
+impl SyncPostgresArrowStream {
     /// Return the stream itself as a synchronous iterator of `ArrowCursor` batches.
     pub fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
@@ -1223,7 +1379,7 @@ impl PySyncPostgresArrowStream {
 }
 
 #[pymethods]
-impl PySyncPostgresClient {
+impl SyncPostgresClient {
     #[new]
     #[pyo3(signature = (
         *,
@@ -1328,8 +1484,8 @@ impl PySyncPostgresClient {
 
     /// Create a synchronous PEP 249 cursor bound to this client's session without network I/O.
     #[pyo3(signature = (*, lazy_begin = false))]
-    pub fn cursor(&self, lazy_begin: bool) -> crate::cursor::PySyncPostgresCursor {
-        crate::cursor::PySyncPostgresCursor::new(Arc::clone(&self.session), lazy_begin)
+    pub fn cursor(&self, lazy_begin: bool) -> crate::cursor::SyncPostgresCursor {
+        crate::cursor::SyncPostgresCursor::new(Arc::clone(&self.session), lazy_begin)
     }
 
     /// Run one statement and return its rows and column names.
@@ -1434,30 +1590,12 @@ impl PySyncPostgresClient {
 
     /// Attach a broker lease release callable to this client, releasing any previously held guard.
     pub fn attach_lease(&self, py: Python<'_>, release: Py<PyAny>) {
-        let prev = {
-            let mut guard = self
-                .lease
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.replace(LeaseGuard::new(release))
-        };
-        if let Some(mut old) = prev {
-            old.release(py);
-        }
+        attach_client_lease(py, &self.lease, release);
     }
 
     /// Release any attached broker lease guard immediately. Idempotent.
     pub fn release_lease(&self, py: Python<'_>) {
-        let prev = {
-            let mut guard = self
-                .lease
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.take()
-        };
-        if let Some(mut old) = prev {
-            old.release(py);
-        }
+        release_client_lease(py, &self.lease);
     }
 
     /// Establish a physical PostgreSQL session, releasing the GIL while awaiting startup completion.
@@ -1525,37 +1663,27 @@ impl PySyncPostgresClient {
         parameter_oids: Option<&Bound<'_, PyAny>>,
         timeout: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let timeout_secs = extract_strict_opt_f64(timeout)?;
-        let timeout_dur = CommandBudget::validate_optional_seconds(timeout_secs)
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        self.session
-            .ensure_ordinary_reservable()
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        let none_bound = py.None().into_bound(py);
-        let params_ref = parameters.unwrap_or(&none_bound);
-        let (params, oids) = extract_parameters(py, params_ref, parameter_oids)
-            .map_err(|e| postgres_error_to_py(py, e))?;
+        let prepared = prepare_extended_query(
+            py,
+            &self.session,
+            sql,
+            parameters,
+            parameter_oids,
+            timeout,
+            false,
+        )?;
         let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        let budget = match CommandBudget::start_from_duration(timeout_dur) {
-            Ok(b) => b,
-            Err(err) => {
-                session.unreserve_operation_generation(op_gen);
-                return Err(postgres_error_to_py(py, err));
-            }
-        };
-        let sql_owned = sql.to_owned();
         let res = py
             .detach(move || {
                 block_on_db(async move {
                     session
                         .query_as_with_generation_and_budget(
-                            op_gen,
+                            prepared.op_gen,
                             None,
-                            &sql_owned,
-                            &params,
-                            oids.as_deref(),
-                            budget,
+                            &prepared.sql,
+                            &prepared.params,
+                            prepared.oids.as_deref(),
+                            prepared.budget,
                         )
                         .await
                 })
@@ -1572,21 +1700,8 @@ impl PySyncPostgresClient {
         sql: &str,
         timeout: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let timeout_secs = extract_strict_opt_f64(timeout)?;
-        let timeout_dur = CommandBudget::validate_optional_seconds(timeout_secs)
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        self.session
-            .ensure_ordinary_reservable()
-            .map_err(|e| postgres_error_to_py(py, e))?;
+        let (op_gen, budget) = prepare_budgeted_op(py, &self.session, timeout)?;
         let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        let budget = match CommandBudget::start_from_duration(timeout_dur) {
-            Ok(b) => b,
-            Err(err) => {
-                session.unreserve_operation_generation(op_gen);
-                return Err(postgres_error_to_py(py, err));
-            }
-        };
         let sql_owned = sql.to_owned();
         let results = py
             .detach(move || {
@@ -1597,11 +1712,7 @@ impl PySyncPostgresClient {
                 })
             })
             .map_err(|e| postgres_error_to_py(py, e))?;
-        let mut py_results = Vec::with_capacity(results.len());
-        for res in &results {
-            py_results.push(query_result_to_python(py, res)?);
-        }
-        Ok(PyTuple::new(py, py_results)?.into_any().unbind())
+        query_results_to_py_tuple(py, &results)
     }
 
     /// Open a session-pinned PostgreSQL portal inside an explicit transaction or nested savepoint scope.
@@ -1613,33 +1724,33 @@ impl PySyncPostgresClient {
         parameters: Option<&Bound<'_, PyAny>>,
         parameter_oids: Option<&Bound<'_, PyAny>>,
         #[pyo3(from_py_with = extract_batch_size)] batch_size: i32,
-    ) -> PyResult<PySyncPostgresPortal> {
-        self.session
-            .ensure_ordinary_reservable()
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        let none_bound = py.None().into_bound(py);
-        let params_ref = parameters.unwrap_or(&none_bound);
-        let (params, oids) = extract_parameters(py, params_ref, parameter_oids)
-            .map_err(|e| postgres_error_to_py(py, e))?;
+    ) -> PyResult<SyncPostgresPortal> {
+        let prepared = prepare_extended_query(
+            py,
+            &self.session,
+            sql,
+            parameters,
+            parameter_oids,
+            None,
+            false,
+        )?;
         let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        let sql_owned = sql.to_owned();
         let portal = py
             .detach(move || {
                 block_on_db(async move {
                     session
                         .open_portal_with_generation(
-                            op_gen,
-                            &sql_owned,
-                            &params,
-                            oids.as_deref(),
+                            prepared.op_gen,
+                            &prepared.sql,
+                            &prepared.params,
+                            prepared.oids.as_deref(),
                             batch_size,
                         )
                         .await
                 })
             })
             .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(PySyncPostgresPortal::from_portal(portal))
+        Ok(SyncPostgresPortal::from_portal(portal))
     }
 
     /// Execute `sql` directly into an inline or `VTBARROW` shared-memory `PostgresArrowResult` without materializing Python rows.
@@ -1663,45 +1774,27 @@ impl PySyncPostgresClient {
         #[pyo3(from_py_with = extract_threshold_rows)] threshold_rows: usize,
         #[pyo3(from_py_with = extract_max_result_bytes)] max_result_bytes: usize,
     ) -> PyResult<Py<PyAny>> {
-        let timeout_secs = extract_strict_opt_f64(timeout)?;
-        let timeout_dur = CommandBudget::validate_optional_seconds(timeout_secs)
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        if sql.as_bytes().contains(&0) {
-            return Err(postgres_error_to_py(
-                py,
-                PostgresError::Data(
-                    "SQL query string cannot contain embedded NUL byte".to_string(),
-                ),
-            ));
-        }
-        self.session
-            .ensure_ordinary_reservable()
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        let none_bound = py.None().into_bound(py);
-        let params_ref = parameters.unwrap_or(&none_bound);
-        let (params, oids) = extract_parameters(py, params_ref, parameter_oids)
-            .map_err(|e| postgres_error_to_py(py, e))?;
+        let prepared = prepare_extended_query(
+            py,
+            &self.session,
+            sql,
+            parameters,
+            parameter_oids,
+            timeout,
+            true,
+        )?;
         let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        let budget = match CommandBudget::start_from_duration(timeout_dur) {
-            Ok(b) => b,
-            Err(err) => {
-                session.unreserve_operation_generation(op_gen);
-                return Err(postgres_error_to_py(py, err));
-            }
-        };
-        let sql_owned = sql.to_owned();
         let output = py
             .detach(move || {
                 block_on_db(async move {
                     execute_select_to_arrow(
                         &session,
-                        op_gen,
-                        &sql_owned,
-                        &params,
-                        oids.as_deref(),
+                        prepared.op_gen,
+                        &prepared.sql,
+                        &prepared.params,
+                        prepared.oids.as_deref(),
                         None,
-                        budget,
+                        prepared.budget,
                         threshold_rows,
                         max_result_bytes,
                     )
@@ -1729,36 +1822,28 @@ impl PySyncPostgresClient {
         parameter_oids: Option<&Bound<'_, PyAny>>,
         #[pyo3(from_py_with = extract_arrow_batch_size)] batch_size: i32,
         columns: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<PySyncPostgresArrowStream> {
+    ) -> PyResult<SyncPostgresArrowStream> {
         let cols_owned = extract_opt_copy_columns(columns)?;
-        if sql.as_bytes().contains(&0) {
-            return Err(postgres_error_to_py(
-                py,
-                PostgresError::Data(
-                    "SQL query string cannot contain embedded NUL byte".to_string(),
-                ),
-            ));
-        }
-        self.session
-            .ensure_ordinary_reservable()
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        let none_bound = py.None().into_bound(py);
-        let params_ref = parameters.unwrap_or(&none_bound);
-        let (params, oids) = extract_parameters(py, params_ref, parameter_oids)
-            .map_err(|e| postgres_error_to_py(py, e))?;
+        let prepared = prepare_extended_query(
+            py,
+            &self.session,
+            sql,
+            parameters,
+            parameter_oids,
+            None,
+            true,
+        )?;
         let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        let sql_owned = sql.to_owned();
         let stream = py
             .detach(move || {
                 block_on_db(async move {
                     ArrowPortalStream::open_as_with_generation(
                         &session,
-                        op_gen,
+                        prepared.op_gen,
                         None,
-                        &sql_owned,
-                        &params,
-                        oids.as_deref(),
+                        &prepared.sql,
+                        &prepared.params,
+                        prepared.oids.as_deref(),
                         batch_size,
                         cols_owned,
                     )
@@ -1766,11 +1851,11 @@ impl PySyncPostgresClient {
                 })
             })
             .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(PySyncPostgresArrowStream::from_stream(stream))
+        Ok(SyncPostgresArrowStream::from_stream(stream))
     }
 
     /// Open an exclusive binary `COPY ... TO STDOUT (FORMAT binary)` streaming iterator.
-    pub fn copy_to(&self, py: Python<'_>, sql: &str) -> PyResult<PySyncPostgresCopyOut> {
+    pub fn copy_to(&self, py: Python<'_>, sql: &str) -> PyResult<SyncPostgresCopyOut> {
         let session = Arc::clone(&self.session);
         let op_gen = session.reserve_operation_generation();
         let sql_owned = sql.to_owned();
@@ -1783,11 +1868,11 @@ impl PySyncPostgresClient {
                 })
             })
             .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(PySyncPostgresCopyOut::from_stream(stream))
+        Ok(SyncPostgresCopyOut::from_stream(stream))
     }
 
     /// Open an exclusive binary `COPY ... FROM STDIN (FORMAT binary)` write stream.
-    pub fn copy_from(&self, py: Python<'_>, sql: &str) -> PyResult<PySyncPostgresCopyIn> {
+    pub fn copy_from(&self, py: Python<'_>, sql: &str) -> PyResult<SyncPostgresCopyIn> {
         let session = Arc::clone(&self.session);
         let op_gen = session.reserve_operation_generation();
         let sql_owned = sql.to_owned();
@@ -1800,7 +1885,7 @@ impl PySyncPostgresClient {
                 })
             })
             .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(PySyncPostgresCopyIn::from_stream(stream))
+        Ok(SyncPostgresCopyIn::from_stream(stream))
     }
 
     /// Validate schema against `pg_catalog`, open a binary `COPY ... FROM STDIN` stream, and flush `first_batch_ipc` (IPC buffer or Arrow C Data Interface array/stream).
@@ -1812,7 +1897,7 @@ impl PySyncPostgresClient {
         first_batch_ipc: &Bound<'_, PyAny>,
         columns: Option<&Bound<'_, PyAny>>,
         schema_name: Option<&str>,
-    ) -> PyResult<PySyncPostgresCopyIn> {
+    ) -> PyResult<SyncPostgresCopyIn> {
         let cols_owned = extract_opt_copy_columns(columns)?;
         let payload = extract_arrow_payload(py, first_batch_ipc, "first_batch_ipc")?;
         let session = Arc::clone(&self.session);
@@ -1851,7 +1936,7 @@ impl PySyncPostgresClient {
                 })
             })
             .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(PySyncPostgresCopyIn::from_stream(stream))
+        Ok(SyncPostgresCopyIn::from_stream(stream))
     }
 
     /// Stream an Arrow C Data Interface source (`__arrow_c_stream__`, `__arrow_c_array__`, `PyCapsule`) or IPC buffer directly into PostgreSQL binary `COPY` and return the inserted row count.
@@ -1872,18 +1957,7 @@ impl PySyncPostgresClient {
         let schema_owned = schema_name.map(str::to_owned);
         py.detach(move || {
             block_on_db(async move {
-                let input = match payload {
-                    ExtractedArrowPayload::Ffi(input) => input,
-                    ExtractedArrowPayload::Ipc(ipc_bytes) => {
-                        match decode_ipc_payload_to_ffi_input(&ipc_bytes) {
-                            Ok(inp) => inp,
-                            Err(err) => {
-                                session.unreserve_operation_generation(op_gen);
-                                return Err(err);
-                            }
-                        }
-                    }
-                };
+                let input = resolve_arrow_load_input(payload, &session, op_gen)?;
                 session
                     .load_from_arrow_stream_with_generation_as(
                         op_gen,
@@ -1915,15 +1989,7 @@ impl PySyncPostgresClient {
         #[pyo3(from_py_with = extract_scope_id)] scope_id: PipelineScopeToken,
         operations: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        let batch = match extract_pipeline_batch(py, operations) {
-            Ok(b) => b,
-            Err(err) => {
-                let _ = self
-                    .session
-                    .mark_pipeline_scope_failed(scope_id, err.clone());
-                return Err(pipeline_error_to_py(py, err));
-            }
-        };
+        let batch = extract_or_fail_pipeline_batch(py, &self.session, scope_id, operations)?;
         let session = Arc::clone(&self.session);
         let outcomes = py
             .detach(move || {
@@ -2068,7 +2134,7 @@ impl PySyncPostgresClient {
         channels: &Bound<'_, PyAny>,
         #[pyo3(from_py_with = extract_queue_capacity)] queue_capacity: usize,
         #[pyo3(from_py_with = extract_strict_bool)] reconnect: bool,
-    ) -> PyResult<crate::async_client::PySyncPostgresListener> {
+    ) -> PyResult<crate::async_client::SyncPostgresListener> {
         if self.session.is_client_closed() {
             return Err(postgres_error_to_py(
                 py,
@@ -2089,7 +2155,7 @@ impl PySyncPostgresClient {
                 })
             })
             .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(crate::async_client::PySyncPostgresListener::from_listener(
+        Ok(crate::async_client::SyncPostgresListener::from_listener(
             listener,
         ))
     }
@@ -2103,11 +2169,7 @@ impl PySyncPostgresClient {
     /// Return a newly allocated dictionary copy of the session's `ParameterStatus` values.
     #[getter]
     pub fn parameters<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let dict = PyDict::new(py);
-        for (k, v) in self.session.parameters() {
-            dict.set_item(k, v)?;
-        }
-        Ok(dict)
+        session_parameters_dict(py, &self.session)
     }
 
     fn __repr__(&self) -> String {

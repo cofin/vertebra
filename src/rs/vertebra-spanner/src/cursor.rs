@@ -1,6 +1,6 @@
 //! Shared PEP 249 cursor state, statement kind cache, and sync/async cursor classes for `vertebra-spanner`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use pyo3::prelude::*;
@@ -9,7 +9,8 @@ use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, block_on_db, ready_ok, spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_cursor::{
-    BufferedCursorState, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache, build_description_7tuple,
+    BufferedCursorState, BufferedExecutingGuard, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache,
+    build_description_7tuple, lock_state, rows_to_tuples,
 };
 #[cfg(test)]
 use vertebra_db::py_errors::cursor_programming_err;
@@ -172,13 +173,13 @@ pub(crate) fn store_query_result(
                 state.store(None, Vec::new(), rowcount, None);
             } else {
                 let desc = describe_fields(py, &result.schema)?;
-                let rows = rows_to_tuples(py, result)?;
+                let rows = rows_to_tuples(py, &result.rows, spanner_val_to_py)?;
                 state.store(Some(desc), rows, rowcount, None);
             }
         }
         StatementKind::Query => {
             let desc = describe_fields(py, &result.schema)?;
-            let rows = rows_to_tuples(py, result)?;
+            let rows = rows_to_tuples(py, &result.rows, spanner_val_to_py)?;
             let rowcount = i64::try_from(rows.len()).unwrap_or(i64::MAX);
             state.store(Some(desc), rows, rowcount, None);
         }
@@ -200,22 +201,6 @@ pub(crate) fn describe_fields(
         cols.push((field.name.as_str(), Some(type_code), None));
     }
     build_description_7tuple(py, cols)
-}
-
-/// Convert all rows in a [`SpannerQueryResult`] into Python tuples via [`spanner_val_to_py`].
-pub(crate) fn rows_to_tuples(
-    py: Python<'_>,
-    result: &SpannerQueryResult,
-) -> PyResult<Vec<Py<PyTuple>>> {
-    let mut out = Vec::with_capacity(result.rows.len());
-    for row in &result.rows {
-        let mut cells = Vec::with_capacity(row.len());
-        for cell in row {
-            cells.push(spanner_val_to_py(py, cell)?);
-        }
-        out.push(PyTuple::new(py, cells)?.unbind());
-    }
-    Ok(out)
 }
 
 const DDL_IN_RW_TX_MSG: &str =
@@ -383,10 +368,6 @@ fn encode_batch_dml_statements(
     Ok(statements)
 }
 
-fn lock_state(state: &Mutex<CursorState>) -> MutexGuard<'_, CursorState> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// Backing handle for a Spanner cursor: either an autocommit client or a read-write transaction.
 #[derive(Clone)]
 pub(crate) enum CursorSource {
@@ -521,24 +502,15 @@ async fn run_executemany_rpc(
     Ok(SpannerCursorOutcome::DmlCount(total))
 }
 
-/// Synchronous PEP 249 cursor backed by a Cloud Spanner client or read-write transaction.
-#[pyclass(
-    name = "SyncSpannerCursor",
-    module = "vertebra._spanner",
-    frozen,
-    immutable_type,
-    weakref
-)]
-pub struct PySyncSpannerCursor {
+struct SpannerCursorCore {
     source: CursorSource,
     options: CursorRpcOptions,
     param_encoder: Option<Py<PyAny>>,
-    state: Mutex<CursorState>,
-    execute_lock: Mutex<()>,
+    state: Arc<Mutex<CursorState>>,
 }
 
-impl PySyncSpannerCursor {
-    pub(crate) fn new(
+impl SpannerCursorCore {
+    fn new(
         source: CursorSource,
         options: CursorRpcOptions,
         param_encoder: Option<Py<PyAny>>,
@@ -547,8 +519,7 @@ impl PySyncSpannerCursor {
             source,
             options,
             param_encoder,
-            state: Mutex::new(CursorState::new()),
-            execute_lock: Mutex::new(()),
+            state: Arc::new(Mutex::new(CursorState::new())),
         }
     }
 
@@ -556,29 +527,167 @@ impl PySyncSpannerCursor {
         lock_state(&self.state)
     }
 
+    fn state_arc(&self) -> &Arc<Mutex<CursorState>> {
+        &self.state
+    }
+
+    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
+        self.state().description(py)
+    }
+
+    fn rowcount(&self) -> i64 {
+        self.state().rowcount()
+    }
+
+    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.state().lastrowid(py)
+    }
+
+    fn arraysize(&self) -> usize {
+        self.state().arraysize()
+    }
+
+    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
+        self.state().set_arraysize(py, value)
+    }
+
+    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
+        self.state().fetchone(py)
+    }
+
+    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
+        self.state().fetchmany(py, size)
+    }
+
+    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        self.state().fetchall(py)
+    }
+
+    fn close(&self) {
+        self.state().close();
+    }
+
+    fn prepare_execute(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(
+        CursorSource,
+        CursorRpcOptions,
+        StatementKind,
+        String,
+        Vec<SpannerQueryParameter>,
+    )> {
+        let kind = statement_kind(sql);
+        if matches!(self.source, CursorSource::ReadWriteTx(_)) && kind == StatementKind::Ddl {
+            self.state().clear_result();
+            return Err(cursor_not_supported_err(py, DDL_IN_RW_TX_MSG));
+        }
+        let encoded_params = match encode_one_param_set(py, params, self.param_encoder.as_ref()) {
+            Ok(p) => p,
+            Err(err) => {
+                self.state().clear_result();
+                return Err(err);
+            }
+        };
+        Ok((
+            self.source.clone(),
+            self.options.clone(),
+            kind,
+            sql.to_string(),
+            encoded_params,
+        ))
+    }
+
+    fn prepare_executemany(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        seq_of_params: &Bound<'_, PyAny>,
+    ) -> PyResult<(
+        CursorSource,
+        CursorRpcOptions,
+        Vec<SpannerBatchDmlStatement>,
+    )> {
+        let kind = statement_kind(sql);
+        if kind != StatementKind::Dml {
+            self.state().clear_result();
+            return Err(cursor_not_supported_err(
+                py,
+                "executemany only supports DML statements on Spanner",
+            ));
+        }
+        let statements = match encode_batch_dml_statements(
+            py,
+            sql,
+            seq_of_params,
+            self.param_encoder.as_ref(),
+        ) {
+            Ok(stmts) => stmts,
+            Err(err) => {
+                self.state().clear_result();
+                return Err(err);
+            }
+        };
+        Ok((self.source.clone(), self.options.clone(), statements))
+    }
+
+    fn install_outcome(
+        py: Python<'_>,
+        state: &mut CursorState,
+        outcome: SpannerCursorOutcome,
+    ) -> PyResult<()> {
+        if state.closed {
+            state.clear_result();
+            Ok(())
+        } else if let Err(err) = outcome.install_into(py, state) {
+            state.clear_result();
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Synchronous PEP 249 cursor backed by a Cloud Spanner client or read-write transaction.
+#[pyclass(
+    name = "SyncSpannerCursor",
+    module = "vertebra._spanner",
+    frozen,
+    immutable_type,
+    weakref
+)]
+pub struct SyncSpannerCursor {
+    core: SpannerCursorCore,
+    execute_lock: Mutex<()>,
+}
+
+impl SyncSpannerCursor {
+    pub(crate) fn new(
+        source: CursorSource,
+        options: CursorRpcOptions,
+        param_encoder: Option<Py<PyAny>>,
+    ) -> Self {
+        Self {
+            core: SpannerCursorCore::new(source, options, param_encoder),
+            execute_lock: Mutex::new(()),
+        }
+    }
+
     fn run_and_install<Fut>(&self, py: Python<'_>, fut: Fut) -> PyResult<()>
     where
         Fut: std::future::Future<Output = Result<SpannerCursorOutcome, SpannerError>> + Send,
     {
         let execute_lock = &self.execute_lock;
-        let state_lock = &self.state;
+        let state_lock = self.core.state_arc();
         py.detach(move || {
             let _serial = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
             let outcome = block_on_db(fut);
             Python::attach(|py| {
                 let mut state = lock_state(state_lock);
                 match outcome {
-                    Ok(result) => {
-                        if state.closed {
-                            state.clear_result();
-                            Ok(())
-                        } else if let Err(err) = result.install_into(py, &mut state) {
-                            state.clear_result();
-                            Err(err)
-                        } else {
-                            Ok(())
-                        }
-                    }
+                    Ok(result) => SpannerCursorCore::install_outcome(py, &mut state, result),
                     Err(err) => {
                         state.clear_result();
                         Err(spanner_error_to_py(py, err))
@@ -590,30 +699,30 @@ impl PySyncSpannerCursor {
 }
 
 #[pymethods]
-impl PySyncSpannerCursor {
+impl SyncSpannerCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state().description.as_ref().map(|d| d.clone_ref(py))
+        self.core.description(py)
     }
 
     #[getter]
     fn rowcount(&self) -> i64 {
-        self.state().rowcount
+        self.core.rowcount()
     }
 
     #[getter]
     fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state().lastrowid.as_ref().map(|v| v.clone_ref(py))
+        self.core.lastrowid(py)
     }
 
     #[getter]
     fn arraysize(&self) -> usize {
-        self.state().arraysize
+        self.core.arraysize()
     }
 
     #[setter]
     fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state().set_arraysize(py, value)
+        self.core.set_arraysize(py, value)
     }
 
     #[pyo3(signature = (sql, params=None), text_signature = "($self, sql, params=())")]
@@ -624,22 +733,9 @@ impl PySyncSpannerCursor {
     ) -> PyResult<Bound<'py, Self>> {
         let py = slf.py();
         let this = slf.get();
-        this.state().ensure_open(py)?;
-        let kind = statement_kind(sql);
-        if matches!(this.source, CursorSource::ReadWriteTx(_)) && kind == StatementKind::Ddl {
-            this.state().clear_result();
-            return Err(cursor_not_supported_err(py, DDL_IN_RW_TX_MSG));
-        }
-        let encoded_params = match encode_one_param_set(py, params, this.param_encoder.as_ref()) {
-            Ok(p) => p,
-            Err(err) => {
-                this.state().clear_result();
-                return Err(err);
-            }
-        };
-        let source = this.source.clone();
-        let options = this.options.clone();
-        let sql_owned = sql.to_string();
+        this.core.state().ensure_open(py)?;
+        let (source, options, kind, sql_owned, encoded_params) =
+            this.core.prepare_execute(py, sql, params)?;
         this.run_and_install(
             py,
             run_execute_rpc(source, options, kind, sql_owned, encoded_params),
@@ -654,48 +750,28 @@ impl PySyncSpannerCursor {
     ) -> PyResult<Bound<'py, Self>> {
         let py = slf.py();
         let this = slf.get();
-        this.state().ensure_open(py)?;
-        let kind = statement_kind(sql);
-        if kind != StatementKind::Dml {
-            this.state().clear_result();
-            return Err(cursor_not_supported_err(
-                py,
-                "executemany only supports DML statements on Spanner",
-            ));
-        }
-        let statements = match encode_batch_dml_statements(
-            py,
-            sql,
-            seq_of_params,
-            this.param_encoder.as_ref(),
-        ) {
-            Ok(stmts) => stmts,
-            Err(err) => {
-                this.state().clear_result();
-                return Err(err);
-            }
-        };
-        let source = this.source.clone();
-        let options = this.options.clone();
+        this.core.state().ensure_open(py)?;
+        let (source, options, statements) =
+            this.core.prepare_executemany(py, sql, seq_of_params)?;
         this.run_and_install(py, run_executemany_rpc(source, options, statements))?;
         Ok(slf.clone())
     }
 
     fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.state().fetchone(py)
+        self.core.fetchone(py)
     }
 
     #[pyo3(signature = (size=None))]
     fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        self.state().fetchmany(py, size)
+        self.core.fetchmany(py, size)
     }
 
     fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        self.state().fetchall(py)
+        self.core.fetchall(py)
     }
 
     fn close(&self) {
-        self.state().close();
+        self.core.close();
     }
 
     fn __enter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
@@ -709,33 +785,8 @@ impl PySyncSpannerCursor {
         _exc_value: Option<&Bound<'_, PyAny>>,
         _traceback: Option<&Bound<'_, PyAny>>,
     ) -> bool {
-        self.state().close();
+        self.core.close();
         false
-    }
-}
-
-struct ExecutingGuard {
-    state: Arc<Mutex<CursorState>>,
-    executing: Arc<AtomicBool>,
-    settled: bool,
-}
-
-impl ExecutingGuard {
-    fn settle_with<R>(mut self, apply: impl FnOnce(&mut CursorState) -> R) -> R {
-        let out = apply(&mut lock_state(&self.state));
-        self.settled = true;
-        out
-    }
-}
-
-impl Drop for ExecutingGuard {
-    fn drop(&mut self) {
-        if !self.settled {
-            Python::attach(|_| {
-                lock_state(&self.state).clear_result();
-            });
-        }
-        self.executing.store(false, Ordering::Release);
     }
 }
 
@@ -747,52 +798,31 @@ impl Drop for ExecutingGuard {
     immutable_type,
     weakref
 )]
-pub struct PyAsyncSpannerCursor {
-    source: CursorSource,
-    options: CursorRpcOptions,
-    param_encoder: Option<Py<PyAny>>,
-    state: Arc<Mutex<CursorState>>,
+pub struct AsyncSpannerCursor {
+    core: SpannerCursorCore,
     executing: Arc<AtomicBool>,
 }
 
-impl PyAsyncSpannerCursor {
+impl AsyncSpannerCursor {
     pub(crate) fn new(
         source: CursorSource,
         options: CursorRpcOptions,
         param_encoder: Option<Py<PyAny>>,
     ) -> Self {
         Self {
-            source,
-            options,
-            param_encoder,
-            state: Arc::new(Mutex::new(CursorState::new())),
+            core: SpannerCursorCore::new(source, options, param_encoder),
             executing: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn state(&self) -> MutexGuard<'_, CursorState> {
-        lock_state(&self.state)
-    }
-
-    fn begin_statement(&self, py: Python<'_>) -> PyResult<ExecutingGuard> {
-        self.state().ensure_open(py)?;
-        if self
-            .executing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(cursor_interface_err(py, "cursor is already executing"));
-        }
-        Ok(ExecutingGuard {
-            state: Arc::clone(&self.state),
-            executing: Arc::clone(&self.executing),
-            settled: false,
-        })
+    fn begin_statement(&self, py: Python<'_>) -> PyResult<BufferedExecutingGuard<CursorState>> {
+        self.core.state().ensure_open(py)?;
+        BufferedExecutingGuard::try_acquire(py, self.core.state_arc(), &self.executing)
     }
 
     fn spawn_statement<Fut>(
         slf: &Bound<'_, Self>,
-        guard: ExecutingGuard,
+        guard: BufferedExecutingGuard<CursorState>,
         fut: Fut,
     ) -> PyResult<TaskAwaitable>
     where
@@ -809,23 +839,18 @@ impl PyAsyncSpannerCursor {
                     Err(err) => Err((err, guard)),
                 }
             },
-            move |py, (outcome, guard): (SpannerCursorOutcome, ExecutingGuard)| {
-                let install_res = guard.settle_with(|state| {
-                    if state.closed {
-                        state.clear_result();
-                        Ok(())
-                    } else if let Err(err) = outcome.install_into(py, state) {
-                        state.clear_result();
-                        Err(err)
-                    } else {
-                        Ok(())
-                    }
-                });
-                install_res?;
+            move |py,
+                  (outcome, guard): (
+                SpannerCursorOutcome,
+                BufferedExecutingGuard<CursorState>,
+            )| {
+                guard.settle_with(|state| {
+                    SpannerCursorCore::install_outcome(py, state, outcome)
+                })?;
                 Ok(cursor.into_any())
             },
-            |py, (err, guard): (SpannerError, ExecutingGuard)| {
-                guard.settle_with(CursorState::clear_result);
+            |py, (err, guard): (SpannerError, BufferedExecutingGuard<CursorState>)| {
+                guard.clear_and_settle();
                 spanner_error_to_py(py, err)
             },
             SPANNER_COMPLETION_DRAINER_ATTR,
@@ -834,30 +859,30 @@ impl PyAsyncSpannerCursor {
 }
 
 #[pymethods]
-impl PyAsyncSpannerCursor {
+impl AsyncSpannerCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state().description.as_ref().map(|d| d.clone_ref(py))
+        self.core.description(py)
     }
 
     #[getter]
     fn rowcount(&self) -> i64 {
-        self.state().rowcount
+        self.core.rowcount()
     }
 
     #[getter]
     fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state().lastrowid.as_ref().map(|v| v.clone_ref(py))
+        self.core.lastrowid(py)
     }
 
     #[getter]
     fn arraysize(&self) -> usize {
-        self.state().arraysize
+        self.core.arraysize()
     }
 
     #[setter]
     fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state().set_arraysize(py, value)
+        self.core.set_arraysize(py, value)
     }
 
     #[pyo3(signature = (sql, params=None), text_signature = "($self, sql, params=())")]
@@ -869,14 +894,8 @@ impl PyAsyncSpannerCursor {
         let py = slf.py();
         let this = slf.get();
         let guard = this.begin_statement(py)?;
-        let kind = statement_kind(sql);
-        if matches!(this.source, CursorSource::ReadWriteTx(_)) && kind == StatementKind::Ddl {
-            return Err(cursor_not_supported_err(py, DDL_IN_RW_TX_MSG));
-        }
-        let encoded_params = encode_one_param_set(py, params, this.param_encoder.as_ref())?;
-        let source = this.source.clone();
-        let options = this.options.clone();
-        let sql_owned = sql.to_string();
+        let (source, options, kind, sql_owned, encoded_params) =
+            this.core.prepare_execute(py, sql, params)?;
         Self::spawn_statement(
             slf,
             guard,
@@ -892,46 +911,37 @@ impl PyAsyncSpannerCursor {
         let py = slf.py();
         let this = slf.get();
         let guard = this.begin_statement(py)?;
-        let kind = statement_kind(sql);
-        if kind != StatementKind::Dml {
-            return Err(cursor_not_supported_err(
-                py,
-                "executemany only supports DML statements on Spanner",
-            ));
-        }
-        let statements =
-            encode_batch_dml_statements(py, sql, seq_of_params, this.param_encoder.as_ref())?;
-        let source = this.source.clone();
-        let options = this.options.clone();
+        let (source, options, statements) =
+            this.core.prepare_executemany(py, sql, seq_of_params)?;
         Self::spawn_statement(slf, guard, run_executemany_rpc(source, options, statements))
     }
 
     fn fetchone(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let row = self.state().fetchone(py)?;
+        let row = self.core.fetchone(py)?;
         ready_ok(py, row.map_or_else(|| py.None(), Py::into_any))
     }
 
     #[pyo3(signature = (size=None))]
     fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = self.state().fetchmany(py, size)?;
+        let rows = self.core.fetchmany(py, size)?;
         ready_ok(py, rows.into_any())
     }
 
     fn fetchall(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = self.state().fetchall(py)?;
+        let rows = self.core.fetchall(py)?;
         ready_ok(py, rows.into_any())
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        self.state().close();
+        self.core.close();
         ready_ok(py, py.None())
     }
 }
 
 /// Register Spanner cursor classes on `vertebra._spanner`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PySyncSpannerCursor>()?;
-    m.add_class::<PyAsyncSpannerCursor>()?;
+    m.add_class::<SyncSpannerCursor>()?;
+    m.add_class::<AsyncSpannerCursor>()?;
     Ok(())
 }
 
@@ -951,8 +961,8 @@ mod tests {
     use super::{
         CursorState, StatementKind, classify_statement_uncached, cursor_interface_err,
         cursor_not_supported_err, cursor_programming_err, describe_fields,
-        dml_has_returning_clause, encode_one_param_set, rows_to_tuples, statement_kind,
-        store_query_result,
+        dml_has_returning_clause, encode_one_param_set, rows_to_tuples, spanner_val_to_py,
+        statement_kind, store_query_result,
     };
 
     fn make_row(py: Python<'_>, v: i64) -> Py<PyTuple> {
@@ -1131,7 +1141,8 @@ mod tests {
                 row_count_exact: None,
                 row_count_lower_bound: None,
             };
-            let tuples = rows_to_tuples(py, &query_result).expect("rows_to_tuples");
+            let tuples =
+                rows_to_tuples(py, &query_result.rows, spanner_val_to_py).expect("rows_to_tuples");
             assert_eq!(tuples.len(), 1);
             assert_eq!(
                 tuples[0]

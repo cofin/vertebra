@@ -11,14 +11,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use _valkey::client::{PipelineDecoder, QueuedCommand, ValkeyEngine};
+use _valkey::client::{PipelineDecoder, QueuedCommand, RespEngine};
 use _valkey::codec::{
     RespValue, build_hash_expire_cmd, build_hash_field_query_cmd, decode_int_list, sha1_hex,
     try_decode_frame,
 };
-use _valkey::config::{GcpAuthSource, ValkeyConfigInner, ValkeyTarget};
-use _valkey::error::{ValkeyError, ValkeyErrorKind, classify_server_error};
-use _valkey::pubsub::ValkeyListenerCore;
+use _valkey::config::{GcpAuthSource, RespConfig, RespTarget};
+use _valkey::error::{RespError, RespErrorKind, classify_server_error};
+use _valkey::pubsub::RespListenerCore;
 use _valkey::streams::{build_xack, build_xadd, build_xautoclaim, build_xgroup_create, build_zadd};
 use _valkey::{TlsProfile, ensure_rustls_provider, parse_cluster_redirect, valkey_hash_slot};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -139,15 +139,13 @@ async fn read_next_cmd<S: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-fn make_base_config(host: &str, port: u16) -> ValkeyConfigInner {
-    ValkeyConfigInner::from_url_str(&format!("valkey://{host}:{port}/0"))
-        .expect("valid base config")
+fn make_base_config(host: &str, port: u16) -> RespConfig {
+    RespConfig::from_url_str(&format!("valkey://{host}:{port}/0")).expect("valid base config")
 }
 
 #[test]
 fn url_validation_and_scheme_enforcement() {
-    let c1 =
-        ValkeyConfigInner::from_url_str("valkey://alice:s3cr3t@cache.internal:6381/3").unwrap();
+    let c1 = RespConfig::from_url_str("valkey://alice:s3cr3t@cache.internal:6381/3").unwrap();
     assert!(!c1.tls);
     assert_eq!(c1.host, "cache.internal");
     assert_eq!(c1.port, 6381);
@@ -157,15 +155,15 @@ fn url_validation_and_scheme_enforcement() {
     assert!(!c1.url_redacted.contains("s3cr3t"));
     assert!(c1.url_redacted.contains("***"));
 
-    let c2 = ValkeyConfigInner::from_url_str("valkeys://secure.internal/1").unwrap();
+    let c2 = RespConfig::from_url_str("valkeys://secure.internal/1").unwrap();
     assert!(c2.tls);
     assert_eq!(c2.port, 6379);
     assert_eq!(c2.db, 1);
 
-    let c3 = ValkeyConfigInner::from_url_str("unix:///var/run/valkey.sock?db=4").unwrap();
+    let c3 = RespConfig::from_url_str("unix:///var/run/valkey.sock?db=4").unwrap();
     assert_eq!(
         c3.target,
-        ValkeyTarget::Unix {
+        RespTarget::Unix {
             path: PathBuf::from("/var/run/valkey.sock")
         }
     );
@@ -180,9 +178,9 @@ fn url_validation_and_scheme_enforcement() {
         "unix://",
         "not a url",
     ] {
-        let err = ValkeyConfigInner::from_url_str(bad_url)
+        let err = RespConfig::from_url_str(bad_url)
             .expect_err(&format!("expected failure for {bad_url}"));
-        assert_eq!(err.kind, ValkeyErrorKind::ImproperConfiguration);
+        assert_eq!(err.kind, RespErrorKind::ImproperConfiguration);
         assert!(!err.kind.is_transient());
     }
 }
@@ -191,13 +189,13 @@ fn url_validation_and_scheme_enforcement() {
 fn error_classification_maps_transient_and_programming_errors() {
     assert_eq!(
         classify_server_error("WRONGPASS invalid username-password pair"),
-        ValkeyErrorKind::Operational {
+        RespErrorKind::Operational {
             is_transient: false
         }
     );
     assert_eq!(
         classify_server_error("NOAUTH Authentication required."),
-        ValkeyErrorKind::Operational {
+        RespErrorKind::Operational {
             is_transient: false
         }
     );
@@ -209,7 +207,7 @@ fn error_classification_maps_transient_and_programming_errors() {
         "TRYAGAIN",
     ] {
         let kind = classify_server_error(&format!("{code} node unavailable"));
-        assert_eq!(kind, ValkeyErrorKind::Operational { is_transient: true });
+        assert_eq!(kind, RespErrorKind::Operational { is_transient: true });
         assert!(kind.is_transient());
     }
     for msg in [
@@ -222,14 +220,14 @@ fn error_classification_maps_transient_and_programming_errors() {
         "ERR wrong number of arguments for 'hexpire' command",
     ] {
         let kind = classify_server_error(msg);
-        assert_eq!(kind, ValkeyErrorKind::Programming);
+        assert_eq!(kind, RespErrorKind::Programming);
         assert!(!kind.is_transient());
     }
     assert_eq!(
         classify_server_error("ERR value is not an integer or out of range"),
-        ValkeyErrorKind::Data
+        RespErrorKind::Data
     );
-    assert!(ValkeyError::connection("eof").kind.is_transient());
+    assert!(RespError::connection("eof").kind.is_transient());
 }
 
 #[test]
@@ -351,7 +349,7 @@ fn valkey_9_hash_field_ttl_and_stream_command_builders() {
     );
     let bad =
         build_hash_expire_cmd("HEXPIRE", b"k", 10, Some("INVALID"), &[b"f".to_vec()]).unwrap_err();
-    assert_eq!(bad.kind, ValkeyErrorKind::Programming);
+    assert_eq!(bad.kind, RespErrorKind::Programming);
 
     let decoded = decode_int_list(RespValue::Array(vec![
         RespValue::Integer(1),
@@ -486,7 +484,7 @@ async fn live_resp3_handshake_tracking_lua_hash_ttl_and_pipelines() {
     let mut cfg = make_base_config("127.0.0.1", addr.port());
     cfg.client_tracking_enabled = true;
     cfg.client_tracking_prefixes = vec!["app:".to_string()];
-    let engine = ValkeyEngine::new(Arc::new(cfg));
+    let engine = RespEngine::new(Arc::new(cfg));
 
     assert!(engine.ping().await.unwrap());
     assert!(
@@ -655,7 +653,7 @@ async fn client_tracking_resp3_push_invalidate_evicts_l1_cache() {
     let mut cfg = make_base_config("127.0.0.1", addr.port());
     cfg.client_tracking_enabled = true;
     cfg.pool_max_size = 1;
-    let engine = ValkeyEngine::new(Arc::new(cfg));
+    let engine = RespEngine::new(Arc::new(cfg));
     assert_eq!(
         engine
             .get_bytes(b"app:x".to_vec())
@@ -710,9 +708,8 @@ async fn resp2_fallback_when_hello_rejected() {
     });
 
     let cfg =
-        ValkeyConfigInner::from_url_str(&format!("valkey://u1:pw1@127.0.0.1:{}/2", addr.port()))
-            .unwrap();
-    let engine = ValkeyEngine::new(Arc::new(cfg));
+        RespConfig::from_url_str(&format!("valkey://u1:pw1@127.0.0.1:{}/2", addr.port())).unwrap();
+    let engine = RespEngine::new(Arc::new(cfg));
     assert!(engine.ping().await.unwrap());
 
     let seen = cmds.lock().clone();
@@ -770,7 +767,7 @@ async fn rustls_tls_and_mtls_loopback_handshake() {
         }
     });
 
-    let cfg = ValkeyConfigInner::build(
+    let cfg = RespConfig::build(
         None,
         "127.0.0.1".to_string(),
         addr.port(),
@@ -809,7 +806,7 @@ async fn rustls_tls_and_mtls_loopback_handshake() {
     )
     .unwrap();
 
-    let engine = ValkeyEngine::new(Arc::new(cfg));
+    let engine = RespEngine::new(Arc::new(cfg));
     assert!(engine.ping().await.unwrap());
     assert_eq!(
         engine.get_bytes(b"k".to_vec()).await.unwrap().as_deref(),
@@ -819,8 +816,8 @@ async fn rustls_tls_and_mtls_loopback_handshake() {
     srv.abort();
 }
 
-fn tls_loopback_config(port: u16, profile: TlsProfile) -> ValkeyConfigInner {
-    ValkeyConfigInner::build(
+fn tls_loopback_config(port: u16, profile: TlsProfile) -> RespConfig {
+    RespConfig::build(
         None,
         "127.0.0.1".to_string(),
         port,
@@ -914,7 +911,7 @@ async fn spawn_tls_ping_server(
 #[tokio::test]
 async fn strict_tls_profile_negotiates_tls13_hybrid_and_rejects_tls12_only_server() {
     let (addr, srv) = spawn_tls_ping_server(rustls::DEFAULT_VERSIONS).await;
-    let engine = ValkeyEngine::new(Arc::new(tls_loopback_config(
+    let engine = RespEngine::new(Arc::new(tls_loopback_config(
         addr.port(),
         TlsProfile::Strict,
     )));
@@ -929,17 +926,17 @@ async fn strict_tls_profile_negotiates_tls13_hybrid_and_rejects_tls12_only_serve
     );
 
     let (addr, srv) = spawn_tls_ping_server(&[&rustls::version::TLS12]).await;
-    let engine = ValkeyEngine::new(Arc::new(tls_loopback_config(
+    let engine = RespEngine::new(Arc::new(tls_loopback_config(
         addr.port(),
         TlsProfile::Strict,
     )));
     let err = engine.ping().await.unwrap_err();
-    assert_eq!(err.kind, ValkeyErrorKind::ConnectionFailure, "{err}");
+    assert_eq!(err.kind, RespErrorKind::ConnectionFailure, "{err}");
     engine.close().await;
     assert_eq!(srv.await.unwrap(), None);
 
     let (addr, srv) = spawn_tls_ping_server(&[&rustls::version::TLS12]).await;
-    let engine = ValkeyEngine::new(Arc::new(tls_loopback_config(
+    let engine = RespEngine::new(Arc::new(tls_loopback_config(
         addr.port(),
         TlsProfile::Compatible,
     )));
@@ -1022,7 +1019,7 @@ async fn gcp_memorystore_iam_token_refresh_and_wrongpass_invalidation() {
     ));
     let handle = SharedGcpTokenCacheHandle::from_arc(token_cache);
 
-    let cfg = ValkeyConfigInner::build(
+    let cfg = RespConfig::build(
         None,
         "127.0.0.1".to_string(),
         valkey_addr.port(),
@@ -1061,7 +1058,7 @@ async fn gcp_memorystore_iam_token_refresh_and_wrongpass_invalidation() {
     )
     .unwrap();
 
-    let engine = ValkeyEngine::new(Arc::new(cfg));
+    let engine = RespEngine::new(Arc::new(cfg));
     assert!(engine.ping().await.unwrap());
     assert_eq!(oauth_calls.load(Ordering::SeqCst), 2);
     assert_eq!(auth_attempts.load(Ordering::SeqCst), 2);
@@ -1140,7 +1137,7 @@ async fn pubsub_listener_subscribe_psubscribe_ssubscribe_and_close() {
         }
     });
 
-    let core = ValkeyListenerCore::new(Arc::new(make_base_config("127.0.0.1", addr.port())));
+    let core = RespListenerCore::new(Arc::new(make_base_config("127.0.0.1", addr.port())));
     core.subscribe(&["events".to_string()]).await.unwrap();
     let m1 = core.next_message(Some(1000)).await.unwrap().unwrap();
     assert_eq!(m1.msg_type, "message");
@@ -1199,8 +1196,8 @@ async fn unix_domain_socket_roundtrip() {
         }
     });
 
-    let cfg = ValkeyConfigInner::from_url_str(&format!("unix://{}", sock_path.display())).unwrap();
-    let engine = ValkeyEngine::new(Arc::new(cfg));
+    let cfg = RespConfig::from_url_str(&format!("unix://{}", sock_path.display())).unwrap();
+    let engine = RespEngine::new(Arc::new(cfg));
     assert!(engine.ping().await.unwrap());
     assert_eq!(
         engine.get_bytes(b"k".to_vec()).await.unwrap().as_deref(),
@@ -1262,7 +1259,7 @@ async fn pubsub_drop_abort_eof_closed_and_pending_delivery_guard_restore() {
         let _ = eof_done_rx.await;
         drop(sock1);
 
-        // Connection 2: verify dropping ValkeyListenerCore aborts reader and closes client socket.
+        // Connection 2: verify dropping RespListenerCore aborts reader and closes client socket.
         let (mut sock2, _) = listener.accept().await.unwrap();
         let _ = sock2.set_nodelay(true);
         let mut buf2 = BytesMut::new();
@@ -1300,7 +1297,7 @@ async fn pubsub_drop_abort_eof_closed_and_pending_delivery_guard_restore() {
     });
 
     // Part 1: PendingDeliveryGuard drop restores message in FIFO order; EOF marks closed before waking.
-    let core1 = ValkeyListenerCore::new(Arc::new(make_base_config("127.0.0.1", addr.port())));
+    let core1 = RespListenerCore::new(Arc::new(make_base_config("127.0.0.1", addr.port())));
     core1.subscribe(&["ch".to_string()]).await.unwrap();
     {
         let unconsumed_guard = core1
@@ -1324,8 +1321,8 @@ async fn pubsub_drop_abort_eof_closed_and_pending_delivery_guard_restore() {
         "EOF must set closed=true before notifying waiters"
     );
 
-    // Part 2: Dropping ValkeyListenerCore without close() aborts reader task and closes TCP socket.
-    let core2 = ValkeyListenerCore::new(Arc::new(make_base_config("127.0.0.1", addr.port())));
+    // Part 2: Dropping RespListenerCore without close() aborts reader task and closes TCP socket.
+    let core2 = RespListenerCore::new(Arc::new(make_base_config("127.0.0.1", addr.port())));
     core2.subscribe(&["ch2".to_string()]).await.unwrap();
     drop(core2);
 
@@ -1365,7 +1362,7 @@ async fn xreadgroup_block_extends_deadline_and_zero_is_untimed() {
 
     let mut cfg = make_base_config("127.0.0.1", addr.port());
     cfg.command_timeout = Duration::from_millis(60);
-    let engine = ValkeyEngine::new(Arc::new(cfg));
+    let engine = RespEngine::new(Arc::new(cfg));
 
     // BLOCK 250 -> effective read timeout = 60ms + 250ms = 310ms > 120ms sleep.
     let cmd_bounded = _valkey::streams::build_xreadgroup(

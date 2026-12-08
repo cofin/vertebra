@@ -6,11 +6,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use _valkey::client::{PipelineDecoder, QueuedCommand, ValkeyEngine};
+use _valkey::client::{PipelineDecoder, QueuedCommand, RespEngine};
 use _valkey::cluster::validate_cluster_keys_same_slot;
 use _valkey::codec::{RespValue, try_decode_frame};
-use _valkey::config::ValkeyConfigInner;
-use _valkey::error::ValkeyErrorKind;
+use _valkey::config::RespConfig;
+use _valkey::error::RespErrorKind;
 use _valkey::{TlsProfile, crc16_xmodem, valkey_hash_slot};
 use bytes::{BufMut, BytesMut};
 use parking_lot::Mutex;
@@ -132,7 +132,7 @@ fn crc16_xmodem_and_hash_tags_match_cluster_spec() {
 
     assert!(validate_cluster_keys_same_slot(&[b"{same}:k1", b"{same}:k2"]).is_ok());
     let err = validate_cluster_keys_same_slot(&[b"alpha_1", b"beta_2"]).unwrap_err();
-    assert_eq!(err.kind, ValkeyErrorKind::Programming);
+    assert_eq!(err.kind, RespErrorKind::Programming);
     assert!(err.message.contains("CROSSSLOT"));
 }
 
@@ -310,7 +310,7 @@ async fn cluster_shards_replica_reads_moved_ask_and_loop_protection() {
         }
     });
 
-    let cfg = ValkeyConfigInner::build(
+    let cfg = RespConfig::build(
         None,
         "127.0.0.1".to_string(),
         p1_port,
@@ -348,7 +348,7 @@ async fn cluster_shards_replica_reads_moved_ask_and_loop_protection() {
         true,
     )
     .unwrap();
-    let engine = ValkeyEngine::new(Arc::new(cfg));
+    let engine = RespEngine::new(Arc::new(cfg));
 
     // Write to Shard 1 primary & Shard 2 primary, then read from Replica 1 via READONLY.
     assert!(
@@ -410,7 +410,7 @@ async fn cluster_shards_replica_reads_moved_ask_and_loop_protection() {
         .multi_key_int_cmd("DEL", vec![key_s1.clone(), key_s2.clone()], true)
         .await
         .unwrap_err();
-    assert_eq!(cross_err.kind, ValkeyErrorKind::Programming);
+    assert_eq!(cross_err.kind, RespErrorKind::Programming);
     assert!(cross_err.message.contains("CROSSSLOT"));
 
     // Multi-shard cluster pipeline routes across Primary 1 & Primary 2 in one call.
@@ -443,7 +443,7 @@ async fn cluster_shards_replica_reads_moved_ask_and_loop_protection() {
         .unwrap_err();
     assert_eq!(
         loop_err.kind,
-        ValkeyErrorKind::Operational { is_transient: true }
+        RespErrorKind::Operational { is_transient: true }
     );
     assert!(loop_err.message.contains("redirection limit"));
 
@@ -492,7 +492,7 @@ async fn cluster_slots_fallback_when_cluster_shards_unsupported() {
         }
     });
 
-    let cfg = ValkeyConfigInner::build(
+    let cfg = RespConfig::build(
         None,
         "127.0.0.1".to_string(),
         port,
@@ -530,7 +530,7 @@ async fn cluster_slots_fallback_when_cluster_shards_unsupported() {
         true,
     )
     .unwrap();
-    let engine = ValkeyEngine::new(Arc::new(cfg));
+    let engine = RespEngine::new(Arc::new(cfg));
     let topo = engine.refresh_cluster_topology().await.unwrap();
     assert_eq!(topo.shard_count(), 1);
     assert!(
@@ -648,7 +648,7 @@ async fn sentinel_discovery_and_failover_promotion_on_readonly() {
         }
     });
 
-    let cfg = ValkeyConfigInner::build(
+    let cfg = RespConfig::build(
         None,
         "127.0.0.1".to_string(),
         old_port,
@@ -686,7 +686,7 @@ async fn sentinel_discovery_and_failover_promotion_on_readonly() {
         true,
     )
     .unwrap();
-    let engine = ValkeyEngine::new(Arc::new(cfg));
+    let engine = RespEngine::new(Arc::new(cfg));
 
     // Initial write goes to old primary.
     assert!(

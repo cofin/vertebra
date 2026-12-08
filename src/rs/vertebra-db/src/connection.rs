@@ -33,7 +33,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Install `rustls`' `ring` `CryptoProvider` as the process default if none is installed yet.
+/// Install `rustls`' `aws-lc-rs` `CryptoProvider` as the process default if none is installed yet.
 pub use crate::install_rustls_provider;
 /// Protocol version and key exchange group selection applied to every TLS handshake.
 pub use vertebra_core::TlsProfile;
@@ -492,6 +492,34 @@ impl TransportStream {
             .map_err(|_| TransportError::Timeout(timeout))?
     }
 
+    async fn connect_cloud_mtls(
+        options: &ConnectOptions,
+        addr: SocketAddr,
+        server_ca_pem: &[u8],
+        client_cert_pem: &[u8],
+        client_key_pem: &[u8],
+        peer_identity: &CloudPeerIdentity,
+    ) -> Result<Self, TransportError> {
+        let tcp = TcpStream::connect(addr).await?;
+        if options.tcp_nodelay {
+            tcp.set_nodelay(true)?;
+        }
+        let client_cfg = build_cloud_mtls_config(
+            options.tls_profile,
+            server_ca_pem,
+            client_cert_pem,
+            client_key_pem,
+            peer_identity.clone(),
+        )?;
+        let server_name = cloud_sni_server_name(peer_identity, addr);
+        let connector = TlsConnector::from(Arc::new(client_cfg));
+        let tls_stream = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| TransportError::Tls(e.to_string()))?;
+        Ok(Self::TlsTcp(Box::new(tls_stream)))
+    }
+
     async fn connect_alloydb_tls_inner(options: &ConnectOptions) -> Result<Self, TransportError> {
         let EndpointTarget::AlloyDb {
             addr,
@@ -506,24 +534,15 @@ impl TransportStream {
                 "connect_alloydb_tls requires EndpointTarget::AlloyDb".to_string(),
             ));
         };
-        let tcp = TcpStream::connect(*addr).await?;
-        if options.tcp_nodelay {
-            tcp.set_nodelay(true)?;
-        }
-        let client_cfg = build_cloud_mtls_config(
-            options.tls_profile,
+        Self::connect_cloud_mtls(
+            options,
+            *addr,
             server_ca_pem,
             client_cert_pem,
             client_key_pem,
-            peer_identity.clone(),
-        )?;
-        let server_name = cloud_sni_server_name(peer_identity, *addr);
-        let connector = TlsConnector::from(Arc::new(client_cfg));
-        let tls_stream = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| TransportError::Tls(e.to_string()))?;
-        Ok(Self::TlsTcp(Box::new(tls_stream)))
+            peer_identity,
+        )
+        .await
     }
 
     /// Upgrade an existing plain [`TcpStream`] to TLS using `options` (for protocol `SSLRequest` / `STARTTLS`).
@@ -597,24 +616,15 @@ impl TransportStream {
                 client_key_pem,
                 peer_identity,
             } => {
-                let tcp = TcpStream::connect(*addr).await?;
-                if options.tcp_nodelay {
-                    tcp.set_nodelay(true)?;
-                }
-                let client_cfg = build_cloud_mtls_config(
-                    options.tls_profile,
+                Self::connect_cloud_mtls(
+                    options,
+                    *addr,
                     server_ca_pem,
                     client_cert_pem,
                     client_key_pem,
-                    peer_identity.clone(),
-                )?;
-                let server_name = cloud_sni_server_name(peer_identity, *addr);
-                let connector = TlsConnector::from(Arc::new(client_cfg));
-                let tls_stream = connector
-                    .connect(server_name, tcp)
-                    .await
-                    .map_err(|e| TransportError::Tls(e.to_string()))?;
-                Ok(Self::TlsTcp(Box::new(tls_stream)))
+                    peer_identity,
+                )
+                .await
             }
             EndpointTarget::AlloyDb { .. } => {
                 let mut stream = Self::connect_alloydb_tls_inner(options).await?;
@@ -832,6 +842,18 @@ fn parse_client_identity(
     Ok((certs, key))
 }
 
+fn apply_client_identity(
+    want_auth: rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>,
+    client_identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+) -> Result<ClientConfig, TransportError> {
+    match client_identity {
+        Some((certs, key)) => want_auth
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| TransportError::InvalidConfig(format!("invalid mTLS key: {e}"))),
+        None => Ok(want_auth.with_no_client_auth()),
+    }
+}
+
 fn build_standard_tls_config(
     profile: TlsProfile,
     mode: TlsMode,
@@ -858,32 +880,20 @@ fn build_standard_tls_config(
     match mode {
         TlsMode::VerifyFull => {
             let roots = load_root_store(ca_pem)?;
-            let want_auth = builder.with_root_certificates(roots);
-            match client_identity {
-                Some((certs, key)) => want_auth
-                    .with_client_auth_cert(certs, key)
-                    .map_err(|e| TransportError::InvalidConfig(format!("invalid mTLS key: {e}"))),
-                None => Ok(want_auth.with_no_client_auth()),
-            }
+            apply_client_identity(builder.with_root_certificates(roots), client_identity)
         }
         TlsMode::VerifyCa => {
             let roots = Arc::new(load_root_store(ca_pem)?);
             let inner = WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider))
                 .build()
                 .map_err(|e| TransportError::Tls(e.to_string()))?;
-            let verifier = Arc::new(CaAndOptionalCnVerifier {
-                inner,
-                expected_cn: None,
-            });
-            let want_auth = builder
-                .dangerous()
-                .with_custom_certificate_verifier(verifier);
-            match client_identity {
-                Some((certs, key)) => want_auth
-                    .with_client_auth_cert(certs, key)
-                    .map_err(|e| TransportError::InvalidConfig(format!("invalid mTLS key: {e}"))),
-                None => Ok(want_auth.with_no_client_auth()),
-            }
+            let verifier = Arc::new(CaOnlyVerifier { inner });
+            apply_client_identity(
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(verifier),
+                client_identity,
+            )
         }
         TlsMode::Require | TlsMode::Prefer => {
             if ca_pem.is_some() {
@@ -896,15 +906,12 @@ fn build_standard_tls_config(
                 );
             }
             let verifier = Arc::new(EncryptOnlyServerVerifier { provider });
-            let want_auth = builder
-                .dangerous()
-                .with_custom_certificate_verifier(verifier);
-            match client_identity {
-                Some((certs, key)) => want_auth
-                    .with_client_auth_cert(certs, key)
-                    .map_err(|e| TransportError::InvalidConfig(format!("invalid mTLS key: {e}"))),
-                None => Ok(want_auth.with_no_client_auth()),
-            }
+            apply_client_identity(
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(verifier),
+                client_identity,
+            )
         }
         TlsMode::Disable => Err(TransportError::InvalidConfig(
             "TLS configuration requested with TlsMode::Disable".to_string(),
@@ -940,12 +947,11 @@ fn build_cloud_mtls_config(
 }
 
 #[derive(Debug)]
-struct CaAndOptionalCnVerifier {
+struct CaOnlyVerifier {
     inner: Arc<WebPkiServerVerifier>,
-    expected_cn: Option<String>,
 }
 
-impl ServerCertVerifier for CaAndOptionalCnVerifier {
+impl ServerCertVerifier for CaOnlyVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -961,22 +967,12 @@ impl ServerCertVerifier for CaAndOptionalCnVerifier {
             ocsp_response,
             now,
         ) {
-            Ok(_) => {}
-            Err(rustls::Error::InvalidCertificate(
+            Ok(_)
+            | Err(rustls::Error::InvalidCertificate(
                 CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
-            )) => {}
-            Err(other) => return Err(other),
+            )) => Ok(ServerCertVerified::assertion()),
+            Err(other) => Err(other),
         }
-
-        if let Some(ref expected) = self.expected_cn {
-            let actual = extract_der_common_name(end_entity.as_ref());
-            if actual.as_deref() != Some(expected.as_str()) {
-                return Err(rustls::Error::InvalidCertificate(
-                    CertificateError::ApplicationVerificationFailure,
-                ));
-            }
-        }
-        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(

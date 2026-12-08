@@ -12,7 +12,7 @@ use vertebra_postgres::codecs::{
 };
 use vertebra_postgres::errors::PostgresError;
 use vertebra_postgres::python_values::{
-    extract_parameters, pg_value_to_python, query_result_to_python,
+    extract_parameters, extract_pg_value, pg_value_to_python, query_result_to_python,
 };
 use vertebra_postgres::result::{
     Column, Format, PG_TS_POS_INF, PgNumeric, PgValue, QueryResult, TemporalKind,
@@ -315,6 +315,137 @@ fn extract_parameters_and_order_parameters_container_fast_path_matrix() {
         assert_eq!(
             text_err.value(py).to_string(),
             "Query parameters must be a Sequence, Mapping, or None, not str or bytes"
+        );
+    });
+}
+
+#[test]
+fn broken_temporal_subclasses_return_data_error_without_panicking() {
+    Python::initialize();
+    Python::attach(|py| {
+        let types_mod = ensure_repo_python_paths(py);
+        let ns = PyDict::new(py);
+        ns.set_item("PgInterval", types_mod.getattr("PgInterval").unwrap())
+            .unwrap();
+        let code = CString::new(
+            r#"
+import datetime
+
+plain_date = datetime.date(2000, 1, 2)
+plain_time = datetime.time(1, 2, 3, 4)
+aware_time = datetime.time(1, 2, 3, 4, tzinfo=datetime.timezone.utc)
+plain_dt = datetime.datetime(2000, 1, 2, 1, 2, 3, 4)
+aware_dt = datetime.datetime(2000, 1, 2, 1, 2, 3, 4, tzinfo=datetime.timezone.utc)
+plain_interval = PgInterval(months=1, days=2, microseconds=3)
+
+class OverrideDate(datetime.date):
+    @property
+    def year(self):
+        return 2001
+
+class BrokenDate(datetime.date):
+    @property
+    def year(self):
+        raise RuntimeError("broken date year")
+
+class BadTypeDate(datetime.date):
+    @property
+    def year(self):
+        return "not-an-int"
+
+class BrokenTime(datetime.time):
+    @property
+    def hour(self):
+        raise RuntimeError("broken time hour")
+
+class BrokenDateTime(datetime.datetime):
+    @property
+    def year(self):
+        raise RuntimeError("broken datetime year")
+
+override_date = OverrideDate(2000, 1, 1)
+broken_date = BrokenDate(2026, 4, 15)
+bad_type_date = BadTypeDate(2026, 4, 15)
+broken_time = BrokenTime(12, 30, 0)
+broken_dt = BrokenDateTime(2026, 4, 15, 12, 30, 0)
+"#,
+        )
+        .unwrap();
+        py.run(&code, Some(&ns), Some(&ns)).unwrap();
+
+        let plain_date = ns.get_item("plain_date").unwrap().unwrap();
+        assert_eq!(
+            extract_pg_value(py, &plain_date, None).unwrap(),
+            PgValue::Date(1)
+        );
+
+        let plain_time = ns.get_item("plain_time").unwrap().unwrap();
+        assert_eq!(
+            extract_pg_value(py, &plain_time, None).unwrap(),
+            PgValue::Time((3600 + 120 + 3) * 1_000_000 + 4)
+        );
+
+        let aware_time = ns.get_item("aware_time").unwrap().unwrap();
+        let err = extract_pg_value(py, &aware_time, None).unwrap_err();
+        assert!(
+            matches!(&err, PostgresError::Data(msg) if msg.contains("TIMETZ")),
+            "expected Data error for timezone-aware time, got {err:?}"
+        );
+
+        let plain_dt = ns.get_item("plain_dt").unwrap().unwrap();
+        assert_eq!(
+            extract_pg_value(py, &plain_dt, None).unwrap(),
+            PgValue::Timestamp(86_400_000_000 + (3600 + 120 + 3) * 1_000_000 + 4)
+        );
+
+        let aware_dt = ns.get_item("aware_dt").unwrap().unwrap();
+        assert_eq!(
+            extract_pg_value(py, &aware_dt, None).unwrap(),
+            PgValue::TimestampTz(86_400_000_000 + (3600 + 120 + 3) * 1_000_000 + 4)
+        );
+
+        let plain_interval = ns.get_item("plain_interval").unwrap().unwrap();
+        assert_eq!(
+            extract_pg_value(py, &plain_interval, None).unwrap(),
+            PgValue::Interval {
+                months: 1,
+                days: 2,
+                microseconds: 3,
+            }
+        );
+
+        let override_date = ns.get_item("override_date").unwrap().unwrap();
+        assert_eq!(
+            extract_pg_value(py, &override_date, None).unwrap(),
+            PgValue::Date(366)
+        );
+
+        let broken_date = ns.get_item("broken_date").unwrap().unwrap();
+        let err = extract_pg_value(py, &broken_date, None).unwrap_err();
+        assert!(
+            matches!(&err, PostgresError::Data(msg) if msg.contains("broken date year")),
+            "expected Data error for broken date subclass, got {err:?}"
+        );
+
+        let bad_type_date = ns.get_item("bad_type_date").unwrap().unwrap();
+        let err = extract_pg_value(py, &bad_type_date, None).unwrap_err();
+        assert!(
+            matches!(err, PostgresError::Data(_)),
+            "expected Data error for bad-type date subclass, got {err:?}"
+        );
+
+        let broken_time = ns.get_item("broken_time").unwrap().unwrap();
+        let err = extract_pg_value(py, &broken_time, None).unwrap_err();
+        assert!(
+            matches!(&err, PostgresError::Data(msg) if msg.contains("broken time hour")),
+            "expected Data error for broken time subclass, got {err:?}"
+        );
+
+        let broken_dt = ns.get_item("broken_dt").unwrap().unwrap();
+        let err = extract_pg_value(py, &broken_dt, None).unwrap_err();
+        assert!(
+            matches!(&err, PostgresError::Data(msg) if msg.contains("broken datetime year")),
+            "expected Data error for broken datetime subclass, got {err:?}"
         );
     });
 }

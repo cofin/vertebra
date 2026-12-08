@@ -6,7 +6,7 @@ title: "Replace Python attribute unwraps in python_values.rs"
 description: "Map getattr and extract failures on date and time objects in extract_pg_value to PostgresError::Data, fast-path exact PyDate/PyTime/PyDateTime via PyO3 C-API getters, and intern subclass attribute names."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -26,8 +26,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: 990c89a2
+last_verified_commit: 19dc7258
+verification_evidence: "PyDateAccess/PyTimeAccess fast path + 0 unwraps + python_value_contract"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

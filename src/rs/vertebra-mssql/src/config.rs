@@ -116,17 +116,6 @@ impl MssqlIsolationLevel {
             Self::Snapshot => IsolationLevel::Snapshot,
         }
     }
-
-    /// Canonical T-SQL `SET TRANSACTION ISOLATION LEVEL <level>` clause.
-    pub const fn as_tsql(self) -> &'static str {
-        match self {
-            Self::ReadUncommitted => "READ UNCOMMITTED",
-            Self::ReadCommitted => "READ COMMITTED",
-            Self::RepeatableRead => "REPEATABLE READ",
-            Self::Serializable => "SERIALIZABLE",
-            Self::Snapshot => "SNAPSHOT",
-        }
-    }
 }
 
 /// Optional Cloud SQL for SQL Server (`:3307`) mTLS dialer configuration.

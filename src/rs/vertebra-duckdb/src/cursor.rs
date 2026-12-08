@@ -17,12 +17,12 @@ use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, ready_ok, spawn_rust_db_task_with_attr,
 };
+use vertebra_db::py_cursor::lock_state;
 
-use super::{
-    CancelOnDropGuard, DUCKDB_COMPLETION_DRAINER_ATTR, DuckDBInner, StatementOutcome,
-    duck_value_to_py, extract_bound_params, extract_parameter_sets,
-};
+use crate::DUCKDB_COMPLETION_DRAINER_ATTR;
 use crate::errors::DuckDBClientError;
+use crate::inner::{CancelOnDropGuard, DuckDBInner, StatementOutcome};
+use crate::values::{duck_value_to_py, extract_bound_params, extract_parameter_sets};
 
 /// Reason a cursor rejects a call because of its own state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +133,7 @@ pub(crate) fn cursor_state_err(py: Python<'_>, err: CursorStateError) -> PyErr {
 
 pub(crate) fn row_to_py_tuple(py: Python<'_>, row: Vec<DuckValue>) -> PyResult<Bound<'_, PyTuple>> {
     let values = row
-        .into_iter()
+        .iter()
         .map(|value| duck_value_to_py(py, value))
         .collect::<PyResult<Vec<_>>>()?;
     PyTuple::new(py, values)
@@ -187,9 +187,9 @@ pub(crate) fn outcome_to_dicts<'py>(
         .map(|name| PyString::intern(py, name.as_str()))
         .collect();
     let mut dicts = Vec::with_capacity(outcome.rows.len());
-    for row in outcome.rows {
+    for row in &outcome.rows {
         let dict = PyDict::new(py);
-        for (key, value) in keys.iter().zip(row) {
+        for (key, value) in keys.iter().zip(row.iter()) {
             dict.set_item(key, duck_value_to_py(py, value)?)?;
         }
         dicts.push(dict);
@@ -208,7 +208,7 @@ pub(crate) fn outcome_to_value(py: Python<'_>, outcome: StatementOutcome) -> PyR
             DuckDBClientError::NotFound("Query returned no rows".to_string()).into_py_err(py),
         );
     };
-    match first_row.into_iter().next() {
+    match first_row.first() {
         Some(value) => duck_value_to_py(py, value),
         None => Ok(py.None()),
     }
@@ -450,10 +450,6 @@ impl SyncDuckDBCursor {
     pub fn close(&self) {
         self.state().close();
     }
-}
-
-fn lock_state(state: &Mutex<CursorState>) -> MutexGuard<'_, CursorState> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// In-flight marker of one async cursor statement.

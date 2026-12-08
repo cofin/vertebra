@@ -55,3 +55,11 @@
 - `_mysql.pyi` keeps `MySQLWireTestServer` after PA-25, so a release-wheel user sees a stub for a class the wheel lacks. Stubtest never runs against release wheels, so no gate fails.
 - The settled decision "no code generation" is read here as "no new `macro_rules!`". Existing `impl_oracle_client_pymethods!` and `impl_duckdb_client_pymethods!` stay. If in-language macros are allowed, `t14`, `t15`, and `t19` could remove more lines.
 - Fast-gate timings are unmeasured. The `cargo check --all-targets` lines assume a warm `src/rs/target`.
+
+## Execution Notes
+
+- **`t06` (`session.rs` line delta):** All 4 extended response loops (totaling 439 lines on disk vs the scout's ~640-line estimate) are unified in `drive_extended_response_loop` with zero `&mut dyn` and cached `Arc<CodecContext>` across all 20 hot sites (`-101` production lines + `+77` lines for the new `ParameterStatus` refresh unit test).
+- **`t11` (`next_mysql_shm_name` & `strip_leading_sql_comments`):** `vertebra-mysql/src/arrow_ipc.rs::next_mysql_shm_name` is a `#[pyo3::pyfunction]` declared in `src/py/vertebra/_mysql.pyi`, so internal callers switched to `next_shm_name(MYSQL_SHM_PREFIX, MYSQL_SHM_SEP)` while retaining the 1-line `#[pyfunction]` delegate for stubtest parity. For `strip_leading_sql_comments`, BigQuery merged onto `vertebra_db::sql_text::strip_leading_sql_comments`; MySQL (strips `#...\n` comments and handles `"/*/"`) and Oracle (trims trailing whitespace and preserves unterminated `/*`) stayed local per dialect-divergence contract.
+- **`t24` (`session/copy.rs`):** Moved `impl SessionHandle` from `copy.rs` into `session/copy.rs` (420 lines) instead of appending to `session/handle.rs` (2,412 lines) to keep every `session/*.rs` file below the 2,600-line ceiling.
+- **`t30` (`pool::tests::poisoned_pool_lock_recovers_for_checkout`):** Placed in `pool.rs` under `#[cfg(test)]` so `PostgresPool.inner` remains private without widening visibility to `pub`.
+- **`t12` review remediation (`Q-01`):** Switched `AsyncBigQueryCursor` and `AsyncSpannerCursor` onto non-attaching `BufferedExecutingGuard<CursorState>` and removed `AttachingExecutingGuard` from `vertebra-db::py_cursor` so cancelling a Tokio-spawned cursor future never calls `Python::attach` on a Tokio worker thread.

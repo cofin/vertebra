@@ -19,16 +19,16 @@ chapters:
   - ch10-tests-data
   - ch11-tests-core
   - ch12-tooling-enforcement
-current_chapter: ch09-rust-drivers
-current_task: "ch09-rust-drivers:t01"
+current_chapter: ch10-tests-data
+current_task: "ch10-tests-data:t01"
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 3
-last_verified_checkpoint: 06358977
-last_reviewed_chapter: ch07-agent
-last_reviewed_commit: 06358977
+state_revision: 4
+last_verified_checkpoint: 663f8de1
+last_reviewed_chapter: ch09-rust-drivers
+last_reviewed_commit: 663f8de1
 created_at: "2026-12-06T02:05:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T02:05:00Z" }
 verified: []
@@ -291,7 +291,7 @@ Adapters and SQLSpec drivers -> `db/driver/_common.py` lease plan -> `SyncSHMBro
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[9/12 files documented]`
+`[10/12 files documented]`
 
 | Target | Owner | Change |
 | --- | --- | --- |
@@ -335,7 +335,7 @@ Chapter specs map each requirement to task ids. This table maps requirements to 
 - [x] [923a5c62] ch06-host-frameworks — Host-Framework Extensions ([chapters/ch06-host-frameworks/spec.md](chapters/ch06-host-frameworks/spec.md))
 - [x] [06358977] ch07-agent — Agent and Embeddings ([chapters/ch07-agent/spec.md](chapters/ch07-agent/spec.md))
 - [x] [998b311b] ch08-rust-runtime — Rust Runtime Crates ([chapters/ch08-rust-runtime/spec.md](chapters/ch08-rust-runtime/spec.md))
-- [ ] ch09-rust-drivers — Rust Driver Crates ([chapters/ch09-rust-drivers/spec.md](chapters/ch09-rust-drivers/spec.md))
+- [x] [663f8de1] ch09-rust-drivers — Rust Driver Crates ([chapters/ch09-rust-drivers/spec.md](chapters/ch09-rust-drivers/spec.md))
 - [ ] ch10-tests-data — Database and Extension Tests ([chapters/ch10-tests-data/spec.md](chapters/ch10-tests-data/spec.md))
 - [ ] ch11-tests-core — Core, Agent, and Integration Tests ([chapters/ch11-tests-core/spec.md](chapters/ch11-tests-core/spec.md))
 - [ ] ch12-tooling-enforcement — TypeScript Client, Tools, and Lint Enforcement ([chapters/ch12-tooling-enforcement/spec.md](chapters/ch12-tooling-enforcement/spec.md))
@@ -391,7 +391,7 @@ Each chapter spec names its own check under 60 seconds: `make lint-py` or `cargo
 
 ## 6. Current State & Remaining Plan Snapshot
 
-`ch01-server-runtime` (`70fdff55`), `ch08-rust-runtime` (`998b311b`), `ch02-framework` (`ac968dab`), `ch06-host-frameworks` (`923a5c62`), `ch03-data-plane` (`c889d0b1`), `ch04-db-adapters` (`5f5ca22b`), `ch05-sqlspec` (`234bd468`), and `ch07-agent` (`06358977`) are `completed` and reviewed (`197` completed tasks, `5` deferred `ch01:t14`, `ch05:t33`, `ch06:t24`, `ch07:t09`, `ch07:t22`). `4` chapters remain (`ch09-rust-drivers` next, followed by `ch10`, `ch11`, `ch12`).
+`ch01-server-runtime` (`70fdff55`), `ch08-rust-runtime` (`998b311b`), `ch02-framework` (`ac968dab`), `ch06-host-frameworks` (`923a5c62`), `ch03-data-plane` (`c889d0b1`), `ch04-db-adapters` (`5f5ca22b`), `ch05-sqlspec` (`234bd468`), `ch07-agent` (`06358977`), and `ch09-rust-drivers` (`663f8de1`) are `completed` and reviewed (`231` completed tasks, `5` deferred `ch01:t14`, `ch05:t33`, `ch06:t24`, `ch07:t09`, `ch07:t22`). `3` chapters remain (`ch10-tests-data` next, followed by `ch11-tests-core` and `ch12-tooling-enforcement`).
 
 Provenance: [^pyproject], [^makefile].
 

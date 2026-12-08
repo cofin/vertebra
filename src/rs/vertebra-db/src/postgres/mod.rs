@@ -53,19 +53,6 @@ impl PoolerMode {
             ""
         }
     }
-
-    /// Return the effective prepared statement cache capacity for this pooler mode.
-    pub fn effective_statement_cache_capacity(
-        self,
-        configured: Option<usize>,
-        protocol_level_pooler_cache: bool,
-    ) -> usize {
-        if !self.supports_protocol_prepared_statements() && !protocol_level_pooler_cache {
-            0
-        } else {
-            configured.unwrap_or(256)
-        }
-    }
 }
 
 /// Compute per-worker database pool size from a total cluster connection budget.

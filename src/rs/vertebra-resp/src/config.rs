@@ -33,9 +33,6 @@ pub enum RespTarget {
     Unix { path: PathBuf },
 }
 
-/// Backward-compatible alias for Valkey callers.
-pub type ValkeyTarget = RespTarget;
-
 /// Redis topology mode descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RedisTopologyMode {
@@ -416,9 +413,6 @@ pub struct RespConfig {
     pub enable_capa_redirect: bool,
     pub verify_sentinel_role: bool,
 }
-
-/// Backward-compatible alias for Valkey callers.
-pub type ValkeyConfigInner = RespConfig;
 
 /// Parse a `tls_profile` option value (`compatible` or `strict`) into a [`TlsProfile`].
 pub fn parse_tls_profile(raw: &str) -> Result<TlsProfile, RespError> {
@@ -1152,19 +1146,6 @@ impl RespConfig {
             provider.ensure_token_sync(py, force_refresh)?;
         }
         Ok(())
-    }
-
-    /// Return `true` when IAM auth uses a Python callable whose cached token was invalidated.
-    #[cfg(feature = "pyo3")]
-    #[must_use]
-    pub fn has_unprimed_python_token(&self) -> bool {
-        if !self.enable_gcp_memorystore_iam {
-            return false;
-        }
-        matches!(
-            self.gcp_auth,
-            Some(GcpAuthSource::PythonCallable(ref provider)) if !provider.has_cached_token()
-        )
     }
 
     /// Prime or schedule any Python `token_provider` on the caller's Python thread before spawning a Tokio task.

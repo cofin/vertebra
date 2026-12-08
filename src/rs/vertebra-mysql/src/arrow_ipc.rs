@@ -1,7 +1,6 @@
 //! Zero-copy `VTBARROW` POSIX shared-memory Arrow IPC serialization and bulk-load decoding for `vertebra-mysql`.
 
 use std::fmt::Write as _;
-use std::io::Cursor;
 use std::sync::Arc;
 
 use arrow_array::builder::{
@@ -24,16 +23,14 @@ use arrow_array::{
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use mysql_async::Value;
 use mysql_async::consts::ColumnType;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
-use vertebra_db::arrow_shm::{
-    SHM_ARROW_MAGIC, ShmArrowFrameHeader, ShmArrowStreamWriter, write_shm_arrow_region_unregistered,
-};
+use vertebra_db::arrow_shm::{ShmArrowStreamWriter, write_shm_arrow_region_unregistered};
+use vertebra_db::civil::civil_from_days;
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::client::DecodedCell;
@@ -48,18 +45,21 @@ pub const MYSQL_ARROW_DECIMAL_SCALE: i8 = 9;
 /// Tuple `(shm_name, byte_len, row_count, Arc<ShmRegion>)` representing a materialized `VTBARROW` segment.
 pub type ShmArrowBatchHandle = (String, usize, usize, Arc<ShmRegion>);
 
+const MYSQL_SHM_PREFIX: &str = "/vtb-my";
+const MYSQL_SHM_SEP: char = '-';
+
 /// Allocate the next unique process-scoped POSIX shared-memory name (`/vtb-my-<pid>-<seq>`, `<= 31` bytes)
 /// for a MySQL `VTBARROW` result cursor.
 #[inline]
 #[pyo3::pyfunction]
 pub fn next_mysql_shm_name() -> String {
-    next_shm_name("/vtb-my", '-')
+    next_shm_name(MYSQL_SHM_PREFIX, MYSQL_SHM_SEP)
 }
 
 /// Open a [`ShmArrowStreamWriter`] backed by a fresh `/vtb-my-*` POSIX shared-memory segment
 /// initialized with `schema_ipc_frame`.
 pub fn open_mysql_shm_writer(schema_ipc_frame: &[u8]) -> Result<ShmArrowStreamWriter, MySQLError> {
-    let shm_name = next_mysql_shm_name();
+    let shm_name = next_shm_name(MYSQL_SHM_PREFIX, MYSQL_SHM_SEP);
     ShmArrowStreamWriter::create(
         &shm_name,
         DEFAULT_MYSQL_ARROW_SHM_CAPACITY,
@@ -73,7 +73,7 @@ pub fn open_mysql_shm_writer(schema_ipc_frame: &[u8]) -> Result<ShmArrowStreamWr
 pub fn write_mysql_shm_frame(
     ipc_bytes: &[u8],
 ) -> Result<(String, usize, Arc<ShmRegion>), MySQLError> {
-    let shm_name = next_mysql_shm_name();
+    let shm_name = next_shm_name(MYSQL_SHM_PREFIX, MYSQL_SHM_SEP);
     write_shm_arrow_region_unregistered(&shm_name, ipc_bytes).map_err(MySQLError::protocol)
 }
 
@@ -194,22 +194,6 @@ pub fn days_from_civil(y: i32, m: u32, d: u32) -> i32 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d.saturating_sub(1);
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + (doe as i32) - 719468
-}
-
-/// Convert days since `1970-01-01` back into a Gregorian `(year, month, day)` triple.
-#[inline]
-pub fn civil_from_days(z: i32) -> (i32, u32, u32) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u32;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = (yoe as i32) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year, m, d)
 }
 
 fn parse_decimal128_scaled(text: &str, scale: u32) -> Option<i128> {
@@ -592,7 +576,7 @@ fn micros_clamp(us: u32) -> u32 {
 fn timestamp_micros_to_mysql_date(total_us: i64) -> Value {
     let secs = total_us.div_euclid(1_000_000);
     let us = total_us.rem_euclid(1_000_000) as u32;
-    let days = secs.div_euclid(86_400) as i32;
+    let days = secs.div_euclid(86_400);
     let rem_secs = secs.rem_euclid(86_400) as u32;
     let hh = (rem_secs / 3_600) as u8;
     let mm = ((rem_secs % 3_600) / 60) as u8;
@@ -798,7 +782,7 @@ impl<'a> MysqlColumnReader<'a> {
                 if a.is_null(row_idx) {
                     Value::NULL
                 } else {
-                    let (y, m, d) = civil_from_days(a.value(row_idx));
+                    let (y, m, d) = civil_from_days(i64::from(a.value(row_idx)));
                     Value::Date(y.max(0) as u16, m as u8, d as u8, 0, 0, 0, 0)
                 }
             }
@@ -806,7 +790,7 @@ impl<'a> MysqlColumnReader<'a> {
                 if a.is_null(row_idx) {
                     Value::NULL
                 } else {
-                    let days = a.value(row_idx).div_euclid(86_400_000) as i32;
+                    let days = a.value(row_idx).div_euclid(86_400_000);
                     let (y, m, d) = civil_from_days(days);
                     Value::Date(y.max(0) as u16, m as u8, d as u8, 0, 0, 0, 0)
                 }
@@ -950,51 +934,8 @@ impl<'a> MysqlBatchReader<'a> {
 
 /// Decode an Arrow IPC stream/file (or `VTBARROW`-prefixed shared-memory frame) into an [`ArrowFfiInput`].
 pub fn decode_arrow_ipc_to_ffi_input(ipc_or_vtbarrow: &[u8]) -> Result<ArrowFfiInput, MySQLError> {
-    if ipc_or_vtbarrow.is_empty() {
-        return Ok(ArrowFfiInput::from_batches(
-            Arc::new(Schema::empty()),
-            Vec::new(),
-        ));
-    }
-    let payload = if ipc_or_vtbarrow.starts_with(SHM_ARROW_MAGIC) {
-        let header =
-            ShmArrowFrameHeader::from_slice(ipc_or_vtbarrow).map_err(MySQLError::protocol)?;
-        let len = usize::try_from(header.byte_len)
-            .map_err(|_| MySQLError::protocol("VTBARROW byte_len overflow"))?;
-        let end = ShmArrowFrameHeader::SIZE
-            .checked_add(len)
-            .filter(|&e| e <= ipc_or_vtbarrow.len())
-            .ok_or_else(|| MySQLError::protocol("VTBARROW frame exceeds buffer length"))?;
-        &ipc_or_vtbarrow[ShmArrowFrameHeader::SIZE..end]
-    } else {
-        ipc_or_vtbarrow
-    };
-
-    if payload.starts_with(b"ARROW1") {
-        let reader = FileReader::try_new(Cursor::new(payload), None)
-            .map_err(|e| MySQLError::protocol(format!("Invalid Arrow IPC file: {e}")))?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for batch_res in reader {
-            let batch = batch_res.map_err(|e| {
-                MySQLError::protocol(format!("Failed to decode Arrow RecordBatch: {e}"))
-            })?;
-            batches.push(batch);
-        }
-        Ok(ArrowFfiInput::from_batches(schema, batches))
-    } else {
-        let reader = StreamReader::try_new(Cursor::new(payload), None)
-            .map_err(|e| MySQLError::protocol(format!("Invalid Arrow IPC stream: {e}")))?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for batch_res in reader {
-            let batch = batch_res.map_err(|e| {
-                MySQLError::protocol(format!("Failed to decode Arrow RecordBatch: {e}"))
-            })?;
-            batches.push(batch);
-        }
-        Ok(ArrowFfiInput::from_batches(schema, batches))
-    }
+    vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow(ipc_or_vtbarrow)
+        .map_err(MySQLError::protocol)
 }
 
 /// Resolve target MySQL column names and their positions in an Arrow `schema`.
@@ -1047,6 +988,8 @@ pub fn decode_arrow_ipc_to_mysql_rows(
 
 #[cfg(test)]
 mod tests {
+    use vertebra_db::arrow_shm::ShmArrowFrameHeader;
+
     use super::*;
 
     #[test]

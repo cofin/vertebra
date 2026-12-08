@@ -89,9 +89,6 @@ pub struct RespEngine {
     closed: AtomicBool,
 }
 
-/// Backward-compatible alias for Valkey callers.
-pub type ValkeyEngine = RespEngine;
-
 impl RespEngine {
     /// Construct a new [`RespEngine`] from immutable validated configuration.
     #[must_use]
@@ -1524,7 +1521,13 @@ fn is_connection_broken(err: &RespError) -> bool {
     err.kind == RespErrorKind::ConnectionFailure
 }
 
-fn build_scan_cmd(cursor: u64, match_pattern: Option<&str>, count: Option<u64>) -> Vec<Vec<u8>> {
+/// Build `SCAN <cursor> [MATCH <pattern>] [COUNT <n>]`.
+#[must_use]
+pub fn build_scan_cmd(
+    cursor: u64,
+    match_pattern: Option<&str>,
+    count: Option<u64>,
+) -> Vec<Vec<u8>> {
     let mut cmd = vec![b"SCAN".to_vec(), cursor.to_string().into_bytes()];
     if let Some(pat) = match_pattern {
         cmd.push(b"MATCH".to_vec());

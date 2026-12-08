@@ -47,9 +47,6 @@ pub struct RespPubSubMessage {
     pub data: Bytes,
 }
 
-/// Backward-compatible alias for Valkey callers.
-pub type ValkeyPubSubMessage = RespPubSubMessage;
-
 #[cfg(feature = "pyo3")]
 impl RespPubSubMessage {
     /// Convert message into a Python dictionary `{"type", "pattern", "channel", "data"}`.
@@ -86,13 +83,6 @@ impl PendingDeliveryGuard {
             msg_notify,
             msg: Some(msg),
         }
-    }
-
-    /// Take ownership of the guarded message, disarming drop restoration.
-    pub fn into_message(mut self) -> RespPubSubMessage {
-        self.msg
-            .take()
-            .expect("PendingDeliveryGuard consumed exactly once")
     }
 
     /// Convert into a Python dictionary and disarm drop restoration only after conversion succeeds.
@@ -252,9 +242,6 @@ pub struct RespListenerCore {
     close_notify: Arc<Notify>,
     closed: Arc<AtomicBool>,
 }
-
-/// Backward-compatible alias for Valkey callers.
-pub type ValkeyListenerCore = RespListenerCore;
 
 impl RespListenerCore {
     /// Create a disconnected Pub/Sub listener handle.

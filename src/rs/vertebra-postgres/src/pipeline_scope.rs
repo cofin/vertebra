@@ -194,7 +194,7 @@ impl SessionHandle {
             .shared
             .inner
             .lock()
-            .expect("SessionHandle lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(ref mut active) = guard.active_pipeline else {
             return Err(PostgresError::Interface(
                 "no active pipeline scope on this session".to_string(),

@@ -7,7 +7,7 @@ use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
 use postgres_protocol::message::backend::Message;
 use postgres_protocol::message::frontend;
 
-use crate::cloud::material::{Clock, SystemClock};
+use crate::cloud::material::Clock;
 use crate::config::{ChannelBindingPolicy, PostgresConfig};
 use crate::credentials::ScopedLoginSnapshot;
 use crate::errors::PostgresError;
@@ -66,19 +66,6 @@ impl Authentication {
     /// Return `true` after `AuthenticationOk` has been verified.
     pub const fn is_complete(&self) -> bool {
         matches!(self.phase, AuthPhase::Complete)
-    }
-
-    /// Process one authentication [`Message`], appending any frontend response to `out`.
-    ///
-    /// Returns `Ok(true)` when `AuthenticationOk` completes the authentication exchange.
-    pub fn handle_message(
-        &mut self,
-        msg: &Message,
-        config: &PostgresConfig,
-        tls_server_end_point: Option<&[u8]>,
-        out: &mut BytesMut,
-    ) -> Result<bool, PostgresError> {
-        self.handle_message_with_login(msg, config, tls_server_end_point, None, &SystemClock, out)
     }
 
     /// Process one authentication [`Message`] with an optional pre-resolved [`ScopedLoginSnapshot`],

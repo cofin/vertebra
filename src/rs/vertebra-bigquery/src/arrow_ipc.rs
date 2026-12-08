@@ -49,10 +49,8 @@ pub fn strip_vtbarrow_frame(stream: Bytes) -> Result<Bytes, BigQueryError> {
     Ok(stream.slice(ShmArrowFrameHeader::SIZE..end))
 }
 
-/// Generate a unique process-scoped shared-memory segment name for BigQuery `VTBARROW` transfers.
-pub fn next_bigquery_shm_name() -> String {
-    next_shm_name("/vtb-bq", '-')
-}
+const BIGQUERY_SHM_PREFIX: &str = "/vtb-bq";
+const BIGQUERY_SHM_SEP: char = '-';
 
 #[allow(deprecated)]
 pub(crate) fn build_arrow_record_batch(req: &ArrowAppendRequest) -> bq_model::ArrowRecordBatch {
@@ -65,7 +63,7 @@ pub(crate) fn write_read_rows_batches_to_shm(
     schema_bytes: &[u8],
     mut results_by_stream: Vec<(usize, Vec<(Bytes, usize)>)>,
 ) -> Result<(String, usize, usize, Arc<ShmRegion>), BigQueryError> {
-    let shm_name = next_bigquery_shm_name();
+    let shm_name = next_shm_name(BIGQUERY_SHM_PREFIX, BIGQUERY_SHM_SEP);
     let mut writer = ShmArrowStreamWriter::create(&shm_name, 64 * 1024, schema_bytes)
         .map_err(BigQueryError::Shm)?;
 

@@ -12,12 +12,13 @@ use vertebra_db::py_async::{
 };
 use vertebra_db::py_cursor::{
     BufferedCursorState, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache, build_description_7tuple,
+    lock_state, rows_to_tuples,
 };
 use vertebra_db::py_errors::cursor_interface_err;
 use vertebra_db::rewrite_mssql_placeholders;
 
 use crate::client::MssqlClient;
-use crate::codecs::{MssqlCellValue, MssqlColumnMeta, cell_to_py};
+use crate::codecs::{MssqlColumnMeta, MssqlQueryResult, cell_to_py};
 use crate::errors::{MssqlError, mssql_error_to_py};
 use crate::params::{
     MssqlParam, prepare_many_sql_and_params, prepare_sql_and_params, py_any_to_mssql_param,
@@ -200,22 +201,6 @@ pub(crate) fn describe_columns(
     Ok(Some(build_description_7tuple(py, items)?))
 }
 
-/// Materialize decoded SQL Server rows into Python tuples once.
-pub(crate) fn rows_to_tuples(
-    py: Python<'_>,
-    rows: &[Vec<MssqlCellValue>],
-) -> PyResult<Vec<Py<PyTuple>>> {
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut cells = Vec::with_capacity(row.len());
-        for cell in row {
-            cells.push(cell_to_py(py, cell)?);
-        }
-        out.push(PyTuple::new(py, cells)?.unbind());
-    }
-    Ok(out)
-}
-
 fn prepare_cursor_execute(
     py: Python<'_>,
     sql: &str,
@@ -255,6 +240,147 @@ impl Drop for InFlightGuard {
     }
 }
 
+#[derive(Clone)]
+struct MssqlCursorCore {
+    client: Arc<MssqlClient>,
+    state: Arc<Mutex<BufferedCursorState>>,
+    lazy_begin: bool,
+}
+
+impl MssqlCursorCore {
+    fn new(client: Arc<MssqlClient>, lazy_begin: bool) -> Self {
+        Self {
+            client,
+            state: Arc::new(Mutex::new(BufferedCursorState::new())),
+            lazy_begin,
+        }
+    }
+
+    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
+        lock_state(&self.state).description(py)
+    }
+
+    fn rowcount(&self) -> i64 {
+        lock_state(&self.state).rowcount()
+    }
+
+    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        lock_state(&self.state).lastrowid(py)
+    }
+
+    fn arraysize(&self) -> usize {
+        lock_state(&self.state).arraysize()
+    }
+
+    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
+        lock_state(&self.state).set_arraysize(py, value)
+    }
+
+    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
+        lock_state(&self.state).fetchone(py)
+    }
+
+    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
+        lock_state(&self.state).fetchmany(py, size)
+    }
+
+    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        lock_state(&self.state).fetchall(py)
+    }
+
+    fn close(&self) {
+        lock_state(&self.state).close();
+    }
+
+    fn ensure_open_state(state: &Mutex<BufferedCursorState>, py: Python<'_>) -> PyResult<()> {
+        lock_state(state).ensure_open(py)
+    }
+
+    fn clear_state(state: &Mutex<BufferedCursorState>) {
+        lock_state(state).clear_result();
+    }
+
+    fn prepare_execute_for(
+        state: &Mutex<BufferedCursorState>,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(String, Vec<MssqlParam>)> {
+        match prepare_cursor_execute(py, sql, params) {
+            Ok(prepared) => Ok(prepared),
+            Err(err) => {
+                Self::clear_state(state);
+                Err(err)
+            }
+        }
+    }
+
+    fn prepare_executemany_for(
+        state: &Mutex<BufferedCursorState>,
+        py: Python<'_>,
+        sql: &str,
+        seq_of_params: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<(String, Vec<MssqlParam>)>> {
+        match prepare_many_sql_and_params(sql, seq_of_params) {
+            Ok(batches) => Ok(batches),
+            Err(err) => {
+                Self::clear_state(state);
+                Err(mssql_error_to_py(py, err))
+            }
+        }
+    }
+
+    fn install_query_result(
+        state: &Mutex<BufferedCursorState>,
+        py: Python<'_>,
+        query_res: &MssqlQueryResult,
+    ) -> PyResult<()> {
+        let desc = match describe_columns(py, &query_res.columns) {
+            Ok(d) => d,
+            Err(err) => {
+                Self::clear_state(state);
+                return Err(err);
+            }
+        };
+        let rows = match rows_to_tuples(py, &query_res.rows, cell_to_py) {
+            Ok(r) => r,
+            Err(err) => {
+                Self::clear_state(state);
+                return Err(err);
+            }
+        };
+        lock_state(state).store(desc, rows, query_res.rows_affected as i64, None);
+        Ok(())
+    }
+
+    fn install_many_result(state: &Mutex<BufferedCursorState>, total: u64) {
+        lock_state(state).store(None, Vec::new(), total as i64, None);
+    }
+}
+
+async fn run_mssql_query(
+    client: Arc<MssqlClient>,
+    lazy_begin: bool,
+    rewritten: String,
+    bound_params: Vec<MssqlParam>,
+) -> Result<MssqlQueryResult, MssqlError> {
+    if lazy_begin && !client.in_transaction() {
+        client.begin_transaction(None).await?;
+    }
+    client.query(rewritten, bound_params).await
+}
+
+async fn run_mssql_execute_many(
+    client: Arc<MssqlClient>,
+    lazy_begin: bool,
+    batches: Vec<(String, Vec<MssqlParam>)>,
+) -> Result<u64, MssqlError> {
+    if lazy_begin && !client.in_transaction() {
+        client.begin_transaction(None).await?;
+    }
+    client.execute_many(batches).await
+}
+
 /// Synchronous PEP 249 cursor backed by a shared [`MssqlClient`] handle (`vertebra._mssql.SyncMSSQLCursor`).
 #[pyclass(
     name = "SyncMSSQLCursor",
@@ -263,69 +389,46 @@ impl Drop for InFlightGuard {
     immutable_type,
     weakref
 )]
-pub struct PySyncMSSQLCursor {
-    client: Arc<MssqlClient>,
-    state: Arc<Mutex<BufferedCursorState>>,
+pub struct SyncMSSQLCursor {
+    core: MssqlCursorCore,
     exec_lock: Arc<AsyncMutex<()>>,
-    lazy_begin: bool,
 }
 
-impl PySyncMSSQLCursor {
+impl SyncMSSQLCursor {
     /// Construct a new synchronous cursor over `client`.
     pub(crate) fn new(client: Arc<MssqlClient>, lazy_begin: bool) -> Self {
         Self {
-            client,
-            state: Arc::new(Mutex::new(BufferedCursorState::new())),
+            core: MssqlCursorCore::new(client, lazy_begin),
             exec_lock: Arc::new(AsyncMutex::new(())),
-            lazy_begin,
         }
     }
 }
 
 #[pymethods]
-impl PySyncMSSQLCursor {
+impl SyncMSSQLCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .description
-            .as_ref()
-            .map(|d| d.clone_ref(py))
+        self.core.description(py)
     }
 
     #[getter]
     fn rowcount(&self) -> i64 {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .rowcount
+        self.core.rowcount()
     }
 
     #[getter]
     fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lastrowid
-            .as_ref()
-            .map(|v| v.clone_ref(py))
+        self.core.lastrowid(py)
     }
 
     #[getter]
     fn arraysize(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .arraysize
+        self.core.arraysize()
     }
 
     #[setter]
     fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_arraysize(py, value)
+        self.core.set_arraysize(py, value)
     }
 
     #[pyo3(signature = (sql, params = None))]
@@ -335,76 +438,29 @@ impl PySyncMSSQLCursor {
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<Self>> {
-        let (exec_lock, client, state, lazy_begin) = {
+        let (exec_lock, parts) = {
             let this = slf.borrow(py);
-            (
-                Arc::clone(&this.exec_lock),
-                Arc::clone(&this.client),
-                Arc::clone(&this.state),
-                this.lazy_begin,
-            )
+            (Arc::clone(&this.exec_lock), this.core.clone())
         };
 
         let _exec_guard = py.detach(|| exec_lock.blocking_lock_owned());
 
-        {
-            let st = state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.ensure_open(py)?;
-        }
+        MssqlCursorCore::ensure_open_state(&parts.state, py)?;
+        let (rewritten, bound_params) =
+            MssqlCursorCore::prepare_execute_for(&parts.state, py, sql, params)?;
 
-        let (rewritten, bound_params) = match prepare_cursor_execute(py, sql, params) {
-            Ok(prepared) => prepared,
-            Err(err) => {
-                state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear_result();
-                return Err(err);
-            }
-        };
-
-        let res = run_sync_with_completion_queue(py, async move {
-            if lazy_begin && !client.in_transaction() {
-                client.begin_transaction(None).await?;
-            }
-            client.query(rewritten, bound_params).await
-        });
+        let res = run_sync_with_completion_queue(
+            py,
+            run_mssql_query(parts.client, parts.lazy_begin, rewritten, bound_params),
+        );
 
         match res {
             Ok(query_res) => {
-                let desc = match describe_columns(py, &query_res.columns) {
-                    Ok(d) => d,
-                    Err(err) => {
-                        state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clear_result();
-                        return Err(err);
-                    }
-                };
-                let rows = match rows_to_tuples(py, &query_res.rows) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clear_result();
-                        return Err(err);
-                    }
-                };
-                let mut st = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                st.store(desc, rows, query_res.rows_affected as i64, None);
+                MssqlCursorCore::install_query_result(&parts.state, py, &query_res)?;
                 Ok(slf)
             }
             Err(err) => {
-                state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear_result();
+                MssqlCursorCore::clear_state(&parts.state);
                 Err(mssql_error_to_py(py, err))
             }
         }
@@ -416,88 +472,49 @@ impl PySyncMSSQLCursor {
         sql: &str,
         seq_of_params: &Bound<'_, PyAny>,
     ) -> PyResult<Py<Self>> {
-        let (exec_lock, client, state, lazy_begin) = {
+        let (exec_lock, parts) = {
             let this = slf.borrow(py);
-            (
-                Arc::clone(&this.exec_lock),
-                Arc::clone(&this.client),
-                Arc::clone(&this.state),
-                this.lazy_begin,
-            )
+            (Arc::clone(&this.exec_lock), this.core.clone())
         };
 
         let _exec_guard = py.detach(|| exec_lock.blocking_lock_owned());
 
-        {
-            let st = state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.ensure_open(py)?;
-        }
+        MssqlCursorCore::ensure_open_state(&parts.state, py)?;
+        let batches =
+            MssqlCursorCore::prepare_executemany_for(&parts.state, py, sql, seq_of_params)?;
 
-        let batches = match prepare_many_sql_and_params(sql, seq_of_params) {
-            Ok(b) => b,
-            Err(err) => {
-                state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear_result();
-                return Err(mssql_error_to_py(py, err));
-            }
-        };
-
-        let res = run_sync_with_completion_queue(py, async move {
-            if lazy_begin && !client.in_transaction() {
-                client.begin_transaction(None).await?;
-            }
-            client.execute_many(batches).await
-        });
+        let res = run_sync_with_completion_queue(
+            py,
+            run_mssql_execute_many(parts.client, parts.lazy_begin, batches),
+        );
 
         match res {
             Ok(total) => {
-                let mut st = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                st.store(None, Vec::new(), total as i64, None);
+                MssqlCursorCore::install_many_result(&parts.state, total);
                 Ok(slf)
             }
             Err(err) => {
-                state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear_result();
+                MssqlCursorCore::clear_state(&parts.state);
                 Err(mssql_error_to_py(py, err))
             }
         }
     }
 
     fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .fetchone(py)
+        self.core.fetchone(py)
     }
 
     #[pyo3(signature = (size = None))]
     fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .fetchmany(py, size)
+        self.core.fetchmany(py, size)
     }
 
     fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .fetchall(py)
+        self.core.fetchall(py)
     }
 
     fn close(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .close();
+        self.core.close();
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -522,69 +539,61 @@ impl PySyncMSSQLCursor {
     immutable_type,
     weakref
 )]
-pub struct PyAsyncMSSQLCursor {
-    client: Arc<MssqlClient>,
-    state: Arc<Mutex<BufferedCursorState>>,
+pub struct AsyncMSSQLCursor {
+    core: MssqlCursorCore,
     in_flight: Arc<AtomicBool>,
-    lazy_begin: bool,
 }
 
-impl PyAsyncMSSQLCursor {
+impl AsyncMSSQLCursor {
     /// Construct a new asynchronous cursor over `client`.
     pub(crate) fn new(client: Arc<MssqlClient>, lazy_begin: bool) -> Self {
         Self {
-            client,
-            state: Arc::new(Mutex::new(BufferedCursorState::new())),
+            core: MssqlCursorCore::new(client, lazy_begin),
             in_flight: Arc::new(AtomicBool::new(false)),
-            lazy_begin,
         }
+    }
+
+    fn begin_flight(slf: &Py<Self>, py: Python<'_>) -> PyResult<(MssqlCursorCore, InFlightGuard)> {
+        let (parts, in_flight) = {
+            let this = slf.borrow(py);
+            (this.core.clone(), Arc::clone(&this.in_flight))
+        };
+        MssqlCursorCore::ensure_open_state(&parts.state, py)?;
+        if in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(cursor_interface_err(py, "cursor is already executing"));
+        }
+        Ok((parts, InFlightGuard(in_flight)))
     }
 }
 
 #[pymethods]
-impl PyAsyncMSSQLCursor {
+impl AsyncMSSQLCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .description
-            .as_ref()
-            .map(|d| d.clone_ref(py))
+        self.core.description(py)
     }
 
     #[getter]
     fn rowcount(&self) -> i64 {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .rowcount
+        self.core.rowcount()
     }
 
     #[getter]
     fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lastrowid
-            .as_ref()
-            .map(|v| v.clone_ref(py))
+        self.core.lastrowid(py)
     }
 
     #[getter]
     fn arraysize(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .arraysize
+        self.core.arraysize()
     }
 
     #[setter]
     fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_arraysize(py, value)
+        self.core.set_arraysize(py, value)
     }
 
     #[pyo3(signature = (sql, params = None))]
@@ -594,92 +603,28 @@ impl PyAsyncMSSQLCursor {
         sql: &str,
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<TaskAwaitable> {
-        let (client, state, in_flight, lazy_begin) = {
-            let this = slf.borrow(py);
-            (
-                Arc::clone(&this.client),
-                Arc::clone(&this.state),
-                Arc::clone(&this.in_flight),
-                this.lazy_begin,
-            )
-        };
+        let (parts, guard) = Self::begin_flight(&slf, py)?;
+        let (rewritten, bound_params) =
+            MssqlCursorCore::prepare_execute_for(&parts.state, py, sql, params)?;
 
-        {
-            let st = state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.ensure_open(py)?;
-        }
-
-        if in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(cursor_interface_err(py, "cursor is already executing"));
-        }
-        let guard = InFlightGuard(in_flight);
-
-        let (rewritten, bound_params) = match prepare_cursor_execute(py, sql, params) {
-            Ok(prepared) => prepared,
-            Err(err) => {
-                state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear_result();
-                return Err(err);
-            }
-        };
-
-        let state_for_task = Arc::clone(&state);
-        let state_for_ok = Arc::clone(&state);
+        let state_for_task = Arc::clone(&parts.state);
+        let state_for_ok = parts.state;
         let slf_for_ok = slf.clone_ref(py);
         spawn_rust_db_task_with_attr(
             py,
             async move {
-                let res = async {
-                    if lazy_begin && !client.in_transaction() {
-                        client.begin_transaction(None).await?;
-                    }
-                    client.query(rewritten, bound_params).await
-                }
-                .await;
-                match res {
+                match run_mssql_query(parts.client, parts.lazy_begin, rewritten, bound_params).await
+                {
                     Ok(query_res) => Ok((query_res, guard)),
                     Err(err) => {
-                        state_for_task
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clear_result();
+                        MssqlCursorCore::clear_state(&state_for_task);
                         drop(guard);
                         Err(err)
                     }
                 }
             },
             move |py, (query_res, _guard)| {
-                let desc = match describe_columns(py, &query_res.columns) {
-                    Ok(d) => d,
-                    Err(err) => {
-                        state_for_ok
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clear_result();
-                        return Err(err);
-                    }
-                };
-                let rows = match rows_to_tuples(py, &query_res.rows) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        state_for_ok
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clear_result();
-                        return Err(err);
-                    }
-                };
-                let mut st = state_for_ok
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                st.store(desc, rows, query_res.rows_affected as i64, None);
+                MssqlCursorCore::install_query_result(&state_for_ok, py, &query_res)?;
                 Ok(slf_for_ok.into_any())
             },
             mssql_error_to_py,
@@ -693,72 +638,27 @@ impl PyAsyncMSSQLCursor {
         sql: &str,
         seq_of_params: &Bound<'_, PyAny>,
     ) -> PyResult<TaskAwaitable> {
-        let (client, state, in_flight, lazy_begin) = {
-            let this = slf.borrow(py);
-            (
-                Arc::clone(&this.client),
-                Arc::clone(&this.state),
-                Arc::clone(&this.in_flight),
-                this.lazy_begin,
-            )
-        };
+        let (parts, guard) = Self::begin_flight(&slf, py)?;
+        let batches =
+            MssqlCursorCore::prepare_executemany_for(&parts.state, py, sql, seq_of_params)?;
 
-        {
-            let st = state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.ensure_open(py)?;
-        }
-
-        if in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(cursor_interface_err(py, "cursor is already executing"));
-        }
-        let guard = InFlightGuard(in_flight);
-
-        let batches = match prepare_many_sql_and_params(sql, seq_of_params) {
-            Ok(b) => b,
-            Err(err) => {
-                state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear_result();
-                return Err(mssql_error_to_py(py, err));
-            }
-        };
-
-        let state_for_task = Arc::clone(&state);
-        let state_for_ok = Arc::clone(&state);
+        let state_for_task = Arc::clone(&parts.state);
+        let state_for_ok = parts.state;
         let slf_for_ok = slf.clone_ref(py);
         spawn_rust_db_task_with_attr(
             py,
             async move {
-                let res = async {
-                    if lazy_begin && !client.in_transaction() {
-                        client.begin_transaction(None).await?;
-                    }
-                    client.execute_many(batches).await
-                }
-                .await;
-                match res {
+                match run_mssql_execute_many(parts.client, parts.lazy_begin, batches).await {
                     Ok(total) => Ok((total, guard)),
                     Err(err) => {
-                        state_for_task
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clear_result();
+                        MssqlCursorCore::clear_state(&state_for_task);
                         drop(guard);
                         Err(err)
                     }
                 }
             },
             move |_py, (total, _guard)| {
-                let mut st = state_for_ok
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                st.store(None, Vec::new(), total as i64, None);
+                MssqlCursorCore::install_many_result(&state_for_ok, total);
                 Ok(slf_for_ok.into_any())
             },
             mssql_error_to_py,
@@ -767,14 +667,7 @@ impl PyAsyncMSSQLCursor {
     }
 
     fn fetchone(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let res = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.fetchone(py)
-        };
-        match res {
+        match self.core.fetchone(py) {
             Ok(Some(tuple)) => ready_ok(py, tuple.into_any()),
             Ok(None) => ready_ok(py, py.None()),
             Err(err) => ready_err(py, err),
@@ -783,50 +676,34 @@ impl PyAsyncMSSQLCursor {
 
     #[pyo3(signature = (size = None))]
     fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .fetchmany(py, size)?;
+        let rows = self.core.fetchmany(py, size)?;
         ready_ok(py, rows.into_any())
     }
 
     fn fetchall(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let res = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.fetchall(py)
-        };
-        match res {
+        match self.core.fetchall(py) {
             Ok(rows) => ready_ok(py, rows.into_any()),
             Err(err) => ready_err(py, err),
         }
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.close();
-        }
+        self.core.close();
         ready_ok(py, py.None())
     }
 }
 
 /// Register `SyncMSSQLCursor` and `AsyncMSSQLCursor` on `vertebra._mssql`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PySyncMSSQLCursor>()?;
-    m.add_class::<PyAsyncMSSQLCursor>()?;
+    m.add_class::<SyncMSSQLCursor>()?;
+    m.add_class::<AsyncMSSQLCursor>()?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codecs::MssqlCellValue;
     use crate::errors::MssqlErrorKind;
     use vertebra_db::py_errors::cursor_programming_err;
 
@@ -1007,7 +884,7 @@ mod tests {
                 MssqlCellValue::String("ok".to_string()),
                 MssqlCellValue::Null,
             ]];
-            let tuples = rows_to_tuples(py, &rows).unwrap();
+            let tuples = rows_to_tuples(py, &rows, cell_to_py).unwrap();
             assert_eq!(tuples.len(), 1);
             let row0 = tuples[0].bind(py);
             assert_eq!(row0.get_item(0).unwrap().extract::<i64>().unwrap(), 42);

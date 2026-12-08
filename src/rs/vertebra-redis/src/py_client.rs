@@ -1,22 +1,29 @@
-//! PyO3 client and pipeline bindings for Redis delegating to `vertebra_resp::client::RespEngine`.
+//! PyO3 client and pipeline bindings for Redis delegating to `vertebra_resp::py_commands`.
 
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyList, PyTuple};
 use vertebra_db::py_async::{TaskAwaitable, block_on_db, spawn_rust_db_task_with_attr};
 use vertebra_resp::client::RespEngine;
 use vertebra_resp::client::py_helpers::{
     parse_redis_fields, parse_redis_streams_arg, parse_redis_zadd_mapping, py_seq_to_redis_args,
     py_to_redis_arg, slot_map_to_py_dict,
 };
-use vertebra_resp::codec::{RespValue, resp_to_py};
 use vertebra_resp::config::{
     RedisTopologyMode, RespConfig, extract_gcp_auth_source, parse_tls_profile,
 };
 use vertebra_resp::error::RespError;
+use vertebra_resp::py_commands::{
+    SetOptions, XAddOptions, XAutoClaimOptions, XReadGroupOptions, ZAddOptions,
+    ZRangeByScoreOptions, exec_command, exec_connect, exec_del, exec_eval, exec_flushdb, exec_get,
+    exec_pttl, exec_publish, exec_raw_pipeline, exec_reconnect, exec_scan, exec_set, exec_spublish,
+    exec_unlink, exec_xack, exec_xadd, exec_xautoclaim, exec_xdel, exec_xgroup_create, exec_xrange,
+    exec_xreadgroup, exec_zadd, exec_zrangebyscore, exec_zrem, reply_bool, reply_bool_as_none,
+    reply_bytes, reply_int, reply_none, reply_opt_bytes, reply_opt_bytes_option,
+    reply_pttl_or_missing, reply_pttl_or_missing_py, reply_resp, reply_resp_list, reply_scan,
+};
 
 use crate::pubsub::{AsyncRedisListener, SyncRedisListener};
 
@@ -93,27 +100,27 @@ fn extract_id_strings(ids: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
         .collect())
 }
 
-fn pipeline_values_to_py(py: Python<'_>, values: Vec<RespValue>) -> PyResult<Py<PyAny>> {
-    let list = PyList::empty(py);
-    for val in values {
-        list.append(resp_to_py(py, val)?)?;
-    }
-    Ok(list.into_any().unbind())
+fn exec_sync<F, T>(py: Python<'_>, fut: F) -> PyResult<T>
+where
+    F: std::future::Future<Output = Result<T, RespError>> + Send,
+    T: Send,
+{
+    py.detach(|| block_on_db(fut)).map_err(|e| e.to_py_err(py))
 }
 
-fn scan_result_to_py(
-    py: Python<'_>,
-    (next_cursor, keys): (u64, Vec<bytes::Bytes>),
-) -> PyResult<Py<PyAny>> {
-    let list = PyList::empty(py);
-    for key in keys {
-        list.append(PyBytes::new(py, &key))?;
-    }
-    let tuple = PyTuple::new(
+fn spawn_task<F, T, MapOk>(py: Python<'_>, fut: F, map_ok: MapOk) -> PyResult<TaskAwaitable>
+where
+    F: std::future::Future<Output = Result<T, RespError>> + Send + 'static,
+    T: Send + 'static,
+    MapOk: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
+{
+    spawn_rust_db_task_with_attr(
         py,
-        &[next_cursor.into_pyobject(py)?.into_any(), list.into_any()],
-    )?;
-    Ok(tuple.into_any().unbind())
+        fut,
+        map_ok,
+        |py, err| err.to_py_err(py),
+        REDIS_COMPLETION_DRAINER_ATTR,
+    )
 }
 
 // --- Pipelines ---
@@ -148,19 +155,17 @@ pub struct SyncRedisPipeline {
 #[pymethods]
 impl SyncRedisPipeline {
     pub fn execute_command(slf: PyRef<'_, Self>, args: Bound<'_, PyAny>) -> PyResult<Py<Self>> {
-        let cmd_args = py_seq_to_redis_args(&args)?;
-        slf.commands.lock().push(cmd_args);
+        slf.commands.lock().push(py_seq_to_redis_args(&args)?);
         Ok(slf.into())
     }
 
     pub fn results(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let cmds = std::mem::take(&mut *self.commands.lock());
-        let engine = Arc::clone(&self.engine);
-        let atomic = self.atomic;
-        let results = py
-            .detach(|| block_on_db(async move { engine.execute_raw_pipeline(cmds, atomic).await }))
-            .map_err(|e| e.to_py_err(py))?;
-        pipeline_values_to_py(py, results)
+        let results = exec_sync(
+            py,
+            exec_raw_pipeline(Arc::clone(&self.engine), cmds, self.atomic),
+        )?;
+        reply_resp_list(py, results)
     }
 }
 
@@ -194,21 +199,16 @@ pub struct AsyncRedisPipeline {
 #[pymethods]
 impl AsyncRedisPipeline {
     pub fn execute_command(slf: PyRef<'_, Self>, args: Bound<'_, PyAny>) -> PyResult<Py<Self>> {
-        let cmd_args = py_seq_to_redis_args(&args)?;
-        slf.commands.lock().push(cmd_args);
+        slf.commands.lock().push(py_seq_to_redis_args(&args)?);
         Ok(slf.into())
     }
 
     pub fn results(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
         let cmds = std::mem::take(&mut *self.commands.lock());
-        let engine = Arc::clone(&self.engine);
-        let atomic = self.atomic;
-        spawn_rust_db_task_with_attr(
+        spawn_task(
             py,
-            async move { engine.execute_raw_pipeline(cmds, atomic).await },
-            pipeline_values_to_py,
-            |py, e| e.to_py_err(py),
-            REDIS_COMPLETION_DRAINER_ATTR,
+            exec_raw_pipeline(Arc::clone(&self.engine), cmds, self.atomic),
+            reply_resp_list,
         )
     }
 
@@ -320,9 +320,7 @@ impl SyncRedisClient {
     }
 
     pub fn connect(&self, py: Python<'_>) -> PyResult<()> {
-        let engine = Arc::clone(&self.engine);
-        py.detach(|| block_on_db(async move { engine.connect().await }))
-            .map_err(|e| e.to_py_err(py))
+        exec_sync(py, exec_connect(Arc::clone(&self.engine)))
     }
 
     pub fn close(&self) {
@@ -331,19 +329,18 @@ impl SyncRedisClient {
 
     #[pyo3(signature = (password = None))]
     pub fn reconnect(&self, py: Python<'_>, password: Option<&str>) -> PyResult<()> {
-        let engine = Arc::clone(&self.engine);
-        let pw = password.map(str::to_string);
-        py.detach(|| block_on_db(async move { engine.reconnect(pw).await }))
-            .map_err(|e| e.to_py_err(py))
+        exec_sync(
+            py,
+            exec_reconnect(Arc::clone(&self.engine), password.map(str::to_string)),
+        )
     }
 
     pub fn get(&self, py: Python<'_>, key: Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
-        let k = py_to_redis_arg(&key)?;
-        let engine = Arc::clone(&self.engine);
-        let res = py
-            .detach(|| block_on_db(async move { engine.get_bytes(k).await }))
-            .map_err(|e| e.to_py_err(py))?;
-        Ok(res.map(|b| PyBytes::new(py, &b).into_any().unbind()))
+        let res = exec_sync(
+            py,
+            exec_get(Arc::clone(&self.engine), py_to_redis_arg(&key)?),
+        )?;
+        Ok(reply_opt_bytes_option(py, res))
     }
 
     #[pyo3(signature = (key, value, ex = None, px = None, nx = false, xx = false))]
@@ -358,11 +355,15 @@ impl SyncRedisClient {
         xx: bool,
     ) -> PyResult<bool> {
         validate_set_options(ex, px, nx, xx)?;
-        let k = py_to_redis_arg(&key)?;
-        let v = py_to_redis_arg(&value)?;
-        let engine = Arc::clone(&self.engine);
-        py.detach(|| block_on_db(async move { engine.set_bytes(k, v, px, ex, nx, xx).await }))
-            .map_err(|e| e.to_py_err(py))
+        exec_sync(
+            py,
+            exec_set(
+                Arc::clone(&self.engine),
+                py_to_redis_arg(&key)?,
+                py_to_redis_arg(&value)?,
+                SetOptions { px, ex, nx, xx },
+            ),
+        )
     }
 
     pub fn delete(&self, py: Python<'_>, keys: Bound<'_, PyAny>) -> PyResult<i64> {
@@ -370,9 +371,7 @@ impl SyncRedisClient {
         if ks.is_empty() {
             return Ok(0);
         }
-        let engine = Arc::clone(&self.engine);
-        py.detach(|| block_on_db(async move { engine.multi_key_int_cmd("DEL", ks, false).await }))
-            .map_err(|e| e.to_py_err(py))
+        exec_sync(py, exec_del(Arc::clone(&self.engine), ks, false))
     }
 
     pub fn unlink(&self, py: Python<'_>, keys: Bound<'_, PyAny>) -> PyResult<i64> {
@@ -380,26 +379,15 @@ impl SyncRedisClient {
         if ks.is_empty() {
             return Ok(0);
         }
-        let engine = Arc::clone(&self.engine);
-        py.detach(|| {
-            block_on_db(async move { engine.multi_key_int_cmd("UNLINK", ks, false).await })
-        })
-        .map_err(|e| e.to_py_err(py))
+        exec_sync(py, exec_unlink(Arc::clone(&self.engine), ks, false))
     }
 
     pub fn pttl(&self, py: Python<'_>, key: Bound<'_, PyAny>) -> PyResult<i64> {
-        let k = py_to_redis_arg(&key)?;
-        let engine = Arc::clone(&self.engine);
-        let resp = py
-            .detach(|| {
-                block_on_db(async move {
-                    let key_refs = [k.as_slice()];
-                    let cmd = vec![b"PTTL".to_vec(), k.clone()];
-                    engine.execute_command_routed(cmd, &key_refs, true).await
-                })
-            })
-            .map_err(|e| e.to_py_err(py))?;
-        Ok(resp.as_i64().unwrap_or(-2))
+        let resp = exec_sync(
+            py,
+            exec_pttl(Arc::clone(&self.engine), py_to_redis_arg(&key)?),
+        )?;
+        Ok(reply_pttl_or_missing(resp))
     }
 
     #[pyo3(signature = (cursor = 0, match_pattern = None, count = None))]
@@ -410,17 +398,15 @@ impl SyncRedisClient {
         match_pattern: Option<String>,
         count: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
-        let engine = Arc::clone(&self.engine);
-        let res = py
-            .detach(|| block_on_db(async move { engine.scan(cursor, match_pattern, count).await }))
-            .map_err(|e| e.to_py_err(py))?;
-        scan_result_to_py(py, res)
+        let res = exec_sync(
+            py,
+            exec_scan(Arc::clone(&self.engine), cursor, match_pattern, count),
+        )?;
+        reply_scan(py, res)
     }
 
     pub fn flushdb(&self, py: Python<'_>) -> PyResult<()> {
-        let engine = Arc::clone(&self.engine);
-        py.detach(|| block_on_db(async move { engine.flushdb(false).await }))
-            .map_err(|e| e.to_py_err(py))?;
+        let _ = exec_sync(py, exec_flushdb(Arc::clone(&self.engine), false))?;
         Ok(())
     }
 
@@ -430,11 +416,14 @@ impl SyncRedisClient {
         channel: &str,
         message: Bound<'_, PyAny>,
     ) -> PyResult<i64> {
-        let msg = py_to_redis_arg(&message)?;
-        let ch = channel.to_string();
-        let engine = Arc::clone(&self.engine);
-        py.detach(|| block_on_db(async move { engine.publish(&ch, msg).await }))
-            .map_err(|e| e.to_py_err(py))
+        exec_sync(
+            py,
+            exec_publish(
+                Arc::clone(&self.engine),
+                channel.to_string(),
+                py_to_redis_arg(&message)?,
+            ),
+        )
     }
 
     pub fn spublish(
@@ -443,20 +432,22 @@ impl SyncRedisClient {
         shard_channel: &str,
         message: Bound<'_, PyAny>,
     ) -> PyResult<i64> {
-        let msg = py_to_redis_arg(&message)?;
-        let ch = shard_channel.to_string();
-        let engine = Arc::clone(&self.engine);
-        py.detach(|| block_on_db(async move { engine.spublish(&ch, msg).await }))
-            .map_err(|e| e.to_py_err(py))
+        exec_sync(
+            py,
+            exec_spublish(
+                Arc::clone(&self.engine),
+                shard_channel.to_string(),
+                py_to_redis_arg(&message)?,
+            ),
+        )
     }
 
     pub fn execute_command(&self, py: Python<'_>, args: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let cmd = py_seq_to_redis_args(&args)?;
-        let engine = Arc::clone(&self.engine);
-        let val = py
-            .detach(|| block_on_db(async move { engine.execute_raw_command(cmd).await }))
-            .map_err(|e| e.to_py_err(py))?;
-        resp_to_py(py, val)
+        let val = exec_sync(
+            py,
+            exec_command(Arc::clone(&self.engine), py_seq_to_redis_args(&args)?),
+        )?;
+        reply_resp(py, val)
     }
 
     #[pyo3(signature = (atomic = false))]
@@ -475,20 +466,16 @@ impl SyncRedisClient {
         keys: Bound<'_, PyAny>,
         args: Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        let script_bytes = script.as_bytes().to_vec();
-        let key_list = py_seq_to_redis_args(&keys)?;
-        let arg_list = py_seq_to_redis_args(&args)?;
-        let engine = Arc::clone(&self.engine);
-        let val = py
-            .detach(|| {
-                block_on_db(async move {
-                    engine
-                        .eval_with_fallback(script_bytes, key_list, arg_list)
-                        .await
-                })
-            })
-            .map_err(|e| e.to_py_err(py))?;
-        resp_to_py(py, val)
+        let val = exec_sync(
+            py,
+            exec_eval(
+                Arc::clone(&self.engine),
+                script.as_bytes().to_vec(),
+                py_seq_to_redis_args(&keys)?,
+                py_seq_to_redis_args(&args)?,
+            ),
+        )?;
+        reply_resp(py, val)
     }
 
     pub fn create_listener(&self) -> SyncRedisListener {
@@ -520,14 +507,17 @@ impl SyncRedisClient {
         id: &str,
         mkstream: bool,
     ) -> PyResult<bool> {
-        let engine = Arc::clone(&self.engine);
-        let s = stream.as_bytes().to_vec();
-        let g = group.to_string();
-        let sid = id.to_string();
-        py.detach(|| {
-            block_on_db(async move { engine.xgroup_create(s, &g, &sid, mkstream, true).await })
-        })
-        .map_err(|e| e.to_py_err(py))
+        exec_sync(
+            py,
+            exec_xgroup_create(
+                Arc::clone(&self.engine),
+                stream.as_bytes().to_vec(),
+                group.to_string(),
+                id.to_string(),
+                mkstream,
+                true,
+            ),
+        )
     }
 
     #[pyo3(signature = (stream, fields, id = "*", maxlen = None, approximate = true))]
@@ -540,20 +530,21 @@ impl SyncRedisClient {
         maxlen: Option<u64>,
         approximate: bool,
     ) -> PyResult<Py<PyAny>> {
-        let parsed = parse_redis_fields(&fields)?;
-        let engine = Arc::clone(&self.engine);
-        let s = stream.as_bytes().to_vec();
-        let sid = id.to_string();
-        let entry_id = py
-            .detach(|| {
-                block_on_db(async move {
-                    engine
-                        .xadd(s, &parsed, &sid, maxlen, approximate, false)
-                        .await
-                })
-            })
-            .map_err(|e| e.to_py_err(py))?;
-        Ok(PyBytes::new(py, &entry_id).into_any().unbind())
+        let entry_id = exec_sync(
+            py,
+            exec_xadd(
+                Arc::clone(&self.engine),
+                stream.as_bytes().to_vec(),
+                parse_redis_fields(&fields)?,
+                XAddOptions {
+                    id: id.to_string(),
+                    maxlen,
+                    approximate,
+                    nomkstream: false,
+                },
+            ),
+        )?;
+        reply_bytes(py, entry_id)
     }
 
     #[pyo3(signature = (group, consumer, streams_obj, count = None, block_ms = None))]
@@ -566,20 +557,21 @@ impl SyncRedisClient {
         count: Option<u64>,
         block_ms: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
-        let parsed = parse_redis_streams_arg(&streams_obj)?;
-        let engine = Arc::clone(&self.engine);
-        let g = group.to_string();
-        let c = consumer.to_string();
-        let val = py
-            .detach(|| {
-                block_on_db(async move {
-                    engine
-                        .xreadgroup(&g, &c, &parsed, count, block_ms, false)
-                        .await
-                })
-            })
-            .map_err(|e| e.to_py_err(py))?;
-        resp_to_py(py, val)
+        let val = exec_sync(
+            py,
+            exec_xreadgroup(
+                Arc::clone(&self.engine),
+                group.to_string(),
+                consumer.to_string(),
+                parse_redis_streams_arg(&streams_obj)?,
+                XReadGroupOptions {
+                    count,
+                    block_ms,
+                    noack: false,
+                },
+            ),
+        )?;
+        reply_resp(py, val)
     }
 
     pub fn xack(
@@ -593,11 +585,16 @@ impl SyncRedisClient {
         if id_list.is_empty() {
             return Ok(0);
         }
-        let engine = Arc::clone(&self.engine);
-        let s = stream.as_bytes().to_vec();
-        let g = group.to_string();
-        py.detach(|| block_on_db(async move { engine.xack(s, &g, &id_list).await }))
-            .map_err(|e| e.to_py_err(py))
+        exec_sync(
+            py,
+            exec_xack(
+                Arc::clone(&self.engine),
+                stream.as_bytes().to_vec(),
+                group.to_string(),
+                id_list,
+                true,
+            ),
+        )
     }
 
     #[pyo3(signature = (stream, group, consumer, min_idle_ms, start_id = "0-0", count = None))]
@@ -611,21 +608,22 @@ impl SyncRedisClient {
         start_id: &str,
         count: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
-        let engine = Arc::clone(&self.engine);
-        let s = stream.as_bytes().to_vec();
-        let g = group.to_string();
-        let c = consumer.to_string();
-        let sid = start_id.to_string();
-        let val = py
-            .detach(|| {
-                block_on_db(async move {
-                    engine
-                        .xautoclaim(s, &g, &c, min_idle_ms, &sid, count, false)
-                        .await
-                })
-            })
-            .map_err(|e| e.to_py_err(py))?;
-        resp_to_py(py, val)
+        let val = exec_sync(
+            py,
+            exec_xautoclaim(
+                Arc::clone(&self.engine),
+                stream.as_bytes().to_vec(),
+                group.to_string(),
+                consumer.to_string(),
+                XAutoClaimOptions {
+                    min_idle_ms,
+                    start_id: start_id.to_string(),
+                    count,
+                    justid: false,
+                },
+            ),
+        )?;
+        reply_resp(py, val)
     }
 
     #[pyo3(signature = (stream, start = "-", end = "+", count = None))]
@@ -637,14 +635,17 @@ impl SyncRedisClient {
         end: &str,
         count: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
-        let engine = Arc::clone(&self.engine);
-        let s = stream.as_bytes().to_vec();
-        let st = start.to_string();
-        let ed = end.to_string();
-        let val = py
-            .detach(|| block_on_db(async move { engine.xrange(s, &st, &ed, count).await }))
-            .map_err(|e| e.to_py_err(py))?;
-        resp_to_py(py, val)
+        let val = exec_sync(
+            py,
+            exec_xrange(
+                Arc::clone(&self.engine),
+                stream.as_bytes().to_vec(),
+                start.to_string(),
+                end.to_string(),
+                count,
+            ),
+        )?;
+        reply_resp(py, val)
     }
 
     pub fn xdel(&self, py: Python<'_>, stream: &str, ids: Bound<'_, PyAny>) -> PyResult<i64> {
@@ -652,10 +653,15 @@ impl SyncRedisClient {
         if id_list.is_empty() {
             return Ok(0);
         }
-        let engine = Arc::clone(&self.engine);
-        let s = stream.as_bytes().to_vec();
-        py.detach(|| block_on_db(async move { engine.xdel(s, &id_list).await }))
-            .map_err(|e| e.to_py_err(py))
+        exec_sync(
+            py,
+            exec_xdel(
+                Arc::clone(&self.engine),
+                stream.as_bytes().to_vec(),
+                id_list,
+                true,
+            ),
+        )
     }
 
     pub fn zadd(&self, py: Python<'_>, key: &str, mapping: Bound<'_, PyAny>) -> PyResult<i64> {
@@ -663,16 +669,18 @@ impl SyncRedisClient {
         if parsed.is_empty() {
             return Ok(0);
         }
-        let engine = Arc::clone(&self.engine);
-        let k = key.as_bytes().to_vec();
-        py.detach(|| {
-            block_on_db(async move {
-                engine
-                    .zadd(k, &parsed, false, false, false, false, false)
-                    .await
-            })
-        })
-        .map_err(|e| e.to_py_err(py))
+        exec_sync(
+            py,
+            exec_zadd(
+                Arc::clone(&self.engine),
+                key.as_bytes().to_vec(),
+                parsed,
+                ZAddOptions {
+                    allow_empty: true,
+                    ..Default::default()
+                },
+            ),
+        )
     }
 
     #[pyo3(signature = (key, min, max, withscores = false, offset = None, count = None))]
@@ -686,28 +694,32 @@ impl SyncRedisClient {
         offset: Option<u64>,
         count: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
-        let engine = Arc::clone(&self.engine);
-        let k = key.as_bytes().to_vec();
-        let mn = min.to_string();
-        let mx = max.to_string();
-        let val = py
-            .detach(|| {
-                block_on_db(async move {
-                    engine
-                        .zrangebyscore(k, &mn, &mx, withscores, offset, count)
-                        .await
-                })
-            })
-            .map_err(|e| e.to_py_err(py))?;
-        resp_to_py(py, val)
+        let val = exec_sync(
+            py,
+            exec_zrangebyscore(
+                Arc::clone(&self.engine),
+                key.as_bytes().to_vec(),
+                min.to_string(),
+                max.to_string(),
+                ZRangeByScoreOptions {
+                    withscores,
+                    offset,
+                    count,
+                },
+            ),
+        )?;
+        reply_resp(py, val)
     }
 
     pub fn zrem(&self, py: Python<'_>, key: &str, members: Bound<'_, PyAny>) -> PyResult<i64> {
-        let mems = py_seq_to_redis_args(&members)?;
-        let engine = Arc::clone(&self.engine);
-        let k = key.as_bytes().to_vec();
-        py.detach(|| block_on_db(async move { engine.zrem(k, &mems).await }))
-            .map_err(|e| e.to_py_err(py))
+        exec_sync(
+            py,
+            exec_zrem(
+                Arc::clone(&self.engine),
+                key.as_bytes().to_vec(),
+                py_seq_to_redis_args(&members)?,
+            ),
+        )
     }
 }
 
@@ -736,21 +748,6 @@ impl SyncRedisClient {
 )]
 pub struct AsyncRedisClient {
     engine: Arc<RespEngine>,
-}
-
-fn spawn_task<F, T, MapOk>(py: Python<'_>, fut: F, map_ok: MapOk) -> PyResult<TaskAwaitable>
-where
-    F: std::future::Future<Output = Result<T, RespError>> + Send + 'static,
-    T: Send + 'static,
-    MapOk: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
-{
-    spawn_rust_db_task_with_attr(
-        py,
-        fut,
-        map_ok,
-        |py, err| err.to_py_err(py),
-        REDIS_COMPLETION_DRAINER_ATTR,
-    )
 }
 
 #[pymethods]
@@ -829,10 +826,7 @@ impl AsyncRedisClient {
     }
 
     pub fn connect(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let engine = Arc::clone(&self.engine);
-        spawn_task(py, async move { engine.connect().await }, |py, ()| {
-            Ok(py.None())
-        })
+        spawn_task(py, exec_connect(Arc::clone(&self.engine)), reply_none)
     }
 
     pub fn close(&self) {
@@ -841,22 +835,19 @@ impl AsyncRedisClient {
 
     #[pyo3(signature = (password = None))]
     pub fn reconnect(&self, py: Python<'_>, password: Option<&str>) -> PyResult<TaskAwaitable> {
-        let engine = Arc::clone(&self.engine);
-        let pw = password.map(str::to_string);
-        spawn_task(py, async move { engine.reconnect(pw).await }, |py, ()| {
-            Ok(py.None())
-        })
+        spawn_task(
+            py,
+            exec_reconnect(Arc::clone(&self.engine), password.map(str::to_string)),
+            reply_none,
+        )
     }
 
     pub fn get(&self, py: Python<'_>, key: Bound<'_, PyAny>) -> PyResult<TaskAwaitable> {
-        let k = py_to_redis_arg(&key)?;
-        let engine = Arc::clone(&self.engine);
-        spawn_task(py, async move { engine.get_bytes(k).await }, |py, res| {
-            Ok(match res {
-                Some(b) => PyBytes::new(py, &b).into_any().unbind(),
-                None => py.None(),
-            })
-        })
+        spawn_task(
+            py,
+            exec_get(Arc::clone(&self.engine), py_to_redis_arg(&key)?),
+            reply_opt_bytes,
+        )
     }
 
     #[pyo3(signature = (key, value, ex = None, px = None, nx = false, xx = false))]
@@ -871,58 +862,47 @@ impl AsyncRedisClient {
         xx: bool,
     ) -> PyResult<TaskAwaitable> {
         validate_set_options(ex, px, nx, xx)?;
-        let k = py_to_redis_arg(&key)?;
-        let v = py_to_redis_arg(&value)?;
-        let engine = Arc::clone(&self.engine);
         spawn_task(
             py,
-            async move { engine.set_bytes(k, v, px, ex, nx, xx).await },
-            |py, ok| Ok(ok.into_pyobject(py)?.to_owned().into_any().unbind()),
+            exec_set(
+                Arc::clone(&self.engine),
+                py_to_redis_arg(&key)?,
+                py_to_redis_arg(&value)?,
+                SetOptions { px, ex, nx, xx },
+            ),
+            reply_bool,
         )
     }
 
     pub fn delete(&self, py: Python<'_>, keys: Bound<'_, PyAny>) -> PyResult<TaskAwaitable> {
-        let ks = py_seq_to_redis_args(&keys)?;
-        let engine = Arc::clone(&self.engine);
         spawn_task(
             py,
-            async move {
-                if ks.is_empty() {
-                    return Ok(0i64);
-                }
-                engine.multi_key_int_cmd("DEL", ks, false).await
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_del(
+                Arc::clone(&self.engine),
+                py_seq_to_redis_args(&keys)?,
+                false,
+            ),
+            reply_int,
         )
     }
 
     pub fn unlink(&self, py: Python<'_>, keys: Bound<'_, PyAny>) -> PyResult<TaskAwaitable> {
-        let ks = py_seq_to_redis_args(&keys)?;
-        let engine = Arc::clone(&self.engine);
         spawn_task(
             py,
-            async move {
-                if ks.is_empty() {
-                    return Ok(0i64);
-                }
-                engine.multi_key_int_cmd("UNLINK", ks, false).await
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_unlink(
+                Arc::clone(&self.engine),
+                py_seq_to_redis_args(&keys)?,
+                false,
+            ),
+            reply_int,
         )
     }
 
     pub fn pttl(&self, py: Python<'_>, key: Bound<'_, PyAny>) -> PyResult<TaskAwaitable> {
-        let k = py_to_redis_arg(&key)?;
-        let engine = Arc::clone(&self.engine);
         spawn_task(
             py,
-            async move {
-                let key_refs = [k.as_slice()];
-                let cmd = vec![b"PTTL".to_vec(), k.clone()];
-                let resp = engine.execute_command_routed(cmd, &key_refs, true).await?;
-                Ok(resp.as_i64().unwrap_or(-2))
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_pttl(Arc::clone(&self.engine), py_to_redis_arg(&key)?),
+            reply_pttl_or_missing_py,
         )
     }
 
@@ -934,23 +914,18 @@ impl AsyncRedisClient {
         match_pattern: Option<String>,
         count: Option<u64>,
     ) -> PyResult<TaskAwaitable> {
-        let engine = Arc::clone(&self.engine);
         spawn_task(
             py,
-            async move { engine.scan(cursor, match_pattern, count).await },
-            scan_result_to_py,
+            exec_scan(Arc::clone(&self.engine), cursor, match_pattern, count),
+            reply_scan,
         )
     }
 
     pub fn flushdb(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let engine = Arc::clone(&self.engine);
         spawn_task(
             py,
-            async move {
-                engine.flushdb(false).await?;
-                Ok(())
-            },
-            |py, ()| Ok(py.None()),
+            exec_flushdb(Arc::clone(&self.engine), false),
+            reply_bool_as_none,
         )
     }
 
@@ -960,13 +935,14 @@ impl AsyncRedisClient {
         channel: &str,
         message: Bound<'_, PyAny>,
     ) -> PyResult<TaskAwaitable> {
-        let msg = py_to_redis_arg(&message)?;
-        let ch = channel.to_string();
-        let engine = Arc::clone(&self.engine);
         spawn_task(
             py,
-            async move { engine.publish(&ch, msg).await },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_publish(
+                Arc::clone(&self.engine),
+                channel.to_string(),
+                py_to_redis_arg(&message)?,
+            ),
+            reply_int,
         )
     }
 
@@ -976,13 +952,14 @@ impl AsyncRedisClient {
         shard_channel: &str,
         message: Bound<'_, PyAny>,
     ) -> PyResult<TaskAwaitable> {
-        let msg = py_to_redis_arg(&message)?;
-        let ch = shard_channel.to_string();
-        let engine = Arc::clone(&self.engine);
         spawn_task(
             py,
-            async move { engine.spublish(&ch, msg).await },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_spublish(
+                Arc::clone(&self.engine),
+                shard_channel.to_string(),
+                py_to_redis_arg(&message)?,
+            ),
+            reply_int,
         )
     }
 
@@ -991,12 +968,10 @@ impl AsyncRedisClient {
         py: Python<'_>,
         args: Bound<'_, PyAny>,
     ) -> PyResult<TaskAwaitable> {
-        let cmd = py_seq_to_redis_args(&args)?;
-        let engine = Arc::clone(&self.engine);
         spawn_task(
             py,
-            async move { engine.execute_raw_command(cmd).await },
-            resp_to_py,
+            exec_command(Arc::clone(&self.engine), py_seq_to_redis_args(&args)?),
+            reply_resp,
         )
     }
 
@@ -1016,18 +991,15 @@ impl AsyncRedisClient {
         keys: Bound<'_, PyAny>,
         args: Bound<'_, PyAny>,
     ) -> PyResult<TaskAwaitable> {
-        let script_bytes = script.as_bytes().to_vec();
-        let key_list = py_seq_to_redis_args(&keys)?;
-        let arg_list = py_seq_to_redis_args(&args)?;
-        let engine = Arc::clone(&self.engine);
         spawn_task(
             py,
-            async move {
-                engine
-                    .eval_with_fallback(script_bytes, key_list, arg_list)
-                    .await
-            },
-            resp_to_py,
+            exec_eval(
+                Arc::clone(&self.engine),
+                script.as_bytes().to_vec(),
+                py_seq_to_redis_args(&keys)?,
+                py_seq_to_redis_args(&args)?,
+            ),
+            reply_resp,
         )
     }
 
@@ -1060,14 +1032,17 @@ impl AsyncRedisClient {
         id: &str,
         mkstream: bool,
     ) -> PyResult<TaskAwaitable> {
-        let engine = Arc::clone(&self.engine);
-        let s = stream.as_bytes().to_vec();
-        let g = group.to_string();
-        let sid = id.to_string();
         spawn_task(
             py,
-            async move { engine.xgroup_create(s, &g, &sid, mkstream, true).await },
-            |py, ok| Ok(ok.into_pyobject(py)?.to_owned().into_any().unbind()),
+            exec_xgroup_create(
+                Arc::clone(&self.engine),
+                stream.as_bytes().to_vec(),
+                group.to_string(),
+                id.to_string(),
+                mkstream,
+                true,
+            ),
+            reply_bool,
         )
     }
 
@@ -1081,18 +1056,20 @@ impl AsyncRedisClient {
         maxlen: Option<u64>,
         approximate: bool,
     ) -> PyResult<TaskAwaitable> {
-        let parsed = parse_redis_fields(&fields)?;
-        let engine = Arc::clone(&self.engine);
-        let s = stream.as_bytes().to_vec();
-        let sid = id.to_string();
         spawn_task(
             py,
-            async move {
-                engine
-                    .xadd(s, &parsed, &sid, maxlen, approximate, false)
-                    .await
-            },
-            |py, entry_id| Ok(PyBytes::new(py, &entry_id).into_any().unbind()),
+            exec_xadd(
+                Arc::clone(&self.engine),
+                stream.as_bytes().to_vec(),
+                parse_redis_fields(&fields)?,
+                XAddOptions {
+                    id: id.to_string(),
+                    maxlen,
+                    approximate,
+                    nomkstream: false,
+                },
+            ),
+            reply_bytes,
         )
     }
 
@@ -1106,18 +1083,20 @@ impl AsyncRedisClient {
         count: Option<u64>,
         block_ms: Option<u64>,
     ) -> PyResult<TaskAwaitable> {
-        let parsed = parse_redis_streams_arg(&streams_obj)?;
-        let engine = Arc::clone(&self.engine);
-        let g = group.to_string();
-        let c = consumer.to_string();
         spawn_task(
             py,
-            async move {
-                engine
-                    .xreadgroup(&g, &c, &parsed, count, block_ms, false)
-                    .await
-            },
-            resp_to_py,
+            exec_xreadgroup(
+                Arc::clone(&self.engine),
+                group.to_string(),
+                consumer.to_string(),
+                parse_redis_streams_arg(&streams_obj)?,
+                XReadGroupOptions {
+                    count,
+                    block_ms,
+                    noack: false,
+                },
+            ),
+            reply_resp,
         )
     }
 
@@ -1128,19 +1107,16 @@ impl AsyncRedisClient {
         group: &str,
         ids: Bound<'_, PyAny>,
     ) -> PyResult<TaskAwaitable> {
-        let id_list = extract_id_strings(&ids)?;
-        let engine = Arc::clone(&self.engine);
-        let s = stream.as_bytes().to_vec();
-        let g = group.to_string();
         spawn_task(
             py,
-            async move {
-                if id_list.is_empty() {
-                    return Ok(0i64);
-                }
-                engine.xack(s, &g, &id_list).await
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_xack(
+                Arc::clone(&self.engine),
+                stream.as_bytes().to_vec(),
+                group.to_string(),
+                extract_id_strings(&ids)?,
+                true,
+            ),
+            reply_int,
         )
     }
 
@@ -1155,19 +1131,21 @@ impl AsyncRedisClient {
         start_id: &str,
         count: Option<u64>,
     ) -> PyResult<TaskAwaitable> {
-        let engine = Arc::clone(&self.engine);
-        let s = stream.as_bytes().to_vec();
-        let g = group.to_string();
-        let c = consumer.to_string();
-        let sid = start_id.to_string();
         spawn_task(
             py,
-            async move {
-                engine
-                    .xautoclaim(s, &g, &c, min_idle_ms, &sid, count, false)
-                    .await
-            },
-            resp_to_py,
+            exec_xautoclaim(
+                Arc::clone(&self.engine),
+                stream.as_bytes().to_vec(),
+                group.to_string(),
+                consumer.to_string(),
+                XAutoClaimOptions {
+                    min_idle_ms,
+                    start_id: start_id.to_string(),
+                    count,
+                    justid: false,
+                },
+            ),
+            reply_resp,
         )
     }
 
@@ -1180,14 +1158,16 @@ impl AsyncRedisClient {
         end: &str,
         count: Option<u64>,
     ) -> PyResult<TaskAwaitable> {
-        let engine = Arc::clone(&self.engine);
-        let s = stream.as_bytes().to_vec();
-        let st = start.to_string();
-        let ed = end.to_string();
         spawn_task(
             py,
-            async move { engine.xrange(s, &st, &ed, count).await },
-            resp_to_py,
+            exec_xrange(
+                Arc::clone(&self.engine),
+                stream.as_bytes().to_vec(),
+                start.to_string(),
+                end.to_string(),
+                count,
+            ),
+            reply_resp,
         )
     }
 
@@ -1197,18 +1177,15 @@ impl AsyncRedisClient {
         stream: &str,
         ids: Bound<'_, PyAny>,
     ) -> PyResult<TaskAwaitable> {
-        let id_list = extract_id_strings(&ids)?;
-        let engine = Arc::clone(&self.engine);
-        let s = stream.as_bytes().to_vec();
         spawn_task(
             py,
-            async move {
-                if id_list.is_empty() {
-                    return Ok(0i64);
-                }
-                engine.xdel(s, &id_list).await
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_xdel(
+                Arc::clone(&self.engine),
+                stream.as_bytes().to_vec(),
+                extract_id_strings(&ids)?,
+                true,
+            ),
+            reply_int,
         )
     }
 
@@ -1218,20 +1195,18 @@ impl AsyncRedisClient {
         key: &str,
         mapping: Bound<'_, PyAny>,
     ) -> PyResult<TaskAwaitable> {
-        let parsed = parse_redis_zadd_mapping(&mapping)?;
-        let engine = Arc::clone(&self.engine);
-        let k = key.as_bytes().to_vec();
         spawn_task(
             py,
-            async move {
-                if parsed.is_empty() {
-                    return Ok(0i64);
-                }
-                engine
-                    .zadd(k, &parsed, false, false, false, false, false)
-                    .await
-            },
-            |py, n| Ok(n.into_pyobject(py)?.into_any().unbind()),
+            exec_zadd(
+                Arc::clone(&self.engine),
+                key.as_bytes().to_vec(),
+                parse_redis_zadd_mapping(&mapping)?,
+                ZAddOptions {
+                    allow_empty: true,
+                    ..Default::default()
+                },
+            ),
+            reply_int,
         )
     }
 
@@ -1246,18 +1221,20 @@ impl AsyncRedisClient {
         offset: Option<u64>,
         count: Option<u64>,
     ) -> PyResult<TaskAwaitable> {
-        let engine = Arc::clone(&self.engine);
-        let k = key.as_bytes().to_vec();
-        let mn = min.to_string();
-        let mx = max.to_string();
         spawn_task(
             py,
-            async move {
-                engine
-                    .zrangebyscore(k, &mn, &mx, withscores, offset, count)
-                    .await
-            },
-            resp_to_py,
+            exec_zrangebyscore(
+                Arc::clone(&self.engine),
+                key.as_bytes().to_vec(),
+                min.to_string(),
+                max.to_string(),
+                ZRangeByScoreOptions {
+                    withscores,
+                    offset,
+                    count,
+                },
+            ),
+            reply_resp,
         )
     }
 
@@ -1267,11 +1244,14 @@ impl AsyncRedisClient {
         key: &str,
         members: Bound<'_, PyAny>,
     ) -> PyResult<TaskAwaitable> {
-        let mems = py_seq_to_redis_args(&members)?;
-        let engine = Arc::clone(&self.engine);
-        let k = key.as_bytes().to_vec();
-        spawn_task(py, async move { engine.zrem(k, &mems).await }, |py, n| {
-            Ok(n.into_pyobject(py)?.into_any().unbind())
-        })
+        spawn_task(
+            py,
+            exec_zrem(
+                Arc::clone(&self.engine),
+                key.as_bytes().to_vec(),
+                py_seq_to_redis_args(&members)?,
+            ),
+            reply_int,
+        )
     }
 }

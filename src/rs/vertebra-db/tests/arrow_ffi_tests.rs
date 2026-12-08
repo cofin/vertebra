@@ -7,11 +7,11 @@ use arrow_array::{
     StringViewArray, TimestampMicrosecondArray,
 };
 use arrow_ipc::reader::StreamReader;
-use arrow_ipc::writer::StreamWriter;
+use arrow_ipc::writer::{FileWriter, StreamWriter};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use vertebra_db::arrow_ffi::{
-    ArrowFfiInput, project_record_batch, record_batch_logical_memory_size, resolve_column_indices,
-    unpack_dictionary_batch,
+    ArrowFfiInput, decode_arrow_ipc, project_record_batch, record_batch_logical_memory_size,
+    resolve_column_indices, unpack_dictionary_batch,
 };
 
 fn build_12_column_batch(num_rows: usize) -> RecordBatch {
@@ -197,4 +197,143 @@ fn unpack_dictionary_batch_expands_dictionary_columns() {
     assert!(colors.is_null(1));
     assert_eq!(colors.value(2), "blue");
     assert_eq!(colors.value(3), "red");
+}
+
+fn build_sample_batch() -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+            Arc::new(StringArray::from(vec![Some("alpha"), None, Some("gamma")])),
+        ],
+    )
+    .expect("sample batch")
+}
+
+fn encode_stream_bytes(batch: &RecordBatch) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut writer = StreamWriter::try_new(&mut out, batch.schema().as_ref()).expect("writer");
+    writer.write(batch).expect("write batch");
+    writer.finish().expect("finish stream");
+    out
+}
+
+fn encode_file_bytes(batch: &RecordBatch) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut writer = FileWriter::try_new(&mut out, batch.schema().as_ref()).expect("file writer");
+    writer.write(batch).expect("write batch");
+    writer.finish().expect("finish file");
+    out
+}
+
+#[test]
+fn decode_arrow_ipc_handles_stream_file_empty_and_errors() {
+    let batch = build_sample_batch();
+
+    let mut empty = decode_arrow_ipc(b"").expect("empty input");
+    assert!(empty.schema().fields().is_empty());
+    assert!(empty.next().is_none());
+
+    let stream_bytes = encode_stream_bytes(&batch);
+    let mut stream_input = decode_arrow_ipc(&stream_bytes).expect("decode stream");
+    assert_eq!(stream_input.schema().fields().len(), 2);
+    let decoded_stream = stream_input.next().expect("stream batch").expect("ok");
+    assert_eq!(decoded_stream, batch);
+    assert!(stream_input.next().is_none());
+
+    let file_bytes = encode_file_bytes(&batch);
+    assert!(file_bytes.starts_with(b"ARROW1"));
+    let mut file_input = decode_arrow_ipc(&file_bytes).expect("decode file");
+    assert_eq!(file_input.schema().fields().len(), 2);
+    let decoded_file = file_input.next().expect("file batch").expect("ok");
+    assert_eq!(decoded_file, batch);
+    assert!(file_input.next().is_none());
+
+    let bad_stream = decode_arrow_ipc(b"not-valid-arrow-ipc").expect_err("corrupt stream");
+    assert!(
+        bad_stream.starts_with("invalid Arrow IPC stream:"),
+        "unexpected error: {bad_stream}"
+    );
+
+    let bad_file = decode_arrow_ipc(b"ARROW1\0\0truncated").expect_err("corrupt file");
+    assert!(
+        bad_file.starts_with("invalid Arrow IPC file:"),
+        "unexpected error: {bad_file}"
+    );
+}
+
+#[cfg(feature = "arrow-shm")]
+#[test]
+fn decode_arrow_ipc_or_vtbarrow_handles_framed_unframed_empty_and_truncated() {
+    use vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow;
+    use vertebra_db::arrow_shm::{SHM_ARROW_MAGIC, ShmArrowFrameHeader};
+
+    let batch = build_sample_batch();
+
+    let mut empty = decode_arrow_ipc_or_vtbarrow(b"").expect("empty input");
+    assert!(empty.schema().fields().is_empty());
+    assert!(empty.next().is_none());
+
+    let stream_bytes = encode_stream_bytes(&batch);
+    let mut unframed_stream = decode_arrow_ipc_or_vtbarrow(&stream_bytes).expect("unframed stream");
+    assert_eq!(unframed_stream.next().expect("batch").expect("ok"), batch);
+
+    let file_bytes = encode_file_bytes(&batch);
+    let mut unframed_file = decode_arrow_ipc_or_vtbarrow(&file_bytes).expect("unframed file");
+    assert_eq!(unframed_file.next().expect("batch").expect("ok"), batch);
+
+    let header = ShmArrowFrameHeader {
+        magic: *SHM_ARROW_MAGIC,
+        byte_len: stream_bytes.len() as u64,
+    };
+    let mut framed = Vec::with_capacity(ShmArrowFrameHeader::SIZE + stream_bytes.len() + 4);
+    framed.extend_from_slice(&header.to_bytes());
+    framed.extend_from_slice(&stream_bytes);
+    framed.extend_from_slice(&[0u8; 4]);
+    let mut decoded_vtbarrow = decode_arrow_ipc_or_vtbarrow(&framed).expect("decode VTBARROW");
+    assert_eq!(decoded_vtbarrow.next().expect("batch").expect("ok"), batch);
+    assert!(decoded_vtbarrow.next().is_none());
+
+    let zero_header = ShmArrowFrameHeader {
+        magic: *SHM_ARROW_MAGIC,
+        byte_len: 0,
+    };
+    let mut empty_vtbarrow =
+        decode_arrow_ipc_or_vtbarrow(&zero_header.to_bytes()).expect("empty VTBARROW");
+    assert!(empty_vtbarrow.schema().fields().is_empty());
+    assert!(empty_vtbarrow.next().is_none());
+
+    let short_header = decode_arrow_ipc_or_vtbarrow(b"VTBARROW123").expect_err("short header");
+    assert!(
+        short_header.contains("ShmArrowFrameHeader"),
+        "unexpected error: {short_header}"
+    );
+
+    let truncated_header = ShmArrowFrameHeader {
+        magic: *SHM_ARROW_MAGIC,
+        byte_len: (stream_bytes.len() + 64) as u64,
+    };
+    let mut truncated = Vec::new();
+    truncated.extend_from_slice(&truncated_header.to_bytes());
+    truncated.extend_from_slice(&stream_bytes);
+    let trunc_err = decode_arrow_ipc_or_vtbarrow(&truncated).expect_err("truncated frame");
+    assert!(
+        trunc_err.contains("VTBARROW frame declares"),
+        "unexpected error: {trunc_err}"
+    );
+
+    let overflow_header = ShmArrowFrameHeader {
+        magic: *SHM_ARROW_MAGIC,
+        byte_len: u64::MAX,
+    };
+    let overflow_err =
+        decode_arrow_ipc_or_vtbarrow(&overflow_header.to_bytes()).expect_err("overflow frame");
+    assert!(
+        overflow_err.contains("VTBARROW frame"),
+        "unexpected error: {overflow_err}"
+    );
 }

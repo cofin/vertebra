@@ -1840,6 +1840,32 @@ def test_build_ci_wheels_parsing_staging_and_server_profiles(tmp_path: Path) -> 
     assert "--manifest-path" in cmd
     assert str(tmp_path / "src" / "rs" / "vertebra-postgres" / "Cargo.toml") in cmd
 
+    mysql_dev_cmd = build_ci_wheels_mod._maturin_build_command(
+        maturin_bin="maturin",
+        repo_root=tmp_path,
+        package="mysql",
+        wheel_dir=tmp_path / "wheels",
+        interpreter=tmp_path / "venv" / "bin" / "python",
+        profile="dev",
+        strip=True,
+        skip_auditwheel=True,
+    )
+    feat_idx = mysql_dev_cmd.index("--features")
+    assert mysql_dev_cmd[feat_idx + 1] == "test-server"
+
+    mysql_release_cmd = build_ci_wheels_mod._maturin_build_command(
+        maturin_bin="maturin",
+        repo_root=tmp_path,
+        package="mysql",
+        wheel_dir=tmp_path / "wheels",
+        interpreter=tmp_path / "venv" / "bin" / "python",
+        profile="release",
+        strip=True,
+        skip_auditwheel=True,
+    )
+    assert "--features" not in mysql_release_cmd
+    assert "test-server" not in mysql_release_cmd
+
     fake_wheel = tmp_path / "vertebra_core-0.3.0-cp312-cp312-linux_x86_64.whl"
     with zipfile.ZipFile(fake_wheel, "w") as archive:
         archive.writestr("vertebra/_vertebra.cpython-312-x86_64-linux-gnu.so", b"FAKE_SO")

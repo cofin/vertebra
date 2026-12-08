@@ -6,7 +6,7 @@ title: "Delete Valkey aliases and dead vertebra-resp items"
 description: "Remove the eight Valkey* type aliases in vertebra-resp, rename their users to the Resp* names, and delete dead pub items in the crate."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on: []
@@ -47,8 +47,10 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T02:42:00Z"
+commit: 8a5b88ba
+last_verified_commit: 19dc7258
+verification_evidence: "cargo fmt/check/clippy/test on resp/redis/valkey"
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

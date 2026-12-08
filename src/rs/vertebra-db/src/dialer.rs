@@ -323,7 +323,7 @@ impl MetadataExchangeResponse {
 
 /// Decode a 4-byte big-endian length-prefixed AlloyDB `MetadataExchangeResponse` wire frame
 /// into a structured [`MetadataExchangeResponse`].
-pub fn decode_alloydb_metadata_response_details(
+fn decode_alloydb_metadata_response_details(
     buf: &[u8],
 ) -> Result<MetadataExchangeResponse, String> {
     if buf.len() < 4 {
@@ -565,6 +565,25 @@ fn is_valid_aws_region_label(region: &str, require_hyphen: bool) -> bool {
     is_valid_dns_label(region) && (!require_hyphen || region.contains('-'))
 }
 
+fn parse_explicit_aws_region(
+    region: Option<&str>,
+    service_label: &str,
+) -> Result<Option<String>, String> {
+    let Some(r) = region else {
+        return Ok(None);
+    };
+    if r.is_empty() || r.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "{service_label} region must be a non-empty string without whitespace"
+        ));
+    }
+    let lower = r.to_ascii_lowercase();
+    if !is_valid_aws_region_label(&lower, false) {
+        return Err(format!("invalid {service_label} region `{r}`"));
+    }
+    Ok(Some(lower))
+}
+
 fn parse_validated_port(raw_port: &str, context: &str) -> Result<u16, String> {
     let parsed = raw_port
         .parse::<u32>()
@@ -690,20 +709,34 @@ fn current_unix_timestamp_f64() -> Result<f64, String> {
         .map_err(|e| format!("system clock precedes UNIX_EPOCH: {e}"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sign_sigv4_presigned_token_rs(
-    host_header: &str,
-    region: &str,
-    service: &str,
-    action: &str,
+struct SigV4SignParams<'a> {
+    host_header: &'a str,
+    region: &'a str,
+    service: &'a str,
+    action: &'a str,
     ttl_seconds: u32,
     max_ttl_seconds: u32,
     now_ts: f64,
-    access_key_id: &str,
-    secret_access_key: &str,
-    session_token: Option<&str>,
-    db_user: Option<&str>,
-) -> Result<String, String> {
+    access_key_id: &'a str,
+    secret_access_key: &'a str,
+    session_token: Option<&'a str>,
+    db_user: Option<&'a str>,
+}
+
+fn sign_sigv4_presigned_token_rs(params: &SigV4SignParams<'_>) -> Result<String, String> {
+    let &SigV4SignParams {
+        host_header,
+        region,
+        service,
+        action,
+        ttl_seconds,
+        max_ttl_seconds,
+        now_ts,
+        access_key_id,
+        secret_access_key,
+        session_token,
+        db_user,
+    } = params;
     if access_key_id.trim().is_empty() || secret_access_key.trim().is_empty() {
         return Err(
             "AWS IAM token signing requires non-empty access_key_id and secret_access_key"
@@ -820,21 +853,7 @@ impl AwsRdsDialer {
             return Err("AWS RDS username must not be empty".to_string());
         }
 
-        let explicit_region = match region {
-            Some(r) => {
-                if r.is_empty() || r.chars().any(char::is_whitespace) {
-                    return Err(
-                        "AWS RDS region must be a non-empty string without whitespace".to_string(),
-                    );
-                }
-                let lower = r.to_ascii_lowercase();
-                if !is_valid_aws_region_label(&lower, false) {
-                    return Err(format!("invalid AWS RDS region `{r}`"));
-                }
-                Some(lower)
-            }
-            None => None,
-        };
+        let explicit_region = parse_explicit_aws_region(region, "AWS RDS")?;
 
         let rds_prefix = host
             .strip_suffix(".rds.amazonaws.com.cn")
@@ -912,19 +931,19 @@ impl AwsRdsDialer {
             None => current_unix_timestamp_f64()?,
         };
         let host_header = format!("{}:{}", self.endpoint_host, self.server_port);
-        sign_sigv4_presigned_token_rs(
-            &host_header,
-            &self.region,
-            "rds-db",
-            "connect",
+        sign_sigv4_presigned_token_rs(&SigV4SignParams {
+            host_header: &host_header,
+            region: &self.region,
+            service: "rds-db",
+            action: "connect",
             ttl_seconds,
-            AWS_RDS_MAX_TTL_SECONDS,
-            ts,
+            max_ttl_seconds: AWS_RDS_MAX_TTL_SECONDS,
+            now_ts: ts,
             access_key_id,
             secret_access_key,
             session_token,
-            Some(&self.username),
-        )
+            db_user: Some(&self.username),
+        })
     }
 }
 
@@ -958,22 +977,7 @@ impl AwsAuroraDsqlDialer {
             "AWS Aurora DSQL",
         )?;
 
-        let explicit_region = match region {
-            Some(r) => {
-                if r.is_empty() || r.chars().any(char::is_whitespace) {
-                    return Err(
-                        "AWS Aurora DSQL region must be a non-empty string without whitespace"
-                            .to_string(),
-                    );
-                }
-                let lower = r.to_ascii_lowercase();
-                if !is_valid_aws_region_label(&lower, false) {
-                    return Err(format!("invalid AWS Aurora DSQL region `{r}`"));
-                }
-                Some(lower)
-            }
-            None => None,
-        };
+        let explicit_region = parse_explicit_aws_region(region, "AWS Aurora DSQL")?;
 
         let (cluster_id, parsed_region) = if let Some(prefix) = host.strip_suffix(".on.aws") {
             let labels: Vec<&str> = prefix.split('.').collect();
@@ -1048,19 +1052,19 @@ impl AwsAuroraDsqlDialer {
             Some(v) => v,
             None => current_unix_timestamp_f64()?,
         };
-        sign_sigv4_presigned_token_rs(
-            &self.endpoint_host,
-            &self.region,
-            "dsql",
-            self.action(),
+        sign_sigv4_presigned_token_rs(&SigV4SignParams {
+            host_header: &self.endpoint_host,
+            region: &self.region,
+            service: "dsql",
+            action: self.action(),
             ttl_seconds,
-            AWS_DSQL_MAX_TTL_SECONDS,
-            ts,
+            max_ttl_seconds: AWS_DSQL_MAX_TTL_SECONDS,
+            now_ts: ts,
             access_key_id,
             secret_access_key,
             session_token,
-            None,
-        )
+            db_user: None,
+        })
     }
 }
 
@@ -1253,22 +1257,36 @@ impl AzureEntraDialer {
     fn infer_engine_and_server(
         host: &str,
     ) -> Result<Option<(AzureDatabaseEngine, String)>, String> {
-        const PG_SUFFIXES: &[&str] = &[
-            ".postgres.database.azure.com",
-            ".postgres.cosmos.azure.com",
-            ".postgres.database.chinacloudapi.cn",
-            ".postgres.database.usgovcloudapi.net",
-        ];
-        const MYSQL_SUFFIXES: &[&str] = &[
-            ".mysql.database.azure.com",
-            ".mysql.database.chinacloudapi.cn",
-            ".mysql.database.usgovcloudapi.net",
-        ];
-        const MSSQL_SUFFIXES: &[&str] = &[
-            ".database.windows.net",
-            ".sql.azuresynapse.net",
-            ".database.chinacloudapi.cn",
-            ".database.usgovcloudapi.net",
+        const ENGINE_SUFFIX_GROUPS: &[(AzureDatabaseEngine, &str, &[&str])] = &[
+            (
+                AzureDatabaseEngine::Postgres,
+                "Azure PostgreSQL",
+                &[
+                    ".postgres.database.azure.com",
+                    ".postgres.cosmos.azure.com",
+                    ".postgres.database.chinacloudapi.cn",
+                    ".postgres.database.usgovcloudapi.net",
+                ],
+            ),
+            (
+                AzureDatabaseEngine::Mysql,
+                "Azure MySQL",
+                &[
+                    ".mysql.database.azure.com",
+                    ".mysql.database.chinacloudapi.cn",
+                    ".mysql.database.usgovcloudapi.net",
+                ],
+            ),
+            (
+                AzureDatabaseEngine::Mssql,
+                "Azure SQL",
+                &[
+                    ".database.windows.net",
+                    ".sql.azuresynapse.net",
+                    ".database.chinacloudapi.cn",
+                    ".database.usgovcloudapi.net",
+                ],
+            ),
         ];
 
         const BARE_AZURE_DOMAINS: &[&str] = &[
@@ -1290,31 +1308,15 @@ impl AzureEntraDialer {
             ));
         }
 
-        for suffix in PG_SUFFIXES {
-            if let Some(prefix) = host.strip_suffix(suffix) {
-                let first = prefix.split('.').next().unwrap_or("");
-                if first.is_empty() {
-                    return Err(format!("invalid Azure PostgreSQL endpoint `{host}`"));
+        for &(engine, label, suffixes) in ENGINE_SUFFIX_GROUPS {
+            for suffix in suffixes {
+                if let Some(prefix) = host.strip_suffix(suffix) {
+                    let first = prefix.split('.').next().unwrap_or("");
+                    if first.is_empty() {
+                        return Err(format!("invalid {label} endpoint `{host}`"));
+                    }
+                    return Ok(Some((engine, first.to_string())));
                 }
-                return Ok(Some((AzureDatabaseEngine::Postgres, first.to_string())));
-            }
-        }
-        for suffix in MYSQL_SUFFIXES {
-            if let Some(prefix) = host.strip_suffix(suffix) {
-                let first = prefix.split('.').next().unwrap_or("");
-                if first.is_empty() {
-                    return Err(format!("invalid Azure MySQL endpoint `{host}`"));
-                }
-                return Ok(Some((AzureDatabaseEngine::Mysql, first.to_string())));
-            }
-        }
-        for suffix in MSSQL_SUFFIXES {
-            if let Some(prefix) = host.strip_suffix(suffix) {
-                let first = prefix.split('.').next().unwrap_or("");
-                if first.is_empty() {
-                    return Err(format!("invalid Azure SQL endpoint `{host}`"));
-                }
-                return Ok(Some((AzureDatabaseEngine::Mssql, first.to_string())));
             }
         }
         Ok(None)

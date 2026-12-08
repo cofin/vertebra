@@ -2,8 +2,8 @@
 //! and PEP 249 cursor classes (`SyncMySQLCursor`, `AsyncMySQLCursor`) for `vertebra-mysql`.
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use mysql_async::Params;
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
@@ -16,13 +16,13 @@ use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, block_on_db, ready_ok, spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_cursor::{
-    BufferedCursorState, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache, build_description_7tuple,
+    BufferedCursorState, BufferedExecutingGuard, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache,
+    build_description_7tuple, lock_state, rows_to_tuples,
 };
 use vertebra_db::py_errors::{cursor_interface_err, cursor_programming_err};
 
 use crate::client::{
-    DecodedCell, DecodedResultSet, MYSQL_COMPLETION_DRAINER_ATTR, MySQLClientCore,
-    py_param_to_mysql_value,
+    DecodedResultSet, MYSQL_COMPLETION_DRAINER_ATTR, MySQLClientCore, py_param_to_mysql_value,
 };
 use crate::errors::MySQLError;
 
@@ -42,7 +42,7 @@ pub(crate) fn store_result_set(
     } else {
         let description = describe_columns(py, &rs.columns)?;
         let rowcount = i64::try_from(rs.rows.len()).unwrap_or(i64::MAX);
-        let rows = rows_to_tuples(py, rs.rows)?;
+        let rows = rows_to_tuples(py, rs.rows, |py, cell| cell.into_py_any(py))?;
         state.store(Some(description), rows, rowcount, lastrowid);
     }
     Ok(())
@@ -56,22 +56,6 @@ pub(crate) fn describe_columns(py: Python<'_>, columns: &[(String, u8)]) -> PyRe
         entries.push((name.as_str(), Some(tc), None));
     }
     build_description_7tuple(py, entries)
-}
-
-/// Convert decoded MySQL rows into Python tuple objects once.
-pub(crate) fn rows_to_tuples(
-    py: Python<'_>,
-    rows: Vec<Vec<DecodedCell>>,
-) -> PyResult<Vec<Py<PyTuple>>> {
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut cells = Vec::with_capacity(row.len());
-        for cell in row {
-            cells.push(cell.into_py_any(py)?);
-        }
-        out.push(PyTuple::new(py, cells)?.unbind());
-    }
-    Ok(out)
 }
 
 /// Compiled named-parameter rewrite plan for a single SQL string.
@@ -531,34 +515,169 @@ pub fn compile_binds(
     Ok((rewritten_sql.into_owned(), tuple))
 }
 
-/// Synchronous PEP 249 cursor backed by [`MySQLClientCore`].
-#[pyclass(module = "vertebra._mysql", frozen, immutable_type, weakref)]
-pub struct SyncMySQLCursor {
-    core: Arc<MySQLClientCore>,
-    state: Mutex<BufferedCursorState>,
-    execute_lock: Mutex<()>,
+struct MySQLCursorCore {
+    client: Arc<MySQLClientCore>,
+    state: Arc<Mutex<BufferedCursorState>>,
     lazy_begin: bool,
 }
 
-impl SyncMySQLCursor {
-    pub(crate) const fn new(core: Arc<MySQLClientCore>, lazy_begin: bool) -> Self {
+impl MySQLCursorCore {
+    fn new(client: Arc<MySQLClientCore>, lazy_begin: bool) -> Self {
         Self {
-            core,
-            state: Mutex::new(BufferedCursorState::new()),
-            execute_lock: Mutex::new(()),
+            client,
+            state: Arc::new(Mutex::new(BufferedCursorState::new())),
             lazy_begin,
         }
     }
 
+    fn state(&self) -> MutexGuard<'_, BufferedCursorState> {
+        lock_state(&self.state)
+    }
+
+    fn state_arc(&self) -> &Arc<Mutex<BufferedCursorState>> {
+        &self.state
+    }
+
     fn ensure_open(&self, py: Python<'_>) -> PyResult<()> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.ensure_open(py)
+        self.state().ensure_open(py)
     }
 
     fn clear_on_error(&self, err: PyErr) -> PyErr {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.clear_result();
+        self.state().clear_result();
         err
+    }
+
+    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
+        self.state().description(py)
+    }
+
+    fn rowcount(&self) -> i64 {
+        self.state().rowcount()
+    }
+
+    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.state().lastrowid(py)
+    }
+
+    fn arraysize(&self) -> usize {
+        self.state().arraysize()
+    }
+
+    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
+        self.state().set_arraysize(py, value)
+    }
+
+    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
+        self.state().fetchone(py)
+    }
+
+    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
+        self.state().fetchmany(py, size)
+    }
+
+    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        self.state().fetchall(py)
+    }
+
+    fn close(&self) {
+        self.state().close();
+    }
+
+    fn prepare_execute(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Arc<MySQLClientCore>, bool, String, Params)> {
+        let (norm_sql, bound_params) =
+            prepare_cursor_params(py, sql, params).map_err(|err| self.clear_on_error(err))?;
+        Ok((
+            Arc::clone(&self.client),
+            self.lazy_begin,
+            norm_sql,
+            bound_params,
+        ))
+    }
+
+    fn prepare_executemany(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        seq_of_params: &Bound<'_, PyAny>,
+    ) -> PyResult<(Arc<MySQLClientCore>, bool, String, Vec<Params>)> {
+        let (norm_sql, compiled_sets) = prepare_cursor_many_params(py, sql, seq_of_params)
+            .map_err(|err| self.clear_on_error(err))?;
+        Ok((
+            Arc::clone(&self.client),
+            self.lazy_begin,
+            norm_sql,
+            compiled_sets,
+        ))
+    }
+
+    fn install_result_set(
+        state: &mut BufferedCursorState,
+        py: Python<'_>,
+        rs: DecodedResultSet,
+    ) -> PyResult<()> {
+        if state.closed {
+            state.clear_result();
+            Ok(())
+        } else if let Err(err) = store_result_set(state, py, rs) {
+            state.clear_result();
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn install_many_count(state: &mut BufferedCursorState, total: u64) {
+        if state.closed {
+            state.clear_result();
+        } else {
+            let rowcount = i64::try_from(total).unwrap_or(i64::MAX);
+            state.store(None, Vec::new(), rowcount, None);
+        }
+    }
+}
+
+async fn run_mysql_execute(
+    client: Arc<MySQLClientCore>,
+    lazy_begin: bool,
+    norm_sql: String,
+    bound_params: Params,
+) -> Result<DecodedResultSet, MySQLError> {
+    if lazy_begin && !client.in_transaction() {
+        client.begin(None, false).await?;
+    }
+    client.execute_result_set(norm_sql, bound_params).await
+}
+
+async fn run_mysql_executemany(
+    client: Arc<MySQLClientCore>,
+    lazy_begin: bool,
+    norm_sql: String,
+    compiled_sets: Vec<Params>,
+) -> Result<u64, MySQLError> {
+    if lazy_begin && !client.in_transaction() {
+        client.begin(None, false).await?;
+    }
+    client.execute_many_batch(norm_sql, compiled_sets).await
+}
+
+/// Synchronous PEP 249 cursor backed by [`MySQLClientCore`].
+#[pyclass(module = "vertebra._mysql", frozen, immutable_type, weakref)]
+pub struct SyncMySQLCursor {
+    core: MySQLCursorCore,
+    execute_lock: Mutex<()>,
+}
+
+impl SyncMySQLCursor {
+    pub(crate) fn new(core: Arc<MySQLClientCore>, lazy_begin: bool) -> Self {
+        Self {
+            core: MySQLCursorCore::new(core, lazy_begin),
+            execute_lock: Mutex::new(()),
+        }
     }
 }
 
@@ -566,38 +685,27 @@ impl SyncMySQLCursor {
 impl SyncMySQLCursor {
     #[getter]
     pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.description.as_ref().map(|d| d.clone_ref(py))
+        self.core.description(py)
     }
 
     #[getter]
     pub fn rowcount(&self) -> i64 {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .rowcount
+        self.core.rowcount()
     }
 
     #[getter]
     pub fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.lastrowid.as_ref().map(|id| id.clone_ref(py))
+        self.core.lastrowid(py)
     }
 
     #[getter]
     pub fn arraysize(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .arraysize
+        self.core.arraysize()
     }
 
     #[setter]
     pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set_arraysize(py, value)
+        self.core.set_arraysize(py, value)
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
@@ -608,32 +716,25 @@ impl SyncMySQLCursor {
     ) -> PyResult<Bound<'py, Self>> {
         let py = slf.py();
         let this = slf.get();
-        this.ensure_open(py)?;
-        let (norm_sql, bound_params) =
-            prepare_cursor_params(py, sql, params).map_err(|err| this.clear_on_error(err))?;
+        this.core.ensure_open(py)?;
+        let (client, lazy_begin, norm_sql, bound_params) =
+            this.core.prepare_execute(py, sql, params)?;
 
-        let core = Arc::clone(&this.core);
-        let lazy_begin = this.lazy_begin;
         let execute_lock = &this.execute_lock;
         let result = py.detach(|| {
             let _gate = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            block_on_db(async move {
-                if lazy_begin && !core.in_transaction() {
-                    core.begin(None, false).await?;
-                }
-                core.execute_result_set(norm_sql, bound_params).await
-            })
+            block_on_db(run_mysql_execute(
+                client,
+                lazy_begin,
+                norm_sql,
+                bound_params,
+            ))
         });
 
-        let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = this.core.state();
         match result {
             Ok(rs) => {
-                if state.closed {
-                    state.clear_result();
-                } else if let Err(err) = store_result_set(&mut state, py, rs) {
-                    state.clear_result();
-                    return Err(err);
-                }
+                MySQLCursorCore::install_result_set(&mut state, py, rs)?;
                 Ok(slf.clone())
             }
             Err(err) => {
@@ -650,39 +751,32 @@ impl SyncMySQLCursor {
     ) -> PyResult<Bound<'py, Self>> {
         let py = slf.py();
         let this = slf.get();
-        this.ensure_open(py)?;
-        let (norm_sql, compiled_sets) = prepare_cursor_many_params(py, sql, seq_of_params)
-            .map_err(|err| this.clear_on_error(err))?;
+        this.core.ensure_open(py)?;
+        let (client, lazy_begin, norm_sql, compiled_sets) =
+            this.core.prepare_executemany(py, sql, seq_of_params)?;
 
         if compiled_sets.is_empty() {
-            let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = this.core.state();
             state.ensure_open(py)?;
             state.store(None, Vec::new(), 0, None);
             return Ok(slf.clone());
         }
 
-        let core = Arc::clone(&this.core);
-        let lazy_begin = this.lazy_begin;
         let execute_lock = &this.execute_lock;
         let result = py.detach(|| {
             let _gate = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            block_on_db(async move {
-                if lazy_begin && !core.in_transaction() {
-                    core.begin(None, false).await?;
-                }
-                core.execute_many_batch(norm_sql, compiled_sets).await
-            })
+            block_on_db(run_mysql_executemany(
+                client,
+                lazy_begin,
+                norm_sql,
+                compiled_sets,
+            ))
         });
 
-        let mut state = this.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = this.core.state();
         match result {
             Ok(total) => {
-                if state.closed {
-                    state.clear_result();
-                } else {
-                    let rowcount = i64::try_from(total).unwrap_or(i64::MAX);
-                    state.store(None, Vec::new(), rowcount, None);
-                }
+                MySQLCursorCore::install_many_count(&mut state, total);
                 Ok(slf.clone())
             }
             Err(err) => {
@@ -693,26 +787,20 @@ impl SyncMySQLCursor {
     }
 
     pub fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.fetchone(py)
+        self.core.fetchone(py)
     }
 
     #[pyo3(signature = (size = None))]
     pub fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.fetchmany(py, size)
+        self.core.fetchmany(py, size)
     }
 
     pub fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.fetchall(py)
+        self.core.fetchall(py)
     }
 
     pub fn close(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .close();
+        self.core.close();
     }
 
     pub fn __enter__<'py>(slf: &Bound<'py, Self>) -> Bound<'py, Self> {
@@ -732,85 +820,51 @@ impl SyncMySQLCursor {
     }
 }
 
-struct ExecutingGuard {
-    state: Arc<Mutex<BufferedCursorState>>,
-    executing: Arc<AtomicBool>,
-    settled: bool,
-}
-
-impl ExecutingGuard {
-    fn try_acquire(
-        py: Python<'_>,
-        state: &Arc<Mutex<BufferedCursorState>>,
-        executing: &Arc<AtomicBool>,
-    ) -> PyResult<Self> {
-        if executing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(cursor_interface_err(py, "cursor is already executing"));
-        }
-        Ok(Self {
-            state: Arc::clone(state),
-            executing: Arc::clone(executing),
-            settled: false,
-        })
-    }
-
-    fn settle_with<F>(mut self, apply: F) -> PyResult<()>
-    where
-        F: FnOnce(&mut BufferedCursorState) -> PyResult<()>,
-    {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let res = apply(&mut state);
-        if res.is_err() {
-            state.clear_result();
-        }
-        self.settled = true;
-        drop(state);
-        res
-    }
-
-    fn clear_and_settle(mut self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.clear_result();
-        self.settled = true;
-    }
-}
-
-impl Drop for ExecutingGuard {
-    fn drop(&mut self) {
-        if !self.settled {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.clear_result();
-            self.settled = true;
-        }
-        self.executing.store(false, Ordering::Release);
-    }
-}
-
 /// Asynchronous PEP 249 cursor backed by [`MySQLClientCore`] and `vertebra_db::py_async`.
 #[pyclass(module = "vertebra._mysql", frozen, immutable_type, weakref)]
 pub struct AsyncMySQLCursor {
-    core: Arc<MySQLClientCore>,
-    state: Arc<Mutex<BufferedCursorState>>,
+    core: MySQLCursorCore,
     executing: Arc<AtomicBool>,
-    lazy_begin: bool,
 }
 
 impl AsyncMySQLCursor {
     pub(crate) fn new(core: Arc<MySQLClientCore>, lazy_begin: bool) -> Self {
         Self {
-            core,
-            state: Arc::new(Mutex::new(BufferedCursorState::new())),
+            core: MySQLCursorCore::new(core, lazy_begin),
             executing: Arc::new(AtomicBool::new(false)),
-            lazy_begin,
         }
     }
 
-    fn ensure_open(&self, py: Python<'_>) -> PyResult<()> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.ensure_open(py)
+    fn spawn_many_task<Fut>(
+        py: Python<'_>,
+        cursor_obj: Py<PyAny>,
+        guard: BufferedExecutingGuard,
+        fut: Fut,
+    ) -> PyResult<TaskAwaitable>
+    where
+        Fut: std::future::Future<Output = Result<u64, MySQLError>> + Send + 'static,
+    {
+        spawn_rust_db_task_with_attr(
+            py,
+            async move {
+                match fut.await {
+                    Ok(total) => Ok((total, guard)),
+                    Err(err) => Err((err, guard)),
+                }
+            },
+            move |_py, (total, guard): (u64, BufferedExecutingGuard)| {
+                guard.settle_with(|state| {
+                    MySQLCursorCore::install_many_count(state, total);
+                    Ok(())
+                })?;
+                Ok(cursor_obj)
+            },
+            |py, (err, guard): (MySQLError, BufferedExecutingGuard)| {
+                guard.clear_and_settle();
+                err.to_py_err(py)
+            },
+            MYSQL_COMPLETION_DRAINER_ATTR,
+        )
     }
 }
 
@@ -818,38 +872,27 @@ impl AsyncMySQLCursor {
 impl AsyncMySQLCursor {
     #[getter]
     pub fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.description.as_ref().map(|d| d.clone_ref(py))
+        self.core.description(py)
     }
 
     #[getter]
     pub fn rowcount(&self) -> i64 {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .rowcount
+        self.core.rowcount()
     }
 
     #[getter]
     pub fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.lastrowid.as_ref().map(|id| id.clone_ref(py))
+        self.core.lastrowid(py)
     }
 
     #[getter]
     pub fn arraysize(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .arraysize
+        self.core.arraysize()
     }
 
     #[setter]
     pub fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set_arraysize(py, value)
+        self.core.set_arraysize(py, value)
     }
 
     #[pyo3(signature = (sql, params = None), text_signature = "($self, sql, params=())")]
@@ -860,39 +903,26 @@ impl AsyncMySQLCursor {
     ) -> PyResult<TaskAwaitable> {
         let py = slf.py();
         let this = slf.get();
-        this.ensure_open(py)?;
-        let guard = ExecutingGuard::try_acquire(py, &this.state, &this.executing)?;
-        let (norm_sql, bound_params) = prepare_cursor_params(py, sql, params)?;
+        this.core.ensure_open(py)?;
+        let guard =
+            BufferedExecutingGuard::try_acquire(py, this.core.state_arc(), &this.executing)?;
+        let (client, lazy_begin, norm_sql, bound_params) =
+            this.core.prepare_execute(py, sql, params)?;
 
         let cursor_obj = slf.clone().into_any().unbind();
-        let core = Arc::clone(&this.core);
-        let lazy_begin = this.lazy_begin;
         spawn_rust_db_task_with_attr(
             py,
             async move {
-                if lazy_begin
-                    && !core.in_transaction()
-                    && let Err(err) = core.begin(None, false).await
-                {
-                    return Err((err, guard));
-                }
-                match core.execute_result_set(norm_sql, bound_params).await {
+                match run_mysql_execute(client, lazy_begin, norm_sql, bound_params).await {
                     Ok(rs) => Ok((rs, guard)),
                     Err(err) => Err((err, guard)),
                 }
             },
-            move |py, (rs, guard): (DecodedResultSet, ExecutingGuard)| {
-                guard.settle_with(|state| {
-                    if state.closed {
-                        state.clear_result();
-                        Ok(())
-                    } else {
-                        store_result_set(state, py, rs)
-                    }
-                })?;
+            move |py, (rs, guard): (DecodedResultSet, BufferedExecutingGuard)| {
+                guard.settle_with(|state| MySQLCursorCore::install_result_set(state, py, rs))?;
                 Ok(cursor_obj)
             },
-            |py, (err, guard): (MySQLError, ExecutingGuard)| {
+            |py, (err, guard): (MySQLError, BufferedExecutingGuard)| {
                 guard.clear_and_settle();
                 err.to_py_err(py)
             },
@@ -907,101 +937,43 @@ impl AsyncMySQLCursor {
     ) -> PyResult<TaskAwaitable> {
         let py = slf.py();
         let this = slf.get();
-        this.ensure_open(py)?;
-        let guard = ExecutingGuard::try_acquire(py, &this.state, &this.executing)?;
-        let (norm_sql, compiled_sets) = prepare_cursor_many_params(py, sql, seq_of_params)?;
+        this.core.ensure_open(py)?;
+        let guard =
+            BufferedExecutingGuard::try_acquire(py, this.core.state_arc(), &this.executing)?;
+        let (client, lazy_begin, norm_sql, compiled_sets) =
+            this.core.prepare_executemany(py, sql, seq_of_params)?;
 
         let cursor_obj = slf.clone().into_any().unbind();
         if compiled_sets.is_empty() {
-            return spawn_rust_db_task_with_attr(
-                py,
-                async move { Ok::<(u64, ExecutingGuard), (MySQLError, ExecutingGuard)>((0, guard)) },
-                move |_py, (total, guard): (u64, ExecutingGuard)| {
-                    guard.settle_with(|state| {
-                        if state.closed {
-                            state.clear_result();
-                        } else {
-                            let rowcount = i64::try_from(total).unwrap_or(i64::MAX);
-                            state.store(None, Vec::new(), rowcount, None);
-                        }
-                        Ok(())
-                    })?;
-                    Ok(cursor_obj)
-                },
-                |py, (err, guard): (MySQLError, ExecutingGuard)| {
-                    guard.clear_and_settle();
-                    err.to_py_err(py)
-                },
-                MYSQL_COMPLETION_DRAINER_ATTR,
-            );
+            return Self::spawn_many_task(py, cursor_obj, guard, async { Ok(0) });
         }
 
-        let core = Arc::clone(&this.core);
-        let lazy_begin = this.lazy_begin;
-        spawn_rust_db_task_with_attr(
+        Self::spawn_many_task(
             py,
-            async move {
-                if lazy_begin
-                    && !core.in_transaction()
-                    && let Err(err) = core.begin(None, false).await
-                {
-                    return Err((err, guard));
-                }
-                match core.execute_many_batch(norm_sql, compiled_sets).await {
-                    Ok(total) => Ok((total, guard)),
-                    Err(err) => Err((err, guard)),
-                }
-            },
-            move |_py, (total, guard): (u64, ExecutingGuard)| {
-                guard.settle_with(|state| {
-                    if state.closed {
-                        state.clear_result();
-                    } else {
-                        let rowcount = i64::try_from(total).unwrap_or(i64::MAX);
-                        state.store(None, Vec::new(), rowcount, None);
-                    }
-                    Ok(())
-                })?;
-                Ok(cursor_obj)
-            },
-            |py, (err, guard): (MySQLError, ExecutingGuard)| {
-                guard.clear_and_settle();
-                err.to_py_err(py)
-            },
-            MYSQL_COMPLETION_DRAINER_ATTR,
+            cursor_obj,
+            guard,
+            run_mysql_executemany(client, lazy_begin, norm_sql, compiled_sets),
         )
     }
 
     pub fn fetchone(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let row = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.fetchone(py)?
-        };
+        let row = self.core.fetchone(py)?;
         ready_ok(py, row.map_or_else(|| py.None(), Py::into_any))
     }
 
     #[pyo3(signature = (size = None))]
     pub fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.fetchmany(py, size)?
-        };
+        let rows = self.core.fetchmany(py, size)?;
         ready_ok(py, rows.into_any())
     }
 
     pub fn fetchall(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.fetchall(py)?
-        };
+        let rows = self.core.fetchall(py)?;
         ready_ok(py, rows.into_any())
     }
 
     pub fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .close();
+        self.core.close();
         ready_ok(py, py.None())
     }
 }
@@ -1017,6 +989,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::DecodedCell;
 
     fn err_type_name(py: Python<'_>, err: &PyErr) -> String {
         err.get_type(py)
@@ -1153,6 +1126,7 @@ mod tests {
                     DecodedCell::Int(7),
                     DecodedCell::Text("alice".to_string()),
                 ]],
+                |py, cell| cell.into_py_any(py),
             )
             .unwrap();
             assert_eq!(rows.len(), 1);

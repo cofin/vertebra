@@ -1,6 +1,5 @@
 //! PostgreSQL Protocol 3.0 simple-query collector, command-tag parser, and `ErrorResponse` decoder.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::BytesMut;
@@ -390,9 +389,4 @@ impl SimpleQueryCollector {
         }
         Ok(self.results)
     }
-}
-
-/// Convenience helper to build a [`CodecContext`] from a `BTreeMap` parameter snapshot.
-pub fn context_from_btree(params: &BTreeMap<String, String>) -> CodecContext {
-    CodecContext::from_parameters(params)
 }

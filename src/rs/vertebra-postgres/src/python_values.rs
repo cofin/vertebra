@@ -4,7 +4,8 @@ use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType,
+    PyBool, PyByteArray, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDict, PyFloat, PyInt, PyList,
+    PyString, PyTime, PyTimeAccess, PyTuple, PyType, PyTzInfoAccess,
 };
 
 use crate::codecs::array::MAX_ARRAY_DIMS;
@@ -273,6 +274,15 @@ fn extract_u32_no_bool(obj: &Bound<'_, PyAny>, field: &str) -> Result<u32, Postg
         .map_err(|_| PostgresError::Data(format!("{field} is outside 0..=4294967295")))
 }
 
+fn attr<T>(obj: &Bound<'_, PyAny>, name: &Bound<'_, PyString>) -> Result<T, PostgresError>
+where
+    T: for<'py> FromPyObjectOwned<'py>,
+{
+    obj.getattr(name)
+        .and_then(|v| v.extract::<T>().map_err(Into::into))
+        .map_err(|e| PostgresError::Data(e.to_string()))
+}
+
 fn extract_positive_u32_attr(obj: &Bound<'_, PyAny>, attr: &str) -> Result<u32, PostgresError> {
     let val = obj
         .getattr(attr)
@@ -400,9 +410,18 @@ pub fn extract_pg_value(
                 "cannot bind datetime.date to non-DATE target OID {oid}"
             )));
         }
-        let year: i32 = obj.getattr("year").unwrap().extract().unwrap();
-        let month: u8 = obj.getattr("month").unwrap().extract().unwrap();
-        let day: u8 = obj.getattr("day").unwrap().extract().unwrap();
+        let (year, month, day) = if obj.is_exact_instance_of::<PyDate>() {
+            let date = obj
+                .cast::<PyDate>()
+                .map_err(|e| PostgresError::Data(e.to_string()))?;
+            (date.get_year(), date.get_month(), date.get_day())
+        } else {
+            (
+                attr(obj, pyo3::intern!(py, "year"))?,
+                attr(obj, pyo3::intern!(py, "month"))?,
+                attr(obj, pyo3::intern!(py, "day"))?,
+            )
+        };
         let days = ymd_to_pg_days(year, month, day)?;
         return Ok(PgValue::Date(days));
     }
@@ -418,18 +437,37 @@ pub fn extract_pg_value(
                 "cannot bind datetime.time to non-TIME target OID {oid}"
             )));
         }
-        let tzinfo = obj
-            .getattr("tzinfo")
-            .map_err(|e| PostgresError::Data(e.to_string()))?;
-        if !tzinfo.is_none() {
-            return Err(PostgresError::Data(
-                "timezone-aware datetime.time (TIMETZ) is not supported".to_string(),
-            ));
-        }
-        let hour: i64 = obj.getattr("hour").unwrap().extract().unwrap();
-        let minute: i64 = obj.getattr("minute").unwrap().extract().unwrap();
-        let second: i64 = obj.getattr("second").unwrap().extract().unwrap();
-        let micro: i64 = obj.getattr("microsecond").unwrap().extract().unwrap();
+        let (hour, minute, second, micro) = if obj.is_exact_instance_of::<PyTime>() {
+            let time = obj
+                .cast::<PyTime>()
+                .map_err(|e| PostgresError::Data(e.to_string()))?;
+            if time.get_tzinfo().is_some() {
+                return Err(PostgresError::Data(
+                    "timezone-aware datetime.time (TIMETZ) is not supported".to_string(),
+                ));
+            }
+            (
+                i64::from(time.get_hour()),
+                i64::from(time.get_minute()),
+                i64::from(time.get_second()),
+                i64::from(time.get_microsecond()),
+            )
+        } else {
+            let tzinfo = obj
+                .getattr(pyo3::intern!(py, "tzinfo"))
+                .map_err(|e| PostgresError::Data(e.to_string()))?;
+            if !tzinfo.is_none() {
+                return Err(PostgresError::Data(
+                    "timezone-aware datetime.time (TIMETZ) is not supported".to_string(),
+                ));
+            }
+            (
+                attr(obj, pyo3::intern!(py, "hour"))?,
+                attr(obj, pyo3::intern!(py, "minute"))?,
+                attr(obj, pyo3::intern!(py, "second"))?,
+                attr(obj, pyo3::intern!(py, "microsecond"))?,
+            )
+        };
         let us = ((hour * 3600 + minute * 60 + second) * 1_000_000) + micro;
         return Ok(PgValue::Time(validate_time_micros(us)?));
     }
@@ -452,9 +490,9 @@ pub fn extract_pg_value(
                 "cannot bind PgInterval to non-INTERVAL target OID {oid}"
             )));
         }
-        let months: i32 = obj.getattr("months").unwrap().extract().unwrap();
-        let days: i32 = obj.getattr("days").unwrap().extract().unwrap();
-        let microseconds: i64 = obj.getattr("microseconds").unwrap().extract().unwrap();
+        let months: i32 = attr(obj, pyo3::intern!(py, "months"))?;
+        let days: i32 = attr(obj, pyo3::intern!(py, "days"))?;
+        let microseconds: i64 = attr(obj, pyo3::intern!(py, "microseconds"))?;
         return Ok(PgValue::Interval {
             months,
             days,
@@ -754,14 +792,27 @@ fn extract_py_datetime(
     types: &CachedPythonTypes,
     target: Option<u32>,
 ) -> Result<PgValue, PostgresError> {
-    let tzinfo = obj
-        .getattr("tzinfo")
-        .map_err(|e| PostgresError::Data(e.to_string()))?;
-    let is_aware = !tzinfo.is_none()
-        && !tzinfo
-            .call_method1("utcoffset", (obj,))
-            .map_err(|e| PostgresError::Data(e.to_string()))?
-            .is_none();
+    let is_aware = if obj.is_exact_instance_of::<PyDateTime>() {
+        let dt = obj
+            .cast::<PyDateTime>()
+            .map_err(|e| PostgresError::Data(e.to_string()))?;
+        match dt.get_tzinfo() {
+            Some(tzinfo) => !tzinfo
+                .call_method1(pyo3::intern!(py, "utcoffset"), (obj,))
+                .map_err(|e| PostgresError::Data(e.to_string()))?
+                .is_none(),
+            None => false,
+        }
+    } else {
+        let tzinfo = obj
+            .getattr(pyo3::intern!(py, "tzinfo"))
+            .map_err(|e| PostgresError::Data(e.to_string()))?;
+        !tzinfo.is_none()
+            && !tzinfo
+                .call_method1(pyo3::intern!(py, "utcoffset"), (obj,))
+                .map_err(|e| PostgresError::Data(e.to_string()))?
+                .is_none()
+    };
 
     if is_aware {
         if let Some(oid) = target
@@ -772,9 +823,12 @@ fn extract_py_datetime(
             )));
         }
         let utc_dt = obj
-            .call_method1("astimezone", (types.timezone_utc.bind(py),))
+            .call_method1(
+                pyo3::intern!(py, "astimezone"),
+                (types.timezone_utc.bind(py),),
+            )
             .map_err(|e| PostgresError::Data(format!("datetime.astimezone(UTC) failed: {e}")))?;
-        let us = py_datetime_fields_to_pg_micros(&utc_dt)?;
+        let us = py_datetime_fields_to_pg_micros(py, &utc_dt)?;
         Ok(PgValue::TimestampTz(us))
     } else {
         if let Some(oid) = target
@@ -784,19 +838,40 @@ fn extract_py_datetime(
                 "cannot bind naive datetime to non-TIMESTAMP target OID {oid}"
             )));
         }
-        let us = py_datetime_fields_to_pg_micros(obj)?;
+        let us = py_datetime_fields_to_pg_micros(py, obj)?;
         Ok(PgValue::Timestamp(us))
     }
 }
 
-fn py_datetime_fields_to_pg_micros(dt: &Bound<'_, PyAny>) -> Result<i64, PostgresError> {
-    let year: i32 = dt.getattr("year").unwrap().extract().unwrap();
-    let month: u8 = dt.getattr("month").unwrap().extract().unwrap();
-    let day: u8 = dt.getattr("day").unwrap().extract().unwrap();
-    let hour: i64 = dt.getattr("hour").unwrap().extract().unwrap();
-    let minute: i64 = dt.getattr("minute").unwrap().extract().unwrap();
-    let second: i64 = dt.getattr("second").unwrap().extract().unwrap();
-    let micro: i64 = dt.getattr("microsecond").unwrap().extract().unwrap();
+fn py_datetime_fields_to_pg_micros(
+    py: Python<'_>,
+    dt: &Bound<'_, PyAny>,
+) -> Result<i64, PostgresError> {
+    let (year, month, day, hour, minute, second, micro) = if dt.is_exact_instance_of::<PyDateTime>()
+    {
+        let dt = dt
+            .cast::<PyDateTime>()
+            .map_err(|e| PostgresError::Data(e.to_string()))?;
+        (
+            dt.get_year(),
+            dt.get_month(),
+            dt.get_day(),
+            i64::from(dt.get_hour()),
+            i64::from(dt.get_minute()),
+            i64::from(dt.get_second()),
+            i64::from(dt.get_microsecond()),
+        )
+    } else {
+        (
+            attr(dt, pyo3::intern!(py, "year"))?,
+            attr(dt, pyo3::intern!(py, "month"))?,
+            attr(dt, pyo3::intern!(py, "day"))?,
+            attr(dt, pyo3::intern!(py, "hour"))?,
+            attr(dt, pyo3::intern!(py, "minute"))?,
+            attr(dt, pyo3::intern!(py, "second"))?,
+            attr(dt, pyo3::intern!(py, "microsecond"))?,
+        )
+    };
     let days = i64::from(ymd_to_pg_days(year, month, day)?);
     let time_us = ((hour * 3600 + minute * 60 + second) * 1_000_000) + micro;
     Ok(days * MICROS_PER_DAY + time_us)
@@ -1485,7 +1560,7 @@ pub fn query_result_to_python(py: Python<'_>, result: &QueryResult) -> PyResult<
     let status_str = match result.transaction_status {
         TransactionStatus::Idle => "I",
         TransactionStatus::InTransaction => "T",
-        TransactionStatus::FailedTransaction => "E",
+        TransactionStatus::Failed => "E",
     };
 
     let py_result = types.postgres_query_result.bind(py).call1((

@@ -23,9 +23,6 @@ struct ConnectionInfoResponse {
     psc_dns_name: Option<String>,
     #[serde(default, rename = "pscAutoDnsName")]
     psc_auto_dns_name: Option<String>,
-    #[allow(dead_code)]
-    #[serde(default, rename = "instanceUid")]
-    instance_uid: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
