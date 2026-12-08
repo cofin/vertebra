@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-06T06:15:00Z"
+    commit: c111e2ea
   - by: agent:docs-okf-specialist
     at: "2026-12-01T21:59:00Z"
     commit: ebe14eed
@@ -44,12 +47,12 @@ sources:
   - id: src-server-worker-py
     resource: src/py/vertebra/server/worker.py
     title: "Python implementation module (src/py/vertebra/server/worker.py)"
-  - id: src-server-dispatch-py
-    resource: src/py/vertebra/server/_dispatch.py
-    title: "Python implementation module (src/py/vertebra/server/_dispatch.py)"
+  - id: src-server-responses-py
+    resource: src/py/vertebra/server/_responses.py
+    title: "Worker executor lifecycle and response dispatch (src/py/vertebra/server/_responses.py)"
   - id: src-server-mounts-py
     resource: src/py/vertebra/server/_mounts.py
-    title: "Lazy import-string mount specification and resolution (src/py/vertebra/server/_mounts.py)"
+    title: "Mount specification, lazy resolution, and sharded mount runners (src/py/vertebra/server/_mounts.py)"
   - id: src-server-loops-py
     resource: src/py/vertebra/server/_loops.py
     title: "Python implementation module (src/py/vertebra/server/_loops.py)"
@@ -107,7 +110,7 @@ This chapter covers the Python runtime that launches `vertebra-server` and execu
    - Single-shard async/ASGI/RSGI/co-located-worker mode with a request `notify_fd >= 0`: runs `_run_inline_event_loop` splitting `_on_notify_readable` on `loop.add_reader(notify_fd, ...)` and `_drain_batches` (up to `_INLINE_DRAIN_BUDGET = 16` batches per turn with a 1-turn `call_soon` grace check before Dekker `prepare_request_sleep` / `cancel_request_sleep`).
    - Multi-loop free-threaded pools or platforms without a `notify_fd` (such as Windows): polls `get_batch` and dispatches async work via `EventLoopPool` (`spawn_batch` / `drive_*_batch`).
    - Pure-sync (`all_sync_native`) and mixed sync/async (`native_only`) native routes share a single-pass dispatch path flushing sync replies via `submit_batch_raw` and stepping async replies via `drive_native_batch`; single-root ASGI/RSGI/WSGI mounts call `drive_asgi_batch`, `drive_rsgi_batch`, or `drive_wsgi_batch` directly.
-5. On exit, stops co-located `WorkerRunner`, closes `lifespan_stack` (`AsgiLifespan` shutdown), shuts down the per-worker sync `executor` and cached `shutdown_worker_executor(wait=True)`, calls `shutdown_wsgi_executor()`, and calls `loop_pool.stop()`.
+5. On exit, stops co-located `WorkerRunner`, closes `lifespan_stack` (`AsgiLifespan` shutdown), shuts down the per-worker sync `executor` and cached [`shutdown_worker_executor(wait=True)`](../../../../../src/py/vertebra/server/_responses.py)[^src-server-responses-py], calls `shutdown_wsgi_executor()`, and calls `loop_pool.stop()`.
 
 ## Event Loops, Telemetry & Free-Threaded Sharding
 
@@ -115,7 +118,7 @@ This chapter covers the Python runtime that launches `vertebra-server` and execu
 - **GIL Auditing (`_gil_audit.py`)**: [`is_free_threaded()` and `GilAuditReport`](../../../../../src/py/vertebra/server/_gil_audit.py)[^src-server-gil-audit-py] compare GIL state across imports, flag newly imported native extensions as suspects if the GIL re-enabled, and raise `RuntimeError` under `VERTEBRA_STRICT_FREE_THREADING=1`.
 - **`EventLoopPool` & Call-Graph Snapshots**: Runs inline on the caller thread when `size == 1` (`inline_single_loop=True`), or spawns daemon threads `vertebra-event-loop-{i}` coalescing batch wakeups via one `call_soon_threadsafe` per target loop. `stop()` cancels pending tasks and calls `_drain_loop()` (`shutdown_asyncgens`). `capture_loop_task_snapshots()` and `format_task_call_graphs()` use Python 3.14+ `asyncio.capture_call_graph` with `Task.get_stack(limit=8)` fallback on 3.12–3.13. [`WorkerRunner`](../../../../../src/py/vertebra/server/lanes.py)[^src-server-lanes-py] names lane tasks `vertebra.worker.lane.{lane}.{seq}`.
 - **Loop Telemetry (`telemetry/otel.py`)**: [`EventLoopMetricSample` and `EventLoopRecorder`](../../../../../src/py/vertebra/telemetry/otel.py)[^src-telemetry-otel-py] track lag histograms, active-task snapshots, `zuvloop` telemetry callbacks, and optional `opentelemetry.metrics` instruments (`vertebra.loop.lag_ms`, `vertebra.loop.active_tasks`).
-- **Sharded ASGI Mounts**: When `EventLoopPool` has multiple shards, `_instantiate_mount_runners` creates `_AsgiMountRunner`, wrapping one `AsgiRunner` (bound to `pool.primary_loop`) and dispatching across shards via `pool.schedule_batch` / `pool.next_loop()`. Buffered batch calls wait up to `VERTEBRA_ASGI_BATCH_TIMEOUT` (default 30 s, `0`/`none` disables), returning `504` and cancelling timed-out tasks.
+- **Sharded ASGI Mounts**: When `EventLoopPool` has multiple shards, [`_instantiate_mount_runners`](../../../../../src/py/vertebra/server/_mounts.py)[^src-server-mounts-py] creates [`_AsgiMountRunner`](../../../../../src/py/vertebra/server/_mounts.py), wrapping one `AsgiRunner` (bound to `pool.primary_loop`) and dispatching across shards via `pool.schedule_batch` / `pool.next_loop()`. Direct `_AsgiMountRunner.__call__` batches wait up to `VERTEBRA_ASGI_BATCH_TIMEOUT` (default 30 s, `0`/`none` disables), returning `504` and cancelling timed-out tasks.
 
 ## Sync Pools & Loop-Affine Resources (`utils/sync_tools.py`)
 
@@ -130,15 +133,15 @@ This chapter covers the Python runtime that launches `vertebra-server` and execu
 - **`ZPagesPlugin`, `ZPagesRegistry` & `HealthProbeServer`**: `ZPagesPlugin(ZPagesConfig(...))` registers `ZPagesRegistry` and `LameDuckController` in `app.state` and DI (`TypeDependency`), wires `BrokerPlugin` `/brokerz` metrics, tracks per-route `/rpcz` latencies via `before_send`, and optionally mounts diagnostic routes directly (`mount_routes=True`); `Worker` and `execute_worker_cli` adopt `app.state["zpages"]` and `app.state["lame_duck"]`. `ZPagesRegistry` and `HealthProbeServer` serve `/healthz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`, and `/taskz` (`/debug/zpages/tasks`) over async HTTP/1.1, and discover `vertebra.platform_adapters` entry points (`PlatformAdapter`). The Rust `HealthEndpoint` ([`response.rs`](../../../../../src/rs/vertebra-http/src/response.rs)[^src-vertebra-http-src-response-rs], [`health.rs`](../../../../../src/rs/vertebra-http/src/health.rs)[^src-vertebra-http-src-health-rs]) intercepts `/healthz`, `/livez`, `/__vertebra/health`, and `/readyz` separately in Rust.
 - **`SHMAllocationPolicy`**: Allocates anonymous SHM FDs via `os.memfd_create` (or duplicated tmpfile fallback) and passes FDs across `AF_UNIX` sockets via `SCM_RIGHTS`.
 
-Provenance sources: [^src-cli-run-py], [^src-cli-launch-py], [^src-cli-dev-py], [^src-server-dispatch-py], [^src-utils-sync-tools-py].
+Provenance sources: [^src-cli-run-py], [^src-cli-launch-py], [^src-cli-dev-py], [^src-utils-sync-tools-py].
 
 [^src-supervisor-supervisor-py]: `src/py/vertebra/supervisor/_supervisor.py` — Python implementation module (src/py/vertebra/supervisor/_supervisor.py).
 [^src-cli-run-py]: `src/py/vertebra/cli/run.py` — Python implementation module (src/py/vertebra/cli/run.py).
 [^src-cli-launch-py]: `src/py/vertebra/cli/_launch.py` — Python implementation module (src/py/vertebra/cli/_launch.py).
 [^src-cli-dev-py]: `src/py/vertebra/cli/dev.py` — Python implementation module (src/py/vertebra/cli/dev.py).
 [^src-server-worker-py]: `src/py/vertebra/server/worker.py` — Python implementation module (src/py/vertebra/server/worker.py).
-[^src-server-dispatch-py]: `src/py/vertebra/server/_dispatch.py` — Python implementation module (src/py/vertebra/server/_dispatch.py).
-[^src-server-mounts-py]: `src/py/vertebra/server/_mounts.py` — Lazy import-string mount specification and resolution (src/py/vertebra/server/_mounts.py).
+[^src-server-responses-py]: `src/py/vertebra/server/_responses.py` — Worker executor lifecycle and response dispatch (src/py/vertebra/server/_responses.py).
+[^src-server-mounts-py]: `src/py/vertebra/server/_mounts.py` — Mount specification, lazy resolution, and sharded mount runners (src/py/vertebra/server/_mounts.py).
 [^src-server-loops-py]: `src/py/vertebra/server/_loops.py` — Python implementation module (src/py/vertebra/server/_loops.py).
 [^src-server-lanes-py]: `src/py/vertebra/server/lanes.py` — Python implementation module (src/py/vertebra/server/lanes.py).
 [^src-server-gil-audit-py]: `src/py/vertebra/server/_gil_audit.py` — Python implementation module (src/py/vertebra/server/_gil_audit.py).

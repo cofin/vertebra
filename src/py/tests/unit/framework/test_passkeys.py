@@ -32,7 +32,7 @@ from vertebra.framework.auth.passkeys import (
 )
 from vertebra.framework.di import TypeDependency
 from vertebra.framework.security import Principal
-from vertebra.server._dispatch import compile_handler_spec
+from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 RP_ID = "signin.example.test"

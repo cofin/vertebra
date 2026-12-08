@@ -11,7 +11,7 @@ from vertebra.framework.auth import (
     AppleAppAssociation,
 )
 from vertebra.framework.di import TypeDependency
-from vertebra.server._dispatch import compile_handler_spec
+from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.utils.serializers import decode_json
 
 APPLE_PATH = "/.well-known/apple-app-site-association"

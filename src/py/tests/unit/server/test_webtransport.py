@@ -13,7 +13,6 @@ from vertebra.server._webtransport import (
     WebTransportDispatcher,
     WebTransportSession,
     WebTransportStream,
-    create_webtransport_dispatcher,
     register_webtransport_handler,
 )
 
@@ -222,7 +221,7 @@ def test_register_webtransport_handler_dispatches_through_batch_bridge(
 
 
 def test_webtransport_dispatcher_routes_and_closes_unknown_paths() -> None:
-    """Verify WebTransportDispatcher and create_webtransport_dispatcher route by path."""
+    """Verify WebTransportDispatcher routes by path and closes unknown paths."""
 
     async def _run() -> None:
         dispatcher = WebTransportDispatcher()
@@ -241,15 +240,6 @@ def test_webtransport_dispatcher_routes_and_closes_unknown_paths() -> None:
         miss_raw, miss_peer = _make_synthetic_pair(session_id=44, path="/wt/missing")
         await dispatcher(cast(WebTransportSession, miss_raw))
         assert miss_peer.closed_info() == (True, 404, "Not Found")
-
-        fn_dispatcher = create_webtransport_dispatcher({"/wt/fn": _chat})
-        fn_raw, fn_peer = _make_synthetic_pair(session_id=48, path="/wt/fn")
-        await fn_dispatcher(cast(WebTransportSession, fn_raw))
-        assert fn_peer.closed_info() == (True, 0, "chat-done")
-
-        miss_fn_raw, miss_fn_peer = _make_synthetic_pair(session_id=52, path="/wt/other")
-        await fn_dispatcher(cast(WebTransportSession, miss_fn_raw))
-        assert miss_fn_peer.closed_info() == (True, 404, "Not Found")
 
     asyncio.run(_run())
 

@@ -1,25 +1,21 @@
-"""Reusable type-converter builders for Decimal, UUID, ISO 8601 time, and sequence parameters."""
+"""Reusable type-converter builders for Decimal, UUID, and ISO 8601 time values."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Any, Final
+from typing import Any
 from uuid import UUID
 
 from vertebra.utils.module_loader import import_optional_attr
 
 __all__ = (
-    "DEFAULT_SPECIAL_CHARS",
     "build_decimal_converter",
     "build_nested_decimal_normalizer",
     "build_uuid_coercions",
-    "should_json_encode_sequence",
     "time_iso_convert",
 )
-
-DEFAULT_SPECIAL_CHARS: Final[frozenset[str]] = frozenset({"{", "}", "[", "]", ":", ",", '"', "-"})
 
 
 def build_decimal_converter(*, mode: str = "preserve") -> Callable[[Decimal], Any]:
@@ -63,14 +59,6 @@ def build_uuid_coercions(*, native: bool = False) -> dict[type[Any], Callable[[A
     if isinstance(ext_uuid_cls, type):
         mapping[ext_uuid_cls] = coercer
     return mapping
-
-
-def should_json_encode_sequence(seq: Sequence[Any]) -> bool:
-    """Return True when ``seq`` contains structured mapping/dict elements that require JSON encoding."""
-    if isinstance(seq, (str, bytes, bytearray, memoryview)) or not seq:
-        return False
-    first = seq[0]
-    return isinstance(first, Mapping)
 
 
 def time_iso_convert(value: datetime | date | time) -> str:

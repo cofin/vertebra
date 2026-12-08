@@ -15,7 +15,7 @@ from vertebra.framework._exceptions import HTTPException, NotFoundException
 from vertebra.framework._router import get
 from vertebra.framework.htmx import HTMXResponse
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsException, ProblemDetailsPlugin
-from vertebra.server._dispatch import HandlerSpec, compile_handler_table
+from vertebra.server._handler_spec import HandlerSpec, compile_handler_table
 from vertebra.server._loops import EventLoopPool
 from vertebra.server.worker import Worker
 from vertebra.utils.serializers import decode_json
@@ -537,22 +537,24 @@ def test_handler_map_worker_keeps_raw_fast_path_and_default_policy(
         assert app_obj.calls == []
 
 
-def test_legacy_error_handler_receives_real_request_on_sync_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_worker_error_handler_receives_real_request_on_sync_crash(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[tuple[str, str]] = []
 
     def boom() -> bytes:
-        msg = "legacy boom"
+        msg = "worker boom"
         raise RuntimeError(msg)
 
-    def legacy_error_handler(request: Any, exc: Exception) -> Any:
+    def worker_error_handler(request: Any, exc: Exception) -> Any:
         seen.append((request.path, str(exc)))
         return Response(status=418, body=b"handled", request_id=request.request_id)
 
-    worker = Worker({1: boom}, error_handler=legacy_error_handler)
-    batch = [Request.from_parts("GET", "/legacy", b"", 91, 1)]
+    worker = Worker({1: boom}, error_handler=worker_error_handler)
+    assert not hasattr(worker, "_error_handler")
+    assert worker._exception_context.has_custom_pipeline is True
+    batch = [Request.from_parts("GET", "/worker-error", b"", 91, 1)]
     harness = _process(monkeypatch, worker, batch, all_sync_native=True)
 
-    assert seen == [("/legacy", "legacy boom")]
+    assert seen == [("/worker-error", "worker boom")]
     response = harness.response_for(91)
     assert response.status == 418
     assert bytes(response.body) == b"handled"

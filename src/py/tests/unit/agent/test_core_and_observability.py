@@ -1311,7 +1311,7 @@ def _writer_threads_alive() -> int:
 @pytest.mark.anyio
 async def test_cache_sse_publish_does_not_call_slow_store_on_caller_thread() -> None:
     """Publishing to a network-scheme store never calls the store on the event loop thread."""
-    store = _RemoteStore(delay=0.002)
+    store = _RemoteStore(delay=0.02)
     broker = CacheSseStreamBroker(store)
     start = time.perf_counter()
     for n in range(20):
@@ -1321,7 +1321,7 @@ async def test_cache_sse_publish_does_not_call_slow_store_on_caller_thread() -> 
 
     assert store.threads
     assert threading.get_ident() not in store.threads
-    assert elapsed < 0.02
+    assert elapsed < 0.25
 
 
 def test_cache_sse_flush_persists_queued_frames_in_order() -> None:

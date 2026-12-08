@@ -25,7 +25,7 @@ from vertebra.utils.serializers import encode_json
 if TYPE_CHECKING:
     from vertebra.build.codegen._metadata import RouteMetadata
 
-__all__ = ("SchemaEmitter", "_BaseValidatorEmitter")
+__all__ = ("SchemaEmitter",)
 
 
 class SchemaEmitter:

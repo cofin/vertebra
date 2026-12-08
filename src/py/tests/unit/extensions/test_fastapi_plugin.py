@@ -127,7 +127,7 @@ from vertebra.framework.queues import MemoryQueueBackend, task
 from vertebra.framework.vite import clear_vite_bridges
 from vertebra.server._fastpath import attach_framework_fastpath
 from vertebra.server._fastpath_core import CompiledRouteBase, get_attached_fastpath, resolve_fastpath_provider
-from vertebra.server.worker import _instantiate_mount_runners
+from vertebra.server._mounts import _instantiate_mount_runners
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 

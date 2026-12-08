@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-06T06:15:00Z"
+    commit: c111e2ea
   - by: agent:codex
     at: "2026-11-28T04:11:05Z"
     commit: 1b934b31942f637a62633a0b768ea2e1613b488b
@@ -34,7 +37,13 @@ sources:
     title: "Python implementation module (src/py/vertebra/server/worker.py)"
   - id: src-server-dispatch-py
     resource: src/py/vertebra/server/_dispatch.py
-    title: "Python implementation module (src/py/vertebra/server/_dispatch.py)"
+    title: "Batch partitioning and dispatch execution (src/py/vertebra/server/_dispatch.py)"
+  - id: src-server-handler-spec-py
+    resource: src/py/vertebra/server/_handler_spec.py
+    title: "HandlerSpec compilation and specialized invoker builders (src/py/vertebra/server/_handler_spec.py)"
+  - id: src-server-responses-py
+    resource: src/py/vertebra/server/_responses.py
+    title: "Response coercion, streaming, async completion, and worker executor lifecycle (src/py/vertebra/server/_responses.py)"
   - id: src-framework-params-py
     resource: src/py/vertebra/framework/params.py
     title: "Unified parameter markers and one-shot RequestParams compiler (src/py/vertebra/framework/params.py)"
@@ -80,24 +89,24 @@ sources:
 
 <!-- truth: start -->
 - Route and framework handlers compile signatures at startup (`HandlerSpec`, `RequestParams`, `DirectPlan`, `FastPathProvider`), specializing 0-arg handlers, single typed `Request` seed handlers, flattened async fast paths (`_invoke_async_no_di_flat`), `DIContext.solve_sync_fast`, and one-shot `RequestParams` `msgspec.Struct` validation in `compile_handler_spec` without `inspect.signature()` on the request path.
-- Pure-sync (`all_sync_native`) and mixed sync/async (`native_only`) routes share a single pass in `Worker._process_batch`, bypassing `partition_batch`, flushing sync replies via `submit_batch_raw`, and stepping async coroutines via `drive_native_batch` (when `error_handler is None` and `loop_pool.size == 1`) without `ThreadPoolExecutor` hops.
+- Pure-sync (`all_sync_native`) and mixed sync/async (`native_only`) routes share a single pass in `Worker._process_batch`, bypassing `partition_batch`, flushing sync replies via `submit_batch_raw`, and stepping async coroutines via `drive_native_batch` (when `not self._exception_context.has_custom_pipeline` and `loop_pool.size == 1`) without `ThreadPoolExecutor` hops.
 - `Worker._run_inline_event_loop` splits `_on_notify_readable` and `_drain_batches` (up to `_INLINE_DRAIN_BUDGET = 16` batches/turn) with a 1-turn `call_soon` grace check before re-arming Dekker `prepare_request_sleep` / `cancel_request_sleep` barriers on `loop.add_reader(notify_fd)`.
 - Native MCP and A2A handlers await `enter_request_task()` once before any `anyio` primitive or `bind_agent_context`, because `drive_native_batch` steps coroutines outside a task in the shared ambient context; rejections answered from headers alone return before that yield.
-- `Request::body` returns Python `bytes` directly from the underlying `BatchSnapshot` slice, and suspended `async_native` coroutines in `_await_async_item` use `_AsyncErrorStub` when `error_handler is None` so in-flight I/O never pins `Arc<BatchSnapshot>` slabs in `BufferPool`.
+- `Request::body` returns Python `bytes` directly from the underlying `BatchSnapshot` slice, and suspended `async_native` coroutines in `_await_async_item` use `_AsyncErrorStub` when `not effective_ctx.has_custom_pipeline` so in-flight I/O never pins `Arc<BatchSnapshot>` slabs in `BufferPool`.
 <!-- truth: end -->
 
-Python worker code on the request hot path ([`worker.py`](../../../../../src/py/vertebra/server/worker.py)[^src-server-worker-py], [`_dispatch.py`](../../../../../src/py/vertebra/server/_dispatch.py)[^src-server-dispatch-py], [`_loops.py`](../../../../../src/py/vertebra/server/_loops.py)[^src-server-loops-py], [`_asgi/_runner.py`](../../../../../src/py/vertebra/server/_asgi/_runner.py)[^src-server-asgi-runner-py]) avoids per-request reflection, GIL-thrashing thread pools, per-request cross-thread wakeups, and unnecessary `asyncio.Task` allocations.
+Python worker code on the request hot path ([`worker.py`](../../../../../src/py/vertebra/server/worker.py)[^src-server-worker-py], [`_handler_spec.py`](../../../../../src/py/vertebra/server/_handler_spec.py)[^src-server-handler-spec-py], [`partition_batch` / `dispatch_batch`](../../../../../src/py/vertebra/server/_dispatch.py)[^src-server-dispatch-py], [`_responses.py`](../../../../../src/py/vertebra/server/_responses.py)[^src-server-responses-py], [`_loops.py`](../../../../../src/py/vertebra/server/_loops.py)[^src-server-loops-py], [`_asgi/_runner.py`](../../../../../src/py/vertebra/server/_asgi/_runner.py)[^src-server-asgi-runner-py]) avoids per-request reflection, GIL-thrashing thread pools, per-request cross-thread wakeups, and unnecessary `asyncio.Task` allocations.
 
 ## 1. Startup Signature Caching (`HandlerSpec` / `compile_handler_spec`)
 
-Never call `inspect.signature()` on the request path. [`compile_handler_spec(handler, sync_to_thread=..., route=..., di_registry=..., app_di_context=...)`](../../../../../src/py/vertebra/server/_dispatch.py) (pre-compiled at worker startup via `compile_handler_table(handlers)`) compiles a `HandlerSpec`, one-shot [`RequestParams`](../../../../../src/py/vertebra/framework/params.py)[^src-framework-params-py] `msgspec.Struct` validation (`compile_request_params`), DI v3 plans, guards, and a specialized invoker closure once:
+Never call `inspect.signature()` on the request path. [`compile_handler_spec(handler, sync_to_thread=..., route=..., di_registry=..., app_di_context=...)`](../../../../../src/py/vertebra/server/_handler_spec.py) (pre-compiled at worker startup via `compile_handler_table(handlers, exception_context=...)`) compiles a `HandlerSpec`, one-shot [`RequestParams`](../../../../../src/py/vertebra/framework/params.py)[^src-framework-params-py] `msgspec.Struct` validation (`compile_request_params`), DI v3 plans, guards, pre-merged per-route `ExceptionDispatchContext`, and a specialized invoker closure once:
 
 - **Zero-Argument & Typed `Request` Seed Specialization**: Zero-argument handlers (`_invoke_no_args`) and single typed `Request` seed handlers (`invoker=handler`) dispatch directly without `dict`/`kwargs` packing or per-request context allocation.
 - **Flattened Async Fast Path**: `async def` handlers without DI or guards compile to `_invoke_async_no_di_flat`, validating parameters in one shot via `RequestParams.extract_and_validate(request, path_map)` and returning the handler coroutine directly without an extra wrapper coroutine.
 - **Sync-Fast DI (`DIContext.solve_sync_fast`) vs Scoped `DIContext`**: Pure-sync, non-generator DI subgraphs compile to `_invoke_sync_fast` backed by [`DIContext.solve_sync_fast`](../../../../../src/py/vertebra/framework/di/_context.py)[^src-framework-di-context-py] (avoiding per-request `DIContext` allocation), while generator or async DI enters scoped `DIContext` (`request`/`handler`) chained to `app_di_context`.
 
 ```python
-class HandlerSpec(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
+class HandlerSpec(msgspec.Struct, frozen=True, gc=False):
     """Pre-compiled dispatch specification and invoker for a route handler."""
 
     has_params: bool
@@ -107,24 +116,28 @@ class HandlerSpec(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
     sync_to_thread: bool = False
     status_code: int = 200
     arg_resolver: Callable[[Any], tuple[Any, ...]] | None = None
+    exception_context: ExceptionDispatchContext | None = None
 
-def compile_handler_table(handlers: Mapping[int, Callable[..., Any]]) -> dict[int, HandlerSpec]:
-    """Pre-compile dispatch specs for all registered handler callables."""
-    return {hid: (fn if isinstance(fn, HandlerSpec) else compile_handler_spec(fn)) for hid, fn in handlers.items()}
+def compile_handler_table(
+    handlers: Mapping[int, Callable[..., Any]],
+    *,
+    exception_context: ExceptionDispatchContext | None = None,
+) -> dict[int, HandlerSpec]:
+    """Pre-compile dispatch specs for all registered handler callables, optionally pre-merging exception context."""
 ```
 
-Native `App` registrations hold route metadata on an app-owned callable. At startup, `compile_handler_spec` extracts the effective route and compiles the original route handler. This preserves controller signatures and direct request invocation. [^src-server-dispatch-py]
+Native `App` registrations hold route metadata on an app-owned callable. At startup, `compile_handler_spec` extracts the effective route and compiles the original route handler, and `compile_handler_table` pre-merges the worker `ExceptionDispatchContext` onto each `HandlerSpec.exception_context` so dispatch reads the merged context directly without per-request cache lookups. [^src-server-handler-spec-py]
 
 ## 2. Single-Pass `all_sync_native` / `native_only` Dispatch, Split Inline Drain & `O(1)` Mounts
 
-- **Merged Single-Pass `all_sync_native` / `native_only` & Inline Vectorized Sync Execution**: Non-async native handlers default to `sync_to_thread=False`. When no mounted apps or `sync_to_thread=True` handlers are registered, [`Worker._process_batch`](../../../../../src/py/vertebra/server/worker.py) routes both `all_sync_native` and `native_only` batches through one merged loop (`if all_sync_native or native_only:`)—bypassing `partition_batch` bucket allocation, flushing sync completions through `submit_batch_raw(raw_items)`, and handing async items straight to `drive_native_batch` (`0` `ThreadPoolExecutor` submissions). Single-root `"/"` mounts bypass `partition_batch` directly into `drive_asgi_batch`, `drive_rsgi_batch`, or `drive_wsgi_batch` (adaptive `WsgiExecutor` with `ResponseSubmitter::submit_batch_flushed`). Only handlers explicitly opted into `sync_to_thread=True` (the effective route flag for native registrations or the callable marker for standalone integrations) allocate the worker sync `ThreadPoolExecutor` (`max_workers=max(16, worker_count * 8)`, or cached `get_worker_executor(min_workers=32)` in `_dispatch.py`).
+- **Merged Single-Pass `all_sync_native` / `native_only` & Inline Vectorized Sync Execution**: Non-async native handlers default to `sync_to_thread=False`. When no mounted apps or `sync_to_thread=True` handlers are registered, [`Worker._process_batch`](../../../../../src/py/vertebra/server/worker.py) delegates both `all_sync_native` and `native_only` batches to `Worker._process_native_batch`—bypassing `partition_batch` bucket allocation, flushing sync completions through `submit_batch_raw(raw_items)`, and handing async items straight to `drive_native_batch` (`0` `ThreadPoolExecutor` submissions). Single-root `"/"` mounts bypass `partition_batch` directly into `drive_asgi_batch`, `drive_rsgi_batch`, or `drive_wsgi_batch` (adaptive `WsgiExecutor` with `ResponseSubmitter::submit_batch_flushed`). Only handlers explicitly opted into `sync_to_thread=True` (the effective route flag for native registrations or the callable marker for standalone integrations) allocate the worker sync `ThreadPoolExecutor` (`max_workers=max(16, worker_count * 8)`, or cached [`get_worker_executor(min_workers=32)`](../../../../../src/py/vertebra/server/_responses.py)[^src-server-responses-py]).
 - **Split `_on_notify_readable` / `_drain_batches` & Dekker Polling**: [`create_event_loop()`](../../../../../src/py/vertebra/server/_loops.py) resolves `LoopBackend` via `_LOOP_BACKEND_SPECS` (`winloop` on `win32`, `uvloop` on `posix`, `zuvloop` on all platforms, `rloop` on `posix`, or stdlib `asyncio`, honoring `--loop` / `VERTEBRA_LOOP` and `GilAuditReport` `quarantined_modules` without deprecated `EventLoopPolicy` APIs) and attaches `_eager_task_factory`. In SHM mode and single-worker Embedded mode on Unix (`get_request_notify_fd() >= 0`), `Worker._run_inline_event_loop` registers `_on_notify_readable` on `loop.add_reader(notify_fd, ...)` to drain `eventfd` only on wakeup and delegates batch draining to `_drain_batches` (up to `_INLINE_DRAIN_BUDGET = 16` batches/turn), scheduling a 1-turn `loop.call_soon` grace check when the ring empties before arming Dekker `prepare_request_sleep` / `cancel_request_sleep` barriers—cutting redundant `eventfd` reads/writes under steady load while executing async, ASGI, and RSGI coroutines inline with zero `call_soon_threadsafe` hops (Windows returns `notify_fd = -1` and polls `get_batch`).
-- **`O(1)` `MOUNT_HANDLER_BASE` Mount Dispatch, `drive_native_batch` & `FastPathProvider` Stacking**: Mounted prefixes encode `MOUNT_HANDLER_BASE | mount_idx` (`0xFFFF_0000_0000_0000 | idx`) directly in the Rust `matchit` route table so `partition_batch` resolves mounts via `O(1)` bitmask indexing (falling back to longest boundary-safe prefix matching for synthetic/test requests). Native `async def` handlers without guards or DI compile to the flattened `_invoke_async_no_di_flat` invoker (returning the handler coroutine directly without a wrapper coroutine) and step via C-API `drive_native_batch` (`PyIter_Send`), while async handlers with guards or DI compile to `_invoke_compiled_async`. Standalone and `App.mount("/prefix", sub_app)` applications across `Litestar`, `FastAPI`, `Starlette`, `Flask`, and `Django` auto-attach their zero-closure `FastPath` (`__vertebra_fastpath__`) via [`attach_framework_fastpath`](../../../../../src/py/vertebra/server/_fastpath.py)[^src-server-fastpath-py] and [`_fastpath_core.py`](../../../../../src/py/vertebra/server/_fastpath_core.py)[^src-server-fastpath-core-py], enforcing `extract_scope_body_fast(..., max_body_size=...)` (`413 Payload Too Large` on oversized chunked streams), zero-copy `ArrowCursor` buffer-view responses, and raw `bytes` header preservation in `AsgiSend.send_raw_response`.
+- **`O(1)` `MOUNT_HANDLER_BASE` Mount Dispatch, `drive_native_batch` & `FastPathProvider` Stacking**: Mounted prefixes encode `MOUNT_HANDLER_BASE | mount_idx` (`0xFFFF_0000_0000_0000 | idx`) directly in the Rust `matchit` route table so [`partition_batch`](../../../../../src/py/vertebra/server/_dispatch.py)[^src-server-dispatch-py] resolves compiled `HandlerSpec` entries and mounts strictly via `O(1)` bitmask indexing. Native `async def` handlers without guards or DI compile to the flattened `_invoke_async_no_di_flat` invoker (returning the handler coroutine directly without a wrapper coroutine) and step via C-API `drive_native_batch` (`PyIter_Send`), while async handlers with guards or DI compile to `_invoke_compiled_async`. Standalone and `App.mount("/prefix", sub_app)` applications across `Litestar`, `FastAPI`, `Starlette`, `Flask`, and `Django` auto-attach their zero-closure `FastPath` (`__vertebra_fastpath__`) via [`attach_framework_fastpath`](../../../../../src/py/vertebra/server/_fastpath.py)[^src-server-fastpath-py] and [`_fastpath_core.py`](../../../../../src/py/vertebra/server/_fastpath_core.py)[^src-server-fastpath-core-py], enforcing `extract_scope_body_fast(..., max_body_size=...)` (`413 Payload Too Large` on oversized chunked streams), zero-copy `ArrowCursor` buffer-view responses, and raw `bytes` header preservation in `AsgiSend.send_raw_response`.
 
 ## 3. Direct `Request::body`, Zero-Copy Response Coercion & Snapshot Unpinning
 
-- **Direct `Request::body` & Zero-Copy Buffer Coercion (`_submit_coerced` / `_coerce_response`)**: [`Request::body`](../../../../../src/rs/vertebra-py/src/request.rs)[^src-vertebra-py-src-request-rs] materializes Python `bytes` directly from the `BatchSnapshot` body slice (`PyBytes::new`), while `req.body_view` exposes a zero-copy `memoryview`. `_submit_coerced` and `_coerce_response` accept `_RAW_BUFFER_TYPES` (`bytes`, `bytearray`, `memoryview`), `str`, `Response`, and `msgspec`-serializable values (`encode_json_bytes`), forwarding buffers directly to Rust `submit_batch_raw` / `submit_response_raw` (`PyBuffer` extraction).
-- **Unpinning `BatchSnapshot` Across `await`**: Before awaiting an `async_native` handler coroutine when `error_handler is None`, `_await_async_item` receives an `_AsyncErrorStub(req_id)` and drops the `Request` reference so suspended I/O tasks never pin `Arc<BatchSnapshot>` slabs in `BufferPool`.
+- **Direct `Request::body` & Zero-Copy Buffer Coercion (`_submit_coerced` / `_coerce_response`)**: [`Request::body`](../../../../../src/rs/vertebra-py/src/request.rs)[^src-vertebra-py-src-request-rs] materializes Python `bytes` directly from the `BatchSnapshot` body slice (`PyBytes::new`), while `req.body_view` exposes a zero-copy `memoryview`. [`_submit_coerced` and `_coerce_response`](../../../../../src/py/vertebra/server/_responses.py)[^src-server-responses-py] accept `_RAW_BUFFER_TYPES` (`bytes`, `bytearray`, `memoryview`), `str`, `Response`, and `msgspec`-serializable values (`encode_json_bytes`), forwarding buffers directly to Rust `submit_batch_raw` / `submit_response_raw` (`PyBuffer` extraction).
+- **Unpinning `BatchSnapshot` Across `await`**: Before awaiting an `async_native` handler coroutine when `not effective_ctx.has_custom_pipeline`, [`_await_async_item`](../../../../../src/py/vertebra/server/_responses.py) receives an `_AsyncErrorStub(req_id, method, path)` and drops the `Request` reference so suspended I/O tasks never pin `Arc<BatchSnapshot>` slabs in `BufferPool`.
 - **Loop-Local & Fused Fast Paths**: Use [`SyncLoopShardedResource[T]` / `AsyncLoopShardedResource[T]`](../../../../../src/py/vertebra/utils/sync_tools.py) to shard non-thread-safe primitives across `EventLoopPool` loops on free-threaded Python `3.14t`/`3.15t`, and [`FastPath` / `dispatch_handler_direct`](../../../../../src/py/vertebra/extensions/litestar/fastpath.py)[^src-extensions-litestar-fastpath-py] for fused Litestar direct dispatch.
 - **Prepared Database & Tool Boundaries**: Prepared statement retention, native parameter bind modes, and Arrow zero-copy rules are documented in [Database Drivers, Native Dialers & Arrow Zero-Copy](../../domains/data/database-drivers-and-dialers.md), while typed tool schema compilation and confirmation gates live in [MCP, WebMCP & A2A Protocol Harness](../../domains/agent/mcp-and-a2a-protocol-harness.md).
 
@@ -140,7 +153,9 @@ Native `App` registrations hold route metadata on an app-owned callable. At star
 Provenance sources: [^src-server-rsgi-adapter-py], [^src-server-wsgi-adapter-py], [^src-utils-sync-tools-py].
 
 [^src-server-worker-py]: `src/py/vertebra/server/worker.py` — Python implementation module (src/py/vertebra/server/worker.py).
-[^src-server-dispatch-py]: `src/py/vertebra/server/_dispatch.py` — Python implementation module (src/py/vertebra/server/_dispatch.py).
+[^src-server-dispatch-py]: `src/py/vertebra/server/_dispatch.py` — Batch partitioning and dispatch execution (src/py/vertebra/server/_dispatch.py).
+[^src-server-handler-spec-py]: `src/py/vertebra/server/_handler_spec.py` — HandlerSpec compilation and specialized invoker builders (src/py/vertebra/server/_handler_spec.py).
+[^src-server-responses-py]: `src/py/vertebra/server/_responses.py` — Response coercion, streaming, async completion, and worker executor lifecycle (src/py/vertebra/server/_responses.py).
 [^src-framework-params-py]: `src/py/vertebra/framework/params.py` — Unified parameter markers and one-shot `RequestParams` compiler.
 [^src-framework-di-context-py]: `src/py/vertebra/framework/di/_context.py` — `DIContext` scoped resolution and `solve_sync_fast`.
 [^src-server-loops-py]: `src/py/vertebra/server/_loops.py` — Python implementation module (src/py/vertebra/server/_loops.py).

@@ -3,25 +3,41 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import math
 import os
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tracemalloc
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import msgspec
 
 from tools.benchmarks.provider_stream import benchmark_provider_stream
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import LeaseBroker, Request, Response, init_transport
+from vertebra.cache import SyncCacheStore
+from vertebra.extensions.starlette.fastpath import FastPath as StarletteFastPath
+from vertebra.framework._app import Vertebra
+from vertebra.framework._router import get
+from vertebra.framework.di import Dependency, Provider
+from vertebra.framework.params import HeaderParameter, PathParameter, QueryParameter
+from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
 from vertebra.server._asgi._runner import AsgiRunner
+from vertebra.server._dispatch import dispatch_batch, partition_batch
+from vertebra.server._handler_spec import compile_handler_table
+from vertebra.server._loops import EventLoopPool
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes, format_json
+
+_STARLETTE_APPLICATIONS = import_optional("starlette.applications")
+_STARLETTE_RESPONSES = import_optional("starlette.responses")
+_STARLETTE_ROUTING = import_optional("starlette.routing")
 
 
 class MicroBenchSample(msgspec.Struct, frozen=True, gc=False):
@@ -266,6 +282,313 @@ def benchmark_asgi_dispatch_batch(iterations: int = 2000) -> MicroBenchSample:
 
     return MicroBenchSample(
         name="asgi_dispatch_batch",
+        iterations=iterations,
+        median_ns=median_ns,
+        p99_ns=p99_ns,
+        ops_per_sec=ops_per_sec,
+    )
+
+
+def benchmark_dispatch_compiled_batch(iterations: int = 2000) -> MicroBenchSample:
+    """Benchmark native sync batch dispatch using the native batch submit fast path over 8 requests."""
+    init_transport()
+
+    @get("/bench/sync/{item_id}")
+    def sync_item() -> dict[str, Any]:
+        return {"ok": True, "kind": "sync"}
+
+    app = Vertebra(route_handlers=[sync_item])
+    compiled_handlers = compile_handler_table(app._handlers)
+    hid = next(iter(compiled_handlers))
+    requests = [
+        Request.from_parts(
+            "GET",
+            f"/bench/sync/{i}",
+            request_id=i + 1,
+            handler_id=hid,
+            headers=[("accept", "application/json")],
+        )
+        for i in range(8)
+    ]
+
+    def run() -> None:
+        plan = partition_batch(requests, compiled_handlers, ())
+        dispatch_batch(plan, (), None)
+
+    median_ns, p99_ns, ops_per_sec = _time_callable(run, iterations=iterations)
+    return MicroBenchSample(
+        name="dispatch_compiled_batch",
+        iterations=iterations,
+        median_ns=median_ns,
+        p99_ns=p99_ns,
+        ops_per_sec=ops_per_sec,
+    )
+
+
+def benchmark_dispatch_compiled_async_batch(iterations: int = 2000) -> MicroBenchSample:
+    """Benchmark async batch dispatch driving _invoke_compiled_async and _await_async_item over 8 requests."""
+
+    def allow_guard(_request: Request) -> bool:
+        return True
+
+    @get("/bench/async", guards=(allow_guard,))
+    async def async_item() -> dict[str, Any]:
+        return {"ok": True, "kind": "async"}
+
+    app = Vertebra(route_handlers=[async_item])
+    compiled_handlers = compile_handler_table(app._handlers)
+    hid = next(iter(compiled_handlers))
+    spec = compiled_handlers[hid]
+    if spec.invoker.__name__ != "_invoke_compiled_async":
+        msg = f"Expected _invoke_compiled_async invoker, got {spec.invoker.__name__!r}"
+        raise RuntimeError(msg)
+
+    requests = [
+        Request.from_parts(
+            "GET",
+            "/bench/async",
+            request_id=i + 1,
+            handler_id=hid,
+            headers=[("accept", "application/json")],
+        )
+        for i in range(8)
+    ]
+    batch_size = len(requests)
+    remaining = 0
+    batch_done = threading.Event()
+
+    def on_submit(_response: Any) -> None:
+        nonlocal remaining
+        remaining -= 1
+        if remaining == 0:
+            batch_done.set()
+
+    def on_submit_raw(
+        _request_id: int,
+        _status: int,
+        _body: Any,
+        _headers: bytes | None = None,
+    ) -> None:
+        nonlocal remaining
+        remaining -= 1
+        if remaining == 0:
+            batch_done.set()
+
+    pool = EventLoopPool(size=1)
+    try:
+
+        def run() -> None:
+            nonlocal remaining
+            remaining = batch_size
+            batch_done.clear()
+            plan = partition_batch(requests, compiled_handlers, ())
+            dispatch_batch(
+                plan,
+                (),
+                pool,
+                submit=on_submit,
+                submit_raw=on_submit_raw,
+            )
+            if not batch_done.wait(timeout=5.0):
+                msg = "Timed out waiting for async batch completion"
+                raise TimeoutError(msg)
+
+        median_ns, p99_ns, ops_per_sec = _time_callable(run, iterations=iterations)
+    finally:
+        pool.stop()
+
+    return MicroBenchSample(
+        name="dispatch_compiled_async_batch",
+        iterations=iterations,
+        median_ns=median_ns,
+        p99_ns=p99_ns,
+        ops_per_sec=ops_per_sec,
+    )
+
+
+def benchmark_params_extract_invoke(iterations: int = 2000) -> MicroBenchSample:
+    """Benchmark compiled HandlerSpec invocation extracting path, query, and header parameters."""
+
+    @get("/bench/items/{item_id}")
+    def get_item(
+        item_id: Annotated[int, PathParameter("item_id")],
+        limit: Annotated[int, QueryParameter("limit")] = 10,
+        x_tenant: Annotated[str, HeaderParameter("x-tenant")] = "default",
+    ) -> dict[str, Any]:
+        return {"item_id": item_id, "limit": limit, "tenant": x_tenant}
+
+    app = Vertebra(route_handlers=[get_item])
+    compiled_handlers = compile_handler_table(app._handlers)
+    hid = next(iter(compiled_handlers))
+    invoker = compiled_handlers[hid].invoker
+    req = Request.from_parts(
+        "GET",
+        "/bench/items/42?limit=25",
+        request_id=1,
+        handler_id=hid,
+        headers=[("x-tenant", "acme")],
+        path_params={"item_id": "42"},
+    )
+    if invoker(req) != {"item_id": 42, "limit": 25, "tenant": "acme"}:
+        msg = "params_extract_invoke returned unexpected payload"
+        raise RuntimeError(msg)
+
+    def run() -> None:
+        _ = invoker(req)
+
+    median_ns, p99_ns, ops_per_sec = _time_callable(run, iterations=iterations)
+    return MicroBenchSample(
+        name="params_extract_invoke",
+        iterations=iterations,
+        median_ns=median_ns,
+        p99_ns=p99_ns,
+        ops_per_sec=ops_per_sec,
+    )
+
+
+def benchmark_di_guard_invoke(iterations: int = 2000) -> MicroBenchSample:
+    """Benchmark compiled HandlerSpec invocation with one guard and one request-scoped DI provider."""
+
+    def provide_security_context() -> SecurityContext:
+        return SecurityContext(principal=Principal(subject="bench-user"))
+
+    def context_guard(ctx: SecurityContext) -> bool:
+        return ctx.principal is not None and ctx.principal.subject == "bench-user"
+
+    def provide_tenant(request: Request) -> str:
+        return request.headers.get("x-tenant") or "default"
+
+    @get("/bench/secure", guards=(context_guard,))
+    def secure_endpoint(tenant: Annotated[str, Dependency("tenant")]) -> dict[str, str]:
+        return {"tenant": tenant}
+
+    app = Vertebra(
+        route_handlers=[secure_endpoint],
+        dependencies={"tenant": Provider(provide_tenant, scope="request")},
+        plugins=[SecurityPlugin(security_context_provider=provide_security_context)],
+    )
+    compiled_handlers = compile_handler_table(app._handlers)
+    hid = next(iter(compiled_handlers))
+    invoker = compiled_handlers[hid].invoker
+    req = Request.from_parts(
+        "GET",
+        "/bench/secure",
+        request_id=1,
+        handler_id=hid,
+        headers=[("x-tenant", "acme")],
+    )
+    if invoker(req) != {"tenant": "acme"}:
+        msg = "di_guard_invoke returned unexpected payload"
+        raise RuntimeError(msg)
+
+    def run() -> None:
+        _ = invoker(req)
+
+    median_ns, p99_ns, ops_per_sec = _time_callable(run, iterations=iterations)
+    return MicroBenchSample(
+        name="di_guard_invoke",
+        iterations=iterations,
+        median_ns=median_ns,
+        p99_ns=p99_ns,
+        ops_per_sec=ops_per_sec,
+    )
+
+
+def benchmark_host_fastpath_dispatch(iterations: int = 2000) -> MicroBenchSample:
+    """Benchmark Starlette FastPath.dispatch using Request.asgi_scope() on an opted-in route."""
+    if _STARLETTE_APPLICATIONS is None or _STARLETTE_RESPONSES is None or _STARLETTE_ROUTING is None:
+        msg = "starlette optional dependency is unavailable for host_fastpath_dispatch"
+        raise RuntimeError(msg)
+
+    starlette_cls = _STARLETTE_APPLICATIONS.Starlette
+    route_cls = _STARLETTE_ROUTING.Route
+    json_response_cls = _STARLETTE_RESPONSES.JSONResponse
+
+    async def get_item(request: Any) -> Any:
+        return json_response_cls({"item_id": request.path_params["item_id"], "ok": True})
+
+    app = starlette_cls(routes=[route_cls("/items/{item_id}", get_item, methods=["GET"])])
+    fastpath = StarletteFastPath.from_app(app)
+    req = Request.from_parts("GET", "/items/42", headers=[("accept", "application/json")])
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_message: dict[str, Any]) -> None:
+        return None
+
+    loop = asyncio.new_event_loop()
+    try:
+        probe = loop.run_until_complete(fastpath.dispatch(req.asgi_scope(), noop_receive, noop_send))
+        if probe is None or len(probe) != 3 or probe[0] != 200:
+            msg = f"Starlette FastPath.dispatch returned unexpected outcome: {probe!r}"
+            raise RuntimeError(msg)
+
+        def run() -> None:
+            _ = loop.run_until_complete(fastpath.dispatch(req.asgi_scope(), noop_receive, noop_send))
+
+        median_ns, p99_ns, ops_per_sec = _time_callable(run, iterations=iterations)
+    finally:
+        loop.close()
+
+    return MicroBenchSample(
+        name="host_fastpath_dispatch",
+        iterations=iterations,
+        median_ns=median_ns,
+        p99_ns=p99_ns,
+        ops_per_sec=ops_per_sec,
+    )
+
+
+def benchmark_cache_memory_get_set(iterations: int = 2000) -> MicroBenchSample:
+    """Benchmark SyncCacheStore in-memory set, get hit, and get miss cycle."""
+    store = SyncCacheStore("memory://", capacity=256)
+    payload = b'{"status":"cached","count":42}'
+    try:
+        store.set("bench:hit", payload, ttl=60.0)
+        if store.get("bench:hit") != payload or store.get("bench:miss") is not None:
+            msg = "SyncCacheStore memory hit/miss cycle returned unexpected result"
+            raise RuntimeError(msg)
+
+        def run() -> None:
+            store.set("bench:hit", payload, ttl=60.0)
+            _ = store.get("bench:hit")
+            _ = store.get("bench:miss")
+
+        median_ns, p99_ns, ops_per_sec = _time_callable(run, iterations=iterations)
+    finally:
+        store.close()
+
+    return MicroBenchSample(
+        name="cache_memory_get_set",
+        iterations=iterations,
+        median_ns=median_ns,
+        p99_ns=p99_ns,
+        ops_per_sec=ops_per_sec,
+    )
+
+
+def benchmark_broker_lease_checkout(iterations: int = 2000) -> MicroBenchSample:
+    """Benchmark LeaseBroker shared-memory lease acquire and release checkout cycle."""
+    broker = LeaseBroker(pool_size=8, max_overflow=4, stmt_capacity=16)
+    worker_pid = os.getpid()
+    try:
+        probe = broker.acquire(worker_pid)
+        if probe is None or not broker.release(probe.slot_index, probe.generation):
+            msg = "LeaseBroker acquire/release checkout failed"
+            raise RuntimeError(msg)
+
+        def run() -> None:
+            grant = broker.acquire(worker_pid)
+            if grant is not None:
+                broker.release(grant.slot_index, grant.generation)
+
+        median_ns, p99_ns, ops_per_sec = _time_callable(run, iterations=iterations)
+    finally:
+        broker.unlink()
+
+    return MicroBenchSample(
+        name="broker_lease_checkout",
         iterations=iterations,
         median_ns=median_ns,
         p99_ns=p99_ns,
@@ -562,6 +885,13 @@ def run_all_micro_benchmarks(*, iterations: int = 2000) -> MicroBenchSuiteResult
         benchmark_request_headers_materialization,
         benchmark_asgi_scope_build_and_copy,
         benchmark_asgi_dispatch_batch,
+        benchmark_dispatch_compiled_batch,
+        benchmark_dispatch_compiled_async_batch,
+        benchmark_params_extract_invoke,
+        benchmark_di_guard_invoke,
+        benchmark_host_fastpath_dispatch,
+        benchmark_cache_memory_get_set,
+        benchmark_broker_lease_checkout,
         benchmark_wsgi_environ_items,
         benchmark_rsgi_scope_build,
         benchmark_response_construct,

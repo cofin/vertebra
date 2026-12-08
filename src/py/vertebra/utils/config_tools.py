@@ -1,15 +1,13 @@
-"""Configuration, pyproject.toml discovery, environment variable coercion, and DSN utilities."""
+"""Configuration, pyproject.toml discovery, environment variable coercion, and connection string utilities."""
 
 from __future__ import annotations
 
-import inspect
 import os
 import threading
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, ClassVar, Final, get_args, get_origin, overload
-from urllib.parse import parse_qs, unquote, urlparse
 
 from vertebra.utils.serializers import decode_json
 
@@ -23,13 +21,8 @@ __all__ = (
     "get_env",
     "get_env_with_aliases",
     "is_env_set",
-    "normalize_connection_config",
-    "parse_mysql_dsn",
     "parse_odbc_connection_string",
-    "parse_pyproject_config",
     "read_pyproject_section",
-    "resolve_config_async",
-    "resolve_config_sync",
 )
 
 TRUE_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on", "t", "y"})
@@ -181,44 +174,6 @@ def read_pyproject_section(
     return dict(cursor) if isinstance(cursor, dict) else {}
 
 
-def parse_pyproject_config(pyproject_path: Path) -> str | None:
-    """Parse ``pyproject.toml`` for ``[tool.vertebra].config`` (or ``[tool.vtb].config`` fallback)."""
-    try:
-        with pyproject_path.open("rb") as f:
-            data = tomllib.load(f)
-    except Exception as e:
-        msg = f"Failed to parse {pyproject_path}: {e}"
-        raise ValueError(msg) from e
-
-    tool_section = data.get("tool", {})
-    if not isinstance(tool_section, dict):
-        return None
-
-    vtb_section = tool_section.get("vertebra")
-    section_label = "[tool.vertebra]"
-    if not isinstance(vtb_section, dict):
-        vtb_section = tool_section.get("vtb", {})
-        section_label = "[tool.vtb]"
-    if not isinstance(vtb_section, dict):
-        return None
-
-    config = vtb_section.get("config")
-    if config is None:
-        return None
-
-    if isinstance(config, str):
-        return config
-
-    if isinstance(config, list):
-        if not all(isinstance(item, str) for item in config):
-            msg = f"Invalid {section_label}.config in {pyproject_path}: list items must be strings"
-            raise ValueError(msg)
-        return ",".join(config)
-
-    msg = f"Invalid {section_label}.config in {pyproject_path}: must be string or list of strings, got {type(config).__name__}"
-    raise ValueError(msg)
-
-
 def get_config_val(
     key: str,
     *,
@@ -272,52 +227,6 @@ def get_config_val_with_aliases(
     return default
 
 
-def normalize_connection_config(
-    config: str | Mapping[str, Any] | None = None,
-    *,
-    dsn_key: str = "dsn",
-    **kwargs: Any,
-) -> dict[str, Any]:
-    """Normalize a database or service connection configuration from a DSN string, mapping, or keyword arguments."""
-    normalized: dict[str, Any] = {}
-    if isinstance(config, str):
-        normalized[dsn_key] = config
-    elif isinstance(config, Mapping):
-        normalized.update(config)
-    elif config is not None:
-        msg = f"Connection config must be a DSN string, Mapping, or None; got {type(config)!r}"
-        raise TypeError(msg)
-    for key, val in kwargs.items():
-        if val is not None:
-            normalized[key] = val
-    return normalized
-
-
-def parse_mysql_dsn(dsn: str) -> dict[str, Any]:
-    """Parse a MySQL or MariaDB connection URL (`mysql://user:pass@host:3306/db?opt=val`) into connection kwargs."""
-    parsed = urlparse(dsn)
-    scheme = parsed.scheme.split("+", 1)[0].lower()
-    if scheme not in {"mysql", "mariadb"}:
-        msg = f"Unsupported MySQL DSN scheme: {parsed.scheme!r}"
-        raise ValueError(msg)
-
-    result: dict[str, Any] = {
-        "host": parsed.hostname or "localhost",
-        "port": parsed.port or 3306,
-    }
-    if parsed.username is not None:
-        result["user"] = unquote(parsed.username)
-    if parsed.password is not None:
-        result["password"] = unquote(parsed.password)
-    database = parsed.path.lstrip("/")
-    if database:
-        result["database"] = unquote(database)
-    for k, values in parse_qs(parsed.query, keep_blank_values=True).items():
-        if values:
-            result[k] = values[-1]
-    return result
-
-
 def parse_odbc_connection_string(conn_str: str) -> dict[str, str]:
     """Parse a semicolon-delimited ODBC connection string (`Driver={...};Server=...;`) into a key-value dict."""
     parsed: dict[str, str] = {}
@@ -330,23 +239,6 @@ def parse_odbc_connection_string(conn_str: str) -> dict[str, str]:
         if clean_key:
             parsed[clean_key] = val.strip()
     return parsed
-
-
-def resolve_config_sync(config: Any) -> Any:
-    """Resolve a configuration object or synchronous zero-argument factory callable."""
-    resolved = config() if callable(config) else config
-    if inspect.isawaitable(resolved):
-        msg = "resolve_config_sync received an awaitable; use resolve_config_async instead"
-        raise TypeError(msg)
-    return resolved
-
-
-async def resolve_config_async(config: Any) -> Any:
-    """Resolve a configuration object, synchronous factory, or asynchronous coroutine factory."""
-    resolved = config() if callable(config) else config
-    if inspect.isawaitable(resolved):
-        return await resolved
-    return resolved
 
 
 def _coerce_bool(value: str) -> bool:

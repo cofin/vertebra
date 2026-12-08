@@ -6,7 +6,7 @@ title: "Remove scheduler, batch, and per-batch recomputation checks"
 description: "Type the async dispatch path on EventLoopPool and RequestBatch, delete hasattr scheduler probes, hoist per-batch constants in Worker._process_batch to startup, and keep the sync-native result ladder inline."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -39,13 +39,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T06:22:00Z"
+last_verified_commit: 4c83b515
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "pytest 341 passed, ruff/mypy/pyright exit 0, dispatch_compiled_batch 80.1k ops/s, dispatch_compiled_async_batch 13.0k ops/s"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T06:22:00Z"
+commit: 4c83b515
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md

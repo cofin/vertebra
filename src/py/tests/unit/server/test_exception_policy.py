@@ -39,6 +39,7 @@ from vertebra.server._exception_policy import (
     handle_exception_sync,
     log_exception_event,
 )
+from vertebra.server._responses import _AsyncErrorStub
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import decode_json
 
@@ -367,13 +368,14 @@ def test_exception_dispatch_context_flags_overrides_and_merge_route() -> None:
     async def _async_before_send(response: Response, request: Any) -> Response | None:
         return response
 
-    def _legacy_error_handler(request: Any, exc: Exception) -> Response:
-        return Response(status=500, body=b"legacy")
+    def _worker_error_handler(request: Any, exc: Exception) -> Response:
+        return Response(status=500, body=b"worker-error")
 
     empty = ExceptionDispatchContext()
     assert empty.has_async_before_send is False
     assert empty.has_async_exception_hooks is False
     assert empty.has_custom_pipeline is False
+    assert ExceptionDispatchContext(error_handler=_worker_error_handler).has_custom_pipeline is True
 
     ctx = ExceptionDispatchContext(
         exception_handlers={500: _async_handler},
@@ -383,23 +385,23 @@ def test_exception_dispatch_context_flags_overrides_and_merge_route() -> None:
     assert ctx.has_async_exception_hooks is True
     assert ctx.has_custom_pipeline is True
 
-    with_legacy = ctx.with_overrides(error_handler=_legacy_error_handler)
-    assert with_legacy.error_handler is _legacy_error_handler
-    assert with_legacy.with_overrides(error_handler=None) is with_legacy
+    with_error_handler = ctx.with_overrides(error_handler=_worker_error_handler)
+    assert with_error_handler.error_handler is _worker_error_handler
+    assert with_error_handler.with_overrides(error_handler=None) is with_error_handler
 
-    assert with_legacy.merge_route(None) is with_legacy
+    assert with_error_handler.merge_route(None) is with_error_handler
 
     route_ctx = ExceptionDispatchContext(
         exception_handlers={404: _dummy_handler},
         before_send=(_async_before_send,),
         debug=True,
     )
-    merged = with_legacy.merge_route(route_ctx)
+    merged = with_error_handler.merge_route(route_ctx)
     assert 500 in merged.exception_handlers
     assert 404 in merged.exception_handlers
     assert merged.before_send == (_async_before_send,)
     assert merged.debug is True
-    assert merged.error_handler is _legacy_error_handler
+    assert merged.error_handler is _worker_error_handler
     assert merged.has_async_before_send is True
     assert merged.has_async_exception_hooks is True
     assert merged.has_custom_pipeline is True
@@ -638,26 +640,26 @@ async def test_handle_exception_sync_closes_coroutine_when_loop_running(
     assert caplog.records[0].exc_info[0] is RuntimeError
 
 
-def test_legacy_error_handler_receives_request_then_exception_and_classifies_as_matched(
+def test_worker_error_handler_receives_request_then_exception_and_classifies_as_matched(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Legacy error_handler is called once as (request, exc) and its response classifies as matched."""
-    logger = logging.getLogger(f"{_TEST_LOGGER_NAME}.legacy")
-    req = _make_request(path="/legacy", request_id=23)
+    """Worker error_handler is called once as (request, exc) and its response classifies as matched."""
+    logger = logging.getLogger(f"{_TEST_LOGGER_NAME}.worker_error")
+    req = _make_request(path="/worker-error", request_id=23)
     received: list[tuple[Any, Any]] = []
 
-    def _legacy(request: Any, exc: Exception) -> Response:
+    def _on_error(request: Any, exc: Exception) -> Response:
         received.append((request, exc))
-        return Response(status=503, body=b"legacy-503")
+        return Response(status=503, body=b"worker-503")
 
     error = UpstreamTimeoutError("slow")
-    ctx = ExceptionDispatchContext(error_handler=_legacy)
+    ctx = ExceptionDispatchContext(error_handler=_on_error)
     with caplog.at_level(logging.DEBUG, logger=logger.name):
         resp = handle_exception_sync(error, req, ctx, logger=logger)
 
     assert received == [(req, error)]
     assert resp.status == 503
-    assert resp.body == b"legacy-503"
+    assert resp.body == b"worker-503"
     assert resp.request_id == 23
     assert len(caplog.records) == 1
     assert caplog.records[0].exc_info is None
@@ -666,13 +668,13 @@ def test_legacy_error_handler_receives_request_then_exception_and_classifies_as_
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.anyio
-async def test_type_error_inside_legacy_error_handler_is_reported_without_a_second_call(
+async def test_type_error_inside_worker_error_handler_is_reported_without_a_second_call(
     use_async: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A TypeError raised by the legacy error_handler body surfaces as one secondary failure, never a retry."""
-    logger = logging.getLogger(f"{_TEST_LOGGER_NAME}.legacy.type_error.{use_async}")
-    req = _make_request(path="/legacy-bug", request_id=24)
+    """A TypeError raised by the worker error_handler body surfaces as one secondary failure, never a retry."""
+    logger = logging.getLogger(f"{_TEST_LOGGER_NAME}.worker_error.type_error.{use_async}")
+    req = _make_request(path="/worker-error-bug", request_id=24)
     received: list[tuple[Any, Any]] = []
 
     def _buggy_sync(request: Any, exc: Exception) -> Response:
@@ -723,8 +725,8 @@ def test_run_before_send_flag_coercion_and_default_context() -> None:
     assert default_resp.status == 404
     assert default_resp.request_id == 44
 
-    def _custom_coerce(raw: Any, request_id: int, vr_cls: Any) -> Any:
-        return vr_cls(status=418, body=str(raw).encode("utf-8"), request_id=request_id)
+    def _custom_coerce(raw: Any, request_id: int) -> Response:
+        return Response(status=418, body=str(raw).encode("utf-8"), request_id=request_id)
 
     custom_ctx = ExceptionDispatchContext(exception_handlers={ValueError: lambda r, e: "teapot"})
     coerced = handle_exception_sync(ValueError("brew"), req, custom_ctx, coerce_response=_custom_coerce)
@@ -806,3 +808,28 @@ async def test_single_base_exception_group_reraises_non_exception(use_async: boo
             await handle_exception_async(fatal, req, ExceptionDispatchContext())
         else:
             handle_exception_sync(fatal, req, ExceptionDispatchContext())
+
+
+@pytest.mark.anyio
+async def test_async_error_stub_logs_method_path_and_request_id(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """_AsyncErrorStub carries method, path, and request_id directly on the async error path."""
+    logger = logging.getLogger(f"{_TEST_LOGGER_NAME}.async_stub")
+    stub = _AsyncErrorStub(request_id=303, method="PATCH", path="/orders/303")
+    exc = _raised_error(RuntimeError("stub boom"))
+
+    with caplog.at_level(logging.DEBUG, logger=logger.name):
+        resp = await handle_exception_async(exc, stub, ExceptionDispatchContext(), logger=logger)
+
+    assert resp.status == 500
+    assert resp.request_id == 303
+    assert len(caplog.records) == 1
+    record = caplog.records[0]
+    assert record.levelno == logging.ERROR
+    assert record.exc_info is not None
+    assert record.exc_info[0] is RuntimeError
+    msg = record.getMessage()
+    assert "PATCH" in msg
+    assert "/orders/303" in msg
+    assert "request_id=303" in msg

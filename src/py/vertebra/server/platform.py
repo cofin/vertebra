@@ -29,6 +29,19 @@ from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra.framework._config import AppConfig
+    from vertebra.server._loops import EventLoopPool, LoopTaskSnapshot
+    from vertebra.server.lanes import LaneConfig, LaneMetrics, WorkerRunner
+    from vertebra.telemetry.otel import EventLoopRecorder
+
+    class _WorkerRunnerMetrics(Protocol):
+        """Structural contract for worker lane configuration and metrics exposition."""
+
+        @property
+        def lanes(self) -> collections.abc.Mapping[str, LaneConfig]: ...
+
+        @property
+        def metrics(self) -> collections.abc.Mapping[str, LaneMetrics]: ...
+
 
 __all__ = (
     "CgroupQuota",
@@ -263,9 +276,9 @@ class ZPagesRegistry:
         self._rpc_stats: dict[str, dict[str, int]] = {}
         self._broker_providers: dict[str, collections.abc.Callable[[], dict[str, object]]] = {}
         self._event_loops: dict[str, tuple[asyncio.AbstractEventLoop, int | None]] = {}
-        self._loop_pools: dict[str, Any] = {}
-        self._loop_recorders: dict[str, Any] = {}
-        self._workers: dict[str, tuple[Any, int | None, str]] = {}
+        self._loop_pools: dict[str, EventLoopPool] = {}
+        self._loop_recorders: dict[str, EventLoopRecorder] = {}
+        self._workers: dict[str, tuple[LameDuckController, int | None, str]] = {}
 
     def register_broker(
         self,
@@ -287,7 +300,7 @@ class ZPagesRegistry:
         with self._lock:
             self._event_loops[name] = (loop, shard_id)
 
-    def register_loop_pool(self, name: str, pool: Any) -> None:
+    def register_loop_pool(self, name: str, pool: EventLoopPool) -> None:
         """Register an EventLoopPool for /taskz diagnostics across all shards."""
         with self._lock:
             self._loop_pools[name] = pool
@@ -295,7 +308,7 @@ class ZPagesRegistry:
     def register_worker(
         self,
         name: str,
-        lame_duck: Any,
+        lame_duck: LameDuckController,
         *,
         worker_id: int | None = None,
         state: str = "ready",
@@ -312,7 +325,7 @@ class ZPagesRegistry:
                 lame_duck, worker_id, _prev_state = existing
                 self._workers[name] = (lame_duck, worker_id, state)
 
-    def register_loop_recorder(self, name: str, recorder: Any) -> None:
+    def register_loop_recorder(self, name: str, recorder: EventLoopRecorder) -> None:
         """Register an EventLoopRecorder so /varz exports its latest lag and active-task snapshots."""
         with self._lock:
             self._loop_recorders[name] = recorder
@@ -361,7 +374,7 @@ class ZPagesRegistry:
         if workers:
             if len(workers) == 1:
                 _name, (ld, wid, st) = workers[0]
-                payload["active_requests"] = int(getattr(ld, "in_flight", 0))
+                payload["active_requests"] = ld.in_flight
                 payload["worker_state"] = st
                 if wid is not None:
                     payload["worker_id"] = wid
@@ -371,7 +384,7 @@ class ZPagesRegistry:
                 total_active = 0
                 states: set[str] = set()
                 for name, (ld, wid, st) in sorted_workers:
-                    in_flight = int(getattr(ld, "in_flight", 0))
+                    in_flight = ld.in_flight
                     total_active += in_flight
                     states.add(st)
                     worker_details[name] = {
@@ -558,11 +571,10 @@ class ZPagesRegistry:
             targets.append((name, loop, shard_id, False))
 
         for pool_name, pool in loop_pools:
-            if getattr(pool, "_stopped", False):
+            if pool._stopped:
                 continue
-            inline_single = bool(getattr(pool, "_inline_single", False))
-            pool_loops = getattr(pool, "loops", ())
-            for idx, loop in enumerate(pool_loops):
+            inline_single = pool._inline_single
+            for idx, loop in enumerate(pool.loops):
                 if loop.is_closed():
                     continue
                 targets.append((f"{pool_name}.shard.{idx}", loop, idx, inline_single))
@@ -573,7 +585,7 @@ class ZPagesRegistry:
         return targets
 
     @staticmethod
-    def _serialize_loop_recorder(recorder: Any) -> dict[str, Any]:
+    def _serialize_loop_recorder(recorder: EventLoopRecorder) -> dict[str, Any]:
         """Serialize an EventLoopRecorder's per-shard latest samples and lag histogram for /varz."""
         latest = recorder.latest_by_shard()
         hist = recorder.lag_histogram()
@@ -609,7 +621,7 @@ class ZPagesRegistry:
             return None
 
     @staticmethod
-    def _snapshot_to_dict(snap: Any) -> dict[str, Any]:
+    def _snapshot_to_dict(snap: LoopTaskSnapshot) -> dict[str, Any]:
         return {
             "task_name": snap.task_name,
             "coro_qualname": snap.coro_qualname,
@@ -631,7 +643,7 @@ class HealthProbeServer:
         *,
         host: str = "127.0.0.1",
         port: int = 8000,
-        worker_runner: Any | None = None,
+        worker_runner: WorkerRunner | _WorkerRunnerMetrics | None = None,
         metrics_provider: (
             collections.abc.Callable[
                 [],
@@ -676,6 +688,84 @@ class HealthProbeServer:
         self._server = None
         server.close()
         await server.wait_closed()
+
+    async def render_prometheus_metrics(self) -> str:
+        """Render Prometheus 0.0.4 text exposition metrics for worker lanes and optional queue backlogs."""
+        ready = 0 if self._zpages.lame_duck.is_lame_duck else 1
+        lines: list[str] = [
+            "# HELP vertebra_worker_ready Whether the worker process is ready (1) or draining (0).",
+            "# TYPE vertebra_worker_ready gauge",
+            f"vertebra_worker_ready {ready}",
+        ]
+        runner = self._worker_runner
+        if runner is not None:
+            lane_metrics = runner.metrics
+            lane_configs = runner.lanes
+            lane_names = sorted(set(lane_metrics) | set(lane_configs))
+            if lane_names:
+                lines.extend(
+                    (
+                        "# HELP vertebra_worker_lane_in_flight Current number of tasks executing in a worker lane.",
+                        "# TYPE vertebra_worker_lane_in_flight gauge",
+                    )
+                )
+                for name in lane_names:
+                    metric = lane_metrics.get(name)
+                    in_flight = metric.in_flight if metric is not None else 0
+                    lines.append(f'vertebra_worker_lane_in_flight{{lane="{_escape_prom_label(name)}"}} {in_flight}')
+
+                lines.extend(
+                    (
+                        "# HELP vertebra_worker_lane_completed_total Cumulative completed tasks per worker lane.",
+                        "# TYPE vertebra_worker_lane_completed_total counter",
+                    )
+                )
+                for name in lane_names:
+                    metric = lane_metrics.get(name)
+                    completed = metric.processed_total if metric is not None else 0
+                    lines.append(
+                        f'vertebra_worker_lane_completed_total{{lane="{_escape_prom_label(name)}"}} {completed}'
+                    )
+
+                lines.extend(
+                    (
+                        "# HELP vertebra_worker_lane_failed_total Cumulative failed tasks per worker lane.",
+                        "# TYPE vertebra_worker_lane_failed_total counter",
+                    )
+                )
+                for name in lane_names:
+                    metric = lane_metrics.get(name)
+                    failed = metric.failed_total if metric is not None else 0
+                    lines.append(f'vertebra_worker_lane_failed_total{{lane="{_escape_prom_label(name)}"}} {failed}')
+
+                lines.extend(
+                    (
+                        "# HELP vertebra_worker_lane_concurrency Configured concurrency limit per worker lane.",
+                        "# TYPE vertebra_worker_lane_concurrency gauge",
+                    )
+                )
+                for name in lane_names:
+                    cfg = lane_configs.get(name)
+                    concurrency = cfg.concurrency if cfg is not None else 0
+                    lines.append(f'vertebra_worker_lane_concurrency{{lane="{_escape_prom_label(name)}"}} {concurrency}')
+
+        if self._metrics_provider is not None:
+            raw_backlog = self._metrics_provider()
+            if inspect.isawaitable(raw_backlog):
+                raw_backlog = await raw_backlog
+            if isinstance(raw_backlog, collections.abc.Mapping) and raw_backlog:
+                lines.extend(
+                    (
+                        "# HELP vertebra_worker_queue_backlog Pending queued task count per queue.",
+                        "# TYPE vertebra_worker_queue_backlog gauge",
+                    )
+                )
+                for queue_name, count in sorted(raw_backlog.items(), key=lambda item: str(item[0])):
+                    lines.append(
+                        f'vertebra_worker_queue_backlog{{queue="{_escape_prom_label(str(queue_name))}"}} {count}'
+                    )
+
+        return "\n".join(lines) + "\n"
 
     async def _handle_connection(
         self,
@@ -725,84 +815,6 @@ class HealthProbeServer:
 
         await self._write_response(writer, status, payload, content_type=content_type)
 
-    async def render_prometheus_metrics(self) -> str:
-        """Render Prometheus 0.0.4 text exposition metrics for worker lanes and optional queue backlogs."""
-        ready = 0 if self._zpages.lame_duck.is_lame_duck else 1
-        lines: list[str] = [
-            "# HELP vertebra_worker_ready Whether the worker process is ready (1) or draining (0).",
-            "# TYPE vertebra_worker_ready gauge",
-            f"vertebra_worker_ready {ready}",
-        ]
-        runner = self._worker_runner
-        if runner is not None:
-            lane_metrics = getattr(runner, "metrics", None) or {}
-            lane_configs = getattr(runner, "lanes", None) or {}
-            lane_names = sorted(set(lane_metrics) | set(lane_configs))
-            if lane_names:
-                lines.extend(
-                    (
-                        "# HELP vertebra_worker_lane_in_flight Current number of tasks executing in a worker lane.",
-                        "# TYPE vertebra_worker_lane_in_flight gauge",
-                    )
-                )
-                for name in lane_names:
-                    metric = lane_metrics.get(name)
-                    in_flight = int(getattr(metric, "in_flight", 0)) if metric is not None else 0
-                    lines.append(f'vertebra_worker_lane_in_flight{{lane="{_escape_prom_label(name)}"}} {in_flight}')
-
-                lines.extend(
-                    (
-                        "# HELP vertebra_worker_lane_completed_total Cumulative completed tasks per worker lane.",
-                        "# TYPE vertebra_worker_lane_completed_total counter",
-                    )
-                )
-                for name in lane_names:
-                    metric = lane_metrics.get(name)
-                    completed = int(getattr(metric, "processed_total", 0)) if metric is not None else 0
-                    lines.append(
-                        f'vertebra_worker_lane_completed_total{{lane="{_escape_prom_label(name)}"}} {completed}'
-                    )
-
-                lines.extend(
-                    (
-                        "# HELP vertebra_worker_lane_failed_total Cumulative failed tasks per worker lane.",
-                        "# TYPE vertebra_worker_lane_failed_total counter",
-                    )
-                )
-                for name in lane_names:
-                    metric = lane_metrics.get(name)
-                    failed = int(getattr(metric, "failed_total", 0)) if metric is not None else 0
-                    lines.append(f'vertebra_worker_lane_failed_total{{lane="{_escape_prom_label(name)}"}} {failed}')
-
-                lines.extend(
-                    (
-                        "# HELP vertebra_worker_lane_concurrency Configured concurrency limit per worker lane.",
-                        "# TYPE vertebra_worker_lane_concurrency gauge",
-                    )
-                )
-                for name in lane_names:
-                    cfg = lane_configs.get(name)
-                    concurrency = int(getattr(cfg, "concurrency", 0)) if cfg is not None else 0
-                    lines.append(f'vertebra_worker_lane_concurrency{{lane="{_escape_prom_label(name)}"}} {concurrency}')
-
-        if self._metrics_provider is not None:
-            raw_backlog = self._metrics_provider()
-            if inspect.isawaitable(raw_backlog):
-                raw_backlog = await raw_backlog
-            if isinstance(raw_backlog, collections.abc.Mapping) and raw_backlog:
-                lines.extend(
-                    (
-                        "# HELP vertebra_worker_queue_backlog Pending queued task count per queue.",
-                        "# TYPE vertebra_worker_queue_backlog gauge",
-                    )
-                )
-                for queue_name, count in sorted(raw_backlog.items(), key=lambda item: str(item[0])):
-                    lines.append(
-                        f'vertebra_worker_queue_backlog{{queue="{_escape_prom_label(str(queue_name))}"}} {count}'
-                    )
-
-        return "\n".join(lines) + "\n"
-
     @staticmethod
     async def _write_response(
         writer: asyncio.StreamWriter,
@@ -831,11 +843,6 @@ class HealthProbeServer:
             writer.close()
             with contextlib.suppress(OSError):
                 await writer.wait_closed()
-
-
-def _escape_prom_label(value: str) -> str:
-    """Escape a Prometheus label value per the 0.0.4 text exposition format."""
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
 class PlatformAdapter(Protocol):
@@ -996,3 +1003,8 @@ class ZPagesPlugin(InitPlugin):
                 return 200, dict(headers), encode_json_bytes(payload)
 
             app_config.route_handlers.append(Route(method="GET", path="/taskz", handler=serve_taskz, tags=("zpages",)))
+
+
+def _escape_prom_label(value: str) -> str:
+    """Escape a Prometheus label value per the 0.0.4 text exposition format."""
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")

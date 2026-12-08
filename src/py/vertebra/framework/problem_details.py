@@ -93,8 +93,7 @@ def create_problem_details_response(
     *,
     type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
     extra_headers: Mapping[str, str] | None = None,
-    vr_cls: Any = Response,
-) -> Any:
+) -> Response:
     """Encode a ProblemDetailsException into an RFC 9457 HTTP response."""
     body = encode_json_bytes_with_encoders(exc.to_dict(), type_encoders)
     merged: dict[str, tuple[str, str]] = {}
@@ -112,7 +111,7 @@ def create_problem_details_response(
         merged["content-type"] = ("content-type", PROBLEM_DETAILS_MEDIA_TYPE)
     raw_id = getattr(request, "request_id", 0)
     req_id = int(raw_id) if raw_id is not None else 0
-    return vr_cls(
+    return Response(
         status=exc.status_code,
         body=body,
         headers=list(merged.values()),

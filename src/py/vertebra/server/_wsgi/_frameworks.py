@@ -73,23 +73,6 @@ class LargeBodyBypass:
             self._app = None
             self._environ = target
 
-    def _apply(self, environ: Any) -> Any:
-        """Mark whether the request exceeds the large-body threshold without reading wsgi.input."""
-        raw_cl = environ.get("CONTENT_LENGTH", "0")
-        try:
-            content_length = int(raw_cl) if raw_cl else 0
-        except (ValueError, TypeError):
-            content_length = 0
-
-        if content_length > self._threshold:
-            raw_stream = environ.get("wsgi.input")
-            if isinstance(raw_stream, (bytes, bytearray, memoryview)):
-                environ["wsgi.input"] = WsgiInput(bytes(raw_stream))
-            environ["vertebra.large_body"] = True
-        else:
-            environ["vertebra.large_body"] = False
-        return environ
-
     def __call__(self, *args: Any) -> Any:
         """Wrap a WSGI application or execute the wrapped WSGI application."""
         if self._app is None and len(args) == 1 and callable(args[0]):
@@ -114,55 +97,22 @@ class LargeBodyBypass:
     def __exit__(self, *exc: object) -> None:
         """Exit the context manager without suppressing exceptions."""
 
-
-class _ErrorHandlingStream:
-    """Streaming WSGI iterable wrapper that defers iteration, handles pre-body errors, and closes cleanly."""
-
-    __slots__ = ("_app_iter", "_closed", "_iterator", "_on_chunk", "_on_error")
-
-    def __init__(
-        self,
-        app_iter: Iterable[bytes],
-        on_chunk: Callable[[bytes], None],
-        on_error: Callable[[Exception], bytes],
-    ) -> None:
-        self._app_iter = app_iter
-        self._iterator: Iterator[bytes] | None = None
-        self._on_chunk = on_chunk
-        self._on_error = on_error
-        self._closed = False
-
-    def __iter__(self) -> Iterator[bytes]:
-        return self
-
-    def __next__(self) -> bytes:
-        if self._closed:
-            raise StopIteration
+    def _apply(self, environ: Any) -> Any:
+        """Mark whether the request exceeds the large-body threshold without reading wsgi.input."""
+        raw_cl = environ.get("CONTENT_LENGTH", "0")
         try:
-            if self._iterator is None:
-                self._iterator = iter(self._app_iter)
-            chunk = next(self._iterator)
-        except StopIteration:
-            self.close()
-            raise
-        except Exception as exc:
-            try:
-                error_body = self._on_error(exc)
-            finally:
-                self.close()
-            return error_body
-        if chunk:
-            self._on_chunk(chunk)
-        return chunk
+            content_length = int(raw_cl) if raw_cl else 0
+        except (ValueError, TypeError):
+            content_length = 0
 
-    def close(self) -> None:
-        """Close the underlying WSGI iterable if it exposes a ``close()`` method."""
-        if self._closed:
-            return
-        self._closed = True
-        close_fn = getattr(self._app_iter, "close", None)
-        if callable(close_fn):
-            close_fn()
+        if content_length > self._threshold:
+            raw_stream = environ.get("wsgi.input")
+            if isinstance(raw_stream, (bytes, bytearray, memoryview)):
+                environ["wsgi.input"] = WsgiInput(bytes(raw_stream))
+            environ["vertebra.large_body"] = True
+        else:
+            environ["vertebra.large_body"] = False
+        return environ
 
 
 def wrap_with_error_handler(
@@ -290,3 +240,53 @@ class FlaskWsgiApp:
         start_response: Callable[..., Any],
     ) -> Iterable[bytes]:
         return self._app(environ, start_response)
+
+
+class _ErrorHandlingStream:
+    """Streaming WSGI iterable wrapper that defers iteration, handles pre-body errors, and closes cleanly."""
+
+    __slots__ = ("_app_iter", "_closed", "_iterator", "_on_chunk", "_on_error")
+
+    def __init__(
+        self,
+        app_iter: Iterable[bytes],
+        on_chunk: Callable[[bytes], None],
+        on_error: Callable[[Exception], bytes],
+    ) -> None:
+        self._app_iter = app_iter
+        self._iterator: Iterator[bytes] | None = None
+        self._on_chunk = on_chunk
+        self._on_error = on_error
+        self._closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        return self
+
+    def __next__(self) -> bytes:
+        if self._closed:
+            raise StopIteration
+        try:
+            if self._iterator is None:
+                self._iterator = iter(self._app_iter)
+            chunk = next(self._iterator)
+        except StopIteration:
+            self.close()
+            raise
+        except Exception as exc:
+            try:
+                error_body = self._on_error(exc)
+            finally:
+                self.close()
+            return error_body
+        if chunk:
+            self._on_chunk(chunk)
+        return chunk
+
+    def close(self) -> None:
+        """Close the underlying WSGI iterable if it exposes a ``close()`` method."""
+        if self._closed:
+            return
+        self._closed = True
+        close_fn = getattr(self._app_iter, "close", None)
+        if callable(close_fn):
+            close_fn()

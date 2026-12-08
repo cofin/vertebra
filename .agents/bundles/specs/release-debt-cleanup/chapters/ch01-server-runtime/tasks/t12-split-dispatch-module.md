@@ -6,7 +6,7 @@ title: "Split server/_dispatch.py into five modules"
 description: "Pure move of the cleaned server/_dispatch.py into _handler_spec.py, _guards.py, _args.py, _responses.py, and a smaller _dispatch.py, updating every importer and the server API reference."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -76,13 +76,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T06:22:00Z"
+last_verified_commit: a79e8a7b
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "5 modules all <1000 LOC (457/952/932/841/862), pytest 935+9 passed, ruff/mypy/pyright exit 0"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T06:22:00Z"
+commit: a79e8a7b
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md

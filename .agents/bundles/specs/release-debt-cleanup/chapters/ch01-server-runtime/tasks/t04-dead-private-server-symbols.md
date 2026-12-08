@@ -6,7 +6,7 @@ title: "Delete dead private server symbols"
 description: "Delete RouteFastPathTable from server/_fastpath_core.py and create_webtransport_dispatcher from server/_webtransport.py, with their tests."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on: []
@@ -31,13 +31,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T06:22:00Z"
+last_verified_commit: 3af12431
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "pytest test_routing + test_webtransport 67/67, ruff/mypy exit 0, zero RouteFastPathTable/create_webtransport_dispatcher hits"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T06:22:00Z"
+commit: 3af12431
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-server-cli-utils.md

@@ -76,7 +76,8 @@ from vertebra.framework.security import (
 from vertebra.framework.ssr import SSRFrame
 from vertebra.framework.storage import AsyncStorageRegistry, MemoryConfig, StoragePlugin, SyncStorageRegistry
 from vertebra.framework.stores import BaseKeyValueStore, KeyValueStore, MemoryStore, NamespacedStore, StoresPlugin
-from vertebra.server._dispatch import _materialize_response, compile_handler_spec
+from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.server._responses import _materialize_response
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.typing import MissingDependencyError, UnsupportedBackendError
 from vertebra.utils.serializers import encode_json_bytes
@@ -1822,7 +1823,7 @@ def test_htmx_plugin_injects_request_and_materializes_response() -> None:
             headers=[("hx-request", "true"), ("hx-target", "card-7")],
         )
     )
-    hx_resp = _materialize_response(hx_raw, 1, Response, hx_spec.status_code)
+    hx_resp = _materialize_response(hx_raw, 1, hx_spec.status_code)
     header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in hx_resp.headers}
     assert hx_resp.status == 201
     assert header_map["content-type"] == "text/html; charset=utf-8"
@@ -1912,7 +1913,7 @@ async def test_channels_plugin_registers_typed_backend_and_bus() -> None:
 
 def _htmx_native_headers(response: HTMXResponse) -> dict[str, str]:
     """Materialize an HTMXResponse into a native response and return its headers by lowercase name."""
-    native = _materialize_response(response, 1, Response, 200)
+    native = _materialize_response(response, 1, 200)
     return {name.decode("latin-1").lower(): value.decode("latin-1") for name, value in native.headers}
 
 
