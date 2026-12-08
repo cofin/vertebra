@@ -29,10 +29,12 @@ from vertebra.framework.params import LayerParameters, ParameterKwarg, coerce_la
 from vertebra.framework.procedures import Procedure
 from vertebra.server._routing import PARAM_CONVERTERS
 from vertebra.server._routing import make_handler_id as _make_handler_id
+from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
     from vertebra._vertebra import Request
     from vertebra.framework.middleware._types import MiddlewareCallable, MiddlewareInput
+    from vertebra.framework.security._policy import AuthenticationPolicy
 
 __all__ = (
     "PARAM_CONVERTERS",
@@ -45,6 +47,7 @@ __all__ = (
     "TypeEncodersInput",
     "_compile_path_extractor",
     "_make_handler_id",
+    "_merge_layer_auth_opt",
     "delete",
     "extract_path_params",
     "get",
@@ -110,6 +113,8 @@ class Route(msgspec.Struct, frozen=True, gc=False):
     """Optional unique route name used for reverse URL resolution and OpenAPI operationId."""
     include_in_schema: bool = True
     """Whether to include this route in generated OpenAPI documentation."""
+    auth: AuthenticationPolicy | None = None
+    """Optional route-level authentication policy stored in ``opt['auth']``."""
 
     def __post_init__(self) -> None:
         """Normalize method, path, dependencies, metadata, and compile path segments if not pre-supplied."""
@@ -135,10 +140,15 @@ class Route(msgspec.Struct, frozen=True, gc=False):
         elif not isinstance(raw_exc, dict):
             msgspec.structs.force_setattr(self, "exception_handlers", {})
         raw_opt: Any = self.opt
-        if raw_opt:
-            msgspec.structs.force_setattr(self, "opt", dict(raw_opt))
-        elif not isinstance(raw_opt, dict):
-            msgspec.structs.force_setattr(self, "opt", {})
+        opt_dict = dict(raw_opt) if raw_opt else {}
+        if self.auth is not None:
+            if "auth" in opt_dict:
+                msg = "Route cannot specify both 'auth' and opt['auth']"
+                raise ImproperConfigurationError(msg)
+            opt_dict["auth"] = self.auth
+        elif "auth" in opt_dict:
+            msgspec.structs.force_setattr(self, "auth", opt_dict["auth"])
+        msgspec.structs.force_setattr(self, "opt", opt_dict)
         raw_params: Any = self.parameters
         if not isinstance(raw_params, LayerParameters):
             msgspec.structs.force_setattr(self, "parameters", coerce_layer_parameters(raw_params))
@@ -172,6 +182,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
         include_in_schema: bool | None = None,
+        auth: AuthenticationPolicy | None = None,
     ) -> Route:
         """Return a copy of this Route merging parent prefix, dependencies, guards, middleware, and metadata."""
         normalized_prefix = normalize_prefix(prefix)
@@ -191,7 +202,8 @@ class Route(msgspec.Struct, frozen=True, gc=False):
             dict(exception_handlers) if exception_handlers else {}
         )
         merged_exc.update(self.exception_handlers)
-        merged_opt: dict[str, Any] = {**opt, **self.opt} if opt else dict(self.opt)
+        parent_opt = _merge_layer_auth_opt(opt, auth, layer="Route.with_context") if (opt or auth is not None) else None
+        merged_opt: dict[str, Any] = {**parent_opt, **self.opt} if parent_opt else dict(self.opt)
         merged_params = self.parameters.over(parameters) if parameters else self.parameters
         merged_encoders: dict[Any, Callable[[Any], Any]] = (
             {**type_encoders, **self.type_encoders} if type_encoders else dict(self.type_encoders)
@@ -401,12 +413,14 @@ class Controller:
     parameters: ClassVar[ParametersInput] = ()
     type_encoders: ClassVar[TypeEncodersInput] = {}
     include_in_schema: ClassVar[bool | None] = None
+    auth: ClassVar[AuthenticationPolicy | None] = None
 
     @classmethod
     def get_routes(cls, instance: Controller | None = None) -> tuple[Route, ...]:
         """Collect and bind all HTTP Route definitions declared on this Controller."""
         resolved_instance, ctrl_deps = cls._resolve_binding_mode(instance)
         ctrl_params = coerce_layer_parameters(cls.parameters)
+        ctrl_opt = _merge_layer_auth_opt(cls.opt, cls.auth, layer=f"Controller {cls.__qualname__}")
         collected: list[Route] = []
         for base in reversed(cls.__mro__):
             if base is object or base is Controller:
@@ -432,7 +446,7 @@ class Controller:
                         tags=cls.tags,
                         sync_to_thread=cls.sync_to_thread,
                         exception_handlers=cls.exception_handlers,
-                        opt=cls.opt,
+                        opt=ctrl_opt,
                         parameters=ctrl_params,
                         type_encoders=cls.type_encoders,
                         include_in_schema=cls.include_in_schema,
@@ -445,6 +459,7 @@ class Controller:
     def get_procedures(cls, instance: Controller | None = None) -> tuple[Procedure, ...]:
         """Collect and bind all RPC Procedure definitions declared on this Controller."""
         resolved_instance, ctrl_deps = cls._resolve_binding_mode(instance)
+        ctrl_opt = _merge_layer_auth_opt(cls.opt, cls.auth, layer=f"Controller {cls.__qualname__}")
         collected: list[Procedure] = []
         for base in reversed(cls.__mro__):
             if base is object or base is Controller:
@@ -462,7 +477,7 @@ class Controller:
                         fn=bound_fn,
                         dependencies=ctrl_deps,
                         guards=cls.guards,
-                        opt=cls.opt,
+                        opt=ctrl_opt,
                     )
                 )
         return tuple(collected)
@@ -530,6 +545,7 @@ class Router:
     """Group route handlers, Controllers, and sub-routers under a shared path, dependencies, and guards."""
 
     __slots__ = (
+        "auth",
         "dependencies",
         "exception_handlers",
         "guards",
@@ -558,6 +574,7 @@ class Router:
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
         include_in_schema: bool | None = None,
+        auth: AuthenticationPolicy | None = None,
     ) -> None:
         """Initialize a Router with optional path, route_handlers, dependencies, guards, middleware, and metadata."""
         self.path = normalize_prefix(path)
@@ -568,7 +585,8 @@ class Router:
         self.exception_handlers: dict[int | type[Exception], ExceptionHandler] = (
             dict(exception_handlers) if exception_handlers else {}
         )
-        self.opt: dict[str, Any] = dict(opt) if opt else {}
+        self.opt: dict[str, Any] = _merge_layer_auth_opt(opt, auth, layer="Router")
+        self.auth: AuthenticationPolicy | None = self.opt.get("auth")
         self.parameters: LayerParameters = coerce_layer_parameters(parameters)
         self.type_encoders: dict[Any, Callable[[Any], Any]] = dict(type_encoders) if type_encoders else {}
         self.include_in_schema: bool | None = include_in_schema
@@ -655,6 +673,7 @@ def route(
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
+    auth: AuthenticationPolicy | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method for one or more HTTP methods."""
     methods = (http_method,) if isinstance(http_method, str) else tuple(http_method)
@@ -672,7 +691,7 @@ def route(
     segments = _compile_path_template(normalized_path)
     coerced_deps = coerce_dependencies(dependencies)
     coerced_exc: dict[int | type[Exception], ExceptionHandler] = dict(exception_handlers) if exception_handlers else {}
-    coerced_opt = dict(opt) if opt else {}
+    coerced_opt = _merge_layer_auth_opt(opt, auth, layer="route")
     coerced_params = coerce_layer_parameters(parameters)
     coerced_encoders = dict(type_encoders) if type_encoders else {}
 
@@ -723,6 +742,7 @@ def get(
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
+    auth: AuthenticationPolicy | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP GET route."""
     return _route(
@@ -740,6 +760,7 @@ def get(
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
+        auth=auth,
     )
 
 
@@ -758,6 +779,7 @@ def post(
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
+    auth: AuthenticationPolicy | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP POST route."""
     return _route(
@@ -775,6 +797,7 @@ def post(
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
+        auth=auth,
     )
 
 
@@ -793,6 +816,7 @@ def put(
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
+    auth: AuthenticationPolicy | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP PUT route."""
     return _route(
@@ -810,6 +834,7 @@ def put(
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
+        auth=auth,
     )
 
 
@@ -828,6 +853,7 @@ def delete(
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
+    auth: AuthenticationPolicy | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP DELETE route."""
     return _route(
@@ -845,6 +871,7 @@ def delete(
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
+        auth=auth,
     )
 
 
@@ -863,6 +890,7 @@ def patch(
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
+    auth: AuthenticationPolicy | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP PATCH route."""
     return _route(
@@ -880,6 +908,7 @@ def patch(
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
+        auth=auth,
     )
 
 
@@ -898,6 +927,7 @@ def head(
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
+    auth: AuthenticationPolicy | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP HEAD route."""
     return _route(
@@ -915,6 +945,7 @@ def head(
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
+        auth=auth,
     )
 
 
@@ -933,6 +964,7 @@ def options(
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
+    auth: AuthenticationPolicy | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP OPTIONS route."""
     return _route(
@@ -950,6 +982,7 @@ def options(
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
+        auth=auth,
     )
 
 
@@ -1004,6 +1037,22 @@ _U64_MAX = 2**64 - 1
 _normalize_path = normalize_path
 
 
+def _merge_layer_auth_opt(
+    opt: Mapping[str, Any] | None,
+    auth: Any,
+    *,
+    layer: str,
+) -> dict[str, Any]:
+    """Merge a layer's ``auth`` policy into ``opt['auth']``, rejecting dual declarations on the same layer."""
+    merged = dict(opt) if opt else {}
+    if auth is not None:
+        if "auth" in merged:
+            msg = f"{layer} cannot specify both 'auth' and opt['auth']"
+            raise ImproperConfigurationError(msg)
+        merged["auth"] = auth
+    return merged
+
+
 def _route(
     method: str,
     path: str,
@@ -1020,6 +1069,7 @@ def _route(
     opt: Mapping[str, Any] | None = None,
     parameters: ParametersInput = None,
     type_encoders: TypeEncodersInput = None,
+    auth: AuthenticationPolicy | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Construct a route decorator attaching Route metadata to the target callable."""
     return route(
@@ -1037,6 +1087,7 @@ def _route(
         opt=opt,
         parameters=parameters,
         type_encoders=type_encoders,
+        auth=auth,
     )
 
 

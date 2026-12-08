@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import msgspec
 
+from vertebra.framework.security._policy import AuthenticationMechanism
+from vertebra.framework.security.headers import SecurityHeadersConfig
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.validation import contains_control_or_whitespace, validate_https_url
+
+if TYPE_CHECKING:
+    from vertebra._vertebra import Request
+    from vertebra.framework.security.rate_limit import RateLimitStore
+    from vertebra.framework.security.revocation import AccessTokenRevocationStore
 
 __all__ = (
     "CsrfConfig",
@@ -18,8 +27,10 @@ __all__ = (
     "SecurityConfig",
 )
 
+type CsrfSameSite = Literal["lax", "strict", "none"]
 
-class CsrfConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+
+class CsrfConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Cross-Site Request Forgery protection configuration.
 
     ``secret`` keys the HMAC-SHA256 signature carried by every token, so only
@@ -31,40 +42,126 @@ class CsrfConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     header_name: str = "x-csrf-token"
     safe_methods: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
     exclude_paths: tuple[str, ...] = ()
+    secure: bool = True
+    samesite: CsrfSameSite = "lax"
+    path: str = "/"
+    domain: str | None = None
+    httponly: bool = False
+    allow_insecure: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate cookie transport flags, prefix constraints, and token safety."""
+        raw_secure: object = self.secure
+        raw_allow_insecure: object = self.allow_insecure
+        raw_httponly: object = self.httponly
+        if type(raw_secure) is not bool:
+            msg = "CsrfConfig.secure must be a boolean"
+            raise ImproperConfigurationError(msg)
+        if type(raw_allow_insecure) is not bool:
+            msg = "CsrfConfig.allow_insecure must be a boolean"
+            raise ImproperConfigurationError(msg)
+        if type(raw_httponly) is not bool:
+            msg = "CsrfConfig.httponly must be a boolean"
+            raise ImproperConfigurationError(msg)
+        if self.secure and self.allow_insecure:
+            msg = "CsrfConfig cannot set both secure=True and allow_insecure=True"
+            raise ImproperConfigurationError(msg)
+        if not self.secure and not self.allow_insecure:
+            msg = "CsrfConfig requires allow_insecure=True when secure=False"
+            raise ImproperConfigurationError(msg)
+        if self.samesite not in ("lax", "strict", "none"):
+            msg = f"Unsupported CsrfConfig.samesite value: {self.samesite!r}"
+            raise ValueError(msg)
+        if self.samesite == "none" and not self.secure:
+            msg = "CsrfConfig requires secure=True when samesite='none'"
+            raise ValueError(msg)
+        if not self.cookie_name or any(ch in _COOKIE_TOKEN_FORBIDDEN for ch in self.cookie_name):
+            msg = "CsrfConfig.cookie_name must be a valid non-empty HTTP cookie token"
+            raise ValueError(msg)
+        if not self.path or any(ch in _COOKIE_ATTR_FORBIDDEN for ch in self.path):
+            msg = "CsrfConfig.path must be a non-empty path without ';' or CR/LF"
+            raise ValueError(msg)
+        if self.domain is not None and (
+            not self.domain.strip() or any(ch in _COOKIE_TOKEN_FORBIDDEN for ch in self.domain)
+        ):
+            msg = "CsrfConfig.domain must be a valid domain without whitespace, ';', or CR/LF"
+            raise ValueError(msg)
+        if self.cookie_name.startswith("__Host-") and (not self.secure or self.path != "/" or self.domain is not None):
+            msg = f"Cookie {self.cookie_name!r} uses '__Host-' and requires secure=True, path='/', and domain=None"
+            raise ImproperConfigurationError(msg)
+        if self.cookie_name.startswith("__Secure-") and not self.secure:
+            msg = f"Cookie {self.cookie_name!r} uses '__Secure-' and requires secure=True"
+            raise ImproperConfigurationError(msg)
+
+    def __repr__(self) -> str:
+        """Return a redacted representation omitting the HMAC signing secret."""
+        return (
+            f"CsrfConfig(secret=<redacted>, cookie_name={self.cookie_name!r}, "
+            f"header_name={self.header_name!r}, safe_methods={self.safe_methods!r}, "
+            f"exclude_paths={self.exclude_paths!r}, secure={self.secure!r}, "
+            f"samesite={self.samesite!r}, path={self.path!r}, domain={self.domain!r}, "
+            f"httponly={self.httponly!r}, allow_insecure={self.allow_insecure!r})"
+        )
 
 
 class RateLimitConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Token-bucket rate limit configuration.
+    """Rate limit configuration supporting process-local Rust token buckets and shared async stores.
 
-    The client key is one hop of the comma-separated ``key_header`` value,
-    counted from the right: ``trusted_proxy_hops=1`` selects the last entry,
-    which is the address the nearest proxy recorded, and each further trusted
-    proxy in front of the application adds one. Entries to the left of that
-    hop are supplied by the client and never used.
+    When ``store`` is ``None``, requests are checked synchronously against a process-local
+    Rust ``RateLimitGuard`` token bucket. When ``store`` is configured, requests are checked
+    asynchronously against the shared ``RateLimitStore`` backend with ``fail_closed=True`` by
+    default (returning HTTP 503 on store outages).
 
-    The native ``Request`` carries no peer address, so there is no per-client
-    fallback. Requests share a single bucket when ``key_header`` is ``None``,
-    when the header is absent, or when it holds fewer than
-    ``trusted_proxy_hops`` entries.
+    By default, the client key is extracted via ``key_extractor`` if supplied, or from the
+    ``trusted_proxy_hops`` entry counted from the right of ``key_header``, falling back to
+    ``request.client[0]`` when available or a shared empty bucket when absent.
 
-    ``max_keys`` bounds the number of tracked client keys in the native limiter.
-    Once it is reached, idle full buckets are dropped first and, if the table is
-    still full, the oldest tracked key is evicted.
+    ``max_keys`` bounds the number of tracked client keys in the process-local native limiter.
+    Once it is reached, idle full buckets are dropped first and, if the table is still full,
+    the oldest tracked key is evicted.
     """
 
     requests_per_window: int = 100
-    window_seconds: int = 60
+    window_seconds: float = 60
     key_header: str | None = "x-forwarded-for"
     trusted_proxy_hops: int = 1
     max_keys: int = 65536
     exclude_paths: tuple[str, ...] = ()
+    store: RateLimitStore | None = None
+    key_extractor: Callable[[Request], str | None] | None = None
+    fail_closed: bool = True
+    limit: int | None = None
 
     def __post_init__(self) -> None:
-        """Reject non-positive limits, windows, trusted proxy hop counts, or key bounds."""
-        for field_name in ("requests_per_window", "window_seconds", "trusted_proxy_hops", "max_keys"):
-            if getattr(self, field_name) < 1:
+        """Reject non-positive limits, windows, trusted proxy hop counts, key bounds, or invalid flags."""
+        for field_name in ("requests_per_window", "trusted_proxy_hops", "max_keys"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or value < 1:
                 msg = f"RateLimitConfig.{field_name} must be at least 1"
                 raise ValueError(msg)
+        raw_window: Any = self.window_seconds
+        if (
+            isinstance(raw_window, bool)
+            or not isinstance(raw_window, (int, float))
+            or not math.isfinite(raw_window)
+            or raw_window <= 0
+        ):
+            msg = "RateLimitConfig.window_seconds must be a finite positive number"
+            raise ValueError(msg)
+        if self.limit is not None:
+            raw_limit: Any = self.limit
+            if type(raw_limit) is not int or raw_limit < 1:
+                msg = "RateLimitConfig.limit must be at least 1"
+                raise ValueError(msg)
+        raw_fail_closed: object = self.fail_closed
+        if type(raw_fail_closed) is not bool:
+            msg = "RateLimitConfig.fail_closed must be a boolean"
+            raise ImproperConfigurationError(msg)
+
+    @property
+    def effective_limit(self) -> int:
+        """Effective per-window request limit, honoring ``limit`` when explicitly supplied."""
+        return self.limit if self.limit is not None else self.requests_per_window
 
 
 class RequestPathAudience:
@@ -182,12 +279,75 @@ class SecurityConfig(msgspec.Struct, frozen=True, kw_only=True):
     csrf: CsrfConfig | None = None
     """Optional signed double-submit CSRF protection configuration."""
     rate_limit: RateLimitConfig | None = None
-    """Optional token-bucket rate limiting configuration."""
+    """Optional token-bucket or shared-store rate limiting configuration."""
     exclude_paths: tuple[str, ...] = ("/health", "/healthz", "/readyz")
     """Paths excluded from automatic security enforcement."""
+    require_default: bool = False
+    """When True, routes without explicit ``auth=`` require authentication by default."""
+    exclude_opt_key: str = "exclude_from_auth"
+    """Route ``opt`` key excluding a route from authentication when truthy."""
+    csrf_exempt_header_credentials: bool = False
+    """Exempt verified header-only credentials from CSRF when security cookies and sessions are absent."""
+    headers: SecurityHeadersConfig | None = None
+    """Optional opt-in browser security response headers and CSP configuration."""
+    session_cookie: str | None = None
+    """Optional session cookie name used for CSRF header-credential cookie disjointness checks."""
+    binding_cookie: str | None = None
+    """Optional session binding cookie name used for CSRF header-credential cookie disjointness checks."""
+    mechanisms: tuple[Any, ...] = ()
+    """Registered authentication mechanisms participating in layered route policies."""
+    identity_resolver: Any = None
+    """Optional sync or async callable enriching a verified ``Principal`` with a domain user."""
+    authorization_resolver: Any = None
+    """Optional sync or async callable resolving a request ``AuthorizationSnapshot``."""
+    revocation_store: AccessTokenRevocationStore | None = None
+    """Optional async access-token JTI revocation store wired into JWT/JWKS verification and DI."""
 
     def __post_init__(self) -> None:
-        """Validate that multiple IAP mechanisms declare distinct names and header names."""
+        """Validate IAP uniqueness, CSRF exemption prerequisites, headers, opt keys, and mechanisms."""
+        raw_require_default: object = self.require_default
+        if type(raw_require_default) is not bool:
+            msg = "SecurityConfig.require_default must be a boolean"
+            raise ImproperConfigurationError(msg)
+        raw_exempt: object = self.csrf_exempt_header_credentials
+        if type(raw_exempt) is not bool:
+            msg = "SecurityConfig.csrf_exempt_header_credentials must be a boolean"
+            raise ImproperConfigurationError(msg)
+        if self.csrf_exempt_header_credentials and self.csrf is None:
+            msg = "SecurityConfig.csrf_exempt_header_credentials=True requires CsrfConfig"
+            raise ImproperConfigurationError(msg)
+        raw_opt_key: Any = self.exclude_opt_key
+        if type(raw_opt_key) is not str or not raw_opt_key.strip():
+            msg = "SecurityConfig.exclude_opt_key must be a non-empty string"
+            raise ImproperConfigurationError(msg)
+        if raw_opt_key != raw_opt_key.strip():
+            msgspec.structs.force_setattr(self, "exclude_opt_key", raw_opt_key.strip())
+        raw_headers: Any = self.headers
+        if raw_headers is not None and not isinstance(raw_headers, SecurityHeadersConfig):
+            msg = "SecurityConfig.headers must be a SecurityHeadersConfig instance or None"
+            raise ImproperConfigurationError(msg)
+
+        raw_mechanisms: Any = self.mechanisms
+        if raw_mechanisms:
+            coerced_mechs: list[AuthenticationMechanism] = []
+            seen_mech_names: set[str] = set()
+            for entry in raw_mechanisms:
+                as_mech = getattr(entry, "as_mechanism", None)
+                resolved = as_mech() if callable(as_mech) else entry
+                if not isinstance(resolved, AuthenticationMechanism):
+                    msg = (
+                        f"SecurityConfig.mechanisms entries must be AuthenticationMechanism, got {type(entry).__name__}"
+                    )
+                    raise ImproperConfigurationError(msg)
+                if resolved.name in seen_mech_names:
+                    msg = f"Duplicate authentication mechanism name: {resolved.name!r}"
+                    raise ImproperConfigurationError(msg)
+                seen_mech_names.add(resolved.name)
+                coerced_mechs.append(resolved)
+            msgspec.structs.force_setattr(self, "mechanisms", tuple(coerced_mechs))
+        elif not isinstance(raw_mechanisms, tuple):
+            msgspec.structs.force_setattr(self, "mechanisms", ())
+
         if self.iap is None:
             return
         configs: tuple[Any, ...] = (self.iap,) if isinstance(self.iap, IapConfig) else tuple(self.iap)
@@ -253,3 +413,7 @@ class JWKSConfig(msgspec.Struct, frozen=True, gc=False):
     """Optional upper bound on ``exp - iat`` in seconds; requires ``iat`` when set."""
     subject_required: bool = True
     """When True, reject tokens lacking a non-empty string ``sub`` claim."""
+
+
+_COOKIE_TOKEN_FORBIDDEN: Final[frozenset[str]] = frozenset(";= \t\r\n")
+_COOKIE_ATTR_FORBIDDEN: Final[frozenset[str]] = frozenset(";\r\n")

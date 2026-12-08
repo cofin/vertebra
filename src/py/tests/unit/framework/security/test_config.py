@@ -255,11 +255,19 @@ def test_security_config_rejects_duplicate_iap_names_or_headers() -> None:
         SecurityConfig(iap=())
 
 
-@pytest.mark.parametrize("field_name", ["requests_per_window", "window_seconds", "trusted_proxy_hops", "max_keys"])
-def test_rate_limit_config_rejects_values_below_one(field_name: str) -> None:
+@pytest.mark.parametrize(
+    ("field_name", "expected_pattern"),
+    [
+        ("requests_per_window", r"RateLimitConfig\.requests_per_window must be at least 1"),
+        ("window_seconds", r"RateLimitConfig\.window_seconds must be a finite positive number"),
+        ("trusted_proxy_hops", r"RateLimitConfig\.trusted_proxy_hops must be at least 1"),
+        ("max_keys", r"RateLimitConfig\.max_keys must be at least 1"),
+    ],
+)
+def test_rate_limit_config_rejects_values_below_one(field_name: str, expected_pattern: str) -> None:
     """RateLimitConfig.__post_init__ rejects non-positive limits, windows, hop counts, and key bounds."""
     kwargs: dict[str, Any] = {field_name: 0}
-    with pytest.raises(ValueError, match=rf"RateLimitConfig\.{field_name} must be at least 1"):
+    with pytest.raises(ValueError, match=expected_pattern):
         RateLimitConfig(**kwargs)
 
 
@@ -276,8 +284,16 @@ def test_csrf_config_with_empty_secret_is_rejected(build: Any) -> None:
         build(CsrfConfig(secret=""))
 
 
-@pytest.mark.parametrize("field_name", ["requests_per_window", "window_seconds", "trusted_proxy_hops", "max_keys"])
-def test_rate_limit_config_values_below_one_are_rejected(field_name: str) -> None:
+@pytest.mark.parametrize(
+    ("field_name", "expected_pattern"),
+    [
+        ("requests_per_window", r"RateLimitConfig\.requests_per_window must be at least 1"),
+        ("window_seconds", r"RateLimitConfig\.window_seconds must be a finite positive number"),
+        ("trusted_proxy_hops", r"RateLimitConfig\.trusted_proxy_hops must be at least 1"),
+        ("max_keys", r"RateLimitConfig\.max_keys must be at least 1"),
+    ],
+)
+def test_rate_limit_config_values_below_one_are_rejected(field_name: str, expected_pattern: str) -> None:
     """Constructing RateLimitConfig fails for a non-positive limit, window, hop count, or key bound."""
-    with pytest.raises(ValueError, match=rf"RateLimitConfig\.{field_name} must be at least 1"):
+    with pytest.raises(ValueError, match=expected_pattern):
         msgspec.structs.replace(RateLimitConfig(), **{field_name: 0})

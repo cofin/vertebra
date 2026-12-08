@@ -102,6 +102,9 @@ iap = [
 passkeys = [
     "webauthn>=3.0.1",
 ]
+cryptography = [
+    "cryptography>=42.0",
+]
 datafusion = [
     "datafusion>=40.0",
 ]

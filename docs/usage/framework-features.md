@@ -122,7 +122,7 @@ app = Vertebra(
 
 Register `SessionPlugin(ServerSideSessionConfig(...))` alongside `StoresPlugin` to manage server-side HTTP sessions backed by any `KeyValueStoreProtocol`:
 
-- Cookies default to `__Host-session` when `secure=True` (`session` otherwise), signed with HMAC-SHA256 using `secret`.
+- Cookies default to `__Host-session` when `secure=True` (`session` otherwise), signed with HKDF-SHA256 derived keys (`use_hkdf=True` by default) and rotatable `fallback_secrets`.
 - `renew_on_access=True` slides the TTL on active requests; `exclude_paths` skips session I/O on health or static endpoints.
 - Inject `TypeDependency[Session]` in route handlers; call `session.rotate_id()` after login to prevent session fixation, and `session.clear()` on logout.
 
@@ -165,59 +165,145 @@ app = Vertebra(
 
 ## Security, guards, and rate limiting
 
-Configure `SecurityPlugin` on `Vertebra(plugins=[...])` to wire Bearer JWT
-verification (`JWTAuthGuard` or asymmetric `JWKSConfig`), Cloud Run IAP header
-verification (`iap=IapConfig(...)`), double-submit CSRF
-protection (`CsrfConfig`), token-bucket rate limiting (`RateLimitConfig`), and
-request-scoped `Principal` and `SecurityContext` injection. See the
+Configure `SecurityPlugin` on `Vertebra(plugins=[...])` to wire layered
+authentication policies, Bearer JWT or asymmetric JWKS verification with
+revocation checks, Cloud Run IAP header verification, first-party sessions,
+policy-driven CSRF protection, hardened browser security headers with
+per-request CSP nonces, token-bucket or shared-store rate limiting, and
+request-scoped `Principal`, `CurrentUser[T]`, `AuthorizationSnapshot`, and
+`SecurityContext` injection. See the
 [guarded inventory example](../examples/index.md#controllers-routers-guards)
 for a custom bearer-token provider, and
-[Passkeys, OAuth & App Associations](native-webview-identity.md) for WebAuthn
-and OAuth 2.1 ceremonies.
+[Identity, Local Accounts, Passkeys & OAuth](native-webview-identity.md) for
+first-party auth sessions, local accounts, MFA, API keys, passkeys, OAuth
+account linking, and WebSocket connect tokens.
+
+### Layered Auth Policies & DI-in-Guards
+
+Declare route-level, controller-level, or router-level authentication policies
+with `auth=`, or inherit from `SecureController` (defaults to `required()`) and
+`PublicController` (defaults to `public()`). Set
+`SecurityConfig(require_default=True)` to require authentication on every route
+that does not declare `public(...)` or `exclude()`.
+
+- **Policy helpers**: `public(issue_csrf_cookie=False)` permits unauthenticated
+  access (and optionally issues a signed CSRF cookie on safe entry routes),
+  `exclude()` bypasses security checks completely, `required(...)` mandates
+  authentication, `optional(policy)` authenticates when credentials are
+  present, and `any_of(...)`, `all_of(...)`, `at_least(n, ...)`, and
+  `mechanism(name)` compose registered `AuthenticationMechanism` instances.
+- **DI-in-Guards**: Guards participate in the same request-scoped `DIContext`
+  as the route handler, with `Route` seeded automatically. Inject
+  `Principal`, `CurrentUser[T]` (populated via
+  `SecurityConfig(identity_resolver=...)`), `AuthorizationSnapshot` (populated
+  via `SecurityConfig(authorization_resolver=...)`), or any app/request
+  dependency directly into guard and handler signatures. App-only guard
+  dependencies stay on the zero-overhead fast path.
 
 ```python
 import os
 
+import msgspec
+
 from vertebra import TypeDependency, Vertebra, get, post
 from vertebra.framework.security import (
+    AuthorizationSnapshot,
     CsrfConfig,
-    CsrfMiddleware,
+    CurrentUser,
     JWTAuthGuard,
+    MemorySessionStore,
     Principal,
-    RateLimitConfig,
+    PublicController,
+    SecureController,
     SecurityConfig,
     SecurityPlugin,
+    SessionAuthMechanism,
+    all_of,
+    any_of,
+    at_least,
+    exclude,
+    optional,
+    public,
+    required,
     requires_role,
     requires_scope,
 )
 
 
-@get("/csrf-token")
-def issue_csrf_token(csrf: TypeDependency[CsrfMiddleware]) -> dict[str, str]:
-    return {"csrf_token": csrf.generate_token()}
+class Account(msgspec.Struct, frozen=True):
+    account_id: str
+    email: str
 
 
-@post("/orders", guards=[requires_role("staff"), requires_scope("orders:write")])
-async def create_order(
-    principal: TypeDependency[Principal],
-) -> dict[str, str]:
-    return {"created_by": principal.subject}
+def resolve_account(principal: Principal[Account]) -> Account:
+    return Account(
+        account_id=principal.subject,
+        email=f"{principal.subject}@example.com",
+    )
+
+
+def resolve_authz(principal: Principal[Account]) -> AuthorizationSnapshot:
+    return AuthorizationSnapshot(
+        roles=frozenset(principal.roles),
+        scopes=frozenset(principal.scopes),
+    )
+
+
+class StatusController(PublicController):
+    path = "/public"
+
+    @get("/bootstrap", auth=public(issue_csrf_cookie=True))
+    async def bootstrap(self) -> dict[str, bool]:
+        return {"ok": True}
+
+    @get("/probe", auth=exclude())
+    async def probe(self) -> dict[str, str]:
+        return {"status": "alive"}
+
+
+class OrdersController(SecureController):
+    path = "/orders"
+
+    @get("/", auth=optional(required()))
+    async def list_orders(
+        self,
+        principal: TypeDependency[Principal[Account] | None],
+    ) -> dict[str, str | None]:
+        return {"viewer": principal.subject if principal else None}
+
+    @post(
+        "/",
+        auth=any_of("bearer", "session"),
+        guards=[requires_role("staff"), requires_scope("orders:write")],
+    )
+    async def create_order(
+        self,
+        user: CurrentUser[Account],
+        authz: TypeDependency[AuthorizationSnapshot],
+    ) -> dict[str, object]:
+        return {"email": user.email, "roles": sorted(authz.roles)}
+
+    @post("/approve", auth=all_of("bearer", "session"))
+    async def approve(self, user: CurrentUser[Account]) -> dict[str, str]:
+        return {"approved_by": user.account_id}
+
+    @post("/audit", auth=at_least(1, "bearer", "session"))
+    async def audit(self, user: CurrentUser[Account]) -> dict[str, str]:
+        return {"audited_by": user.account_id}
 
 
 app = Vertebra(
-    route_handlers=[issue_csrf_token, create_order],
+    route_handlers=[StatusController, OrdersController],
     plugins=[
         SecurityPlugin(
             SecurityConfig(
+                require_default=True,
                 csrf=CsrfConfig(
-                    secret=os.environ.get("APP_CSRF_SECRET", "dev-csrf-secret"),
-                    exclude_paths=("/webhooks/*",),
+                    secret=os.environ.get("APP_CSRF_SECRET", "dev-secret"),
                 ),
-                rate_limit=RateLimitConfig(
-                    requests_per_window=60,
-                    window_seconds=60,
-                    exclude_paths=("/healthz",),
-                ),
+                mechanisms=(SessionAuthMechanism(MemorySessionStore()),),
+                identity_resolver=resolve_account,
+                authorization_resolver=resolve_authz,
             ),
             jwt_auth=JWTAuthGuard(
                 os.environ.get("APP_JWT_SECRET", "dev-jwt-secret"),
@@ -232,28 +318,186 @@ app = Vertebra(
 - **Authentication sources**: Pass `jwt_auth=JWTAuthGuard(...)` for HMAC JWTs,
   `jwks=JWKSConfig(jwks_url=..., issuer=..., audience=...)` for OIDC / JWKS key
   rotation, `SecurityConfig(iap=IapConfig(audience=...))` for Google Cloud
-  IAP, or `security_context_provider=...` for application-managed sessions.
+  IAP, `SecurityConfig(mechanisms=(...,))` for custom or session mechanisms,
+  or `security_context_provider=...` for application-managed sessions.
   `JWTAuthGuard` and `JWKSVerifier` check `iss` and `aud` against the expected
   issuer and audience, and reject a token that carries an `aud` claim when no
   audience is expected. `SecurityConfig.jwt_issuer` and `jwt_audience` supply
   the expected values where the guard or verifier has none of its own.
-  Without an authentication source, `SecurityContext` keeps its
-  defaults: `headers` is empty and `client_ip` is `127.0.0.1`.
-- **Guards**: Attach `requires_role`, `requires_scope`, `requires_tenant`, or
-  `requires_capability` on routers, controllers, routes, or `SecurityPlugin(..., guards=[...])`.
-  Optional `TypeDependency[Principal | None]` resolves to `None` on public routes.
-- **CSRF**: Issue tokens with `CsrfMiddleware.generate_token()` and send the
-  same token in the `vtb_csrf` cookie and the `x-csrf-token` header. Tokens are
-  signed with `CsrfConfig.secret`. State-changing methods (`POST`, `PUT`,
-  `PATCH`, `DELETE`) outside `exclude_paths` reject a missing, mismatched, or
-  unsigned cookie/header pair with HTTP 403 (`PermissionDeniedError`).
-- **Rate limits**: Each client draws from its own token bucket, keyed on the
-  `x-forwarded-for` entry that the nearest trusted proxy recorded. Set
-  `RateLimitConfig.trusted_proxy_hops` (default 1, counted from the right) to
-  the number of trusted proxies in front of the application. Requests without
-  a usable header share one bucket, and `max_keys` bounds the number of tracked
-  clients. An exhausted bucket returns HTTP 429 (`TooManyRequestsException`)
-  with a `Retry-After` header giving the seconds until the next token.
+
+### CSRF, Security Headers & CSP Nonces
+
+Configure `CsrfConfig` and `SecurityHeadersConfig` on `SecurityConfig`:
+
+- **Policy-driven CSRF**: Issue tokens with `CsrfMiddleware.generate_token()`
+  or automatically on safe public routes marked
+  `auth=public(issue_csrf_cookie=True)`. Send the token in both the `vtb_csrf`
+  cookie and the `x-csrf-token` header; state-changing methods (`POST`, `PUT`,
+  `PATCH`, `DELETE`) outside `exclude_paths` reject missing, mismatched, or
+  unsigned pairs with HTTP 403 (`PermissionDeniedError`). Set
+  `SecurityConfig(csrf_exempt_header_credentials=True)` to exempt verified
+  header-only credentials (such as Bearer JWTs or API keys) from CSRF when
+  security cookies and sessions are absent.
+- **Hardened security headers & CSP nonces**: Use
+  `SecurityHeadersConfig.hardened(csp=ContentSecurityPolicy(...))` to apply
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, and
+  `Strict-Transport-Security: max-age=63072000; includeSubDomains`. When
+  `nonce_directives` is configured, inject `CSPNonce` (`csp_nonce: CSPNonce`)
+  into route handlers; the per-response nonce is written via zero-copy
+  `Response.set_header` and propagates to Inertia and SSR responses.
+
+```python
+import os
+
+from vertebra import Vertebra, get
+from vertebra.framework.security import (
+    ContentSecurityPolicy,
+    CSPNonce,
+    CsrfConfig,
+    SecurityConfig,
+    SecurityHeadersConfig,
+    SecurityPlugin,
+    public,
+)
+
+csp = ContentSecurityPolicy(
+    directives={
+        "default-src": ("'self'",),
+        "script-src": ("'self'",),
+    },
+    nonce_directives=("script-src",),
+)
+
+
+@get("/page", auth=public(issue_csrf_cookie=True))
+async def page(csp_nonce: CSPNonce) -> dict[str, str]:
+    return {"nonce": csp_nonce}
+
+
+app = Vertebra(
+    route_handlers=[page],
+    plugins=[
+        SecurityPlugin(
+            SecurityConfig(
+                csrf=CsrfConfig(
+                    secret=os.environ.get("APP_CSRF_SECRET", "dev-secret"),
+                    exclude_paths=("/webhooks/*",),
+                ),
+                csrf_exempt_header_credentials=True,
+                headers=SecurityHeadersConfig.hardened(csp=csp),
+            ),
+        ),
+    ],
+)
+```
+
+### Rate Limiting, Revocation & Step-Up
+
+- **Process-local & shared rate limiting**: By default `RateLimitConfig` uses a
+  process-local Rust token bucket keyed from `trusted_proxy_hops` on
+  `x-forwarded-for` (or `key_extractor` using `trusted_client_key`,
+  `forwarded_client_key`, or `composite_rate_limit_key`), returning HTTP 429
+  (`TooManyRequestsException`) with `Retry-After`. Supply `store=` with a
+  shared async `RateLimitStore` (`MemoryRateLimitStore`, `RedisRateLimitStore`,
+  `ValkeyRateLimitStore`, `SQLSpecRateLimitStore`, or `StoreRateLimiter`) to
+  enforce limits across workers with `fail_closed=True` (HTTP 503 on store
+  outages). Sensitive identity flows use `OperationRateLimitGuard` and the 19
+  canonical `RATE_LIMITED_OPERATIONS` constants (`LOGIN`, `LOGIN_MFA`,
+  `REGISTRATION`, `PASSWORD_RESET`, `PASSKEY_ASSERT`, and related defaults in
+  `DEFAULT_RATE_LIMIT_POLICIES`).
+- **Access-token revocation**: Wire `AccessTokenRevocationStore`
+  (`MemoryAccessTokenRevocationStore`, `KVAccessTokenRevocationStore`, or
+  `SQLSpecAccessTokenRevocationStore`) on `SecurityConfig(revocation_store=...)`
+  or directly on `JWTAuthGuard(..., revocation=...)` / `JWKSVerifier`. Revoked
+  `jti` claims fail closed with HTTP 401, and backend outages fail closed with
+  HTTP 503 (`RevocationUnavailableError`).
+- **Tenant roles, resource permissions & step-up**: Combine `requires_role`,
+  `requires_scope`, `requires_tenant`, `requires_capability`,
+  `requires_tenant_role`, `requires_resource_permission`, `requires_assurance`,
+  and combinators (`requires_any_of`, `requires_all_of`, `requires_at_least`,
+  `requires_one_of`). Issue and verify purpose-bound step-up credentials with
+  `StepUpService` (`MemoryStepUpStore` or custom `StepUpStore`).
+
+```python
+import os
+from datetime import timedelta
+
+from vertebra import TypeDependency, Vertebra, post
+from vertebra.framework.security import (
+    AssuranceTrait,
+    JWTAuthGuard,
+    MemoryAccessTokenRevocationStore,
+    MemoryRateLimitStore,
+    MemoryStepUpStore,
+    Principal,
+    RateLimitConfig,
+    SecurityConfig,
+    SecurityPlugin,
+    StepUpService,
+    requires_assurance,
+    requires_resource_permission,
+    requires_tenant_role,
+)
+
+revocation = MemoryAccessTokenRevocationStore()
+step_up = StepUpService(
+    MemoryStepUpStore(),
+    ttl=timedelta(minutes=5),
+)
+
+
+@post(
+    "/tenants/{tenant_id}/billing",
+    guards=[
+        requires_tenant_role("admin", tenant_parameter="tenant_id"),
+        requires_resource_permission("billing", "write"),
+        requires_assurance(
+            traits=(AssuranceTrait.PHISHING_RESISTANT,),
+            max_age=timedelta(minutes=5),
+            purpose="billing-update",
+        ),
+    ],
+)
+async def update_billing(
+    tenant_id: str,
+    principal: TypeDependency[Principal],
+) -> dict[str, str]:
+    return {"tenant": tenant_id, "actor": principal.subject}
+
+
+app = Vertebra(
+    route_handlers=[update_billing],
+    plugins=[
+        SecurityPlugin(
+            SecurityConfig(
+                rate_limit=RateLimitConfig(
+                    requests_per_window=60,
+                    window_seconds=60,
+                    store=MemoryRateLimitStore(),
+                    fail_closed=True,
+                ),
+                revocation_store=revocation,
+            ),
+            jwt_auth=JWTAuthGuard(
+                os.environ.get("APP_JWT_SECRET", "dev-jwt-secret"),
+                revocation=revocation,
+                require_jti=True,
+            ),
+        ),
+    ],
+)
+```
+
+### Route Security Posture CLI
+
+Audit the compiled authentication policy, mechanism requirements, CSRF status,
+and guards of every registered route before deployment:
+
+```bash
+vtb security routes app:app
+vtb security routes --json app:app
+```
 
 ## OpenAPI, Scalar UI & AsyncAPI
 
@@ -347,8 +591,9 @@ Pass built-in plugins directly to `Vertebra(plugins=[...])`:
 | `AsyncAPIPlugin` | `vertebra.framework.asyncapi` | Registers AsyncAPI 3.0 schema builder and documentation endpoints. |
 | `ProblemDetailsPlugin` | `vertebra.framework.problem_details` | Emits RFC 9457 `application/problem+json` error responses. |
 | `AutowirePlugin` | `vertebra.framework.autowire` | Discovers controllers, routers, and services across domain packages. |
-| `SecurityPlugin` | `vertebra.framework.security` | Wires JWT, JWKS, Cloud Run IAP, guards, CSRF, and rate-limiting policies. |
-| `SessionPlugin` | `vertebra.framework.sessions` | Manages HMAC-signed server-side sessions backed by `KeyValueStoreProtocol` with `Session` DI. |
+| `SecurityPlugin` | `vertebra.framework.security` | Wires layered auth policies, JWT/JWKS/IAP/session mechanisms, DI-in-Guards, CSRF, headers/CSP nonces, revocation, rate limits, and `vtb security routes`. |
+| `SessionPlugin` | `vertebra.framework.sessions` | Manages HKDF-signed server-side sessions backed by `KeyValueStoreProtocol` with `Session` DI and key rotation. |
+| `LocalAuthPlugin` | `vertebra.framework.auth` | Registers `LocalAuthService` for local password accounts, purpose tokens, and lifecycle flows in DI. |
 | `PasskeyPlugin` | `vertebra.framework.auth` | Registers `PasskeyService` WebAuthn ceremonies and DI providers. |
 | `OAuthPlugin` | `vertebra.framework.auth` | Registers `OAuthClient` PKCE / OIDC flows, DI providers, and HTTP client cleanup. |
 | `AppAssociationsPlugin` | `vertebra.framework.auth` | Publishes Apple and Android `/.well-known/*` association documents with ETags. |

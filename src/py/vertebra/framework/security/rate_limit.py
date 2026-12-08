@@ -1,10 +1,45 @@
-"""Native Rust-backed token-bucket rate limit guard."""
+"""Native Rust token-bucket rate limit guard, trusted-proxy client keys, and shared async RateLimitStore backends."""
 
 from __future__ import annotations
 
-from vertebra import _vertebra
+import hashlib
+import hmac
+import inspect
+import ipaddress
+import math
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
+from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
-__all__ = ("RateLimitGuard",)
+import anyio
+
+from vertebra import _vertebra
+from vertebra.framework.security._surface import _forwarded_hop
+from vertebra.framework.security.operations import RateLimitDecision
+from vertebra.framework.stores import KeyValueStoreProtocol
+from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.text import validate_identifier
+
+if TYPE_CHECKING:
+    from vertebra._vertebra import Request
+
+__all__ = (
+    "MemoryRateLimitStore",
+    "RateLimitGuard",
+    "RateLimitStore",
+    "RedisRateLimitStore",
+    "SQLSpecRateLimitStore",
+    "StoreRateLimiter",
+    "ValkeyRateLimitStore",
+    "composite_rate_limit_key",
+    "forwarded_client_key",
+    "trusted_client_key",
+)
+
+type IPNetwork = IPv4Network | IPv6Network
 
 
 class RateLimitGuard:
@@ -55,3 +90,588 @@ class RateLimitGuard:
     def reset_after(self, key: str = "default", tokens: int = 1) -> float:
         """Return seconds until ``tokens`` are available for ``key``, or ``inf`` when refill is disabled."""
         return float(self._native.reset_after(key, max(1, int(tokens))))
+
+
+def trusted_client_key(request: Request) -> str | None:
+    """Extract the peer IP address from ``request.client`` without trusting forwarded headers."""
+    client = getattr(request, "client", None)
+    if client is None:
+        return None
+    host = client[0] if isinstance(client, tuple) and client else None
+    if not isinstance(host, str) or not host.strip():
+        return None
+    return _normalize_ip_or_host(host)
+
+
+def forwarded_client_key(
+    *,
+    trusted_proxies: Sequence[str | IPNetwork] = (),
+    trusted_proxy_hops: int | None = None,
+    header_name: str = "x-forwarded-for",
+) -> Callable[[Request], str | None]:
+    """Build a rate-limit key extractor honoring ``header_name`` only from trusted proxy peers.
+
+    Args:
+        trusted_proxies: CIDR ranges or IP addresses of reverse proxies permitted to supply forwarded hops.
+        trusted_proxy_hops: Optional right-hand hop count to read once the peer is trusted.
+        header_name: Forwarded header name (default ``"x-forwarded-for"``).
+
+    Returns:
+        Callable extracting the canonical client key from a ``Request``.
+
+    Raises:
+        ImproperConfigurationError: When proxy network syntax, hop count, or header name is invalid.
+    """
+    networks: list[IPNetwork] = []
+    for entry in trusted_proxies:
+        if isinstance(entry, (IPv4Network, IPv6Network)):
+            networks.append(entry)
+        elif entry.strip():
+            try:
+                networks.append(ipaddress.ip_network(entry.strip(), strict=False))
+            except ValueError as exc:
+                msg = f"Invalid trusted proxy CIDR or IP address: {entry!r}"
+                raise ImproperConfigurationError(msg) from exc
+        else:
+            msg = f"Invalid trusted proxy entry: {entry!r}"
+            raise ImproperConfigurationError(msg)
+
+    if trusted_proxy_hops is not None and (type(trusted_proxy_hops) is not int or trusted_proxy_hops < 1):
+        msg = "forwarded_client_key.trusted_proxy_hops must be a positive integer when set"
+        raise ImproperConfigurationError(msg)
+    if trusted_proxy_hops is not None and not networks:
+        msg = "forwarded_client_key.trusted_proxy_hops requires non-empty trusted_proxies"
+        raise ImproperConfigurationError(msg)
+
+    if not header_name.strip():
+        msg = "forwarded_client_key.header_name must be a non-empty header name"
+        raise ImproperConfigurationError(msg)
+
+    normalized_networks = tuple(networks)
+    normalized_header = header_name.strip().lower()
+
+    def extract_forwarded(request: Request) -> str | None:
+        peer = trusted_client_key(request)
+        if normalized_networks:
+            peer_ip = _parse_ip(peer)
+            if peer_ip is None or not any(peer_ip in net for net in normalized_networks):
+                return peer
+            lines = request.headers.get_all(normalized_header)
+            if trusted_proxy_hops is not None:
+                hop = _forwarded_hop(lines, trusted_proxy_hops)
+                return _normalize_ip_or_host(hop) if hop is not None else peer
+            hops = [part.strip() for line in lines for part in line.split(",") if part.strip()]
+            for hop in reversed(hops):
+                hop_ip = _parse_ip(hop)
+                if hop_ip is not None and any(hop_ip in net for net in normalized_networks):
+                    continue
+                return _normalize_ip_or_host(hop)
+            if hops:
+                return _normalize_ip_or_host(hops[0])
+            return peer
+
+        return peer
+
+    return extract_forwarded
+
+
+def composite_rate_limit_key(
+    *,
+    pepper: bytes,
+    client_extractor: Callable[[Request], str | None] = trusted_client_key,
+    subject_extractor: Callable[[Request], str | None] | None = None,
+    include_route: bool = True,
+    scope: str = "",
+) -> Callable[[Request], str | None]:
+    """Build a composite rate-limit key extractor using HMAC-peppered subject digests with zero raw PII.
+
+    Args:
+        pepper: Secret bytes (>= 32 bytes) used for HMAC-SHA256 subject digests.
+        client_extractor: Callable extracting the trusted client key from the request.
+        subject_extractor: Optional callable extracting a normalized subject/account identifier.
+        include_route: Include ``METHOD path`` in the composite key when True.
+        scope: Optional namespace prefix distinguishing independent limiters.
+
+    Returns:
+        Callable producing an opaque composite bucket key or ``None`` when neither client nor subject exists.
+
+    Raises:
+        ImproperConfigurationError: When ``pepper`` is shorter than 32 bytes.
+    """
+    raw_pepper: object = pepper
+    if type(raw_pepper) is not bytes or len(pepper) < _MIN_PEPPER_BYTES:
+        msg = f"composite_rate_limit_key.pepper must be bytes of at least {_MIN_PEPPER_BYTES} bytes"
+        raise ImproperConfigurationError(msg)
+    prefix = f"{scope.strip()}:" if scope.strip() else ""
+
+    def extract_composite(request: Request) -> str | None:
+        client = client_extractor(request)
+        subject = subject_extractor(request) if subject_extractor is not None else None
+        if not client and not subject:
+            return None
+        parts: list[str] = []
+        if include_route:
+            parts.append(f"r:{request.method.upper()} {request.path}")
+        if client:
+            parts.append(f"c:{client}")
+        if subject:
+            digest = hmac.digest(
+                pepper,
+                _COMPOSITE_SUBJECT_DOMAIN + subject.encode("utf-8"),
+                hashlib.sha256,
+            ).hex()
+            parts.append(f"s:{digest}")
+        return f"{prefix}{'|'.join(parts)}"
+
+    return extract_composite
+
+
+@runtime_checkable
+class RateLimitStore(Protocol):
+    """Protocol for shared asynchronous rate-limit counter stores."""
+
+    async def hit(
+        self,
+        key: str,
+        *,
+        limit: int,
+        window_seconds: float,
+        cost: int = 1,
+    ) -> RateLimitDecision:
+        """Record ``cost`` hits for ``key`` within ``window_seconds`` and return a ``RateLimitDecision``."""
+        ...
+
+
+class MemoryRateLimitStore:
+    """Thread-safe fixed-window in-memory ``RateLimitStore`` with bounded key retention."""
+
+    __slots__ = ("_buckets", "_clock", "_lock", "_max_keys")
+
+    def __init__(
+        self,
+        *,
+        max_keys: int = 65536,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        """Initialize an empty in-memory fixed-window rate-limit store."""
+        if type(max_keys) is not int or max_keys < 1:
+            msg = "MemoryRateLimitStore.max_keys must be a positive integer"
+            raise ValueError(msg)
+        self._max_keys = max_keys
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._buckets: dict[str, tuple[float, int, int]] = {}
+        self._lock = threading.Lock()
+
+    async def hit(
+        self,
+        key: str,
+        *,
+        limit: int,
+        window_seconds: float,
+        cost: int = 1,
+    ) -> RateLimitDecision:
+        """Increment the fixed-window counter for ``key`` and enforce ``limit``."""
+        _validate_hit_args(limit=limit, window_seconds=window_seconds, cost=cost)
+        now = float(self._clock())
+        slot = int(now // window_seconds)
+        expires_at = (slot + 1) * window_seconds
+        with self._lock:
+            existing = self._buckets.get(key)
+            if existing is None or existing[0] <= now or existing[1] != slot or existing[0] != expires_at:
+                if key not in self._buckets and len(self._buckets) >= self._max_keys:
+                    self._evict_locked(now)
+                count = cost
+            else:
+                count = existing[2] + cost
+            self._buckets[key] = (expires_at, slot, count)
+        if count <= limit:
+            return RateLimitDecision(allowed=True)
+        retry_after = max(1, math.ceil(expires_at - now))
+        return RateLimitDecision(allowed=False, retry_after=retry_after)
+
+    def _evict_locked(self, now: float) -> None:
+        expired = [k for k, (expires_at, _slot, _count) in self._buckets.items() if expires_at <= now]
+        for k in expired:
+            del self._buckets[k]
+        if len(self._buckets) >= self._max_keys:
+            oldest = min(self._buckets.items(), key=lambda item: item[1][0])[0]
+            del self._buckets[oldest]
+
+
+class StoreRateLimiter:
+    """Fixed-window ``RateLimitStore`` backed by any ``KeyValueStoreProtocol``."""
+
+    __slots__ = ("_clock", "_key_prefix", "_lock", "_store")
+
+    def __init__(
+        self,
+        store: KeyValueStoreProtocol,
+        *,
+        key_prefix: str = "vertebra:rate_limit",
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        """Wrap ``store`` as a fixed-window ``RateLimitStore``."""
+        if not key_prefix.strip():
+            msg = "StoreRateLimiter.key_prefix must be non-empty"
+            raise ImproperConfigurationError(msg)
+        self._store = store
+        self._key_prefix = key_prefix.strip(":")
+        self._clock: Callable[[], float] = clock or time.time
+        self._lock = anyio.Lock()
+
+    @property
+    def store(self) -> KeyValueStoreProtocol:
+        """Underlying key-value store backing fixed-window counters."""
+        return self._store
+
+    async def hit(
+        self,
+        key: str,
+        *,
+        limit: int,
+        window_seconds: float,
+        cost: int = 1,
+    ) -> RateLimitDecision:
+        """Increment the hashed fixed-window counter in the backing store and return a ``RateLimitDecision``."""
+        _validate_hit_args(limit=limit, window_seconds=window_seconds, cost=cost)
+        async with self._lock:
+            now = float(self._clock())
+            slot = int(now // window_seconds)
+            storage_key = _hashed_bucket_key(self._key_prefix, slot, key)
+            raw = await self._store.get(storage_key)
+            used = int(raw) if raw is not None else 0
+            used += cost
+            ttl = max(1, math.ceil(window_seconds))
+            await self._store.set(storage_key, str(used).encode("ascii"), expires_in=ttl)
+            if used <= limit:
+                return RateLimitDecision(allowed=True)
+            retry_after = max(1, math.ceil((slot + 1) * window_seconds - now))
+            return RateLimitDecision(allowed=False, retry_after=retry_after)
+
+
+class _RespRateLimitStore:
+    """Shared RESP3 atomic Lua fixed-window ``RateLimitStore`` for Redis and Valkey drivers."""
+
+    __slots__ = ("_driver", "_key_prefix")
+
+    def __init__(
+        self,
+        driver: Any,
+        *,
+        key_prefix: str = "vertebra:rate_limit",
+    ) -> None:
+        """Initialize the RESP rate-limit store with a driver exposing ``eval_script(script, keys, args)``."""
+        if not callable(getattr(driver, "eval_script", None)):
+            msg = f"{type(self).__name__} driver must expose eval_script(script, keys, args)"
+            raise ImproperConfigurationError(msg)
+        if not key_prefix.strip():
+            msg = f"{type(self).__name__}.key_prefix must be non-empty"
+            raise ImproperConfigurationError(msg)
+        self._driver = driver
+        self._key_prefix = key_prefix.strip(":")
+
+    @property
+    def driver(self) -> Any:
+        """Underlying Redis or Valkey driver."""
+        return self._driver
+
+    @property
+    def script(self) -> str:
+        """Atomic Lua script executing ``INCRBY`` + ``PEXPIRE`` on first hit."""
+        return _RESP_FIXED_WINDOW_LUA
+
+    async def hit(
+        self,
+        key: str,
+        *,
+        limit: int,
+        window_seconds: float,
+        cost: int = 1,
+    ) -> RateLimitDecision:
+        """Atomically increment ``key`` via ``eval_script`` and return a ``RateLimitDecision``."""
+        _validate_hit_args(limit=limit, window_seconds=window_seconds, cost=cost)
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        storage_key = f"{self._key_prefix}:{digest}"
+        window_ms = max(1, math.ceil(window_seconds * 1000.0))
+        result = self._driver.eval_script(_RESP_FIXED_WINDOW_LUA, [storage_key], [cost, window_ms])
+        if inspect.isawaitable(result):
+            result = await result
+        if not isinstance(result, (list, tuple)) or len(result) < 2:
+            msg = f"{type(self).__name__} Lua script returned unexpected result: {result!r}"
+            raise RuntimeError(msg)
+        current = int(result[0])
+        ttl_ms = int(result[1])
+        if current <= limit:
+            return RateLimitDecision(allowed=True)
+        retry_after = max(1, math.ceil(max(1, ttl_ms) / 1000.0))
+        return RateLimitDecision(allowed=False, retry_after=retry_after)
+
+
+class RedisRateLimitStore(_RespRateLimitStore):
+    """Atomic Lua fixed-window ``RateLimitStore`` executing over a Vertebra Redis driver."""
+
+    __slots__ = ()
+
+
+class ValkeyRateLimitStore(_RespRateLimitStore):
+    """Atomic Lua fixed-window ``RateLimitStore`` executing over a Vertebra Valkey driver."""
+
+    __slots__ = ()
+
+
+class SQLSpecRateLimitStore:
+    """Atomic fixed-window ``RateLimitStore`` backed by a Postgres or SQLite SQLSpec table."""
+
+    __slots__ = ("_clock", "_config", "_dialect", "_is_async", "_key_prefix", "_table_name")
+
+    def __init__(
+        self,
+        config: Any,
+        *,
+        table_name: str = "vertebra_rate_limits",
+        key_prefix: str = "vertebra:rate_limit",
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        """Initialize the SQLSpec rate-limit store for a sync or async SQLSpec configuration."""
+        ensure_module("sqlspec", package="sqlspec", install_package="sqlspec")
+        self._table_name = validate_identifier(table_name, "table_name", allow_dots=True, allow_hyphens=False)
+        if not key_prefix.strip():
+            msg = "SQLSpecRateLimitStore.key_prefix must be non-empty"
+            raise ImproperConfigurationError(msg)
+        self._config = config
+        self._is_async = bool(getattr(config, "is_async", False))
+        self._dialect = _resolve_sql_dialect(config)
+        self._key_prefix = key_prefix.strip(":")
+        self._clock: Callable[[], float] = clock or time.time
+
+    @property
+    def table_name(self) -> str:
+        """Validated SQL table name storing rate-limit counters."""
+        return self._table_name
+
+    @property
+    def dialect(self) -> str:
+        """Normalized SQL dialect (``'sqlite'`` or ``'postgres'``)."""
+        return self._dialect
+
+    def ddl(self) -> tuple[str, ...]:
+        """Return idempotent CREATE TABLE and expiration index DDL statements."""
+        table = self._table_name
+        idx = f"idx_{table.replace('.', '_')}_expires_at"
+        if self._dialect == "postgres":
+            return (
+                (
+                    f"CREATE TABLE IF NOT EXISTS {table} ("
+                    "bucket_key VARCHAR(255) PRIMARY KEY, "
+                    "count BIGINT NOT NULL, "
+                    "expires_at DOUBLE PRECISION NOT NULL"
+                    ")"
+                ),
+                f"CREATE INDEX IF NOT EXISTS {idx} ON {table} (expires_at)",
+            )
+        return (
+            (
+                f"CREATE TABLE IF NOT EXISTS {table} ("
+                "bucket_key TEXT PRIMARY KEY, "
+                "count INTEGER NOT NULL, "
+                "expires_at REAL NOT NULL"
+                ")"
+            ),
+            f"CREATE INDEX IF NOT EXISTS {idx} ON {table} (expires_at)",
+        )
+
+    async def create_table(self) -> None:
+        """Create the backing rate-limit counter table and expiry index if absent."""
+        if not self._is_async:
+            await anyio.to_thread.run_sync(self._create_table_sync)
+            return
+        async with self._config.provide_session() as driver:
+            for statement in self.ddl():
+                await driver.execute(statement)
+            await _commit_driver_async(driver)
+
+    async def hit(
+        self,
+        key: str,
+        *,
+        limit: int,
+        window_seconds: float,
+        cost: int = 1,
+    ) -> RateLimitDecision:
+        """Atomically upsert and increment the bucket counter and return a ``RateLimitDecision``."""
+        _validate_hit_args(limit=limit, window_seconds=window_seconds, cost=cost)
+        now = float(self._clock())
+        slot = int(now // window_seconds)
+        expires_at = (slot + 1) * window_seconds
+        bucket_key = _hashed_bucket_key(self._key_prefix, slot, key)
+        if not self._is_async:
+            count = await anyio.to_thread.run_sync(self._hit_sync, bucket_key, cost, expires_at, now)
+        else:
+            count = await self._hit_async(bucket_key, cost, expires_at, now)
+        if count <= limit:
+            return RateLimitDecision(allowed=True)
+        retry_after = max(1, math.ceil(expires_at - now))
+        return RateLimitDecision(allowed=False, retry_after=retry_after)
+
+    async def purge_expired(self) -> int:
+        """Delete expired rate-limit bucket rows and return the number of rows removed."""
+        now = float(self._clock())
+        if not self._is_async:
+            return await anyio.to_thread.run_sync(self._purge_expired_sync, now)
+        sql = self._purge_sql()
+        async with self._config.provide_session() as driver:
+            result = await driver.execute(sql, now)
+            await _commit_driver_async(driver)
+        return _extract_row_count(result)
+
+    def _upsert_sql(self) -> str:
+        table = self._table_name
+        if self._dialect == "postgres":
+            return (
+                f"INSERT INTO {table} (bucket_key, count, expires_at) "
+                "VALUES ($1, $2, $3) "
+                "ON CONFLICT (bucket_key) DO UPDATE SET "
+                f"count = CASE WHEN {table}.expires_at <= $4 THEN EXCLUDED.count ELSE {table}.count + EXCLUDED.count END, "
+                f"expires_at = CASE WHEN {table}.expires_at <= $5 THEN EXCLUDED.expires_at ELSE {table}.expires_at END "
+                "RETURNING count"
+            )
+        return (
+            f"INSERT INTO {table} (bucket_key, count, expires_at) "
+            "VALUES (?, ?, ?) "
+            "ON CONFLICT(bucket_key) DO UPDATE SET "
+            f"count = CASE WHEN {table}.expires_at <= ? THEN excluded.count ELSE {table}.count + excluded.count END, "
+            f"expires_at = CASE WHEN {table}.expires_at <= ? THEN excluded.expires_at ELSE {table}.expires_at END "
+            "RETURNING count"
+        )
+
+    def _purge_sql(self) -> str:
+        placeholder = "$1" if self._dialect == "postgres" else "?"
+        return f"DELETE FROM {self._table_name} WHERE expires_at <= {placeholder}"
+
+    async def _hit_async(self, bucket_key: str, cost: int, expires_at: float, now: float) -> int:
+        sql = self._upsert_sql()
+        async with self._config.provide_session() as driver:
+            row = await driver.select_one(sql, bucket_key, cost, expires_at, now, now)
+            await _commit_driver_async(driver)
+        return _extract_count(row)
+
+    def _hit_sync(self, bucket_key: str, cost: int, expires_at: float, now: float) -> int:
+        sql = self._upsert_sql()
+        with self._config.provide_session() as driver:
+            row = driver.select_one(sql, bucket_key, cost, expires_at, now, now)
+            _commit_driver_sync(driver)
+        return _extract_count(row)
+
+    def _create_table_sync(self) -> None:
+        with self._config.provide_session() as driver:
+            for statement in self.ddl():
+                driver.execute(statement)
+            _commit_driver_sync(driver)
+
+    def _purge_expired_sync(self, now: float) -> int:
+        sql = self._purge_sql()
+        with self._config.provide_session() as driver:
+            result = driver.execute(sql, now)
+            _commit_driver_sync(driver)
+        return _extract_row_count(result)
+
+
+_MIN_PEPPER_BYTES: Final[int] = 32
+_COMPOSITE_SUBJECT_DOMAIN: Final[bytes] = b"vertebra:rate-limit:composite-subject\x00"
+_RESP_FIXED_WINDOW_LUA: Final[str] = (
+    "local current = redis.call('INCRBY', KEYS[1], tonumber(ARGV[1]))\n"
+    "if current == tonumber(ARGV[1]) then\n"
+    "  redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]))\n"
+    "end\n"
+    "local ttl = redis.call('PTTL', KEYS[1])\n"
+    "if ttl < 0 then\n"
+    "  redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]))\n"
+    "  ttl = tonumber(ARGV[2])\n"
+    "end\n"
+    "return {current, ttl}\n"
+)
+
+
+def _parse_ip(value: str | None) -> IPv4Address | IPv6Address | None:
+    if not value:
+        return None
+    try:
+        return ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+
+
+def _normalize_ip_or_host(value: str) -> str:
+    stripped = value.strip()
+    parsed = _parse_ip(stripped)
+    return parsed.compressed if parsed is not None else stripped
+
+
+def _validate_hit_args(*, limit: int, window_seconds: float, cost: int) -> None:
+    if type(limit) is not int or limit < 1:
+        msg = "RateLimitStore.hit limit must be a positive integer"
+        raise ValueError(msg)
+    if isinstance(window_seconds, bool) or window_seconds <= 0 or not math.isfinite(window_seconds):
+        msg = "RateLimitStore.hit window_seconds must be a positive finite number"
+        raise ValueError(msg)
+    if type(cost) is not int or cost < 1:
+        msg = "RateLimitStore.hit cost must be a positive integer"
+        raise ValueError(msg)
+
+
+def _hashed_bucket_key(prefix: str, slot: int, key: str) -> str:
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return f"{prefix}:{slot}:{digest}"
+
+
+def _resolve_sql_dialect(config: Any) -> str:
+    for candidate in (
+        getattr(config, "dialect", None),
+        getattr(getattr(config, "statement_config", None), "dialect", None),
+        getattr(getattr(config, "driver_type", None), "dialect", None),
+        type(config).__name__,
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            lowered = candidate.strip().lower()
+            if "postgres" in lowered or "asyncpg" in lowered or "psycopg" in lowered:
+                return "postgres"
+            if "sqlite" in lowered:
+                return "sqlite"
+    msg = (
+        f"Unsupported SQLSpec dialect for SQLSpecRateLimitStore: {type(config).__name__!r}; "
+        "only PostgreSQL and SQLite dialects are supported"
+    )
+    raise ImproperConfigurationError(msg)
+
+
+def _extract_count(row: Any) -> int:
+    if isinstance(row, Mapping):
+        if "count" in row:
+            return int(row["count"])
+        if "COUNT" in row:
+            return int(row["COUNT"])
+        return int(next(iter(row.values())))
+    if isinstance(row, (list, tuple)):
+        return int(row[0])
+    return int(row)
+
+
+def _extract_row_count(result: Any) -> int:
+    raw = getattr(result, "rows_affected", None)
+    if raw is None or raw < 0:
+        raw = getattr(result, "num_rows", 0)
+    return int(raw) if raw is not None and raw >= 0 else 0
+
+
+async def _commit_driver_async(driver: Any) -> None:
+    commit_fn = getattr(driver, "commit", None)
+    if callable(commit_fn):
+        res = commit_fn()
+        if inspect.isawaitable(res):
+            await res
+
+
+def _commit_driver_sync(driver: Any) -> None:
+    commit_fn = getattr(driver, "commit", None)
+    if callable(commit_fn):
+        commit_fn()

@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import logging
-from collections.abc import AsyncIterable, Callable
+from collections.abc import AsyncIterable, Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -258,9 +258,16 @@ class InertiaPlugin(InitPlugin):
         )
 
         app_config.on_app_ready.append(self._adopt_ssr_client)
+        app_config.on_app_ready.append(self._configure_csp_nonce)
         if self._owns_ssr_clients:
             app_config.on_shutdown.append(self._stop_ssr)
         return app_config
+
+    def _configure_csp_nonce(self, app: Vertebra) -> None:
+        """Disable untrusted X-CSP-Nonce header fallback when SecurityPlugin manages CSP nonces."""
+        managed = bool(app.state.get("csp_nonce_managed"))
+        self._async_middleware.bind_csp_nonce_managed(managed)
+        self._sync_middleware.bind_csp_nonce_managed(managed)
 
     def _adopt_ssr_client(self, app: Vertebra) -> None:
         """Bind the application's SSRPlugin client to both middlewares when the plugin has no client of its own.
@@ -285,7 +292,7 @@ class InertiaPlugin(InitPlugin):
 class _BaseInertiaMiddleware:
     """Shared Inertia.js v3 protocol configuration, prop resolution, and HTML shell rendering."""
 
-    __slots__ = ("_config", "_ssr", "_version")
+    __slots__ = ("_config", "_csp_nonce_managed", "_ssr", "_version")
 
     def __init__(
         self,
@@ -293,6 +300,7 @@ class _BaseInertiaMiddleware:
         ssr_client: SyncSSRClient | AsyncSSRClient | None = None,
     ) -> None:
         self._config = config or InertiaConfig()
+        self._csp_nonce_managed = False
         self._ssr = ssr_client
         self._version: str | None = self._config.version
 
@@ -304,6 +312,10 @@ class _BaseInertiaMiddleware:
     def bind_ssr_client(self, ssr_client: SyncSSRClient | AsyncSSRClient | None) -> None:
         """Replace the SSR client that renders first-visit HTML; ``None`` falls back to client-side rendering."""
         self._ssr = ssr_client
+
+    def bind_csp_nonce_managed(self, managed: bool) -> None:
+        """Mark whether SecurityPlugin manages per-request CSP nonces for this application."""
+        self._csp_nonce_managed = managed
 
     def get_version(self) -> str:
         """Return the current asset version string."""
@@ -512,7 +524,17 @@ class _BaseInertiaMiddleware:
         ssr_result: SSRResult | None,
     ) -> InertiaHttpResponse:
         """Render the HTML page shell with resolved asset tags, early hints, and CSP nonce."""
-        csp_nonce = _get_header(request, self._config.csp_nonce_header) or None
+        state = getattr(request, "state", None)
+        state_nonce = state.get("csp_nonce") if isinstance(state, Mapping) else None
+        nonce_managed = self._csp_nonce_managed or (
+            bool(state.get("_vertebra_csp_nonce_managed")) if isinstance(state, Mapping) else False
+        )
+        if isinstance(state_nonce, str) and state_nonce:
+            csp_nonce: str | None = state_nonce
+        elif nonce_managed:
+            csp_nonce = None
+        else:
+            csp_nonce = _get_header(request, self._config.csp_nonce_header) or None
 
         asset_tags: ResolvedAssetTags | None = None
         early_hints_spec: EarlyHintsSpec | None = None

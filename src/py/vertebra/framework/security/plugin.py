@@ -1,20 +1,50 @@
-"""SecurityPlugin wiring authentication, guards, CSRF, rate limiting, and SecurityContext DI."""
+"""SecurityPlugin wiring authentication, policies, guards, CSRF, rate limiting, headers, CLI, and DI."""
 
 from __future__ import annotations
 
+import hashlib
+import inspect
+import itertools
+import logging
 import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Final, cast
 
 import anyio
 import msgspec
 
-from vertebra._vertebra import Request
-from vertebra.framework._exceptions import NotAuthorizedException, TooManyRequestsException
-from vertebra.framework._plugins import InitPlugin
+from vertebra._vertebra import Request, Response
+from vertebra.framework._exceptions import (
+    NotAuthorizedException,
+    ServiceUnavailableException,
+    TooManyRequestsException,
+)
+from vertebra.framework._plugins import CLIPlugin, InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.di import Dependency, Provider, TypeDependency
 from vertebra.framework.security._config import IapConfig, JWKSConfig, RateLimitConfig, SecurityConfig
+from vertebra.framework.security._policy import (
+    AUTH_OPT_KEY,
+    RUNTIME_PLAN_OPT_KEY,
+    Authenticated,
+    AuthenticationMechanism,
+    AuthenticationPolicy,
+    ExcludePolicy,
+    InvalidCredentials,
+    MechanismPolicy,
+    MechanismRequirement,
+    OptionalPolicy,
+    PublicPolicy,
+    SecurityRuntimePlan,
+    VerificationUnavailable,
+    exclude,
+    optional,
+    public,
+    required,
+)
 from vertebra.framework.security._principal import (
+    AuthenticationEvidence,
+    AuthorizationSnapshot,
+    CredentialRestrictions,
     JWKSUnavailableError,
     NoCredentials,
     PermissionDeniedError,
@@ -29,12 +59,28 @@ from vertebra.framework.security._surface import (
     _normalize_exclude_patterns,
 )
 from vertebra.framework.security.csrf import CsrfMiddleware
+from vertebra.framework.security.headers import (
+    CSP_NONCE_MANAGED_STATE_KEY,
+    SECURITY_HEADERS_OPT_KEY,
+    SecurityHeadersConfig,
+    _get_or_create_csp_nonce,
+    build_security_headers_hook,
+)
 from vertebra.framework.security.jwt import JWKSVerifier, JWTAuthGuard
-from vertebra.framework.security.rate_limit import RateLimitGuard
+from vertebra.framework.security.rate_limit import RateLimitGuard, RateLimitStore
+from vertebra.framework.security.revocation import AccessTokenRevocationStore
+from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
+from vertebra.server._routing import make_handler_id as _make_handler_id
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
+    import click
+
+    from vertebra.framework._app import Vertebra
     from vertebra.framework._config import AppConfig
+    from vertebra.framework._router import Route
     from vertebra.framework.di import DependencyKey
     from vertebra.framework.security._surface import _NormalizedExcludePatterns
 
@@ -44,36 +90,48 @@ __all__ = (
 )
 
 
-class SecurityPlugin(InitPlugin):
-    """Init plugin wiring authentication, guards, CSRF protection, rate limiting, and SecurityContext DI.
+class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
+    """Plugin wiring layered authentication policies, guards, CSRF, rate limiting, headers, CLI, and DI.
 
-    The rate limiter and CSRF middleware are built once from the configuration,
-    so an instance registered on several applications enforces and exposes the
-    same objects on each of them.
+    The rate limiter, CSRF middleware, and header hooks are built once from the configuration,
+    so an instance registered on several applications enforces and exposes the same objects on each.
     """
 
     __slots__ = (
+        "_authorization_resolver_takes_request",
+        "_before_send_hook",
         "_client_hops",
         "_config",
+        "_csp_nonce_provider",
         "_csrf_exclude_patterns",
         "_csrf_middleware",
         "_exclude_patterns",
         "_guards",
+        "_has_async_auth",
+        "_has_session_capable",
         "_hmac_audience",
         "_hmac_issuer",
         "_iap_source",
         "_iap_sources",
         "_identity_request_type",
+        "_identity_resolver_takes_request",
         "_jwks_audience",
         "_jwks_issuer",
         "_jwks_verifier",
         "_jwt_auth",
         "_lowered_headers_type",
+        "_mechanisms",
+        "_mechanisms_by_name",
         "_owns_iap_sources",
         "_owns_jwks_verifier",
         "_rate_limit_exclude_patterns",
         "_rate_limiter",
+        "_resolved_binding_cookie",
+        "_resolved_session_cookie",
+        "_routes_by_app",
+        "_routes_by_handler_id",
         "_security_context_provider",
+        "_security_context_provider_takes_request",
         "_state_key",
     )
 
@@ -99,15 +157,19 @@ class SecurityPlugin(InitPlugin):
         self._jwt_auth = jwt_auth
         self._security_context_provider = security_context_provider
         self._state_key = state_key
+        self._routes_by_app: dict[int, dict[int, Route]] = {}
+        self._routes_by_handler_id: dict[int, Route] = {}
+        self._csp_nonce_provider: Provider | None = None
+        self._before_send_hook: Callable[[Response, Request], None] | None = None
 
         rate_limit = self._config.rate_limit
         self._rate_limiter: RateLimitGuard | None = (
             RateLimitGuard(
-                capacity=rate_limit.requests_per_window,
-                refill_rate=rate_limit.requests_per_window / rate_limit.window_seconds,
+                capacity=rate_limit.effective_limit,
+                refill_rate=rate_limit.effective_limit / rate_limit.window_seconds,
                 max_keys=rate_limit.max_keys,
             )
-            if rate_limit is not None
+            if rate_limit is not None and rate_limit.store is None
             else None
         )
         self._client_hops = rate_limit.trusted_proxy_hops if rate_limit is not None else 1
@@ -135,7 +197,10 @@ class SecurityPlugin(InitPlugin):
                 issuer=jwks.issuer if jwks.issuer is not None else self._config.jwt_issuer,
                 audience=jwks.audience if jwks.audience is not None else self._config.jwt_audience,
             )
-            self._jwks_verifier: JWKSVerifier | None = JWKSVerifier(resolved_jwks)
+            self._jwks_verifier: JWKSVerifier | None = JWKSVerifier(
+                resolved_jwks,
+                revocation=self._config.revocation_store,
+            )
             self._owns_jwks_verifier = True
         else:
             self._jwks_verifier = jwks
@@ -189,6 +254,53 @@ class SecurityPlugin(InitPlugin):
             self._identity_request_type = None
             self._lowered_headers_type = None
 
+        mechanisms: list[AuthenticationMechanism] = list(self._config.mechanisms)
+        mech_names = {mech.name for mech in mechanisms}
+        if (self._jwt_auth is not None or self._jwks_verifier is not None) and "bearer" not in mech_names:
+            mechanisms.append(
+                AuthenticationMechanism(
+                    name="bearer",
+                    authenticate=self._builtin_bearer_placeholder,
+                    session_capable=False,
+                    header_credential=True,
+                    participates_by_default=True,
+                )
+            )
+            mech_names.add("bearer")
+        for iap_name, _iap_header, _iap_src in self._iap_sources:
+            if iap_name not in mech_names:
+                mechanisms.append(
+                    AuthenticationMechanism(
+                        name=iap_name,
+                        authenticate=self._builtin_iap_placeholder,
+                        session_capable=False,
+                        header_credential=True,
+                        participates_by_default=True,
+                    )
+                )
+                mech_names.add(iap_name)
+
+        self._mechanisms: tuple[AuthenticationMechanism, ...] = tuple(mechanisms)
+        self._mechanisms_by_name: dict[str, AuthenticationMechanism] = {mech.name: mech for mech in self._mechanisms}
+        self._has_session_capable: bool = any(mech.session_capable for mech in self._mechanisms)
+
+        self._resolved_session_cookie: str | None = self._config.session_cookie
+        self._resolved_binding_cookie: str | None = self._config.binding_cookie
+
+        self._identity_resolver_takes_request: bool = _resolver_takes_request(self._config.identity_resolver)
+        self._authorization_resolver_takes_request: bool = _resolver_takes_request(self._config.authorization_resolver)
+        self._security_context_provider_takes_request: bool = _provider_takes_request(self._security_context_provider)
+
+        self._has_async_auth: bool = (
+            self._jwks_verifier is not None
+            or self._config.revocation_store is not None
+            or (self._jwt_auth is not None and self._jwt_auth.revocation is not None)
+            or any(_is_async_callable(mech.authenticate) for mech in self._config.mechanisms)
+            or _is_async_callable(self._config.identity_resolver)
+            or _is_async_callable(self._config.authorization_resolver)
+            or _is_async_callable(self._security_context_provider)
+        )
+
     @property
     def config(self) -> SecurityConfig:
         """Aggregate ``SecurityConfig`` active for this plugin."""
@@ -201,7 +313,7 @@ class SecurityPlugin(InitPlugin):
 
     @property
     def rate_limiter(self) -> RateLimitGuard | None:
-        """Constructed ``RateLimitGuard``, or None when rate limiting is disabled."""
+        """Constructed process-local ``RateLimitGuard``, or None when disabled or backed by a shared store."""
         return self._rate_limiter
 
     @property
@@ -225,7 +337,19 @@ class SecurityPlugin(InitPlugin):
         return tuple(source for _name, _header, source in self._iap_sources)
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
-        """Register security configuration, authentication providers, guards, CSRF, and rate limiting."""
+        """Register security configuration, authentication providers, guards, CSRF, rate limiting, and headers."""
+        if self._config.csrf_exempt_header_credentials and self._csrf_middleware is None:
+            msg = "SecurityConfig.csrf_exempt_header_credentials=True requires CsrfConfig"
+            raise ImproperConfigurationError(msg)
+
+        if self._resolved_session_cookie is None:
+            session_cfg = app_config.state.get("session_config")
+            eff_cookie = getattr(session_cfg, "effective_cookie_name", None)
+            if isinstance(eff_cookie, str) and eff_cookie:
+                self._resolved_session_cookie = eff_cookie
+        if self._resolve_session_cookie_on_ready not in app_config.on_app_ready:
+            app_config.on_app_ready.append(self._resolve_session_cookie_on_ready)
+
         app_config.state[self._state_key] = self._config
         app_config.state["security_plugin"] = self
         app_config.dependencies.setdefault(
@@ -233,23 +357,54 @@ class SecurityPlugin(InitPlugin):
             Provider.value(self._config, key=SecurityConfig, scope="app"),
         )
 
-        if self._rate_limiter is not None and self._config.rate_limit is not None:
-            app_config.state["rate_limiter"] = self._rate_limiter
+        if self._config.revocation_store is not None:
+            app_config.state["revocation_store"] = self._config.revocation_store
             app_config.dependencies.setdefault(
-                RateLimitGuard,
-                Provider.value(self._rate_limiter, key=RateLimitGuard, scope="app"),
+                AccessTokenRevocationStore,
+                Provider.value(self._config.revocation_store, key=AccessTokenRevocationStore, scope="app"),
             )
-            app_config.dependencies.setdefault(
-                "rate_limiter",
-                Provider.value(self._rate_limiter, key="rate_limiter", scope="app"),
-            )
-            app_config.guards.append(
-                self._make_rate_limit_guard(
-                    self._rate_limiter,
-                    self._config.rate_limit,
-                    self._rate_limit_exclude_patterns,
+
+        if self._config.rate_limit is not None:
+            rl_cfg = self._config.rate_limit
+            if rl_cfg.store is not None:
+                app_config.state["rate_limit_store"] = rl_cfg.store
+                app_config.dependencies.setdefault(
+                    RateLimitStore,
+                    Provider.value(rl_cfg.store, key=RateLimitStore, scope="app"),
                 )
-            )
+                app_config.guards.append(
+                    self._make_async_rate_limit_guard(
+                        rl_cfg.store,
+                        rl_cfg,
+                        self._rate_limit_exclude_patterns,
+                    )
+                )
+            elif self._rate_limiter is not None:
+                app_config.state["rate_limiter"] = self._rate_limiter
+                app_config.dependencies.setdefault(
+                    RateLimitGuard,
+                    Provider.value(self._rate_limiter, key=RateLimitGuard, scope="app"),
+                )
+                app_config.dependencies.setdefault(
+                    "rate_limiter",
+                    Provider.value(self._rate_limiter, key="rate_limiter", scope="app"),
+                )
+                app_config.guards.append(
+                    self._make_rate_limit_guard(
+                        self._rate_limiter,
+                        rl_cfg,
+                        self._rate_limit_exclude_patterns,
+                    )
+                )
+
+        has_auth_source = (
+            self._security_context_provider is not None
+            or self._jwt_auth is not None
+            or self._jwks_verifier is not None
+            or self._iap_source is not None
+            or bool(self._config.mechanisms)
+        )
+        app_config.guards.append(self._make_auth_policy_guard())
 
         if self._csrf_middleware is not None:
             app_config.state["csrf_middleware"] = self._csrf_middleware
@@ -285,17 +440,15 @@ class SecurityPlugin(InitPlugin):
         for guard in self._guards:
             app_config.guards.append(guard)
 
-        has_auth_source = (
-            self._security_context_provider is not None
-            or self._jwt_auth is not None
-            or self._jwks_verifier is not None
-            or self._iap_source is not None
-        )
         if self._security_context_provider is not None:
-            ctx_fn = self._security_context_provider
-        elif self._jwks_verifier is not None:
+            ctx_fn = (
+                self._make_async_custom_context_provider()
+                if _is_async_callable(self._security_context_provider)
+                else self._make_sync_custom_context_provider()
+            )
+        elif has_auth_source and self._has_async_auth:
             ctx_fn = self._make_async_context_provider()
-        elif self._jwt_auth is not None or self._iap_source is not None:
+        elif has_auth_source:
             ctx_fn = self._make_sync_context_provider()
         else:
             ctx_fn = SecurityPlugin._default_security_context
@@ -308,12 +461,144 @@ class SecurityPlugin(InitPlugin):
             "security_context",
             Provider(SecurityPlugin._alias_security_context, key="security_context", scope="request"),
         )
+        app_config.dependencies.setdefault(
+            AuthorizationSnapshot,
+            Provider(SecurityPlugin._authorization_from_security_context, key=AuthorizationSnapshot, scope="request"),
+        )
+        app_config.dependencies.setdefault(
+            "authorization_snapshot",
+            Provider(
+                SecurityPlugin._authorization_from_security_context, key="authorization_snapshot", scope="request"
+            ),
+        )
+        app_config.dependencies.setdefault(
+            "current_user",
+            Provider(SecurityPlugin._current_user_from_security_context, key="current_user", scope="request"),
+        )
         if has_auth_source:
             app_config.dependencies.setdefault(
                 Principal,
                 Provider(SecurityPlugin._principal_from_security_context, key=Principal, scope="request"),
             )
+
+        headers_cfg = self._config.headers
+        if headers_cfg is not None and headers_cfg.csp is not None and headers_cfg.csp.nonce_directives:
+            existing_nonce_dep = app_config.dependencies.get("csp_nonce")
+            if existing_nonce_dep is not None and existing_nonce_dep is not self._csp_nonce_provider:
+                msg = "Application config already owns the reserved 'csp_nonce' dependency"
+                raise ImproperConfigurationError(msg)
+            if self._csp_nonce_provider is None:
+                self._csp_nonce_provider = Provider(_get_or_create_csp_nonce, key="csp_nonce", scope="request")
+            app_config.dependencies["csp_nonce"] = self._csp_nonce_provider
+            app_config.state["csp_nonce_managed"] = True
+            app_config.guards.append(self._make_csp_nonce_guard())
+
+        needs_before_send = headers_cfg is not None or self._csrf_middleware is not None or self._has_session_capable
+        if needs_before_send:
+            if self._before_send_hook is None:
+                self._before_send_hook = self._make_before_send_hook()
+            if self._before_send_hook not in app_config.before_send:
+                app_config.before_send.append(self._before_send_hook)
+
         return app_config
+
+    def receive_route(self, route: Route) -> None:
+        """Compile and validate the route-level ``SecurityRuntimePlan`` stored under ``RUNTIME_PLAN_OPT_KEY``."""
+        handler_id = _make_handler_id(route.method, route.path)
+        self._routes_by_handler_id[handler_id] = route
+
+        if SECURITY_HEADERS_OPT_KEY in route.opt:
+            hdr_override = route.opt[SECURITY_HEADERS_OPT_KEY]
+            if not isinstance(hdr_override, (bool, SecurityHeadersConfig)):
+                msg = (
+                    f"Route {route.method} {route.path} opt[{SECURITY_HEADERS_OPT_KEY!r}] "
+                    "must be a bool or SecurityHeadersConfig"
+                )
+                raise ImproperConfigurationError(msg)
+
+        exclude_opt = bool(route.opt.get(self._config.exclude_opt_key))
+        path_excluded = _matches_excluded_path(route.path, self._exclude_patterns)
+        raw_auth = route.opt.get(AUTH_OPT_KEY, route.auth)
+        if raw_auth is not None and not isinstance(raw_auth, AuthenticationPolicy):
+            msg = (
+                f"Route {route.method} {route.path} auth policy must be an AuthenticationPolicy, "
+                f"got {type(raw_auth).__name__}"
+            )
+            raise ImproperConfigurationError(msg)
+
+        if raw_auth is not None and not isinstance(raw_auth, ExcludePolicy) and (exclude_opt or path_excluded):
+            msg = (
+                f"Route {route.method} {route.path} cannot combine explicit auth policy "
+                f"with exclusion ({self._config.exclude_opt_key!r} or exclude_paths)"
+            )
+            raise ImproperConfigurationError(msg)
+
+        policy: AuthenticationPolicy
+        if raw_auth is not None:
+            policy = raw_auth
+        elif exclude_opt or path_excluded:
+            policy = exclude()
+        elif self._config.require_default:
+            policy = required()
+        elif self._mechanisms:
+            policy = optional(required())
+        else:
+            policy = public()
+
+        alternatives = self._compile_alternatives(route, policy)
+
+        if isinstance(policy, PublicPolicy) and policy.issue_csrf_cookie:
+            if self._csrf_middleware is None:
+                msg = f"public(issue_csrf_cookie=True) on {route.method} {route.path} requires CsrfConfig"
+                raise ImproperConfigurationError(msg)
+            if route.method.upper() not in _SAFE_CSRF_COOKIE_METHODS:
+                msg = (
+                    f"public(issue_csrf_cookie=True) on {route.method} {route.path} "
+                    "is only permitted on GET, HEAD, or OPTIONS routes"
+                )
+                raise ImproperConfigurationError(msg)
+
+        csrf_override: Any = route.opt.get("csrf_required")
+        if csrf_override is not None and type(csrf_override) is not bool:
+            msg = f"Route {route.method} {route.path} opt['csrf_required'] must be a bool"
+            raise ImproperConfigurationError(msg)
+        if csrf_override is True and self._csrf_middleware is None:
+            msg = f"Route {route.method} {route.path} sets csrf_required=True without CsrfConfig"
+            raise ImproperConfigurationError(msg)
+
+        csrf_required, csrf_header_exempt = self._derive_csrf_plan(
+            route,
+            policy,
+            alternatives,
+            csrf_override=csrf_override,
+        )
+        plan = SecurityRuntimePlan(
+            policy=policy,
+            csrf_required=csrf_required,
+            issue_csrf_cookie=isinstance(policy, PublicPolicy) and policy.issue_csrf_cookie,
+            csrf_exempt_header_credentials=csrf_header_exempt,
+            alternatives=alternatives,
+            policy_fingerprint=_fingerprint_policy(policy, alternatives),
+            is_public=isinstance(policy, PublicPolicy),
+            is_excluded=isinstance(policy, ExcludePolicy),
+            is_optional=isinstance(policy, OptionalPolicy),
+        )
+        route.opt[RUNTIME_PLAN_OPT_KEY] = plan
+
+    def on_cli_init(self, cli: click.Group) -> None:
+        """Register the ``vtb security`` command group on the root Click CLI."""
+        security_cli = ensure_module("vertebra.cli.security")
+        security_cli.register_security_cli(cli)
+
+    def _resolve_session_cookie_on_ready(self, app: Vertebra) -> None:
+        """Index app routes for multi-app isolation and resolve the active session cookie name."""
+        self._routes_by_app[id(app)] = {_make_handler_id(route.method, route.path): route for route in app.routes}
+        if self._config.session_cookie is not None:
+            return
+        session_cfg = app.state.get("session_config")
+        eff_cookie = getattr(session_cfg, "effective_cookie_name", None)
+        if isinstance(eff_cookie, str) and eff_cookie:
+            self._resolved_session_cookie = eff_cookie
 
     async def _close_jwks(self) -> None:
         """Close plugin-owned JWKS HTTP clients during application shutdown."""
@@ -328,20 +613,136 @@ class SecurityPlugin(InitPlugin):
             if callable(close_fn):
                 close_fn()
 
+    def _plan_for_request(self, request: Request) -> SecurityRuntimePlan | None:
+        route = self._route_for_request(request)
+        if route is None:
+            return None
+        raw_plan = route.opt.get(RUNTIME_PLAN_OPT_KEY)
+        return raw_plan if isinstance(raw_plan, SecurityRuntimePlan) else None
+
+    def _route_for_request(self, request: Request) -> Route | None:
+        req_app = getattr(request, "app", None)
+        if req_app is not None:
+            app_routes = self._routes_by_app.get(id(req_app))
+            if app_routes is not None:
+                return app_routes.get(request.handler_id)
+        return self._routes_by_handler_id.get(request.handler_id)
+
+    def _compile_alternatives(
+        self,
+        route: Route,
+        policy: AuthenticationPolicy,
+    ) -> tuple[tuple[MechanismRequirement, ...], ...]:
+        inner: MechanismPolicy | None
+        if isinstance(policy, MechanismPolicy):
+            inner = policy
+        elif isinstance(policy, OptionalPolicy):
+            inner = policy.policy
+        else:
+            return ()
+
+        for req in inner.requirements:
+            if req.name not in self._mechanisms_by_name:
+                msg = f"Unknown authentication mechanism {req.name!r} on route {route.method} {route.path}"
+                raise ImproperConfigurationError(msg)
+
+        if not inner.requirements:
+            defaults = [mech for mech in self._mechanisms if mech.participates_by_default]
+            return tuple((MechanismRequirement(name=mech.name),) for mech in defaults)
+        if inner.mode == "any_of":
+            return tuple((req,) for req in inner.requirements)
+        if inner.mode in ("required", "all_of"):
+            return (inner.requirements,)
+        return tuple(itertools.combinations(inner.requirements, inner.minimum))
+
+    def _derive_csrf_plan(
+        self,
+        route: Route,
+        policy: AuthenticationPolicy,
+        alternatives: tuple[tuple[MechanismRequirement, ...], ...],
+        *,
+        csrf_override: bool | None,
+    ) -> tuple[bool, bool]:
+        if self._csrf_middleware is None:
+            return False, False
+
+        if route.opt.get("exclude_from_csrf"):
+            return False, False
+
+        if _matches_excluded_path(route.path, self._csrf_exclude_patterns) and csrf_override is not True:
+            return False, False
+
+        if isinstance(policy, ExcludePolicy):
+            return (True, False) if csrf_override is not False else (False, False)
+
+        if isinstance(policy, PublicPolicy):
+            if policy.issue_csrf_cookie and csrf_override is not False:
+                return True, False
+            return (True, False) if csrf_override is True else (False, False)
+
+        has_session_alternative = any(
+            self._mechanisms_by_name[req.name].session_capable
+            for alt in alternatives
+            for req in alt
+            if req.name in self._mechanisms_by_name
+        )
+        header_only_alternative = any(
+            bool(alt)
+            and all(
+                req.name in self._mechanisms_by_name and self._mechanisms_by_name[req.name].header_credential
+                for req in alt
+            )
+            for alt in alternatives
+        )
+
+        derived = has_session_alternative if self._has_session_capable else True
+
+        effective = derived if csrf_override is None else csrf_override
+        method_upper = route.method.upper()
+        header_exempt = bool(
+            effective
+            and csrf_override is None
+            and self._config.csrf_exempt_header_credentials
+            and header_only_alternative
+            and method_upper not in self._csrf_middleware.config.safe_methods
+        )
+        return effective, header_exempt
+
+    def _make_before_send_hook(self) -> Callable[[Response, Request], None]:
+        headers_hook = (
+            build_security_headers_hook(self._config.headers, self._route_for_request)
+            if self._config.headers is not None
+            else None
+        )
+        csrf_mw = self._csrf_middleware
+        plan_lookup = self._plan_for_request
+
+        def security_before_send(response: Response, request: Request) -> None:
+            if headers_hook is not None:
+                headers_hook(response, request)
+            if csrf_mw is not None:
+                plan = plan_lookup(request)
+                if plan is not None and plan.issue_csrf_cookie and request.method.upper() in _SAFE_CSRF_COOKIE_METHODS:
+                    token = csrf_mw.generate_token()
+                    response.append_header("set-cookie", csrf_mw.build_cookie_header(token))
+            pending_cookies = request.state.pop(SET_COOKIES_STATE_KEY, None)
+            if isinstance(pending_cookies, list):
+                for cookie_header in pending_cookies:
+                    response.append_header("set-cookie", cookie_header)
+
+        return security_before_send
+
     def _make_rate_limit_guard(
         self,
         limiter: RateLimitGuard,
         config: RateLimitConfig,
         exclude_patterns: _NormalizedExcludePatterns,
     ) -> Callable[..., bool]:
-        """Build a compiled request guard enforcing token-bucket rate limits.
-
-        Requests without a usable client key share the empty key, which no
-        forwarded hop can produce because empty hops are dropped.
-        """
+        """Build a compiled synchronous request guard enforcing token-bucket rate limits."""
+        key_extractor = config.key_extractor
         key_header = config.key_header.lower() if config.key_header else None
         trusted_hops = config.trusted_proxy_hops
-        retry_after = str(max(1, math.ceil(config.window_seconds / config.requests_per_window)))
+        retry_after = str(max(1, math.ceil(config.window_seconds / config.effective_limit)))
         allow = limiter.allow
         matches_excluded = _matches_excluded_path
         forwarded_hop = _forwarded_hop
@@ -349,9 +750,15 @@ class SecurityPlugin(InitPlugin):
         def enforce_rate_limit(request: Request | None = None) -> bool:
             if request is None or matches_excluded(request.path, exclude_patterns):
                 return True
-            client_key = None
-            if key_header is not None:
+            client_key: str | None = None
+            if key_extractor is not None:
+                client_key = key_extractor(request)
+            elif key_header is not None:
                 client_key = forwarded_hop(request.headers.get_all(key_header), trusted_hops)
+                if client_key is None and request.client is not None and request.client[0]:
+                    client_key = request.client[0]
+            elif request.client is not None and request.client[0]:
+                client_key = request.client[0]
             if not allow(client_key or ""):
                 raise TooManyRequestsException(
                     "Rate limit exceeded",
@@ -359,18 +766,124 @@ class SecurityPlugin(InitPlugin):
                 )
             return True
 
+        cast("Any", enforce_rate_limit).__vertebra_internal_security_guard__ = True
         return enforce_rate_limit
+
+    def _make_async_rate_limit_guard(
+        self,
+        store: RateLimitStore,
+        config: RateLimitConfig,
+        exclude_patterns: _NormalizedExcludePatterns,
+    ) -> Callable[..., Any]:
+        """Build an async request guard enforcing shared ``RateLimitStore`` budgets with fail-closed semantics."""
+        key_extractor = config.key_extractor
+        key_header = config.key_header.lower() if config.key_header else None
+        trusted_hops = config.trusted_proxy_hops
+        limit = config.effective_limit
+        window_seconds = config.window_seconds
+        fail_closed = config.fail_closed
+        matches_excluded = _matches_excluded_path
+        forwarded_hop = _forwarded_hop
+
+        async def enforce_rate_limit_async(request: Request | None = None) -> bool:
+            if request is None or matches_excluded(request.path, exclude_patterns):
+                return True
+            client_key: str | None = None
+            if key_extractor is not None:
+                client_key = key_extractor(request)
+            elif key_header is not None:
+                client_key = forwarded_hop(request.headers.get_all(key_header), trusted_hops)
+                if client_key is None and request.client is not None and request.client[0]:
+                    client_key = request.client[0]
+            elif request.client is not None and request.client[0]:
+                client_key = request.client[0]
+            try:
+                decision = await store.hit(client_key or "", limit=limit, window_seconds=window_seconds)
+            except Exception as exc:
+                _logger.exception("Shared rate-limit store failure")
+                if fail_closed:
+                    msg = "Rate limit backend unavailable"
+                    raise ServiceUnavailableException(msg) from exc
+                return True
+            if not decision.allowed:
+                retry_str = str(decision.retry_after if decision.retry_after is not None else 1)
+                raise TooManyRequestsException(
+                    "Rate limit exceeded",
+                    headers={"Retry-After": retry_str},
+                )
+            return True
+
+        cast("Any", enforce_rate_limit_async).__vertebra_internal_security_guard__ = True
+        return enforce_rate_limit_async
+
+    def _make_csp_nonce_guard(self) -> Callable[..., bool]:
+        """Build a lightweight internal guard populating ``request.state['csp_nonce']`` before handler execution."""
+        route_lookup = self._route_for_request
+
+        def populate_csp_nonce(request: Request | None = None) -> bool:
+            if request is None:
+                return True
+            route = route_lookup(request)
+            override = route.opt.get(SECURITY_HEADERS_OPT_KEY) if route is not None else None
+            if override is False:
+                return True
+            if isinstance(override, SecurityHeadersConfig) and (
+                override.csp is None or not override.csp.nonce_directives
+            ):
+                return True
+            _get_or_create_csp_nonce(request)
+            request.state[CSP_NONCE_MANAGED_STATE_KEY] = True
+            return True
+
+        cast("Any", populate_csp_nonce).__vertebra_internal_security_guard__ = True
+        return populate_csp_nonce
+
+    def _make_auth_policy_guard(self) -> Callable[..., Any]:
+        """Build a sync or async route guard enforcing compiled authentication policies before CSRF and user guards."""
+        plan_lookup = self._plan_for_request
+
+        if self._has_async_auth:
+
+            async def enforce_auth_async(request: Request | None = None) -> bool:
+                if request is None:
+                    return True
+                plan = plan_lookup(request)
+                if plan is not None and (plan.is_excluded or plan.is_public):
+                    return True
+                if self._security_context_provider is not None:
+                    ctx = await self._resolve_custom_context_async(request)
+                else:
+                    ctx = await self._resolve_context_async(request)
+                if plan is not None and not plan.is_optional and not ctx.is_authenticated:
+                    raise NotAuthorizedException("Authentication required", headers=self._challenge_headers())
+                return True
+
+            cast("Any", enforce_auth_async).__vertebra_internal_security_guard__ = True
+            return enforce_auth_async
+
+        def enforce_auth_sync(request: Request | None = None) -> bool:
+            if request is None:
+                return True
+            plan = plan_lookup(request)
+            if plan is not None and (plan.is_excluded or plan.is_public):
+                return True
+            if self._security_context_provider is not None:
+                ctx = self._resolve_custom_context_sync(request)
+            else:
+                ctx = self._resolve_context_sync(request)
+            if plan is not None and not plan.is_optional and not ctx.is_authenticated:
+                raise NotAuthorizedException("Authentication required", headers=self._challenge_headers())
+            return True
+
+        cast("Any", enforce_auth_sync).__vertebra_internal_security_guard__ = True
+        return enforce_auth_sync
 
     def _make_csrf_guard(
         self,
         middleware: CsrfMiddleware,
         exclude_patterns: _NormalizedExcludePatterns,
     ) -> Callable[..., bool]:
-        """Build a compiled request guard enforcing signed double-submit CSRF tokens on unsafe methods.
-
-        The method is checked before any header is read, and only the token
-        header and the ``Cookie`` field lines are read after that.
-        """
+        """Build a compiled request guard enforcing policy-driven signed double-submit CSRF tokens."""
         config = middleware.config
         safe_methods = config.safe_methods
         header_name = config.header_name.lower()
@@ -378,47 +891,624 @@ class SecurityPlugin(InitPlugin):
         verify_tokens = middleware.verify_tokens
         matches_excluded = _matches_excluded_path
         find_cookie = _find_cookie
+        plan_lookup = self._plan_for_request
+        can_exempt = self._can_exempt_header_csrf
 
         def enforce_csrf(request: Request | None = None) -> bool:
-            if request is None or request.method in safe_methods:
+            if request is None or request.method.upper() in safe_methods:
                 return True
-            if matches_excluded(request.path, exclude_patterns):
-                return True
+            plan = plan_lookup(request)
+            if plan is None:
+                if matches_excluded(request.path, exclude_patterns):
+                    return True
+            else:
+                if not plan.csrf_required:
+                    return True
+                if plan.csrf_exempt_header_credentials and can_exempt(request):
+                    return True
             headers = request.headers
             cookie_token = find_cookie(headers.get_all("cookie"), cookie_name)
             if not verify_tokens(headers.get(header_name), cookie_token):
                 raise PermissionDeniedError("CSRF token missing or invalid")
             return True
 
+        cast("Any", enforce_csrf).__vertebra_internal_security_guard__ = True
         return enforce_csrf
 
+    def _can_exempt_header_csrf(self, request: Request) -> bool:
+        """Enforce all 5 runtime invariants for ``csrf_exempt_header_credentials``."""
+        ctx = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+        if not isinstance(ctx, SecurityContext) or not ctx.is_authenticated or not ctx.evidence:
+            return False
+
+        if bool(request.state.get("session")):
+            return False
+
+        cookie_lines = request.headers.get_all("cookie")
+        if len(cookie_lines) > 1:
+            return False
+
+        present_cookies = _parse_cookie_names(cookie_lines)
+        if self._request_has_any_security_cookie(present_cookies):
+            return False
+
+        presented = request.state.get(_PRESENTED_MECHANISMS_STATE_KEY)
+        if not isinstance(presented, frozenset) or not presented:
+            return False
+        for mech_name in presented:
+            mech = self._mechanisms_by_name.get(mech_name)
+            if mech is None or not mech.header_credential:
+                return False
+        for ev in ctx.evidence:
+            mech = self._mechanisms_by_name.get(ev.mechanism)
+            if mech is None or not mech.header_credential:
+                return False
+        return True
+
+    def _request_has_any_security_cookie(self, present_cookies: frozenset[str]) -> bool:
+        if not present_cookies:
+            return False
+        security_cookies = self._security_cookie_names()
+        if not security_cookies.isdisjoint(present_cookies):
+            return True
+        session_prefixes: set[str] = set()
+        if self._resolved_session_cookie is not None:
+            session_prefixes.add(f"{self._resolved_session_cookie}-")
+        for mech in self._mechanisms:
+            if not mech.session_capable:
+                continue
+            for candidate in (mech, getattr(mech.authenticate, "__self__", None)):
+                if candidate is None:
+                    continue
+                for attr in ("session_cookie_name", "session_cookie"):
+                    cookie_val = getattr(candidate, attr, None)
+                    if isinstance(cookie_val, str) and cookie_val:
+                        session_prefixes.add(f"{cookie_val}-")
+        return any(name.startswith(prefix) for prefix in session_prefixes for name in present_cookies)
+
+    def _security_cookie_names(self) -> frozenset[str]:
+        names: set[str] = set()
+        if self._csrf_middleware is not None:
+            names.add(self._csrf_middleware.config.cookie_name)
+        if self._resolved_session_cookie is not None:
+            names.add(self._resolved_session_cookie)
+        if self._resolved_binding_cookie is not None:
+            names.add(self._resolved_binding_cookie)
+        for mech in self._mechanisms:
+            if mech.security_scheme_in == "cookie" and isinstance(mech.security_scheme, Mapping):
+                scheme_name = mech.security_scheme.get("name")
+                if isinstance(scheme_name, str) and scheme_name:
+                    names.add(scheme_name)
+            for candidate in (mech, getattr(mech.authenticate, "__self__", None)):
+                if candidate is None:
+                    continue
+                for attr in ("session_cookie_name", "session_cookie", "binding_cookie_name", "binding_cookie"):
+                    cookie_val = getattr(candidate, attr, None)
+                    if isinstance(cookie_val, str) and cookie_val:
+                        names.add(cookie_val)
+                binding_cfg = getattr(candidate, "binding", None)
+                binding_name = getattr(binding_cfg, "cookie_name", None)
+                if isinstance(binding_name, str) and binding_name:
+                    names.add(binding_name)
+                cfg = getattr(candidate, "config", None)
+                cfg_cookie = getattr(cfg, "cookie_name", None)
+                if isinstance(cfg_cookie, str) and cfg_cookie:
+                    names.add(cfg_cookie)
+        return frozenset(names)
+
+    def _make_sync_custom_context_provider(self) -> Callable[..., SecurityContext]:
+        """Build a synchronous request SecurityContext provider backed by ``security_context_provider``."""
+
+        def resolve_custom_security_context(request: Request | None = None) -> SecurityContext:
+            if request is None:
+                return self._invoke_custom_context_provider_sync(None)
+            return self._resolve_custom_context_sync(request)
+
+        return resolve_custom_security_context
+
+    def _make_async_custom_context_provider(self) -> Callable[..., Any]:
+        """Build an asynchronous request SecurityContext provider backed by ``security_context_provider``."""
+
+        async def resolve_custom_security_context_async(request: Request | None = None) -> SecurityContext:
+            if request is None:
+                return await self._invoke_custom_context_provider_async(None)
+            return await self._resolve_custom_context_async(request)
+
+        return resolve_custom_security_context_async
+
+    def _invoke_custom_context_provider_sync(self, request: Request | None) -> SecurityContext:
+        provider = self._security_context_provider
+        if provider is None:
+            return SecurityContext(principal=None)
+        raw = provider(request) if self._security_context_provider_takes_request else provider()
+        return raw if isinstance(raw, SecurityContext) else SecurityContext(principal=None)
+
+    async def _invoke_custom_context_provider_async(self, request: Request | None) -> SecurityContext:
+        provider = self._security_context_provider
+        if provider is None:
+            return SecurityContext(principal=None)
+        raw = provider(request) if self._security_context_provider_takes_request else provider()
+        if inspect.isawaitable(raw):
+            raw = await raw
+        return raw if isinstance(raw, SecurityContext) else SecurityContext(principal=None)
+
+    def _resolve_custom_context_sync(self, request: Request) -> SecurityContext:
+        cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+        if isinstance(cached, SecurityContext):
+            return cached
+        ctx = self._invoke_custom_context_provider_sync(request)
+        request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
+        return ctx
+
+    async def _resolve_custom_context_async(self, request: Request) -> SecurityContext:
+        cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+        if isinstance(cached, SecurityContext):
+            return cached
+        ctx = await self._invoke_custom_context_provider_async(request)
+        request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
+        return ctx
+
     def _make_sync_context_provider(self) -> Callable[..., SecurityContext]:
-        """Build a synchronous request SecurityContext provider backed by JWTAuthGuard and/or IAP."""
-        read_request = self._read_request_context
-        resolve_principal = self._resolve_principal_sync
+        """Build a synchronous request SecurityContext provider backed by JWTAuthGuard, IAP, or sync mechanisms."""
 
         def resolve_security_context(request: Request | None = None) -> SecurityContext:
             if request is None:
                 return SecurityContext()
-            headers, client_ip, excluded, raw_path = read_request(request)
-            principal = resolve_principal(headers, excluded, raw_path)
-            return SecurityContext(principal=principal, client_ip=client_ip, headers=headers)
+            return self._resolve_context_sync(request)
 
         return resolve_security_context
 
     def _make_async_context_provider(self) -> Callable[..., Any]:
-        """Build an asynchronous request SecurityContext provider backed by JWKSVerifier, JWTAuthGuard, or IAP."""
-        read_request = self._read_request_context
-        resolve_principal = self._resolve_principal_async
+        """Build an asynchronous request SecurityContext provider backed by JWKS, JWT, IAP, or async mechanisms."""
 
         async def resolve_security_context_async(request: Request | None = None) -> SecurityContext:
             if request is None:
                 return SecurityContext()
-            headers, client_ip, excluded, raw_path = read_request(request)
-            principal = await resolve_principal(headers, excluded, raw_path)
-            return SecurityContext(principal=principal, client_ip=client_ip, headers=headers)
+            return await self._resolve_context_async(request)
 
         return resolve_security_context_async
+
+    def _resolve_context_sync(self, request: Request) -> SecurityContext:
+        cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+        if isinstance(cached, SecurityContext):
+            return cached
+        headers, client_ip, excluded, raw_path = self._read_request_context(request)
+        plan = self._plan_for_request(request)
+        if plan is not None and (plan.is_excluded or plan.is_public):
+            ctx = SecurityContext(principal=None, client_ip=client_ip, headers=headers)
+            request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
+            return ctx
+        if self._config.mechanisms or (plan is not None and plan.alternatives):
+            principal, evidence, restrictions = self._evaluate_mechanisms_sync(
+                request,
+                headers=headers,
+                excluded=excluded,
+                raw_path=raw_path,
+                plan=plan,
+            )
+        else:
+            principal = self._resolve_principal_sync(headers, excluded, raw_path)
+            evidence = self._synthetic_evidence(principal, headers)
+            restrictions = ()
+        principal = self._apply_identity_resolver_sync(principal, request)
+        authorization = self._apply_authorization_resolver_sync(principal, request)
+        ctx = SecurityContext(
+            principal=principal,
+            client_ip=client_ip,
+            headers=headers,
+            authorization=authorization,
+            evidence=evidence,
+            restrictions=restrictions,
+        )
+        request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
+        return ctx
+
+    async def _resolve_context_async(self, request: Request) -> SecurityContext:
+        cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+        if isinstance(cached, SecurityContext):
+            return cached
+        headers, client_ip, excluded, raw_path = self._read_request_context(request)
+        plan = self._plan_for_request(request)
+        if plan is not None and (plan.is_excluded or plan.is_public):
+            ctx = SecurityContext(principal=None, client_ip=client_ip, headers=headers)
+            request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
+            return ctx
+        if self._config.mechanisms or (plan is not None and plan.alternatives):
+            principal, evidence, restrictions = await self._evaluate_mechanisms_async(
+                request,
+                headers=headers,
+                excluded=excluded,
+                raw_path=raw_path,
+                plan=plan,
+            )
+        else:
+            principal = await self._resolve_principal_async(headers, excluded, raw_path)
+            evidence = self._synthetic_evidence(principal, headers)
+            restrictions = ()
+        principal = await self._apply_identity_resolver_async(principal, request)
+        authorization = await self._apply_authorization_resolver_async(principal, request)
+        ctx = SecurityContext(
+            principal=principal,
+            client_ip=client_ip,
+            headers=headers,
+            authorization=authorization,
+            evidence=evidence,
+            restrictions=restrictions,
+        )
+        request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
+        return ctx
+
+    def _evaluate_mechanisms_sync(
+        self,
+        request: Request,
+        *,
+        headers: dict[str, str],
+        excluded: bool,
+        raw_path: str | None,
+        plan: SecurityRuntimePlan | None,
+    ) -> tuple[Principal[Any] | None, tuple[AuthenticationEvidence, ...], tuple[CredentialRestrictions, ...]]:
+        alternatives = (
+            plan.alternatives
+            if plan is not None and plan.alternatives
+            else tuple((MechanismRequirement(name=m.name),) for m in self._mechanisms if m.participates_by_default)
+        )
+        participant_names = _ordered_participant_names(alternatives, self._mechanisms)
+        outcomes: dict[str, Authenticated[Any] | InvalidCredentials | NoCredentials] = {}
+        presented: set[str] = set()
+        any_invalid = False
+
+        for name in participant_names:
+            mech = self._mechanisms_by_name.get(name)
+            if mech is None:
+                continue
+            outcome = self._run_mechanism_sync(mech, request, headers=headers, excluded=excluded, raw_path=raw_path)
+            if isinstance(outcome, VerificationUnavailable):
+                hdrs = {"Retry-After": str(outcome.retry_after)} if outcome.retry_after is not None else None
+                raise ServiceUnavailableException(
+                    outcome.detail or "Authentication verification unavailable", headers=hdrs
+                )
+            if isinstance(outcome, Authenticated):
+                presented.add(name)
+                outcomes[name] = outcome
+            elif isinstance(outcome, InvalidCredentials):
+                presented.add(name)
+                any_invalid = True
+                outcomes[name] = outcome
+            else:
+                outcomes[name] = NoCredentials()
+
+        request.state[_PRESENTED_MECHANISMS_STATE_KEY] = frozenset(presented)
+        return self._select_alternative(alternatives, outcomes, any_invalid=any_invalid, excluded=excluded, plan=plan)
+
+    async def _evaluate_mechanisms_async(
+        self,
+        request: Request,
+        *,
+        headers: dict[str, str],
+        excluded: bool,
+        raw_path: str | None,
+        plan: SecurityRuntimePlan | None,
+    ) -> tuple[Principal[Any] | None, tuple[AuthenticationEvidence, ...], tuple[CredentialRestrictions, ...]]:
+        alternatives = (
+            plan.alternatives
+            if plan is not None and plan.alternatives
+            else tuple((MechanismRequirement(name=m.name),) for m in self._mechanisms if m.participates_by_default)
+        )
+        participant_names = _ordered_participant_names(alternatives, self._mechanisms)
+        outcomes: dict[str, Authenticated[Any] | InvalidCredentials | NoCredentials] = {}
+        presented: set[str] = set()
+        any_invalid = False
+
+        for name in participant_names:
+            mech = self._mechanisms_by_name.get(name)
+            if mech is None:
+                continue
+            outcome = await self._run_mechanism_async(
+                mech,
+                request,
+                headers=headers,
+                excluded=excluded,
+                raw_path=raw_path,
+            )
+            if isinstance(outcome, VerificationUnavailable):
+                hdrs = {"Retry-After": str(outcome.retry_after)} if outcome.retry_after is not None else None
+                raise ServiceUnavailableException(
+                    outcome.detail or "Authentication verification unavailable", headers=hdrs
+                )
+            if isinstance(outcome, Authenticated):
+                presented.add(name)
+                outcomes[name] = outcome
+            elif isinstance(outcome, InvalidCredentials):
+                presented.add(name)
+                any_invalid = True
+                outcomes[name] = outcome
+            else:
+                outcomes[name] = NoCredentials()
+
+        request.state[_PRESENTED_MECHANISMS_STATE_KEY] = frozenset(presented)
+        return self._select_alternative(alternatives, outcomes, any_invalid=any_invalid, excluded=excluded, plan=plan)
+
+    def _run_mechanism_sync(
+        self,
+        mech: AuthenticationMechanism,
+        request: Request,
+        *,
+        headers: dict[str, str],
+        excluded: bool,
+        raw_path: str | None,
+    ) -> Authenticated[Any] | InvalidCredentials | NoCredentials | VerificationUnavailable:
+        if mech.authenticate is self._builtin_bearer_placeholder:
+            return self._authenticate_bearer_sync(headers, excluded)
+        if mech.authenticate is self._builtin_iap_placeholder:
+            return self._authenticate_iap_by_name(mech.name, headers, excluded, raw_path)
+        try:
+            raw = mech.authenticate(request)
+        except NoCredentials:
+            return NoCredentials()
+        except NotAuthorizedException as exc:
+            return InvalidCredentials(detail=str(exc))
+        except ServiceUnavailableException:
+            raise
+        return _normalize_mechanism_result(raw, mech.name)
+
+    async def _run_mechanism_async(
+        self,
+        mech: AuthenticationMechanism,
+        request: Request,
+        *,
+        headers: dict[str, str],
+        excluded: bool,
+        raw_path: str | None,
+    ) -> Authenticated[Any] | InvalidCredentials | NoCredentials | VerificationUnavailable:
+        if mech.authenticate is self._builtin_bearer_placeholder:
+            return await self._authenticate_bearer_async(headers, excluded)
+        if mech.authenticate is self._builtin_iap_placeholder:
+            iap_entry = next((entry for entry in self._iap_sources if entry[0] == mech.name), None)
+            if iap_entry is None or iap_entry[1] not in headers:
+                return NoCredentials()
+            return await anyio.to_thread.run_sync(
+                self._authenticate_iap_by_name, mech.name, headers, excluded, raw_path
+            )
+        try:
+            raw = mech.authenticate(request)
+            if inspect.isawaitable(raw):
+                raw = await raw
+        except NoCredentials:
+            return NoCredentials()
+        except NotAuthorizedException as exc:
+            return InvalidCredentials(detail=str(exc))
+        except ServiceUnavailableException:
+            raise
+        return _normalize_mechanism_result(raw, mech.name)
+
+    def _authenticate_bearer_sync(
+        self,
+        headers: dict[str, str],
+        excluded: bool,
+    ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials:
+        auth_header = headers.get("authorization")
+        if not auth_header:
+            return NoCredentials()
+        guard = self._jwt_auth
+        if guard is None:
+            return NoCredentials()
+        try:
+            authenticated = guard.verify_header(auth_header, issuer=self._hmac_issuer, audience=self._hmac_audience)
+        except (ValueError, NotAuthorizedException):
+            return NoCredentials() if excluded else InvalidCredentials(detail="Invalid authentication credentials")
+        if authenticated is None:
+            return NoCredentials()
+        principal = Principal.from_jwt(authenticated)
+        return Authenticated(
+            principal=principal,
+            evidence=AuthenticationEvidence(mechanism="bearer", slot="authorization.bearer"),
+        )
+
+    async def _authenticate_bearer_async(
+        self,
+        headers: dict[str, str],
+        excluded: bool,
+    ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials:
+        auth_header = headers.get("authorization")
+        if not auth_header:
+            return NoCredentials()
+        jwks_rejection: Exception | None = None
+        if self._jwks_verifier is not None:
+            try:
+                authenticated = await self._jwks_verifier.verify_header(
+                    auth_header,
+                    issuer=self._jwks_issuer,
+                    audience=self._jwks_audience,
+                    revocation=self._config.revocation_store,
+                )
+                if authenticated is not None:
+                    principal = Principal.from_jwt(authenticated)
+                    return Authenticated(
+                        principal=principal,
+                        evidence=AuthenticationEvidence(mechanism="bearer", slot="authorization.bearer"),
+                    )
+            except (JWKSUnavailableError, ServiceUnavailableException):
+                raise
+            except NotAuthorizedException as exc:
+                if self._jwt_auth is None:
+                    return NoCredentials() if excluded else InvalidCredentials(detail=str(exc))
+                jwks_rejection = exc
+            except ValueError as exc:
+                jwks_rejection = exc
+
+        if self._jwt_auth is not None:
+            try:
+                if self._jwt_auth.revocation is not None or self._config.revocation_store is not None:
+                    authenticated = await self._jwt_auth.verify_header_async(
+                        auth_header,
+                        issuer=self._hmac_issuer,
+                        audience=self._hmac_audience,
+                        revocation=self._config.revocation_store,
+                    )
+                else:
+                    authenticated = self._jwt_auth.verify_header(
+                        auth_header,
+                        issuer=self._hmac_issuer,
+                        audience=self._hmac_audience,
+                    )
+                if authenticated is not None:
+                    principal = Principal.from_jwt(authenticated)
+                    return Authenticated(
+                        principal=principal,
+                        evidence=AuthenticationEvidence(mechanism="bearer", slot="authorization.bearer"),
+                    )
+            except ServiceUnavailableException:
+                raise
+            except (ValueError, NotAuthorizedException):
+                return NoCredentials() if excluded else InvalidCredentials(detail="Invalid authentication credentials")
+
+        if jwks_rejection is not None and not excluded:
+            return InvalidCredentials(detail="Invalid authentication credentials")
+        return NoCredentials()
+
+    def _authenticate_iap_by_name(
+        self,
+        mech_name: str,
+        headers: dict[str, str],
+        excluded: bool,
+        raw_path: str | None,
+    ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials:
+        entry = next((item for item in self._iap_sources if item[0] == mech_name), None)
+        if entry is None:
+            return NoCredentials()
+        _name, header_name, source = entry
+        if header_name not in headers:
+            return NoCredentials()
+        identity_req = self._identity_request_type(headers=headers, raw_path=raw_path)
+        try:
+            identity = source.resolve(identity_req)
+        except NoCredentials:
+            return NoCredentials()
+        if identity is None:
+            return NoCredentials() if excluded else InvalidCredentials(detail="Invalid IAP assertion")
+        if not identity.is_authenticated:
+            return NoCredentials()
+        principal = _principal_from_iap_identity(identity)
+        return Authenticated(
+            principal=principal,
+            evidence=AuthenticationEvidence(mechanism=mech_name, slot=header_name),
+        )
+
+    def _select_alternative(
+        self,
+        alternatives: tuple[tuple[MechanismRequirement, ...], ...],
+        outcomes: Mapping[str, Authenticated[Any] | InvalidCredentials | NoCredentials],
+        *,
+        any_invalid: bool,
+        excluded: bool,
+        plan: SecurityRuntimePlan | None,
+    ) -> tuple[Principal[Any] | None, tuple[AuthenticationEvidence, ...], tuple[CredentialRestrictions, ...]]:
+        for alt in alternatives:
+            if not alt:
+                continue
+            matched_results: list[Authenticated[Any]] = []
+            satisfied = True
+            expected_subject: str | None = None
+            for req in alt:
+                outcome = outcomes.get(req.name)
+                if not isinstance(outcome, Authenticated):
+                    satisfied = False
+                    break
+                principal = outcome.principal
+                if not isinstance(principal, Principal) or not principal.is_authenticated:
+                    satisfied = False
+                    break
+                if req.scopes and not frozenset(req.scopes).issubset(principal.scopes):
+                    satisfied = False
+                    break
+                if expected_subject is None:
+                    expected_subject = principal.subject
+                elif principal.subject != expected_subject:
+                    satisfied = False
+                    break
+                matched_results.append(outcome)
+            if satisfied and matched_results:
+                primary = matched_results[0].principal
+                evidences: list[AuthenticationEvidence] = []
+                restrictions: list[CredentialRestrictions] = []
+                for res in matched_results:
+                    if res.evidence is not None:
+                        evidences.append(res.evidence)
+                    restrictions.extend(res.restrictions)
+                return primary, tuple(evidences), tuple(restrictions)
+
+        if any_invalid and not excluded:
+            raise NotAuthorizedException("Invalid authentication credentials", headers=self._challenge_headers())
+        if plan is not None and not plan.is_optional and not excluded:
+            raise NotAuthorizedException("Authentication required", headers=self._challenge_headers())
+        return None, (), ()
+
+    def _challenge_headers(self) -> dict[str, str] | None:
+        if self._jwt_auth is not None or self._jwks_verifier is not None or "bearer" in self._mechanisms_by_name:
+            return {"WWW-Authenticate": "Bearer"}
+        return None
+
+    def _synthetic_evidence(
+        self,
+        principal: Principal[Any] | None,
+        headers: Mapping[str, str],
+    ) -> tuple[AuthenticationEvidence, ...]:
+        if principal is None or not principal.is_authenticated:
+            return ()
+        for iap_name, header_name, _src in self._iap_sources:
+            if header_name in headers:
+                return (AuthenticationEvidence(mechanism=iap_name, slot=header_name),)
+        if "authorization" in headers:
+            return (AuthenticationEvidence(mechanism="bearer", slot="authorization.bearer"),)
+        return ()
+
+    def _apply_identity_resolver_sync(
+        self,
+        principal: Principal[Any] | None,
+        request: Request,
+    ) -> Principal[Any] | None:
+        resolver = self._config.identity_resolver
+        if resolver is None or principal is None or not principal.is_authenticated:
+            return principal
+        resolved = resolver(principal, request) if self._identity_resolver_takes_request else resolver(principal)
+        return _coerce_resolved_identity(principal, resolved)
+
+    async def _apply_identity_resolver_async(
+        self,
+        principal: Principal[Any] | None,
+        request: Request,
+    ) -> Principal[Any] | None:
+        resolver = self._config.identity_resolver
+        if resolver is None or principal is None or not principal.is_authenticated:
+            return principal
+        resolved = resolver(principal, request) if self._identity_resolver_takes_request else resolver(principal)
+        if inspect.isawaitable(resolved):
+            resolved = await resolved
+        return _coerce_resolved_identity(principal, resolved)
+
+    def _apply_authorization_resolver_sync(
+        self,
+        principal: Principal[Any] | None,
+        request: Request,
+    ) -> AuthorizationSnapshot | None:
+        resolver = self._config.authorization_resolver
+        if resolver is None or principal is None or not principal.is_authenticated:
+            return None
+        resolved = resolver(principal, request) if self._authorization_resolver_takes_request else resolver(principal)
+        return _coerce_authorization_snapshot(resolved)
+
+    async def _apply_authorization_resolver_async(
+        self,
+        principal: Principal[Any] | None,
+        request: Request,
+    ) -> AuthorizationSnapshot | None:
+        resolver = self._config.authorization_resolver
+        if resolver is None or principal is None or not principal.is_authenticated:
+            return None
+        resolved = resolver(principal, request) if self._authorization_resolver_takes_request else resolver(principal)
+        if inspect.isawaitable(resolved):
+            resolved = await resolved
+        return _coerce_authorization_snapshot(resolved)
 
     def _read_request_context(self, request: Request) -> tuple[dict[str, str], str, bool, str | None]:
         """Extract lowercased request headers, trusted client IP, exclusion status, and ASCII raw path."""
@@ -426,11 +1516,13 @@ class SecurityPlugin(InitPlugin):
             headers: dict[str, str] = self._lowered_headers_type.from_pairs(request.headers.items(), lowered=True)
         else:
             headers = request.headers_dict()
+        peer = getattr(request, "client", None)
+        peer_ip = peer[0] if isinstance(peer, tuple) and peer and isinstance(peer[0], str) and peer[0] else "127.0.0.1"
         if "x-forwarded-for" in headers:
             hop = _forwarded_hop(request.headers.get_all("x-forwarded-for"), self._client_hops)
-            client_ip = hop or "127.0.0.1"
+            client_ip = hop or peer_ip
         else:
-            client_ip = "127.0.0.1"
+            client_ip = peer_ip
         excluded = _matches_excluded_path(request.path, self._exclude_patterns)
         raw_path = _decode_request_raw_path(request)
         return headers, client_ip, excluded, raw_path
@@ -467,20 +1559,60 @@ class SecurityPlugin(InitPlugin):
 
         auth_header = headers.get("authorization")
         verifier = self._jwks_verifier
-        jwks_rejection: ValueError | None = None
+        jwks_rejection: Exception | None = None
         if verifier is not None and auth_header:
             try:
                 authenticated = await verifier.verify_header(
-                    auth_header, issuer=self._jwks_issuer, audience=self._jwks_audience
+                    auth_header,
+                    issuer=self._jwks_issuer,
+                    audience=self._jwks_audience,
+                    revocation=self._config.revocation_store,
                 )
                 if authenticated is not None:
                     return Principal.from_jwt(authenticated)
-            except JWKSUnavailableError:
+            except (JWKSUnavailableError, ServiceUnavailableException):
                 raise
+            except NotAuthorizedException as exc:
+                if self._jwt_auth is None:
+                    if excluded:
+                        return None
+                    raise
+                jwks_rejection = exc
             except ValueError as exc:
                 jwks_rejection = exc
-        principal = self._resolve_hmac_principal(auth_header, excluded)
+
+        if self._jwt_auth is not None and (
+            self._jwt_auth.revocation is not None or self._config.revocation_store is not None
+        ):
+            try:
+                authenticated = await self._jwt_auth.verify_header_async(
+                    auth_header,
+                    issuer=self._hmac_issuer,
+                    audience=self._hmac_audience,
+                    revocation=self._config.revocation_store,
+                )
+                if authenticated is not None:
+                    return Principal.from_jwt(authenticated)
+                principal = None
+            except ServiceUnavailableException:
+                raise
+            except NotAuthorizedException:
+                if excluded:
+                    return None
+                raise
+            except ValueError as exc:
+                if excluded:
+                    return None
+                raise NotAuthorizedException(
+                    "Invalid authentication credentials",
+                    headers={"WWW-Authenticate": "Bearer"},
+                ) from exc
+        else:
+            principal = self._resolve_hmac_principal(auth_header, excluded)
+
         if principal is None and jwks_rejection is not None and not excluded:
+            if isinstance(jwks_rejection, NotAuthorizedException):
+                raise jwks_rejection
             raise NotAuthorizedException(
                 "Invalid authentication credentials",
                 headers={"WWW-Authenticate": "Bearer"},
@@ -510,23 +1642,7 @@ class SecurityPlugin(InitPlugin):
                 raise NotAuthorizedException("Invalid IAP assertion")
             if not identity.is_authenticated:
                 continue
-            claims: dict[str, Any] = {}
-            extra_claims = getattr(identity, "additional_claims", None)
-            if isinstance(extra_claims, Mapping) and extra_claims:
-                claims.update(extra_claims)
-            for claim_field in ("identity_source", "workforce_identity", "iam_principal", "hd", "azp"):
-                claim_val = getattr(identity, claim_field, None)
-                if claim_val is not None:
-                    claims[claim_field] = claim_val
-            subject = identity.user_id or getattr(identity, "iam_principal", None) or identity.email or ""
-            return Principal(
-                subject=subject,
-                email=identity.email,
-                tenant_id=identity.tenant_id,
-                roles=frozenset(identity.roles),
-                scopes=frozenset(identity.scopes),
-                claims=claims,
-            )
+            return _principal_from_iap_identity(identity)
         return None
 
     def _resolve_hmac_principal(self, auth_header: str | None, excluded: bool) -> Principal | None:
@@ -536,14 +1652,24 @@ class SecurityPlugin(InitPlugin):
             return None
         try:
             authenticated = guard.verify_header(auth_header, issuer=self._hmac_issuer, audience=self._hmac_audience)
-        except ValueError as exc:
+        except (ValueError, NotAuthorizedException) as exc:
             if excluded:
                 return None
+            if isinstance(exc, NotAuthorizedException):
+                raise
             raise NotAuthorizedException(
                 "Invalid authentication credentials",
                 headers={"WWW-Authenticate": "Bearer"},
             ) from exc
         return Principal.from_jwt(authenticated) if authenticated is not None else None
+
+    @staticmethod
+    def _builtin_bearer_placeholder(_request: Any) -> NoCredentials:
+        return NoCredentials()
+
+    @staticmethod
+    def _builtin_iap_placeholder(_request: Any) -> NoCredentials:
+        return NoCredentials()
 
     @staticmethod
     def _alias_security_context(ctx: TypeDependency[SecurityContext]) -> SecurityContext:
@@ -554,6 +1680,19 @@ class SecurityPlugin(InitPlugin):
     def _principal_from_security_context(ctx: TypeDependency[SecurityContext]) -> Principal | None:
         """Expose the authenticated Principal carried by the request SecurityContext."""
         return ctx.principal
+
+    @staticmethod
+    def _authorization_from_security_context(ctx: TypeDependency[SecurityContext]) -> AuthorizationSnapshot:
+        """Expose the effective AuthorizationSnapshot carried by the request SecurityContext."""
+        return ctx.effective_authorization
+
+    @staticmethod
+    def _current_user_from_security_context(ctx: TypeDependency[SecurityContext]) -> Any:
+        """Expose the typed domain user attached to the authenticated Principal, or raise 401."""
+        if ctx.principal is None or not ctx.principal.is_authenticated:
+            msg = "Authentication required"
+            raise NotAuthorizedException(msg)
+        return ctx.principal.require_user()
 
     @staticmethod
     def _default_security_context(
@@ -572,3 +1711,137 @@ def collect_guard_security_keys(providers: Mapping[DependencyKey, Provider]) -> 
         if provider is not None and not provider.is_seed:
             return [key]
     return []
+
+
+_SECURITY_CONTEXT_STATE_KEY: Final[str] = "_vertebra_security_context"
+_PRESENTED_MECHANISMS_STATE_KEY: Final[str] = "_vertebra_presented_mechanisms"
+_SAFE_CSRF_COOKIE_METHODS: Final[frozenset[str]] = frozenset({"GET", "HEAD", "OPTIONS"})
+_logger = logging.getLogger(__name__)
+
+
+def _is_async_callable(obj: Any) -> bool:
+    return obj is not None and is_coroutine_callable(obj)
+
+
+def _principal_from_iap_identity(identity: Any) -> Principal[Any]:
+    claims: dict[str, Any] = {}
+    extra_claims = getattr(identity, "additional_claims", None)
+    if isinstance(extra_claims, Mapping) and extra_claims:
+        claims.update(extra_claims)
+    for claim_field in ("identity_source", "workforce_identity", "iam_principal", "hd", "azp"):
+        claim_val = getattr(identity, claim_field, None)
+        if claim_val is not None:
+            claims[claim_field] = claim_val
+    subject = identity.user_id or getattr(identity, "iam_principal", None) or identity.email or ""
+    return Principal(
+        subject=subject,
+        email=identity.email,
+        tenant_id=identity.tenant_id,
+        roles=frozenset(identity.roles),
+        scopes=frozenset(identity.scopes),
+        claims=claims,
+    )
+
+
+def _ordered_participant_names(
+    alternatives: tuple[tuple[MechanismRequirement, ...], ...],
+    mechanisms: tuple[AuthenticationMechanism, ...],
+) -> tuple[str, ...]:
+    needed = {req.name for alt in alternatives for req in alt}
+    ordered = [mech.name for mech in mechanisms if mech.name in needed]
+    for name in needed:
+        if name not in ordered:
+            ordered.append(name)
+    return tuple(ordered)
+
+
+def _normalize_mechanism_result(
+    raw: Any,
+    mech_name: str,
+) -> Authenticated[Any] | InvalidCredentials | NoCredentials | VerificationUnavailable:
+    if raw is None or isinstance(raw, NoCredentials):
+        return NoCredentials()
+    if isinstance(raw, (InvalidCredentials, VerificationUnavailable)):
+        return raw
+    if isinstance(raw, Authenticated):
+        evidence = raw.evidence if raw.evidence is not None else AuthenticationEvidence(mechanism=mech_name)
+        return Authenticated(
+            principal=raw.principal,
+            evidence=evidence,
+            restrictions=raw.restrictions,
+        )
+    if isinstance(raw, Principal):
+        return Authenticated(
+            principal=raw,
+            evidence=AuthenticationEvidence(mechanism=mech_name),
+        )
+    return InvalidCredentials(detail=f"Mechanism {mech_name!r} returned an unexpected result")
+
+
+def _resolver_takes_request(resolver: Callable[..., Any] | None) -> bool:
+    if resolver is None:
+        return False
+    try:
+        params = list(inspect.signature(resolver).parameters.values())
+    except (TypeError, ValueError):
+        return True
+    positional = [
+        p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
+    return has_varargs or len(positional) >= 2
+
+
+def _provider_takes_request(provider: Callable[..., Any] | None) -> bool:
+    if provider is None:
+        return False
+    try:
+        params = list(inspect.signature(provider).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    positional = [
+        p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
+    return has_varargs or len(positional) >= 1
+
+
+def _coerce_resolved_identity(principal: Principal[Any], resolved: Any) -> Principal[Any]:
+    if resolved is None:
+        msg = "Authentication identity could not be resolved"
+        raise NotAuthorizedException(msg)
+    if isinstance(resolved, Principal):
+        return resolved
+    return msgspec.structs.replace(principal, user=resolved)
+
+
+def _coerce_authorization_snapshot(resolved: Any) -> AuthorizationSnapshot | None:
+    if resolved is None:
+        return None
+    if isinstance(resolved, AuthorizationSnapshot):
+        return resolved
+    msg = f"authorization_resolver must return AuthorizationSnapshot or None, got {type(resolved).__name__}"
+    raise TypeError(msg)
+
+
+def _parse_cookie_names(cookie_lines: Sequence[str]) -> frozenset[str]:
+    names: set[str] = set()
+    for line in cookie_lines:
+        for pair in line.split(";"):
+            stripped = pair.strip()
+            if not stripped:
+                continue
+            key, sep, _val = stripped.partition("=")
+            candidate = key.strip() if sep else stripped
+            if candidate:
+                names.add(candidate)
+    return frozenset(names)
+
+
+def _fingerprint_policy(
+    policy: AuthenticationPolicy,
+    alternatives: tuple[tuple[MechanismRequirement, ...], ...],
+) -> str:
+    alt_sig = ";".join(",".join(f"{req.name}:{'+'.join(sorted(req.scopes))}" for req in alt) for alt in alternatives)
+    raw = f"{type(policy).__name__}|{alt_sig}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]

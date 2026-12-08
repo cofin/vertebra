@@ -11,6 +11,7 @@ import re
 import secrets
 import time
 from contextlib import contextmanager, suppress
+from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit
@@ -29,7 +30,7 @@ from vertebra.utils.sync_tools import AsyncLoopShardedResource
 from vertebra.utils.validation import contains_control_or_whitespace, validate_https_url
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Generator, Mapping
+    from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
     from types import TracebackType
     from urllib.parse import SplitResult
 
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from vertebra.utils.http_client import AsyncHttpRequester
 
 __all__ = (
+    "InvalidProviderGrantError",
     "MemoryOAuthTransactionStore",
     "OAuthAuthorization",
     "OAuthCallback",
@@ -52,6 +54,7 @@ __all__ = (
     "OAuthTransaction",
     "OAuthTransactionBinding",
     "OAuthTransactionStore",
+    "ProviderTokenSet",
 )
 
 _logger = logging.getLogger(__name__)
@@ -60,9 +63,17 @@ _logger = logging.getLogger(__name__)
 class OAuthError(ValueError):
     """Report a failed authorization without exposing callback or provider data."""
 
-    def __init__(self) -> None:
+    def __init__(self, message: str = "OAuth authentication failed") -> None:
         """Initialize the public error."""
-        super().__init__("OAuth authentication failed")
+        super().__init__(message)
+
+
+class InvalidProviderGrantError(OAuthError):
+    """Report an OAuth invalid_grant response requiring provider reauthorization."""
+
+    def __init__(self, message: str = "OAuth provider grant is no longer valid") -> None:
+        """Initialize a secret-free invalid-grant error."""
+        super().__init__(message)
 
 
 class OAuthContext(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -91,6 +102,7 @@ class OAuthEndpoints(msgspec.Struct, frozen=True, gc=False):
     jwks_uri: str | None = None
     userinfo_endpoint: str | None = None
     response_issuer_supported: bool = False
+    revocation_endpoint: str | None = None
 
     def __post_init__(self) -> None:
         """Require HTTPS URLs without credentials or embedded query parameters."""
@@ -100,6 +112,8 @@ class OAuthEndpoints(msgspec.Struct, frozen=True, gc=False):
             _https_uri(self.jwks_uri)
         if self.userinfo_endpoint is not None:
             _https_uri(self.userinfo_endpoint)
+        if self.revocation_endpoint is not None:
+            _https_uri(self.revocation_endpoint)
 
 
 class OAuthProvider(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -363,6 +377,61 @@ class OAuthCallback(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return "OAuthCallback(<redacted>)"
 
 
+class ProviderTokenSet(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Validated provider OAuth tokens with redacted diagnostic representation."""
+
+    access_token: str
+    token_type: str = "Bearer"
+    refresh_token: str | None = None
+    expires_in: int | None = None
+    expires_at: datetime | None = None
+    scope: str | None = None
+    id_token: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate non-empty token secrets, positive expiry duration, and UTC expiry timestamp."""
+        if not self.access_token.strip():
+            msg = "ProviderTokenSet.access_token must be non-empty text"
+            raise ValueError(msg)
+        if not self.token_type.strip():
+            msg = "ProviderTokenSet.token_type must be non-empty text"
+            raise ValueError(msg)
+        if self.refresh_token is not None and not self.refresh_token.strip():
+            msg = "ProviderTokenSet.refresh_token must be non-empty text when provided"
+            raise ValueError(msg)
+        if self.id_token is not None and not self.id_token.strip():
+            msg = "ProviderTokenSet.id_token must be non-empty text when provided"
+            raise ValueError(msg)
+        if self.expires_in is not None and (isinstance(self.expires_in, bool) or self.expires_in <= 0):
+            msg = "ProviderTokenSet.expires_in must be a positive integer when provided"
+            raise ValueError(msg)
+        if self.expires_at is not None:
+            if self.expires_at.tzinfo is None or self.expires_at.utcoffset() is None:
+                msg = "ProviderTokenSet.expires_at must be a timezone-aware datetime"
+                raise ValueError(msg)
+            utc_expires = self.expires_at.astimezone(UTC)
+            if utc_expires is not self.expires_at:
+                msgspec.structs.force_setattr(self, "expires_at", utc_expires)
+
+    @property
+    def scopes(self) -> frozenset[str]:
+        """Immutable set of granted scopes parsed from the space- or comma-delimited scope string."""
+        if self.scope is None or not self.scope.strip():
+            return frozenset()
+        return frozenset(part for part in _SCOPE_SPLIT.split(self.scope.strip()) if part)
+
+    def __repr__(self) -> str:
+        """Keep access, refresh, and ID token secrets out of diagnostics."""
+        return (
+            f"ProviderTokenSet(token_type={self.token_type!r}, "
+            f"has_refresh_token={self.refresh_token is not None}, "
+            f"has_id_token={self.id_token is not None}, "
+            f"expires_in={self.expires_in!r}, "
+            f"expires_at={self.expires_at!r}, "
+            f"scope={self.scope!r})"
+        )
+
+
 class OAuthIdentity(msgspec.Struct, frozen=True, gc=False, kw_only=True, tag=True):
     """Verified external subject and separate optional display and contact fields."""
 
@@ -372,6 +441,7 @@ class OAuthIdentity(msgspec.Struct, frozen=True, gc=False, kw_only=True, tag=Tru
     email: str | None = None
     email_verified: bool = False
     picture: str | None = None
+    tokens: ProviderTokenSet | None = None
 
     def principal(self, account_id: str, *, tenant_id: str | None = None) -> Principal:
         """Create a principal after application policy resolves the local account ID."""
@@ -379,6 +449,15 @@ class OAuthIdentity(msgspec.Struct, frozen=True, gc=False, kw_only=True, tag=Tru
             subject=account_id,
             tenant_id=tenant_id,
             email=self.email if self.email_verified else None,
+        )
+
+    def __repr__(self) -> str:
+        """Represent verified identity metadata without exposing raw token secrets."""
+        return (
+            f"OAuthIdentity(issuer={self.issuer!r}, subject={self.subject!r}, "
+            f"display_name={self.display_name!r}, email={self.email!r}, "
+            f"email_verified={self.email_verified!r}, picture={self.picture!r}, "
+            f"has_tokens={self.tokens is not None})"
         )
 
 
@@ -650,6 +729,111 @@ class OAuthClient[T]:
                 raise OAuthError
             return await self._issue_session(identity, context)
 
+    async def refresh_token(
+        self,
+        provider: str,
+        refresh_token: str,
+        *,
+        scopes: Sequence[str] | str | None = None,
+    ) -> ProviderTokenSet:
+        """Exchange a stored refresh token for a rotated provider token set.
+
+        Args:
+            provider: Registered provider name.
+            refresh_token: Previously issued provider refresh token.
+            scopes: Optional scope string or sequence of scope names to request.
+
+        Returns:
+            Validated rotated ``ProviderTokenSet``.
+
+        Raises:
+            InvalidProviderGrantError: When the provider rejects the refresh token with ``invalid_grant``.
+            OAuthError: When the provider is unknown, input is invalid, or the token request fails.
+        """
+        with self._measure("refresh"):
+            if not _nonempty(refresh_token):
+                raise OAuthError
+            config = self._get_provider(provider)
+            endpoints = await self._resolve_endpoints(config)
+            form: dict[str, str] = {
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": config.client_id,
+            }
+            default_scope: str | None = None
+            if scopes is not None:
+                scope_str = (
+                    " ".join(scopes.split())
+                    if isinstance(scopes, str)
+                    else " ".join(part.strip() for part in scopes if _nonempty(part))
+                )
+                if not scope_str:
+                    raise OAuthError
+                form["scope"] = scope_str
+                default_scope = scope_str
+            auth = self._apply_client_auth(config, form)
+            payload = await self._request_token_payload(endpoints.token_endpoint, form, auth=auth)
+            token_set = self._parse_token_set(
+                payload,
+                default_scope=default_scope,
+                fallback_refresh_token=refresh_token,
+                allow_missing_access_token=False,
+            )
+            if token_set is None:
+                raise OAuthError
+            return token_set
+
+    async def revoke_token(
+        self,
+        provider: str,
+        token: str,
+        *,
+        token_type_hint: str | None = None,
+    ) -> bool:
+        """Revoke an access or refresh token via RFC 7009 when a revocation endpoint is configured.
+
+        Args:
+            provider: Registered provider name.
+            token: Access or refresh token to revoke upstream.
+            token_type_hint: Optional RFC 7009 hint (``"access_token"`` or ``"refresh_token"``).
+
+        Returns:
+            ``True`` when the provider accepted revocation, or ``False`` when no revocation endpoint is configured.
+
+        Raises:
+            OAuthError: When the provider or hint is invalid or the upstream revocation request fails.
+        """
+        with self._measure("revoke"):
+            if not _nonempty(token):
+                raise OAuthError
+            if token_type_hint is not None and token_type_hint not in _TOKEN_TYPE_HINTS:
+                raise OAuthError
+            config = self._get_provider(provider)
+            endpoints = await self._resolve_endpoints(config)
+            if endpoints.revocation_endpoint is None:
+                return False
+            form: dict[str, str] = {
+                "token": token,
+                "client_id": config.client_id,
+            }
+            if token_type_hint is not None:
+                form["token_type_hint"] = token_type_hint
+            auth = self._apply_client_auth(config, form)
+            request_headers = self._form_headers(auth=auth)
+            body = urlencode(form).encode()
+            try:
+                response = await self._client().request(
+                    "POST",
+                    endpoints.revocation_endpoint,
+                    headers=request_headers,
+                    body=body,
+                )
+            except HttpClientError:
+                raise OAuthError from None
+            if response.status not in (200, 204):
+                raise OAuthError
+            return True
+
     def _validate_callbacks(self) -> None:
         claims: dict[tuple[str, str | None, int | None, str], str] = {}
         for name, config in self._providers.items():
@@ -672,7 +856,7 @@ class OAuthClient[T]:
         return provider
 
     @contextmanager
-    def _measure(self, ceremony: Literal["authorize", "callback", "handoff"]) -> Generator[None]:
+    def _measure(self, ceremony: Literal["authorize", "callback", "handoff", "refresh", "revoke"]) -> Generator[None]:
         outcome = "error"
         try:
             yield
@@ -742,12 +926,19 @@ class OAuthClient[T]:
         methods = doc.get("code_challenge_methods_supported")
         if doc.get("issuer") != config.issuer or not isinstance(methods, list) or "S256" not in methods:
             raise OAuthError
+        raw_revocation = doc.get("revocation_endpoint")
+        revocation_endpoint: str | None = None
+        if raw_revocation is not None:
+            if not isinstance(raw_revocation, str) or not raw_revocation.strip():
+                raise OAuthError
+            revocation_endpoint = raw_revocation
         try:
             return OAuthEndpoints(
                 _required_text(doc, "authorization_endpoint"),
                 _required_text(doc, "token_endpoint"),
                 jwks_uri=_required_text(doc, "jwks_uri"),
                 response_issuer_supported=doc.get("authorization_response_iss_parameter_supported") is True,
+                revocation_endpoint=revocation_endpoint,
             )
         except ValueError:
             raise OAuthError from None
@@ -788,23 +979,17 @@ class OAuthClient[T]:
         }
         if state.verifier is not None:
             form["code_verifier"] = state.verifier
-        auth: tuple[str, str] | None = None
-        if config.client_secret is not None:
-            try:
-                secret = config.client_secret() if callable(config.client_secret) else config.client_secret
-            except Exception:
-                _logger.debug("OAuth client_secret provider failed", exc_info=True)
-                raise OAuthError from None
-            if not _nonempty(secret):
-                raise OAuthError
-            if config.client_auth == "client_secret_basic":
-                auth = (quote_plus(config.client_id), quote_plus(secret))
-                del form["client_id"]
-            else:
-                form["client_secret"] = secret
+        auth = self._apply_client_auth(config, form)
         tokens = await self._request_json("POST", state.endpoints.token_endpoint, data=form, auth=auth)
+        default_scope = " ".join(config.scopes)
         if config.profile in ("oidc", "apple"):
-            return await self._verify_identity(config, state, _required_text(tokens, "id_token"))
+            identity = await self._verify_identity(config, state, _required_text(tokens, "id_token"))
+            token_set = self._parse_token_set(
+                tokens,
+                default_scope=default_scope,
+                allow_missing_access_token=True,
+            )
+            return msgspec.structs.replace(identity, tokens=token_set) if token_set is not None else identity
         access_token = _required_text(tokens, "access_token")
         if _optional_text(tokens.get("token_type")).lower() != "bearer" or not _BEARER_TOKEN.fullmatch(access_token):
             raise OAuthError
@@ -812,7 +997,101 @@ class OAuthClient[T]:
         if userinfo is None:
             raise OAuthError
         claims = await self._request_json("GET", userinfo, headers={"Authorization": f"Bearer {access_token}"})
-        return self._profile_identity(config, claims)
+        token_set = self._parse_token_set(
+            tokens,
+            default_scope=default_scope,
+            allow_missing_access_token=False,
+        )
+        return msgspec.structs.replace(self._profile_identity(config, claims), tokens=token_set)
+
+    def _apply_client_auth(self, config: OAuthProvider, form: dict[str, str]) -> tuple[str, str] | None:
+        if config.client_secret is None:
+            return None
+        try:
+            secret = config.client_secret() if callable(config.client_secret) else config.client_secret
+        except Exception:
+            _logger.debug("OAuth client_secret provider failed", exc_info=True)
+            raise OAuthError from None
+        if not _nonempty(secret):
+            raise OAuthError
+        if config.client_auth == "client_secret_basic":
+            del form["client_id"]
+            return (quote_plus(config.client_id), quote_plus(secret))
+        form["client_secret"] = secret
+        return None
+
+    async def _request_token_payload(
+        self,
+        url: str,
+        data: Mapping[str, str],
+        *,
+        auth: tuple[str, str] | None = None,
+    ) -> dict[str, Any]:
+        request_headers = self._form_headers(auth=auth)
+        body = urlencode(data).encode()
+        try:
+            response = await self._client().request("POST", url, headers=request_headers, body=body)
+        except HttpClientError:
+            raise OAuthError from None
+        parsed: Any = None
+        if response.content:
+            try:
+                parsed = decode_json(response.content)
+            except (msgspec.DecodeError, UnicodeError):
+                parsed = None
+        if response.status == 400 and isinstance(parsed, dict) and parsed.get("error") == "invalid_grant":
+            raise InvalidProviderGrantError
+        if response.status != 200 or not isinstance(parsed, dict):
+            raise OAuthError
+        if "error" in parsed:
+            if parsed.get("error") == "invalid_grant":
+                raise InvalidProviderGrantError
+            raise OAuthError
+        return parsed
+
+    def _parse_token_set(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        default_scope: str | None = None,
+        fallback_refresh_token: str | None = None,
+        allow_missing_access_token: bool = False,
+    ) -> ProviderTokenSet | None:
+        raw_access = payload.get("access_token")
+        if raw_access is None:
+            if allow_missing_access_token:
+                return None
+            raise OAuthError
+        if not isinstance(raw_access, str) or not raw_access.strip():
+            raise OAuthError
+        raw_type = _optional_text(payload.get("token_type"), "Bearer")
+        token_type = "Bearer" if raw_type.lower() == "bearer" else raw_type
+        raw_refresh = payload.get("refresh_token")
+        if raw_refresh is not None and (not isinstance(raw_refresh, str) or not raw_refresh.strip()):
+            raise OAuthError
+        refresh_token = raw_refresh if raw_refresh is not None else fallback_refresh_token
+        raw_id = payload.get("id_token")
+        if raw_id is not None and (not isinstance(raw_id, str) or not raw_id.strip()):
+            raise OAuthError
+        scope = _optional_text(payload.get("scope")) or default_scope or None
+        expires_in: int | None = None
+        expires_at: datetime | None = None
+        raw_expires = payload.get("expires_in")
+        if raw_expires is not None:
+            expires_in = self._parse_expires_in(raw_expires)
+            expires_at = datetime.fromtimestamp(self._clock(), tz=UTC) + timedelta(seconds=expires_in)
+        try:
+            return ProviderTokenSet(
+                access_token=raw_access,
+                token_type=token_type,
+                refresh_token=refresh_token,
+                expires_in=expires_in,
+                expires_at=expires_at,
+                scope=scope,
+                id_token=raw_id,
+            )
+        except ValueError:
+            raise OAuthError from None
 
     async def _verify_identity(
         self,
@@ -880,6 +1159,25 @@ class OAuthClient[T]:
         if not isinstance(parsed, dict) or "error" in parsed:
             raise OAuthError
         return parsed
+
+    @staticmethod
+    def _form_headers(*, auth: tuple[str, str] | None = None) -> dict[str, str]:
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        if auth is not None:
+            credentials = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode("ascii")
+            headers["Authorization"] = f"Basic {credentials}"
+        return headers
+
+    @staticmethod
+    def _parse_expires_in(value: Any) -> int:
+        if isinstance(value, str) and value.isascii() and value.isdigit():
+            value = int(value)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0 or value > _MAX_EXPIRES_IN_SECONDS:
+            raise OAuthError
+        return value
 
     @staticmethod
     def _is_registered(uri: str, registered: tuple[str, ...]) -> bool:
@@ -1008,14 +1306,17 @@ type _Secret = str | Callable[[], str]
 _PROOF = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 _CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")
 _BEARER_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
+_SCOPE_SPLIT = re.compile(r"[\s,]+")
 _PRIVATE_SCHEME = re.compile(r"[a-z][a-z0-9+-]*(?:\.[a-z][a-z0-9+-]*)+")
 _PRIVATE_CALLBACK_PARAMETERS = frozenset({"access_token", "id_token", "refresh_token", "client_secret"})
+_TOKEN_TYPE_HINTS = frozenset({"access_token", "refresh_token"})
 _ASYMMETRIC_ALGORITHMS = frozenset(
     {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"}
 )
 _DISCOVERY_FRESH_SECONDS: Final = 300.0
 _DISCOVERY_STALE_SECONDS: Final = 3600.0
 _DISCOVERY_BACKOFF_SECONDS: Final = (1.0, 60.0)
+_MAX_EXPIRES_IN_SECONDS: Final = 315_360_000
 
 
 class _AuthorizationState(msgspec.Struct, frozen=True, gc=False, kw_only=True, tag=True):

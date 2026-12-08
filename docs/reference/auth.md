@@ -1,6 +1,6 @@
-# Security, Passkeys, OAuth & App Associations
+# Security, Identity, Passkeys & OAuth
 
-Authentication, authorization guards, CSRF and rate-limiting policies, WebAuthn passkeys, OAuth 2.1 / OIDC ceremonies, and Apple / Android well-known association plugins in `vertebra.framework.security` and `vertebra.framework.auth`. See [DI, Security & OpenAPI](../usage/framework-features.md) and [Passkeys, OAuth & App Associations](../usage/native-webview-identity.md) for usage guides.
+Authentication, layered policies, authorization guards, first-party sessions, CSRF, security headers, rate limiting, revocation, step-up, local accounts, TOTP MFA, API keys, WebAuthn passkeys, OAuth 2.1 / OIDC ceremonies, WebSocket connect tokens, and Apple / Android well-known association plugins in `vertebra.framework.security` and `vertebra.framework.auth`. See [DI, Security & OpenAPI](../usage/framework-features.md) and [Identity, Local Accounts, Passkeys & OAuth](../usage/native-webview-identity.md) for usage guides.
 
 ## Security Policy, Guards, CSRF & Rate Limiting
 
@@ -65,6 +65,104 @@ Authentication, authorization guards, CSRF and rate-limiting policies, WebAuthn 
       heading_level: 4
       members: false
 
+::: vertebra.framework.security.AuthorizationSnapshot
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.SecureController
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.PublicController
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.SecurityHeadersConfig
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.ContentSecurityPolicy
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.SessionAuthMechanism
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.SessionBindingConfig
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.AccessTokenRevocationStore
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.StepUpService
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.security.WebSocketConnectTokenService
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+## Local Accounts, MFA, API Keys & OAuth Vault
+
+::: vertebra.framework.auth.local.LocalAuthService
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.auth.local.LocalAuthPlugin
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.auth.mfa.MFAService
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.auth.mfa.MFALoginService
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.auth.api_keys.APIKeyService
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.framework.auth.oauth_accounts.OAuthAccountService
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
 ## Passkeys (WebAuthn)
 
 ::: vertebra.framework.auth.passkeys.PasskeyConfig
@@ -119,6 +217,8 @@ Authentication, authorization guards, CSRF and rate-limiting policies, WebAuthn 
         - begin
         - complete
         - exchange_handoff
+        - refresh_token
+        - revoke_token
         - aclose
 
 ## Apple & Android App Associations

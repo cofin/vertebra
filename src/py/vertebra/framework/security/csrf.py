@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hmac
 import secrets
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -42,6 +42,19 @@ class CsrfMiddleware:
         """Generate a signed URL-safe CSRF token of the form ``<nonce>.<signature>``."""
         nonce = secrets.token_urlsafe(32)
         return f"{nonce}.{self._sign(nonce, binding=binding)}"
+
+    def build_cookie_header(self, token: str) -> str:
+        """Format the ``Set-Cookie`` header value carrying ``token`` according to ``CsrfConfig``."""
+        cfg = self._config
+        parts: list[str] = [f"{cfg.cookie_name}={token}", f"Path={cfg.path}"]
+        if cfg.domain is not None:
+            parts.append(f"Domain={cfg.domain}")
+        if cfg.secure:
+            parts.append("Secure")
+        if cfg.httponly:
+            parts.append("HttpOnly")
+        parts.append(f"SameSite={_SAMESITE_WIRE[cfg.samesite]}")
+        return "; ".join(parts)
 
     def verify_tokens(
         self,
@@ -92,3 +105,10 @@ class CsrfMiddleware:
     def _sign(self, nonce: str, *, binding: str | None = None) -> str:
         message = nonce if binding is None else f"{nonce}\x00{binding}"
         return hmac.digest(self._key, message.encode("utf-8", "surrogatepass"), "sha256").hex()
+
+
+_SAMESITE_WIRE: Final[dict[str, str]] = {
+    "lax": "Lax",
+    "strict": "Strict",
+    "none": "None",
+}

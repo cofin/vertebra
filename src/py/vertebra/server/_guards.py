@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_origin
 
 import msgspec
 
 from vertebra._vertebra import Request
 from vertebra.framework._app import State, Vertebra
+from vertebra.framework._exceptions import NotAuthorizedException
 from vertebra.framework._router import Route
 from vertebra.framework.di import (
     DependencyKey,
@@ -32,13 +33,18 @@ from vertebra.framework.security import (
     SecurityContext,
     collect_guard_security_keys,
 )
+from vertebra.framework.security._principal import (
+    AuthorizationPredicate,
+    AuthorizationSnapshot,
+    resolve_authorization,
+)
 from vertebra.server._args import (
-    _EMPTY_SEED_MAP,
     _EMPTY_VALIDATED_PARAMS,
     _assemble_async_args,
     _assemble_sync_args,
     _assemble_sync_fast_args,
     _bind_guard_param_readers,
+    _build_request_seeds,
     _name_invoker,
     _ParamPlan,
     _PostGuardReader,
@@ -65,6 +71,7 @@ type _GuardArgKind = Literal[
     "app",
     "security_context",
     "principal",
+    "authorization_snapshot",
     "di_context",
     "param",
     "di",
@@ -88,6 +95,8 @@ class _GuardPlan(msgspec.Struct, frozen=True, gc=False):
 
     guard: Callable[..., Any]
     is_security_guard: bool = False
+    is_authorization_predicate: bool = False
+    bound_route: Route | None = None
     is_async: bool = False
     args: tuple[_GuardArg, ...] = ()
     security_ctx_di_key: Any = None
@@ -121,6 +130,12 @@ def _coerce_resolved_security_context(value: Any, *, wrap_principal: bool) -> Se
     return SecurityContext(principal=None)
 
 
+def _has_snapshot_provider_or_seed(req_ctx: DIContext) -> bool:
+    """Return True when ``AuthorizationSnapshot`` is backed by a non-seed provider or active seed."""
+    snap_provider = req_ctx.registry.providers.get(AuthorizationSnapshot)
+    return snap_provider is not None and (not snap_provider.is_seed or req_ctx.has_seed(AuthorizationSnapshot))
+
+
 def _resolve_security_context_sync(
     req_ctx: DIContext | None,
 ) -> SecurityContext:
@@ -128,9 +143,16 @@ def _resolve_security_context_sync(
     if req_ctx is None:
         return SecurityContext(principal=None)
     key, wrap_principal = _select_security_provider_key(req_ctx)
-    if key is None:
-        return SecurityContext(principal=None)
-    return _coerce_resolved_security_context(req_ctx.solve_sync(key), wrap_principal=wrap_principal)
+    sec_ctx = (
+        SecurityContext(principal=None)
+        if key is None
+        else _coerce_resolved_security_context(req_ctx.solve_sync(key), wrap_principal=wrap_principal)
+    )
+    if sec_ctx.authorization is None and _has_snapshot_provider_or_seed(req_ctx):
+        resolved_snap = req_ctx.solve_sync(AuthorizationSnapshot)
+        if isinstance(resolved_snap, AuthorizationSnapshot):
+            sec_ctx = msgspec.structs.replace(sec_ctx, authorization=resolved_snap)
+    return sec_ctx
 
 
 async def _resolve_security_context_async(
@@ -140,9 +162,16 @@ async def _resolve_security_context_async(
     if req_ctx is None:
         return SecurityContext(principal=None)
     key, wrap_principal = _select_security_provider_key(req_ctx)
-    if key is None:
-        return SecurityContext(principal=None)
-    return _coerce_resolved_security_context(await req_ctx.solve(key), wrap_principal=wrap_principal)
+    sec_ctx = (
+        SecurityContext(principal=None)
+        if key is None
+        else _coerce_resolved_security_context(await req_ctx.solve(key), wrap_principal=wrap_principal)
+    )
+    if sec_ctx.authorization is None and _has_snapshot_provider_or_seed(req_ctx):
+        resolved_snap = await req_ctx.solve(AuthorizationSnapshot)
+        if isinstance(resolved_snap, AuthorizationSnapshot):
+            sec_ctx = msgspec.structs.replace(sec_ctx, authorization=resolved_snap)
+    return sec_ctx
 
 
 def _compile_guard_plans(
@@ -164,7 +193,28 @@ def _compile_guard_plans(
                 security_plan = _compile_security_guard_plan(guard, route_registry, di_keys)
                 plans.append(security_plan)
             else:
-                plans.append(msgspec.structs.replace(security_plan, guard=guard))
+                plans.append(
+                    msgspec.structs.replace(
+                        security_plan,
+                        guard=guard,
+                        is_security_guard=True,
+                        is_authorization_predicate=False,
+                        bound_route=None,
+                    )
+                )
+            continue
+        if isinstance(guard, AuthorizationPredicate):
+            if security_plan is None:
+                security_plan = _compile_security_guard_plan(guard, route_registry, di_keys)
+            plans.append(
+                msgspec.structs.replace(
+                    security_plan,
+                    guard=guard,
+                    is_security_guard=False,
+                    is_authorization_predicate=True,
+                    bound_route=bound_route,
+                )
+            )
             continue
         plans.append(
             _compile_callable_guard_plan(
@@ -180,11 +230,11 @@ def _compile_guard_plans(
 
 
 def _compile_security_guard_plan(
-    guard: Guard,
+    guard: Callable[..., Any],
     route_registry: DIRegistry | None,
     di_keys: list[DependencyKey],
 ) -> _GuardPlan:
-    """Pre-resolve which SecurityContext or Principal provider a Guard instance evaluates against."""
+    """Pre-resolve which SecurityContext, Principal, or AuthorizationSnapshot provider a guard evaluates against."""
     security_keys = collect_guard_security_keys(route_registry.providers) if route_registry is not None else []
     security_ctx_key: DependencyKey | None = None
     principal_key: DependencyKey | None = None
@@ -203,6 +253,12 @@ def _compile_security_guard_plan(
             else:
                 principal_key = key
                 principal_scope_index = plan.scope_index
+        snap_provider = route_registry.providers.get(AuthorizationSnapshot)
+        if snap_provider is not None and not snap_provider.is_seed:
+            snap_plan = route_registry.get_plan(AuthorizationSnapshot)
+            is_async = is_async or snap_plan.is_subgraph_async or snap_plan.requires_thread
+            if AuthorizationSnapshot not in di_keys:
+                di_keys.append(AuthorizationSnapshot)
     return _GuardPlan(
         guard=guard,
         is_security_guard=True,
@@ -282,16 +338,31 @@ def _compile_callable_guard_plan(
         inner, allows_none = _unwrap_optional_type(binding.annotation)
         seed_kind = _guard_seed_kind(inner)
         if seed_kind is not None:
-            if route_registry is not None and (seed_kind == "security_context" or seed_kind == "principal"):
+            if route_registry is not None and seed_kind in (
+                "security_context",
+                "principal",
+                "authorization_snapshot",
+            ):
                 for security_key in collect_guard_security_keys(route_registry.providers):
                     security_plan = route_registry.get_plan(security_key)
                     is_async = is_async or security_plan.is_subgraph_async or security_plan.requires_thread
                     if security_key not in di_keys:
                         di_keys.append(security_key)
+                if seed_kind == "authorization_snapshot":
+                    snap_provider = route_registry.providers.get(AuthorizationSnapshot)
+                    if snap_provider is not None and not snap_provider.is_seed:
+                        snap_plan = route_registry.get_plan(AuthorizationSnapshot)
+                        is_async = is_async or snap_plan.is_subgraph_async or snap_plan.requires_thread
+                        if AuthorizationSnapshot not in di_keys:
+                            di_keys.append(AuthorizationSnapshot)
+            origin_inner = get_origin(inner)
+            resolved_key = (
+                bound_route if seed_kind == "route" else (origin_inner if isinstance(origin_inner, type) else inner)
+            )
             args.append(
                 _GuardArg(
                     kind=seed_kind,
-                    key=bound_route if seed_kind == "route" else inner,
+                    key=resolved_key,
                     has_default=binding.has_default,
                     default=binding.default,
                     allows_none=allows_none,
@@ -337,21 +408,25 @@ def _compile_callable_guard_plan(
 
 
 def _guard_seed_kind(annotation: Any) -> _GuardArgKind | None:
-    """Map a framework seed annotation onto its guard argument kind, or None when it is not a seed type."""
-    if annotation is Request:
+    """Map a framework seed annotation (including generic Principal[UserT]) onto its guard argument kind."""
+    origin = get_origin(annotation)
+    candidate = origin if isinstance(origin, type) else annotation
+    if candidate is Request:
         return "request"
-    if annotation is Route:
+    if candidate is Route:
         return "route"
-    if annotation is DIContext:
+    if candidate is DIContext:
         return "di_context"
-    if annotation is Vertebra:
+    if candidate is Vertebra:
         return "app"
-    if annotation is State:
+    if candidate is State:
         return "state"
-    if annotation is SecurityContext:
+    if candidate is SecurityContext:
         return "security_context"
-    if annotation is Principal:
+    if candidate is Principal:
         return "principal"
+    if candidate is AuthorizationSnapshot:
+        return "authorization_snapshot"
     return None
 
 
@@ -442,6 +517,21 @@ def _reject_sync_guard_result(guard: Callable[..., Any], res: Any) -> None:
         raise TypeError(msg)
 
 
+def _enforce_authorization_predicate(
+    predicate: AuthorizationPredicate,
+    sec_ctx: SecurityContext,
+    *,
+    request: Request,
+    route: Route | None,
+) -> None:
+    """Evaluate an AuthorizationPredicate and raise 401 when authentication is required or 403 otherwise."""
+    decision = predicate.decide(sec_ctx, request=request, route=route)
+    if not decision.granted:
+        if decision.authentication_required:
+            raise NotAuthorizedException(decision.code)
+        raise PermissionDeniedError(decision.code)
+
+
 def _enforce_guards_sync(
     plans: tuple[_GuardPlan, ...],
     request: Request,
@@ -449,7 +539,7 @@ def _enforce_guards_sync(
     validated: Mapping[ParamKey, Any] = _EMPTY_VALIDATED_PARAMS,
     app_ctx: DIContext | None = None,
 ) -> None:
-    """Evaluate pre-compiled synchronous guard plans, raising PermissionDeniedError on rejection."""
+    """Evaluate pre-compiled synchronous guard plans, raising 401 or 403 on rejection."""
     sec_ctx: SecurityContext | None = None
     seed_ctx = req_ctx if req_ctx is not None else app_ctx
     for plan in plans:
@@ -459,6 +549,16 @@ def _enforce_guards_sync(
                 sec_ctx = _resolve_security_context_sync(req_ctx)
             sec_ctx.enforce(cast("Guard", guard))
             continue
+        if plan.is_authorization_predicate:
+            if sec_ctx is None:
+                sec_ctx = _resolve_security_context_sync(req_ctx)
+            _enforce_authorization_predicate(
+                cast("AuthorizationPredicate", guard),
+                sec_ctx,
+                request=request,
+                route=plan.bound_route,
+            )
+            continue
         if not plan.args:
             res = guard()
         else:
@@ -466,10 +566,10 @@ def _enforce_guards_sync(
             for arg in plan.args:
                 kind = arg.kind
                 if kind == "di":
-                    resolved = _resolve_guard_di_default_or_sentinel(arg, guard, req_ctx)
+                    resolved = _resolve_guard_di_default_or_sentinel(arg, guard, seed_ctx)
                     call_args.append(
-                        req_ctx.solve_sync(arg.key)
-                        if resolved is _UNRESOLVED_GUARD_ARG and req_ctx is not None
+                        seed_ctx.solve_sync(arg.key)
+                        if resolved is _UNRESOLVED_GUARD_ARG and seed_ctx is not None
                         else resolved
                     )
                 elif kind == "security_context" or kind == "principal":
@@ -478,6 +578,17 @@ def _enforce_guards_sync(
                     call_args.append(
                         sec_ctx if kind == "security_context" else _resolve_guard_principal(arg, guard, sec_ctx)
                     )
+                elif kind == "authorization_snapshot":
+                    if sec_ctx is None:
+                        sec_ctx = _resolve_security_context_sync(req_ctx)
+                    if req_ctx is not None and _has_snapshot_provider_or_seed(req_ctx):
+                        snap = req_ctx.solve_sync(AuthorizationSnapshot)
+                        if isinstance(snap, AuthorizationSnapshot):
+                            call_args.append(
+                                resolve_authorization(snap, sec_ctx.restrictions) if sec_ctx.restrictions else snap
+                            )
+                            continue
+                    call_args.append(sec_ctx.effective_authorization)
                 else:
                     call_args.append(_resolve_guard_static_arg(arg, guard, request, validated, seed_ctx))
             res = guard(*call_args)
@@ -492,7 +603,7 @@ async def _enforce_guards_async(
     validated: Mapping[ParamKey, Any] = _EMPTY_VALIDATED_PARAMS,
     app_ctx: DIContext | None = None,
 ) -> None:
-    """Evaluate pre-compiled sync and async guard plans, raising PermissionDeniedError on rejection."""
+    """Evaluate pre-compiled sync and async guard plans, raising 401 or 403 on rejection."""
     sec_ctx: SecurityContext | None = None
     seed_ctx = req_ctx if req_ctx is not None else app_ctx
     for plan in plans:
@@ -502,6 +613,16 @@ async def _enforce_guards_async(
                 sec_ctx = await _resolve_security_context_async(req_ctx)
             sec_ctx.enforce(cast("Guard", guard))
             continue
+        if plan.is_authorization_predicate:
+            if sec_ctx is None:
+                sec_ctx = await _resolve_security_context_async(req_ctx)
+            _enforce_authorization_predicate(
+                cast("AuthorizationPredicate", guard),
+                sec_ctx,
+                request=request,
+                route=plan.bound_route,
+            )
+            continue
         if not plan.args:
             res = guard()
         else:
@@ -509,10 +630,10 @@ async def _enforce_guards_async(
             for arg in plan.args:
                 kind = arg.kind
                 if kind == "di":
-                    resolved = _resolve_guard_di_default_or_sentinel(arg, guard, req_ctx)
+                    resolved = _resolve_guard_di_default_or_sentinel(arg, guard, seed_ctx)
                     call_args.append(
-                        await req_ctx.solve(arg.key)
-                        if resolved is _UNRESOLVED_GUARD_ARG and req_ctx is not None
+                        await seed_ctx.solve(arg.key)
+                        if resolved is _UNRESOLVED_GUARD_ARG and seed_ctx is not None
                         else resolved
                     )
                 elif kind == "security_context" or kind == "principal":
@@ -521,6 +642,17 @@ async def _enforce_guards_async(
                     call_args.append(
                         sec_ctx if kind == "security_context" else _resolve_guard_principal(arg, guard, sec_ctx)
                     )
+                elif kind == "authorization_snapshot":
+                    if sec_ctx is None:
+                        sec_ctx = await _resolve_security_context_async(req_ctx)
+                    if req_ctx is not None and _has_snapshot_provider_or_seed(req_ctx):
+                        snap = await req_ctx.solve(AuthorizationSnapshot)
+                        if isinstance(snap, AuthorizationSnapshot):
+                            call_args.append(
+                                resolve_authorization(snap, sec_ctx.restrictions) if sec_ctx.restrictions else snap
+                            )
+                            continue
+                    call_args.append(sec_ctx.effective_authorization)
                 else:
                     call_args.append(_resolve_guard_static_arg(arg, guard, request, validated, seed_ctx))
             res = guard(*call_args)
@@ -565,6 +697,8 @@ def _build_sync_fast_guarded(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]
     req_idx = plan.req_scope_index
     handler_idx = plan.handler_scope_index
     seed_req = plan.seed_request
+    bound_route = plan.bound_route
+    seed_route = plan.seed_route
 
     def _invoke_guarded_di(
         request: Request,
@@ -576,13 +710,20 @@ def _build_sync_fast_guarded(plan: _CompiledHandlerPlan) -> Callable[[Any], Any]
         _req_idx: int | None = req_idx,
         _h_idx: int | None = handler_idx,
         _seed_req: bool = seed_req,
+        _bound_route: Route | None = bound_route,
+        _seed_route: bool = seed_route,
         _pre: _PreGuardReader = pre_guard,
         _post: _PostGuardReader = post_guard,
     ) -> Any:
         validated, cached_path = _pre(request)
         _enforce_guards_sync(_guards, request, None, validated, _app_ctx)
         validated = _post(request, validated, cached_path, None)
-        seeds: Mapping[DependencyKey, Any] = {Request: request} if _seed_req else _EMPTY_SEED_MAP
+        seeds = _build_request_seeds(
+            request,
+            seed_request=_seed_req,
+            bound_route=_bound_route,
+            seed_route=_seed_route,
+        )
         call_args = _assemble_sync_fast_args(_plans, request, validated, _reg, _app_ctx, seeds, _req_idx, _h_idx)
         return _h(*call_args)
 
@@ -603,6 +744,8 @@ def _build_sync_scoped_guarded_req(
     app_ctx = plan.bound_app_ctx
     handler_idx = plan.handler_scope_index
     seed_req = plan.seed_request
+    bound_route = plan.bound_route
+    seed_route = plan.seed_route
 
     if plan.has_handler_scope and handler_idx is not None:
 
@@ -616,11 +759,18 @@ def _build_sync_scoped_guarded_req(
             _req_idx: int = req_idx,
             _h_idx: int = handler_idx,
             _seed_req: bool = seed_req,
+            _bound_route: Route | None = bound_route,
+            _seed_route: bool = seed_route,
             _pre: _PreGuardReader = pre_guard,
             _post: _PostGuardReader = post_guard,
         ) -> Any:
             validated, cached_path = _pre(request)
-            seeds: Mapping[DependencyKey, Any] | None = {Request: request} if _seed_req else None
+            seeds = _build_request_seeds(
+                request,
+                seed_request=_seed_req,
+                bound_route=_bound_route,
+                seed_route=_seed_route,
+            )
             with DIContext(
                 _reg,
                 "request",
@@ -650,8 +800,15 @@ def _build_sync_scoped_guarded_req(
             _app_ctx: DIContext | None = app_ctx,
             _req_idx: int = req_idx,
             _seed_req: bool = seed_req,
+            _bound_route: Route | None = bound_route,
+            _seed_route: bool = seed_route,
         ) -> Any:
-            seeds: Mapping[DependencyKey, Any] | None = {Request: request} if _seed_req else None
+            seeds = _build_request_seeds(
+                request,
+                seed_request=_seed_req,
+                bound_route=_bound_route,
+                seed_route=_seed_route,
+            )
             with DIContext(
                 _reg,
                 "request",
@@ -675,11 +832,18 @@ def _build_sync_scoped_guarded_req(
         _app_ctx: DIContext | None = app_ctx,
         _req_idx: int = req_idx,
         _seed_req: bool = seed_req,
+        _bound_route: Route | None = bound_route,
+        _seed_route: bool = seed_route,
         _pre: _PreGuardReader = pre_guard,
         _post: _PostGuardReader = post_guard,
     ) -> Any:
         validated, cached_path = _pre(request)
-        seeds: Mapping[DependencyKey, Any] | None = {Request: request} if _seed_req else None
+        seeds = _build_request_seeds(
+            request,
+            seed_request=_seed_req,
+            bound_route=_bound_route,
+            seed_route=_seed_route,
+        )
         with DIContext(
             _reg,
             "request",
@@ -773,6 +937,8 @@ def _build_async_scoped_guarded_req(
     app_ctx = plan.bound_app_ctx
     handler_idx = plan.handler_scope_index
     seed_req = plan.seed_request
+    bound_route = plan.bound_route
+    seed_route = plan.seed_route
 
     if plan.has_handler_scope and handler_idx is not None:
 
@@ -787,11 +953,18 @@ def _build_async_scoped_guarded_req(
             _req_idx: int = req_idx,
             _h_idx: int = handler_idx,
             _seed_req: bool = seed_req,
+            _bound_route: Route | None = bound_route,
+            _seed_route: bool = seed_route,
             _pre: _PreGuardReader = pre_guard,
             _post: _PostGuardReader = post_guard,
         ) -> Any:
             validated, cached_path = _pre(request)
-            seeds: Mapping[DependencyKey, Any] | None = {Request: request} if _seed_req else None
+            seeds = _build_request_seeds(
+                request,
+                seed_request=_seed_req,
+                bound_route=_bound_route,
+                seed_route=_seed_route,
+            )
             async with DIContext(
                 _reg,
                 "request",
@@ -821,11 +994,18 @@ def _build_async_scoped_guarded_req(
         _app_ctx: DIContext | None = app_ctx,
         _req_idx: int = req_idx,
         _seed_req: bool = seed_req,
+        _bound_route: Route | None = bound_route,
+        _seed_route: bool = seed_route,
         _pre: _PreGuardReader = pre_guard,
         _post: _PostGuardReader = post_guard,
     ) -> Any:
         validated, cached_path = _pre(request)
-        seeds: Mapping[DependencyKey, Any] | None = {Request: request} if _seed_req else None
+        seeds = _build_request_seeds(
+            request,
+            seed_request=_seed_req,
+            bound_route=_bound_route,
+            seed_route=_seed_route,
+        )
         async with DIContext(
             _reg,
             "request",

@@ -24,6 +24,7 @@ from vertebra.framework.di import (
     DependencyKey,
     DIContext,
     DIRegistry,
+    Provider,
     inspect_callable_bindings,
 )
 from vertebra.framework.middleware._pipeline import compile_middleware_chain
@@ -34,13 +35,13 @@ from vertebra.framework.params import (
     compile_request_params,
 )
 from vertebra.server._args import (
-    _EMPTY_SEED_MAP,
     _assemble_async_args,
     _assemble_sync_args,
     _assemble_sync_fast_args,
     _bind_param_extractor,
     _build_default_route_registry,
     _build_no_di_flat_invoker,
+    _build_request_seeds,
     _build_sync_arg_resolver,
     _can_solve_subgraph_sync_fast,
     _compile_handler_param_plans,
@@ -211,6 +212,8 @@ class _CompiledHandlerPlan(msgspec.Struct, frozen=True, gc=False):
     has_gen_di: bool
     can_use_sync_fast: bool
     seed_request: bool
+    bound_route: Route | None
+    seed_route: bool
     has_req_scope: bool
     has_handler_scope: bool
     compiled_params: RequestParams | None
@@ -372,13 +375,27 @@ def _plan_handler_compilation(
             )
             handler_scope_index = route_registry.validate_scope("handler", parent_scope=handler_parent)
 
+    app_scope_index = bound_app_ctx.scope_index if bound_app_ctx is not None else None
+    app_provider_keys = bound_app_ctx.registry.providers if bound_app_ctx is not None else None
     has_guard_async_di = False
     has_guard_gen_di = False
+    guard_has_non_app_di = False
     if route_registry is not None:
         for key in guard_di_keys:
             plan = route_registry.get_plan(key)
+            is_app_only = _is_app_scoped_guard_key(
+                plan.scope_index,
+                plan.provider,
+                key,
+                app_scope_index=app_scope_index,
+                app_provider_keys=app_provider_keys,
+            )
             has_guard_async_di = has_guard_async_di or plan.is_subgraph_async or plan.requires_thread
-            has_guard_gen_di = has_guard_gen_di or plan.is_subgraph_generator
+            if not is_app_only:
+                guard_has_non_app_di = True
+                has_guard_gen_di = has_guard_gen_di or plan.is_subgraph_generator
+    elif guard_di_keys:
+        guard_has_non_app_di = True
 
     all_di_keys: list[DependencyKey] = [*handler_di_keys, *guard_di_keys]
     provider_param_decls: tuple[ParamDeclaration, ...] = (
@@ -430,16 +447,31 @@ def _plan_handler_compilation(
     seed_request = (
         route_registry is not None and Request in route_registry.providers and route_registry.providers[Request].is_seed
     )
-    app_scope_index = bound_app_ctx.scope_index if bound_app_ctx is not None else None
-    app_provider_keys = bound_app_ctx.registry.providers if bound_app_ctx is not None else None
+    seed_route = (
+        ctx.bound_route is not None
+        and route_registry is not None
+        and Route in route_registry.providers
+        and route_registry.providers[Route].is_seed
+    )
+    guards_need_req_scope = (
+        guards_need_di_context
+        or guard_has_non_app_di
+        or any(
+            gp.is_security_guard
+            or gp.is_authorization_predicate
+            or any(
+                arg.kind in ("security_context", "principal", "authorization_snapshot", "di_context") for arg in gp.args
+            )
+            for gp in guard_plans
+        )
+    )
     can_use_sync_fast = (
         not has_async_di
         and not has_gen_di
         and not has_guard_async_di
         and not has_guard_gen_di
-        and not guard_di_keys
+        and not guards_need_req_scope
         and not has_di_context_param
-        and not guards_need_di_context
         and (
             route_registry is None
             or all(
@@ -453,15 +485,6 @@ def _plan_handler_compilation(
                 )
                 for key in handler_di_keys
             )
-        )
-    )
-    guards_need_req_scope = (
-        guards_need_di_context
-        or bool(guard_di_keys)
-        or any(
-            gp.is_security_guard
-            or any(arg.kind in ("security_context", "principal", "di", "di_context") for arg in gp.args)
-            for gp in guard_plans
         )
     )
     has_handler_scope = (
@@ -499,6 +522,8 @@ def _plan_handler_compilation(
         has_gen_di=has_gen_di,
         can_use_sync_fast=can_use_sync_fast,
         seed_request=seed_request,
+        bound_route=ctx.bound_route,
+        seed_route=seed_route,
         has_req_scope=has_req_scope,
         has_handler_scope=has_handler_scope,
         compiled_params=compiled_params,
@@ -507,6 +532,23 @@ def _plan_handler_compilation(
         path_extractor=path_extractor,
         guard_path_extractor=guard_path_extractor,
         deferred_path_extractor=deferred_path_extractor,
+    )
+
+
+def _is_app_scoped_guard_key(
+    scope_index: int,
+    provider: Provider,
+    key: DependencyKey,
+    *,
+    app_scope_index: int | None,
+    app_provider_keys: Mapping[DependencyKey, Provider] | None,
+) -> bool:
+    """Return True when a guard DI key resolves directly from the root app DIContext without a request scope."""
+    return (
+        app_scope_index is not None
+        and app_provider_keys is not None
+        and scope_index == app_scope_index
+        and app_provider_keys.get(key) is provider
     )
 
 
@@ -523,6 +565,8 @@ def _build_sync_fast_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], An
     req_idx = plan.req_scope_index
     handler_idx = plan.handler_scope_index
     seed_req = plan.seed_request
+    bound_route = plan.bound_route
+    seed_route = plan.seed_route
 
     def _invoke_fast_di(
         request: Request,
@@ -534,8 +578,15 @@ def _build_sync_fast_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], An
         _req_idx: int | None = req_idx,
         _h_idx: int | None = handler_idx,
         _seed_req: bool = seed_req,
+        _bound_route: Route | None = bound_route,
+        _seed_route: bool = seed_route,
     ) -> Any:
-        seeds: Mapping[DependencyKey, Any] = {Request: request} if _seed_req else _EMPTY_SEED_MAP
+        seeds = _build_request_seeds(
+            request,
+            seed_request=_seed_req,
+            bound_route=_bound_route,
+            seed_route=_seed_route,
+        )
         call_args = _assemble_sync_fast_args(
             _plans, request, _extract(request), _reg, _app_ctx, seeds, _req_idx, _h_idx
         )
@@ -560,6 +611,8 @@ def _build_sync_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], 
     req_idx = plan.req_scope_index
     handler_idx = plan.handler_scope_index
     seed_req = plan.seed_request
+    bound_route = plan.bound_route
+    seed_route = plan.seed_route
     extract = _bind_param_extractor(plan.compiled_params, plan.path_extractor)
 
     if plan.has_req_scope and registry is not None and req_idx is not None:
@@ -575,9 +628,16 @@ def _build_sync_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], 
                 _req_idx: int = req_idx,
                 _h_idx: int = handler_idx,
                 _seed_req: bool = seed_req,
+                _bound_route: Route | None = bound_route,
+                _seed_route: bool = seed_route,
             ) -> Any:
                 validated = _extract(request)
-                seeds: Mapping[DependencyKey, Any] | None = {Request: request} if _seed_req else None
+                seeds = _build_request_seeds(
+                    request,
+                    seed_request=_seed_req,
+                    bound_route=_bound_route,
+                    seed_route=_seed_route,
+                )
                 with (
                     DIContext(
                         _reg,
@@ -605,9 +665,16 @@ def _build_sync_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], 
             _app_ctx: DIContext | None = app_ctx,
             _req_idx: int = req_idx,
             _seed_req: bool = seed_req,
+            _bound_route: Route | None = bound_route,
+            _seed_route: bool = seed_route,
         ) -> Any:
             validated = _extract(request)
-            seeds: Mapping[DependencyKey, Any] | None = {Request: request} if _seed_req else None
+            seeds = _build_request_seeds(
+                request,
+                seed_request=_seed_req,
+                bound_route=_bound_route,
+                seed_route=_seed_route,
+            )
             with DIContext(
                 _reg,
                 "request",
@@ -669,6 +736,8 @@ def _build_async_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any],
     req_idx = plan.req_scope_index
     handler_idx = plan.handler_scope_index
     seed_req = plan.seed_request
+    bound_route = plan.bound_route
+    seed_route = plan.seed_route
     extract = _bind_param_extractor(plan.compiled_params, plan.path_extractor)
 
     if plan.has_req_scope and registry is not None and req_idx is not None:
@@ -685,9 +754,16 @@ def _build_async_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any],
                 _req_idx: int = req_idx,
                 _h_idx: int = handler_idx,
                 _seed_req: bool = seed_req,
+                _bound_route: Route | None = bound_route,
+                _seed_route: bool = seed_route,
             ) -> Any:
                 validated = _extract(request)
-                seeds: Mapping[DependencyKey, Any] | None = {Request: request} if _seed_req else None
+                seeds = _build_request_seeds(
+                    request,
+                    seed_request=_seed_req,
+                    bound_route=_bound_route,
+                    seed_route=_seed_route,
+                )
                 async with (
                     DIContext(
                         _reg,
@@ -717,9 +793,16 @@ def _build_async_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any],
             _app_ctx: DIContext | None = app_ctx,
             _req_idx: int = req_idx,
             _seed_req: bool = seed_req,
+            _bound_route: Route | None = bound_route,
+            _seed_route: bool = seed_route,
         ) -> Any:
             validated = _extract(request)
-            seeds: Mapping[DependencyKey, Any] | None = {Request: request} if _seed_req else None
+            seeds = _build_request_seeds(
+                request,
+                seed_request=_seed_req,
+                bound_route=_bound_route,
+                seed_route=_seed_route,
+            )
             async with DIContext(
                 _reg,
                 "request",

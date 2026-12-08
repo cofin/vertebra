@@ -7,6 +7,24 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyBytes, PyDict, PyList, PyString, PyTuple};
 
 #[inline]
+fn validate_header_pair<'a>(name: &'a str, value: &'a str) -> PyResult<(&'a [u8], &'a [u8])> {
+    let name_bytes = name.as_bytes();
+    let value_bytes = value.as_bytes();
+    if name_bytes.is_empty() || name_bytes.iter().any(|&b| !is_http_tchar(b)) {
+        return Err(PyValueError::new_err("invalid header name"));
+    }
+    if value_bytes
+        .iter()
+        .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(PyValueError::new_err(
+            "header value must not contain control bytes",
+        ));
+    }
+    Ok((name_bytes, value_bytes))
+}
+
+#[inline]
 fn extract_header_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     if let Ok(b) = obj.cast::<PyBytes>() {
         Ok(b.as_bytes().to_vec())
@@ -269,19 +287,20 @@ impl Response {
     /// Validates header names against RFC 9110 `tchar` tokens and rejects control bytes in values.
     #[pyo3(signature = (name, value))]
     pub fn append_header(&mut self, name: &str, value: &str) -> PyResult<()> {
-        let name_bytes = name.as_bytes();
-        let value_bytes = value.as_bytes();
-        if name_bytes.is_empty() || name_bytes.iter().any(|&b| !is_http_tchar(b)) {
-            return Err(PyValueError::new_err("invalid header name"));
-        }
-        if value_bytes
-            .iter()
-            .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
-        {
-            return Err(PyValueError::new_err(
-                "header value must not contain control bytes",
-            ));
-        }
+        let (name_bytes, value_bytes) = validate_header_pair(name, value)?;
+        self.headers
+            .push((name_bytes.to_vec(), value_bytes.to_vec()));
+        Ok(())
+    }
+
+    /// Replace all existing headers matching `name` (ASCII case-insensitive) with `(name, value)`.
+    ///
+    /// Validates header names against RFC 9110 `tchar` tokens and rejects control bytes in values.
+    #[pyo3(signature = (name, value))]
+    pub fn set_header(&mut self, name: &str, value: &str) -> PyResult<()> {
+        let (name_bytes, value_bytes) = validate_header_pair(name, value)?;
+        self.headers
+            .retain(|(existing, _)| !existing.eq_ignore_ascii_case(name_bytes));
         self.headers
             .push((name_bytes.to_vec(), value_bytes.to_vec()));
         Ok(())
@@ -381,6 +400,49 @@ mod tests {
                     "expected error for value {bad_val:?}"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn set_header_replaces_case_insensitively_collapses_duplicates_and_rejects_invalid() {
+        Python::attach(|py| {
+            let mut resp = Response::new(py, 200, None, None, 1).unwrap();
+            resp.set_header("content-type", "text/html").unwrap();
+            resp.append_header("Content-Security-Policy", "default-src 'none'")
+                .unwrap();
+            resp.append_header("content-security-policy", "script-src 'self'")
+                .unwrap();
+
+            resp.set_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'nonce-123'",
+            )
+            .unwrap();
+            assert_eq!(
+                resp.headers,
+                vec![
+                    (b"content-type".to_vec(), b"text/html".to_vec()),
+                    (
+                        b"Content-Security-Policy".to_vec(),
+                        b"default-src 'self'; script-src 'nonce-123'".to_vec(),
+                    ),
+                ]
+            );
+
+            let snapshot = resp.headers.clone();
+            for bad_name in ["", "bad\r\nname", "bad:name", "bad name", "bad\0name"] {
+                assert!(
+                    resp.set_header(bad_name, "ok").is_err(),
+                    "expected error for name {bad_name:?}"
+                );
+            }
+            for bad_val in ["a\r\nX-Injected: 1", "a\nb", "a\rb", "a\0b"] {
+                assert!(
+                    resp.set_header("Content-Security-Policy", bad_val).is_err(),
+                    "expected error for value {bad_val:?}"
+                );
+            }
+            assert_eq!(resp.headers, snapshot);
         });
     }
 }
