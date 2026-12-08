@@ -154,7 +154,7 @@ def test_sidecar_compression_defaults_to_zstd(tmp_path: Path, monkeypatch: pytes
         output_dir.mkdir(parents=True)
         return output_dir
 
-    def stage_standalone(self: StandaloneBuilder, output_dir: Path) -> Path:
+    def stage_standalone(self: StandaloneBuilder, output_dir: Path, **_: Any) -> Path:
         output_dir.mkdir(parents=True, exist_ok=True)
         return output_dir
 

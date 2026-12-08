@@ -479,6 +479,8 @@ class OpenAPISpecBuilder:
         di_plugins: Sequence[DIPlugin] = (),
     ) -> None:
         """Inspect a single Route and register its OpenAPI operation with DI parameter exclusion."""
+        if not route.include_in_schema or route.opt.get("exclude_from_schema"):
+            return
         effective_excluded = _excluded_paths_for_config(self._config) if excluded_paths is None else excluded_paths
         if normalize_path(route.path) in effective_excluded:
             return
@@ -526,7 +528,7 @@ class OpenAPISpecBuilder:
             path=route.path,
             method=route.method,
             summary=inspect.getdoc(handler) or "",
-            operation_id=getattr(handler, "__name__", None),
+            operation_id=route.name or getattr(handler, "__name__", None),
             response_schema=resp_schema,
             request_body_schema=request_body_schema,
             tags=route.tags,
@@ -702,6 +704,7 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
                     path=self._config.schema_path,
                     handler=self._make_openapi_schema_handler(self._builder),
                     tags=(),
+                    include_in_schema=False,
                 )
             )
             occupied.add(schema_path)
@@ -715,6 +718,7 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
                         path=docs_path,
                         handler=self._make_docs_handler(docs_html, docs_path),
                         tags=(),
+                        include_in_schema=False,
                     )
                 )
                 occupied.add(norm_docs_path)
@@ -723,6 +727,8 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
 
     def receive_route(self, route: Route) -> None:
         """Observe a registered route and incrementally record its OpenAPI operation."""
+        if not route.include_in_schema or route.opt.get("exclude_from_schema"):
+            return
         if normalize_path(route.path) in self._excluded_paths:
             return
         if not self._plugins_resolved and self._app_plugins is not None:

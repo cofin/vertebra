@@ -52,8 +52,14 @@ export {
   type StateOpcodeValue,
 } from "./live/index";
 export {
+  type CreateRoutesOptions,
+  createRoutes,
+  type ExtractRouteParams,
   interpolateRoutePath,
   type RouteDefinition,
+  type RouteHelpers,
+  type RouteParamsInput,
+  type RouteParamValue,
   type RouteRegistry,
   type RouteUrlOptions,
   routeUrl,

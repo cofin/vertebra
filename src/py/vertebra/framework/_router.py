@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import functools
 import inspect
+import math
+import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, cast
 from uuid import UUID
 
 import msgspec
 
-from vertebra.framework._exceptions import ExceptionHandler, NotFoundException
+from vertebra.framework._exceptions import (
+    ExceptionHandler,
+    NoRouteMatchFoundException,
+    NotFoundException,
+    RouteNameCollisionError,
+)
 from vertebra.framework.di import (
     Dependency,
     DependencyKey,
@@ -96,9 +103,16 @@ class Route(msgspec.Struct, frozen=True, gc=False):
     """Merged sequence-only layer ``ParameterKwarg`` definitions."""
     type_encoders: dict[Any, Callable[[Any], Any]] = msgspec.field(default_factory=dict)
     """Merged outer-to-inner custom serializer encoder mapping."""
+    name: str | None = None
+    """Optional unique route name used for reverse URL resolution and OpenAPI operationId."""
+    include_in_schema: bool = True
+    """Whether to include this route in generated OpenAPI documentation."""
 
     def __post_init__(self) -> None:
         """Normalize method, path, dependencies, metadata, and compile path segments if not pre-supplied."""
+        if self.name is not None and not self.name.strip():
+            msg = "Route name must be a non-empty string when provided"
+            raise ValueError(msg)
         norm_method = self.method.upper()
         if norm_method != self.method:
             msgspec.structs.force_setattr(self, "method", norm_method)
@@ -148,6 +162,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
+        include_in_schema: bool | None = None,
     ) -> Route:
         """Return a copy of this Route merging parent prefix, dependencies, guards, and layered metadata."""
         normalized_prefix = normalize_prefix(prefix)
@@ -171,6 +186,9 @@ class Route(msgspec.Struct, frozen=True, gc=False):
         merged_encoders: dict[Any, Callable[[Any], Any]] = (
             {**type_encoders, **self.type_encoders} if type_encoders else dict(self.type_encoders)
         )
+        resolved_include_in_schema = (
+            self.include_in_schema if include_in_schema is None else (self.include_in_schema and include_in_schema)
+        )
 
         return Route(
             method=self.method,
@@ -187,7 +205,175 @@ class Route(msgspec.Struct, frozen=True, gc=False):
             opt=merged_opt,
             parameters=merged_params,
             type_encoders=merged_encoders,
+            name=self.name,
+            include_in_schema=resolved_include_in_schema,
         )
+
+    def reverse(self, **path_params: Any) -> str:
+        """Format this route's path template with validated and percent-encoded path parameters."""
+        expected_names = {seg.name for seg in self.segments if isinstance(seg, ParamSpec)}
+        unexpected = set(path_params) - expected_names
+        if unexpected:
+            route_label = self.name or self.path
+            msg = f"Unexpected path parameter(s) {', '.join(sorted(unexpected))} for route {route_label!r}"
+            raise NoRouteMatchFoundException(msg)
+
+        parts: list[str] = []
+        for seg in self.segments:
+            if isinstance(seg, str):
+                parts.append(seg)
+                continue
+            if seg.name not in path_params or path_params[seg.name] is None:
+                route_label = self.name or self.path
+                msg = f"Missing required path parameter {seg.name!r} for route {route_label!r}"
+                raise NoRouteMatchFoundException(msg)
+            parts.append(self._format_param(seg, path_params[seg.name]))
+
+        result = f"/{'/'.join(parts)}" if parts else "/"
+        if self.preserve_trailing_slash and self.path != "/" and self.path.endswith("/"):
+            result = f"{result}/"
+        return result
+
+    @classmethod
+    def _format_param(cls, spec: ParamSpec, value: Any) -> str:
+        """Validate and percent-encode a single path parameter value according to its ParamSpec."""
+        param_type = spec.param_type
+        if param_type in {"int", "i64", "u64"}:
+            return cls._format_int_param(spec, value)
+        if param_type in {"float", "f64"}:
+            return cls._format_float_param(spec, value)
+        if param_type == "bool":
+            return cls._format_bool_param(spec, value)
+        if param_type == "uuid":
+            return cls._format_uuid_param(spec, value)
+        if param_type in {"str", "string"}:
+            return cls._format_str_param(spec, value)
+        if param_type == "path":
+            return cls._format_path_param(spec, value)
+        msg = f"Unsupported path parameter type {param_type!r} for {spec.name!r}"
+        raise NoRouteMatchFoundException(msg)
+
+    @staticmethod
+    def _format_int_param(spec: ParamSpec, value: Any) -> str:
+        """Validate and format an integer path parameter (int, i64, or u64)."""
+        param_type = spec.param_type
+        if isinstance(value, bool):
+            msg = f"Invalid {param_type} path parameter {spec.name!r}: booleans are not valid integers"
+            raise NoRouteMatchFoundException(msg)
+        if isinstance(value, int):
+            int_val = value
+        elif isinstance(value, str):
+            if not value or value != value.strip() or "_" in value:
+                msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
+                raise NoRouteMatchFoundException(msg)
+            try:
+                int_val = int(value, 10)
+            except ValueError as exc:
+                msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
+                raise NoRouteMatchFoundException(msg) from exc
+        else:
+            msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
+            raise NoRouteMatchFoundException(msg)
+        if param_type == "u64" and (int_val < 0 or int_val > _U64_MAX):
+            msg = f"Invalid u64 path parameter {spec.name!r}: {int_val!r} out of range"
+            raise NoRouteMatchFoundException(msg)
+        if param_type == "i64" and (int_val < _I64_MIN or int_val > _I64_MAX):
+            msg = f"Invalid i64 path parameter {spec.name!r}: {int_val!r} out of range"
+            raise NoRouteMatchFoundException(msg)
+        return str(int_val)
+
+    @staticmethod
+    def _format_float_param(spec: ParamSpec, value: Any) -> str:
+        """Validate and format a finite floating-point path parameter (float or f64)."""
+        param_type = spec.param_type
+        if isinstance(value, bool):
+            msg = f"Invalid {param_type} path parameter {spec.name!r}: booleans are not valid floats"
+            raise NoRouteMatchFoundException(msg)
+        if isinstance(value, (int, float)):
+            float_val = float(value)
+        elif isinstance(value, str):
+            if not value or value != value.strip() or "_" in value:
+                msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
+                raise NoRouteMatchFoundException(msg)
+            try:
+                float_val = float(value)
+            except ValueError as exc:
+                msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
+                raise NoRouteMatchFoundException(msg) from exc
+        else:
+            msg = f"Invalid {param_type} path parameter {spec.name!r}: {value!r}"
+            raise NoRouteMatchFoundException(msg)
+        if not math.isfinite(float_val):
+            msg = f"Invalid {param_type} path parameter {spec.name!r}: non-finite float {value!r}"
+            raise NoRouteMatchFoundException(msg)
+        return str(float_val)
+
+    @staticmethod
+    def _format_bool_param(spec: ParamSpec, value: Any) -> str:
+        """Validate and format a boolean path parameter."""
+        if not isinstance(value, bool):
+            msg = f"Invalid bool path parameter {spec.name!r}: {value!r}"
+            raise NoRouteMatchFoundException(msg)
+        return "true" if value else "false"
+
+    @staticmethod
+    def _format_uuid_param(spec: ParamSpec, value: Any) -> str:
+        """Validate and format a UUID path parameter."""
+        if isinstance(value, UUID):
+            return str(value)
+        if isinstance(value, str):
+            try:
+                return str(UUID(value))
+            except ValueError as exc:
+                msg = f"Invalid uuid path parameter {spec.name!r}: {value!r}"
+                raise NoRouteMatchFoundException(msg) from exc
+        msg = f"Invalid uuid path parameter {spec.name!r}: {value!r}"
+        raise NoRouteMatchFoundException(msg)
+
+    @staticmethod
+    def _decode_segment_iteratively(raw: str) -> str:
+        """Repeatedly percent-decode a path segment until stable (capped at 4 passes)."""
+        current = raw
+        for _ in range(4):
+            decoded = urllib.parse.unquote(current)
+            if decoded == current:
+                return current
+            current = decoded
+        return current
+
+    @classmethod
+    def _format_str_param(cls, spec: ParamSpec, value: Any) -> str:
+        """Validate and percent-encode a single-segment string path parameter."""
+        raw = str(value)
+        decoded = cls._decode_segment_iteratively(raw)
+        if (
+            not raw
+            or raw in {".", ".."}
+            or decoded in {".", ".."}
+            or any(ch in raw or ch in decoded for ch in ("/", "\\", "\x00"))
+        ):
+            msg = f"Invalid string path parameter {spec.name!r}: {value!r}"
+            raise NoRouteMatchFoundException(msg)
+        return urllib.parse.quote(raw, safe="")
+
+    @classmethod
+    def _format_path_param(cls, spec: ParamSpec, value: Any) -> str:
+        """Validate and percent-encode a multi-segment catch-all path parameter."""
+        raw = str(value)
+        encoded_parts: list[str] = []
+        for part in raw.split("/"):
+            decoded_part = cls._decode_segment_iteratively(part)
+            if (
+                not part
+                or part in {".", ".."}
+                or decoded_part in {".", ".."}
+                or "/" in decoded_part
+                or any(ch in part or ch in decoded_part for ch in ("\\", "\x00"))
+            ):
+                msg = f"Invalid path parameter {spec.name!r}: {value!r}"
+                raise NoRouteMatchFoundException(msg)
+            encoded_parts.append(urllib.parse.quote(part, safe=""))
+        return "/".join(encoded_parts)
 
 
 class Controller:
@@ -202,6 +388,7 @@ class Controller:
     opt: ClassVar[Mapping[str, Any]] = {}
     parameters: ClassVar[ParametersInput] = ()
     type_encoders: ClassVar[TypeEncodersInput] = {}
+    include_in_schema: ClassVar[bool | None] = None
 
     @classmethod
     def get_routes(cls, instance: Controller | None = None) -> tuple[Route, ...]:
@@ -235,6 +422,7 @@ class Controller:
                         opt=cls.opt,
                         parameters=ctrl_params,
                         type_encoders=cls.type_encoders,
+                        include_in_schema=cls.include_in_schema,
                     )
                     for route_def in route_defs
                 )
@@ -332,6 +520,7 @@ class Router:
         "dependencies",
         "exception_handlers",
         "guards",
+        "include_in_schema",
         "opt",
         "parameters",
         "path",
@@ -353,6 +542,7 @@ class Router:
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
+        include_in_schema: bool | None = None,
     ) -> None:
         """Initialize a Router with optional path, route_handlers, dependencies, guards, and layered metadata."""
         self.path = normalize_prefix(path)
@@ -365,6 +555,7 @@ class Router:
         self.opt: dict[str, Any] = dict(opt) if opt else {}
         self.parameters: LayerParameters = coerce_layer_parameters(parameters)
         self.type_encoders: dict[Any, Callable[[Any], Any]] = dict(type_encoders) if type_encoders else {}
+        self.include_in_schema: bool | None = include_in_schema
         self.routes: list[Route] = []
         self.procedures: list[Procedure] = []
         for item in route_handlers:
@@ -419,6 +610,7 @@ class Router:
             opt=self.opt,
             parameters=self.parameters,
             type_encoders=self.type_encoders,
+            include_in_schema=self.include_in_schema,
         )
 
     def _bind_procedure(self, proc: Procedure) -> Procedure:
@@ -434,6 +626,8 @@ def route(
     path: str = "/",
     *,
     http_method: str | Sequence[str],
+    name: str | None = None,
+    include_in_schema: bool = True,
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
@@ -449,6 +643,13 @@ def route(
     if not methods:
         msg = "route() requires at least one HTTP method"
         raise ValueError(msg)
+    if name is not None:
+        if not name.strip():
+            msg = "Route name must be a non-empty string when provided"
+            raise ValueError(msg)
+        if len(methods) > 1:
+            msg = f"Route name {name!r} cannot be assigned to multiple HTTP methods {list(methods)!r}"
+            raise RouteNameCollisionError(msg)
     normalized_path = _normalize_path(path)
     segments = _compile_path_template(normalized_path)
     coerced_deps = coerce_dependencies(dependencies)
@@ -474,6 +675,8 @@ def route(
                 opt=dict(coerced_opt),
                 parameters=coerced_params,
                 type_encoders=dict(coerced_encoders),
+                name=name,
+                include_in_schema=include_in_schema,
             )
             for method in methods
         )
@@ -489,6 +692,8 @@ def route(
 def get(
     path: str = "/",
     *,
+    name: str | None = None,
+    include_in_schema: bool = True,
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
@@ -503,6 +708,8 @@ def get(
     return _route(
         "GET",
         path,
+        name=name,
+        include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,
@@ -518,6 +725,8 @@ def get(
 def post(
     path: str = "/",
     *,
+    name: str | None = None,
+    include_in_schema: bool = True,
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
@@ -532,6 +741,8 @@ def post(
     return _route(
         "POST",
         path,
+        name=name,
+        include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,
@@ -547,6 +758,8 @@ def post(
 def put(
     path: str = "/",
     *,
+    name: str | None = None,
+    include_in_schema: bool = True,
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
@@ -561,6 +774,8 @@ def put(
     return _route(
         "PUT",
         path,
+        name=name,
+        include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,
@@ -576,6 +791,8 @@ def put(
 def delete(
     path: str = "/",
     *,
+    name: str | None = None,
+    include_in_schema: bool = True,
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
@@ -590,6 +807,8 @@ def delete(
     return _route(
         "DELETE",
         path,
+        name=name,
+        include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,
@@ -605,6 +824,8 @@ def delete(
 def patch(
     path: str = "/",
     *,
+    name: str | None = None,
+    include_in_schema: bool = True,
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
@@ -619,6 +840,8 @@ def patch(
     return _route(
         "PATCH",
         path,
+        name=name,
+        include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,
@@ -634,6 +857,8 @@ def patch(
 def head(
     path: str = "/",
     *,
+    name: str | None = None,
+    include_in_schema: bool = True,
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
@@ -648,6 +873,8 @@ def head(
     return _route(
         "HEAD",
         path,
+        name=name,
+        include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,
@@ -663,6 +890,8 @@ def head(
 def options(
     path: str = "/",
     *,
+    name: str | None = None,
+    include_in_schema: bool = True,
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
@@ -677,6 +906,8 @@ def options(
     return _route(
         "OPTIONS",
         path,
+        name=name,
+        include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,
@@ -734,6 +965,9 @@ def normalize_path(path: str, *, preserve_trailing_slash: bool = False) -> str:
 
 
 _SUPPORTED_PARAM_TYPES = {"str", "string", "int", "i64", "u64", "float", "f64", "bool", "uuid", "path"}
+_I64_MIN = -(2**63)
+_I64_MAX = 2**63 - 1
+_U64_MAX = 2**64 - 1
 _normalize_path = normalize_path
 
 
@@ -741,6 +975,8 @@ def _route(
     method: str,
     path: str,
     *,
+    name: str | None = None,
+    include_in_schema: bool = True,
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
@@ -755,6 +991,8 @@ def _route(
     return route(
         path,
         http_method=method,
+        name=name,
+        include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,

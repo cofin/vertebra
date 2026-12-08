@@ -17,7 +17,11 @@ import msgspec
 
 from vertebra._vertebra import Request, Response, discovery_publish
 from vertebra.framework._config import AppConfig, CrossOriginIsolationMode, CrossOriginIsolationPolicy
-from vertebra.framework._exceptions import ExceptionHandler
+from vertebra.framework._exceptions import (
+    ExceptionHandler,
+    NoRouteMatchFoundException,
+    RouteNameCollisionError,
+)
 from vertebra.framework._plugins import (
     CLIPluginProtocol,
     DIPlugin,
@@ -108,6 +112,7 @@ class Vertebra:
         "_route_layers",
         "_routers",
         "_routes",
+        "_routes_by_name",
         "_shutdown_hooks",
         "_startup_hooks",
         "_state",
@@ -201,6 +206,7 @@ class Vertebra:
         self._routers: list[Router] = []
         self._controllers: list[type[Controller] | Controller] = []
         self._routes: list[Route] = []
+        self._routes_by_name: dict[str, Route] = {}
         self._databases: list[Any] = []
         self._plugins: PluginRegistry = PluginRegistry(app_config.plugins)
         self._startup_hooks: list[LifecycleHook] = list(app_config.on_startup)
@@ -462,6 +468,9 @@ class Vertebra:
 
     def add_route(self, route: Route) -> None:
         """Append a single Route definition, bind its DI registry, index its handler, and notify plugins."""
+        if route.name is not None and route.name in self._routes_by_name:
+            msg = f"Duplicate route name {route.name!r}"
+            raise RouteNameCollisionError(msg)
         route_layers = _RouteLayers(
             exception_handlers=dict(route.exception_handlers),
             guards=route.guards,
@@ -532,6 +541,8 @@ class Vertebra:
             self._welcome_route_active = False
         self._route_di_registries.append(route_registry)
         self._routes.append(effective_route)
+        if effective_route.name is not None:
+            self._routes_by_name[effective_route.name] = effective_route
         handler_id = _make_handler_id(effective_route.method, effective_route.path)
         info = HandlerInfo(
             handler_id=handler_id,
@@ -566,6 +577,7 @@ class Vertebra:
             return target
 
         if isinstance(target, Router):
+            self._check_route_name_collisions(target.routes)
             self._routers.append(target)
             for route in target.routes:
                 self.add_route(route)
@@ -583,18 +595,22 @@ class Vertebra:
             return target
 
         if isinstance(target, Controller):
-            self._controllers.append(target)
             ctrl_cls = type(target)
-            for route in ctrl_cls.get_routes(target):
+            ctrl_routes = ctrl_cls.get_routes(target)
+            self._check_route_name_collisions(ctrl_routes)
+            self._controllers.append(target)
+            for route in ctrl_routes:
                 self.add_route(route)
             for proc in ctrl_cls.get_procedures(target):
                 self._register_procedure_and_mount(proc, prefix=self._procedure_router.prefix)
             return target
 
         if isinstance(target, type) and issubclass(target, Controller):
-            self._controllers.append(target)
             ctrl_type: type[Controller] = target
-            for route in ctrl_type.get_routes(None):
+            ctrl_routes = ctrl_type.get_routes(None)
+            self._check_route_name_collisions(ctrl_routes)
+            self._controllers.append(target)
+            for route in ctrl_routes:
                 self.add_route(route)
             for proc in ctrl_type.get_procedures(None):
                 self._register_procedure_and_mount(proc, prefix=self._procedure_router.prefix)
@@ -603,6 +619,7 @@ class Vertebra:
         if callable(target):
             routes = getattr(target, "__vertebra_routes__", None)
             if routes:
+                self._check_route_name_collisions(routes)
                 for route in routes:
                     self.add_route(route)
                 return target
@@ -652,11 +669,21 @@ class Vertebra:
             app_di_context=self._dependency_context,
         )
 
+    def route_reverse(self, name: str, **path_params: Any) -> str:
+        """Build a URL path for a named route by validating and formatting path parameters."""
+        target = self._routes_by_name.get(name)
+        if target is None:
+            msg = f"No route registered with name {name!r}"
+            raise NoRouteMatchFoundException(msg)
+        return target.reverse(**path_params)
+
     def route(
         self,
         path: str,
         *,
         http_method: str | Sequence[str],
+        name: str | None = None,
+        include_in_schema: bool = True,
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
@@ -672,6 +699,13 @@ class Vertebra:
         if not methods:
             msg = "route() requires at least one HTTP method"
             raise ValueError(msg)
+        if name is not None:
+            if not name.strip():
+                msg = "Route name must be a non-empty string when provided"
+                raise ValueError(msg)
+            if len(methods) > 1:
+                msg = f"Route name {name!r} cannot be assigned to multiple HTTP methods {list(methods)!r}"
+                raise RouteNameCollisionError(msg)
         normalized = _normalize_path(path)
         coerced_params = coerce_layer_parameters(parameters)
 
@@ -693,6 +727,8 @@ class Vertebra:
                         opt=dict(opt) if opt else {},
                         parameters=coerced_params,
                         type_encoders=dict(type_encoders) if type_encoders else {},
+                        name=name,
+                        include_in_schema=include_in_schema,
                     )
                 )
             return handler
@@ -703,6 +739,8 @@ class Vertebra:
         self,
         path: str,
         *,
+        name: str | None = None,
+        include_in_schema: bool = True,
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
@@ -717,6 +755,8 @@ class Vertebra:
         return self._route(
             "GET",
             path,
+            name=name,
+            include_in_schema=include_in_schema,
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,
@@ -732,6 +772,8 @@ class Vertebra:
         self,
         path: str,
         *,
+        name: str | None = None,
+        include_in_schema: bool = True,
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
@@ -746,6 +788,8 @@ class Vertebra:
         return self._route(
             "POST",
             path,
+            name=name,
+            include_in_schema=include_in_schema,
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,
@@ -761,6 +805,8 @@ class Vertebra:
         self,
         path: str,
         *,
+        name: str | None = None,
+        include_in_schema: bool = True,
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
@@ -775,6 +821,8 @@ class Vertebra:
         return self._route(
             "PUT",
             path,
+            name=name,
+            include_in_schema=include_in_schema,
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,
@@ -790,6 +838,8 @@ class Vertebra:
         self,
         path: str,
         *,
+        name: str | None = None,
+        include_in_schema: bool = True,
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
@@ -804,6 +854,8 @@ class Vertebra:
         return self._route(
             "DELETE",
             path,
+            name=name,
+            include_in_schema=include_in_schema,
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,
@@ -819,6 +871,8 @@ class Vertebra:
         self,
         path: str,
         *,
+        name: str | None = None,
+        include_in_schema: bool = True,
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
@@ -833,6 +887,8 @@ class Vertebra:
         return self._route(
             "PATCH",
             path,
+            name=name,
+            include_in_schema=include_in_schema,
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,
@@ -848,6 +904,8 @@ class Vertebra:
         self,
         path: str,
         *,
+        name: str | None = None,
+        include_in_schema: bool = True,
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
@@ -862,6 +920,8 @@ class Vertebra:
         return self._route(
             "HEAD",
             path,
+            name=name,
+            include_in_schema=include_in_schema,
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,
@@ -877,6 +937,8 @@ class Vertebra:
         self,
         path: str,
         *,
+        name: str | None = None,
+        include_in_schema: bool = True,
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
@@ -891,6 +953,8 @@ class Vertebra:
         return self._route(
             "OPTIONS",
             path,
+            name=name,
+            include_in_schema=include_in_schema,
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,
@@ -977,7 +1041,7 @@ class Vertebra:
         self._openapi_config = cfg
         self._openapi_builder = builder
 
-        @self.get(cfg.schema_path)
+        @self.get(cfg.schema_path, include_in_schema=False)
         def _openapi_schema() -> dict[str, Any]:
             return cast("dict[str, Any]", builder.build())
 
@@ -1007,7 +1071,7 @@ class Vertebra:
                 _docs_handler.__qualname__ = f"Vertebra.docs_{slug}"
                 return _docs_handler
 
-            self.get(docs_path)(_make_docs_handler(docs_html, docs_path))
+            self.get(docs_path, include_in_schema=False)(_make_docs_handler(docs_html, docs_path))
 
         return builder
 
@@ -1066,6 +1130,17 @@ class Vertebra:
         finally:
             if self._dependency_context is not None:
                 await self._dependency_context.aclose()
+
+    def _check_route_name_collisions(self, routes: Sequence[Route]) -> None:
+        """Raise RouteNameCollisionError if any route collides with existing or sibling route names."""
+        seen: set[str] = set()
+        for route in routes:
+            if route.name is None:
+                continue
+            if route.name in self._routes_by_name or route.name in seen:
+                msg = f"Duplicate route name {route.name!r}"
+                raise RouteNameCollisionError(msg)
+            seen.add(route.name)
 
     def _check_app_divergence(self, left: DIRegistry, right: DIRegistry) -> None:
         """Check two frozen registries for app-scope divergence according to the configured policy."""
@@ -1237,6 +1312,8 @@ class Vertebra:
                 replacement = updated_routes_by_old_id.get(id(existing_route))
                 if replacement is not None:
                     self._routes[idx] = replacement
+                    if replacement.name is not None:
+                        self._routes_by_name[replacement.name] = replacement
 
     def _register_procedure_and_mount(self, proc: Procedure, *, prefix: str) -> None:
         """Register a Procedure in the app's ProcedureRouter and mount its HTTP and gRPC endpoints."""
@@ -1277,6 +1354,8 @@ class Vertebra:
         method: str,
         path: str,
         *,
+        name: str | None = None,
+        include_in_schema: bool = True,
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
@@ -1291,6 +1370,8 @@ class Vertebra:
         return self.route(
             path,
             http_method=method,
+            name=name,
+            include_in_schema=include_in_schema,
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,

@@ -41,7 +41,8 @@ class OpenAPIGenerator(SchemaEmitter):
         version: str = "1.0.0",
     ) -> dict[str, Any]:
         """Build an OpenAPI 3.1.0 dictionary from the given routes."""
-        route_list = self._collect_route_objects(routes)
+        visible_routes = [route for route in routes if route.include_in_schema and route.protocol != "websocket"]
+        route_list = self._collect_route_objects(visible_routes)
 
         paths: dict[str, dict[str, Any]] = {}
         for route in sorted(route_list, key=lambda r: (self._normalize_path(r.path), r.method, r.handler_name)):

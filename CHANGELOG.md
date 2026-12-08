@@ -4,6 +4,13 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Added the `vertebra.testing` package (`TestClient`, `AsyncTestClient`, `TestResponse`, `create_test_client`, `create_async_test_client`) for in-process testing against the real handler compilation, DI, guard, exception, `before_send`, cookie, streaming/SSE, and lifespan pipeline.
+- Added explicit `name` and `include_in_schema` parameters to `Route`, `Router`, `Controller`, and all route decorators, `RouteNameCollisionError` and `NoRouteMatchFoundException`, `Vertebra.route_reverse(name, **params)`, `Request.url_for(name, **params)` (with per-batch worker binding), and `include_in_schema` filtering plus `operationId` assignment in OpenAPI generation.
+- Upgraded `routes.ts` codegen and `@vertebra/client/router` with `RouteName`, typed `RouteParams`, `route()`, `wsUrl()`, and `createRoutes({ baseUrl })`, `{name:path}` catch-all interpolation, `.`/`..` path traversal rejection, schema-hidden `opt={"vertebra_route": "..."}` opt-in, `RouteNameCollisionError` enforcement, and `strict` + `noUncheckedIndexedAccess` TypeScript compliance.
+- Added free-threaded (`3.14t`/`3.15t`) sdist-only C-extension detection (`detect_freethreaded_sdist_packages`) and early `vtb build` warnings, a multi-stage Python `3.15t` Docker deployment recipe, and a `0.6` to `0.11` migration guide (`docs/getting-started/migration.md`).
+
 ### Changed
 
 - Moved `HandlerSpec`, `compile_handler_spec`, and `compile_handler_table` from `vertebra.server._dispatch` to `vertebra.server._handler_spec`, splitting the internal dispatch implementation across `vertebra.server._handler_spec`, `vertebra.server._guards`, `vertebra.server._args`, `vertebra.server._responses`, and `vertebra.server._dispatch` (`BatchDispatchPlan`, `partition_batch`, `dispatch_batch`), with mount runner orchestration (`_AsgiMountRunner`, `_instantiate_mount_runners`, `_build_mount_adapters`) in `vertebra.server._mounts`.

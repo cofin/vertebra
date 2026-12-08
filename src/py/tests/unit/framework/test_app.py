@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from types import ModuleType
 from typing import Annotated, Any
+from uuid import UUID
 
 import jwt as pyjwt
 import msgspec
@@ -31,7 +32,7 @@ from vertebra import (
 )
 from vertebra._vertebra import HttpResponse, Request, Response
 from vertebra.build.codegen._metadata import RouteCollector
-from vertebra.framework import MsgspecDIPlugin
+from vertebra.framework import MsgspecDIPlugin, NoRouteMatchFoundException, RouteNameCollisionError
 from vertebra.framework._app import HandlerInfo, State, _make_handler_id
 from vertebra.framework._router import Controller, Route, Router, get, handler_id, post
 from vertebra.framework.autowire import AutowireConfig, AutowireLoader
@@ -1374,3 +1375,252 @@ def test_framework_package_lazy_submodule_exports(submodule_name: str, monkeypat
     monkeypatch.delitem(vars(framework_pkg), submodule_name, raising=False)
     assert submodule_name in framework_pkg.__all__
     assert getattr(framework_pkg, submodule_name) is importlib.import_module(f"vertebra.framework.{submodule_name}")
+
+
+def test_app_route_name_collision_leaves_zero_partial_state_mutation() -> None:
+    """Duplicate route names raise RouteNameCollisionError before mutating app routes, handlers, or registries."""
+    app = Vertebra(debug=True)
+    assert app.ensure_dev_welcome_route() is True
+
+    @app.get("/users/{user_id:int}", name="users.detail")
+    def get_user(user_id: int) -> dict[str, int]:
+        return {"id": user_id}
+
+    routes_before = list(app._routes)
+    handlers_before = dict(app._handlers)
+    index_before = dict(app._handler_index)
+    registries_before = list(app._route_di_registries)
+    named_before = dict(app._routes_by_name)
+
+    with pytest.raises(RouteNameCollisionError, match="users.detail"):
+        app.add_route(Route(method="GET", path="/", handler=lambda: "root", name="users.detail"))
+
+    assert app._welcome_route_active is True
+    assert app._routes == routes_before
+    assert app._handlers == handlers_before
+    assert app._handler_index == index_before
+    assert app._route_di_registries == registries_before
+    assert app._routes_by_name == named_before
+
+    with pytest.raises(RouteNameCollisionError, match="multi.dup"):
+        app.route("/multi", http_method=("GET", "POST"), name="multi.dup")
+
+    assert app._routes == routes_before
+    assert app._routes_by_name == named_before
+
+    @get("/first", name="router.first")
+    def first_handler() -> str:
+        return "first"
+
+    @get("/collide", name="users.detail")
+    def colliding_handler() -> str:
+        return "collide"
+
+    bad_router = Router("/r", route_handlers=[first_handler, colliding_handler])
+    with pytest.raises(RouteNameCollisionError, match="users.detail"):
+        app.register(bad_router)
+
+    assert app.routers == ()
+    assert app._routes == routes_before
+    assert "router.first" not in app._routes_by_name
+
+    class BadController(Controller):
+        path = "/ctrl"
+
+        @get("/one", name="ctrl.one")
+        def one(self) -> str:
+            return "one"
+
+        @get("/two", name="ctrl.one")
+        def two(self) -> str:
+            return "two"
+
+    with pytest.raises(RouteNameCollisionError, match="ctrl.one"):
+        app.register(BadController)
+
+    assert app.controllers == ()
+    assert app._routes == routes_before
+    assert "ctrl.one" not in app._routes_by_name
+
+
+def test_app_route_reverse_typed_converters_encoding_and_trailing_slash() -> None:
+    """Vertebra.route_reverse validates and formats all converter types, percent encoding, and trailing slashes."""
+    app = Vertebra()
+
+    @app.get("/", name="home")
+    def home() -> str:
+        return "home"
+
+    @app.get("/users/{user_id:int}/posts/{post_id:u64}", name="user.post")
+    def user_post(user_id: int, post_id: int) -> str:
+        return f"{user_id}:{post_id}"
+
+    @app.get("/signed/{offset:i64}/score/{ratio:float}/{alt:f64}", name="metrics.sample")
+    def metrics_sample(offset: int, ratio: float, alt: float) -> str:
+        return f"{offset}:{ratio}:{alt}"
+
+    @app.get("/flags/{enabled:bool}/items/{item_id:uuid}", name="flags.item")
+    def flags_item(enabled: bool, item_id: UUID) -> str:
+        return f"{enabled}:{item_id}"
+
+    @app.get("/tags/{slug:str}/label/{label:string}", name="tags.show")
+    def tags_show(slug: str, label: str) -> str:
+        return f"{slug}:{label}"
+
+    @app.get("/files/{filepath:path}", name="files.download")
+    def files_download(filepath: str) -> str:
+        return filepath
+
+    app.add_route(
+        Route(
+            method="GET",
+            path="/trailing/{item_id:int}/",
+            handler=lambda item_id: str(item_id),
+            preserve_trailing_slash=True,
+            name="trailing.item",
+        )
+    )
+    app.add_route(
+        Route(
+            method="GET",
+            path="/",
+            handler=lambda: "root",
+            preserve_trailing_slash=True,
+            name="trailing.root",
+        )
+    )
+
+    sample_uuid = UUID("12345678-1234-5678-1234-567812345678")
+    assert app.route_reverse("home") == "/"
+    assert app.route_reverse("trailing.root") == "/"
+    assert app.route_reverse("trailing.item", item_id=42) == "/trailing/42/"
+    assert app.route_reverse("user.post", user_id=-7, post_id=99) == "/users/-7/posts/99"
+    assert app.route_reverse("user.post", user_id="12", post_id="34") == "/users/12/posts/34"
+    assert app.route_reverse("metrics.sample", offset=-100, ratio=1.5, alt=2) == "/signed/-100/score/1.5/2.0"
+    assert app.route_reverse("flags.item", enabled=True, item_id=sample_uuid) == f"/flags/true/items/{sample_uuid}"
+    assert (
+        app.route_reverse("flags.item", enabled=False, item_id=str(sample_uuid).upper())
+        == f"/flags/false/items/{sample_uuid}"
+    )
+    assert (
+        app.route_reverse("tags.show", slug="hello world", label="a+b?c=1#d")
+        == "/tags/hello%20world/label/a%2Bb%3Fc%3D1%23d"
+    )
+    assert (
+        app.route_reverse("files.download", filepath="docs/my guide/intro 1.md")
+        == "/files/docs/my%20guide/intro%201.md"
+    )
+
+
+@pytest.mark.parametrize(
+    ("route_name", "kwargs"),
+    [
+        ("unknown.route", {}),
+        ("user.post", {"user_id": 1}),
+        ("user.post", {"user_id": 1, "post_id": None}),
+        ("user.post", {"user_id": 1, "post_id": 2, "extra": 3}),
+        ("user.post", {"user_id": True, "post_id": 2}),
+        ("user.post", {"user_id": False, "post_id": 2}),
+        ("user.post", {"user_id": 1.5, "post_id": 2}),
+        ("user.post", {"user_id": "abc", "post_id": 2}),
+        ("user.post", {"user_id": "1_000", "post_id": 2}),
+        ("user.post", {"user_id": 1, "post_id": -1}),
+        ("user.post", {"user_id": 1, "post_id": 2**64}),
+        ("metrics.sample", {"offset": 2**63, "ratio": 1.0, "alt": 1.0}),
+        ("metrics.sample", {"offset": 1, "ratio": True, "alt": 1.0}),
+        ("metrics.sample", {"offset": 1, "ratio": float("nan"), "alt": 1.0}),
+        ("metrics.sample", {"offset": 1, "ratio": float("inf"), "alt": 1.0}),
+        ("flags.item", {"enabled": 1, "item_id": "12345678-1234-5678-1234-567812345678"}),
+        ("flags.item", {"enabled": "true", "item_id": "12345678-1234-5678-1234-567812345678"}),
+        ("flags.item", {"enabled": True, "item_id": "not-a-uuid"}),
+        ("tags.show", {"slug": "", "label": "ok"}),
+        ("tags.show", {"slug": ".", "label": "ok"}),
+        ("tags.show", {"slug": "..", "label": "ok"}),
+        ("tags.show", {"slug": "%2e", "label": "ok"}),
+        ("tags.show", {"slug": "%2e%2e", "label": "ok"}),
+        ("tags.show", {"slug": "%2E%2E", "label": "ok"}),
+        ("tags.show", {"slug": "a/b", "label": "ok"}),
+        ("tags.show", {"slug": "..%2fsecret", "label": "ok"}),
+        ("files.download", {"filepath": ""}),
+        ("files.download", {"filepath": "/leading/slash"}),
+        ("files.download", {"filepath": "trailing/slash/"}),
+        ("files.download", {"filepath": "docs//double"}),
+        ("files.download", {"filepath": "docs/./intro.md"}),
+        ("files.download", {"filepath": "docs/../secret.txt"}),
+        ("files.download", {"filepath": "docs/%2e/intro.md"}),
+        ("files.download", {"filepath": "docs/%2e%2e/secret.txt"}),
+        ("files.download", {"filepath": "docs/..%2fsecret.txt"}),
+    ],
+)
+def test_app_route_reverse_rejects_invalid_params_and_traversal(route_name: str, kwargs: dict[str, Any]) -> None:
+    """Vertebra.route_reverse raises NoRouteMatchFoundException on unknown names, invalid types, or traversal."""
+    app = Vertebra()
+
+    @app.get("/users/{user_id:int}/posts/{post_id:u64}", name="user.post")
+    def user_post(user_id: int, post_id: int) -> str:
+        return f"{user_id}:{post_id}"
+
+    @app.get("/signed/{offset:i64}/score/{ratio:float}/{alt:f64}", name="metrics.sample")
+    def metrics_sample(offset: int, ratio: float, alt: float) -> str:
+        return f"{offset}:{ratio}:{alt}"
+
+    @app.get("/flags/{enabled:bool}/items/{item_id:uuid}", name="flags.item")
+    def flags_item(enabled: bool, item_id: UUID) -> str:
+        return f"{enabled}:{item_id}"
+
+    @app.get("/tags/{slug:str}/label/{label:string}", name="tags.show")
+    def tags_show(slug: str, label: str) -> str:
+        return f"{slug}:{label}"
+
+    @app.get("/files/{filepath:path}", name="files.download")
+    def files_download(filepath: str) -> str:
+        return filepath
+
+    with pytest.raises(NoRouteMatchFoundException):
+        app.route_reverse(route_name, **kwargs)
+
+
+def test_app_route_reverse_survives_imperative_plugin_metadata_refresh() -> None:
+    """Imperative plugin registration refreshes _routes_by_name without breaking route_reverse."""
+
+    class LateOptPlugin(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            app_config.opt["env"] = "staging"
+            return app_config
+
+    app = Vertebra()
+
+    @app.get("/orders/{order_id:int}", name="orders.show")
+    def show_order(order_id: int) -> int:
+        return order_id
+
+    app.register(LateOptPlugin())
+
+    assert app.route_reverse("orders.show", order_id=55) == "/orders/55"
+    assert app._routes_by_name["orders.show"].opt["env"] == "staging"
+
+
+def test_app_enable_docs_marks_internal_routes_excluded_from_schema() -> None:
+    """Vertebra.enable_docs registers schema and portal routes with include_in_schema=False."""
+    app = Vertebra()
+    app.enable_docs()
+    docs_routes = [entry for entry in app.routes if entry.path in {"/openapi.json", "/docs", "/swagger"}]
+    assert len(docs_routes) == 3
+    assert all(entry.include_in_schema is False for entry in docs_routes)
+
+
+@pytest.mark.parametrize("method_name", ["get", "post", "put", "delete", "patch", "head", "options"])
+def test_app_method_decorators_register_name_and_include_in_schema(method_name: str) -> None:
+    """All Vertebra HTTP method decorators forward name and include_in_schema onto registered routes."""
+    app = Vertebra()
+    decorator_factory = getattr(app, method_name)
+    route_name = f"items.{method_name}"
+
+    def handler(item_id: int) -> int:
+        return item_id
+
+    decorator_factory("/items/{item_id:int}", name=route_name, include_in_schema=False)(handler)
+
+    assert app.routes[0].name == route_name
+    assert app.routes[0].include_in_schema is False
+    assert app.route_reverse(route_name, item_id=11) == "/items/11"

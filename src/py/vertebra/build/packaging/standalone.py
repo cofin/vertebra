@@ -8,16 +8,19 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
+import warnings
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
+from urllib.parse import unquote, urlsplit
 
 from vertebra.build.packaging.targets import BuildTarget
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, format_json
 
-__all__ = ("StandaloneBuilder",)
+__all__ = ("StandaloneBuilder", "detect_freethreaded_sdist_packages")
 
 _EXCLUDED_DIRS: frozenset[str] = frozenset(
     {
@@ -37,6 +40,7 @@ _EXCLUDED_DIRS: frozenset[str] = frozenset(
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _REQUIREMENT = re.compile(r"[A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_., -]+\])?==[A-Za-z0-9_.+!-]+(?:\s*;\s*[^#]+)?")
 _LIBPYTHON = re.compile(r"libpython(3\.\d+t?)(?:\.so(?:\.\d+)*|\.dylib)")
+_CPYTHON_TAG = re.compile(r"cp(\d)(\d+)t?")
 _RUNTIME_PYTHON = "runtime/bin/python3"
 _RUNTIME_SERVER = "bin/vertebra-server"
 _STAGE_MANIFESTS = ("manifest.json", "build-manifest.json")
@@ -104,8 +108,70 @@ _SIDECAR_SERVER_ENV = (
     '    env[loader_path] = os.path.join(runtime, "lib")\n'
 )
 _ENTRY_KINDS = frozenset({"auto", "server", "command"})
+_LOCKFILE_SOURCES: tuple[tuple[str, str], ...] = (
+    ("uv.lock", "package"),
+    ("pylock.toml", "packages"),
+)
 
 type EntryKind = Literal["server", "command"]
+
+
+def detect_freethreaded_sdist_packages(project_dir: Path, target: BuildTarget) -> tuple[str, ...]:
+    """Detect locked dependencies without free-threaded wheels compatible with ``target``.
+
+    Inspects ``uv.lock`` (``[[package]]``) and ``pylock.toml`` (PEP 751 ``[[packages]]``) under
+    ``project_dir`` when targeting a free-threaded Python build (e.g. ``3.14t`` or ``3.15t``).
+    Workspace and editable entries that carry neither ``sdist`` nor ``wheels`` are skipped.
+
+    Args:
+        project_dir: Project root directory containing optional lockfiles.
+        target: Resolved build target triple and Python runtime version.
+
+    Returns:
+        Sorted, deduplicated ``name==version`` (or ``name``) entries lacking a compatible
+        pure-Python or free-threaded native wheel, or an empty tuple for GIL targets.
+    """
+    if not target.is_freethreaded:
+        return ()
+    expected_abi = _freethreaded_abi_tag(target.python_version)
+    flagged: set[str] = set()
+    for filename, table_key in _LOCKFILE_SOURCES:
+        lock_path = project_dir / filename
+        if not lock_path.is_file():
+            continue
+        try:
+            with lock_path.open("rb") as stream:
+                payload = tomllib.load(stream)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            warnings.warn(
+                f"Skipping unreadable lockfile {lock_path}: {exc}",
+                UserWarning,
+                stacklevel=2,
+            )
+            continue
+        entries = payload.get(table_key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            sdist = entry.get("sdist")
+            wheels = entry.get("wheels")
+            has_sdist = bool(sdist)
+            wheel_list = wheels if isinstance(wheels, list) and wheels else None
+            if not has_sdist and wheel_list is None:
+                continue
+            if wheel_list is not None and any(
+                _wheel_entry_compatible(wheel, expected_abi, target) for wheel in wheel_list
+            ):
+                continue
+            version = entry.get("version")
+            label = f"{name}=={version}" if isinstance(version, str) and version else name
+            flagged.add(label)
+    return tuple(sorted(flagged))
 
 
 class StandaloneBuilder:
@@ -137,7 +203,13 @@ class StandaloneBuilder:
         self.profile = profile
         self.include_agent_skills = include_agent_skills
 
-    def build(self, output_dir: Path) -> Path:
+    def build(
+        self,
+        output_dir: Path,
+        *,
+        emit_warnings: bool = True,
+        freethreaded_sdist_packages: tuple[str, ...] | None = None,
+    ) -> Path:
         """Stage application sources, compile hash-checked bytecode, and write manifest.json and __main__.py.
 
         Bytecode goes to `__pycache__/<name>.<tag>.pyc` for the building interpreter's cache tag, where
@@ -147,7 +219,11 @@ class StandaloneBuilder:
         Lockfiles (`*.lock`, `pylock.toml`, `pyproject.toml`) are staged as-is for whichever
         package manager the project uses.
         """
-        return self._build(output_dir)
+        return self._build(
+            output_dir,
+            emit_warnings=emit_warnings,
+            freethreaded_sdist_packages=freethreaded_sdist_packages,
+        )
 
     def build_sidecar(
         self,
@@ -160,6 +236,8 @@ class StandaloneBuilder:
         server_sha256: str,
         excluded_paths: tuple[Path, ...] = (),
         entry_kind: EntryKind | Literal["auto"] = "auto",
+        emit_warnings: bool = True,
+        freethreaded_sdist_packages: tuple[str, ...] | None = None,
     ) -> Path:
         """Stage a verified native Python, offline wheels and matching server for a Tauri sidecar.
 
@@ -190,6 +268,11 @@ class StandaloneBuilder:
         ):
             raise ValueError("Sidecar staging output must be a dedicated directory away from build inputs")
         output.parent.mkdir(parents=True, exist_ok=True)
+        sdist_warnings = self._resolve_freethreaded_sdist_warnings(
+            emit_warnings=emit_warnings,
+            freethreaded_sdist_packages=freethreaded_sdist_packages,
+            stacklevel=3,
+        )
         with TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as workspace:
             scratch = Path(workspace)
             stage = scratch / "staged"
@@ -209,7 +292,11 @@ class StandaloneBuilder:
             kind: EntryKind = _probe_entry_kind(stage, module_name, attribute) if entry_kind == "auto" else entry_kind
             compiled_count = _compile_bytecode(stage, stdlib)
             manifest = self._manifest(
-                compiled_count, server_binary_rel=_RUNTIME_SERVER, agent_skills_staged=skills_staged, offline=True
+                compiled_count,
+                server_binary_rel=_RUNTIME_SERVER,
+                agent_skills_staged=skills_staged,
+                offline=True,
+                freethreaded_sdist_warnings=sdist_warnings,
             )
             manifest["entry_kind"] = kind
             manifest["runtime"] = {
@@ -227,8 +314,41 @@ class StandaloneBuilder:
             _publish_directory(stage, output, scratch / "previous")
         return output
 
-    def _build(self, output_dir: Path) -> Path:
+    def _resolve_freethreaded_sdist_warnings(
+        self,
+        *,
+        emit_warnings: bool,
+        freethreaded_sdist_packages: tuple[str, ...] | None,
+        stacklevel: int,
+    ) -> tuple[str, ...]:
+        if not self.target.is_freethreaded:
+            return ()
+        packages = (
+            detect_freethreaded_sdist_packages(self.project_dir, self.target)
+            if freethreaded_sdist_packages is None
+            else freethreaded_sdist_packages
+        )
+        if packages and emit_warnings:
+            warnings.warn(
+                _format_freethreaded_sdist_warning(packages, self.target),
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+        return packages
+
+    def _build(
+        self,
+        output_dir: Path,
+        *,
+        emit_warnings: bool = True,
+        freethreaded_sdist_packages: tuple[str, ...] | None = None,
+    ) -> Path:
         self._project_root()
+        sdist_warnings = self._resolve_freethreaded_sdist_warnings(
+            emit_warnings=emit_warnings,
+            freethreaded_sdist_packages=freethreaded_sdist_packages,
+            stacklevel=4,
+        )
         dist_root = output_dir.resolve()
         if dist_root.exists():
             shutil.rmtree(dist_root)
@@ -262,7 +382,10 @@ class StandaloneBuilder:
             staged_binary_rel = f"bin/{binary_src.name}"
 
         manifest = self._manifest(
-            compiled_count, server_binary_rel=staged_binary_rel, agent_skills_staged=agent_skills_staged
+            compiled_count,
+            server_binary_rel=staged_binary_rel,
+            agent_skills_staged=agent_skills_staged,
+            freethreaded_sdist_warnings=sdist_warnings,
         )
         self._write_outputs(dist_root, manifest, server_binary_rel=staged_binary_rel)
         return dist_root
@@ -329,6 +452,7 @@ class StandaloneBuilder:
         server_binary_rel: str | None,
         agent_skills_staged: bool = False,
         offline: bool = False,
+        freethreaded_sdist_warnings: tuple[str, ...] = (),
     ) -> dict[str, object]:
         platform = {
             "os": self.target.os_name,
@@ -349,6 +473,8 @@ class StandaloneBuilder:
             manifest["server_binary"] = server_binary_rel
         if agent_skills_staged:
             manifest["agent_skills_staged"] = True
+        if freethreaded_sdist_warnings:
+            manifest["freethreaded_sdist_warnings"] = list(freethreaded_sdist_warnings)
         return manifest
 
     def _write_outputs(
@@ -495,6 +621,100 @@ class StandaloneBuilder:
             'if __name__ == "__main__":\n'
             "    sys.exit(main())\n"
         )
+
+
+def _freethreaded_abi_tag(python_version: str) -> str:
+    major, _, minor = python_version.rstrip("t").partition(".")
+    return f"cp{major}{minor}t"
+
+
+def _format_freethreaded_sdist_warning(packages: tuple[str, ...], target: BuildTarget) -> str:
+    pkg_list = ", ".join(packages)
+    return (
+        f"Free-threaded Python {target.python_version} ({target.rust_triple}) has no compatible pre-built wheels "
+        f"for: {pkg_list}. Installing on free-threaded Python {target.python_version} may require a C compiler to "
+        "build from source, and extensions without Py_MOD_GIL_NOT_USED will re-enable the GIL."
+    )
+
+
+def _wheel_filename(wheel: object) -> str | None:
+    if isinstance(wheel, str):
+        name = PurePosixPath(unquote(urlsplit(wheel).path)).name
+        return name if name.endswith(".whl") else None
+    if not isinstance(wheel, dict):
+        return None
+    for key in ("filename", "name"):
+        value = wheel.get(key)
+        if isinstance(value, str) and value.endswith(".whl"):
+            return PurePosixPath(value).name
+    for key in ("url", "path"):
+        value = wheel.get(key)
+        if isinstance(value, str):
+            name = PurePosixPath(unquote(urlsplit(value).path)).name
+            if name.endswith(".whl"):
+                return name
+    return None
+
+
+def _parse_wheel_tags(filename: str) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None:
+    if not filename.endswith(".whl"):
+        return None
+    parts = filename[:-4].split("-")
+    if len(parts) not in (5, 6) or any(not part for part in parts):
+        return None
+    py_tags = tuple(parts[-3].lower().split("."))
+    abi_tags = tuple(parts[-2].lower().split("."))
+    plat_tags = tuple(parts[-1].lower().split("."))
+    return py_tags, abi_tags, plat_tags
+
+
+def _platform_tag_matches(plat: str, target: BuildTarget) -> bool:
+    if target.os_name == "linux":
+        if target.libc == "musl":
+            return plat.startswith("musllinux") and plat.endswith(f"_{target.arch}")
+        return (plat.startswith("manylinux") and plat.endswith(f"_{target.arch}")) or plat == f"linux_{target.arch}"
+    if target.os_name == "darwin":
+        if not plat.startswith("macosx_"):
+            return False
+        if target.arch == "aarch64":
+            return plat.endswith(("_arm64", "_universal2"))
+        return plat.endswith((f"_{target.arch}", "_universal2"))
+    if target.os_name == "windows":
+        win_arch = "amd64" if target.arch == "x86_64" else "arm64" if target.arch == "aarch64" else target.arch
+        return plat == f"win_{win_arch}"
+    return False
+
+
+def _target_python_tuple(python_version: str) -> tuple[int, int]:
+    major, _, minor = python_version.rstrip("t").partition(".")
+    return int(major), int(minor)
+
+
+def _abi3t_py_tags_compatible(py_tags: tuple[str, ...], target: BuildTarget) -> bool:
+    target_version = _target_python_tuple(target.python_version)
+    for tag in py_tags:
+        match = _CPYTHON_TAG.fullmatch(tag)
+        if match is None:
+            continue
+        if (int(match.group(1)), int(match.group(2))) <= target_version:
+            return True
+    return False
+
+
+def _wheel_entry_compatible(wheel: object, expected_abi: str, target: BuildTarget) -> bool:
+    filename = _wheel_filename(wheel)
+    if filename is None:
+        return False
+    parsed = _parse_wheel_tags(filename)
+    if parsed is None:
+        return False
+    py_tags, abi_tags, plat_tags = parsed
+    if "none" in abi_tags:
+        return "any" in plat_tags or any(_platform_tag_matches(plat, target) for plat in plat_tags)
+    abi_compatible = expected_abi in abi_tags or ("abi3t" in abi_tags and _abi3t_py_tags_compatible(py_tags, target))
+    if not abi_compatible:
+        return False
+    return any(_platform_tag_matches(plat, target) for plat in plat_tags)
 
 
 def _expected_hash(value: str, label: str) -> str:

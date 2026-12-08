@@ -9,6 +9,8 @@ from uuid import UUID
 
 import pytest
 
+import vertebra
+import vertebra.framework as framework_pkg
 from vertebra._vertebra import Request, Response
 from vertebra.framework._exceptions import (
     BadGatewayException,
@@ -22,6 +24,7 @@ from vertebra.framework._exceptions import (
     InternalServerException,
     LengthRequiredException,
     MethodNotAllowedException,
+    NoRouteMatchFoundException,
     NotAcceptableException,
     NotAuthorizedException,
     NotFoundException,
@@ -29,6 +32,7 @@ from vertebra.framework._exceptions import (
     PayloadTooLargeException,
     PermissionDeniedException,
     PreconditionFailedException,
+    RouteNameCollisionError,
     ServerException,
     ServiceUnavailableException,
     TooManyRequestsException,
@@ -44,7 +48,7 @@ from vertebra.framework._exceptions import (
 )
 from vertebra.framework.security import PermissionDeniedError, SecurityContext
 from vertebra.server._responses import _AsyncErrorStub
-from vertebra.typing import VertebraError
+from vertebra.typing import ImproperConfigurationError, VertebraError
 from vertebra.utils.serializers import decode_json, encode_json_bytes_with_encoders
 
 
@@ -381,3 +385,25 @@ def test_log_traceback_opt_in_marker() -> None:
     marked_false = log_traceback_opt_in(handler, log_traceback=False)
     assert marked_false is handler
     assert getattr(handler, "__vertebra_log_traceback__", None) is False
+
+
+def test_route_name_collision_and_no_route_match_exceptions() -> None:
+    """RouteNameCollisionError and NoRouteMatchFoundException expose expected hierarchy, exports, and 500 behavior."""
+    collision = RouteNameCollisionError("duplicate name")
+    assert isinstance(collision, ImproperConfigurationError)
+    assert isinstance(collision, VertebraError)
+    assert not isinstance(collision, HTTPException)
+
+    no_match = NoRouteMatchFoundException("missing route")
+    assert isinstance(no_match, VertebraError)
+    assert not isinstance(no_match, HTTPException)
+
+    request = Request.from_parts("GET", "/redirect", request_id=19)
+    response = create_exception_response(request, no_match)
+    assert response.status == 500
+    assert decode_json(response.body) == {"status_code": 500, "detail": "Internal Server Error"}
+
+    assert vertebra.RouteNameCollisionError is RouteNameCollisionError
+    assert vertebra.NoRouteMatchFoundException is NoRouteMatchFoundException
+    assert framework_pkg.RouteNameCollisionError is RouteNameCollisionError
+    assert framework_pkg.NoRouteMatchFoundException is NoRouteMatchFoundException
