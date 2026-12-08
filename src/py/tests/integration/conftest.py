@@ -21,6 +21,7 @@ from vertebra.db.adapters.mysql import MySQLConfig, SyncMySQLDriver
 from vertebra.db.adapters.oracle import OracleConfig
 from vertebra.db.adapters.postgres import PoolerMode, PostgreSQLConfig, SyncPostgreSQLDriver
 from vertebra.db.adapters.redis import RedisConfig, SyncRedisDriver
+from vertebra.db.adapters.sybase import SybaseConfig
 from vertebra.db.adapters.valkey import SyncValkeyDriver, ValkeyConfig
 from vertebra.extensions.sqlspec import OracleAsyncConfig, PostgresAsyncConfig
 from vertebra.typing import ImproperConfigurationError
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from pytest_databases.docker.oracle import OracleService
     from pytest_databases.docker.postgres import PostgresService
     from pytest_databases.docker.redis import RedisService
+    from pytest_databases.docker.sybase import SybaseService
     from pytest_databases.docker.valkey import ValkeyService
     from pytest_databases.types import ServiceContainer
 
@@ -481,6 +483,18 @@ def vtb_db2_config(request: pytest.FixtureRequest) -> Db2Config:
         database=db2_service.db_name,
         user=db2_service.username,
         password=db2_service.password,
+    )
+
+
+@pytest.fixture
+def vtb_sybase_config(sybase_service: SybaseService) -> SybaseConfig:
+    """Return a SybaseConfig wired to the pytest-databases SybaseService container."""
+    return SybaseConfig(
+        host=sybase_service.host,
+        port=sybase_service.port,
+        user=sybase_service.user,
+        password=sybase_service.password,
+        database=sybase_service.database,
     )
 
 

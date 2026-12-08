@@ -28,6 +28,7 @@ from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.redis.config import RedisConfig
 from vertebra.db.adapters.spanner.config import SpannerConfig
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
+from vertebra.db.adapters.sybase.config import SybaseConfig
 from vertebra.db.adapters.valkey.config import ValkeyConfig
 from vertebra.db.dialer.alloydb import (
     AlloyDBConfig,
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.redis.driver import AsyncRedisDriver, SyncRedisDriver
     from vertebra.db.adapters.spanner.driver import AsyncSpannerDriver, SyncSpannerDriver
     from vertebra.db.adapters.sqlite.driver import AsyncSQLiteDriver, SyncSQLiteDriver
+    from vertebra.db.adapters.sybase.driver import AsyncSybaseDriver, SyncSybaseDriver
     from vertebra.db.adapters.valkey.driver import AsyncValkeyDriver, SyncValkeyDriver
 
 __all__ = (
@@ -76,6 +78,7 @@ type AnyDatabaseConfig = (
     | SQLiteConfig
     | OracleConfig
     | MSSQLConfig
+    | SybaseConfig
     | DuckDBConfig
     | BigQueryConfig
     | DatabricksConfig
@@ -95,6 +98,7 @@ type AnyDatabaseDriver = (
     | AsyncSQLiteDriver
     | AsyncOracleDriver
     | AsyncMSSQLDriver
+    | AsyncSybaseDriver
     | AsyncDuckDBDriver
     | AsyncBigQueryDriver
     | AsyncDatabricksDriver
@@ -114,6 +118,7 @@ type AnySyncDatabaseDriver = (
     | SyncSQLiteDriver
     | SyncOracleDriver
     | SyncMSSQLDriver
+    | SyncSybaseDriver
     | SyncDuckDBDriver
     | SyncBigQueryDriver
     | SyncDatabricksDriver
@@ -133,6 +138,7 @@ REGISTERED_CONFIG_TYPES: tuple[type[AnyDatabaseConfig], ...] = (
     SQLiteConfig,
     OracleConfig,
     MSSQLConfig,
+    SybaseConfig,
     DuckDBConfig,
     BigQueryConfig,
     DatabricksConfig,

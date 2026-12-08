@@ -5619,6 +5619,9 @@ sqlite = [
 storage = [
     { name = "vertebra-storage" },
 ]
+sybase = [
+    { name = "vertebra-sybase" },
+]
 uuid-utils = [
     { name = "uuid-utils" },
 ]
@@ -5824,6 +5827,7 @@ requires-dist = [
     { name = "vertebra-spanner", marker = "extra == 'spanner'", editable = "src/rs/vertebra-spanner" },
     { name = "vertebra-sqlite", marker = "extra == 'sqlite'", editable = "src/rs/vertebra-sqlite" },
     { name = "vertebra-storage", marker = "extra == 'storage'", editable = "src/rs/vertebra-storage" },
+    { name = "vertebra-sybase", marker = "extra == 'sybase'", editable = "src/rs/vertebra-sybase" },
     { name = "vertebra-valkey", marker = "extra == 'valkey'", editable = "src/rs/vertebra-valkey" },
     { name = "wasmtime", marker = "extra == 'wasmtime'", specifier = ">=25.0" },
     { name = "webauthn", marker = "extra == 'passkeys'", specifier = ">=3.0.1" },
@@ -5831,7 +5835,7 @@ requires-dist = [
     { name = "zstandard", marker = "extra == 'zstandard'", specifier = ">=0.23" },
     { name = "zuvloop", marker = "python_full_version >= '3.14' and extra == 'zuvloop'", specifier = ">=0.0.17" },
 ]
-provides-extras = ["arrow", "aws", "a2a", "embeddings", "iap", "passkeys", "cryptography", "datafusion", "numpy", "opentelemetry", "uuid-utils", "wasmtime", "zstandard", "bigquery", "bundler", "databricks", "db2", "duckdb", "mongodb", "mssql", "mysql", "oracle", "postgres", "redis", "spanner", "sqlite", "storage", "valkey", "uvloop", "winloop", "rloop", "zuvloop"]
+provides-extras = ["arrow", "aws", "a2a", "embeddings", "iap", "passkeys", "cryptography", "datafusion", "numpy", "opentelemetry", "uuid-utils", "wasmtime", "zstandard", "bigquery", "bundler", "databricks", "db2", "duckdb", "mongodb", "mssql", "mysql", "oracle", "postgres", "redis", "spanner", "sqlite", "storage", "sybase", "valkey", "uvloop", "winloop", "rloop", "zuvloop"]
 
 [package.metadata.requires-dev]
 bench = [
@@ -6102,6 +6106,17 @@ requires-dist = [{ name = "vertebra-core", specifier = "==0.10.0" }]
 name = "vertebra-storage"
 version = "0.10.0"
 source = { editable = "src/rs/vertebra-storage" }
+dependencies = [
+    { name = "vertebra-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.10.0" }]
+
+[[package]]
+name = "vertebra-sybase"
+version = "0.10.0"
+source = { editable = "src/rs/vertebra-sybase" }
 dependencies = [
     { name = "vertebra-core" },
 ]

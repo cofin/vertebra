@@ -25,6 +25,7 @@ _CANDIDATE_DB_PLUGINS = (
     "pytest_databases.docker.mssql",
     "pytest_databases.docker.db2",
     "pytest_databases.docker.mongodb",
+    "pytest_databases.docker.sybase",
     "pytest_databases.docker.redis",
     "pytest_databases.docker.valkey",
     "pytest_databases.docker.rustfs",

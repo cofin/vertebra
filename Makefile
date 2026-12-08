@@ -47,7 +47,7 @@ OK := $(shell printf "$(GREEN)✓$(NC)")
 WARN := $(shell printf "$(YELLOW)⚠$(NC)")
 ERROR := $(shell printf "$(RED)✖$(NC)")
 RUST_ENV := $(HOME)/.cargo/env
-EXTENSIONS := bundler storage mysql bigquery databricks db2 mssql spanner duckdb oracle postgres sqlite redis valkey mongodb
+EXTENSIONS := bundler storage mysql bigquery databricks db2 mssql spanner duckdb oracle postgres sqlite redis valkey mongodb sybase
 STUBTEST_MODULES := vertebra._vertebra $(addprefix vertebra._,$(EXTENSIONS))
 WORKSPACE_EXCLUDES := $(addprefix --exclude vertebra-,py $(EXTENSIONS))
 DEV_EXT_FLAGS_mysql := --features test-server
@@ -253,9 +253,9 @@ else
 endif
 
 .PHONY: db-conformance
-db-conformance:                                     ## Run live zero-skip conformance lane (ENGINE=duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey|mongodb|db2 [VERSION=<v>])
+db-conformance:                                     ## Run live zero-skip conformance lane (ENGINE=duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey|mongodb|db2|sybase [VERSION=<v>])
 ifeq ($(strip $(ENGINE)),)
-	@echo "ENGINE is required: duckdb, mysql, mariadb, mssql, oracle, redis, sqlite, valkey, mongodb, db2" >&2; exit 2
+	@echo "ENGINE is required: duckdb, mysql, mariadb, mssql, oracle, redis, sqlite, valkey, mongodb, db2, sybase" >&2; exit 2
 else
 	@export VERTEBRA_CONFORMANCE_DOCKER=1 \
 		VERTEBRA_CONFORMANCE_ENGINES=$(strip $(ENGINE))$(if $(strip $(VERSION)), \
@@ -350,6 +350,14 @@ db2-test:                                           ## Run vertebra-db2 Rust tes
 	@uv run --no-sync python -m mypy.stubtest vertebra._db2
 	@uv run --no-sync pytest src/py/tests/unit/db/adapters/db2/ -q
 	@echo "${OK} Db2 tests passed"
+
+.PHONY: sybase-test
+sybase-test:                                        ## Run vertebra-sybase Rust tests, stubtest, and Python unit and conformance tests
+	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
+	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sybase --locked
+	@uv run --no-sync python -m mypy.stubtest vertebra._sybase
+	@uv run --no-sync pytest src/py/tests/unit/db/adapters/sybase/ src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_sybase_native.py src/py/tests/integration/db/test_driver_conformance.py -k sybase
+	@echo "${OK} Sybase tests passed"
 
 .PHONY: core-wheel-check
 core-wheel-check:                                   ## Build relocatable vertebra-server + vertebra-core wheel and smoke test vtb run

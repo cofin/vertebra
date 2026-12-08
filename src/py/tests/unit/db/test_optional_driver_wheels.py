@@ -57,6 +57,7 @@ SIBLING_WHEEL_MANIFESTS: tuple[tuple[str, str, str], ...] = (
     ("vertebra-db2", "src/rs/vertebra-db2/pyproject.toml", "_db2.pyi"),
     ("vertebra-spanner", "src/rs/vertebra-spanner/pyproject.toml", "_spanner.pyi"),
     ("vertebra-storage", "src/rs/vertebra-storage/pyproject.toml", "_storage.pyi"),
+    ("vertebra-sybase", "src/rs/vertebra-sybase/pyproject.toml", "_sybase.pyi"),
     ("vertebra-bundler", "src/rs/vertebra-bundler/pyproject.toml", "_bundler.pyi"),
     ("vertebra-redis", "src/rs/vertebra-redis/pyproject.toml", "_redis.pyi"),
     ("vertebra-valkey", "src/rs/vertebra-valkey/pyproject.toml", "_valkey.pyi"),
@@ -122,6 +123,7 @@ def test_vertebra_duckdb_wheel_pyproject_includes_only_duckdb_stub() -> None:
         "vertebra-spanner",
         "vertebra-sqlite",
         "vertebra-storage",
+        "vertebra-sybase",
     ],
 )
 def test_sibling_extension_wheels_exclude_duckdb_stub(sibling_crate: str) -> None:
@@ -144,6 +146,7 @@ def test_sibling_extension_wheels_exclude_duckdb_stub(sibling_crate: str) -> Non
         "vertebra-postgres",
         "vertebra-spanner",
         "vertebra-storage",
+        "vertebra-sybase",
     ],
 )
 def test_sibling_extension_wheels_exclude_sqlite_stub(sibling_crate: str) -> None:
@@ -205,6 +208,7 @@ def test_optional_wheel_pyproject_isolation_and_exclusions(
         "_postgres.pyi",
         "_redis.pyi",
         "_sqlite.pyi",
+        "_sybase.pyi",
         "_valkey.pyi",
         "_bigquery.pyi",
         "_spanner.pyi",
@@ -424,7 +428,7 @@ def test_companion_wheel_verifier_rejects_forbidden_native_libs(
         verify_companion_wheel_contents(bad_wheel, package=package)
 
 
-@pytest.mark.parametrize("package", ["sqlite", "duckdb", "mysql", "mssql", "redis", "valkey", "mongodb"])
+@pytest.mark.parametrize("package", ["sqlite", "duckdb", "mysql", "mssql", "redis", "valkey", "mongodb", "sybase"])
 def test_standalone_wheel_verifier_checks_isolation_and_cli(
     tmp_path: Path,
     package: StandalonePackage,
@@ -475,6 +479,7 @@ def test_standalone_wheel_verifier_checks_isolation_and_cli(
         "redis",
         "valkey",
         "mongodb",
+        "sybase",
     ],
 )
 def test_companion_isolation_runtime_and_makefile_targets(package: str) -> None:

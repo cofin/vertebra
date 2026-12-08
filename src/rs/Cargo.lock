@@ -7928,6 +7928,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "vertebra-sybase"
+version = "0.10.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-ipc",
+ "arrow-schema",
+ "bytes",
+ "chrono",
+ "getrandom 0.3.4",
+ "pyo3",
+ "pyo3-build-config",
+ "rcgen",
+ "rsa",
+ "rustls",
+ "rustls-pemfile",
+ "sha1 0.10.7",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "url",
+ "vertebra-core",
+ "vertebra-db",
+ "webpki-root-certs",
+]
+
+[[package]]
 name = "vertebra-valkey"
 version = "0.10.0"
 dependencies = [

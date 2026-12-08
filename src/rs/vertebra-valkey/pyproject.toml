@@ -59,5 +59,6 @@ exclude = [
     "**/py/vertebra/_spanner.pyi",
     "**/py/vertebra/_sqlite.pyi",
     "**/py/vertebra/_storage.pyi",
+    "**/py/vertebra/_sybase.pyi",
     "**/py/vertebra/_vertebra.pyi",
 ]

@@ -21,6 +21,7 @@ members = [
     "vertebra-resp",
     "vertebra-redis",
     "vertebra-valkey",
+    "vertebra-sybase",
 ]
 
 [workspace.package]
