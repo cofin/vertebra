@@ -57,9 +57,7 @@ from vertebra.framework.queues import (
     QueueConfig,
     QueueService,
     SpannerQueueBackend,
-    SpannerQueueExecutor,
     TaskEnvelope,
-    task,
 )
 from vertebra.framework.queues.backends import SpannerQueueBackend as ExportedSpannerQueueBackend
 from vertebra.storage import SyncObjectStore
@@ -72,374 +70,12 @@ from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.uuids import uuid4
 
 
-class _FakeSpannerQueueExecutor:
-    """In-memory Spanner queue executor simulating hash-sharded FOR UPDATE claims."""
-
-    __slots__ = ("_dlq", "_jobs", "_leases", "_lock")
-
-    def __init__(self) -> None:
-        self._jobs: dict[tuple[int, str], dict[str, Any]] = {}
-        self._dlq: dict[str, dict[str, Any]] = {}
-        self._leases: dict[str, dict[str, Any]] = {}
-        self._lock = asyncio.Lock()
-
-    async def execute(self, query: str, *params: Any) -> int:
-        """Execute mock Spanner SQL statement."""
-        async with self._lock:
-            q = query.strip().upper()
-            if "INSERT INTO VERTEBRA_QUEUE_JOBS" in q:
-                (
-                    shard_id,
-                    task_id,
-                    task_name,
-                    lane,
-                    payload,
-                    attempt,
-                    max_retries,
-                    status,
-                    enq,
-                    sched,
-                    locked,
-                    cname,
-                    handle,
-                    ikey,
-                    tp,
-                ) = params
-                if ikey and any(j.get("idempotency_key") == ikey for j in self._jobs.values()):
-                    return 0
-                self._jobs[(int(shard_id), str(task_id))] = {
-                    "shard_id": int(shard_id),
-                    "task_id": str(task_id),
-                    "task_name": task_name,
-                    "lane": lane,
-                    "payload": payload,
-                    "attempt": attempt,
-                    "max_retries": max_retries,
-                    "status": status,
-                    "enqueued_at": enq,
-                    "scheduled_at": sched,
-                    "locked_until": locked,
-                    "consumer_name": cname,
-                    "receipt_handle": handle,
-                    "idempotency_key": ikey,
-                    "traceparent": tp,
-                }
-                return 1
-
-            if "DELETE FROM VERTEBRA_QUEUE_JOBS" in q:
-                shard_id, task_id = int(params[0]), str(params[1])
-                expected_attempt = int(params[2]) if len(params) >= 3 else None
-                expected_consumer = str(params[3]) if len(params) >= 4 else None
-                job = self._jobs.get((shard_id, task_id))
-                if (
-                    job is not None
-                    and ("STATUS = 'RUNNING'" not in q or job.get("status") == "running")
-                    and (expected_attempt is None or int(job.get("attempt", 0)) == expected_attempt)
-                    and (expected_consumer is None or str(job.get("consumer_name") or "") == expected_consumer)
-                ):
-                    del self._jobs[(shard_id, task_id)]
-                    return 1
-                return 0
-
-            if "SET STATUS = 'ACKED'" in q:
-                shard_id, task_id = int(params[0]), str(params[1])
-                expected_attempt = int(params[2]) if len(params) >= 3 else None
-                expected_consumer = str(params[3]) if len(params) >= 4 else None
-                job = self._jobs.get((shard_id, task_id))
-                if (
-                    job is not None
-                    and ("STATUS = 'RUNNING'" not in q or job.get("status") == "running")
-                    and (expected_attempt is None or int(job.get("attempt", 0)) == expected_attempt)
-                    and (expected_consumer is None or str(job.get("consumer_name") or "") == expected_consumer)
-                ):
-                    job["status"] = "acked"
-                    job["locked_until"] = None
-                    return 1
-                return 0
-
-            if "INSERT INTO VERTEBRA_QUEUE_DLQ" in q:
-                dlq_id, shard_id, task_id, task_name, lane, payload, error_type, error_msg, failed_at = params
-                self._dlq[str(dlq_id)] = {
-                    "dlq_id": str(dlq_id),
-                    "shard_id": int(shard_id),
-                    "task_id": str(task_id),
-                    "task_name": task_name,
-                    "lane": lane,
-                    "payload": payload,
-                    "error_type": error_type,
-                    "error_message": error_msg,
-                    "failed_at": failed_at,
-                }
-                return 1
-
-            if "DELETE FROM VERTEBRA_QUEUE_DLQ" in q:
-                dlq_id = str(params[0])
-                if dlq_id in self._dlq:
-                    del self._dlq[dlq_id]
-                    return 1
-                return 0
-
-            if "SET SCHEDULED_AT = NULL" in q:
-                current_time = float(params[0])
-                promoted = 0
-                for job in self._jobs.values():
-                    if (
-                        job.get("status") == "pending"
-                        and job.get("scheduled_at") is not None
-                        and job["scheduled_at"] <= current_time
-                    ):
-                        job["scheduled_at"] = None
-                        promoted += 1
-                return promoted
-
-            if "INSERT INTO VERTEBRA_QUEUE_LEASES" in q:
-                lease_key, owner_id, expires_at, last_slot = params
-                self._leases[str(lease_key)] = {
-                    "lease_key": str(lease_key),
-                    "owner_id": str(owner_id),
-                    "expires_at": float(expires_at),
-                    "last_slot": last_slot,
-                }
-                return 1
-
-            if "UPDATE VERTEBRA_QUEUE_LEASES" in q:
-                owner_id, expires_at, last_slot, lease_key, check_now = params
-                existing = self._leases.get(str(lease_key))
-                if existing is not None and (
-                    float(existing["expires_at"]) <= float(check_now) or str(existing["owner_id"]) == str(owner_id)
-                ):
-                    existing.update(
-                        {
-                            "owner_id": str(owner_id),
-                            "expires_at": float(expires_at),
-                            "last_slot": last_slot,
-                        }
-                    )
-                    return 1
-                return 0
-
-            if "UPDATE VERTEBRA_QUEUE_JOBS" in q:
-                status, attempt, sched, locked, handle, shard_id, task_id = params[:7]
-                key = (int(shard_id), str(task_id))
-                job = self._jobs.get(key)
-                if job is None:
-                    return 0
-                if "STATUS = 'RUNNING'" in q and job.get("status") != "running":
-                    return 0
-                if len(params) >= 8 and int(job.get("attempt", 0)) != int(params[7]):
-                    return 0
-                if len(params) >= 9 and str(job.get("consumer_name") or "") != str(params[8]):
-                    return 0
-                updates: dict[str, Any] = {
-                    "status": status,
-                    "attempt": attempt,
-                    "scheduled_at": sched,
-                    "locked_until": locked,
-                    "receipt_handle": handle,
-                }
-                if "CONSUMER_NAME = NULL" in q:
-                    updates["consumer_name"] = None
-                job.update(updates)
-                return 1
-
-            return 0
-
-    async def fetch_all(self, query: str, *params: Any) -> list[dict[str, Any]]:
-        """Fetch matching rows from mock Spanner tables."""
-        async with self._lock:
-            q = query.strip().upper()
-            if "FOR UPDATE" in q and "VERTEBRA_QUEUE_JOBS" in q:
-                lanes, now_ts, limit = params
-                target_lanes = set(lanes)
-                matched: list[dict[str, Any]] = []
-                sorted_jobs = sorted(
-                    self._jobs.values(),
-                    key=lambda j: (
-                        j.get("scheduled_at") or j.get("enqueued_at") or 0.0,
-                        j.get("enqueued_at") or 0.0,
-                    ),
-                )
-                for job in sorted_jobs:
-                    if len(matched) >= limit:
-                        break
-                    if job.get("lane") not in target_lanes:
-                        continue
-                    status = job.get("status")
-                    sched = job.get("scheduled_at")
-                    locked = job.get("locked_until")
-                    is_ready_pending = status == "pending" and (sched is None or sched <= now_ts)
-                    is_expired_running = status == "running" and locked is not None and locked <= now_ts
-                    if is_ready_pending or is_expired_running:
-                        matched.append(dict(job))
-                return matched
-
-            if "SELECT * FROM VERTEBRA_QUEUE_DLQ" in q:
-                limit = int(params[0]) if params else 100
-                return [dict(e) for e in list(self._dlq.values())[:limit]]
-
-            return []
-
-    async def fetch_one(self, query: str, *params: Any) -> dict[str, Any] | None:
-        """Fetch a single row from mock Spanner tables."""
-        async with self._lock:
-            q = query.strip().upper()
-            if "UPDATE VERTEBRA_QUEUE_JOBS" in q and ("THEN RETURN *" in q or "RETURNING *" in q):
-                next_attempt, locked_until, consumer_name, handle, shard_id, task_id = params
-                job = self._jobs.get((int(shard_id), str(task_id)))
-                if job is None:
-                    return None
-                job["status"] = "running"
-                job["attempt"] = int(next_attempt)
-                job["locked_until"] = float(locked_until)
-                job["consumer_name"] = str(consumer_name)
-                job["receipt_handle"] = str(handle)
-                return dict(job)
-
-            if "VERTEBRA_QUEUE_LEASES" in q and "ON CONFLICT" in q:
-                lease_key, owner_id, expires_at, last_slot, check_now = params
-                existing = self._leases.get(str(lease_key))
-                if existing is None or existing["expires_at"] <= check_now or existing["owner_id"] == owner_id:
-                    new_slot = last_slot or (existing.get("last_slot") if existing else None)
-                    record = {
-                        "lease_key": str(lease_key),
-                        "owner_id": str(owner_id),
-                        "expires_at": float(expires_at),
-                        "last_slot": new_slot,
-                    }
-                    self._leases[str(lease_key)] = record
-                    return dict(record)
-                return None
-
-            if "FROM VERTEBRA_QUEUE_LEASES" in q and "FOR UPDATE" in q:
-                lease_key = str(params[0])
-                existing = self._leases.get(lease_key)
-                return dict(existing) if existing is not None else None
-
-            if "SELECT * FROM VERTEBRA_QUEUE_JOBS WHERE SHARD_ID" in q:
-                shard_id, task_id = int(params[0]), str(params[1])
-                existing_job = self._jobs.get((shard_id, task_id))
-                return dict(existing_job) if existing_job is not None else None
-
-            if "SELECT * FROM VERTEBRA_QUEUE_DLQ WHERE DLQ_ID" in q or "WHERE DLQ_ID =" in q:
-                dlq_id = str(params[0])
-                if dlq_id in self._dlq:
-                    return dict(self._dlq[dlq_id])
-                for item in self._dlq.values():
-                    if item.get("task_id") == dlq_id:
-                        return dict(item)
-                return None
-
-            if "WHERE RECEIPT_HANDLE =" in q:
-                receipt_handle = str(params[0])
-                for job in self._jobs.values():
-                    if job.get("receipt_handle") == receipt_handle:
-                        return dict(job)
-                return None
-
-            return None
-
-    async def close(self) -> None:
-        """Clear in-memory state."""
-        async with self._lock:
-            self._jobs.clear()
-            self._dlq.clear()
-            self._leases.clear()
-
-
 @pytest.mark.anyio
-async def test_spanner_queue_backend_lifecycle_dlq_and_leases() -> None:
-    """Verify SpannerQueueBackend hash sharding, DDL, enqueue/dequeue/ack/nack, DLQ, and CronLease on an injected executor."""
-    assert ExportedSpannerQueueBackend is SpannerQueueBackend
-    cfg = QueueConfig(backend_url="spanner://projects/p/instances/i/databases/d")
-    backend = SpannerQueueBackend(cfg, executor=_FakeSpannerQueueExecutor(), shard_count=16)
-
-    gsql_ddls = backend.ddl_statements("googlesql")
-    assert any(
-        "CREATE INDEX IF NOT EXISTS idx_vtb_spanner_queue_ready" in s and "NULL_FILTERED" not in s and "STORING" in s
-        for s in gsql_ddls
-    )
-    assert any("ROW DELETION POLICY" in s for s in gsql_ddls)
-    pg_ddls = backend.ddl_statements("spangres")
-    assert any("INCLUDE" in s for s in pg_ddls)
-    assert "FOR UPDATE" in backend.claim_sql()
-    assert "THEN RETURN *" in backend.update_claim_sql()
-
-    shard_a = SpannerQueueBackend.compute_shard_id("job-123", 16)
-    shard_b = SpannerQueueBackend.compute_shard_id("job-123", 16)
-    assert 0 <= shard_a < 16
-    assert shard_a == shard_b
-
-    env = TaskEnvelope(
-        task_id="task-1",
-        task_name="send_email",
-        lane="io",
-        args=("user@example.com",),
-        attempt=1,
-        max_retries=2,
-        enqueued_at=time.time(),
-        idempotency_key="idem-1",
-    )
-    await backend.enqueue(env)
-    await backend.enqueue(env)
-
-    claimed = await backend.dequeue(("io",), batch_size=5)
-    assert len(claimed) == 1
-    assert claimed[0].task_id == "task-1"
-    assert claimed[0].receipt_handle is not None
-
-    dlq_none = await backend.nack(claimed[0], error="temporary timeout", delay_seconds=0.0)
-    assert dlq_none is None
-
-    reclaimed = await backend.dequeue(("io",), batch_size=5)
-    assert len(reclaimed) == 1
-    assert reclaimed[0].attempt == 2
-
-    dlq_entry = await backend.nack(reclaimed[0], error=RuntimeError("permanent failure"))
-    assert dlq_entry is not None
-    assert dlq_entry.error_type == "RuntimeError"
-
-    dlq_items = await backend.list_dlq()
-    assert len(dlq_items) == 1
-    replayed = await backend.replay_dlq(dlq_entry.dlq_id)
-    assert replayed is not None
-
-    final_claim = await backend.dequeue(("io",), batch_size=1)
-    assert len(final_claim) == 1
-    await backend.ack(final_claim[0])
-    assert await backend.dequeue(("io",), batch_size=1) == []
-
-    lease = await backend.acquire_cron_lease("hourly_cleanup", "worker-1", 30.0)
-    assert lease is not None
-    assert lease.owner_id == "worker-1"
-    blocked = await backend.acquire_cron_lease("hourly_cleanup", "worker-2", 30.0)
-    assert blocked is None
-    renewed = await backend.renew_cron_lease(lease, ttl_s=60.0)
-    assert renewed is not None
-    assert renewed.expires_at > lease.expires_at
-
-    service_cfg = QueueConfig(backend_url="spanner+googlesql://projects/p/instances/i/databases/d")
-    service = QueueService(
-        service_cfg,
-        backend=SpannerQueueBackend(service_cfg, executor=_FakeSpannerQueueExecutor()),
-    )
-
-    @task(name="compute_square", lane="cpu")
-    def compute_square(x: int) -> int:
-        return x * x
-
-    service.register(compute_square)
-    await service.enqueue("compute_square", 7)
-    results = await service.drain_once(("cpu",))
-    assert results == [49]
-    await service.close()
-    await backend.close()
-
-
-@pytest.mark.anyio
-async def test_spanner_queue_backend_requires_spanner_extension_and_executor(
+async def test_spanner_queue_backend_requires_spanner_extension_and_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SpannerQueueBackend requires vertebra._spanner and an injected SpannerQueueExecutor."""
+    """SpannerQueueBackend requires vertebra._spanner and a valid Spanner DSN, driver, or store."""
+    assert ExportedSpannerQueueBackend is SpannerQueueBackend
     monkeypatch.setitem(sys.modules, "vertebra._spanner", None)
     reset_dependency_cache("vertebra._spanner")
     try:
@@ -453,29 +89,17 @@ async def test_spanner_queue_backend_requires_spanner_extension_and_executor(
             QueueService(QueueConfig(backend_url="spangres://projects/p/instances/i/databases/d"))
         assert svc_exc.value.package == "vertebra-core[spanner]"
 
-        fake = _FakeSpannerQueueExecutor()
-        assert isinstance(fake, SpannerQueueExecutor)
-        injected_cfg = QueueConfig(backend_url="spangres://projects/p/instances/i/databases/d")
-        injected = SpannerQueueBackend(injected_cfg, executor=fake)
-        assert injected.dialect == "spangres"
-        injected_svc = QueueService(injected_cfg, backend=injected)
-
-        @task(name="spangres_ping", lane="cpu")
-        def spangres_ping(x: int) -> int:
-            return x + 5
-
-        injected_svc.register(spangres_ping)
-        await injected_svc.enqueue("spangres_ping", 37)
-        assert await injected_svc.drain_once(("cpu",)) == [42]
-        await injected_svc.close()
-
         monkeypatch.setitem(sys.modules, "vertebra._spanner", types.ModuleType("vertebra._spanner"))
         reset_dependency_cache("vertebra._spanner")
-        with pytest.raises(ImproperConfigurationError, match="requires a configured spanner://"):
+        with pytest.raises(
+            ImproperConfigurationError,
+            match="requires a configured spanner:// or spangres:// DSN, driver, or store",
+        ) as cfg_exc:
             SpannerQueueBackend()
+        assert "executor" not in str(cfg_exc.value).lower()
 
         with pytest.raises(ImproperConfigurationError, match="requires a spanner:// backend_url"):
-            SpannerQueueBackend(QueueConfig(), executor=_FakeSpannerQueueExecutor())
+            SpannerQueueBackend(QueueConfig())
 
         auto_backend = SpannerQueueBackend(
             QueueConfig(backend_url="spanner://projects/p/instances/i/databases/d?endpoint=http://localhost:9010")
@@ -483,6 +107,19 @@ async def test_spanner_queue_backend_requires_spanner_extension_and_executor(
         assert isinstance(auto_backend.store, AsyncSpannerQueueStore)
         assert isinstance(auto_backend.sync_store, SyncSpannerQueueStore)
         assert not hasattr(auto_backend, "_receipt_index")
+
+        gsql_ddls = auto_backend.ddl_statements("googlesql")
+        assert any(
+            "CREATE INDEX IF NOT EXISTS idx_vtb_spanner_queue_ready" in s
+            and "NULL_FILTERED" not in s
+            and "STORING" in s
+            for s in gsql_ddls
+        )
+        assert any("ROW DELETION POLICY" in s for s in gsql_ddls)
+        pg_ddls = auto_backend.ddl_statements("spangres")
+        assert any("INCLUDE" in s for s in pg_ddls)
+        assert "FOR UPDATE" in auto_backend.claim_sql()
+        assert "THEN RETURN *" in auto_backend.update_claim_sql()
 
         settings_svc = QueueService(
             QueueBackendSettings(
@@ -2558,54 +2195,3 @@ async def test_spanner_queue_stores_release_returns_the_attempt_and_fences_on_wo
         assert sync_params["worker_id"] == "w-1"
         assert async_params["released_attempt"] == 0
         assert async_params["worker_id"] == "w-1"
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
-async def test_spanner_executor_release_and_nack_fence_on_running_attempt_and_consumer(
-    dialect: Literal["googlesql", "spangres"],
-) -> None:
-    """Verify SpannerQueueBackend executor release/nack fence on status/attempt/consumer_name and clear consumer_name."""
-
-    class _RecordingSpannerExecutor(_FakeSpannerQueueExecutor):
-        def __init__(self) -> None:
-            super().__init__()
-            self.executed: list[tuple[str, tuple[Any, ...]]] = []
-
-        async def execute(self, query: str, *params: Any) -> int:
-            self.executed.append((query, params))
-            return await super().execute(query, *params)
-
-    executor = _RecordingSpannerExecutor()
-    url = (
-        "spangres://projects/p/instances/i/databases/d"
-        if dialect == "spangres"
-        else "spanner://projects/p/instances/i/databases/d"
-    )
-    worker_a = SpannerQueueBackend(QueueConfig(backend_url=url), executor=executor, dialect=dialect)
-    worker_b = SpannerQueueBackend(QueueConfig(backend_url=url), executor=executor, dialect=dialect)
-    assert worker_a.claim_id != worker_b.claim_id
-
-    await worker_a.enqueue(TaskEnvelope(task_id="sp-exec-1", task_name="work", lane="io", max_retries=3))
-    claimed_a = (await worker_a.dequeue(["io"], batch_size=1))[0]
-
-    assert await worker_b.release(claimed_a) is False
-    assert await worker_a.release(claimed_a) is True
-    release_sql, _release_params = executor.executed[-1]
-    assert "status = 'running'" in release_sql
-    assert "consumer_name = NULL" in release_sql
-    assert "consumer_name =" in release_sql
-
-    shard_id = worker_a.compute_shard_id("sp-exec-1", worker_a.shard_count)
-    assert executor._jobs[(shard_id, "sp-exec-1")]["consumer_name"] is None
-
-    claimed_b = (await worker_b.dequeue(["io"], batch_size=1))[0]
-    assert claimed_b.attempt == claimed_a.attempt
-    assert await worker_a.ack(claimed_a) is False
-    assert await worker_a.nack(claimed_a, error="stale", delay_seconds=0.0) is None
-
-    await worker_b.nack(claimed_b, error="retry", delay_seconds=0.0)
-    nack_sql, _nack_params = executor.executed[-1]
-    assert "status = 'running'" in nack_sql
-    assert "consumer_name = NULL" in nack_sql
-    assert executor._jobs[(shard_id, "sp-exec-1")]["consumer_name"] is None

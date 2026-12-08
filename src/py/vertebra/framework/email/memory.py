@@ -35,12 +35,12 @@ class MemoryEmailTransport:
 
     @property
     def outbox(self) -> tuple[EmailMessage, ...]:
-        """Return captured messages in order of sending."""
+        """Captured outbound messages in send order."""
         return tuple(self._messages)
 
     @property
     def receipts(self) -> tuple[EmailReceipt, ...]:
-        """Return captured receipts in order of generation."""
+        """Captured delivery receipts in generation order."""
         return tuple(self._receipts)
 
     def find_by_recipient(self, email: str) -> list[EmailMessage]:

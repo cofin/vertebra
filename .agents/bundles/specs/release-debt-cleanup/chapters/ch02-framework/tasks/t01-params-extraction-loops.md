@@ -6,7 +6,7 @@ title: "Collapse params extraction loops and optimize request param lookup"
 description: "Fold the repeated assign loops in RequestParams.extract_and_validate at source granularity via _assign_map, pre-unpack declaration tuples, skip raw dict allocation when validation_struct is None, use single-lookup map reads, and collapse extract_param_declaration."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on: []
@@ -26,13 +26,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T10:42:00Z"
+last_verified_commit: 5dff50d5
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "params_extract_invoke 174.8k ops/s (+9.5%), 112 tests passed, ruff/mypy/pyright 0 errors"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T10:42:00Z"
+commit: 5dff50d5
 sources:
   - id: scout-framework
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-framework.md

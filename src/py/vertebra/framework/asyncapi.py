@@ -25,43 +25,6 @@ __all__ = (
     "AsyncChannelDef",
 )
 
-_REALTIME_METHODS: frozenset[str] = frozenset({"WS", "WEBSOCKET"})
-_REALTIME_TAGS: frozenset[str] = frozenset({"ws", "websocket", "sse", "realtime", "channel"})
-
-
-def _collect_occupied_get_paths(route_handlers: Sequence[Any]) -> set[str]:
-    """Collect normalized GET/ANY route paths already present in ``route_handlers``."""
-    occupied: set[str] = set()
-    for item in route_handlers:
-        routes: Sequence[Route] = ()
-        if isinstance(item, Route):
-            routes = (item,)
-        elif isinstance(item, Router):
-            routes = item.routes
-        elif isinstance(item, Controller):
-            routes = type(item).get_routes(item)
-        elif isinstance(item, type) and issubclass(item, Controller):
-            routes = item.get_routes(None)
-        elif callable(item):
-            attached = getattr(item, "__vertebra_routes__", None)
-            if attached:
-                routes = attached
-        for route in routes:
-            if route.method.upper() in {"GET", "ANY"}:
-                occupied.add(normalize_path(route.path))
-    return occupied
-
-
-def _make_asyncapi_schema_handler(builder: AsyncAPISpecBuilder) -> Callable[[], dict[str, Any]]:
-    """Build the GET handler returning the live AsyncAPI specification dictionary."""
-
-    def _asyncapi_schema() -> dict[str, Any]:
-        return builder.build()
-
-    _asyncapi_schema.__name__ = "asyncapi_schema"
-    _asyncapi_schema.__qualname__ = "Vertebra.asyncapi_schema"
-    return _asyncapi_schema
-
 
 class AsyncChannelDef(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """AsyncAPI 3.0.0 channel definition for WebSocket, SSE, or pub/sub topics."""
@@ -93,12 +56,12 @@ class AsyncAPISpecBuilder:
 
     @property
     def config(self) -> AsyncAPIConfig:
-        """Return the AsyncAPIConfig."""
+        """Active AsyncAPI 3.0.0 specification configuration."""
         return self._config
 
     @property
     def channels(self) -> MappingProxyType[str, AsyncChannelDef]:
-        """Return a read-only mapping of registered AsyncChannelDef entries."""
+        """Read-only mapping of registered AsyncChannelDef entries keyed by channel name."""
         return MappingProxyType(self._channels)
 
     @classmethod
@@ -162,21 +125,13 @@ class AsyncAPIPlugin(InitPlugin, ReceiveRoutePlugin):
 
     @property
     def config(self) -> AsyncAPIConfig:
-        """Return the active AsyncAPIConfig."""
+        """Active AsyncAPI 3.0.0 configuration."""
         return self._config
 
     @property
     def builder(self) -> AsyncAPISpecBuilder:
-        """Return the incremental AsyncAPISpecBuilder."""
+        """Incremental AsyncAPISpecBuilder accumulated across app init and route registration."""
         return self._builder
-
-    def _import_bus_channels(self, bus: Any) -> None:
-        """Register channels discovered from a ChannelBus-like object without overwriting explicit channels."""
-        if bus is None or not hasattr(bus, "channels"):
-            return
-        for name in bus.channels:
-            if name not in self._explicit_channels and name not in self._builder.channels:
-                self._builder.add_channel(name, AsyncChannelDef(address=f"/channels/{name}", protocol="ws"))
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
         """Populate state, import configured and bus channels, and mount the AsyncAPI schema route."""
@@ -195,13 +150,13 @@ class AsyncAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         for name, channel in self._explicit_channels.items():
             self._builder.add_channel(name, channel)
 
-        occupied = _collect_occupied_get_paths(app_config.route_handlers)
+        occupied = self._collect_occupied_get_paths(app_config.route_handlers)
         if self._schema_path not in occupied:
             app_config.route_handlers.append(
                 Route(
                     method="GET",
                     path=self._config.schema_path,
-                    handler=_make_asyncapi_schema_handler(self._builder),
+                    handler=self._make_asyncapi_schema_handler(self._builder),
                     tags=(),
                 )
             )
@@ -230,3 +185,49 @@ class AsyncAPIPlugin(InitPlugin, ReceiveRoutePlugin):
                 description=description,
             ),
         )
+
+    def _import_bus_channels(self, bus: Any) -> None:
+        """Register channels discovered from a ChannelBus-like object without overwriting explicit channels."""
+        if bus is None or not hasattr(bus, "channels"):
+            return
+        for name in bus.channels:
+            if name not in self._explicit_channels and name not in self._builder.channels:
+                self._builder.add_channel(name, AsyncChannelDef(address=f"/channels/{name}", protocol="ws"))
+
+    @staticmethod
+    def _collect_occupied_get_paths(route_handlers: Sequence[Any]) -> set[str]:
+        """Collect normalized GET/ANY route paths already present in ``route_handlers``."""
+        occupied: set[str] = set()
+        for item in route_handlers:
+            routes: Sequence[Route] = ()
+            if isinstance(item, Route):
+                routes = (item,)
+            elif isinstance(item, Router):
+                routes = item.routes
+            elif isinstance(item, Controller):
+                routes = type(item).get_routes(item)
+            elif isinstance(item, type) and issubclass(item, Controller):
+                routes = item.get_routes(None)
+            elif callable(item):
+                attached = getattr(item, "__vertebra_routes__", None)
+                if attached:
+                    routes = attached
+            for route in routes:
+                if route.method.upper() in {"GET", "ANY"}:
+                    occupied.add(normalize_path(route.path))
+        return occupied
+
+    @staticmethod
+    def _make_asyncapi_schema_handler(builder: AsyncAPISpecBuilder) -> Callable[[], dict[str, Any]]:
+        """Build the GET handler returning the live AsyncAPI specification dictionary."""
+
+        def _asyncapi_schema() -> dict[str, Any]:
+            return builder.build()
+
+        _asyncapi_schema.__name__ = "asyncapi_schema"
+        _asyncapi_schema.__qualname__ = "Vertebra.asyncapi_schema"
+        return _asyncapi_schema
+
+
+_REALTIME_METHODS: frozenset[str] = frozenset({"WS", "WEBSOCKET"})
+_REALTIME_TAGS: frozenset[str] = frozenset({"ws", "websocket", "sse", "realtime", "channel"})

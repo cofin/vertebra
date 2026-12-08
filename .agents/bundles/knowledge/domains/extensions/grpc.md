@@ -45,7 +45,7 @@ sources:
     resource: src/py/vertebra/build/codegen/protobuf.py
     title: "Python implementation module (src/py/vertebra/build/codegen/protobuf.py)"
   - id: src-framework-security-jwks-py
-    resource: src/py/vertebra/framework/security.py::JWKSVerifier
+    resource: src/py/vertebra/framework/security/jwt.py::JWKSVerifier
     title: "Shared JWKSVerifier for inbound gRPC bearer authentication"
 ---
 
@@ -89,7 +89,7 @@ Every submit goes through `ResponseSubmitter::submit_stream_frames_inner`. `grpc
 ## 3. Python `@grpc_method`, Registry, Auth & Protobuf v3 Codegen (`extensions/grpc/__init__.py`, `build/codegen/protobuf.py`)
 
 - **[`@grpc_method(service=..., package="vertebra", name=...)`](../../../../../src/py/vertebra/extensions/grpc/__init__.py)**: Introspects type annotations on async handlers to build a frozen [`GrpcMethodSpec`](../../../../../src/py/vertebra/extensions/grpc/__init__.py) supporting all four [`GrpcMethodKind`](../../../../../src/py/vertebra/extensions/grpc/__init__.py) cardinalities (`UNARY`, `SERVER_STREAMING`, `CLIENT_STREAMING`, `BIDI_STREAMING`) over `msgspec.Struct`, registered Protobuf types (`register_proto_codec`), and `AsyncIterator` streams.
-- **[`GrpcServiceRegistry`](../../../../../src/py/vertebra/extensions/grpc/__init__.py)**: Registers `@grpc_method` callables by `/<package>.<service>/<Method>` path and dispatches ASGI HTTP/2 requests (`handle_asgi`). `_resolve_codec` matches `application/grpc+proto` (registered `_proto_codecs` or `FromString`/`SerializeToString`, returning `GrpcStatus.UNIMPLEMENTED` `12` when unsupported) and `application/grpc+msgpack` (`msgspec.Struct`), always emitting the matching response `content-type` header. Frame priming and `_iter_lpm_frames` enforce `max_message_bytes` (`4 MiB` default), rejecting oversized unary or streaming frames with `GrpcStatus.RESOURCE_EXHAUSTED` (`8`). When `jwks_verifier` ([`JWKSVerifier`](../../../../../src/py/vertebra/framework/security.py)[^src-framework-security-jwks-py]) or `auth_required=True` is set, inbound Bearer tokens are verified and bound into `AgentContext`, rejecting missing or invalid tokens with `GrpcStatus.UNAUTHENTICATED` (`16`).
+- **[`GrpcServiceRegistry`](../../../../../src/py/vertebra/extensions/grpc/__init__.py)**: Registers `@grpc_method` callables by `/<package>.<service>/<Method>` path and dispatches ASGI HTTP/2 requests (`handle_asgi`). `_resolve_codec` matches `application/grpc+proto` (registered `_proto_codecs` or `FromString`/`SerializeToString`, returning `GrpcStatus.UNIMPLEMENTED` `12` when unsupported) and `application/grpc+msgpack` (`msgspec.Struct`), always emitting the matching response `content-type` header. Frame priming and `_iter_lpm_frames` enforce `max_message_bytes` (`4 MiB` default), rejecting oversized unary or streaming frames with `GrpcStatus.RESOURCE_EXHAUSTED` (`8`). When `jwks_verifier` ([`JWKSVerifier`](../../../../../src/py/vertebra/framework/security/jwt.py)[^src-framework-security-jwks-py]) or `auth_required=True` is set, inbound Bearer tokens are verified and bound into `AgentContext`, rejecting missing or invalid tokens with `GrpcStatus.UNAUTHENTICATED` (`16`).
 - **[`ProtobufSchemaGenerator`](../../../../../src/py/vertebra/extensions/grpc/__init__.py), [`ProtobufGenerator`](../../../../../src/py/vertebra/build/codegen/protobuf.py), & [`ProtobufParser`](../../../../../src/py/vertebra/build/codegen/protobuf.py)**: Renders `.proto` v3 schemas from registered `GrpcServiceRegistry` definitions (`generate_from_registry`) and supports bidirectional `.proto` v3 route and client codegen.
 
 [^src-vertebra-core-src-grpc-rs]: `src/rs/vertebra-core/src/grpc.rs` — gRPC status, LPM frame, percent-encoding, and timeout codec.
@@ -98,4 +98,4 @@ Every submit goes through `ResponseSubmitter::submit_stream_frames_inner`. `grpc
 [^src-vertebra-http-src-grpc-rs]: `src/rs/vertebra-http/src/grpc.rs` — Rust implementation module (src/rs/vertebra-http/src/grpc.rs).
 [^src-extensions-grpc-init-py]: `src/py/vertebra/extensions/grpc/__init__.py` — Python implementation module (src/py/vertebra/extensions/grpc/__init__.py).
 [^src-build-codegen-protobuf-py]: `src/py/vertebra/build/codegen/protobuf.py` — Python implementation module (src/py/vertebra/build/codegen/protobuf.py).
-[^src-framework-security-jwks-py]: `src/py/vertebra/framework/security.py::JWKSVerifier` — Shared `JWKSVerifier` for inbound gRPC bearer authentication.
+[^src-framework-security-jwks-py]: `src/py/vertebra/framework/security/jwt.py::JWKSVerifier` — Shared `JWKSVerifier` for inbound gRPC bearer authentication.

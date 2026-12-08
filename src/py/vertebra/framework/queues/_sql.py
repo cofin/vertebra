@@ -27,15 +27,6 @@ if TYPE_CHECKING:
     from vertebra.db.driver.capabilities import AsyncQueueStore
 
 
-@runtime_checkable
-class _DeadLetterPopCapable(Protocol):
-    """Protocol for queue stores providing atomic dead-letter pop operations."""
-
-    def pop_dead_letter(self, job_id: str) -> QueueEntry | Awaitable[QueueEntry | None] | None:
-        """Atomically remove and return a dead-lettered queue entry."""
-        ...
-
-
 def envelope_to_queue_entry(envelope: TaskEnvelope) -> QueueEntry:
     """Convert a ``TaskEnvelope`` into a driver-level ``QueueEntry``."""
     headers: dict[str, str] = {}
@@ -65,53 +56,18 @@ def decode_envelope_bytes(payload: Any) -> TaskEnvelope:
 def decode_entry_envelope(
     entry: QueueEntry, *, receipt_handle: str | None = None, attempt_override: int | None = None
 ) -> TaskEnvelope:
-    """Decode a `QueueEntry` payload into a `TaskEnvelope`, falling back on invalid JSON."""
+    """Decode a `QueueEntry` payload into a `TaskEnvelope`, raising on corrupt payloads."""
     attempt = entry.attempt if attempt_override is None else attempt_override
     try:
         env = msgspec.convert(decode_json(entry.payload), type=TaskEnvelope)
-        if receipt_handle is not None:
-            return msgspec.structs.replace(env, attempt=attempt, receipt_handle=receipt_handle)
-        return env
-    except Exception:
-        return TaskEnvelope(
-            task_id=entry.job_id,
-            task_name=entry.task_name,
-            lane=cast("TaskLane", entry.queue),
-            args=(),
-            kwargs={},
-            attempt=attempt,
-            max_retries=entry.max_attempts,
-            receipt_handle=receipt_handle,
-        )
-
-
-def rows_to_envelopes(rows: Sequence[dict[str, Any]]) -> list[TaskEnvelope]:
-    """Hydrate claimed executor row mappings into `TaskEnvelope` instances."""
-    out: list[TaskEnvelope] = []
-    for row in rows:
-        env = decode_envelope_bytes(row["payload"])
-        if row.get("receipt_handle"):
-            env = msgspec.structs.replace(
-                env,
-                receipt_handle=row["receipt_handle"],
-                attempt=row.get("attempt", env.attempt),
-            )
-        out.append(env)
-    return out
-
-
-def rows_to_dlq_entries(rows: Sequence[dict[str, Any]]) -> list[DeadLetterEntry]:
-    """Hydrate executor DLQ query rows into `DeadLetterEntry` instances."""
-    return [
-        DeadLetterEntry(
-            dlq_id=row["dlq_id"],
-            envelope=decode_envelope_bytes(row["payload"]),
-            error_type=row["error_type"],
-            error_message=row["error_message"],
-            failed_at=row["failed_at"],
-        )
-        for row in rows
-    ]
+    except (msgspec.DecodeError, msgspec.ValidationError) as exc:
+        msg = f"Failed to decode queue payload for job {entry.job_id!r} (task {entry.task_name!r}): {exc}"
+        raise msgspec.DecodeError(msg) from exc
+    if receipt_handle is not None:
+        return msgspec.structs.replace(env, attempt=attempt, receipt_handle=receipt_handle)
+    if attempt_override is not None:
+        return msgspec.structs.replace(env, attempt=attempt)
+    return env
 
 
 def error_type_and_message(error: Exception | str) -> tuple[str, str]:
@@ -149,8 +105,17 @@ async def pop_dead_letter_entry(store: AsyncQueueStore, dlq_id: str) -> QueueEnt
     return await store.get_entry(dlq_id)
 
 
+@runtime_checkable
+class _DeadLetterPopCapable(Protocol):
+    """Protocol for queue stores providing atomic dead-letter pop operations."""
+
+    def pop_dead_letter(self, job_id: str) -> QueueEntry | Awaitable[QueueEntry | None] | None:
+        """Atomically remove and return a dead-lettered queue entry."""
+        ...
+
+
 class _SqlQueueBackendBase:
-    """Shared store-backed operations across PostgreSQL and Oracle task queue backends."""
+    """Shared store-backed operations across SQL task queue backends."""
 
     __slots__ = ()
 
@@ -158,12 +123,12 @@ class _SqlQueueBackendBase:
     _config: QueueConfig | QueueBackendSettings
     _store: Any
     _sync_store: Any
-    _executor: Any
+    _async_store_label: str = "AsyncQueueStore"
     _sync_store_label: str = "SyncQueueStore"
 
     @property
     def claim_id(self) -> str:
-        """Return the unique per-instance worker claim identifier used for lease fencing."""
+        """Unique per-instance worker claim identifier used for lease fencing."""
         return self._claim_id
 
     def enqueue_sync(self, envelope: TaskEnvelope) -> TaskEnvelope:
@@ -174,15 +139,18 @@ class _SqlQueueBackendBase:
         self._sync_store.enqueue(envelope_to_queue_entry(envelope))
         return envelope
 
-    async def _store_enqueue(self, envelope: TaskEnvelope) -> TaskEnvelope:
-        await self._store.enqueue(envelope_to_queue_entry(envelope))
+    async def enqueue(self, envelope: TaskEnvelope) -> TaskEnvelope:
+        """Insert a task envelope into the backing native queue store."""
+        await self._require_store().enqueue(envelope_to_queue_entry(envelope))
         return envelope
 
-    async def _store_dequeue(
-        self, lanes: Sequence[TaskLane], *, batch_size: int, timeout_seconds: float
+    async def dequeue(
+        self, lanes: Sequence[TaskLane], *, batch_size: int = 1, timeout_seconds: float = 0.0
     ) -> list[TaskEnvelope]:
+        """Claim ready task envelopes from the backing native queue store."""
+        store = self._require_store()
         lane_names = [str(lane) for lane in lanes]
-        entries = await self._store.claim(
+        entries = await store.claim(
             lane_names,
             limit=batch_size,
             worker_id=self._claim_id,
@@ -190,7 +158,7 @@ class _SqlQueueBackendBase:
         )
         if not entries and timeout_seconds > 0:
             await asyncio.sleep(min(timeout_seconds, self._config.poll_interval_seconds))
-            entries = await self._store.claim(
+            entries = await store.claim(
                 lane_names,
                 limit=batch_size,
                 worker_id=self._claim_id,
@@ -198,19 +166,22 @@ class _SqlQueueBackendBase:
             )
         return [decode_entry_envelope(entry, receipt_handle=f"{entry.job_id}:{entry.attempt}") for entry in entries]
 
-    async def _store_ack(self, envelope: TaskEnvelope) -> bool:
+    async def ack(self, envelope: TaskEnvelope) -> bool:
+        """Acknowledge a claimed task envelope with attempt and worker fencing."""
         return bool(
-            await self._store.ack(
+            await self._require_store().ack(
                 envelope.task_id,
                 attempt=envelope.attempt,
                 worker_id=self._claim_id,
             )
         )
 
-    async def _store_release(self, envelope: TaskEnvelope, *, delay_seconds: float | None = None) -> bool:
-        if isinstance(self._store, AsyncQueueReleaseCapable):
+    async def release(self, envelope: TaskEnvelope, *, delay_seconds: float | None = None) -> bool:
+        """Return a claimed task to ready status without incrementing attempt."""
+        store = self._require_store()
+        if isinstance(store, AsyncQueueReleaseCapable):
             return bool(
-                await self._store.release(
+                await store.release(
                     envelope.task_id,
                     attempt=envelope.attempt,
                     worker_id=self._claim_id,
@@ -219,17 +190,19 @@ class _SqlQueueBackendBase:
             )
         return False
 
-    async def _store_nack(
+    async def nack(
         self,
         envelope: TaskEnvelope,
         *,
         error: Exception | str,
-        delay_seconds: float | None,
-        send_to_dlq: bool,
+        delay_seconds: float | None = None,
+        send_to_dlq: bool = False,
     ) -> DeadLetterEntry | None:
+        """Route a failed task to dead-letter storage or reschedule with backoff."""
+        store = self._require_store()
         err_type, err_msg = error_type_and_message(error)
         if send_to_dlq or envelope.attempt >= envelope.max_retries:
-            nacked = await self._store.nack(
+            nacked = await store.nack(
                 envelope.task_id,
                 attempt=envelope.attempt,
                 error=f"{err_type}: {err_msg}",
@@ -245,7 +218,7 @@ class _SqlQueueBackendBase:
                 error_message=err_msg,
                 failed_at=time.time(),
             )
-        await self._store.nack(
+        await store.nack(
             envelope.task_id,
             attempt=envelope.attempt,
             error=f"{err_type}: {err_msg}",
@@ -254,7 +227,14 @@ class _SqlQueueBackendBase:
         )
         return None
 
-    async def _store_list_dlq(self, limit: int) -> list[DeadLetterEntry]:
+    async def promote_scheduled(self, *, now: float | None = None, batch_size: int = 100) -> int:
+        """Promote due scheduled jobs in the backing native queue store."""
+        del now
+        return int(await self._require_store().promote_scheduled(limit=batch_size))
+
+    async def list_dlq(self, *, limit: int = 100) -> list[DeadLetterEntry]:
+        """Fetch dead-letter entries from the backing native queue store."""
+        store = self._require_store()
         default_lane = str(getattr(self._config, "default_lane", "io"))
         lanes_to_scan = tuple(dict.fromkeys(("cpu", "io", "agent", default_lane)))
         dead_entries: list[QueueEntry] = []
@@ -262,34 +242,45 @@ class _SqlQueueBackendBase:
             remaining = limit - len(dead_entries)
             if remaining <= 0:
                 break
-            dead_entries.extend(await self._store.list_entries(lane_name, status="dead_letter", limit=remaining))
+            dead_entries.extend(await store.list_entries(lane_name, status="dead_letter", limit=remaining))
         now = time.time()
-        return [
-            DeadLetterEntry(
-                dlq_id=de.job_id,
-                envelope=decode_entry_envelope(de),
-                error_type="DeadLetterError",
-                error_message="Job exceeded max retries",
-                failed_at=now,
+        entries: list[DeadLetterEntry] = []
+        for de in dead_entries:
+            if de.error and ": " in de.error:
+                err_type, err_msg = de.error.split(": ", 1)
+            elif de.error:
+                err_type, err_msg = "DeadLetterError", de.error
+            else:
+                err_type, err_msg = "DeadLetterError", "Job exceeded max retries"
+            entries.append(
+                DeadLetterEntry(
+                    dlq_id=de.job_id,
+                    envelope=decode_entry_envelope(de),
+                    error_type=err_type,
+                    error_message=err_msg,
+                    failed_at=(de.completed_at_ms / 1000.0) if de.completed_at_ms is not None else now,
+                )
             )
-            for de in dead_entries
-        ]
+        return entries
 
-    async def _store_replay_dlq(self, dlq_id: str) -> TaskEnvelope | None:
-        entry = await pop_dead_letter_entry(self._store, dlq_id)
+    async def replay_dlq(self, dlq_id: str) -> TaskEnvelope | None:
+        """Replay a dead-letter task by re-enqueuing it with reset attempt count."""
+        store = self._require_store()
+        entry = await pop_dead_letter_entry(store, dlq_id)
         if entry is None:
             return None
         env = decode_entry_envelope(entry, attempt_override=1)
         idem_key = env.idempotency_key or entry.headers.get("idempotency_key")
         if idem_key:
-            await self._store.release_unique_key(idem_key)
+            await store.release_unique_key(idem_key)
         replayed = msgspec.structs.replace(env, attempt=1, scheduled_at=None, receipt_handle=None)
         return cast("TaskEnvelope | None", await cast("Any", self).enqueue(replayed))
 
-    async def _store_acquire_lease(
+    async def acquire_lease(
         self, lease_key: str, owner_id: str, ttl_seconds: float, *, slot: str | None = None
     ) -> CronLease | None:
-        if await self._store.acquire_lease(lease_key, owner_id=owner_id, ttl_seconds=ttl_seconds):
+        """Acquire or renew a cron leader lease in the backing native queue store."""
+        if await self._require_store().acquire_lease(lease_key, owner_id=owner_id, ttl_seconds=ttl_seconds):
             return CronLease(
                 lease_key=lease_key,
                 owner_id=owner_id,
@@ -311,10 +302,14 @@ class _SqlQueueBackendBase:
         return None
 
     async def close(self) -> None:
-        """Close backing stores and executor."""
+        """Close backing queue stores."""
         if self._store is not None:
             await self._store.aclose()
         if self._sync_store is not None:
             self._sync_store.close()
-        if self._executor is not None:
-            await self._executor.close()
+
+    def _require_store(self) -> Any:
+        if self._store is None:
+            msg = f"Asynchronous queue operations require a configured {self._async_store_label}"
+            raise ImproperConfigurationError(msg)
+        return self._store

@@ -151,7 +151,9 @@ def test_app_bound_decorators_merge_exception_handlers(method_name: str) -> None
 
     assert bound_route.exception_handlers[404] is h_app
     assert bound_route.exception_handlers[ValueError] is h_route_val
-    assert wrapper.__vertebra_route_exception_handlers__ == {ValueError: h_route_val}
+    assert app._route_layers[_make_handler_id(method_name.upper(), "/y")].exception_handlers == {
+        ValueError: h_route_val
+    }
 
 
 def test_router_register_all_target_types_propagate_exception_handlers() -> None:
@@ -242,7 +244,6 @@ def test_plugin_on_app_init_mutation_capture() -> None:
     assert bound_route.exception_handlers[422] is h_child
     assert wrapper.__vertebra_app_hooks__ == ((after_hook,), (before_hook,), True, {complex: custom_encoder})
     assert not hasattr(ping, "__vertebra_app_hooks__")
-    assert not hasattr(ping, "__vertebra_route_exception_handlers__")
 
 
 def test_imperative_post_route_plugin_registration_refreshes_bound_routes() -> None:

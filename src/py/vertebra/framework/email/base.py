@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
 
 import msgspec
 
@@ -14,7 +14,8 @@ from vertebra.utils.module_loader import import_string
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from vertebra.framework.queues.base import QueueService, TaskEnvelope
+    from vertebra.framework.queues.base import TaskEnvelope
+    from vertebra.framework.queues.service import QueueService
 
 __all__ = (
     "EmailAttachment",
@@ -158,22 +159,22 @@ class EmailService:
 
     @property
     def config(self) -> EmailConfig:
-        """Return the active EmailConfig."""
+        """Active email transport and retry configuration."""
         return self._config
 
     @property
     def transport(self) -> EmailTransport:
-        """Return the active EmailTransport."""
+        """Active outbound email transport instance."""
         return self._transport
 
     @property
     def queue_service(self) -> QueueService | None:
-        """Return the bound QueueService if configured."""
+        """Bound background queue service when configured, otherwise ``None``."""
         return self._queue_service
 
     @property
     def outbox(self) -> tuple[EmailMessage, ...]:
-        """Return captured messages if the transport supports outbox recording."""
+        """Captured messages recorded by outbox-capable transports."""
         outbox_attr = getattr(self._transport, "outbox", ())
         if isinstance(outbox_attr, tuple):
             return outbox_attr
@@ -266,23 +267,19 @@ class EmailService:
     @staticmethod
     def _build_transport(config: EmailConfig) -> EmailTransport:
         """Construct matching EmailTransport based on config.backend."""
-        if config.backend == "memory":
-            transport_cls = import_string("vertebra.framework.email.memory.MemoryEmailTransport")
-            return cast("EmailTransport", transport_cls(config))
-        if config.backend == "smtp":
-            transport_cls = import_string("vertebra.framework.email.smtp.SMTPEmailTransport")
-            return cast("EmailTransport", transport_cls(config))
-        if config.backend in ("resend", "sendgrid", "mailgun"):
-            if config.backend == "resend":
-                mod_path = "vertebra.framework.email.providers.ResendEmailTransport"
-            elif config.backend == "sendgrid":
-                mod_path = "vertebra.framework.email.providers.SendGridEmailTransport"
-            else:
-                mod_path = "vertebra.framework.email.providers.MailgunEmailTransport"
-            transport_cls = import_string(mod_path)
-            return cast("EmailTransport", transport_cls(config))
-        if config.backend == "ses":
-            transport_cls = import_string("vertebra.framework.email.ses.SESEmailTransport")
-            return cast("EmailTransport", transport_cls(config))
-        msg = f"Unsupported email backend: {config.backend!r}"
-        raise UnsupportedBackendError(msg)
+        import_path = _EMAIL_TRANSPORT_PATHS.get(config.backend)
+        if import_path is None:
+            msg = f"Unsupported email backend: {config.backend!r}"
+            raise UnsupportedBackendError(msg)
+        transport_cls = import_string(import_path)
+        return cast("EmailTransport", transport_cls(config))
+
+
+_EMAIL_TRANSPORT_PATHS: Final[dict[str, str]] = {
+    "memory": "vertebra.framework.email.memory.MemoryEmailTransport",
+    "smtp": "vertebra.framework.email.smtp.SMTPEmailTransport",
+    "resend": "vertebra.framework.email.providers.ResendEmailTransport",
+    "sendgrid": "vertebra.framework.email.providers.SendGridEmailTransport",
+    "mailgun": "vertebra.framework.email.providers.MailgunEmailTransport",
+    "ses": "vertebra.framework.email.ses.SESEmailTransport",
+}

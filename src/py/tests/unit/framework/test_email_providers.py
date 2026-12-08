@@ -13,6 +13,7 @@ from typing import Any, cast
 
 import pytest
 
+import vertebra.framework.email.ses as ses_mod
 from tests.unit.framework.queue_test_doubles import FakeRedisStreamClient
 from vertebra import Vertebra
 from vertebra.framework.di import Provider
@@ -40,6 +41,7 @@ from vertebra.framework.queues import (
     RedisQueueBackend,
 )
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
+from vertebra.typing import UnsupportedBackendError
 from vertebra.utils.serializers import decode_json
 
 
@@ -543,6 +545,93 @@ async def test_ses_transport_rust_sigv4_headers_simple_and_raw_mime() -> None:
 
 
 @pytest.mark.anyio
+async def test_ses_transport_propagates_native_sigv4_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SESEmailTransport propagates native py_sign_aws_sigv4_headers failures instead of falling back."""
+    config = EmailConfig(
+        backend="ses",
+        aws_region="us-east-1",
+        aws_access_key_id="AKIAIOSFODNN7EXAMPLE",
+        aws_secret_access_key="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    )
+    mock_http = MockHttpTransportClient()
+    transport = SESEmailTransport(config, client=mock_http)
+    msg = EmailMessage(
+        subject="Failing SigV4",
+        to=("recipient@example.com",),
+        from_email="sender@example.com",
+        text_body="Hello",
+    )
+
+    def _failing_native_signer(*_args: Any, **_kwargs: Any) -> dict[str, str]:
+        raise RuntimeError("native sigv4 signing failed")
+
+    fallback_called = False
+
+    def _unexpected_fallback(self: SESEmailTransport, *_args: Any, **_kwargs: Any) -> dict[str, str]:
+        nonlocal fallback_called
+        del self
+        fallback_called = True
+        return {}
+
+    monkeypatch.setattr(ses_mod, "_py_sign_headers", _failing_native_signer)
+    monkeypatch.setattr(SESEmailTransport, "_fallback_sigv4", _unexpected_fallback)
+
+    with pytest.raises(RuntimeError, match="native sigv4 signing failed"):
+        await transport.send(msg, timestamp=1_700_000_000)
+
+    assert fallback_called is False
+    assert mock_http.calls == []
+
+
+@pytest.mark.anyio
+async def test_ses_transport_uses_fallback_sigv4_when_native_signer_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SESEmailTransport uses _fallback_sigv4 only when vertebra._storage native signer is unavailable."""
+    config = EmailConfig(
+        backend="ses",
+        aws_region="us-west-2",
+        aws_access_key_id="AKIAIOSFODNN7EXAMPLE",
+        aws_secret_access_key="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        aws_session_token="fallback-tok-456",
+    )
+    mock_http = MockHttpTransportClient(
+        [HttpResponseData(status_code=200, headers={}, body=b'{"MessageId":"ses-fallback-001"}')]
+    )
+    transport = SESEmailTransport(config, client=mock_http)
+    msg = EmailMessage(
+        subject="Fallback SigV4",
+        to=("recipient@example.com",),
+        from_email="sender@example.com",
+        text_body="Hello fallback",
+    )
+
+    fallback_calls = 0
+    original_fallback = SESEmailTransport._fallback_sigv4
+
+    def _spy_fallback(self: SESEmailTransport, *args: Any, **kwargs: Any) -> dict[str, str]:
+        nonlocal fallback_calls
+        fallback_calls += 1
+        return original_fallback(self, *args, **kwargs)
+
+    monkeypatch.setattr(ses_mod, "_py_sign_headers", None)
+    monkeypatch.setattr(SESEmailTransport, "_fallback_sigv4", _spy_fallback)
+
+    receipt = await transport.send(msg, timestamp=1_700_000_000)
+    assert receipt.message_id == "ses-fallback-001"
+    assert fallback_calls == 1
+    assert len(mock_http.calls) == 1
+    headers = {k.lower(): v for k, v in mock_http.calls[0]["headers"].items()}
+    assert headers["authorization"].startswith(
+        "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20231114/us-west-2/ses/aws4_request"
+    )
+    assert headers["x-amz-security-token"] == "fallback-tok-456"
+    assert headers["x-amz-date"] == "20231114T221320Z"
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("backend_url", ["memory://", "redis://localhost:6379/0"])
 async def test_email_service_enqueue_and_enqueue_batch_via_queue_service(backend_url: str) -> None:
     """Test EmailService integrates with QueueService for async background delivery."""
@@ -719,3 +808,34 @@ async def test_email_plugin_composes_with_queue_plugin_and_shuts_down_both() -> 
     await app.shutdown()
     assert queue_backend.close_calls == 1
     assert email_transport.close_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("config", "expected_cls"),
+    [
+        (EmailConfig(backend="memory"), MemoryEmailTransport),
+        (EmailConfig(backend="smtp"), SMTPEmailTransport),
+        (EmailConfig(backend="resend", api_key="re_test_key"), ResendEmailTransport),
+        (EmailConfig(backend="sendgrid", api_key="sg_test_key"), SendGridEmailTransport),
+        (
+            EmailConfig(backend="mailgun", api_key="mg_test_key", mailgun_domain="mg.example.com"),
+            MailgunEmailTransport,
+        ),
+        (EmailConfig(backend="ses"), SESEmailTransport),
+    ],
+)
+def test_email_service_build_transport_resolves_all_backends(
+    config: EmailConfig,
+    expected_cls: type[Any],
+) -> None:
+    """EmailService._build_transport resolves every supported backend to its transport class."""
+    service = EmailService(config)
+    assert type(service.transport) is expected_cls
+
+
+def test_email_service_build_transport_rejects_unknown_backend() -> None:
+    """EmailService._build_transport raises UnsupportedBackendError for an unknown backend."""
+    config = EmailConfig(backend=cast("Any", "postmark"))
+    with pytest.raises(UnsupportedBackendError) as exc_info:
+        EmailService(config)
+    assert str(exc_info.value) == "Unsupported email backend: 'postmark'"

@@ -23,7 +23,7 @@ from vertebra.build.codegen.markers import (
     ParameterKwarg,
     ParameterLocation,
 )
-from vertebra.framework.params import _Location, _SkipValidation
+from vertebra.framework.params._markers import _Location, _SkipValidation
 from vertebra.typing import UNSET, Empty
 
 __all__ = (

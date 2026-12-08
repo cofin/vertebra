@@ -6,6 +6,7 @@ import ast
 import asyncio
 import contextlib
 import inspect
+import logging
 import sys
 import time
 import types
@@ -19,17 +20,17 @@ import pytest
 
 import vertebra.framework.channels as channels_mod
 import vertebra.framework.queues._resp as resp_queue_mod
+import vertebra.framework.queues._sql as sql_queue_mod
 import vertebra.framework.queues.redis as redis_queue_mod
 import vertebra.framework.queues.valkey as valkey_queue_mod
 from tests.unit.framework.queue_test_doubles import (
-    FakeOracleQueueExecutor,
-    FakePostgreSQLQueueExecutor,
     FakeRedisStreamClient,
     InMemoryAsyncNotificationSource,
     InMemoryAsyncRESPQueueStoreDriver,
     InMemoryRESPQueueStoreDriver,
     StatefulAsyncQueueStore,
 )
+from vertebra._vertebra import ConnectionFailure, OperationalError, ProgrammingError
 from vertebra.db.adapters.oracle.queue import AsyncOracleQueueStore, SyncOracleQueueStore
 from vertebra.db.adapters.postgres import PostgreSQLConfig
 from vertebra.db.adapters.postgres.queue import AsyncPostgresQueueStore, SyncPostgresQueueStore
@@ -49,9 +50,7 @@ from vertebra.framework.queues import (
     AsyncRESPStreamClient,
     MemoryQueueBackend,
     OracleQueueBackend,
-    OracleQueueExecutor,
     PostgreSQLQueueBackend,
-    PostgreSQLQueueExecutor,
     QueueBackendSettings,
     QueueConfig,
     QueueService,
@@ -80,46 +79,10 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
 @pytest.mark.anyio
-async def test_postgres_listen_notify_zero_poll_wakeup_uses_direct_dsn() -> None:
-    """Verify PostgreSQLQueueBackend binds to direct_dsn and wakes on notification in < 50ms."""
-    pg_config = PostgreSQLConfig(
-        dsn="postgresql://pooler:6432/db",
-        direct_dsn="postgresql://primary:5432/db",
-        pooler_mode="transaction",
-    )
-    executor = FakePostgreSQLQueueExecutor()
-    waiter_ready = asyncio.Event()
-    executor.waiter_ready = waiter_ready
-    backend = PostgreSQLQueueBackend(postgres_config=pg_config, executor=executor)
-    assert backend.direct_dsn == "postgresql://primary:5432/db"
-
-    dequeued_result: list[TaskEnvelope] = []
-
-    async def waiter() -> None:
-        claimed = await backend.dequeue(["io"], batch_size=1, timeout_seconds=2.0)
-        dequeued_result.extend(claimed)
-
-    task_coro = asyncio.create_task(waiter())
-    await asyncio.wait_for(waiter_ready.wait(), timeout=2.0)
-
-    t_before = time.time()
-    env = TaskEnvelope(task_id="fast-wakeup", task_name="ping", lane="io")
-    await backend.enqueue(env)
-
-    await task_coro
-    elapsed_ms = (time.time() - t_before) * 1000.0
-
-    assert len(dequeued_result) == 1
-    assert dequeued_result[0].task_id == "fast-wakeup"
-    assert elapsed_ms < 50.0
-    await backend.close()
-
-
-@pytest.mark.anyio
-async def test_oracle_queue_backend_requires_oracledb_and_executor(
+async def test_oracle_queue_backend_requires_native_oracle_and_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """OracleQueueBackend raises MissingDependencyError when vertebra._oracle is absent and ImproperConfigurationError without executor."""
+    """OracleQueueBackend raises MissingDependencyError when vertebra._oracle is absent and validates DSN without a store."""
     monkeypatch.setitem(sys.modules, "vertebra._oracle", None)
     reset_dependency_cache("vertebra._oracle")
     try:
@@ -132,10 +95,8 @@ async def test_oracle_queue_backend_requires_oracledb_and_executor(
             QueueService(QueueConfig(backend_url="oracle://localhost:1521/FREEPDB1"))
         assert svc_exc.value.package == "vertebra-core[oracle]"
 
-        fake = FakeOracleQueueExecutor()
-        assert isinstance(fake, OracleQueueExecutor)
         cfg = QueueConfig(backend_url="oracle://localhost:1521/FREEPDB1")
-        backend = OracleQueueBackend(cfg, executor=fake)
+        backend = OracleQueueBackend(cfg, store=cast("Any", StatefulAsyncQueueStore()))
         service = QueueService(cfg, backend=backend)
 
         def oracle_ping(val: int) -> int:
@@ -150,15 +111,18 @@ async def test_oracle_queue_backend_requires_oracledb_and_executor(
         reset_dependency_cache("vertebra._oracle")
         with pytest.raises(ImproperConfigurationError, match="is unsupported"):
             OracleQueueBackend(QueueConfig())
+        with pytest.raises(ImproperConfigurationError, match="configured Oracle DSN, driver, or store") as cfg_exc:
+            OracleQueueBackend(QueueConfig(backend_url="oracle://"))
+        assert "executor" not in str(cfg_exc.value).lower()
     finally:
         reset_dependency_cache("vertebra._oracle")
 
 
 @pytest.mark.anyio
-async def test_postgres_queue_backend_requires_native_postgres_and_executor(
+async def test_postgres_queue_backend_requires_native_postgres_and_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """PostgreSQLQueueBackend raises MissingDependencyError when vertebra._postgres is absent and ImproperConfigurationError without executor."""
+    """PostgreSQLQueueBackend raises MissingDependencyError when vertebra._postgres is absent and validates DSN without a store."""
     monkeypatch.setitem(sys.modules, "vertebra._postgres", None)
     reset_dependency_cache("vertebra._postgres")
     try:
@@ -171,14 +135,12 @@ async def test_postgres_queue_backend_requires_native_postgres_and_executor(
             QueueService(QueueConfig(backend_url="postgres://localhost:5432/vtb"))
         assert svc_exc.value.package == "vertebra-core[postgres]"
 
-        fake = FakePostgreSQLQueueExecutor()
-        assert isinstance(fake, PostgreSQLQueueExecutor)
         pg_config = PostgreSQLConfig(
             dsn="postgresql://pooler:6432/db",
             direct_dsn="postgresql://primary:5432/db",
         )
         qcfg = QueueConfig(backend_url="postgresql://pooler:6432/db")
-        backend = PostgreSQLQueueBackend(qcfg, postgres_config=pg_config, executor=fake)
+        backend = PostgreSQLQueueBackend(qcfg, postgres_config=pg_config, store=cast("Any", StatefulAsyncQueueStore()))
         assert backend.direct_dsn == "postgresql://primary:5432/db"
         service = QueueService(qcfg, backend=backend)
 
@@ -194,6 +156,9 @@ async def test_postgres_queue_backend_requires_native_postgres_and_executor(
         reset_dependency_cache("vertebra._postgres")
         with pytest.raises(ImproperConfigurationError, match="do not support memory:// DSNs"):
             PostgreSQLQueueBackend(QueueConfig())
+        with pytest.raises(ImproperConfigurationError, match="configured PostgreSQL DSN, driver, or store") as cfg_exc:
+            PostgreSQLQueueBackend(QueueConfig(backend_url="postgresql://"))
+        assert "executor" not in str(cfg_exc.value).lower()
     finally:
         reset_dependency_cache("vertebra._postgres")
 
@@ -353,40 +318,6 @@ async def test_redis_and_valkey_lua_promote_array_like_envelope_and_nack(
     reclaimed = await backend.dequeue(["agent"], batch_size=1)
     assert len(reclaimed) == 1
     assert reclaimed[0].attempt == 2
-    await backend.close()
-
-
-@pytest.mark.anyio
-async def test_oracle_executor_multilane_binds_update_commit_and_merge_lease() -> None:
-    """OracleQueueBackend executor mode expands multi-lane binds, persists running state, and avoids fetch_one on MERGE."""
-    fake = FakeOracleQueueExecutor()
-    backend = OracleQueueBackend(
-        QueueConfig(backend_url="oracle://localhost:1521/FREEPDB1", consumer_name="ora-worker-1"),
-        executor=fake,
-    )
-    await backend.enqueue(TaskEnvelope(task_id="ora-cpu", task_name="c", lane="cpu"))
-    await backend.enqueue(TaskEnvelope(task_id="ora-agent", task_name="a", lane="agent"))
-
-    commits_before = fake.commit_count
-    claimed = await backend.dequeue(["cpu", "agent"], batch_size=5)
-    assert [c.task_id for c in claimed] == ["ora-cpu", "ora-agent"]
-    assert fake._jobs["ora-cpu"]["status"] == "running"
-    assert fake._jobs["ora-cpu"]["consumer_name"] == backend.claim_id
-    assert backend.claim_id.startswith("ora-worker-1:")
-    assert fake._jobs["ora-cpu"]["receipt_handle"] is not None
-    assert fake.commit_count > commits_before
-
-    lease1 = await backend.acquire_lease("cron:hourly", "leader-a", 30.0, slot="2026-11-16T08:00")
-    assert lease1 is not None
-    assert lease1.owner_id == "leader-a"
-    assert lease1.last_slot == "2026-11-16T08:00"
-
-    competing = await backend.acquire_lease("cron:hourly", "leader-b", 30.0, slot="2026-11-16T08:00")
-    assert competing is None
-
-    renewed = await backend.renew_lease("cron:hourly", "leader-a", 30.0, slot="2026-11-16T09:00")
-    assert renewed is not None
-    assert renewed.last_slot == "2026-11-16T09:00"
     await backend.close()
 
 
@@ -978,27 +909,19 @@ class _DeadLetterReportingQueueStore(StatefulAsyncQueueStore):
         return True, None
 
 
-def _postgres_executor_consumer_pair() -> tuple[Any, Any]:
-    executor = FakePostgreSQLQueueExecutor()
-    return (
-        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake", consumer_name="w-1"), executor=executor),
-        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake", consumer_name="w-2"), executor=executor),
-    )
-
-
-def _oracle_executor_consumer_pair() -> tuple[Any, Any]:
-    executor = FakeOracleQueueExecutor()
-    return (
-        OracleQueueBackend(QueueConfig(backend_url="oracle://fake", consumer_name="w-1"), executor=executor),
-        OracleQueueBackend(QueueConfig(backend_url="oracle://fake", consumer_name="w-2"), executor=executor),
-    )
-
-
 def _postgres_store_consumer_pair() -> tuple[Any, Any]:
     store = cast("Any", StatefulAsyncQueueStore())
     return (
         PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake", consumer_name="w-1"), store=store),
         PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake", consumer_name="w-2"), store=store),
+    )
+
+
+def _oracle_store_consumer_pair() -> tuple[Any, Any]:
+    store = cast("Any", StatefulAsyncQueueStore())
+    return (
+        OracleQueueBackend(QueueConfig(backend_url="oracle://fake", consumer_name="w-1"), store=store),
+        OracleQueueBackend(QueueConfig(backend_url="oracle://fake", consumer_name="w-2"), store=store),
     )
 
 
@@ -1110,9 +1033,8 @@ async def test_redis_queue_backend_repeated_ack_and_stale_nack_skip_dlq() -> Non
 @pytest.mark.parametrize(
     "consumer_pair_factory",
     [
-        pytest.param(_postgres_executor_consumer_pair, id="postgres-executor"),
-        pytest.param(_oracle_executor_consumer_pair, id="oracle-executor"),
         pytest.param(_postgres_store_consumer_pair, id="postgres-store"),
+        pytest.param(_oracle_store_consumer_pair, id="oracle-store"),
         pytest.param(_spanner_store_consumer_pair, id="spanner-store"),
     ],
 )
@@ -1135,27 +1057,19 @@ async def test_sql_queue_backends_fence_other_consumers_and_release_keeps_attemp
     assert await other.ack(reclaimed[0]) is True
 
 
-def _default_postgres_executor_pair() -> tuple[Any, Any]:
-    executor = FakePostgreSQLQueueExecutor()
-    return (
-        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor),
-        PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor),
-    )
-
-
-def _default_oracle_executor_pair() -> tuple[Any, Any]:
-    executor = FakeOracleQueueExecutor()
-    return (
-        OracleQueueBackend(QueueConfig(backend_url="oracle://fake"), executor=executor),
-        OracleQueueBackend(QueueConfig(backend_url="oracle://fake"), executor=executor),
-    )
-
-
 def _default_postgres_store_pair() -> tuple[Any, Any]:
     store = cast("Any", StatefulAsyncQueueStore())
     return (
         PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), store=store),
         PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), store=store),
+    )
+
+
+def _default_oracle_store_pair() -> tuple[Any, Any]:
+    store = cast("Any", StatefulAsyncQueueStore())
+    return (
+        OracleQueueBackend(QueueConfig(backend_url="oracle://fake"), store=store),
+        OracleQueueBackend(QueueConfig(backend_url="oracle://fake"), store=store),
     )
 
 
@@ -1171,9 +1085,8 @@ def _default_spanner_store_pair() -> tuple[Any, Any]:
 @pytest.mark.parametrize(
     "pair_factory",
     [
-        pytest.param(_default_postgres_executor_pair, id="postgres-executor"),
-        pytest.param(_default_oracle_executor_pair, id="oracle-executor"),
         pytest.param(_default_postgres_store_pair, id="postgres-store"),
+        pytest.param(_default_oracle_store_pair, id="oracle-store"),
         pytest.param(_default_spanner_store_pair, id="spanner-store"),
     ],
 )
@@ -1201,35 +1114,367 @@ async def test_default_config_backends_get_distinct_claim_ids_and_fence_after_re
 
 
 @pytest.mark.anyio
-async def test_postgres_executor_nack_dlq_uses_single_atomic_cte_statement() -> None:
-    """Verify PostgreSQLQueueBackend moves exhausted jobs to DLQ in one fenced CTE statement."""
+@pytest.mark.parametrize(
+    ("backend_cls", "backend_url"),
+    [
+        (RedisQueueBackend, "redis://127.0.0.1:6379/0"),
+        (ValkeyQueueBackend, "valkey://127.0.0.1:6379/0"),
+    ],
+    ids=["redis", "valkey"],
+)
+async def test_resp_enqueue_logs_warning_on_wakeup_client_error_and_propagates_non_client_errors(
+    backend_cls: type[Any],
+    backend_url: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Enqueue and enqueue_sync succeed and warn on DatabaseError wakeup failures while propagating other errors."""
 
-    class _RecordingPostgresExecutor(FakePostgreSQLQueueExecutor):
+    class _FailingAsyncNotifier:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        async def publish(self, channel: str, message: str) -> None:
+            del channel, message
+            raise self._exc
+
+    class _FailingSyncNotifier:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        def publish(self, channel: str, message: str) -> None:
+            del channel, message
+            raise self._exc
+
+    class _MinimalSyncClient:
         def __init__(self) -> None:
+            self.added: list[tuple[str, dict[str, Any]]] = []
+
+        def xadd(
+            self,
+            stream: str,
+            fields: dict[str, Any],
+            id: str = "*",
+            maxlen: int | None = None,
+            approximate: bool = True,
+        ) -> str:
+            del id, maxlen, approximate
+            self.added.append((stream, dict(fields)))
+            return f"1-{len(self.added)}"
+
+        def zadd(self, key: str, mapping: dict[str, float]) -> int:
+            del key, mapping
+            return 1
+
+        def set(self, key: str, value: str, nx: bool = False, px: int | None = None) -> bool:
+            del key, value, nx, px
+            return True
+
+        def get(self, key: str) -> str | None:
+            del key
+            return None
+
+        def publish(self, channel: str, message: Any) -> int:
+            del channel, message
+            return 0
+
+        def close(self) -> None:
+            return None
+
+    async_client = FakeRedisStreamClient()
+    sync_client = _MinimalSyncClient()
+    backend = backend_cls(
+        QueueConfig(backend_url=backend_url),
+        client=async_client,
+        sync_client=sync_client,
+        notification_source=_FailingAsyncNotifier(OperationalError("pubsub unavailable")),
+        sync_notification_source=_FailingSyncNotifier(ConnectionFailure("socket closed")),
+    )
+
+    with caplog.at_level(logging.WARNING, logger=resp_queue_mod.__name__):
+        async_env = await backend.enqueue(TaskEnvelope(task_id="w-async", task_name="job", lane="io"))
+        sync_env = backend.enqueue_sync(TaskEnvelope(task_id="w-sync", task_name="job", lane="agent"))
+
+    assert async_env.receipt_handle is not None
+    assert sync_env.receipt_handle == "1-1"
+    assert len(async_client._streams["vtb:queue:lane:io"]) == 1
+    assert len(sync_client.added) == 1
+    warning_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any("io" in msg and "pubsub unavailable" in msg for msg in warning_messages)
+    assert any("agent" in msg and "socket closed" in msg for msg in warning_messages)
+
+    buggy_backend = backend_cls(
+        QueueConfig(backend_url=backend_url),
+        client=FakeRedisStreamClient(),
+        sync_client=_MinimalSyncClient(),
+        notification_source=_FailingAsyncNotifier(TypeError("unexpected bug")),
+        sync_notification_source=_FailingSyncNotifier(TypeError("unexpected sync bug")),
+    )
+    with pytest.raises(TypeError, match="unexpected bug"):
+        await buggy_backend.enqueue(TaskEnvelope(task_id="w-bug-a", task_name="job", lane="io"))
+    with pytest.raises(TypeError, match="unexpected sync bug"):
+        buggy_backend.enqueue_sync(TaskEnvelope(task_id="w-bug-s", task_name="job", lane="io"))
+
+
+@pytest.mark.anyio
+async def test_resp_dequeue_ignores_busygroup_and_propagates_other_xgroup_create_errors() -> None:
+    """xgroup_create ignores BUSYGROUP DatabaseError and re-raises every other error."""
+
+    class _XGroupErrorClient(FakeRedisStreamClient):
+        def __init__(self, exc: Exception) -> None:
             super().__init__()
-            self.executed_sql: list[str] = []
+            self._exc = exc
 
-        async def execute(self, query: str, *params: Any) -> int:
-            self.executed_sql.append(query)
-            return await super().execute(query, *params)
+        async def xgroup_create(self, stream: str, group: str, id: str = "$", mkstream: bool = False) -> bool:
+            del stream, group, id, mkstream
+            raise self._exc
 
-    executor = _RecordingPostgresExecutor()
-    owner = PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor)
-    other = PostgreSQLQueueBackend(QueueConfig(backend_url="postgres://fake"), executor=executor)
+    busy_client = _XGroupErrorClient(ProgrammingError("BUSYGROUP Consumer Group name already exists"))
+    busy_backend = RedisQueueBackend(QueueConfig(backend_url="redis://127.0.0.1:6379/0"), client=busy_client)
+    await busy_backend.enqueue(TaskEnvelope(task_id="bg-1", task_name="work", lane="io"))
+    claimed = await busy_backend.dequeue(["io"], batch_size=1)
+    assert [env.task_id for env in claimed] == ["bg-1"]
 
-    await owner.enqueue(TaskEnvelope(task_id="pg-cte-1", task_name="work", lane="io", max_retries=1))
-    claimed = (await owner.dequeue(["io"], batch_size=1))[0]
-    executor.executed_sql.clear()
+    wrongtype_backend = RedisQueueBackend(
+        QueueConfig(backend_url="redis://127.0.0.1:6379/0"),
+        client=_XGroupErrorClient(
+            ProgrammingError("WRONGTYPE Operation against a key holding the wrong kind of value")
+        ),
+    )
+    with pytest.raises(ProgrammingError, match="WRONGTYPE"):
+        await wrongtype_backend.dequeue(["io"], batch_size=1)
 
-    assert await other.nack(claimed, error="fenced", send_to_dlq=True) is None
-    assert len(executor.executed_sql) == 1
-    assert "WITH del AS" in executor.executed_sql[0]
-    assert "INSERT INTO vertebra_queue_dlq" in executor.executed_sql[0]
-    assert await owner.list_dlq() == []
+    readonly_backend = ValkeyQueueBackend(
+        QueueConfig(backend_url="valkey://127.0.0.1:6379/0"),
+        client=_XGroupErrorClient(OperationalError("READONLY You can't write against a read only replica.")),
+    )
+    with pytest.raises(OperationalError, match="READONLY"):
+        await readonly_backend.dequeue(["io"], batch_size=1)
 
-    executor.executed_sql.clear()
-    dlq_entry = await owner.nack(claimed, error="fatal", send_to_dlq=True)
-    assert dlq_entry is not None
-    assert len(executor.executed_sql) == 1
-    assert "WITH del AS" in executor.executed_sql[0]
-    assert len(await owner.list_dlq()) == 1
+    non_client_backend = RedisQueueBackend(
+        QueueConfig(backend_url="redis://127.0.0.1:6379/0"),
+        client=_XGroupErrorClient(RuntimeError("BUSYGROUP spoofed")),
+    )
+    with pytest.raises(RuntimeError, match="BUSYGROUP spoofed"):
+        await non_client_backend.dequeue(["io"], batch_size=1)
+
+
+@pytest.mark.anyio
+async def test_resp_stream_adapters_share_identical_members_and_valkey_aclose_awaits_directly() -> None:
+    """Redis and Valkey stream adapters delegate shared RESP operations and close their underlying clients."""
+
+    class _FakeAsyncRESPClient:
+        def __init__(self) -> None:
+            self.kv: dict[str, bytes] = {}
+            self.calls: list[tuple[str, Any]] = []
+            self.closed = False
+
+        async def xgroup_create(self, stream: str, group: str, id: str = "$", mkstream: bool = False) -> bool:
+            self.calls.append(("xgroup_create", (stream, group, id, mkstream)))
+            return True
+
+        async def xadd(
+            self,
+            stream: str,
+            fields: Any,
+            id: str = "*",
+            maxlen: int | None = None,
+            approximate: bool = True,
+        ) -> bytes:
+            self.calls.append(("xadd", (stream, fields, id, maxlen, approximate)))
+            return b"1-0"
+
+        async def xack(self, stream: str, group: str, ids: list[str]) -> int:
+            self.calls.append(("xack", (stream, group, ids)))
+            return len(ids)
+
+        async def xautoclaim(
+            self,
+            stream: str,
+            group: str,
+            consumer: str,
+            min_idle_time: int,
+            start_id: str = "0-0",
+            count: int | None = None,
+        ) -> tuple[bytes, list[tuple[bytes, list[tuple[bytes, bytes]]]], list[bytes]]:
+            self.calls.append(("xautoclaim", (stream, group, consumer, min_idle_time, start_id, count)))
+            return b"0-0", [(b"1-0", [(b"payload", b"{}")])], [b"0-9"]
+
+        async def xdel(self, stream: str, ids: list[str]) -> int:
+            self.calls.append(("xdel", (stream, ids)))
+            return len(ids)
+
+        async def set(self, key: str, value: str, nx: bool = False, px: int | None = None) -> bool:
+            self.calls.append(("set", (key, value, nx, px)))
+            self.kv[key] = value.encode("utf-8")
+            return True
+
+        async def get(self, key: str) -> bytes | None:
+            return self.kv.get(key)
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    class _FakeSyncRESPClient:
+        def __init__(self) -> None:
+            self.kv: dict[str, bytes] = {}
+            self.published: list[tuple[str, Any]] = []
+            self.closed = False
+
+        def xadd(
+            self,
+            stream: str,
+            fields: Any,
+            id: str = "*",
+            maxlen: int | None = None,
+            approximate: bool = True,
+        ) -> bytes:
+            del stream, fields, id, maxlen, approximate
+            return b"2-0"
+
+        def zadd(self, key: str, mapping: Any) -> int:
+            del key, mapping
+            return 1
+
+        def set(self, key: str, value: str, nx: bool = False, px: int | None = None) -> bool:
+            del nx, px
+            self.kv[key] = value.encode("utf-8")
+            return True
+
+        def get(self, key: str) -> bytes | None:
+            return self.kv.get(key)
+
+        def publish(self, channel: str, message: Any) -> int:
+            self.published.append((channel, message))
+            return 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    for adapter_cls in (redis_queue_mod._RedisStreamAdapter, valkey_queue_mod._ValkeyStreamAdapter):
+        raw_async = _FakeAsyncRESPClient()
+        adapter = adapter_cls(raw_async)
+        assert await adapter.xgroup_create("lane:io", "workers", id="0", mkstream=True) is True
+        assert await adapter.xadd("lane:io", {"payload": "{}"}) == "1-0"
+        assert await adapter.xack("lane:io", "workers", "1-0") == 1
+        next_id, entries, deleted = await adapter.xautoclaim("lane:io", "workers", "w-1", 1000)
+        assert next_id == "0-0"
+        assert entries == [("1-0", {"payload": b"{}"})]
+        assert deleted == ["0-9"]
+        assert await adapter.xdel("lane:io", "1-0") == 1
+        assert await adapter.set("lease:1", "w-1", nx=True, px=5000) is True
+        assert await adapter.get("lease:1") == "w-1"
+        await adapter.aclose()
+        assert raw_async.closed is True
+
+    for sync_adapter_cls in (redis_queue_mod._SyncRedisStreamAdapter, valkey_queue_mod._SyncValkeyStreamAdapter):
+        raw_sync = _FakeSyncRESPClient()
+        sync_adapter = sync_adapter_cls(raw_sync)
+        assert sync_adapter.xadd("lane:io", {"payload": "{}"}) == "2-0"
+        assert sync_adapter.zadd("scheduled", {"job-1": 10.0}) == 1
+        assert sync_adapter.set("lease:2", "w-2", nx=True, px=1000) is True
+        assert sync_adapter.get("lease:2") == "w-2"
+        assert sync_adapter.publish("wakeup", "io") == 1
+        assert raw_sync.published == [("wakeup", "io")]
+        sync_adapter.close()
+        assert raw_sync.closed is True
+
+
+@pytest.mark.parametrize(
+    ("corrupt_payload", "cause_type"),
+    [
+        pytest.param(b"{not-valid-json", msgspec.DecodeError, id="invalid-json"),
+        pytest.param(b"{}", msgspec.ValidationError, id="missing-envelope-fields"),
+    ],
+)
+def test_decode_entry_envelope_raises_on_corrupt_payload(
+    corrupt_payload: bytes,
+    cause_type: type[Exception],
+) -> None:
+    """decode_entry_envelope raises msgspec.DecodeError naming job_id and task_name instead of returning empty args."""
+    entry = QueueEntry(
+        job_id="job-corrupt-42",
+        queue="io",
+        task_name="orders.charge",
+        payload=corrupt_payload,
+        attempt=2,
+        max_attempts=3,
+    )
+    with pytest.raises(msgspec.DecodeError) as exc_info:
+        sql_queue_mod.decode_entry_envelope(entry, receipt_handle="job-corrupt-42:2")
+
+    message = str(exc_info.value)
+    assert "job-corrupt-42" in message
+    assert "orders.charge" in message
+    assert isinstance(exc_info.value.__cause__, cause_type)
+
+
+@pytest.mark.anyio
+async def test_sql_queue_backend_dequeue_propagates_corrupt_payload_error() -> None:
+    """SQL queue backends propagate payload decode errors on dequeue instead of yielding empty-args envelopes."""
+    store = StatefulAsyncQueueStore()
+    await store.enqueue(
+        QueueEntry(
+            job_id="job-bad-row",
+            queue="io",
+            task_name="billing.invoice",
+            payload=b"<<<corrupt>>>",
+            attempt=1,
+            max_attempts=3,
+        )
+    )
+    backend = PostgreSQLQueueBackend(
+        QueueConfig(backend_url="postgresql://localhost:5432/vtb"),
+        store=cast("Any", store),
+    )
+    with pytest.raises(msgspec.DecodeError) as exc_info:
+        await backend.dequeue(["io"], batch_size=1)
+
+    message = str(exc_info.value)
+    assert "job-bad-row" in message
+    assert "billing.invoice" in message
+
+
+def test_decode_entry_envelope_valid_payload_and_overrides() -> None:
+    """decode_entry_envelope decodes valid envelopes and applies receipt_handle and attempt overrides."""
+    original = TaskEnvelope(
+        task_id="job-valid-7",
+        task_name="emails.deliver",
+        lane="io",
+        args=(10, "ok"),
+        kwargs={"priority": "high"},
+        attempt=1,
+        max_retries=5,
+    )
+    entry = QueueEntry(
+        job_id="job-valid-7",
+        queue="io",
+        task_name="emails.deliver",
+        payload=encode_json_bytes(original),
+        attempt=3,
+        max_attempts=5,
+    )
+
+    plain = sql_queue_mod.decode_entry_envelope(entry)
+    assert plain.task_id == "job-valid-7"
+    assert plain.task_name == "emails.deliver"
+    assert plain.args == (10, "ok")
+    assert plain.kwargs == {"priority": "high"}
+    assert plain.attempt == 1
+    assert plain.receipt_handle is None
+
+    with_handle = sql_queue_mod.decode_entry_envelope(entry, receipt_handle="job-valid-7:3")
+    assert with_handle.attempt == 3
+    assert with_handle.receipt_handle == "job-valid-7:3"
+    assert with_handle.args == (10, "ok")
+    assert with_handle.kwargs == {"priority": "high"}
+
+    with_both = sql_queue_mod.decode_entry_envelope(entry, receipt_handle="custom:9", attempt_override=9)
+    assert with_both.attempt == 9
+    assert with_both.receipt_handle == "custom:9"
+
+    with_attempt_only = sql_queue_mod.decode_entry_envelope(entry, attempt_override=4)
+    assert with_attempt_only.attempt == 4
+    assert with_attempt_only.receipt_handle is None

@@ -45,12 +45,12 @@ class AutowireLoader:
 
     @property
     def controllers(self) -> tuple[type[Any], ...]:
-        """Return discovered controller classes."""
+        """Discovered controller and router classes in scan order."""
         return tuple(self._controllers)
 
     @property
     def services(self) -> tuple[type[Any], ...]:
-        """Return discovered service and repository classes."""
+        """Discovered service and repository classes in scan order."""
         return tuple(self._services)
 
     def scan(self) -> tuple[tuple[type[Any], ...], tuple[type[Any], ...]]:
@@ -127,12 +127,12 @@ class AutowirePlugin(InitPlugin):
 
     @property
     def config(self) -> AutowireConfig:
-        """Return the autowire scanning configuration."""
+        """Domain package autowire scanning configuration."""
         return self._config
 
     @property
     def loader(self) -> AutowireLoader:
-        """Return the underlying startup autowire loader."""
+        """Startup autowire loader holding discovered controllers and services."""
         return self._loader
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:

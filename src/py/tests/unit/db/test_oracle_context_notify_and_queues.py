@@ -868,13 +868,18 @@ async def test_async_oracle_queue_store_extended_capabilities_and_dlq_replay() -
     assert "WHERE" not in list_sql
     assert list_params == {"limit_val": 15}
 
+    from vertebra.framework.queues.base import TaskEnvelope
+    from vertebra.utils.serializers import encode_json_bytes
+
     backend = OracleQueueBackend(store=store)
     drv.select_rows = [
         {
             "JOB_ID": "dlq-1",
             "QUEUE": "io",
             "TASK_NAME": "tasks.fail",
-            "PAYLOAD": b"{}",
+            "PAYLOAD": encode_json_bytes(
+                TaskEnvelope(task_id="dlq-1", task_name="tasks.fail", lane="io", attempt=3, max_retries=3)
+            ),
             "ATTEMPT": 3,
             "MAX_ATTEMPTS": 3,
             "LEASE_UNTIL_MS": 0,

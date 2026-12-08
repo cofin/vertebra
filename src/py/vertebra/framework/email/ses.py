@@ -21,10 +21,6 @@ from vertebra.framework.email.providers import (
 from vertebra.framework.email.smtp import SMTPEmailTransport
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
-_py_sign_headers: Any = None
-with contextlib.suppress(ImportError, AttributeError):
-    from vertebra._storage import py_sign_aws_sigv4_headers as _py_sign_headers
-
 if TYPE_CHECKING:
     from vertebra.framework.email.base import EmailConfig, EmailMessage
 
@@ -50,6 +46,41 @@ class SESEmailTransport(_RetryableRestTransport):
         else:
             self._endpoint_url = f"https://email.{config.aws_region}.amazonaws.com/v2/email/outbound-emails"
         self._smtp_helper = SMTPEmailTransport(config)
+
+    async def send(
+        self,
+        message: EmailMessage,
+        *,
+        timestamp: int | None = None,
+    ) -> EmailReceipt:
+        """Dispatch single message via AWS SES v2 outbound-emails endpoint."""
+        payload = self._build_payload(message)
+        body = encode_json_bytes(payload)
+        headers = self._sign_headers(self._endpoint_url, body, timestamp=timestamp)
+        resp = await self._request_with_retry(
+            "POST",
+            self._endpoint_url,
+            headers=headers,
+            body=body,
+        )
+
+        data = decode_json(resp.body)
+        raw_dict = data if isinstance(data, dict) else {}
+        msg_id = str(raw_dict.get("MessageId") or uuid.uuid4().hex)
+        return EmailReceipt(
+            message_id=msg_id,
+            provider="ses",
+            accepted_recipients=tuple(message.to),
+            raw_response=raw_dict,
+        )
+
+    async def send_batch(self, messages: Sequence[EmailMessage]) -> list[EmailReceipt]:
+        """Dispatch multiple messages sequentially."""
+        receipts: list[EmailReceipt] = []
+        for msg in messages:
+            receipt = await self.send(msg)
+            receipts.append(receipt)
+        return receipts
 
     def _build_payload(self, message: EmailMessage) -> dict[str, Any]:
         """Convert EmailMessage into SES v2 outbound email request payload."""
@@ -108,22 +139,19 @@ class SESEmailTransport(_RetryableRestTransport):
         session_token = self._config.aws_session_token
 
         if _py_sign_headers is not None:
-            try:
-                res: dict[str, str] = _py_sign_headers(
-                    "ses",
-                    self._config.aws_region,
-                    access_key,
-                    secret_key,
-                    "POST",
-                    endpoint_url,
-                    body_bytes,
-                    "application/json",
-                    timestamp,
-                    session_token,
-                )
-                return res
-            except Exception:
-                pass
+            res: dict[str, str] = _py_sign_headers(
+                "ses",
+                self._config.aws_region,
+                access_key,
+                secret_key,
+                "POST",
+                endpoint_url,
+                body_bytes,
+                "application/json",
+                timestamp,
+                session_token,
+            )
+            return res
 
         return self._fallback_sigv4(
             endpoint_url,
@@ -208,37 +236,7 @@ class SESEmailTransport(_RetryableRestTransport):
             headers["x-amz-security-token"] = session_token
         return headers
 
-    async def send(
-        self,
-        message: EmailMessage,
-        *,
-        timestamp: int | None = None,
-    ) -> EmailReceipt:
-        """Dispatch single message via AWS SES v2 outbound-emails endpoint."""
-        payload = self._build_payload(message)
-        body = encode_json_bytes(payload)
-        headers = self._sign_headers(self._endpoint_url, body, timestamp=timestamp)
-        resp = await self._request_with_retry(
-            "POST",
-            self._endpoint_url,
-            headers=headers,
-            body=body,
-        )
 
-        data = decode_json(resp.body)
-        raw_dict = data if isinstance(data, dict) else {}
-        msg_id = str(raw_dict.get("MessageId") or uuid.uuid4().hex)
-        return EmailReceipt(
-            message_id=msg_id,
-            provider="ses",
-            accepted_recipients=tuple(message.to),
-            raw_response=raw_dict,
-        )
-
-    async def send_batch(self, messages: Sequence[EmailMessage]) -> list[EmailReceipt]:
-        """Dispatch multiple messages sequentially."""
-        receipts: list[EmailReceipt] = []
-        for msg in messages:
-            receipt = await self.send(msg)
-            receipts.append(receipt)
-        return receipts
+_py_sign_headers: Any = None
+with contextlib.suppress(ImportError, AttributeError):
+    from vertebra._storage import py_sign_aws_sigv4_headers as _py_sign_headers

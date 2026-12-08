@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Callable, Mapping, Sequence
-from typing import Annotated, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, cast
 from uuid import UUID
 
 import msgspec
@@ -22,6 +22,9 @@ from vertebra.framework.params import LayerParameters, ParameterKwarg, coerce_la
 from vertebra.framework.procedures import Procedure
 from vertebra.server._routing import PARAM_CONVERTERS
 from vertebra.server._routing import make_handler_id as _make_handler_id
+
+if TYPE_CHECKING:
+    from vertebra._vertebra import Request
 
 __all__ = (
     "PARAM_CONVERTERS",
@@ -50,8 +53,6 @@ __all__ = (
 type DependencyInput = Mapping[DependencyKey, Provider | Callable[..., Any]] | Sequence[Provider] | None
 type ParametersInput = LayerParameters | Sequence[ParameterKwarg] | None
 type TypeEncodersInput = Mapping[Any, Callable[[Any], Any]] | None
-
-_SUPPORTED_PARAM_TYPES = {"str", "string", "int", "i64", "u64", "float", "f64", "bool", "uuid", "path"}
 
 
 class ParamSpec(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
@@ -143,7 +144,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
         type_encoders: TypeEncodersInput = None,
     ) -> Route:
         """Return a copy of this Route merging parent prefix, dependencies, guards, and layered metadata."""
-        normalized_prefix = _normalize_prefix(prefix)
+        normalized_prefix = normalize_prefix(prefix)
         normalized_path = _normalize_path(self.path, preserve_trailing_slash=self.preserve_trailing_slash)
         if normalized_prefix:
             new_path = normalized_prefix if normalized_path == "/" else f"{normalized_prefix}{normalized_path}"
@@ -215,7 +216,7 @@ class Controller:
                     bound_fn: Callable[..., Any] = getattr(resolved_instance, attr_name)
                 else:
                     ctrl_key = f"__controller_{cls.__qualname__}__"
-                    bound_fn = _bind_controller_method(raw_val, cls, ctrl_key)
+                    bound_fn = cls._bind_controller_method(raw_val, cls, ctrl_key)
                 for route_def in route_defs:
                     collected.append(
                         route_def.with_context(
@@ -248,7 +249,7 @@ class Controller:
                     bound_fn = raw_val.fn.__get__(resolved_instance, cls)
                 else:
                     ctrl_key = f"__controller_{cls.__qualname__}__"
-                    bound_fn = _bind_controller_method(raw_val.fn, cls, ctrl_key)
+                    bound_fn = cls._bind_controller_method(raw_val.fn, cls, ctrl_key)
                 collected.append(
                     raw_val.with_context(
                         fn=bound_fn,
@@ -274,6 +275,48 @@ class Controller:
         ctrl_key = f"__controller_{cls.__qualname__}__"
         merged_deps[ctrl_key] = Provider(cls, key=ctrl_key, kind="named", scope="request")
         return None, merged_deps
+
+    @staticmethod
+    def _bind_controller_method(
+        raw_fn: Callable[..., Any],
+        ctrl_cls: type[Controller],
+        ctrl_dep_key: str,
+    ) -> Callable[..., Any]:
+        """Wrap an unbound Controller method so self is resolved via DI per request."""
+        sig = inspect.signature(raw_fn)
+        params = list(sig.parameters.values())
+        ctrl_ann: Any = Annotated[ctrl_cls, Dependency(ctrl_dep_key)]
+        if params and params[0].name == "self":
+            new_self_param = params[0].replace(
+                name="_controller_self",
+                annotation=ctrl_ann,
+            )
+            new_params = [new_self_param, *params[1:]]
+        else:
+            new_params = params
+
+        new_sig = sig.replace(parameters=new_params)
+        raw_annotations = dict(getattr(raw_fn, "__annotations__", {}) or {})
+        raw_annotations.pop("self", None)
+        raw_annotations["_controller_self"] = ctrl_ann
+
+        if inspect.iscoroutinefunction(raw_fn):
+
+            @functools.wraps(raw_fn)
+            async def _async_bound(_controller_self: Any, *args: Any, **kwargs: Any) -> Any:
+                return await raw_fn(_controller_self, *args, **kwargs)
+
+            cast("Any", _async_bound).__signature__ = new_sig
+            _async_bound.__annotations__ = raw_annotations
+            return _async_bound
+
+        @functools.wraps(raw_fn)
+        def _sync_bound(_controller_self: Any, *args: Any, **kwargs: Any) -> Any:
+            return raw_fn(_controller_self, *args, **kwargs)
+
+        cast("Any", _sync_bound).__signature__ = new_sig
+        _sync_bound.__annotations__ = raw_annotations
+        return _sync_bound
 
 
 class Router:
@@ -306,7 +349,7 @@ class Router:
         type_encoders: TypeEncodersInput = None,
     ) -> None:
         """Initialize a Router with optional path, route_handlers, dependencies, guards, and layered metadata."""
-        self.path = _normalize_prefix(path)
+        self.path = normalize_prefix(path)
         self.dependencies: dict[DependencyKey, Provider] = coerce_dependencies(dependencies)
         self.guards: tuple[Callable[..., Any], ...] = tuple(guards) if guards else ()
         self.tags: tuple[str, ...] = tuple(tags)
@@ -320,27 +363,6 @@ class Router:
         self.procedures: list[Procedure] = []
         for item in route_handlers:
             self.register(item)
-
-    def _bind_route(self, target_route: Route) -> Route:
-        """Layer this Router's path, dependencies, guards, tags, and metadata around ``target_route``."""
-        return target_route.with_context(
-            prefix=self.path,
-            dependencies=self.dependencies,
-            guards=self.guards,
-            tags=self.tags,
-            exception_handlers=self.exception_handlers,
-            opt=self.opt,
-            parameters=self.parameters,
-            type_encoders=self.type_encoders,
-        )
-
-    def _bind_procedure(self, proc: Procedure) -> Procedure:
-        """Layer this Router's dependencies, guards, and metadata around ``proc``."""
-        return proc.with_context(
-            dependencies=self.dependencies,
-            guards=self.guards,
-            opt=self.opt,
-        )
 
     def register(self, target: Any) -> Any:
         """Register a Route, decorated handler, Controller (class or instance), Procedure, or nested Router."""
@@ -379,6 +401,27 @@ class Router:
         for route_def in routes:
             self.routes.append(self._bind_route(route_def))
         return target
+
+    def _bind_route(self, target_route: Route) -> Route:
+        """Layer this Router's path, dependencies, guards, tags, and metadata around ``target_route``."""
+        return target_route.with_context(
+            prefix=self.path,
+            dependencies=self.dependencies,
+            guards=self.guards,
+            tags=self.tags,
+            exception_handlers=self.exception_handlers,
+            opt=self.opt,
+            parameters=self.parameters,
+            type_encoders=self.type_encoders,
+        )
+
+    def _bind_procedure(self, proc: Procedure) -> Procedure:
+        """Layer this Router's dependencies, guards, and metadata around ``proc``."""
+        return proc.with_context(
+            dependencies=self.dependencies,
+            guards=self.guards,
+            opt=self.opt,
+        )
 
 
 def route(
@@ -661,6 +704,33 @@ def extract_path_params(template: str, path: str) -> dict[str, Any]:
     return _extract_params_from_segments(segments, _normalize_path(path))
 
 
+def normalize_prefix(prefix: str) -> str:
+    """Normalize a router prefix to start with '/' and omit trailing '/'."""
+    if not prefix:
+        return ""
+    prefix = prefix.strip()
+    if prefix == "/":
+        return ""
+    if not prefix.startswith("/"):
+        prefix = f"/{prefix}"
+    return prefix.rstrip("/")
+
+
+def normalize_path(path: str, *, preserve_trailing_slash: bool = False) -> str:
+    """Normalize a route path to start with '/'."""
+    if not path:
+        return "/"
+    if not path.startswith("/"):
+        return f"/{path}"
+    if len(path) > 1 and path.endswith("/") and not preserve_trailing_slash:
+        return path.rstrip("/")
+    return path
+
+
+_SUPPORTED_PARAM_TYPES = {"str", "string", "int", "i64", "u64", "float", "f64", "bool", "uuid", "path"}
+_normalize_path = normalize_path
+
+
 def _route(
     method: str,
     path: str,
@@ -689,77 +759,6 @@ def _route(
         parameters=parameters,
         type_encoders=type_encoders,
     )
-
-
-def _bind_controller_method(
-    raw_fn: Callable[..., Any],
-    ctrl_cls: type[Controller],
-    ctrl_dep_key: str,
-) -> Callable[..., Any]:
-    """Wrap an unbound Controller method so self is resolved via DI per request."""
-    sig = inspect.signature(raw_fn)
-    params = list(sig.parameters.values())
-    ctrl_ann: Any = Annotated[ctrl_cls, Dependency(ctrl_dep_key)]
-    if params and params[0].name == "self":
-        new_self_param = params[0].replace(
-            name="_controller_self",
-            annotation=ctrl_ann,
-        )
-        new_params = [new_self_param, *params[1:]]
-    else:
-        new_params = params
-
-    new_sig = sig.replace(parameters=new_params)
-    raw_annotations = dict(getattr(raw_fn, "__annotations__", {}) or {})
-    raw_annotations.pop("self", None)
-    raw_annotations["_controller_self"] = ctrl_ann
-
-    if inspect.iscoroutinefunction(raw_fn):
-
-        @functools.wraps(raw_fn)
-        async def _async_bound(_controller_self: Any, *args: Any, **kwargs: Any) -> Any:
-            return await raw_fn(_controller_self, *args, **kwargs)
-
-        cast("Any", _async_bound).__signature__ = new_sig
-        _async_bound.__annotations__ = raw_annotations
-        return _async_bound
-
-    @functools.wraps(raw_fn)
-    def _sync_bound(_controller_self: Any, *args: Any, **kwargs: Any) -> Any:
-        return raw_fn(_controller_self, *args, **kwargs)
-
-    cast("Any", _sync_bound).__signature__ = new_sig
-    _sync_bound.__annotations__ = raw_annotations
-    return _sync_bound
-
-
-def normalize_prefix(prefix: str) -> str:
-    """Normalize a router prefix to start with '/' and omit trailing '/'."""
-    if not prefix:
-        return ""
-    prefix = prefix.strip()
-    if prefix == "/":
-        return ""
-    if not prefix.startswith("/"):
-        prefix = f"/{prefix}"
-    return prefix.rstrip("/")
-
-
-_normalize_prefix = normalize_prefix
-
-
-def normalize_path(path: str, *, preserve_trailing_slash: bool = False) -> str:
-    """Normalize a route path to start with '/'."""
-    if not path:
-        return "/"
-    if not path.startswith("/"):
-        return f"/{path}"
-    if len(path) > 1 and path.endswith("/") and not preserve_trailing_slash:
-        return path.rstrip("/")
-    return path
-
-
-_normalize_path = normalize_path
 
 
 def _split_path(path: str) -> list[str]:
@@ -877,7 +876,7 @@ def _param_converter(param_type: str) -> Callable[[str], Any] | None:
     return functools.partial(_coerce_param, param_type)
 
 
-def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> Callable[[Any], dict[str, Any]]:
+def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> Callable[[Request], dict[str, Any]]:
     """Return a per-request path parameter extractor for one compiled route template.
 
     A request from the native router carries its matched values on `Request.path_params`; the
@@ -889,8 +888,8 @@ def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> Callable[[
         (segment.name, _param_converter(segment.param_type)) for segment in segments if isinstance(segment, ParamSpec)
     )
 
-    def extract(request: Any) -> dict[str, Any]:
-        matched = getattr(request, "path_params", None)
+    def extract(request: Request) -> dict[str, Any]:
+        matched = request.path_params
         if matched:
             params: dict[str, Any] = {}
             for name, convert in specs:
@@ -900,7 +899,7 @@ def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> Callable[[
                 params[name] = raw if convert is None else convert(raw)
             else:
                 return params
-        return _extract_params_from_segments(segments, getattr(request, "path", "/"))
+        return _extract_params_from_segments(segments, request.path)
 
     return extract
 

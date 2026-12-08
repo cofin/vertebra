@@ -14,63 +14,12 @@ from zoneinfo import ZoneInfo
 import msgspec
 
 if TYPE_CHECKING:
-    from vertebra.framework.queues.base import QueueService
+    from vertebra.framework.queues.service import QueueService
 
 __all__ = (
     "CronExpression",
     "CronScheduler",
 )
-
-
-def _parse_field(
-    raw: str,
-    min_val: int,
-    max_val: int,
-    *,
-    is_dow: bool = False,
-) -> frozenset[int]:
-    """Parse a single cron field expression into a set of allowed integer values."""
-    values: set[int] = set()
-    parts = raw.strip().split(",")
-    for part in parts:
-        step = 1
-        if "/" in part:
-            subparts = part.split("/", 1)
-            step = int(subparts[1])
-            if step <= 0:
-                msg = f"Step must be positive in cron field: {raw!r}"
-                raise ValueError(msg)
-            range_expr = subparts[0]
-        else:
-            range_expr = part
-
-        if range_expr == "*":
-            start_val, end_val = min_val, max_val
-        elif "-" in range_expr:
-            start_s, end_s = range_expr.split("-", 1)
-            start_val = int(start_s)
-            end_val = int(end_s)
-        else:
-            val = int(range_expr)
-            if is_dow and val == 7:
-                val = 0
-            if val < min_val or val > max_val:
-                msg = f"Value {val} out of bounds [{min_val}, {max_val}] in cron field: {raw!r}"
-                raise ValueError(msg)
-            values.add(val)
-            continue
-
-        if start_val < min_val or end_val > max_val or start_val > end_val:
-            msg = f"Range {start_val}-{end_val} out of bounds in cron field: {raw!r}"
-            raise ValueError(msg)
-
-        for v in range(start_val, end_val + 1, step):
-            if is_dow and v == 7:
-                values.add(0)
-            else:
-                values.add(v)
-
-    return frozenset(values)
 
 
 class CronExpression(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_hash=True):
@@ -90,11 +39,11 @@ class CronExpression(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_
             msg = f"Expected exactly 5 fields in cron expression, got {len(fields)}: {expression!r}"
             raise ValueError(msg)
 
-        mins = _parse_field(fields[0], 0, 59)
-        hrs = _parse_field(fields[1], 0, 23)
-        dom = _parse_field(fields[2], 1, 31)
-        mon = _parse_field(fields[3], 1, 12)
-        dow = _parse_field(fields[4], 0, 7, is_dow=True)
+        mins = cls._parse_field(fields[0], 0, 59)
+        hrs = cls._parse_field(fields[1], 0, 23)
+        dom = cls._parse_field(fields[2], 1, 31)
+        mon = cls._parse_field(fields[3], 1, 12)
+        dow = cls._parse_field(fields[4], 0, 7, is_dow=True)
 
         return cls(
             minutes=mins,
@@ -116,14 +65,56 @@ class CronExpression(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_
             and dow in self.days_of_week
         )
 
+    @staticmethod
+    def _parse_field(
+        raw: str,
+        min_val: int,
+        max_val: int,
+        *,
+        is_dow: bool = False,
+    ) -> frozenset[int]:
+        """Parse a single cron field expression into a set of allowed integer values."""
+        values: set[int] = set()
+        parts = raw.strip().split(",")
+        for part in parts:
+            step = 1
+            if "/" in part:
+                subparts = part.split("/", 1)
+                step = int(subparts[1])
+                if step <= 0:
+                    msg = f"Step must be positive in cron field: {raw!r}"
+                    raise ValueError(msg)
+                range_expr = subparts[0]
+            else:
+                range_expr = part
 
-class _RegisteredSchedule(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Internal registration model for named cron schedules."""
+            if range_expr == "*":
+                start_val, end_val = min_val, max_val
+            elif "-" in range_expr:
+                start_s, end_s = range_expr.split("-", 1)
+                start_val = int(start_s)
+                end_val = int(end_s)
+            else:
+                val = int(range_expr)
+                if is_dow and val == 7:
+                    val = 0
+                if val < min_val or val > max_val:
+                    msg = f"Value {val} out of bounds [{min_val}, {max_val}] in cron field: {raw!r}"
+                    raise ValueError(msg)
+                values.add(val)
+                continue
 
-    name: str
-    cron_expr: str
-    task_name: str
-    kwargs: dict[str, Any]
+            if start_val < min_val or end_val > max_val or start_val > end_val:
+                msg = f"Range {start_val}-{end_val} out of bounds in cron field: {raw!r}"
+                raise ValueError(msg)
+
+            for v in range(start_val, end_val + 1, step):
+                if is_dow and v == 7:
+                    values.add(0)
+                else:
+                    values.add(v)
+
+        return frozenset(values)
 
 
 class CronScheduler:
@@ -156,7 +147,7 @@ class CronScheduler:
 
     @property
     def node_id(self) -> str:
-        """Return the unique scheduler node identifier."""
+        """Unique scheduler node identifier used for leader lease ownership."""
         return self._node_id
 
     def register(
@@ -273,3 +264,12 @@ class CronScheduler:
             await self.tick()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=check_interval_seconds)
+
+
+class _RegisteredSchedule(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Internal registration model for named cron schedules."""
+
+    name: str
+    cron_expr: str
+    task_name: str
+    kwargs: dict[str, Any]

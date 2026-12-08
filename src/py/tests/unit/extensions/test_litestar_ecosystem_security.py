@@ -180,6 +180,8 @@ def test_create_ingress_identity_mechanism() -> None:
 def test_rate_limit_guard_admission_and_rejection() -> None:
     """Verify RateLimitGuard admits calls up to capacity and rejects excess calls."""
     guard = RateLimitGuard(capacity=2, refill_rate_per_sec=0.1)
+    assert guard.capacity == 2
+    assert guard.refill_rate_per_sec == 0.1
     conn = MagicMock()
     conn.client.host = "127.0.0.1"
     handler = MagicMock()

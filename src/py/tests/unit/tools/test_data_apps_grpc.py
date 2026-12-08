@@ -27,7 +27,7 @@ from tools.benchmarks.apps.data_grpc import (
     grpc_registry,
 )
 
-from vertebra._vertebra import Response
+from vertebra._vertebra import Request, Response
 from vertebra.extensions.grpc import GrpcServiceRegistry, GrpcStatus, decode_lpm_frames, encode_lpm_frame
 from vertebra.utils.serializers import decode_json, decode_msgpack, encode_json_bytes, encode_msgpack_bytes
 
@@ -52,13 +52,15 @@ EXPECTED_NATIVE_PROCEDURES: tuple[str, ...] = (
 )
 
 
-class _GrpcStubRequest:
-    """Minimal request stub for invoking native Vertebra gRPC procedure handlers."""
-
-    def __init__(self, body: bytes, content_type: str = "application/grpc+json", request_id: int = 1) -> None:
-        self.body = body
-        self.headers = {"content-type": content_type}
-        self.request_id = request_id
+def _grpc_request(body: bytes, content_type: str = "application/grpc+json", request_id: int = 1) -> Request:
+    """Build a native Request for invoking Vertebra gRPC procedure handlers."""
+    return Request.from_parts(
+        method="POST",
+        path="/vertebra.rpc.ProcedureService",
+        headers=[("content-type", content_type)],
+        body=body,
+        request_id=request_id,
+    )
 
 
 async def _invoke_asgi_grpc(
@@ -332,7 +334,7 @@ def test_grpc_native_app_procedure_invocation_returns_framed_response(
         app = create_grpc_native_app(backend)
         handler = _find_route_handler(app, "POST", f"/vertebra.rpc.ProcedureService/{proc_name}")
         framed_req = encode_lpm_frame(encode_json_bytes(request_payload))
-        req = _GrpcStubRequest(body=framed_req, content_type="application/grpc+json")
+        req = _grpc_request(body=framed_req, content_type="application/grpc+json")
 
         response = asyncio.run(handler(req))
         assert isinstance(response, Response)
@@ -362,7 +364,7 @@ def test_grpc_native_app_object_procedures_and_count_clamping() -> None:
         queries_handler = _find_route_handler(app, "POST", "/vertebra.rpc.ProcedureService/get_queries")
 
         async def _exercise() -> None:
-            missing_req = _GrpcStubRequest(
+            missing_req = _grpc_request(
                 body=encode_lpm_frame(encode_json_bytes(ObjectKeyRequest(key="absent"))),
             )
             missing_resp = await get_handler(missing_req)
@@ -374,7 +376,7 @@ def test_grpc_native_app_object_procedures_and_count_clamping() -> None:
             )
 
             blob = b"native-h2c-object-payload"
-            put_req = _GrpcStubRequest(
+            put_req = _grpc_request(
                 body=encode_lpm_frame(encode_json_bytes(PutObjectRequest(key="item-1", payload=blob))),
             )
             put_resp = await put_handler(put_req)
@@ -384,7 +386,7 @@ def test_grpc_native_app_object_procedures_and_count_clamping() -> None:
                 size=len(blob),
             )
 
-            found_req = _GrpcStubRequest(
+            found_req = _grpc_request(
                 body=encode_lpm_frame(encode_json_bytes(ObjectKeyRequest(key="item-1"))),
             )
             found_resp = await get_handler(found_req)
@@ -395,13 +397,13 @@ def test_grpc_native_app_object_procedures_and_count_clamping() -> None:
                 found=True,
             )
 
-            clamped_low_req = _GrpcStubRequest(
+            clamped_low_req = _grpc_request(
                 body=encode_lpm_frame(encode_json_bytes(CountRequest(count=0))),
             )
             clamped_low_resp = await queries_handler(clamped_low_req)
             assert len(_decode_single_lpm_json(bytes(clamped_low_resp.body), WorldListResponse).worlds) == 1
 
-            clamped_high_req = _GrpcStubRequest(
+            clamped_high_req = _grpc_request(
                 body=encode_lpm_frame(encode_json_bytes(CountRequest(count=999))),
             )
             clamped_high_resp = await queries_handler(clamped_high_req)

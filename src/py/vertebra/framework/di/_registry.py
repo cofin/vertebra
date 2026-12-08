@@ -43,8 +43,6 @@ __all__ = (
     "coerce_dependencies",
 )
 
-_EMPTY_SEED_SET: frozenset[DependencyKey] = frozenset()
-
 
 class ValueGraphDivergence(msgspec.Struct, frozen=True, gc=False):
     """Structured record describing a provider graph mismatch across two registries in a shared scope."""
@@ -98,6 +96,8 @@ class ProviderPlan(msgspec.Struct, frozen=True, gc=False):
     """True when this provider or any transitive dependency opts into ``sync_to_thread``."""
     seed_specs: tuple[tuple[str, DependencyKey, int, Any], ...] = ()
     """Absence fallback policies for each entry in ``seed_params``."""
+    has_params: bool = False
+    """True when the provider requires any dependency, seed, request, or default kwargs."""
 
 
 class DIRegistry:
@@ -128,13 +128,13 @@ class DIRegistry:
     ) -> None:
         """Initialize a mutable dependency registry, optionally inheriting from a parent registry."""
         resolved_scopes = (
-            parent._scopes if (parent is not None and scopes is DEFAULT_SCOPES) else _validate_scopes(scopes)
+            parent._scopes if (parent is not None and scopes is DEFAULT_SCOPES) else self._validate_scopes(scopes)
         )
         self._name: str | None = name
         self._scopes: tuple[str, ...] = resolved_scopes
         self._scope_indices: dict[str, int] = {scope_name: idx for idx, scope_name in enumerate(resolved_scopes)}
         self._scope_seeds: dict[int, frozenset[DependencyKey]] = {}
-        self._di_plugins: tuple[Any, ...] = _dedupe_plugins(
+        self._di_plugins: tuple[Any, ...] = self._dedupe_plugins(
             parent._di_plugins if parent is not None else (), di_plugins
         )
         self._providers: dict[DependencyKey, Provider] = {}
@@ -154,37 +154,37 @@ class DIRegistry:
 
     @property
     def name(self) -> str | None:
-        """Return the optional diagnostic name assigned to this registry."""
+        """Optional diagnostic name assigned to this registry."""
         return self._name
 
     @property
     def scopes(self) -> tuple[str, ...]:
-        """Return the ordered scope chain from outermost to innermost."""
+        """Ordered scope chain from outermost to innermost."""
         return self._scopes
 
     @property
     def is_frozen(self) -> bool:
-        """Return True once the dependency graph has been validated and frozen."""
+        """Whether the dependency graph has been validated and frozen."""
         return self._frozen
 
     @property
     def providers(self) -> MappingProxyType[DependencyKey, Provider]:
-        """Return a read-only view of registered providers keyed by ``DependencyKey``."""
+        """Read-only view of registered providers keyed by ``DependencyKey``."""
         return self._providers_view
 
     @property
     def plans(self) -> MappingProxyType[DependencyKey, ProviderPlan]:
-        """Return a read-only view of compiled ``ProviderPlan`` descriptors."""
+        """Read-only view of compiled ``ProviderPlan`` descriptors."""
         return self._plans_view
 
     @property
     def topological_order(self) -> tuple[DependencyKey, ...]:
-        """Return dependency keys ordered with dependencies before dependents."""
+        """Dependency keys ordered with dependencies before dependents."""
         return self._topological_order
 
     @property
     def di_plugins(self) -> tuple[Any, ...]:
-        """Return the deduplicated sequence of DI plugins registered on this registry."""
+        """Deduplicated sequence of DI plugins registered on this registry."""
         return self._di_plugins
 
     def get_provider(self, key: DependencyKey) -> Provider | None:
@@ -205,7 +205,7 @@ class DIRegistry:
     ) -> Provider:
         """Register a single provider or callable under an explicit or inferred key."""
         self._require_mutable()
-        resolved = _coerce_single_registration(key_or_provider, provider, scope=scope)
+        resolved = self._coerce_single_registration(key_or_provider, provider, scope=scope)
         self._validate_provider_scope(resolved.resolved_key, resolved)
         self._providers[resolved.resolved_key] = resolved
         return resolved
@@ -340,7 +340,7 @@ class DIRegistry:
 
                     if target_provider.is_seed:
                         seed_params.append((binding.name, dep_key))
-                        seed_specs.append(_build_seed_spec(binding, dep_key))
+                        seed_specs.append(self._build_seed_spec(binding, dep_key))
                     else:
                         dep_params.append((binding.name, dep_key))
                     graph_deps.append(dep_key)
@@ -353,7 +353,7 @@ class DIRegistry:
                     if scope_index < seed_scope_index:
                         raise CaptiveDependencyError(key, provider.scope, seed_key, seed_provider.scope)
                     seed_params.append((binding.name, seed_key))
-                    seed_specs.append(_build_seed_spec(binding, seed_key))
+                    seed_specs.append(self._build_seed_spec(binding, seed_key))
                     graph_deps.append(seed_key)
                     continue
 
@@ -431,19 +431,23 @@ class DIRegistry:
             )
             self_requires_thread = bool(provider.sync_to_thread) and not provider.is_async and not provider.is_seed
             requires_thread = self_requires_thread or any(child.requires_thread for child in child_plans)
+            seed_entries = seed_params_by_key[key]
+            request_entries = request_params_by_key[key]
+            default_entries = default_params_by_key[key]
             compiled_plans[key] = ProviderPlan(
                 key=key,
                 provider=provider,
                 scope_index=self._scope_indices[provider.scope],
                 bindings=bindings_by_key[key],
                 dep_params=dep_entries,
-                seed_params=seed_params_by_key[key],
-                request_params=request_params_by_key[key],
-                default_params=default_params_by_key[key],
+                seed_params=seed_entries,
+                request_params=request_entries,
+                default_params=default_entries,
                 is_subgraph_async=is_subgraph_async,
                 is_subgraph_generator=is_subgraph_generator,
                 requires_thread=requires_thread,
                 seed_specs=seed_specs_by_key[key],
+                has_params=bool(dep_entries or seed_entries or request_entries or default_entries),
             )
 
         self._plans.clear()
@@ -628,6 +632,86 @@ class DIRegistry:
             )
             raise DIRegistrationError(msg)
 
+    @staticmethod
+    def _validate_scopes(scopes: Sequence[str]) -> tuple[str, ...]:
+        """Validate that ``scopes`` is a non-empty sequence of unique non-empty scope names."""
+        if isinstance(scopes, (str, bytes, bytearray)):
+            msg = "scopes must be a sequence of scope names, not a string"
+            raise DIRegistrationError(msg)
+        scope_tuple = tuple(scopes)
+        if not scope_tuple:
+            msg = "scopes must not be empty"
+            raise DIRegistrationError(msg)
+        seen: set[str] = set()
+        for name in scope_tuple:
+            if not isinstance(name, str) or not name:
+                msg = f"Each scope name must be a non-empty string, got {name!r}"
+                raise DIRegistrationError(msg)
+            if name in seen:
+                msg = f"Duplicate scope name {name!r} in scopes {scope_tuple!r}"
+                raise DIRegistrationError(msg)
+            seen.add(name)
+        return scope_tuple
+
+    @staticmethod
+    def _dedupe_plugins(existing: Sequence[Any], added: Sequence[Any]) -> tuple[Any, ...]:
+        """Merge plugin sequences while deduplicating instances by object identity."""
+        seen: set[int] = set()
+        merged: list[Any] = []
+        for plugin in (*existing, *added):
+            plugin_id = id(plugin)
+            if plugin_id in seen:
+                continue
+            seen.add(plugin_id)
+            merged.append(plugin)
+        return tuple(merged)
+
+    @staticmethod
+    def _coerce_single_registration(
+        key_or_provider: DependencyKey | Provider,
+        provider: Provider | Callable[..., Any] | None,
+        *,
+        scope: str | None,
+    ) -> Provider:
+        """Normalize ``DIRegistry.register(...)`` arguments into a single ``Provider``."""
+        if isinstance(key_or_provider, Provider):
+            if provider is not None:
+                msg = "Cannot pass both a Provider instance and a second provider argument to register()"
+                raise DIRegistrationError(msg)
+            if scope is not None and scope != key_or_provider.scope:
+                return _rekey_provider(key_or_provider.resolved_key, key_or_provider, scope=scope)
+            return key_or_provider
+
+        if provider is None:
+            if callable(key_or_provider):
+                return Provider(fn=key_or_provider, scope=scope if scope is not None else "handler")
+            msg = f"register() requires a provider callable or Provider instance for key {key_or_provider!r}"
+            raise DIRegistrationError(msg)
+
+        _validate_dependency_key(key_or_provider)
+        if isinstance(provider, Provider):
+            return _rekey_provider(key_or_provider, provider, scope=scope)
+        if callable(provider):
+            return Provider(
+                fn=provider,
+                key=key_or_provider,
+                scope=scope if scope is not None else "handler",
+            )
+        msg = f"Provider for key {format_dependency_key(key_or_provider)} must be a Provider or callable, got {provider!r}"
+        raise DIRegistrationError(msg)
+
+    @staticmethod
+    def _build_seed_spec(binding: DependencyBinding, seed_key: DependencyKey) -> tuple[str, DependencyKey, int, Any]:
+        """Compile the absent-seed fallback policy for one seed parameter binding."""
+        allows_none = unwrap_optional_type(binding.annotation) is not binding.annotation
+        if binding.has_default and binding.default_factory is not None:
+            return (binding.name, seed_key, 2, None)
+        if binding.has_default:
+            return (binding.name, seed_key, 1, binding.default)
+        if allows_none:
+            return (binding.name, seed_key, 1, None)
+        return (binding.name, seed_key, 0, None)
+
 
 def check_divergence(
     registries: Sequence[DIRegistry],
@@ -735,38 +819,7 @@ def coerce_dependencies(
     raise DIRegistrationError(msg)
 
 
-def _validate_scopes(scopes: Sequence[str]) -> tuple[str, ...]:
-    """Validate that ``scopes`` is a non-empty sequence of unique non-empty scope names."""
-    if isinstance(scopes, (str, bytes, bytearray)):
-        msg = "scopes must be a sequence of scope names, not a string"
-        raise DIRegistrationError(msg)
-    scope_tuple = tuple(scopes)
-    if not scope_tuple:
-        msg = "scopes must not be empty"
-        raise DIRegistrationError(msg)
-    seen: set[str] = set()
-    for name in scope_tuple:
-        if not isinstance(name, str) or not name:
-            msg = f"Each scope name must be a non-empty string, got {name!r}"
-            raise DIRegistrationError(msg)
-        if name in seen:
-            msg = f"Duplicate scope name {name!r} in scopes {scope_tuple!r}"
-            raise DIRegistrationError(msg)
-        seen.add(name)
-    return scope_tuple
-
-
-def _dedupe_plugins(existing: Sequence[Any], added: Sequence[Any]) -> tuple[Any, ...]:
-    """Merge plugin sequences while deduplicating instances by object identity."""
-    seen: set[int] = set()
-    merged: list[Any] = []
-    for plugin in (*existing, *added):
-        plugin_id = id(plugin)
-        if plugin_id in seen:
-            continue
-        seen.add(plugin_id)
-        merged.append(plugin)
-    return tuple(merged)
+_EMPTY_SEED_SET: frozenset[DependencyKey] = frozenset()
 
 
 def _validate_dependency_key(key: Any) -> None:
@@ -803,40 +856,6 @@ def _rekey_provider(
     )
 
 
-def _coerce_single_registration(
-    key_or_provider: DependencyKey | Provider,
-    provider: Provider | Callable[..., Any] | None,
-    *,
-    scope: str | None,
-) -> Provider:
-    """Normalize ``DIRegistry.register(...)`` arguments into a single ``Provider``."""
-    if isinstance(key_or_provider, Provider):
-        if provider is not None:
-            msg = "Cannot pass both a Provider instance and a second provider argument to register()"
-            raise DIRegistrationError(msg)
-        if scope is not None and scope != key_or_provider.scope:
-            return _rekey_provider(key_or_provider.resolved_key, key_or_provider, scope=scope)
-        return key_or_provider
-
-    if provider is None:
-        if callable(key_or_provider):
-            return Provider(fn=key_or_provider, scope=scope if scope is not None else "handler")
-        msg = f"register() requires a provider callable or Provider instance for key {key_or_provider!r}"
-        raise DIRegistrationError(msg)
-
-    _validate_dependency_key(key_or_provider)
-    if isinstance(provider, Provider):
-        return _rekey_provider(key_or_provider, provider, scope=scope)
-    if callable(provider):
-        return Provider(
-            fn=provider,
-            key=key_or_provider,
-            scope=scope if scope is not None else "handler",
-        )
-    msg = f"Provider for key {format_dependency_key(key_or_provider)} must be a Provider or callable, got {provider!r}"
-    raise DIRegistrationError(msg)
-
-
 def _match_seed_key(annotation: Any, providers: Mapping[DependencyKey, Provider]) -> DependencyKey | None:
     """Match a bare type or Optional type annotation against registered ``is_seed=True`` providers."""
     candidate = unwrap_optional_type(annotation)
@@ -845,18 +864,6 @@ def _match_seed_key(annotation: Any, providers: Mapping[DependencyKey, Provider]
         if provider is not None and provider.is_seed:
             return candidate
     return None
-
-
-def _build_seed_spec(binding: DependencyBinding, seed_key: DependencyKey) -> tuple[str, DependencyKey, int, Any]:
-    """Compile the absent-seed fallback policy for one seed parameter binding."""
-    allows_none = unwrap_optional_type(binding.annotation) is not binding.annotation
-    if binding.has_default and binding.default_factory is not None:
-        return (binding.name, seed_key, 2, None)
-    if binding.has_default:
-        return (binding.name, seed_key, 1, binding.default)
-    if allows_none:
-        return (binding.name, seed_key, 1, None)
-    return (binding.name, seed_key, 0, None)
 
 
 def _providers_equivalent(left: Provider, right: Provider) -> bool:

@@ -25,7 +25,6 @@ from vertebra.framework.queues._resp import (
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from vertebra._redis import AsyncRedisClient, SyncRedisClient
     from vertebra.db.adapters.redis.notify import (
         AsyncRedisNotificationSource,
         SyncRedisNotificationSource,
@@ -39,13 +38,44 @@ __all__ = (
 )
 
 
+class RedisQueueBackend(RESPStreamQueueBackend):
+    """Distributed task queue backend powered by Redis Streams and Sorted Sets."""
+
+    __slots__ = ()
+
+    _DIALECT: ClassVar[RESPQueueDialect] = REDIS_QUEUE_DIALECT
+
+    def __init__(
+        self,
+        config: QueueConfig | QueueBackendSettings | None = None,
+        *,
+        client: AsyncRESPStreamClient | None = None,
+        sync_client: SyncRESPStreamClient | None = None,
+        notification_source: AsyncRedisNotificationSource | None = None,
+        sync_notification_source: SyncRedisNotificationSource | None = None,
+    ) -> None:
+        """Bind the queue backend to Redis Streams clients and notification sources."""
+        super().__init__(
+            config,
+            client=client,
+            sync_client=sync_client,
+            notification_source=notification_source,
+            sync_notification_source=sync_notification_source,
+        )
+
+    @classmethod
+    def _wrap_async_client(cls, client: Any) -> AsyncRESPStreamClient:
+        return _RedisStreamAdapter(client)
+
+    @classmethod
+    def _wrap_sync_client(cls, client: Any) -> SyncRESPStreamClient:
+        return _SyncRedisStreamAdapter(client)
+
+
 class _RedisStreamAdapter(_BaseRESPStreamAdapter):
     """Adapter bridging AsyncRedisClient to the AsyncRESPStreamClient protocol."""
 
     __slots__ = ()
-
-    def __init__(self, client: AsyncRedisClient) -> None:
-        super().__init__(client)
 
     async def xadd(
         self, stream: str, fields: Mapping[str, Any], id: str = "*", maxlen: int | None = None, approximate: bool = True
@@ -85,9 +115,6 @@ class _SyncRedisStreamAdapter(_BaseSyncRESPStreamAdapter):
 
     __slots__ = ()
 
-    def __init__(self, client: SyncRedisClient) -> None:
-        super().__init__(client)
-
     def xadd(
         self, stream: str, fields: Mapping[str, Any], id: str = "*", maxlen: int | None = None, approximate: bool = True
     ) -> str:
@@ -97,40 +124,3 @@ class _SyncRedisStreamAdapter(_BaseSyncRESPStreamAdapter):
     def zadd(self, key: str, mapping: Mapping[str, float]) -> int:
         """Add members to sorted set."""
         return int(self._client.zadd(key, dict(mapping)))
-
-
-class RedisQueueBackend(RESPStreamQueueBackend):
-    """Distributed task queue backend powered by Redis Streams and Sorted Sets."""
-
-    _DIALECT: ClassVar[RESPQueueDialect] = REDIS_QUEUE_DIALECT
-
-    __slots__ = ()
-
-    def __init__(
-        self,
-        config: QueueConfig | QueueBackendSettings | None = None,
-        *,
-        client: AsyncRESPStreamClient | None = None,
-        sync_client: SyncRESPStreamClient | None = None,
-        notification_source: AsyncRedisNotificationSource | None = None,
-        sync_notification_source: SyncRedisNotificationSource | None = None,
-    ) -> None:
-        """Bind the queue backend to Redis Streams clients and notification sources."""
-        super().__init__(
-            config,
-            client=client,
-            sync_client=sync_client,
-            notification_source=notification_source,
-            sync_notification_source=sync_notification_source,
-        )
-
-    @classmethod
-    def _wrap_async_client(cls, client: Any) -> AsyncRESPStreamClient:
-        return _RedisStreamAdapter(client)
-
-    @classmethod
-    def _wrap_sync_client(cls, client: Any) -> SyncRESPStreamClient:
-        return _SyncRedisStreamAdapter(client)
-
-
-_ = (_PROMOTE_SCHEDULED_LUA, _RENEW_LEASE_LUA)

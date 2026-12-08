@@ -6,7 +6,7 @@ title: "Split params.py into package params/"
 description: "Move the cleaned params.py into a params/ package along markers, layer parameters, declaration, and request extraction seams, with every public name re-exported from params/__init__.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -35,13 +35,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T10:42:00Z"
+last_verified_commit: 86e200b6
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "params.py split into 5 modules all <=563 LOC, di/_core updated, 239 tests passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T10:42:00Z"
+commit: 86e200b6
 sources:
   - id: scout-framework
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-framework.md

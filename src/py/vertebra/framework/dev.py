@@ -29,8 +29,6 @@ __all__ = (
 
 logger = logging.getLogger("vertebra.dev")
 
-_ws_clients: set[asyncio.Queue[dict[str, Any]]] = set()
-
 
 class ASGIApp(Protocol):
     """Protocol for an ASGI 3.0 callable."""
@@ -71,7 +69,7 @@ class TypeBridge:
 
     @property
     def on_invalidate(self) -> Callable[[TypeAssets], None] | None:
-        """Return the invalidation callback."""
+        """Callback invoked with refreshed ``TypeAssets`` on cache invalidation, or None."""
         return self._on_invalidate
 
     @on_invalidate.setter
@@ -81,7 +79,7 @@ class TypeBridge:
 
     @property
     def version(self) -> str:
-        """Return the current assets version hash."""
+        """Current 12-character SHA-256 hex digest of generated type assets."""
         return self.get_assets().version
 
     def get_assets(self) -> TypeAssets:
@@ -143,16 +141,6 @@ class DevMiddleware:
         self.type_bridge = type_bridge
         type_bridge.on_invalidate = self._handle_assets_invalidated
 
-    def _handle_assets_invalidated(self, assets: TypeAssets) -> None:
-        """Notify all HMR clients of updated type assets."""
-        broadcast_hmr_event(
-            {
-                "type": "types-update",
-                "version": assets.version,
-                "timestamp": time.time(),
-            }
-        )
-
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] == "http":
             path = scope["path"]
@@ -211,18 +199,18 @@ class DevMiddleware:
             for candidate in candidates:
                 try:
                     js_data = pkgutil.get_data("vertebra", candidate)
-                    if js_data:
-                        content_type = "application/javascript"
-                        if candidate.endswith(".json"):
-                            content_type = "application/json"
-                        elif candidate.endswith(".wasm"):
-                            content_type = "application/wasm"
-                        elif candidate.endswith(".d.ts"):
-                            content_type = "application/typescript"
-                        await self.send_response(send, js_data, content_type)
-                        return
-                except Exception:
-                    pass
+                except OSError:
+                    continue
+                if js_data:
+                    content_type = "application/javascript"
+                    if candidate.endswith(".json"):
+                        content_type = "application/json"
+                    elif candidate.endswith(".wasm"):
+                        content_type = "application/wasm"
+                    elif candidate.endswith(".d.ts"):
+                        content_type = "application/typescript"
+                    await self.send_response(send, js_data, content_type)
+                    return
 
             ts_src_dir = Path(__file__).resolve().parents[3] / "ts" / "vertebra-client" / "src"
             if ts_src_dir.is_dir():
@@ -305,15 +293,29 @@ class DevMiddleware:
                     if text:
                         try:
                             data = decode_json(text)
-                            if isinstance(data, dict) and data.get("type") == "ping":
-                                await send(
-                                    {
-                                        "type": "websocket.send",
-                                        "text": encode_json({"type": "pong", "timestamp": time.time()}),
-                                    }
-                                )
-                        except Exception:
+                        except (msgspec.DecodeError, ValueError):
                             logger.debug("Failed parsing WebSocket ping message", exc_info=True)
+                            continue
+                        if isinstance(data, dict) and data.get("type") == "ping":
+                            await send(
+                                {
+                                    "type": "websocket.send",
+                                    "text": encode_json({"type": "pong", "timestamp": time.time()}),
+                                }
+                            )
         finally:
             writer_task.cancel()
             _ws_clients.discard(queue)
+
+    def _handle_assets_invalidated(self, assets: TypeAssets) -> None:
+        """Notify all HMR clients of updated type assets."""
+        broadcast_hmr_event(
+            {
+                "type": "types-update",
+                "version": assets.version,
+                "timestamp": time.time(),
+            }
+        )
+
+
+_ws_clients: set[asyncio.Queue[dict[str, Any]]] = set()

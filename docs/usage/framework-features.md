@@ -64,7 +64,7 @@ a provider with the same key declared on an outer layer.
 
 Configure `SecurityPlugin` on `Vertebra(plugins=[...])` to wire Bearer JWT
 verification (`JWTAuthGuard` or asymmetric `JWKSConfig`), Cloud Run IAP header
-verification (`enable_iap=True` with `jwt_audience`), double-submit CSRF
+verification (`iap=IapConfig(...)`), double-submit CSRF
 protection (`CsrfConfig`), token-bucket rate limiting (`RateLimitConfig`), and
 request-scoped `Principal` and `SecurityContext` injection. See the
 [guarded inventory example](../examples/index.md#controllers-routers-guards)
@@ -128,7 +128,7 @@ app = Vertebra(
 
 - **Authentication sources**: Pass `jwt_auth=JWTAuthGuard(...)` for HMAC JWTs,
   `jwks=JWKSConfig(jwks_url=..., issuer=..., audience=...)` for OIDC / JWKS key
-  rotation, `SecurityConfig(enable_iap=True, jwt_audience=...)` for Google Cloud
+  rotation, `SecurityConfig(iap=IapConfig(audience=...))` for Google Cloud
   IAP, or `security_context_provider=...` for application-managed sessions.
   `JWTAuthGuard` and `JWKSVerifier` check `iss` and `aud` against the expected
   issuer and audience, and reject a token that carries an `aud` claim when no

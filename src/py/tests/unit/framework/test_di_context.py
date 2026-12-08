@@ -1320,3 +1320,187 @@ async def test_async_teardown_shields_remaining_generators_from_mid_teardown_can
         await task
 
     assert events == ["exit:second", "exit:first"]
+
+
+class _ForbiddenLock:
+    """Test lock guard raising AssertionError if acquired on a lock-free fast path."""
+
+    def __enter__(self) -> None:
+        msg = "Lock must not be acquired on _CELL_READY fast path"
+        raise AssertionError(msg)
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        return None
+
+
+@pytest.mark.parametrize("cached_value", [AppConfig("ready"), None], ids=["instance", "none-value"])
+@pytest.mark.anyio
+async def test_lock_free_ready_cell_fast_path_skips_locks_sync_and_async(cached_value: Any) -> None:
+    """Ready cells return cached values lock-free in _resolve_plan_sync and _resolve_plan_async."""
+    sync_calls = 0
+    async_calls = 0
+
+    def make_sync() -> Any:
+        nonlocal sync_calls
+        sync_calls += 1
+        return cached_value
+
+    async def make_async() -> Any:
+        nonlocal async_calls
+        async_calls += 1
+        return cached_value
+
+    registry = DIRegistry(
+        [
+            Provider(make_sync, key="sync_app", scope="app"),
+            Provider(make_async, key="async_app", scope="app"),
+        ]
+    ).freeze()
+
+    async with DIContext(registry, "app") as app_ctx, DIContext(registry, "request", parent=app_ctx) as req_ctx:
+        assert app_ctx.solve_sync("sync_app") is cached_value
+        assert await app_ctx.solve("async_app") is cached_value
+        assert sync_calls == 1
+        assert async_calls == 1
+
+        orig_ctx_lock = app_ctx._lock
+        sync_cell = app_ctx._cells["sync_app"]
+        async_cell = app_ctx._cells["async_app"]
+        orig_sync_cond = sync_cell._cond
+        orig_async_cond = async_cell._cond
+        forbidden: Any = _ForbiddenLock()
+        try:
+            app_ctx._lock = forbidden
+            sync_cell._cond = forbidden
+            async_cell._cond = forbidden
+
+            assert app_ctx.solve_sync("sync_app") is cached_value
+            assert req_ctx.solve_sync("sync_app") is cached_value
+            assert await app_ctx.solve("sync_app") is cached_value
+            assert await req_ctx.solve("sync_app") is cached_value
+            assert await app_ctx.solve("async_app") is cached_value
+            assert await req_ctx.solve("async_app") is cached_value
+        finally:
+            app_ctx._lock = orig_ctx_lock
+            sync_cell._cond = orig_sync_cond
+            async_cell._cond = orig_async_cond
+
+        assert sync_calls == 1
+        assert async_calls == 1
+
+
+@pytest.mark.parametrize("mode", ["sync", "async_separate_loops"])
+def test_concurrent_reads_of_ready_app_provider_hit_lock_free_path(mode: str) -> None:
+    """Eight threads concurrently reading a ready app-scoped provider observe the published value without locking."""
+    thread_count = 8
+    barrier = threading.Barrier(thread_count)
+    init_calls = 0
+    expected = AppConfig("published")
+    results: list[Any] = [None] * thread_count
+    errors: list[BaseException] = []
+
+    def make_sync() -> AppConfig:
+        nonlocal init_calls
+        init_calls += 1
+        return expected
+
+    async def make_async() -> AppConfig:
+        nonlocal init_calls
+        init_calls += 1
+        return expected
+
+    provider = (
+        Provider(make_async, key="ready_app", scope="app")
+        if mode == "async_separate_loops"
+        else Provider(make_sync, key="ready_app", scope="app")
+    )
+    registry = DIRegistry([provider]).freeze()
+    app_ctx = DIContext(registry, "app")
+    if mode == "async_separate_loops":
+        assert asyncio.run(app_ctx.solve("ready_app")) is expected
+    else:
+        assert app_ctx.solve_sync("ready_app") is expected
+
+    orig_ctx_lock = app_ctx._lock
+    cell = app_ctx._cells["ready_app"]
+    orig_cell_cond = cell._cond
+    forbidden: Any = _ForbiddenLock()
+    app_ctx._lock = forbidden
+    cell._cond = forbidden
+
+    def worker(slot: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            if mode == "async_separate_loops":
+                results[slot] = asyncio.run(app_ctx.solve("ready_app"))
+            else:
+                results[slot] = app_ctx.solve_sync("ready_app")
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        threads = [threading.Thread(target=worker, args=(idx,)) for idx in range(thread_count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10.0)
+            assert not thread.is_alive()
+    finally:
+        app_ctx._lock = orig_ctx_lock
+        cell._cond = orig_cell_cond
+        app_ctx.close()
+
+    assert errors == []
+    assert init_calls == 1
+    assert all(item is expected for item in results)
+
+
+@pytest.mark.anyio
+async def test_outer_scope_seed_resolution_and_missing_or_mismatched_scope_errors() -> None:
+    """Outer-scope seeds resolve from inner scopes and report owning scope or scope mismatch cleanly."""
+
+    def read_app_seed(seed: AppSeed) -> str:
+        return seed.env
+
+    registry = DIRegistry()
+    registry.register_seed(AppSeed, scope="app")
+    registry.register_seed(SamplePrincipal, scope="request")
+    registry.register(Provider(read_app_seed, key="read_env", scope="request"))
+    registry.freeze()
+
+    app_seed = AppSeed("production")
+    async with (
+        DIContext(registry, "app", seeds={AppSeed: app_seed}) as seeded_app,
+        DIContext(registry, "request", parent=seeded_app, allow_lazy_seeds=True) as seeded_req,
+    ):
+        assert seeded_req.solve_sync("read_env") == "production"
+        assert await seeded_req.solve("read_env") == "production"
+        assert DIContext.solve_sync_fast(registry, 1, "read_env", parent=seeded_app) == "production"
+
+    async with (
+        DIContext(registry, "app", allow_lazy_seeds=True) as empty_app,
+        DIContext(registry, "request", parent=empty_app, allow_lazy_seeds=True) as empty_req,
+    ):
+        with pytest.raises(MissingSeedError) as sync_err:
+            empty_req.solve_sync("read_env")
+        assert sync_err.value.scope == "app"
+
+        with pytest.raises(MissingSeedError) as async_err:
+            await empty_req.solve("read_env")
+        assert async_err.value.scope == "app"
+
+        with pytest.raises(MissingSeedError) as fast_err:
+            DIContext.solve_sync_fast(registry, 1, "read_env", parent=empty_app)
+        assert fast_err.value.scope == "app"
+
+    with pytest.raises(ScopeMismatchError, match="requires outer scope 'app'"):
+        DIContext.solve_sync_fast(registry, 1, "read_env", parent=None)
+
+    with (
+        DIContext(registry, "request", allow_lazy_seeds=True) as orphan_req,
+        pytest.raises(ScopeMismatchError, match="requires outer scope 'app'"),
+    ):
+        orphan_req.solve_sync("read_env")
+
+    with pytest.raises(ScopeMismatchError, match="belongs to narrower scope 'request'"):
+        DIContext.solve_sync_fast(registry, 0, SamplePrincipal)

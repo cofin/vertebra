@@ -6,7 +6,7 @@ title: "Split queues/base.py into base, memory, and service modules (PA-30)"
 description: "Move MemoryQueueBackend into queues/memory.py and QueueService into queues/service.py, keeping structs and the backend Protocol in queues/base.py, under approved PA-30."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -46,13 +46,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T10:42:00Z"
+last_verified_commit: a84669c6
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "PA-30 queues/base.py split into base/memory/service, 190 tests passed, 0 stale base refs"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T10:42:00Z"
+commit: a84669c6
 sources:
   - id: scout-framework
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-framework.md

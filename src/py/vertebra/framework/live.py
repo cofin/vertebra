@@ -21,15 +21,6 @@ __all__ = (
     "live_action",
 )
 
-_FNV64_OFFSET = 0xCBF29CE484222325
-_FNV64_PRIME = 0x100000001B3
-_FNV64_MASK = 0xFFFFFFFFFFFFFFFF
-
-_FNV32_OFFSET = 0x811C9DC5
-_FNV32_PRIME = 0x01000193
-_FNV32_MASK = 0xFFFFFFFF
-_HLC_WALL_MASK = 0x0000FFFFFFFFFFFF
-
 
 class StateOpcode(IntEnum):
     """Binary opcodes for Live Event State MessagePack delta frames."""
@@ -42,25 +33,6 @@ class StateOpcode(IntEnum):
     ACTION_CALL = 0x06
     ACTION_RESULT = 0x07
     BATCH_PATCH = 0x08
-
-
-_OPCODE_ARITY: dict[StateOpcode, int] = {
-    StateOpcode.FIELD_SET: 5,
-    StateOpcode.FIELD_DELETE: 4,
-    StateOpcode.OBJECT_REPLACE: 5,
-    StateOpcode.SYNC_REQUEST: 2,
-    StateOpcode.SYNC_RESPONSE: 3,
-    StateOpcode.ACTION_CALL: 5,
-    StateOpcode.ACTION_RESULT: 4,
-    StateOpcode.BATCH_PATCH: 4,
-}
-
-
-def _require_wire_int(value: Any, field_name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        msg = f"State delta frame {field_name} must be an integer, got {type(value).__name__}"
-        raise ValueError(msg)
-    return value
 
 
 class HybridLogicalClock:
@@ -222,6 +194,29 @@ class LiveState:
     _pending_deltas: dict[int, StateDeltaFrame]
     _field_names: dict[int, str]
 
+    def __init__(self, **initial: Any) -> None:
+        """Initialize reactive state instance with initial field values."""
+        object.__setattr__(self, "_hlc", HybridLogicalClock())
+        object.__setattr__(self, "_field_timestamps", {})
+        object.__setattr__(self, "_pending_deltas", {})
+        object.__setattr__(self, "_field_names", dict(self.__class__.__vertebra_field_map__))
+        for base in reversed(type(self).__mro__):
+            if base is LiveState or not issubclass(base, LiveState):
+                continue
+            for key, value in base.__dict__.items():
+                if (
+                    key != "state_id"
+                    and not key.startswith("_")
+                    and not callable(value)
+                    and not isinstance(value, (classmethod, staticmethod, property))
+                ):
+                    fid = self._field_ids.get(key) or self.compute_field_id(key)
+                    self._field_names[fid] = key
+                    object.__setattr__(self, key, value)
+        for key, value in initial.items():
+            setattr(self, key, value)
+        self._pending_deltas.clear()
+
     @staticmethod
     def compute_state_id(name: str) -> int:
         """Compute the deterministic 64-bit FNV-1a state identifier shared with the TypeScript client."""
@@ -263,29 +258,6 @@ class LiveState:
         cls._field_ids = field_ids
         cls.__vertebra_field_map__ = field_map
         cls.__vertebra_actions__ = actions
-
-    def __init__(self, **initial: Any) -> None:
-        """Initialize reactive state instance with initial field values."""
-        object.__setattr__(self, "_hlc", HybridLogicalClock())
-        object.__setattr__(self, "_field_timestamps", {})
-        object.__setattr__(self, "_pending_deltas", {})
-        object.__setattr__(self, "_field_names", dict(self.__class__.__vertebra_field_map__))
-        for base in reversed(type(self).__mro__):
-            if base is LiveState or not issubclass(base, LiveState):
-                continue
-            for key, value in base.__dict__.items():
-                if (
-                    key != "state_id"
-                    and not key.startswith("_")
-                    and not callable(value)
-                    and not isinstance(value, (classmethod, staticmethod, property))
-                ):
-                    fid = self._field_ids.get(key) or self.compute_field_id(key)
-                    self._field_names[fid] = key
-                    object.__setattr__(self, key, value)
-        for key, value in initial.items():
-            setattr(self, key, value)
-        self._pending_deltas.clear()
 
     def __setattr__(self, name: str, value: Any) -> None:
         """Record reactive mutations, advancing the HLC clock and emitting an LWW delta frame."""
@@ -432,12 +404,12 @@ class LiveStateRoom:
 
     @property
     def has_publisher(self) -> bool:
-        """Return whether the room publishes its own frames through a publish function."""
+        """Whether the room broadcasts frames through an external publish callback."""
         return self._publish_fn is not None
 
     @property
     def published_frames(self) -> list[bytes]:
-        """Return the history of encoded MessagePack delta frames broadcast to the room."""
+        """Shallow copy of encoded MessagePack delta frames broadcast to the room."""
         return list(self._history)
 
     async def broadcast_pending(self) -> list[bytes]:
@@ -466,3 +438,31 @@ class LiveStateRoom:
                 await self._publish_fn(self.channel, encoded)
             return [encoded]
         return []
+
+
+_FNV64_OFFSET = 0xCBF29CE484222325
+_FNV64_PRIME = 0x100000001B3
+_FNV64_MASK = 0xFFFFFFFFFFFFFFFF
+
+_FNV32_OFFSET = 0x811C9DC5
+_FNV32_PRIME = 0x01000193
+_FNV32_MASK = 0xFFFFFFFF
+_HLC_WALL_MASK = 0x0000FFFFFFFFFFFF
+
+_OPCODE_ARITY: dict[StateOpcode, int] = {
+    StateOpcode.FIELD_SET: 5,
+    StateOpcode.FIELD_DELETE: 4,
+    StateOpcode.OBJECT_REPLACE: 5,
+    StateOpcode.SYNC_REQUEST: 2,
+    StateOpcode.SYNC_RESPONSE: 3,
+    StateOpcode.ACTION_CALL: 5,
+    StateOpcode.ACTION_RESULT: 4,
+    StateOpcode.BATCH_PATCH: 4,
+}
+
+
+def _require_wire_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        msg = f"State delta frame {field_name} must be an integer, got {type(value).__name__}"
+        raise ValueError(msg)
+    return value
