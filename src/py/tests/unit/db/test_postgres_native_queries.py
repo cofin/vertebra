@@ -730,11 +730,14 @@ async def test_postgres_queue_store_extended_capabilities_sync_and_async() -> No
     assert "SET status = 'expired'" in sync_drv.executed[-1][0]
     assert sync_drv.executed[-1][1] == (7777, 25)
 
+    from vertebra.framework.queues.base import TaskEnvelope
+    from vertebra.utils.serializers import encode_json_bytes
+
     sample_row = {
         "job_id": "j-key-1",
         "queue": "billing",
         "task_name": "tasks.bill",
-        "payload": b"{}",
+        "payload": encode_json_bytes(TaskEnvelope(task_id="j-key-1", task_name="tasks.bill", lane="io")),
         "attempt": 1,
         "max_attempts": 3,
         "lease_until_ms": 0,

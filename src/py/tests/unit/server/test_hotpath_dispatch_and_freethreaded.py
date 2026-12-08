@@ -709,6 +709,7 @@ def test_asgi_scope_setdefault_pop_and_async_one_arg_extractor() -> None:
 
     class BytearrayReq:
         body = bytearray(b"mut-bytes")
+        body_view = memoryview(body)
 
     spec = compile_handler_spec(echo_body)
     assert spec.is_async is True
