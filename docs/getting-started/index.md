@@ -10,7 +10,7 @@ Vertebra pairs a typed Python web framework with a Rust HTTP server and a bundle
 | **[Quickstart](quickstart.md)** | Create your first app, run the dev and production servers, and test routes in `pytest`. |
 | **[Configuration](configuration.md)** | Configure worker modes, thread counts, backpressure, TLS, and environment variables. |
 | **[CLI](cli.md)** | Common `vtb` commands for development, servers, workers, frontend assets, MCP bridges, and standalone builds. |
-| **[Migration Guide](migration.md)** | Breaking changes and before-and-after updates from Vertebra 0.6 through 0.11. |
+| **[Migration Guide](migration.md)** | Breaking changes and before-and-after updates from Vertebra 0.6 through 0.10. |
 | **[Examples](../examples/index.md)** | Runnable Python scripts covering routing, queues, live state, storage, and agent tools. |
 | **[Changelog](../changelog/index.md)** | Release history across Vertebra versions. |
 
