@@ -1520,8 +1520,8 @@ def test_vtb_run_and_litestar_run_shutdown_timeout_resolution_and_errors(
     assert "shutdown_timeout_ms" in bad_res.output
 
     monkeypatch.setenv("LITESTAR_APP", "demo:app")
-    monkeypatch.setattr("vertebra.extensions.litestar.plugin.build_server_command", lambda: ["vertebra-server"])
-    monkeypatch.setattr("vertebra.extensions.litestar.plugin.run_supervisor", fake_supervisor)
+    monkeypatch.setattr("vertebra.extensions.litestar.cli.build_server_command", lambda: ["vertebra-server"])
+    monkeypatch.setattr("vertebra.extensions.litestar.cli.run_supervisor", fake_supervisor)
     plugin_group = click.Group("litestar")
     VertebraPlugin().on_cli_init(plugin_group)
 

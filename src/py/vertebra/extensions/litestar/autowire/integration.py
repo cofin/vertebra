@@ -34,7 +34,7 @@ class AutowireBridgeIntegration:
 
     @property
     def name(self) -> str:
-        """Return the integration identifier."""
+        """Integration identifier."""
         return self._name
 
     def on_autowire(self, context: AutowireContext) -> None:

@@ -1,4 +1,4 @@
-"""Zero-code-change Litestar v2 and v3 startup introspection for Rust middleware and asset offloading."""
+"""Litestar v2 and v3 startup introspection for Rust middleware and asset offloading."""
 
 from __future__ import annotations
 
@@ -26,21 +26,14 @@ from vertebra.utils.serializers import encode_json_bytes
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
+    from vertebra.extensions.litestar.config import VertebraConfig
+
 __all__ = (
     "CompressionOffloadSpec",
     "CorsOffloadSpec",
     "OffloadPlan",
     "OpenApiOffloadSpec",
     "StaticMountOffloadSpec",
-    "_get_handler_after_response",
-    "_get_handler_exception_handlers",
-    "_get_handler_guards",
-    "_get_handler_middleware",
-    "_get_handler_opt",
-    "_get_handler_request_class",
-    "_is_default_local_filesystem",
-    "_rebuild_litestar_routing_trie",
-    "_supports_v2_layer_resolution",
     "evaluate_cors_preflight",
     "evaluate_cors_response_headers",
     "evaluate_openapi_cache_request",
@@ -52,7 +45,7 @@ __all__ = (
 def offload_middlewares(
     app: Any,
     *,
-    config: Any = None,
+    config: VertebraConfig | None = None,
     strip_python_middleware: bool = True,
 ) -> OffloadPlan:
     """Extract CompressionConfig, CORSConfig, StaticFiles, and OpenAPI from a Litestar v2 or v3 app."""
@@ -60,12 +53,12 @@ def offload_middlewares(
     if cfg is None:
         state = getattr(app, "state", None)
         if state is not None and hasattr(state, "get"):
-            cfg = state.get("vertebra_config")
+            cfg = cast("VertebraConfig | None", state.get("vertebra_config", None))
 
-    enable_compression = True if cfg is None else bool(getattr(cfg, "offload_compression", True))
-    enable_cors = True if cfg is None else bool(getattr(cfg, "offload_cors", True))
-    enable_static = True if cfg is None else bool(getattr(cfg, "offload_static_files", True))
-    enable_openapi = True if cfg is None else bool(getattr(cfg, "offload_openapi", True))
+    enable_compression = True if cfg is None else cfg.offload_compression
+    enable_cors = True if cfg is None else cfg.offload_cors
+    enable_static = True if cfg is None else cfg.offload_static_files
+    enable_openapi = True if cfg is None else cfg.offload_openapi
 
     compression_spec = _extract_compression_config(app) if enable_compression else None
     should_rebuild = False

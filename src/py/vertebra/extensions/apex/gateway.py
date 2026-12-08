@@ -29,12 +29,11 @@ __all__ = (
     "OrdsRestTransport",
 )
 
-_PLSQL_PROC_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,63}(\.[A-Za-z][A-Za-z0-9_$#]{0,63}){1,2}$")
-_BIND_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,63}$")
 
-
-def _noop_page_tool_fn(**kwargs: Any) -> dict[str, Any]:
-    return dict(kwargs)
+type OrdsRestTransport = Callable[
+    [str, dict[str, Any], dict[str, str]],
+    Awaitable[dict[str, Any]],
+]
 
 
 class ApexPageToolSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -142,22 +141,6 @@ class ApexPolicyEvaluator:
             requires_confirmation=needs_confirm,
             reason="Permitted by APEX access policy",
         )
-
-
-type OrdsRestTransport = Callable[
-    [str, dict[str, Any], dict[str, str]],
-    Awaitable[dict[str, Any]],
-]
-
-
-def _validate_plsql_identifier(procedure_name: str, binds: dict[str, Any]) -> None:
-    if not _PLSQL_PROC_RE.match(procedure_name):
-        msg = f"Invalid PL/SQL package procedure identifier: {procedure_name!r}"
-        raise ValueError(msg)
-    for key in binds:
-        if not _BIND_NAME_RE.match(key):
-            msg = f"Invalid PL/SQL bind variable identifier: {key!r}"
-            raise ValueError(msg)
 
 
 class ApexGateway:
@@ -441,3 +424,21 @@ class ApexGateway:
             headers["X-APEX-Session-Id"] = str(context.session_id)
             headers["X-APEX-User"] = context.app_user
         return await self._ords_transport(service_alias, payload, headers)
+
+
+_PLSQL_PROC_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,63}(\.[A-Za-z][A-Za-z0-9_$#]{0,63}){1,2}$")
+_BIND_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,63}$")
+
+
+def _noop_page_tool_fn(**kwargs: Any) -> dict[str, Any]:
+    return dict(kwargs)
+
+
+def _validate_plsql_identifier(procedure_name: str, binds: dict[str, Any]) -> None:
+    if not _PLSQL_PROC_RE.match(procedure_name):
+        msg = f"Invalid PL/SQL package procedure identifier: {procedure_name!r}"
+        raise ValueError(msg)
+    for key in binds:
+        if not _BIND_NAME_RE.match(key):
+            msg = f"Invalid PL/SQL bind variable identifier: {key!r}"
+            raise ValueError(msg)

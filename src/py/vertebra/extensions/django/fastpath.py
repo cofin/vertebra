@@ -3,24 +3,18 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable
-from http import HTTPStatus
+from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar, Protocol, Self, cast, get_type_hints, overload
 
 import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, WsgiInput
+from vertebra.extensions._web.wsgi_fastpath import WsgiFastPathBase, http_status_line
 from vertebra.extensions.django.router import RouteCompiler
-from vertebra.server._fastpath import (
-    extract_scope_body_fast,
-    resolve_relative_path,
-    serialize_fastpath_special_result,
-    wrap_asgi_fastpath,
-)
+from vertebra.server._fastpath import serialize_fastpath_special_result
 from vertebra.server._fastpath_core import (
     CompiledRouteBase,
     coerce_path_param,
-    resolve_wsgi_relative_path,
     step_coro_sync,
 )
 from vertebra.utils.module_loader import import_optional
@@ -44,47 +38,8 @@ __all__ = (
 _DEFAULT_MAX_BODY_BYTES: int = 10 * 1024 * 1024
 
 
-class _ViewDecorator(Protocol):
-    """Typed decorator returned by ``vertebra_view(...)`` when invoked with options."""
-
-    def __call__[F: Callable[..., Any]](self, target: F) -> F: ...
-
-
-class _PayloadTooLargeError(Exception):
-    """Internal marker raised when a non-native WSGI body exceeds the configured limit."""
-
-
-class _InvalidRequestBodyError(Exception):
-    """Internal marker raised when JSON request body decoding fails."""
-
-
-def http_status_line(status: int) -> str:
-    """Format an HTTP status line using ``http.HTTPStatus`` reason phrases with safe fallbacks."""
-    try:
-        phrase = HTTPStatus(status).phrase
-    except ValueError:
-        phrase = "OK" if status < 400 else "ERROR"
-    return f"{status} {phrase}"
-
-
-def _resolve_max_body_bytes() -> int:
-    """Resolve the maximum buffered WSGI body length from Django settings when configured."""
-    django_conf = import_optional("django.conf")
-    settings_obj = getattr(django_conf, "settings", None) if django_conf is not None else None
-    if settings_obj is not None and getattr(settings_obj, "configured", False):
-        configured = getattr(settings_obj, "DATA_UPLOAD_MAX_MEMORY_SIZE", None)
-        if isinstance(configured, int) and configured > 0:
-            return configured
-    return _DEFAULT_MAX_BODY_BYTES
-
-
-def _is_fastpath_enabled(compiled: CompiledRoute) -> bool:
-    """Return True only when a compiled route explicitly opted into direct fastpath dispatch."""
-    return compiled.is_fastpath_eligible and bool(getattr(compiled.callback, "__vertebra_fastpath__", False))
-
-
 class MsgspecView:
-    """Base class for high-throughput Django class-based views using zero-copy msgspec/Pydantic DTOs.
+    """Base class for Django class-based views using zero-copy msgspec/Pydantic DTOs.
 
     By default a fresh instance is created per request for thread safety. Set
     ``stateless = True`` on a subclass to opt into reusing a single instance when
@@ -150,20 +105,10 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
     """Whether this route explicitly opted into direct fastpath dispatch."""
 
 
-class FastPath:
+class FastPath(WsgiFastPathBase[RouteCompiler, CompiledRoute]):
     """Fastpath route table and dispatcher for Django applications."""
 
-    __slots__ = ("_compiler", "_mount_prefix", "_routes")
-
-    def __init__(self, compiler: RouteCompiler, *, mount_prefix: str = "") -> None:
-        self._compiler = compiler
-        self._mount_prefix = mount_prefix
-        self._routes = compile_fastpath_routes(compiler)
-
-    @property
-    def routes(self) -> dict[int, CompiledRoute]:
-        """Return mapping from ``handler_id`` to ``CompiledRoute``."""
-        return self._routes
+    __slots__ = ()
 
     @classmethod
     def from_app(cls, app: Any, *, mount_prefix: str = "") -> Self | None:
@@ -184,142 +129,26 @@ class FastPath:
             return None
         return cls(compiler, mount_prefix=mount_prefix)
 
-    def match(self, method: str, path: str) -> tuple[CompiledRoute, dict[str, str]] | None:
-        """Match ``(method, path)`` in the router and return ``(CompiledRoute, params)``."""
-        matched = self._compiler.router.match_route(method, path)
-        if matched is None:
-            return None
-        handler_id, params = matched
-        route = self._routes.get(handler_id)
-        if route is None:
-            return None
-        return route, params
+    def _compile_routes(self, compiler: RouteCompiler) -> dict[int, CompiledRoute]:
+        """Compile all Django routes registered in ``compiler``."""
+        return compile_fastpath_routes(compiler)
 
-    def dispatch(self, request: Request) -> Response | None:
-        """Dispatch ``request`` directly if it matches an opt-in fastpath route."""
-        matched = self.match(request.method, request.path)
-        if matched is None:
-            return None
-        compiled, params = matched
-        if not _is_fastpath_enabled(compiled):
-            return None
-        return dispatch_django_direct(compiled, request, params)
+    def _is_route_eligible(self, compiled: CompiledRoute) -> bool:
+        """Return whether ``compiled`` is opted into Django fastpath dispatch."""
+        return _is_fastpath_enabled(compiled)
 
-    async def dispatch_async(
+    def _dispatch_view(
         self,
-        scope: Any,
-        receive: Any,
-        send: Any,
+        compiled: CompiledRoute,
+        request_or_environ: Request | WsgiEnviron | dict[str, Any],
+        path_params: dict[str, str],
         *,
-        body: bytes | None = None,
-    ) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
-        """Dispatch an ASGI request directly through an opt-in sync or async Django view."""
-        _ = send
-        scope_type = scope.get("type", "http") if hasattr(scope, "get") else scope["type"]
-        if scope_type != "http":
-            return None
-        method = str(scope.get("method", "GET") if hasattr(scope, "get") else scope["method"]).upper()
-        path = resolve_relative_path(scope, self._mount_prefix)
-        matched = self.match(method, path)
-        if matched is None:
-            return None
-        compiled, params = matched
-        if not _is_fastpath_enabled(compiled):
-            return None
-        raw_body = await extract_scope_body_fast(scope, receive, body, method=method)
-        raw_qs = scope.get("query_string", b"") if hasattr(scope, "get") else b""
-        if raw_qs:
-            qs_text = (
-                bytes(raw_qs).decode("latin-1") if isinstance(raw_qs, (bytes, bytearray, memoryview)) else str(raw_qs)
-            )
-            full_path = f"{path}?{qs_text}"
-        else:
-            full_path = path
-        raw_headers = scope.get("headers", ()) if hasattr(scope, "get") else ()
-        req_headers = [
-            (
-                bytes(k) if isinstance(k, (bytes, bytearray, memoryview)) else str(k).encode("latin-1"),
-                bytes(v) if isinstance(v, (bytes, bytearray, memoryview)) else str(v).encode("latin-1"),
-            )
-            for k, v in (raw_headers or ())
-        ]
-        scheme = str(scope.get("scheme", "http") if hasattr(scope, "get") else "http").lower()
-        req_obj = Request.from_parts(
-            method=method,
-            path=full_path,
-            body=raw_body,
-            headers=req_headers,
-            tls=scheme == "https",
-            path_params=params,
-        )
-        resp = await _dispatch_django_async(compiled, req_obj, params)
-        if resp is None:
-            return None
-        encoded_headers = [
-            (
-                k if isinstance(k, bytes) else str(k).encode("latin-1"),
-                v if isinstance(v, bytes) else str(v).encode("latin-1"),
-            )
-            for k, v in resp.headers
-        ]
-        return int(resp.status), encoded_headers, bytes(resp.body)
-
-    def dispatch_wsgi(
-        self,
-        environ: WsgiEnviron | dict[str, Any],
-        start_response: Callable[..., Any],
-    ) -> list[bytes] | None:
-        """Attempt zero-copy fastpath dispatch for a PEP 3333 WSGI call."""
-        method = str(environ.get("REQUEST_METHOD", "GET"))
-        raw_path = resolve_wsgi_relative_path(environ, self._mount_prefix)
-        matched = self.match(method, raw_path)
-        if matched is None:
-            return None
-        compiled, params = matched
-        if not _is_fastpath_enabled(compiled):
-            return None
-        resp = dispatch_django_direct(compiled, environ, params)
-        if resp is None:
-            return None
-        raw_send = getattr(start_response, "send_raw_response", None)
-        if callable(raw_send):
-            return cast("list[bytes]", raw_send(int(resp.status), resp.headers, bytes(resp.body)))
-        status_line = http_status_line(int(resp.status))
-        hdrs = [
-            (
-                k.decode("latin-1") if isinstance(k, bytes) else str(k),
-                v.decode("latin-1") if isinstance(v, bytes) else str(v),
-            )
-            for k, v in resp.headers
-        ]
-        start_response(status_line, hdrs)
-        return [bytes(resp.body)]
-
-    def wrap_wsgi(self, wsgi_handler: Callable[..., Any] | None = None) -> Callable[..., Any]:
-        """Wrap a Django WSGI callable so eligible routes execute via the zero-copy fastpath."""
-
-        def _wrapped_wsgi(environ: WsgiEnviron | dict[str, Any], start_response: Callable[..., Any]) -> Any:
-            chunks = self.dispatch_wsgi(environ, start_response)
-            if chunks is not None:
-                return chunks
-            if callable(wsgi_handler):
-                return wsgi_handler(environ, start_response)
-            start_response("404 Not Found", [("content-type", "text/plain")])
-            return [b"Not Found"]
-
-        dyn_wsgi = cast("Any", _wrapped_wsgi)
-        dyn_wsgi.__vertebra_fastpath__ = self
-        dyn_wsgi.__vertebra_fastpath_attached__ = True
-        return _wrapped_wsgi
-
-    def wrap_asgi(self, fallback_app: Callable[..., Any] | None = None) -> Callable[..., Any]:
-        """Wrap an ASGI callable so eligible sync and async Django views execute via the fastpath."""
-
-        async def _default_fallback(_scope: Any, _receive: Any, send: Any) -> None:
-            await send({"type": "http.response.start", "status": 404, "headers": [(b"content-type", b"text/plain")]})
-            await send({"type": "http.response.body", "body": b"Not Found", "more_body": False})
-
-        return wrap_asgi_fastpath(self, fallback_app or _default_fallback)
+        allow_async: bool = False,
+    ) -> Response | Awaitable[Response | None] | None:
+        """Execute a compiled Django view synchronously or within an ASGI event loop."""
+        if allow_async and isinstance(request_or_environ, Request):
+            return _dispatch_django_async(compiled, request_or_environ, path_params)
+        return dispatch_django_direct(compiled, request_or_environ, path_params)
 
 
 @overload
@@ -391,6 +220,36 @@ def dispatch_django_direct(
             return None
         result = stepped_val
     return _serialize_django_result(result, compiled.status_code, request_id)
+
+
+class _ViewDecorator(Protocol):
+    """Typed decorator returned by ``vertebra_view(...)`` when invoked with options."""
+
+    def __call__[F: Callable[..., Any]](self, target: F) -> F: ...
+
+
+class _PayloadTooLargeError(Exception):
+    """Internal marker raised when a non-native WSGI body exceeds the configured limit."""
+
+
+class _InvalidRequestBodyError(Exception):
+    """Internal marker raised when JSON request body decoding fails."""
+
+
+def _resolve_max_body_bytes() -> int:
+    """Resolve the maximum buffered WSGI body length from Django settings when configured."""
+    django_conf = import_optional("django.conf")
+    settings_obj = getattr(django_conf, "settings", None) if django_conf is not None else None
+    if settings_obj is not None and getattr(settings_obj, "configured", False):
+        configured = getattr(settings_obj, "DATA_UPLOAD_MAX_MEMORY_SIZE", None)
+        if isinstance(configured, int) and configured > 0:
+            return configured
+    return _DEFAULT_MAX_BODY_BYTES
+
+
+def _is_fastpath_enabled(compiled: CompiledRoute) -> bool:
+    """Return True only when a compiled route explicitly opted into direct fastpath dispatch."""
+    return compiled.is_fastpath_eligible and bool(getattr(compiled.callback, "__vertebra_fastpath__", False))
 
 
 def _compile_single_callback(

@@ -56,6 +56,11 @@ class CacheStore:
         if isinstance(async_driver, (AsyncValkeyDriver, AsyncRedisDriver)):
             async_driver.add_invalidation_listener(self._on_driver_invalidate)
 
+    @property
+    def key_prefix(self) -> str:
+        """Namespace prepended to every stored key."""
+        return self._key_prefix
+
     @classmethod
     def from_valkey(
         cls,
@@ -91,11 +96,6 @@ class CacheStore:
             key_prefix=key_prefix,
             max_entries=max_entries,
         )
-
-    @property
-    def key_prefix(self) -> str:
-        """Return the namespace prepended to every stored key."""
-        return self._key_prefix
 
     def get_sync(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
         """Synchronously retrieve bytes for key if present and unexpired."""

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from vertebra.extensions._web.asgi_starlette import attach_state_storage as attach_storage
+from vertebra.extensions._web.state import attach_state_storage as attach_storage
 from vertebra.framework.storage import (
     AsyncObjectStore,
     AsyncStorageRegistry,

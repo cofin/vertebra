@@ -30,7 +30,7 @@ _UNSUPPORTED_VERTEBRA_BACKENDS: tuple[str, ...] = ("bigquery", "duckdb", "mssql"
 
 
 class VertebraPlugin:
-    """First-class Vertebra integration plugin for Django applications."""
+    """Vertebra integration plugin for Django applications."""
 
     __slots__ = (
         "_compiler",
@@ -72,47 +72,47 @@ class VertebraPlugin:
 
     @property
     def config(self) -> VertebraConfig:
-        """Return the ``VertebraConfig``."""
+        """Active ``VertebraConfig``."""
         return self._config
 
     @property
     def compiler(self) -> RouteCompiler | None:
-        """Return the ``RouteCompiler`` instance."""
+        """``RouteCompiler`` instance."""
         return self._compiler
 
     @property
     def compiled_router(self) -> CompiledRouter | None:
-        """Return the compiled Rust ``CompiledRouter``."""
+        """Compiled ``CompiledRouter``."""
         return self._compiler.router if self._compiler is not None else None
 
     @property
     def fastpath(self) -> FastPath | None:
-        """Return the ``FastPath`` dispatcher."""
+        """``FastPath`` dispatcher."""
         return self._fastpath
 
     @property
     def __vertebra_fastpath__(self) -> FastPath | None:
-        """Expose the ``FastPath`` dispatcher via the canonical attachment attribute."""
+        """``FastPath`` dispatcher exposed via the canonical attachment attribute."""
         return self._fastpath
 
     @property
     def offload_bundle(self) -> OffloadPlan | None:
-        """Return the ``OffloadPlan``."""
+        """Active ``OffloadPlan``."""
         return self._offload_bundle
 
     @property
     def openapi_schema(self) -> dict[str, Any] | None:
-        """Return the generated OpenAPI 3.1.0 schema dictionary."""
+        """Generated OpenAPI 3.1.0 schema dictionary."""
         return self._openapi_schema
 
     @property
     def mcp_registry(self) -> ToolRegistry | None:
-        """Return the ``ToolRegistry`` if MCP is configured."""
+        """``ToolRegistry`` when MCP is configured."""
         return self._mcp_registry
 
     @property
     def vite_bridge(self) -> ViteBridge | None:
-        """Return the ``ViteBridge`` if Vite is configured."""
+        """``ViteBridge`` when Vite is configured."""
         return self._vite_bridge
 
     def setup(
@@ -187,23 +187,6 @@ class VertebraPlugin:
                 active_settings._vertebra_plugin = self
 
         return self
-
-    def _validate_settings(self, settings: Any) -> None:
-        """Reject removed Vertebra Django database backends while allowing third-party backends."""
-        databases = getattr(settings, "DATABASES", None)
-        if databases is None and isinstance(settings, dict):
-            databases = settings.get("DATABASES")
-        if isinstance(databases, dict):
-            for _alias, db_cfg in databases.items():
-                if isinstance(db_cfg, dict):
-                    raw_engine = db_cfg.get("ENGINE", "")
-                    engine = str(raw_engine).strip().lower()
-                    if not engine.startswith("vertebra."):
-                        continue
-                    for unsup in _UNSUPPORTED_VERTEBRA_BACKENDS:
-                        if unsup in engine:
-                            msg = f"Django database backend '{raw_engine}' is unsupported by Vertebra"
-                            raise ImproperConfigurationError(msg)
 
     def wrap_wsgi_application(
         self,
@@ -307,3 +290,20 @@ class VertebraPlugin:
             environ = request.wsgi_environ()
             return run_wsgi_callable(self._wsgi_app, environ, int(request.request_id))
         return Response(status=404, headers=[("content-type", "text/plain")], body=b"Not Found")
+
+    def _validate_settings(self, settings: Any) -> None:
+        """Reject removed Vertebra Django database backends while allowing third-party backends."""
+        databases = getattr(settings, "DATABASES", None)
+        if databases is None and isinstance(settings, dict):
+            databases = settings.get("DATABASES")
+        if isinstance(databases, dict):
+            for _alias, db_cfg in databases.items():
+                if isinstance(db_cfg, dict):
+                    raw_engine = db_cfg.get("ENGINE", "")
+                    engine = str(raw_engine).strip().lower()
+                    if not engine.startswith("vertebra."):
+                        continue
+                    for unsup in _UNSUPPORTED_VERTEBRA_BACKENDS:
+                        if unsup in engine:
+                            msg = f"Django database backend '{raw_engine}' is unsupported by Vertebra"
+                            raise ImproperConfigurationError(msg)

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import warnings
 from collections.abc import Callable
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any, cast, get_args, get_origin
 
 import click
@@ -125,6 +125,7 @@ from vertebra.db.driver._cloud_auth import (
     AzureEntraTokenProvider,
     DatabaseTokenProvider,
 )
+from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.extensions.alchemy import (
     AsyncSHMBrokerTransport,
     AsyncSHMSessionBroker,
@@ -208,7 +209,7 @@ from vertebra.extensions.sqlspec.adapters.bigquery.core import BigQueryConnectio
 from vertebra.extensions.sqlspec.adapters.mysql.core import build_connection_config as build_mysql_connection_config
 from vertebra.extensions.sqlspec.adapters.spanner.core import SpannerConnectionShim
 from vertebra.storage import SyncObjectStore
-from vertebra.typing import ImproperConfigurationError
+from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
 
 class _DummySyncDriver:
@@ -1146,6 +1147,7 @@ for mod_name in (
 
 import vertebra.extensions.alchemy as alchemy_pkg
 import vertebra.extensions.alchemy.broker as broker_mod
+from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.extensions.alchemy import (
     AsyncConnectionLease,
     AsyncSHMSessionBroker,
@@ -1838,3 +1840,164 @@ def test_advanced_alchemy_1130b3_cursor_filter_encryption_and_validation() -> No
         limit=2,
     ).append_to_statement(select(_CursorItem), _CursorItem)
     assert second_stmt is not None
+
+
+@pytest.mark.parametrize(
+    ("module_path", "attr_name", "host_module_path", "host_attr_name"),
+    [
+        (
+            "vertebra.extensions.starlette.responses",
+            "MsgspecJSONResponse",
+            "starlette.responses",
+            "JSONResponse",
+        ),
+        (
+            "vertebra.extensions.starlette.security",
+            "JWTAuthBackend",
+            "starlette.authentication",
+            "AuthenticationBackend",
+        ),
+        (
+            "vertebra.extensions.fastapi.responses",
+            "MsgspecJSONResponse",
+            "fastapi.responses",
+            "JSONResponse",
+        ),
+        (
+            "vertebra.extensions.flask.cache",
+            "FlaskCachingBackend",
+            "flask_caching.backends.base",
+            "BaseCache",
+        ),
+        (
+            "vertebra.extensions.flask.json_provider",
+            "MsgspecJSONProvider",
+            "flask.json.provider",
+            "JSONProvider",
+        ),
+        (
+            "vertebra.extensions.flask.sessions",
+            "CacheSession",
+            "flask.sessions",
+            "SessionMixin",
+        ),
+        (
+            "vertebra.extensions.flask.sessions",
+            "CacheSessionInterface",
+            "flask.sessions",
+            "SessionInterface",
+        ),
+    ],
+    ids=[
+        "starlette-responses",
+        "starlette-security",
+        "fastapi-responses",
+        "flask-cache",
+        "flask-json-provider",
+        "flask-cache-session",
+        "flask-cache-session-interface",
+    ],
+)
+def test_lazy_host_bound_classes_preserve_identity_and_metadata(
+    module_path: str,
+    attr_name: str,
+    host_module_path: str,
+    host_attr_name: str,
+) -> None:
+    """Verify repeated access returns the exact same cached host-bound class with expected base and metadata."""
+    mod = importlib.import_module(module_path)
+    host_mod = importlib.import_module(host_module_path)
+    host_base = getattr(host_mod, host_attr_name)
+
+    first = getattr(mod, attr_name)
+    second = getattr(mod, attr_name)
+    via_hook = mod.__getattr__(attr_name)
+
+    assert first is second
+    assert first is via_hook
+    assert issubclass(first, host_base)
+    assert first.__module__ == module_path
+    assert isinstance(first.__doc__, str)
+    assert first.__doc__.strip()
+    assert attr_name in dir(mod)
+    with pytest.raises(AttributeError):
+        _ = mod._DefinitelyMissingBoundClass
+
+
+def test_make_host_binder_chained_base_slots_post_bind_and_missing_dep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify make_host_binder handles re-entrant chained bases, slots, post_bind, cycles, and missing packages."""
+
+    class _BaseHost:
+        pass
+
+    synthetic_host_mod = ModuleType("_vertebra_synthetic_host_base")
+    cast("Any", synthetic_host_mod).BaseHost = _BaseHost
+    monkeypatch.setitem(sys.modules, "_vertebra_synthetic_host_base", synthetic_host_mod)
+
+    class _PrimaryImpl:
+        """Primary impl doc."""
+
+        __slots__ = ("value",)
+
+    class _ChildImpl(_PrimaryImpl):
+        """Child impl doc."""
+
+        __slots__ = ()
+
+    registered: list[type[Any]] = []
+    getattr_fn, dir_fn = make_host_binder(
+        "vertebra.tests.synthetic_host_bind",
+        {
+            "Primary": HostBindingSpec(
+                impl_cls=_PrimaryImpl,
+                host_module="_vertebra_synthetic_host_base",
+                host_attr="BaseHost",
+                slots=(),
+                post_bind=registered.append,
+            ),
+            "Child": HostBindingSpec(
+                impl_cls=_ChildImpl,
+                base_name="Primary",
+                slots=(),
+            ),
+            "MissingPkg": HostBindingSpec(
+                impl_cls=_PrimaryImpl,
+                host_module="_vertebra_nonexistent_host_pkg.base",
+                host_attr="Base",
+                package="nonexistent-host-pkg",
+            ),
+        },
+        exports=("Primary", "Child", "MissingPkg", "EXTRA_EXPORT"),
+    )
+
+    assert {"Primary", "Child", "MissingPkg", "EXTRA_EXPORT"}.issubset(set(dir_fn()))
+
+    child_cls = getattr_fn("Child")
+    primary_cls = getattr_fn("Primary")
+
+    assert child_cls is getattr_fn("Child")
+    assert primary_cls is getattr_fn("Primary")
+    assert issubclass(primary_cls, _BaseHost)
+    assert issubclass(child_cls, primary_cls)
+    assert child_cls.__module__ == "vertebra.tests.synthetic_host_bind"
+    assert child_cls.__doc__ == "Child impl doc."
+    assert child_cls.__slots__ == ()
+    assert registered == [primary_cls]
+
+    with pytest.raises(MissingDependencyError, match="nonexistent-host-pkg"):
+        getattr_fn("MissingPkg")
+
+    with pytest.raises(AttributeError):
+        getattr_fn("UnknownAttr")
+
+    cycle_getattr, _ = make_host_binder(
+        "vertebra.tests.synthetic_cycle",
+        {
+            "A": HostBindingSpec(impl_cls=_PrimaryImpl, base_name="B"),
+            "B": HostBindingSpec(impl_cls=_ChildImpl, base_name="A"),
+        },
+    )
+    with pytest.raises(RuntimeError, match="Cyclic host binding"):
+        cycle_getattr("A")

@@ -1,4 +1,4 @@
-"""First-class Django extension for Vertebra."""
+"""Django extension for Vertebra."""
 
 from __future__ import annotations
 

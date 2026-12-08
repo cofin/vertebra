@@ -21,14 +21,6 @@ else:
 __all__ = ("DatabaseWrapper",)
 
 
-def __getattr__(name: str) -> Any:
-    """Lazily resolve optional Django SQLite3 backend classes on demand."""
-    if name == "DjangoSQLiteDatabaseWrapper":
-        return ensure_module("django.db.backends.sqlite3.base", package="django").DatabaseWrapper
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
 class DatabaseWrapper(DatabaseWrapperMixin, DjangoSQLiteDatabaseWrapper):
     """Django SQLite3 database wrapper backed by Vertebra native driver and LeaseBroker."""
 
@@ -71,20 +63,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, DjangoSQLiteDatabaseWrapper):
     def create_cursor(self, name: str | None = None) -> Any:
         """Create and return a DBAPI cursor from the active connection."""
         _ = name
+        if self.connection is None:
+            msg = "Database connection is not open"
+            raise self.Database.InterfaceError(msg)
         return self.connection.cursor()
-
-    def _set_autocommit(self, autocommit: bool) -> None:
-        """Set autocommit on the underlying connection."""
-        with self.wrap_database_errors:
-            self.connection.autocommit = autocommit
-
-    def is_usable(self) -> bool:
-        """Verify connection liveness with a ping."""
-        if self.connection is None or getattr(self.connection, "closed", True):
-            return False
-        try:
-            with self.connection.cursor() as cur:
-                cur.execute("SELECT 1")
-            return True
-        except Exception:
-            return False

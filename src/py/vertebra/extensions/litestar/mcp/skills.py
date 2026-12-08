@@ -56,12 +56,12 @@ class ObjectStoreSkillSource:
 
     @property
     def prefix(self) -> str:
-        """Return the configured object storage key prefix."""
+        """Configured object storage key prefix."""
         return self._prefix
 
     @property
     def skills(self) -> tuple[Skill, ...]:
-        """Return the current immutable catalog snapshot in name order."""
+        """Current immutable catalog snapshot in name order."""
         with self._lock:
             return self._skills
 

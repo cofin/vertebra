@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import os
-import threading
 import time
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Self, cast
@@ -12,9 +11,10 @@ from typing import TYPE_CHECKING, Any, Self, cast
 from vertebra.cache import AsyncCacheStore
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
+from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.storage import AsyncObjectStore, AsyncReadableFile, StorageConfig
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 from vertebra.utils.text import validate_identifier
 
@@ -33,8 +33,101 @@ __all__ = (
     "swap_response_cache_store",
 )
 
-_CACHED_STORE_CLASSES_LOCK = threading.RLock()
-_CACHED_STORE_CLASSES: dict[str, type[Any]] = {}
+
+class ObjectStoreFileSystemAdapter:
+    """Read-only async filesystem exposing a confined virtual object-store root."""
+
+    __slots__ = ("_base_path", "_store")
+
+    def __init__(self, store: AsyncObjectStore | StorageConfig | str, *, base_path: str = "") -> None:
+        self._store = _resolve_object_store(store)
+        if base_path.startswith("/") or "\\" in base_path or ".." in base_path.split("/"):
+            raise ValueError("base_path must be a relative prefix without parent segments")
+        self._base_path = "/".join(part for part in base_path.split("/") if part and part != ".")
+
+    async def info(self, path: str | os.PathLike[str], **kwargs: Any) -> dict[str, Any]:
+        """Return stat information for a file or a populated directory prefix."""
+        _ = kwargs
+        key = self._resolve_key(path)
+        size = 0
+        mtime = 0.0
+        kind = "directory"
+        if key != self._base_path:
+            try:
+                meta = await self._store.head(key)
+            except FileNotFoundError:
+                prefix = key + "/"
+                items, _ = await self._store.list_page(prefix, limit=1)
+                if not any(item.path.startswith(prefix) for item in items):
+                    raise FileNotFoundError(os.fspath(path)) from None
+            else:
+                size = meta.size
+                mtime = datetime.fromisoformat(meta.last_modified).timestamp() if meta.last_modified else 0.0
+                kind = "file"
+        return {
+            "name": os.fspath(path),
+            "size": size,
+            "type": kind,
+            "mtime": mtime,
+            "created": 0.0,
+            "gid": 0,
+            "ino": 0,
+            "islink": False,
+            "mode": 0,
+            "nlink": 0,
+            "uid": 0,
+        }
+
+    async def open(
+        self, file: str | os.PathLike[str], mode: str = "rb", buffering: int = -1, **kwargs: Any
+    ) -> AsyncReadableFile:
+        """Open a native asynchronous reader with nonblocking synchronous seek/tell."""
+        _ = (buffering, kwargs)
+        if mode != "rb":
+            raise ValueError("Object store files support only rb mode")
+        key = self._resolve_key(file)
+        meta = await self._store.head(key)
+        return self._store.open_reader(key, size=meta.size)
+
+    def _resolve_key(self, path: str | os.PathLike[str]) -> str:
+        raw = os.fspath(path)
+        if ".." in raw.split("/") or "\\" in raw:
+            raise FileNotFoundError(raw)
+        relative = "/".join(part for part in raw.split("/") if part and part != ".")
+        return "/".join(part for part in (self._base_path, relative) if part)
+
+
+def swap_response_cache_store(
+    app: Any,
+    store: MemoryStore | None = None,
+) -> MemoryStore | None:
+    """Replace Litestar's default response_cache MemoryStore with Vertebra's MemoryStore."""
+    stores = getattr(app, "stores", None)
+    if stores is None:
+        return None
+    cache_cfg = getattr(app, "response_cache_config", None)
+    store_name = getattr(cache_cfg, "store", "response_cache") if cache_cfg is not None else "response_cache"
+    internal_dict = getattr(stores, "_stores", None)
+    if not isinstance(internal_dict, dict):
+        if isinstance(stores, dict):
+            internal_dict = stores
+        else:
+            return None
+
+    memory_store_cls = cast("type[MemoryStore]", __getattr__("MemoryStore"))
+    mem_mod = import_optional("litestar.stores.memory")
+    litestar_mem_cls = getattr(mem_mod, "MemoryStore", None) if mem_mod is not None else None
+    current = internal_dict.get(store_name)
+    is_memory_store = (litestar_mem_cls is not None and isinstance(current, litestar_mem_cls)) or (
+        type(current).__name__ == "MemoryStore" and not isinstance(current, memory_store_cls)
+    )
+    if is_memory_store or store is not None:
+        replacement = store if store is not None else memory_store_cls()
+        internal_dict[store_name] = replacement
+        return replacement
+    if isinstance(current, memory_store_cls):
+        return current
+    return None
 
 
 class _AsyncCacheStoreAdapter:
@@ -83,12 +176,12 @@ class _AsyncCacheStoreAdapter:
 
     @property
     def driver(self) -> Any:
-        """Return the underlying Valkey or Redis driver when configured."""
+        """Underlying Valkey or Redis driver when configured."""
         return self._driver
 
     @property
     def key_prefix(self) -> str:
-        """Return the namespace prepended to every stored key."""
+        """Namespace prepended to every stored key."""
         return self._key_prefix
 
     def with_namespace(self, namespace: str) -> Self:
@@ -451,67 +544,11 @@ class _ObjectStoreLitestarStoreImpl:
         return entry
 
 
-class ObjectStoreFileSystemAdapter:
-    """Read-only async filesystem exposing a confined virtual object-store root."""
-
-    __slots__ = ("_base_path", "_store")
-
-    def __init__(self, store: AsyncObjectStore | StorageConfig | str, *, base_path: str = "") -> None:
-        self._store = _resolve_object_store(store)
-        if base_path.startswith("/") or "\\" in base_path or ".." in base_path.split("/"):
-            raise ValueError("base_path must be a relative prefix without parent segments")
-        self._base_path = "/".join(part for part in base_path.split("/") if part and part != ".")
-
-    async def info(self, path: str | os.PathLike[str], **kwargs: Any) -> dict[str, Any]:
-        """Return stat information for a file or a populated directory prefix."""
-        _ = kwargs
-        key = self._resolve_key(path)
-        size = 0
-        mtime = 0.0
-        kind = "directory"
-        if key != self._base_path:
-            try:
-                meta = await self._store.head(key)
-            except FileNotFoundError:
-                prefix = key + "/"
-                items, _ = await self._store.list_page(prefix, limit=1)
-                if not any(item.path.startswith(prefix) for item in items):
-                    raise FileNotFoundError(os.fspath(path)) from None
-            else:
-                size = meta.size
-                mtime = datetime.fromisoformat(meta.last_modified).timestamp() if meta.last_modified else 0.0
-                kind = "file"
-        return {
-            "name": os.fspath(path),
-            "size": size,
-            "type": kind,
-            "mtime": mtime,
-            "created": 0.0,
-            "gid": 0,
-            "ino": 0,
-            "islink": False,
-            "mode": 0,
-            "nlink": 0,
-            "uid": 0,
-        }
-
-    async def open(
-        self, file: str | os.PathLike[str], mode: str = "rb", buffering: int = -1, **kwargs: Any
-    ) -> AsyncReadableFile:
-        """Open a native asynchronous reader with nonblocking synchronous seek/tell."""
-        _ = (buffering, kwargs)
-        if mode != "rb":
-            raise ValueError("Object store files support only rb mode")
-        key = self._resolve_key(file)
-        meta = await self._store.head(key)
-        return self._store.open_reader(key, size=meta.size)
-
-    def _resolve_key(self, path: str | os.PathLike[str]) -> str:
-        raw = os.fspath(path)
-        if ".." in raw.split("/") or "\\" in raw:
-            raise FileNotFoundError(raw)
-        relative = "/".join(part for part in raw.split("/") if part and part != ".")
-        return "/".join(part for part in (self._base_path, relative) if part)
+def _resolve_object_store(store: AsyncObjectStore | StorageConfig | str) -> AsyncObjectStore:
+    """Resolve an explicit backend without silently selecting a default."""
+    if store is None or store == "":
+        raise ImproperConfigurationError("An explicit object store configuration is required")
+    return store if isinstance(store, AsyncObjectStore) else AsyncObjectStore(store)
 
 
 if TYPE_CHECKING:
@@ -532,98 +569,42 @@ if TYPE_CHECKING:
         """Litestar key/value store with persistent, versioned wall-clock expiration."""
 
 
-def _get_store_class(name: str) -> type[Any]:
-    cached = _CACHED_STORE_CLASSES.get(name)
-    if cached is not None:
-        return cached
-    with _CACHED_STORE_CLASSES_LOCK:
-        cached = _CACHED_STORE_CLASSES.get(name)
-        if cached is not None:
-            return cached
-
-        base_mod = ensure_module("litestar.stores.base", package="litestar")
-        litestar_store = base_mod.Store
-
-        impl_map: dict[str, type[Any]] = {
-            "MemoryStore": _MemoryStoreImpl,
-            "ValkeyStore": _ValkeyStoreImpl,
-            "RedisStore": _RedisStoreImpl,
-            "ObjectStoreLitestarStore": _ObjectStoreLitestarStoreImpl,
-        }
-        if name == "ResponseCacheStore":
-            memory_cls = _get_store_class("MemoryStore")
-            created = type(
-                "ResponseCacheStore",
-                (_ResponseCacheStoreImpl, memory_cls),
-                {
-                    "__module__": __name__,
-                    "__doc__": _ResponseCacheStoreImpl.__doc__,
-                    "__slots__": (),
-                },
-            )
-        else:
-            impl_cls = impl_map[name]
-            created = type(
-                name,
-                (impl_cls, litestar_store),
-                {
-                    "__module__": __name__,
-                    "__doc__": impl_cls.__doc__,
-                    "__slots__": (),
-                },
-            )
-        _CACHED_STORE_CLASSES[name] = created
-        return created
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily bind Litestar Store subclasses to ``litestar.stores.base.Store``."""
-    if name in {"MemoryStore", "ValkeyStore", "RedisStore", "ResponseCacheStore", "ObjectStoreLitestarStore"}:
-        return _get_store_class(name)
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-def __dir__() -> list[str]:
-    """Return module attributes including lazily bound Litestar Store subclasses."""
-    return sorted(set(globals()) | set(__all__))
-
-
-def swap_response_cache_store(
-    app: Any,
-    store: MemoryStore | None = None,
-) -> MemoryStore | None:
-    """Transparently replace Litestar's default response_cache MemoryStore with Vertebra's MemoryStore."""
-    stores = getattr(app, "stores", None)
-    if stores is None:
-        return None
-    cache_cfg = getattr(app, "response_cache_config", None)
-    store_name = getattr(cache_cfg, "store", "response_cache") if cache_cfg is not None else "response_cache"
-    internal_dict = getattr(stores, "_stores", None)
-    if not isinstance(internal_dict, dict):
-        if isinstance(stores, dict):
-            internal_dict = stores
-        else:
-            return None
-
-    memory_store_cls = _get_store_class("MemoryStore")
-    mem_mod = import_optional("litestar.stores.memory")
-    litestar_mem_cls = getattr(mem_mod, "MemoryStore", None) if mem_mod is not None else None
-    current = internal_dict.get(store_name)
-    is_memory_store = (litestar_mem_cls is not None and isinstance(current, litestar_mem_cls)) or (
-        type(current).__name__ == "MemoryStore" and not isinstance(current, memory_store_cls)
-    )
-    if is_memory_store or store is not None:
-        replacement = store if store is not None else memory_store_cls()
-        internal_dict[store_name] = replacement
-        return cast("MemoryStore", replacement)
-    if isinstance(current, memory_store_cls):
-        return cast("MemoryStore", current)
-    return None
-
-
-def _resolve_object_store(store: AsyncObjectStore | StorageConfig | str) -> AsyncObjectStore:
-    """Resolve an explicit backend without silently selecting a default."""
-    if store is None or store == "":
-        raise ImproperConfigurationError("An explicit object store configuration is required")
-    return store if isinstance(store, AsyncObjectStore) else AsyncObjectStore(store)
+__getattr__, __dir__ = make_host_binder(
+    __name__,
+    {
+        "MemoryStore": HostBindingSpec(
+            impl_cls=_MemoryStoreImpl,
+            host_module="litestar.stores.base",
+            host_attr="Store",
+            package="litestar",
+            slots=(),
+        ),
+        "ValkeyStore": HostBindingSpec(
+            impl_cls=_ValkeyStoreImpl,
+            host_module="litestar.stores.base",
+            host_attr="Store",
+            package="litestar",
+            slots=(),
+        ),
+        "RedisStore": HostBindingSpec(
+            impl_cls=_RedisStoreImpl,
+            host_module="litestar.stores.base",
+            host_attr="Store",
+            package="litestar",
+            slots=(),
+        ),
+        "ObjectStoreLitestarStore": HostBindingSpec(
+            impl_cls=_ObjectStoreLitestarStoreImpl,
+            host_module="litestar.stores.base",
+            host_attr="Store",
+            package="litestar",
+            slots=(),
+        ),
+        "ResponseCacheStore": HostBindingSpec(
+            impl_cls=_ResponseCacheStoreImpl,
+            base_name="MemoryStore",
+            slots=(),
+        ),
+    },
+    exports=__all__,
+)

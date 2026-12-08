@@ -1,4 +1,4 @@
-"""Lightweight Django system checks for Vertebra configuration."""
+"""Django system checks for Vertebra configuration."""
 
 from __future__ import annotations
 

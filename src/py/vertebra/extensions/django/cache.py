@@ -19,71 +19,18 @@ from vertebra.utils.serializers import (
     encode_msgpack_bytes,
 )
 
-_cache_base_module = import_optional("django.core.cache.backends.base")
-
 if TYPE_CHECKING:
     from django.core.cache.backends.base import BaseCache as _BaseCache
-else:
+
+__all__ = ("CacheBackend",)
+
+_cache_base_module = import_optional("django.core.cache.backends.base")
+if not TYPE_CHECKING:
     _BaseCache = _cache_base_module.BaseCache if _cache_base_module is not None else object
 
 DEFAULT_TIMEOUT: Any = (
     getattr(_cache_base_module, "DEFAULT_TIMEOUT", object()) if _cache_base_module is not None else object()
 )
-
-__all__ = ("CacheBackend",)
-
-type _SerializerKind = Literal["msgpack", "json", "pickle"]
-
-_VALID_SERIALIZERS: frozenset[str] = frozenset({"msgpack", "json", "pickle"})
-_MSGPACK_PREFIX = b"vtb:mp:\x01"
-_JSON_PREFIX = b"vtb:js:\x01"
-_PICKLE_PREFIX = b"vtb:pk:\x01"
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily resolve optional Django BaseCache classes on demand."""
-    if name == "BaseCache":
-        return ensure_module("django.core.cache.backends.base", package="django").BaseCache
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
-
-
-def _normalize_location(server: str | Sequence[str]) -> str:
-    """Normalize a string or sequence ``CACHES[alias]['LOCATION']`` into a primary URL string."""
-    if isinstance(server, str):
-        return server.strip()
-    if isinstance(server, Sequence):
-        for entry in server:
-            text = str(entry).strip()
-            if text:
-                return text
-        return ""
-    return str(server).strip()
-
-
-def _encode_value(value: Any, *, serializer: _SerializerKind = "msgpack") -> bytes:
-    """Encode plain integers as ASCII bytes for atomic counter compatibility and frame other values."""
-    if isinstance(value, int) and not isinstance(value, bool):
-        return str(value).encode("ascii")
-    if serializer == "json":
-        return _JSON_PREFIX + encode_json_bytes(value)
-    if serializer == "pickle":
-        return _PICKLE_PREFIX + pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
-    return _MSGPACK_PREFIX + encode_msgpack_bytes(value)
-
-
-def _decode_value(raw: bytes, *, serializer: _SerializerKind = "msgpack") -> Any:
-    """Decode framed payloads or ASCII integer counters returned by ``vertebra.cache``."""
-    if raw.startswith(_MSGPACK_PREFIX):
-        return decode_msgpack(raw[len(_MSGPACK_PREFIX) :])
-    if raw.startswith(_JSON_PREFIX):
-        return decode_json(raw[len(_JSON_PREFIX) :])
-    if raw.startswith(_PICKLE_PREFIX):
-        if serializer != "pickle":
-            msg = "Refusing to deserialize pickled cache payload unless OPTIONS['SERIALIZER'] == 'pickle'"
-            raise ValueError(msg)
-        return pickle.loads(raw[len(_PICKLE_PREFIX) :])
-    return int(raw.decode("ascii"))
 
 
 class CacheBackend(_BaseCache):
@@ -126,34 +73,8 @@ class CacheBackend(_BaseCache):
 
     @property
     def serializer(self) -> str:
-        """Return the active cache payload serializer name."""
+        """Active cache payload serializer name."""
         return self._serializer
-
-    def _store_key(self, key: str, version: int | None = None) -> str:
-        """Build a validated Django cache key without duplicating the backing store's prefix."""
-        full_key = self.make_and_validate_key(key, version=version)
-        return resolve_relative_key_prefix(self._sync_store, full_key, owns_store=False)
-
-    def _resolve_relative_ttl(self, timeout: Any) -> tuple[bool, float | None]:
-        """Resolve a Django timeout argument into ``(should_store, relative_seconds)``.
-
-        Returns ``(True, None)`` when ``timeout`` is ``None`` (cache forever), ``(False, 0.0)``
-        when ``timeout <= 0`` (expire immediately / do not store), and ``(True, seconds)``
-        for positive relative durations.
-        """
-        effective = self.default_timeout if timeout == DEFAULT_TIMEOUT else timeout
-        if effective is None:
-            return True, None
-        if isinstance(effective, bool):
-            msg = "timeout value must be a number or None, not bool."
-            raise TypeError(msg)
-        raw_seconds = effective.total_seconds() if isinstance(effective, timedelta) else float(effective)
-        if math.isnan(raw_seconds) or math.isinf(raw_seconds):
-            msg = "timeout value must be a finite number or None."
-            raise ValueError(msg)
-        if raw_seconds <= 0:
-            return False, 0.0
-        return True, raw_seconds
 
     def add(
         self,
@@ -388,3 +309,83 @@ class CacheBackend(_BaseCache):
         """Asynchronously close driver connections."""
         _ = kwargs
         await self._async_store.aclose()
+
+    def _store_key(self, key: str, version: int | None = None) -> str:
+        """Build a validated Django cache key without duplicating the backing store's prefix."""
+        full_key = self.make_and_validate_key(key, version=version)
+        return resolve_relative_key_prefix(self._sync_store, full_key, owns_store=False)
+
+    def _resolve_relative_ttl(self, timeout: Any) -> tuple[bool, float | None]:
+        """Resolve a Django timeout argument into ``(should_store, relative_seconds)``.
+
+        Returns ``(True, None)`` when ``timeout`` is ``None`` (cache forever), ``(False, 0.0)``
+        when ``timeout <= 0`` (expire immediately / do not store), and ``(True, seconds)``
+        for positive relative durations.
+        """
+        effective = self.default_timeout if timeout == DEFAULT_TIMEOUT else timeout
+        if effective is None:
+            return True, None
+        if isinstance(effective, bool):
+            msg = "timeout value must be a number or None, not bool."
+            raise TypeError(msg)
+        raw_seconds = effective.total_seconds() if isinstance(effective, timedelta) else float(effective)
+        if math.isnan(raw_seconds) or math.isinf(raw_seconds):
+            msg = "timeout value must be a finite number or None."
+            raise ValueError(msg)
+        if raw_seconds <= 0:
+            return False, 0.0
+        return True, raw_seconds
+
+
+type _SerializerKind = Literal["msgpack", "json", "pickle"]
+
+_VALID_SERIALIZERS: frozenset[str] = frozenset({"msgpack", "json", "pickle"})
+_MSGPACK_PREFIX = b"vtb:mp:\x01"
+_JSON_PREFIX = b"vtb:js:\x01"
+_PICKLE_PREFIX = b"vtb:pk:\x01"
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve optional Django BaseCache classes on demand."""
+    if name == "BaseCache":
+        return ensure_module("django.core.cache.backends.base", package="django").BaseCache
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
+
+
+def _normalize_location(server: str | Sequence[str]) -> str:
+    """Normalize a string or sequence ``CACHES[alias]['LOCATION']`` into a primary URL string."""
+    if isinstance(server, str):
+        return server.strip()
+    if isinstance(server, Sequence):
+        for entry in server:
+            text = str(entry).strip()
+            if text:
+                return text
+        return ""
+    return str(server).strip()
+
+
+def _encode_value(value: Any, *, serializer: _SerializerKind = "msgpack") -> bytes:
+    """Encode plain integers as ASCII bytes for atomic counter compatibility and frame other values."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value).encode("ascii")
+    if serializer == "json":
+        return _JSON_PREFIX + encode_json_bytes(value)
+    if serializer == "pickle":
+        return _PICKLE_PREFIX + pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+    return _MSGPACK_PREFIX + encode_msgpack_bytes(value)
+
+
+def _decode_value(raw: bytes, *, serializer: _SerializerKind = "msgpack") -> Any:
+    """Decode framed payloads or ASCII integer counters returned by ``vertebra.cache``."""
+    if raw.startswith(_MSGPACK_PREFIX):
+        return decode_msgpack(raw[len(_MSGPACK_PREFIX) :])
+    if raw.startswith(_JSON_PREFIX):
+        return decode_json(raw[len(_JSON_PREFIX) :])
+    if raw.startswith(_PICKLE_PREFIX):
+        if serializer != "pickle":
+            msg = "Refusing to deserialize pickled cache payload unless OPTIONS['SERIALIZER'] == 'pickle'"
+            raise ValueError(msg)
+        return pickle.loads(raw[len(_PICKLE_PREFIX) :])
+    return int(raw.decode("ascii"))

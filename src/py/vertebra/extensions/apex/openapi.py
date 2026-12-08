@@ -264,12 +264,12 @@ class ApexOpenAPIGenerator:
 
     @property
     def endpoints(self) -> tuple[OrdsEndpointSpec, ...]:
-        """Return registered ORDS endpoint specifications."""
+        """Registered ORDS endpoint specifications."""
         return tuple(self._endpoints)
 
     @property
     def duality_views(self) -> tuple[DualityViewSpec, ...]:
-        """Return registered Oracle 26ai JSON Relational Duality View specifications."""
+        """Registered Oracle 26ai JSON Relational Duality View specifications."""
         return tuple(self._duality_views)
 
     def register_endpoint(self, spec: OrdsEndpointSpec) -> None:

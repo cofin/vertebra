@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from vertebra.extensions._web.asgi_starlette import mount_starlette_docs_routes
+from vertebra.extensions._web.docs import mount_starlette_docs_routes
 from vertebra.framework.openapi import (
     AsyncAPIDocsConfig,
     DocsBackendType,
@@ -33,4 +33,4 @@ __all__ = (
 
 def mount_docs_routes(app: Any, config: OpenAPIConfig | None = None) -> dict[str, str]:
     """Mount configured Scalar, Swagger UI, AsyncAPI, Redoc, Elements, and RapiDoc routes onto ``app``."""
-    return mount_starlette_docs_routes(app, config, require_starlette=True)
+    return mount_starlette_docs_routes(app, config)

@@ -238,77 +238,6 @@ def plan_needs_exit_stack(
     return False
 
 
-def _field_param_is_unsupported(field: Any, *, is_body: bool = False, is_path: bool = False) -> bool:
-    name = str(getattr(field, "name", "") or "")
-    fi = getattr(field, "field_info", None)
-    if fi is not None:
-        supported, _ = inspect_field_info_constraints(fi, name, is_body=is_body)
-        if not supported:
-            return True
-    ann = getattr(field, "type_", None)
-    if ann is None and fi is not None:
-        ann = getattr(fi, "annotation", None)
-    if is_upload_file_annotation(ann):
-        return True
-    if not is_body and not is_path and ann is not None:
-        if is_collection_annotation(ann):
-            return True
-        if unwrap_optional_scalar_converter(ann) is None:
-            return True
-    return False
-
-
-def _dependant_has_unsupported_params(dep: Any) -> bool:
-    if (
-        getattr(dep, "header_params", None)
-        or getattr(dep, "cookie_params", None)
-        or getattr(dep, "response_param_name", None)
-        or getattr(dep, "background_tasks_param_name", None)
-        or getattr(dep, "websocket_param_name", None)
-        or getattr(dep, "http_connection_param_name", None)
-    ):
-        return True
-    body_params = getattr(dep, "body_params", None) or ()
-    if len(body_params) > 1:
-        return True
-    for bp in body_params:
-        if _field_param_is_unsupported(bp, is_body=True):
-            return True
-    for qp in getattr(dep, "query_params", None) or ():
-        if _field_param_is_unsupported(qp):
-            return True
-    return any(_field_param_is_unsupported(pp, is_path=True) for pp in getattr(dep, "path_params", None) or ())
-
-
-def _dependant_has_security(dep: Any) -> bool:
-    return bool(
-        getattr(dep, "security_requirements", None)
-        or getattr(dep, "own_oauth_scopes", None)
-        or getattr(dep, "parent_oauth_scopes", None)
-        or getattr(dep, "security_scopes_param_name", None)
-    )
-
-
-def _resolve_sync_to_thread(target_call: Callable[..., Any], default: bool) -> bool:
-    explicit = getattr(target_call, "__vertebra_sync_to_thread__", None)
-    if explicit is not None:
-        return bool(explicit)
-    return default
-
-
-@contextlib.asynccontextmanager
-async def _sync_cm_in_threadpool(sync_cm: contextlib.AbstractContextManager[Any]) -> AsyncIterator[Any]:
-    value = await anyio.to_thread.run_sync(sync_cm.__enter__)
-    try:
-        yield value
-    except BaseException as exc:
-        suppressed = await anyio.to_thread.run_sync(sync_cm.__exit__, type(exc), exc, exc.__traceback__)
-        if not suppressed:
-            raise
-    else:
-        await anyio.to_thread.run_sync(sync_cm.__exit__, None, None, None)
-
-
 def compile_dependant_plan(dependant: Any, *, path_param_names: set[str] | None = None) -> CompiledDependantPlan | None:
     """Flatten a FastAPI Dependant tree into a topological CompiledDependantPlan."""
     if dependant is None:
@@ -541,3 +470,74 @@ async def execute_dependant_plan(
         cache[node.cache_key] = val
 
     return {param_name: cache[cache_key] for param_name, cache_key in plan.root_dep_params}
+
+
+def _field_param_is_unsupported(field: Any, *, is_body: bool = False, is_path: bool = False) -> bool:
+    name = str(getattr(field, "name", "") or "")
+    fi = getattr(field, "field_info", None)
+    if fi is not None:
+        supported, _ = inspect_field_info_constraints(fi, name, is_body=is_body)
+        if not supported:
+            return True
+    ann = getattr(field, "type_", None)
+    if ann is None and fi is not None:
+        ann = getattr(fi, "annotation", None)
+    if is_upload_file_annotation(ann):
+        return True
+    if not is_body and not is_path and ann is not None:
+        if is_collection_annotation(ann):
+            return True
+        if unwrap_optional_scalar_converter(ann) is None:
+            return True
+    return False
+
+
+def _dependant_has_unsupported_params(dep: Any) -> bool:
+    if (
+        getattr(dep, "header_params", None)
+        or getattr(dep, "cookie_params", None)
+        or getattr(dep, "response_param_name", None)
+        or getattr(dep, "background_tasks_param_name", None)
+        or getattr(dep, "websocket_param_name", None)
+        or getattr(dep, "http_connection_param_name", None)
+    ):
+        return True
+    body_params = getattr(dep, "body_params", None) or ()
+    if len(body_params) > 1:
+        return True
+    for bp in body_params:
+        if _field_param_is_unsupported(bp, is_body=True):
+            return True
+    for qp in getattr(dep, "query_params", None) or ():
+        if _field_param_is_unsupported(qp):
+            return True
+    return any(_field_param_is_unsupported(pp, is_path=True) for pp in getattr(dep, "path_params", None) or ())
+
+
+def _dependant_has_security(dep: Any) -> bool:
+    return bool(
+        getattr(dep, "security_requirements", None)
+        or getattr(dep, "own_oauth_scopes", None)
+        or getattr(dep, "parent_oauth_scopes", None)
+        or getattr(dep, "security_scopes_param_name", None)
+    )
+
+
+def _resolve_sync_to_thread(target_call: Callable[..., Any], default: bool) -> bool:
+    explicit = getattr(target_call, "__vertebra_sync_to_thread__", None)
+    if explicit is not None:
+        return bool(explicit)
+    return default
+
+
+@contextlib.asynccontextmanager
+async def _sync_cm_in_threadpool(sync_cm: contextlib.AbstractContextManager[Any]) -> AsyncIterator[Any]:
+    value = await anyio.to_thread.run_sync(sync_cm.__enter__)
+    try:
+        yield value
+    except BaseException as exc:
+        suppressed = await anyio.to_thread.run_sync(sync_cm.__exit__, type(exc), exc, exc.__traceback__)
+        if not suppressed:
+            raise
+    else:
+        await anyio.to_thread.run_sync(sync_cm.__exit__, None, None, None)

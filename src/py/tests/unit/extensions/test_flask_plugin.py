@@ -444,6 +444,98 @@ async def test_flask_fastpath_async_views_wrap_asgi_and_wsgi_send_raw_response()
     }
 
 
+def test_flask_fastpath_wsgi_uses_standard_http_status_lines() -> None:
+    """Flask WSGI fastpath formats standard HTTP reason phrases instead of generic OK/ERROR lines."""
+    app = _MockFlaskApp()
+
+    @vertebra_route
+    def missing_item() -> tuple[dict[str, str], int]:
+        return {"error": "missing"}, 404
+
+    def created_item() -> dict[str, str]:
+        return {"created": "yes"}
+
+    vertebra_route(created_item, status_code=201)
+
+    app.add_url_rule("/missing", endpoint="missing_item", view_func=missing_item, methods=["GET"])
+    app.add_url_rule("/created", endpoint="created_item", view_func=created_item, methods=["POST"])
+
+    fastpath = FastPath.from_app(app)
+    recorded_statuses: list[str] = []
+
+    def _start_response(status_line: str, _headers: list[tuple[str, str]]) -> None:
+        recorded_statuses.append(status_line)
+
+    chunks_404 = fastpath.dispatch_wsgi({"REQUEST_METHOD": "GET", "PATH_INFO": "/missing"}, _start_response)
+    assert chunks_404 is not None
+    assert decode_json(chunks_404[0]) == {"error": "missing"}
+
+    chunks_201 = fastpath.dispatch_wsgi({"REQUEST_METHOD": "POST", "PATH_INFO": "/created"}, _start_response)
+    assert chunks_201 is not None
+    assert decode_json(chunks_201[0]) == {"created": "yes"}
+
+    assert recorded_statuses == ["404 Not Found", "201 Created"]
+
+
+@pytest.mark.anyio
+async def test_flask_fastpath_dispatch_async_preserves_query_and_headers() -> None:
+    """Flask ASGI fastpath forwards query string, headers, TLS scheme, and path params onto Request."""
+    app = _MockFlaskApp()
+    captured: list[dict[str, Any]] = []
+
+    @vertebra_route
+    async def inspect_async(request: Request, item_id: int) -> dict[str, Any]:
+        captured.append(
+            {
+                "item_id": item_id,
+                "path": request.path,
+                "query": request.query,
+                "headers": request.headers_dict(),
+                "trace": request.headers.get("x-trace-id"),
+            }
+        )
+        return {"ok": True, "item_id": item_id}
+
+    app.add_url_rule("/items/<int:item_id>", endpoint="inspect_async", view_func=inspect_async, methods=["GET"])
+    fastpath = FastPath.from_app(app)
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "scheme": "https",
+        "path": "/items/42",
+        "query_string": b"page=2&sort=asc",
+        "headers": [(b"x-trace-id", b"flask-trace-1"), (b"x-tenant", b"acme")],
+    }
+    outcome = await fastpath.dispatch_async(scope, None, None, body=b"")
+    assert outcome is not None
+    status, _headers, body = outcome
+    assert status == 200
+    assert decode_json(body) == {"ok": True, "item_id": 42}
+    assert captured[0] == {
+        "item_id": 42,
+        "path": "/items/42",
+        "query": "page=2&sort=asc",
+        "headers": {"x-trace-id": "flask-trace-1", "x-tenant": "acme"},
+        "trace": "flask-trace-1",
+    }
+
+    asgi_app = fastpath.wrap_asgi()
+    proto = AsgiProtocol(b"")
+    asgi_scope = AsgiScope.from_parts(
+        method="GET",
+        path="/items/77",
+        query_string="filter=active",
+        headers=[(b"x-trace-id", b"flask-trace-2")],
+    )
+    await asgi_app(asgi_scope, proto.receive, proto.send)
+    assert proto.complete is True
+    assert proto.status == 200
+    assert captured[1]["item_id"] == 77
+    assert captured[1]["query"] == "filter=active"
+    assert captured[1]["trace"] == "flask-trace-2"
+
+
 def _stateless_mcp_request(
     method: str,
     *,
@@ -946,7 +1038,7 @@ def test_flask_caching_backend_live_cache_sentinel_none_and_prefix_clear() -> No
     "blocked_modules",
     [
         ("litestar", "litestar_queues", "vertebra.extensions.litestar"),
-        ("flask", "werkzeug"),
+        ("flask", "flask.json", "flask.json.provider", "flask.sessions", "werkzeug"),
         ("flask_caching", "flask_caching.backends", "flask_caching.backends.base"),
     ],
 )
@@ -986,6 +1078,9 @@ def test_flask_subprocess_import_isolation_and_missing_dependencies(blocked_modu
         "        lambda: pkg.attach_vite(fake_app),\n"
         "        lambda: pkg.MailBackend().init_app(fake_app),\n"
         "        lambda: pkg.QueueBackend().init_app(fake_app),\n"
+        "        lambda: getattr(pkg, 'MsgspecJSONProvider'),\n"
+        "        lambda: getattr(pkg, 'CacheSession'),\n"
+        "        lambda: getattr(pkg, 'CacheSessionInterface'),\n"
         "    ):\n"
         "        try:\n"
         "            hook()\n"

@@ -6,7 +6,7 @@ title: "Clean up Django tasks, mail, channels, and sqlite3 backend"
 description: "Remove dead priority kwarg probing and deduplicate enqueue helpers in django/tasks.py, delete write-only _fail_silently in django/mail.py, narrow msgpack decode catch in django/channels.py, and delete unreachable __getattr__ in django/db/backends/sqlite3/base.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -32,13 +32,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T12:00:00Z"
+last_verified_commit: 2445d595
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "django tasks/mail/channels/sqlite3 cleaned (EmailService.send kept), 157 passed, ruff/mypy/pyright 0 errors"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T12:00:00Z"
+commit: 2445d595
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-host-frameworks.md

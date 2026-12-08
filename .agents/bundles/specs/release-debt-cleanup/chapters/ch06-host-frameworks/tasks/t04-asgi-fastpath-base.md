@@ -6,7 +6,7 @@ title: "Share one ASGI FastPath skeleton"
 description: "Move the repeated FastPath constructor, properties, from_app, bind_app, and wrap_asgi from the Litestar, Starlette, and FastAPI fastpaths into one base class in _web/fastpath_base.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -36,13 +36,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T12:00:00Z"
+last_verified_commit: 100d4dd6
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "AsgiFastPathBase shared across Starlette/FastAPI/Litestar + cached _app_router, host_fastpath_dispatch 22.0k ops/s (-2.6% median), 189 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T12:00:00Z"
+commit: 100d4dd6
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-host-frameworks.md

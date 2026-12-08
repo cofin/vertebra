@@ -20,11 +20,7 @@ from vertebra.db.driver.capabilities import (
     QueueEntry,
     QueueReservation,
 )
-from vertebra.extensions.litestar.queues.shm_backend import (
-    SHMExecutionBackend,
-    SHMQueueBackend,
-    SHMQueueBackendConfig,
-)
+from vertebra.extensions.litestar.queues._time import _ensure_utc, _parse_dt
 from vertebra.framework.di import (
     DIContext,
     DIRegistrationError,
@@ -33,7 +29,7 @@ from vertebra.framework.di import (
     inspect_callable_bindings,
 )
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import ensure_module, lazy_exports
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 try:
@@ -65,6 +61,11 @@ if TYPE_CHECKING:
 
     from litestar_queues.config import QueueConfig
 
+    from vertebra.extensions.litestar.queues.shm_backend import (
+        SHMExecutionBackend,
+        SHMQueueBackend,
+        SHMQueueBackendConfig,
+    )
     from vertebra.framework.di import DependencyKey
 
 __all__ = (
@@ -76,228 +77,12 @@ __all__ = (
     "StoreQueueBackendConfig",
 )
 
-
-@runtime_checkable
-class _ClaimJobStore(Protocol):
-    async def claim_job(
-        self,
-        job_id: str,
-        *,
-        worker_id: str,
-        lease_seconds: float = 30.0,
-        expected_attempt: int | None = None,
-    ) -> QueueEntry | None: ...
-
-
-@runtime_checkable
-class _EntryStatusStore(Protocol):
-    async def get_entry_status(self, job_id: str) -> str | None: ...
-
-
-@runtime_checkable
-class _SyncClosableStore(Protocol):
-    def close(self) -> Any: ...
-
-
-def _ensure_utc(value: datetime) -> datetime:
-    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-
-
-def _parse_dt(value: Any) -> datetime | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return _ensure_utc(value)
-    if isinstance(value, str):
-        return _ensure_utc(datetime.fromisoformat(value))
-    return None
-
-
-def _resolve_record_status(entry: QueueEntry, store_status: str | None = None) -> TaskStatus:
-    """Derive litestar-queues TaskStatus from QueueEntry lease/schedule fields and optional store status."""
-    now_ms = int(datetime.now(UTC).timestamp() * 1000)
-    if store_status is not None:
-        normalized = store_status.strip().lower()
-        if normalized in {"claimed", "running"}:
-            return "running"
-        if normalized in {"completed", "acked"}:
-            return "completed"
-        if normalized in {"dead_letter", "failed"}:
-            return "failed"
-        if normalized == "cancelled":
-            return "cancelled"
-        if normalized == "expired":
-            return "expired"
-        if entry.scheduled_at_ms is not None and entry.scheduled_at_ms > now_ms:
-            return "scheduled"
-        return "pending"
-    if entry.completed_at_ms is not None:
-        return "failed" if entry.error is not None else "completed"
-    if entry.lease_until_ms > now_ms:
-        return "running"
-    if entry.scheduled_at_ms is not None and entry.scheduled_at_ms > now_ms:
-        return "scheduled"
-    return "pending"
-
-
-def _entry_to_record(entry: QueueEntry, *, store_status: str | None = None) -> QueuedTaskRecord:
-    """Decode a QueueEntry into a QueuedTaskRecord using authoritative QueueEntry attempt and schedule state."""
-    sched = (
-        datetime.fromtimestamp(entry.scheduled_at_ms / 1000.0, tz=UTC) if entry.scheduled_at_ms is not None else None
-    )
-    expires_at = (
-        datetime.fromtimestamp(entry.expires_at_ms / 1000.0, tz=UTC) if entry.expires_at_ms is not None else None
-    )
-    completed_at = (
-        datetime.fromtimestamp(entry.completed_at_ms / 1000.0, tz=UTC) if entry.completed_at_ms is not None else None
-    )
-    heartbeat_at = (
-        datetime.fromtimestamp(entry.heartbeat_at_ms / 1000.0, tz=UTC) if entry.heartbeat_at_ms is not None else None
-    )
-    retry_count = max(0, entry.attempt - 1)
-    max_retries = max(0, entry.max_attempts - 1)
-    status = _resolve_record_status(entry, store_status)
-    decoded_result: Any = decode_json(entry.result) if entry.result is not None else None
-    if entry.payload:
-        data = decode_json(entry.payload)
-        if isinstance(data, dict):
-            task_id = UUID(data["id"]) if "id" in data else UUID(entry.job_id)
-            created_at = _parse_dt(data.get("created_at")) or datetime.now(UTC)
-            queued_at = _parse_dt(data.get("queued_at")) or created_at
-            return QueuedTaskRecord(
-                task_name=data.get("task_name", entry.task_name),
-                id=task_id,
-                args=tuple(data.get("args", ())),
-                kwargs=dict(data.get("kwargs", {})),
-                queue=data.get("queue", entry.queue),
-                execution_backend=data.get("execution_backend", "local"),
-                execution_profile=data.get("execution_profile"),
-                execution_ref=data.get("execution_ref"),
-                worker_id=entry.worker_id or data.get("worker_id"),
-                status=status,
-                priority=entry.priority if entry.priority != 0 else int(data.get("priority", 0)),
-                max_retries=max_retries,
-                retry_count=retry_count,
-                scheduled_at=sched if sched is not None else _parse_dt(data.get("scheduled_at")),
-                expires_at=_parse_dt(data.get("expires_at")) or expires_at,
-                created_at=created_at,
-                queued_at=queued_at,
-                completed_at=completed_at if completed_at is not None else _parse_dt(data.get("completed_at")),
-                heartbeat_at=heartbeat_at,
-                result=decoded_result if entry.result is not None else data.get("result"),
-                error=entry.error if entry.error is not None else data.get("error"),
-                key=data.get("key") or entry.headers.get("key"),
-                metadata={**data.get("metadata", {}), **entry.metadata},
-            )
-    return QueuedTaskRecord(
-        task_name=entry.task_name,
-        id=UUID(entry.job_id),
-        queue=entry.queue,
-        worker_id=entry.worker_id,
-        status=status,
-        priority=entry.priority,
-        max_retries=max_retries,
-        retry_count=retry_count,
-        scheduled_at=sched,
-        expires_at=expires_at,
-        completed_at=completed_at,
-        heartbeat_at=heartbeat_at,
-        result=decoded_result,
-        error=entry.error,
-        key=entry.headers.get("key"),
-        metadata=dict(entry.metadata),
-    )
-
-
-def _build_record_and_entry(
-    task_name: str,
-    *,
-    args: tuple[Any, ...] = (),
-    kwargs: Mapping[str, Any] | None = None,
-    queue: str = "default",
-    priority: int = 0,
-    max_retries: int = 0,
-    scheduled_at: datetime | None = None,
-    expires_at: datetime | None = None,
-    key: str | None = None,
-    execution_backend: str = "local",
-    execution_profile: str | None = None,
-    metadata: Mapping[str, Any] | None = None,
-    record_id: UUID | None = None,
-    now: datetime | None = None,
-) -> tuple[QueuedTaskRecord, QueueEntry]:
-    """Construct a QueuedTaskRecord and matching QueueEntry from enqueue arguments."""
-    current_time = now or datetime.now(UTC)
-    norm_sched = _ensure_utc(scheduled_at) if scheduled_at is not None else None
-    norm_expires = _ensure_utc(expires_at) if expires_at is not None else None
-    status: TaskStatus = "scheduled" if norm_sched is not None and norm_sched > current_time else "pending"
-    resolved_id = record_id or uuid4()
-    resolved_kwargs = dict(kwargs or {})
-    resolved_metadata = dict(metadata or {})
-    record = QueuedTaskRecord(
-        task_name=task_name,
-        id=resolved_id,
-        args=args,
-        kwargs=resolved_kwargs,
-        queue=queue,
-        execution_backend=execution_backend,
-        execution_profile=execution_profile,
-        status=status,
-        priority=priority,
-        max_retries=max_retries,
-        scheduled_at=norm_sched,
-        expires_at=norm_expires,
-        created_at=current_time,
-        queued_at=current_time,
-        key=key,
-        metadata=resolved_metadata,
-    )
-    record_dict = {
-        "id": str(record.id),
-        "task_name": record.task_name,
-        "args": list(record.args),
-        "kwargs": record.kwargs,
-        "queue": record.queue,
-        "execution_backend": record.execution_backend,
-        "execution_profile": record.execution_profile,
-        "status": record.status,
-        "priority": record.priority,
-        "max_retries": record.max_retries,
-        "retry_count": record.retry_count,
-        "scheduled_at": record.scheduled_at.isoformat() if record.scheduled_at is not None else None,
-        "expires_at": record.expires_at.isoformat() if record.expires_at is not None else None,
-        "created_at": record.created_at.isoformat(),
-        "queued_at": record.queued_at.isoformat(),
-        "key": record.key,
-        "metadata": record.metadata,
-    }
-    sched_ms = int(record.scheduled_at.timestamp() * 1000) if record.scheduled_at is not None else None
-    expires_ms = int(record.expires_at.timestamp() * 1000) if record.expires_at is not None else None
-    headers = {"key": key} if key is not None else {}
-    entry = QueueEntry(
-        job_id=str(record.id),
-        queue=queue,
-        task_name=task_name,
-        payload=encode_json_bytes(record_dict),
-        attempt=1,
-        max_attempts=max_retries + 1,
-        scheduled_at_ms=sched_ms,
-        headers=headers,
-        priority=priority,
-        expires_at_ms=expires_ms,
-        metadata=dict(resolved_metadata),
-    )
-    return record, entry
-
-
-def _reservation_to_task_reservation(reservation: QueueReservation) -> TaskReservation:
-    """Convert an AsyncQueueStore QueueReservation into a litestar-queues TaskReservation."""
-    return TaskReservation(
-        key=reservation.key,
-        task_id=UUID(reservation.job_id),
-        task_name=reservation.task_name,
-        created_at=datetime.fromtimestamp(reservation.created_at_ms / 1000.0, tz=UTC),
-    )
+_TASK_REQUEST_SEEDS: Final[tuple[str, ...]] = ("task", "record", "context", "task_id")
+_SHM_EXPORT_MAP: dict[str, tuple[str, str]] = {
+    "SHMExecutionBackend": ("vertebra.extensions.litestar.queues.shm_backend", "SHMExecutionBackend"),
+    "SHMQueueBackend": ("vertebra.extensions.litestar.queues.shm_backend", "SHMQueueBackend"),
+    "SHMQueueBackendConfig": ("vertebra.extensions.litestar.queues.shm_backend", "SHMQueueBackendConfig"),
+}
 
 
 class StoreQueueBackendConfig(msgspec.Struct, frozen=True):
@@ -360,37 +145,32 @@ class StoreQueueBackend(BaseQueueBackend):
 
     @property
     def claim_id(self) -> str:
-        """Return the unique per-instance worker claim identifier used for lease fencing."""
+        """Unique per-instance worker claim identifier used for lease fencing."""
         return self._claim_id
 
     @property
     def store(self) -> AsyncQueueStore:
-        """Return the underlying AsyncQueueStore."""
+        """Underlying AsyncQueueStore."""
         return self._store
 
     @property
     def notification_source(self) -> AsyncNotificationSource | None:
-        """Return the bound AsyncNotificationSource if configured."""
+        """Bound AsyncNotificationSource if configured."""
         return self._notification_source
 
     @property
     def terminal_ttl(self) -> timedelta | None:
-        """Return the terminal retention duration."""
+        """Terminal retention duration."""
         return self._terminal_ttl
 
     @property
     def capabilities(self) -> QueueBackendCapabilities:
-        """Return supported backend features."""
+        """Supported backend features."""
         return QueueBackendCapabilities(
             supports_worker_wakeups=self._notification_source is not None,
             supports_completion_events=False,
             supports_maintenance=True,
         )
-
-    async def _get_entry_status(self, job_id: str) -> str | None:
-        if isinstance(self._store, _EntryStatusStore):
-            return await self._store.get_entry_status(job_id)
-        return None
 
     async def enqueue(
         self,
@@ -1039,51 +819,10 @@ class StoreQueueBackend(BaseQueueBackend):
             if _inspect.isawaitable(res):
                 await res
 
-
-queue_backend("vertebra_store")(StoreQueueBackend)
-
-
-_TASK_REQUEST_SEEDS: Final[tuple[str, ...]] = ("task", "record", "context", "task_id")
-
-
-async def _resolve_task_dependencies(
-    task: Any,
-    task_registry: DIRegistry,
-    active_ctx: DIContext,
-) -> dict[str, Any]:
-    """Resolve explicit Dependency-marked parameters for a litestar-queues task callable."""
-    fn = getattr(task, "fn", getattr(task, "callable", None))
-    if fn is None:
-        return {}
-
-    deps: dict[str, Any] = {}
-    bindings = inspect_callable_bindings(fn, di_plugins=task_registry.di_plugins)
-    for binding in bindings:
-        if binding.is_variadic or binding.marker is None:
-            continue
-
-        dep_key = binding.dependency_key
-        if dep_key is None:
-            if binding.has_default:
-                continue
-            task_name = getattr(task, "name", getattr(fn, "__name__", repr(fn)))
-            msg = (
-                f"Task {task_name!r} parameter {binding.name!r} "
-                "declares a TypeDependency marker without a concrete type annotation"
-            )
-            raise DIRegistrationError(msg)
-
-        if dep_key not in task_registry.providers:
-            if binding.has_default:
-                continue
-            task_name = getattr(task, "name", getattr(fn, "__name__", repr(fn)))
-            raise MissingProviderError(
-                dep_key,
-                consumer=f"task {task_name!r} parameter {binding.name!r}",
-            )
-
-        deps[binding.name] = await active_ctx.solve(dep_key)
-    return deps
+    async def _get_entry_status(self, job_id: str) -> str | None:
+        if isinstance(self._store, _EntryStatusStore):
+            return await self._store.get_entry_status(job_id)
+        return None
 
 
 class DITaskDependencyProvider:
@@ -1114,45 +853,13 @@ class DITaskDependencyProvider:
 
     @property
     def di_registry(self) -> DIRegistry:
-        """Return the configured DIRegistry."""
+        """Configured DIRegistry."""
         return self._di_registry
 
     @property
     def app_di_context(self) -> DIContext | None:
-        """Return the externally supplied app-scoped DIContext, if any."""
+        """Externally supplied app-scoped DIContext, if any."""
         return self._app_di_context
-
-    def _get_task_registry(self) -> DIRegistry:
-        """Return a cached frozen registry containing request-scope task seeds."""
-        registry = self._di_registry
-        if registry.is_frozen and all(seed_key in registry.providers for seed_key in _TASK_REQUEST_SEEDS):
-            return registry
-
-        provider_count = len(registry.providers)
-        is_frozen = registry.is_frozen
-        with self._di_lock:
-            if self._task_registry is not None and self._task_registry_state == (provider_count, is_frozen):
-                return self._task_registry
-
-            derived = registry.merge()
-            if "request" in derived.scopes:
-                for seed_key in _TASK_REQUEST_SEEDS:
-                    if seed_key not in derived.providers:
-                        derived.register_seed(seed_key, scope="request")
-            derived.freeze()
-            self._task_registry = derived
-            self._task_registry_state = (provider_count, is_frozen)
-            return derived
-
-    def _get_or_create_owned_app_context(self, task_registry: DIRegistry) -> DIContext:
-        """Lazily create and cache a provider-owned app-scoped DIContext."""
-        with self._di_lock:
-            existing = self._owned_app_di_contexts.get(task_registry)
-            if existing is not None:
-                return existing
-            created = DIContext(task_registry, "app", allow_lazy_seeds=True)
-            self._owned_app_di_contexts[task_registry] = created
-            return created
 
     async def open(self) -> None:
         """Prepare the frozen task registry and lazily initialize an owned app DIContext if needed."""
@@ -1245,3 +952,289 @@ class DITaskDependencyProvider:
                     allow_lazy_seeds=True,
                 ) as active_ctx:
                     yield await _resolve_task_dependencies(task, task_registry, active_ctx)
+
+    def _get_task_registry(self) -> DIRegistry:
+        """Return a cached frozen registry containing request-scope task seeds."""
+        registry = self._di_registry
+        if registry.is_frozen and all(seed_key in registry.providers for seed_key in _TASK_REQUEST_SEEDS):
+            return registry
+
+        provider_count = len(registry.providers)
+        is_frozen = registry.is_frozen
+        with self._di_lock:
+            if self._task_registry is not None and self._task_registry_state == (provider_count, is_frozen):
+                return self._task_registry
+
+            derived = registry.merge()
+            if "request" in derived.scopes:
+                for seed_key in _TASK_REQUEST_SEEDS:
+                    if seed_key not in derived.providers:
+                        derived.register_seed(seed_key, scope="request")
+            derived.freeze()
+            self._task_registry = derived
+            self._task_registry_state = (provider_count, is_frozen)
+            return derived
+
+    def _get_or_create_owned_app_context(self, task_registry: DIRegistry) -> DIContext:
+        """Lazily create and cache a provider-owned app-scoped DIContext."""
+        with self._di_lock:
+            existing = self._owned_app_di_contexts.get(task_registry)
+            if existing is not None:
+                return existing
+            created = DIContext(task_registry, "app", allow_lazy_seeds=True)
+            self._owned_app_di_contexts[task_registry] = created
+            return created
+
+
+@runtime_checkable
+class _ClaimJobStore(Protocol):
+    async def claim_job(
+        self,
+        job_id: str,
+        *,
+        worker_id: str,
+        lease_seconds: float = 30.0,
+        expected_attempt: int | None = None,
+    ) -> QueueEntry | None: ...
+
+
+@runtime_checkable
+class _EntryStatusStore(Protocol):
+    async def get_entry_status(self, job_id: str) -> str | None: ...
+
+
+@runtime_checkable
+class _SyncClosableStore(Protocol):
+    def close(self) -> Any: ...
+
+
+def _resolve_record_status(entry: QueueEntry, store_status: str | None = None) -> TaskStatus:
+    """Derive litestar-queues TaskStatus from QueueEntry lease/schedule fields and optional store status."""
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    if store_status is not None:
+        normalized = store_status.strip().lower()
+        if normalized in {"claimed", "running"}:
+            return "running"
+        if normalized in {"completed", "acked"}:
+            return "completed"
+        if normalized in {"dead_letter", "failed"}:
+            return "failed"
+        if normalized == "cancelled":
+            return "cancelled"
+        if normalized == "expired":
+            return "expired"
+        if entry.scheduled_at_ms is not None and entry.scheduled_at_ms > now_ms:
+            return "scheduled"
+        return "pending"
+    if entry.completed_at_ms is not None:
+        return "failed" if entry.error is not None else "completed"
+    if entry.lease_until_ms > now_ms:
+        return "running"
+    if entry.scheduled_at_ms is not None and entry.scheduled_at_ms > now_ms:
+        return "scheduled"
+    return "pending"
+
+
+def _entry_to_record(entry: QueueEntry, *, store_status: str | None = None) -> QueuedTaskRecord:
+    """Decode a QueueEntry into a QueuedTaskRecord using authoritative QueueEntry attempt and schedule state."""
+    sched = (
+        datetime.fromtimestamp(entry.scheduled_at_ms / 1000.0, tz=UTC) if entry.scheduled_at_ms is not None else None
+    )
+    expires_at = (
+        datetime.fromtimestamp(entry.expires_at_ms / 1000.0, tz=UTC) if entry.expires_at_ms is not None else None
+    )
+    completed_at = (
+        datetime.fromtimestamp(entry.completed_at_ms / 1000.0, tz=UTC) if entry.completed_at_ms is not None else None
+    )
+    heartbeat_at = (
+        datetime.fromtimestamp(entry.heartbeat_at_ms / 1000.0, tz=UTC) if entry.heartbeat_at_ms is not None else None
+    )
+    retry_count = max(0, entry.attempt - 1)
+    max_retries = max(0, entry.max_attempts - 1)
+    status = _resolve_record_status(entry, store_status)
+    decoded_result: Any = decode_json(entry.result) if entry.result is not None else None
+    if entry.payload:
+        data = decode_json(entry.payload)
+        if isinstance(data, dict):
+            task_id = UUID(data["id"]) if "id" in data else UUID(entry.job_id)
+            created_at = _parse_dt(data.get("created_at")) or datetime.now(UTC)
+            queued_at = _parse_dt(data.get("queued_at")) or created_at
+            return QueuedTaskRecord(
+                task_name=data.get("task_name", entry.task_name),
+                id=task_id,
+                args=tuple(data.get("args", ())),
+                kwargs=dict(data.get("kwargs", {})),
+                queue=data.get("queue", entry.queue),
+                execution_backend=data.get("execution_backend", "local"),
+                execution_profile=data.get("execution_profile"),
+                execution_ref=data.get("execution_ref"),
+                worker_id=entry.worker_id or data.get("worker_id"),
+                status=status,
+                priority=entry.priority if entry.priority != 0 else int(data.get("priority", 0)),
+                max_retries=max_retries,
+                retry_count=retry_count,
+                scheduled_at=sched if sched is not None else _parse_dt(data.get("scheduled_at")),
+                expires_at=_parse_dt(data.get("expires_at")) or expires_at,
+                created_at=created_at,
+                queued_at=queued_at,
+                completed_at=completed_at if completed_at is not None else _parse_dt(data.get("completed_at")),
+                heartbeat_at=heartbeat_at,
+                result=decoded_result if entry.result is not None else data.get("result"),
+                error=entry.error if entry.error is not None else data.get("error"),
+                key=data.get("key") or entry.headers.get("key"),
+                metadata={**data.get("metadata", {}), **entry.metadata},
+            )
+    return QueuedTaskRecord(
+        task_name=entry.task_name,
+        id=UUID(entry.job_id),
+        queue=entry.queue,
+        worker_id=entry.worker_id,
+        status=status,
+        priority=entry.priority,
+        max_retries=max_retries,
+        retry_count=retry_count,
+        scheduled_at=sched,
+        expires_at=expires_at,
+        completed_at=completed_at,
+        heartbeat_at=heartbeat_at,
+        result=decoded_result,
+        error=entry.error,
+        key=entry.headers.get("key"),
+        metadata=dict(entry.metadata),
+    )
+
+
+def _build_record_and_entry(
+    task_name: str,
+    *,
+    args: tuple[Any, ...] = (),
+    kwargs: Mapping[str, Any] | None = None,
+    queue: str = "default",
+    priority: int = 0,
+    max_retries: int = 0,
+    scheduled_at: datetime | None = None,
+    expires_at: datetime | None = None,
+    key: str | None = None,
+    execution_backend: str = "local",
+    execution_profile: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    record_id: UUID | None = None,
+    now: datetime | None = None,
+) -> tuple[QueuedTaskRecord, QueueEntry]:
+    """Construct a QueuedTaskRecord and matching QueueEntry from enqueue arguments."""
+    current_time = now or datetime.now(UTC)
+    norm_sched = _ensure_utc(scheduled_at) if scheduled_at is not None else None
+    norm_expires = _ensure_utc(expires_at) if expires_at is not None else None
+    status: TaskStatus = "scheduled" if norm_sched is not None and norm_sched > current_time else "pending"
+    resolved_id = record_id or uuid4()
+    resolved_kwargs = dict(kwargs or {})
+    resolved_metadata = dict(metadata or {})
+    record = QueuedTaskRecord(
+        task_name=task_name,
+        id=resolved_id,
+        args=args,
+        kwargs=resolved_kwargs,
+        queue=queue,
+        execution_backend=execution_backend,
+        execution_profile=execution_profile,
+        status=status,
+        priority=priority,
+        max_retries=max_retries,
+        scheduled_at=norm_sched,
+        expires_at=norm_expires,
+        created_at=current_time,
+        queued_at=current_time,
+        key=key,
+        metadata=resolved_metadata,
+    )
+    record_dict = {
+        "id": str(record.id),
+        "task_name": record.task_name,
+        "args": list(record.args),
+        "kwargs": record.kwargs,
+        "queue": record.queue,
+        "execution_backend": record.execution_backend,
+        "execution_profile": record.execution_profile,
+        "status": record.status,
+        "priority": record.priority,
+        "max_retries": record.max_retries,
+        "retry_count": record.retry_count,
+        "scheduled_at": record.scheduled_at.isoformat() if record.scheduled_at is not None else None,
+        "expires_at": record.expires_at.isoformat() if record.expires_at is not None else None,
+        "created_at": record.created_at.isoformat(),
+        "queued_at": record.queued_at.isoformat(),
+        "key": record.key,
+        "metadata": record.metadata,
+    }
+    sched_ms = int(record.scheduled_at.timestamp() * 1000) if record.scheduled_at is not None else None
+    expires_ms = int(record.expires_at.timestamp() * 1000) if record.expires_at is not None else None
+    headers = {"key": key} if key is not None else {}
+    entry = QueueEntry(
+        job_id=str(record.id),
+        queue=queue,
+        task_name=task_name,
+        payload=encode_json_bytes(record_dict),
+        attempt=1,
+        max_attempts=max_retries + 1,
+        scheduled_at_ms=sched_ms,
+        headers=headers,
+        priority=priority,
+        expires_at_ms=expires_ms,
+        metadata=dict(resolved_metadata),
+    )
+    return record, entry
+
+
+def _reservation_to_task_reservation(reservation: QueueReservation) -> TaskReservation:
+    """Convert an AsyncQueueStore QueueReservation into a litestar-queues TaskReservation."""
+    return TaskReservation(
+        key=reservation.key,
+        task_id=UUID(reservation.job_id),
+        task_name=reservation.task_name,
+        created_at=datetime.fromtimestamp(reservation.created_at_ms / 1000.0, tz=UTC),
+    )
+
+
+async def _resolve_task_dependencies(
+    task: Any,
+    task_registry: DIRegistry,
+    active_ctx: DIContext,
+) -> dict[str, Any]:
+    """Resolve explicit Dependency-marked parameters for a litestar-queues task callable."""
+    fn = getattr(task, "fn", getattr(task, "callable", None))
+    if fn is None:
+        return {}
+
+    deps: dict[str, Any] = {}
+    bindings = inspect_callable_bindings(fn, di_plugins=task_registry.di_plugins)
+    for binding in bindings:
+        if binding.is_variadic or binding.marker is None:
+            continue
+
+        dep_key = binding.dependency_key
+        if dep_key is None:
+            if binding.has_default:
+                continue
+            task_name = getattr(task, "name", getattr(fn, "__name__", repr(fn)))
+            msg = (
+                f"Task {task_name!r} parameter {binding.name!r} "
+                "declares a TypeDependency marker without a concrete type annotation"
+            )
+            raise DIRegistrationError(msg)
+
+        if dep_key not in task_registry.providers:
+            if binding.has_default:
+                continue
+            task_name = getattr(task, "name", getattr(fn, "__name__", repr(fn)))
+            raise MissingProviderError(
+                dep_key,
+                consumer=f"task {task_name!r} parameter {binding.name!r}",
+            )
+
+        deps[binding.name] = await active_ctx.solve(dep_key)
+    return deps
+
+
+queue_backend("vertebra_store")(StoreQueueBackend)
+
+__getattr__, __dir__ = lazy_exports(__name__, __all__, _SHM_EXPORT_MAP)

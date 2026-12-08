@@ -93,8 +93,8 @@ from vertebra.extensions.flask.fastpath import (
 from vertebra.extensions.litestar import (
     provide_driver as litestar_provide_driver,
 )
-from vertebra.extensions.litestar.fastpath import (
-    _execute_direct_signature_plan,
+from vertebra.extensions.litestar._direct_plan import (
+    execute_direct_signature_plan,
 )
 from vertebra.extensions.sqlalchemy import (
     ALL_DIALECT_SCHEMES,
@@ -256,7 +256,7 @@ async def test_fastpath_zero_copy_arrow_cursor_and_streaming_storage() -> None:
         text_headers=[(b"content-type", b"text/plain")],
         raw_bytes_headers=[(b"content-type", b"application/octet-stream")],
     )
-    ls_out = await _execute_direct_signature_plan(
+    ls_out = await execute_direct_signature_plan(
         ls_plan,
         scope={},
         path_params={},

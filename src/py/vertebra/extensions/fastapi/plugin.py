@@ -1,15 +1,22 @@
-"""First-class FastAPI plugin activating Vertebra Rust accelerations, CompiledDependantPlan, and docs."""
+"""FastAPI plugin activating Vertebra Rust accelerations, CompiledDependantPlan, and docs."""
 
 from __future__ import annotations
 
 import contextlib
 import weakref
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 
-from vertebra.extensions._web.asgi_starlette import ensure_app_state, get_state_item, set_state_item
+from vertebra.extensions._web.asgi_headers import (
+    append_missing_byte_headers,
+    append_missing_str_headers,
+    encode_str_headers,
+    set_content_length,
+)
+from vertebra.extensions._web.docs import mount_starlette_health_endpoint
+from vertebra.extensions._web.state import ensure_app_state, get_state_item, set_state_item
+from vertebra.extensions.fastapi import responses as fastapi_responses
 from vertebra.extensions.fastapi.config import VertebraConfig
 from vertebra.extensions.fastapi.fastpath import (
     CompiledRoute,
@@ -26,13 +33,10 @@ from vertebra.extensions.fastapi.offload import (
     offload_middlewares,
 )
 from vertebra.extensions.fastapi.openapi import mount_docs_routes
-from vertebra.extensions.fastapi.responses import MsgspecJSONResponse
 from vertebra.extensions.fastapi.router import RouterTable, extract_routes
 from vertebra.extensions.fastapi.vite import ViteExtension
 from vertebra.server._fastpath import resolve_relative_path, send_asgi_direct
 from vertebra.server._fastpath_core import set_attached_fastpath
-from vertebra.utils.module_loader import import_optional
-from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -44,44 +48,7 @@ __all__ = (
 )
 
 _FASTPATH_ATTEMPTED_KEY = "_vertebra_fastpath_attempted"
-
-
-def _encode_str_headers(headers: list[tuple[str, str]]) -> list[tuple[bytes, bytes]]:
-    return [(key.lower().encode("latin-1"), value.encode("latin-1")) for key, value in headers]
-
-
-def _append_missing_str_headers(
-    base_headers: list[tuple[str, str]],
-    extra_headers: list[tuple[str, str]],
-) -> list[tuple[str, str]]:
-    existing = {key.lower() for key, _ in base_headers}
-    merged = list(base_headers)
-    for key, value in extra_headers:
-        if key.lower() not in existing:
-            merged.append((key, value))
-    return merged
-
-
-def _append_missing_byte_headers(
-    base_headers: list[tuple[bytes, bytes]],
-    extra_headers: list[tuple[str, str]],
-) -> list[tuple[bytes, bytes]]:
-    existing = {key.lower() for key, _ in base_headers}
-    merged = list(base_headers)
-    for key, value in extra_headers:
-        key_bytes = key.lower().encode("latin-1")
-        if key_bytes not in existing:
-            merged.append((key_bytes, value.encode("latin-1")))
-    return merged
-
-
-def _routes_signature(app: Any) -> tuple[int, ...]:
-    routes = getattr(app, "routes", None)
-    if routes is None and hasattr(app, "router"):
-        routes = getattr(app.router, "routes", None)
-    if not routes:
-        return ()
-    return tuple(id(r) for r in routes)
+_WRAPPED_LIFESPANS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 class FastAPIOffloadMiddleware:
@@ -102,7 +69,7 @@ class FastAPIOffloadMiddleware:
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         """Handle HTTP offload and FastPath dispatch before falling back to FastAPI's router."""
-        scope_type = scope.get("type") if hasattr(scope, "get") else scope["type"]
+        scope_type = scope.get("type")
         if scope_type != "http":
             await self._next_app(scope, receive, send)
             return
@@ -111,16 +78,16 @@ class FastAPIOffloadMiddleware:
         config = self._plugin.config
         fastpath = self._plugin.fastpath
         mount_prefix = fastpath._mount_prefix if fastpath is not None else ""
-        method = str(scope.get("method", "GET") if hasattr(scope, "get") else scope["method"]).upper()
+        method = str(scope.get("method", "GET")).upper()
         path = resolve_relative_path(scope, mount_prefix)
-        raw_headers = scope.get("headers") if hasattr(scope, "get") else None
-        cors_active = plan is not None and plan.cors is not None and config.offload_cors
+        raw_headers = scope.get("headers")
+        cors_spec = plan.cors if (plan is not None and config.offload_cors) else None
 
-        if cors_active and plan is not None and plan.cors is not None and method == "OPTIONS":
-            preflight = evaluate_cors_preflight(plan.cors, raw_headers, method=method)
+        if cors_spec is not None and method == "OPTIONS":
+            preflight = evaluate_cors_preflight(cors_spec, raw_headers, method=method)
             if preflight is not None:
                 status_code, str_headers = preflight
-                encoded = _encode_str_headers(str_headers)
+                encoded = encode_str_headers(str_headers)
                 encoded.append((b"content-length", b"0"))
                 await send_asgi_direct(send, status_code, encoded, b"")
                 return
@@ -133,23 +100,19 @@ class FastAPIOffloadMiddleware:
             and path == plan.openapi.schema_path
         ):
             status_code, str_headers, body = evaluate_openapi_cache_request(plan.openapi, raw_headers)
-            if cors_active and plan.cors is not None:
-                cors_headers = evaluate_cors_response_headers(plan.cors, raw_headers)
+            if cors_spec is not None:
+                cors_headers = evaluate_cors_response_headers(cors_spec, raw_headers)
                 if cors_headers:
-                    str_headers = _append_missing_str_headers(str_headers, cors_headers)
+                    str_headers = append_missing_str_headers(str_headers, cors_headers)
             if method == "HEAD":
                 body = b""
-            encoded = _encode_str_headers(str_headers)
+            encoded = encode_str_headers(str_headers)
             if status_code != 304:
-                encoded.append((b"content-length", str(len(plan.openapi.body)).encode("ascii")))
+                set_content_length(encoded, len(plan.openapi.body))
             await send_asgi_direct(send, status_code, encoded, body)
             return
 
-        already_attempted = (
-            scope.get(_FASTPATH_ATTEMPTED_KEY) == id(fastpath)
-            if (fastpath is not None and hasattr(scope, "get"))
-            else False
-        )
+        already_attempted = scope.get(_FASTPATH_ATTEMPTED_KEY) == id(fastpath) if fastpath is not None else False
         if fastpath is not None and config.enable_fastpath_bypass and not already_attempted:
             response_started = False
 
@@ -157,11 +120,11 @@ class FastAPIOffloadMiddleware:
                 nonlocal response_started
                 if isinstance(message, dict) and message.get("type") == "http.response.start":
                     response_started = True
-                    if cors_active and plan is not None and plan.cors is not None:
-                        cors_headers = evaluate_cors_response_headers(plan.cors, raw_headers)
+                    if cors_spec is not None:
+                        cors_headers = evaluate_cors_response_headers(cors_spec, raw_headers)
                         if cors_headers:
                             base_hdrs: list[tuple[bytes, bytes]] = list(message.get("headers") or ())
-                            message = {**message, "headers": _append_missing_byte_headers(base_hdrs, cors_headers)}
+                            message = {**message, "headers": append_missing_byte_headers(base_hdrs, cors_headers)}
                 else:
                     response_started = True
                 await send(message)
@@ -169,10 +132,10 @@ class FastAPIOffloadMiddleware:
             result = await fastpath.dispatch(scope, receive, _tracked_send)
             if result is not None:
                 status_code, resp_headers, resp_body = result
-                if cors_active and plan is not None and plan.cors is not None:
-                    cors_headers = evaluate_cors_response_headers(plan.cors, raw_headers)
+                if cors_spec is not None:
+                    cors_headers = evaluate_cors_response_headers(cors_spec, raw_headers)
                     if cors_headers:
-                        resp_headers = _append_missing_byte_headers(resp_headers, cors_headers)
+                        resp_headers = append_missing_byte_headers(resp_headers, cors_headers)
                 await send_asgi_direct(send, status_code, resp_headers, resp_body)
                 return
             send_owner = getattr(send, "__self__", None)
@@ -219,27 +182,27 @@ class VertebraPlugin:
 
     @property
     def config(self) -> VertebraConfig:
-        """Return the active VertebraConfig."""
+        """Active VertebraConfig."""
         return self._config
 
     @property
     def offload_plan(self) -> OffloadPlan | None:
-        """Return the compiled OffloadPlan after app initialization."""
+        """Compiled OffloadPlan after app initialization."""
         return self._offload_plan
 
     @property
     def compiled_routes(self) -> dict[int, CompiledRoute]:
-        """Return pre-compiled direct-dispatch route descriptors indexed by handler_id."""
+        """Pre-compiled direct-dispatch route descriptors indexed by handler_id."""
         return self._compiled_routes
 
     @property
     def router_table(self) -> RouterTable | None:
-        """Return the extracted RouterTable."""
+        """Extracted RouterTable."""
         return self._router_table
 
     @property
     def fastpath(self) -> FastPath | None:
-        """Return the active FastPath dispatcher when bypass is enabled."""
+        """Active FastPath dispatcher when bypass is enabled."""
         return self._fastpath
 
     def init_app(self, app: Any) -> Any:
@@ -251,10 +214,10 @@ class VertebraPlugin:
 
         if self._config.use_msgspec_json_response and hasattr(app, "router"):
             with contextlib.suppress(AttributeError, TypeError):
-                app.router.default_response_class = MsgspecJSONResponse
+                app.router.default_response_class = fastapi_responses.MsgspecJSONResponse
 
         if self._config.enable_health_endpoint:
-            _mount_health_endpoint(app, self._config.health_path)
+            mount_starlette_health_endpoint(app, self._config.health_path)
 
         if self._config.openapi_config is not None:
             mount_docs_routes(app, self._config.openapi_config)
@@ -265,43 +228,18 @@ class VertebraPlugin:
         if self._config.webmcp_config is not None:
             mount_mcp_routes(app, webmcp_config=self._config.webmcp_config)
 
-        middleware_installed = bool(get_state_item(state, "_vertebra_middleware_installed"))
         if not already_initialized:
             _wrap_lifespan_context(self, app)
-            middleware_installed = _install_asgi_middleware(self, app)
-            set_state_item(state, "_vertebra_middleware_installed", middleware_installed)
+            set_state_item(state, "_vertebra_middleware_installed", _install_asgi_middleware(self, app))
             set_state_item(state, "_vertebra_initialized", True)
 
         init_offload_cfg = msgspec.structs.replace(self._config, offload_openapi=False)
-        self._offload_plan = offload_middlewares(
+        self._finalize(
             app,
-            config=init_offload_cfg,
+            state,
+            offload_config=init_offload_cfg,
             strip_python_middleware=False,
         )
-        set_state_item(state, "vertebra_offload_config_json", self._offload_plan.to_server_config_json())
-        self._router_table = extract_routes(app)
-        if self._config.enable_compiled_dependencies:
-            self._compiled_routes = compile_fastpath_routes(app, router_table=self._router_table)
-        else:
-            self._compiled_routes = {}
-
-        if self._config.enable_fastpath_bypass:
-            prev_prefix = self._fastpath._mount_prefix if self._fastpath is not None else ""
-            bypass = FastPath(
-                self._router_table,
-                app=app,
-                compiled_routes=self._compiled_routes or None,
-                mount_prefix=prev_prefix,
-                sync_to_thread=self._config.sync_to_thread,
-            )
-            self._fastpath = bypass
-            with contextlib.suppress(TypeError):
-                set_attached_fastpath(app, bypass)
-            if middleware_installed and callable(app):
-                with contextlib.suppress(AttributeError, TypeError):
-                    cast("Any", app).__vertebra_fastpath_attached__ = True
-        else:
-            self._fastpath = None
         return app
 
     def ensure_finalized(self, app: Any) -> None:
@@ -325,14 +263,37 @@ class VertebraPlugin:
         self._finalized_app = app
         self._finalized_routes_sig = route_sig
         state = ensure_app_state(app)
-        had_cached_schema = getattr(app, "openapi_schema", None) is not None
-        rust_active = is_rust_offload_active()
+        self._finalize(
+            app,
+            state,
+            offload_config=self._config,
+            strip_python_middleware=is_rust_offload_active(),
+            track_generated_openapi=True,
+        )
+
+    @contextlib.contextmanager
+    def server_lifespan(self, app: Any) -> Iterator[None]:
+        """Ensure acceleration state is finalized when entering server lifespan."""
+        self.ensure_finalized(app)
+        yield
+
+    def _finalize(
+        self,
+        app: Any,
+        state: Any,
+        *,
+        offload_config: VertebraConfig | None = None,
+        strip_python_middleware: bool = False,
+        track_generated_openapi: bool = False,
+    ) -> None:
+        resolved_offload_cfg = self._config if offload_config is None else offload_config
+        had_cached_schema = getattr(app, "openapi_schema", None) is not None if track_generated_openapi else False
         self._offload_plan = offload_middlewares(
             app,
-            config=self._config,
-            strip_python_middleware=rust_active,
+            config=resolved_offload_cfg,
+            strip_python_middleware=strip_python_middleware,
         )
-        if not had_cached_schema:
+        if track_generated_openapi and not had_cached_schema:
             self._generated_openapi_schema = getattr(app, "openapi_schema", None)
         set_state_item(state, "vertebra_offload_config_json", self._offload_plan.to_server_config_json())
 
@@ -360,12 +321,6 @@ class VertebraPlugin:
         else:
             self._fastpath = None
 
-    @contextlib.contextmanager
-    def server_lifespan(self, app: Any) -> Iterator[None]:
-        """Ensure acceleration state is finalized when entering server lifespan."""
-        self.ensure_finalized(app)
-        yield
-
 
 @contextlib.contextmanager
 def enter_fastapi_server_lifespan(app: Any) -> Iterator[None]:
@@ -379,7 +334,13 @@ def enter_fastapi_server_lifespan(app: Any) -> Iterator[None]:
     yield
 
 
-_WRAPPED_LIFESPANS: weakref.WeakSet[Any] = weakref.WeakSet()
+def _routes_signature(app: Any) -> tuple[int, ...]:
+    routes = getattr(app, "routes", None)
+    if routes is None and hasattr(app, "router"):
+        routes = getattr(app.router, "routes", None)
+    if not routes:
+        return ()
+    return tuple(id(r) for r in routes)
 
 
 def _wrap_lifespan_context(plugin: VertebraPlugin, app: Any) -> None:
@@ -417,42 +378,3 @@ def _install_asgi_middleware(plugin: VertebraPlugin, app: Any) -> bool:
         return False
     add_middleware(FastAPIOffloadMiddleware, plugin=plugin, app_ref=app)
     return True
-
-
-def _mount_health_endpoint(app: Any, health_path: str) -> None:
-    routes = getattr(app, "routes", None)
-    if not isinstance(routes, list):
-        return
-    for existing in routes:
-        if getattr(existing, "path", None) == health_path:
-            return
-
-    routing_mod = import_optional("starlette.routing")
-    responses_mod = import_optional("starlette.responses")
-
-    async def _vertebra_health_endpoint(_request: Any) -> Any:
-        if responses_mod is not None and hasattr(responses_mod, "Response"):
-            return responses_mod.Response(
-                content=encode_json_bytes({"status": "ok"}),
-                media_type="application/json",
-            )
-        return {"status": "ok"}
-
-    if routing_mod is not None and hasattr(routing_mod, "Route"):
-        routes.append(
-            routing_mod.Route(
-                health_path,
-                endpoint=_vertebra_health_endpoint,
-                methods=["GET"],
-                include_in_schema=False,
-            )
-        )
-    else:
-        routes.append(
-            SimpleNamespace(
-                path=health_path,
-                endpoint=_vertebra_health_endpoint,
-                methods=["GET"],
-                name="_vertebra_health_endpoint",
-            )
-        )

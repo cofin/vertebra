@@ -6,7 +6,7 @@ title: "Share one WSGI FastPath skeleton"
 description: "Move the identical Flask and Django FastPath constructor, routes, match, wrap_wsgi, and wrap_asgi members into a new _web/wsgi_fastpath.py base class without changing status-line or query behavior."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -32,13 +32,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T12:00:00Z"
+last_verified_commit: d3003cf8
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "WsgiFastPathBase shared across Flask/Django with slotted _wsgi_fallback, wsgi_environ_items 24.5k ops/s (-0.41% median), 181 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T12:00:00Z"
+commit: d3003cf8
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-host-frameworks.md

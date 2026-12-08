@@ -15,6 +15,16 @@ __all__ = (
 )
 
 
+def vite_hmr_client(*, csp_nonce: str | None = None) -> Any:
+    """Render the Vite HMR client script tag with an optional CSP nonce."""
+    return _mark_safe(get_active_vite_bridge().hmr_client_tag(csp_nonce=csp_nonce))
+
+
+def vite_asset(entry: str, *, csp_nonce: str | None = None) -> Any:
+    """Render Vite module script and CSS tags for ``entry`` with an optional CSP nonce."""
+    return _mark_safe(get_active_vite_bridge().asset_tags(entry, csp_nonce=csp_nonce))
+
+
 def _mark_safe(html: str) -> Any:
     """Wrap ``html`` in Django ``mark_safe`` when Django is installed."""
     safestring = import_optional("django.utils.safestring")
@@ -34,16 +44,6 @@ def _extract_csp_nonce(context: Any) -> str | None:
             return str(req_nonce)
     ctx_nonce = context.get("csp_nonce") if isinstance(context, Mapping) or hasattr(context, "get") else None
     return str(ctx_nonce) if ctx_nonce else None
-
-
-def vite_hmr_client(*, csp_nonce: str | None = None) -> Any:
-    """Render the Vite HMR client script tag with an optional CSP nonce."""
-    return _mark_safe(get_active_vite_bridge().hmr_client_tag(csp_nonce=csp_nonce))
-
-
-def vite_asset(entry: str, *, csp_nonce: str | None = None) -> Any:
-    """Render Vite module script and CSS tags for ``entry`` with an optional CSP nonce."""
-    return _mark_safe(get_active_vite_bridge().asset_tags(entry, csp_nonce=csp_nonce))
 
 
 def _vite_hmr_client_tag(context: Any) -> Any:

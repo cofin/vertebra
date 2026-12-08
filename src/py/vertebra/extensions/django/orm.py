@@ -17,15 +17,6 @@ __all__ = (
 )
 
 
-def _struct_fields(struct_type: type[Any]) -> tuple[str, ...]:
-    """Return the ordered field names of a ``msgspec.Struct`` or Pydantic ``BaseModel``."""
-    if hasattr(struct_type, "__struct_fields__"):
-        return tuple(struct_type.__struct_fields__)
-    if hasattr(struct_type, "model_fields"):
-        return tuple(struct_type.model_fields.keys())
-    return ()
-
-
 def model_to_struct[T](instance: Any, struct_type: type[T], *, fields: Sequence[str] | None = None) -> T:
     """Project a single Django Model instance or mapping into ``struct_type`` via ``PyObject_Vectorcall``."""
     field_names = tuple(fields) if fields is not None else _struct_fields(struct_type)
@@ -110,3 +101,12 @@ class ORMBridge:
     ) -> list[T]:
         """Hydrate raw rows into ``list[struct_type]``."""
         return rows_to_structs(rows, struct_type, columns=columns)
+
+
+def _struct_fields(struct_type: type[Any]) -> tuple[str, ...]:
+    """Return the ordered field names of a ``msgspec.Struct`` or Pydantic ``BaseModel``."""
+    if hasattr(struct_type, "__struct_fields__"):
+        return tuple(struct_type.__struct_fields__)
+    if hasattr(struct_type, "model_fields"):
+        return tuple(struct_type.model_fields.keys())
+    return ()

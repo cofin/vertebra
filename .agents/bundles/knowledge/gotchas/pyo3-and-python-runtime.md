@@ -15,6 +15,9 @@ generated:
   at: "2026-11-04T04:33:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-12-06T11:40:00Z"
+    commit: 07a8a2fc
+  - by: agent:flow-executor
     at: "2026-12-06T06:15:00Z"
     commit: c111e2ea
   - by: agent:codex
@@ -86,7 +89,13 @@ sources:
     title: "Guarded Litestar compression offload activation"
   - id: src-extensions-litestar-fastpath-py
     resource: src/py/vertebra/extensions/litestar/fastpath.py
-    title: "Litestar v2/v3 ownership_layers and fast-path disqualifiers"
+    title: "Litestar FastPath compression and CORS disqualifiers"
+  - id: src-extensions-litestar-handlers-py
+    resource: src/py/vertebra/extensions/litestar/_handlers.py
+    title: "Litestar v2/v3 ownership_layers handler introspection"
+  - id: src-extensions-litestar-offload-py
+    resource: src/py/vertebra/extensions/litestar/offload.py
+    title: "Litestar v2/v3 resolve_opts and zstd_compress_level offload extraction"
   - id: src-utils-text-py
     resource: src/py/vertebra/utils/text.py
     title: "Direct native text primitive imports from vertebra._vertebra"
@@ -167,7 +176,7 @@ Each registered route freezes its own route-local `DIRegistry` (`self._di_regist
 
 ## 3. Litestar v2/v3 Offload, Batched Audit Logs & Driver Teardown
 
-- **Litestar v2/v3 Fast-Path & Offload Disqualifiers**: Litestar v2 `resolve_opts()` mutates in place and returns `None`, storing `after_request`, `type_decoders`, and `response_class` on `ownership_layers` ([`fastpath.py`](../../../../src/py/vertebra/extensions/litestar/fastpath.py)[^src-extensions-litestar-fastpath-py]). Litestar v3 renames `zstd_level` to `zstd_compress_level`, and [`VertebraPlugin.on_app_init`](../../../../src/py/vertebra/extensions/litestar/plugin.py)[^src-extensions-litestar-plugin-py] must clear `app_config.compression_config = None` only when `VERTEBRA_SERVER_ACTIVE=1` or `VERTEBRA_RUST_OFFLOAD=1` for Rust-supported codecs (`zstd`, `gzip`, `brotli`), disqualifying `LitestarFastPathBypass` when Python `CompressionConfig` or `CORSConfig` remains active.
+- **Litestar v2/v3 Fast-Path & Offload Disqualifiers**: Litestar v2 `resolve_opts()` mutates in place and returns `None` ([`offload.py`](../../../../src/py/vertebra/extensions/litestar/offload.py)[^src-extensions-litestar-offload-py]), storing `after_request`, `type_decoders`, and `response_class` on `ownership_layers` inspected in [`_handlers.py`](../../../../src/py/vertebra/extensions/litestar/_handlers.py)[^src-extensions-litestar-handlers-py]. Litestar v3 renames `zstd_level` to `zstd_compress_level` ([`offload.py`](../../../../src/py/vertebra/extensions/litestar/offload.py)[^src-extensions-litestar-offload-py]), and [`VertebraPlugin.on_app_init`](../../../../src/py/vertebra/extensions/litestar/plugin.py)[^src-extensions-litestar-plugin-py] must clear `app_config.compression_config = None` only when `VERTEBRA_SERVER_ACTIVE=1` or `VERTEBRA_RUST_OFFLOAD=1` for Rust-supported codecs (`zstd`, `gzip`, `brotli`), disqualifying [`FastPath`](../../../../src/py/vertebra/extensions/litestar/fastpath.py)[^src-extensions-litestar-fastpath-py] when Python `CompressionConfig` or `CORSConfig` remains active.
 - **`AsyncLogCore` Batched JSONL Chunks, TNS Validation & Socket Teardown**: Native `AsyncLogCore` drains multi-record `\n`-delimited `bytes` chunks whereas Python `BoundedLogQueue` yields one record per item; split drained chunks with `chunk.splitlines()` in tests. Validate `OracleConnectDescriptor.to_tns_descriptor()` fields against `^[A-Za-z0-9._-]+$`, and pair async driver `writer.close()` calls with bounded `asyncio.wait_for(writer.wait_closed(), timeout=...)`.
 
 ## 4. `make docs` Stubs, Direct `_vertebra` Primitives, Thin `utils` & CI Guards
@@ -207,7 +216,9 @@ A target-built executable embeds a digest-verified Python runtime and wheel set.
 [^src-vertebra-pyi]: `src/py/vertebra/_vertebra.pyi` — Native _vertebra type stub rules for Buffer and non-instantiable classes.
 [^src-supervisor-supervisor-py]: `src/py/vertebra/supervisor/_supervisor.py` — Server binary mtime resolution across target directories.
 [^src-extensions-litestar-plugin-py]: `src/py/vertebra/extensions/litestar/plugin.py` — Guarded Litestar compression offload activation.
-[^src-extensions-litestar-fastpath-py]: `src/py/vertebra/extensions/litestar/fastpath.py` — Litestar v2/v3 ownership_layers and fast-path disqualifiers.
+[^src-extensions-litestar-fastpath-py]: `src/py/vertebra/extensions/litestar/fastpath.py` — Litestar `FastPath` compression and CORS disqualifiers.
+[^src-extensions-litestar-handlers-py]: `src/py/vertebra/extensions/litestar/_handlers.py` — Litestar v2/v3 `ownership_layers` handler introspection.
+[^src-extensions-litestar-offload-py]: `src/py/vertebra/extensions/litestar/offload.py` — Litestar v2/v3 `resolve_opts` and `zstd_compress_level` offload extraction.
 [^src-utils-text-py]: `src/py/vertebra/utils/text.py` — Direct native text primitive imports from vertebra._vertebra.
 [^src-utils-init-py]: `src/py/vertebra/utils/__init__.py` — Thin vertebra.utils package contract.
 [^src-embeddings-google-py]: `src/py/vertebra/embeddings/_google.py` — Direct GCP token cache and HTTP/2 imports from vertebra._vertebra.
