@@ -314,9 +314,8 @@ def attach_framework_fastpath(
             )
         )
         wrapped_wsgi = existing_fp.wrap_wsgi(fallback_wsgi)
-        dyn_wsgi = cast("Any", wrapped_wsgi)
-        set_attached_fastpath(dyn_wsgi, existing_fp)
-        dyn_wsgi.__vertebra_fastpath_attached__ = True
+        set_attached_fastpath(wrapped_wsgi, existing_fp)
+        wrapped_wsgi.__vertebra_fastpath_attached__ = True
         if callable(getattr(app, "wsgi_app", None)):
             with suppress(AttributeError, TypeError):
                 cast("Any", app).wsgi_app = wrapped_wsgi

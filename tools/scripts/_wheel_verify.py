@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import os
 import platform
 import shutil
@@ -344,24 +343,3 @@ def verify_standalone_extension_wheel(
         msg = f"Unexpected payload files in {wheel_path.name}: {unexpected}"
         raise RuntimeError(msg)
     return wheel_path
-
-
-def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for standalone wheel payload verification."""
-    parser = argparse.ArgumentParser(description="Verify standalone Vertebra extension wheel isolation.")
-    parser.add_argument("--wheel-dir", type=Path, required=True)
-    parser.add_argument("--wheel-glob", required=True)
-    parser.add_argument("--extension-prefix", required=True)
-    parser.add_argument("--forbid-python-files", action="store_true")
-    args = parser.parse_args(argv)
-    verify_standalone_extension_wheel(
-        args.wheel_dir,
-        wheel_glob=args.wheel_glob,
-        extension_prefix=args.extension_prefix,
-        forbid_python_files=args.forbid_python_files,
-    )
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

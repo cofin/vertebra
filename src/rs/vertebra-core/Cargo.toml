@@ -88,3 +88,6 @@ required-features = ["compression"]
 [[bench]]
 name = "shm_transport"
 harness = false
+
+[lints]
+workspace = true

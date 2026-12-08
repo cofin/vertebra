@@ -6,6 +6,7 @@ import asyncio
 import collections
 import contextlib
 import hashlib
+import logging
 import threading
 import time
 from datetime import UTC, datetime
@@ -43,6 +44,8 @@ __all__ = (
     "ChangeFeedAsyncEventBackend",
     "ChangeFeedSyncEventBackend",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class ChangeFeedSyncEventBackend:
@@ -450,6 +453,7 @@ class ChangeFeedSyncEventBackend:
                     self._notify_buffer.setdefault(frame.channel, collections.deque()).append(frame.payload)
                     self._cond.notify_all()
         except BaseException as exc:
+            _logger.debug("CDC sync notify pump raised exception", exc_info=True)
             with self._cond:
                 self._notify_error = exc
                 self._cond.notify_all()
@@ -864,6 +868,7 @@ class ChangeFeedAsyncEventBackend:
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
+            _logger.debug("CDC async notify pump raised exception", exc_info=True)
             self._notify_error = exc
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections.abc
 import inspect
+import logging
 from typing import TYPE_CHECKING, Any, cast, get_args, get_origin, get_type_hints
 
 import msgspec
@@ -36,6 +37,8 @@ __all__ = (
     "GrpcServiceRegistry",
     "grpc_method",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 def grpc_method(
@@ -192,6 +195,7 @@ class GrpcServiceRegistry:
         except msgspec.DecodeError as exc:
             await self._send_trailers(send, GrpcStatus.INVALID_ARGUMENT, str(exc))
         except Exception as exc:
+            _logger.exception("gRPC handler raised unhandled exception")
             await self._send_trailers(send, GrpcStatus.INTERNAL, str(exc))
         else:
             await self._send_trailers(send, GrpcStatus.OK, "")
@@ -393,7 +397,7 @@ class GrpcServiceRegistry:
         return msg_cls in self._proto_codecs or _is_protobuf_type(msg_cls)
 
     @staticmethod
-    def _supports_msgpack(msg_cls: type[Any]) -> bool:
+    def _supports_msgpack(msg_cls: object) -> bool:
         return isinstance(msg_cls, type) and issubclass(msg_cls, msgspec.Struct)
 
     def _resolve_codec(

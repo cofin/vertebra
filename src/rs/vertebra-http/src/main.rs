@@ -779,7 +779,13 @@ fn realtime_needs_single_ingress(config: &ServerConfig) -> bool {
         && config.workers.count > 1
 }
 
-async fn run_server(#[allow(unused_mut)] mut config: ServerConfig) -> Result<(), BoxError> {
+async fn run_server(
+    #[allow(
+        unused_mut,
+        reason = "config is mutated only when the python feature is enabled"
+    )]
+    mut config: ServerConfig,
+) -> Result<(), BoxError> {
     let server_shutdown_token = tokio_util::sync::CancellationToken::new();
     let embedded_worker_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let shm_startup_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));

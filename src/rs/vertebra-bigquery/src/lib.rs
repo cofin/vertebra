@@ -242,7 +242,6 @@ macro_rules! impl_bigquery_client_pymethods {
                 ca_pem=None,
                 token_cache=None
             ))]
-            #[allow(clippy::too_many_arguments)]
             fn new(
                 py: Python<'_>,
                 project_id: String,
@@ -346,7 +345,6 @@ macro_rules! impl_bigquery_client_pymethods {
                 param_encoder=None,
                 lazy_begin=false,
             ))]
-            #[allow(clippy::too_many_arguments)]
             fn cursor(
                 &self,
                 py: Python<'_>,
@@ -415,7 +413,6 @@ impl_bigquery_client_pymethods!(
         priority=None,
         labels=None
     ))]
-        #[allow(clippy::too_many_arguments)]
         fn query(
             &self,
             py: Python<'_>,
@@ -480,7 +477,6 @@ impl_bigquery_client_pymethods!(
         max_streams=4,
         compression="LZ4_FRAME"
     ))]
-        #[allow(clippy::too_many_arguments)]
         fn read_table_arrow(
             &self,
             py: Python<'_>,
@@ -577,7 +573,6 @@ impl_bigquery_client_pymethods!(
         priority=None,
         labels=None
     ))]
-        #[allow(clippy::too_many_arguments)]
         fn query(
             &self,
             py: Python<'_>,
@@ -650,7 +645,6 @@ impl_bigquery_client_pymethods!(
         max_streams=4,
         compression="LZ4_FRAME"
     ))]
-        #[allow(clippy::too_many_arguments)]
         fn read_table_arrow(
             &self,
             py: Python<'_>,

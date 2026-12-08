@@ -54,7 +54,7 @@ updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: packaging-test
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md
+    resource: src/py/tests/unit/build/packaging/test_extension_wheels.py
     title: "Post-cleanup packaging test split establishing unit/build/packaging/test_extension_wheels.py"
   - id: optional-wheels-test
     resource: src/py/tests/unit/db/test_optional_driver_wheels.py::SIBLING_WHEEL_MANIFESTS
@@ -106,6 +106,6 @@ uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py -k "
 - [ ] All 15 sibling manifests exclude `_sybase.pyi` in sorted order.
 - [ ] Both isolation test files pass in the same change.
 
-[^packaging-test]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md` — Post-cleanup packaging test split establishing `unit/build/packaging/test_extension_wheels.py`.
+[^packaging-test]: `src/py/tests/unit/build/packaging/test_extension_wheels.py` — Post-cleanup packaging test split establishing `unit/build/packaging/test_extension_wheels.py`.
 [^optional-wheels-test]: `src/py/tests/unit/db/test_optional_driver_wheels.py::SIBLING_WHEEL_MANIFESTS` — Sibling wheel manifest stub exclusion assertions.
 [^mssql-pyproject]: `src/rs/vertebra-mssql/pyproject.toml` — Reference companion wheel maturin isolation rules.

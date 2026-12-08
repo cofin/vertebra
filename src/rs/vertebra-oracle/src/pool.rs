@@ -42,7 +42,6 @@ pub struct OraclePoolOptions {
 }
 
 impl OraclePoolOptions {
-    #[allow(clippy::too_many_arguments)]
     pub fn validate(
         config: NativeOracleConfig,
         min_size: i64,
@@ -597,7 +596,6 @@ impl OraclePoolCore {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_pool_options_from_py(
     user: Option<String>,
     password: Option<String>,
@@ -851,7 +849,6 @@ macro_rules! impl_oracle_pool_pymethods {
                 health_check_interval_seconds=30.0,
                 enable_reset_relay=true,
             ))]
-            #[allow(clippy::too_many_arguments)]
             pub fn new(
                 py: Python<'_>,
                 user: Option<String>,
@@ -989,7 +986,6 @@ macro_rules! impl_oracle_pool_pymethods {
                 action=None,
                 ecid=None,
             ))]
-            #[allow(clippy::too_many_arguments)]
             pub fn acquire_from_pool(
                 &self,
                 py: Python<'_>,
@@ -1047,7 +1043,6 @@ macro_rules! impl_oracle_pool_pymethods {
                     ),
                     text_signature = "($self, sql, params=(), *, out_binds=None, enable_uuid_binary=True, fetch_decimals=False, vector_return_format='list', enable_lowercase_column_names=True)"
                 )]
-                #[allow(clippy::too_many_arguments)]
                 pub fn $sc_name(
                     &self,
                     py: Python<'_>,
@@ -1103,7 +1098,6 @@ impl_oracle_pool_pymethods!(
             action=None,
             ecid=None,
         ))]
-        #[allow(clippy::too_many_arguments)]
         pub fn acquire(
             &self,
             py: Python<'_>,
@@ -1291,7 +1285,6 @@ impl_oracle_pool_pymethods!(
             action=None,
             ecid=None,
         ))]
-        #[allow(clippy::too_many_arguments)]
         pub fn acquire(
             &self,
             py: Python<'_>,

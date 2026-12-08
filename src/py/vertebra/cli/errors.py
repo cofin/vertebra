@@ -8,13 +8,13 @@ from vertebra.cli.theme import Console, console
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError, VertebraError
 
 __all__ = (
-    "CLIError",
-    "ConfigResolverError",
     "EXIT_CONFIG_ERROR",
     "EXIT_INTERNAL_ERROR",
     "EXIT_STARTUP_FAILURE",
     "EXIT_SUCCESS",
     "EXIT_USER_ERROR",
+    "CLIError",
+    "ConfigResolverError",
     "ImproperConfigurationError",
     "MissingDependencyError",
     "VertebraError",

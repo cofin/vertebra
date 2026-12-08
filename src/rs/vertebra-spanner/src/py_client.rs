@@ -242,7 +242,6 @@ macro_rules! impl_spanner_client_pymethods {
                 ca_pem=None,
                 token_cache=None
             ))]
-            #[allow(clippy::too_many_arguments)]
             fn new(
                 py: Python<'_>,
                 database: String,
@@ -334,7 +333,6 @@ macro_rules! impl_spanner_client_pymethods {
                 param_encoder=None,
                 lazy_begin=false,
             ))]
-            #[allow(clippy::too_many_arguments)]
             fn cursor(
                 &self,
                 py: Python<'_>,
@@ -551,7 +549,6 @@ impl_spanner_client_pymethods!(
         exclude_txn_from_change_streams=false,
         max_commit_delay_ms=None
     ))]
-        #[allow(clippy::too_many_arguments)]
         fn load_from_arrow(
             &self,
             py: Python<'_>,
@@ -620,7 +617,6 @@ impl_spanner_client_pymethods!(
         staleness_mode="strong",
         staleness_ms=0
     ))]
-        #[allow(clippy::too_many_arguments)]
         fn partitioned_query(
             &self,
             py: Python<'_>,
@@ -866,7 +862,6 @@ impl_spanner_client_pymethods!(
         exclude_txn_from_change_streams=false,
         max_commit_delay_ms=None
     ))]
-        #[allow(clippy::too_many_arguments)]
         fn load_from_arrow(
             &self,
             py: Python<'_>,
@@ -953,7 +948,6 @@ impl_spanner_client_pymethods!(
         staleness_mode="strong",
         staleness_ms=0
     ))]
-        #[allow(clippy::too_many_arguments)]
         fn partitioned_query(
             &self,
             py: Python<'_>,

@@ -297,116 +297,15 @@ class DIRegistry:
                 seeds_by_scope.setdefault(scope_index, set()).add(key)
                 continue
 
-            bindings = self.resolve_callable_bindings(provider.fn, signature=provider.signature)
-            dep_params: list[tuple[str, DependencyKey]] = []
-            seed_params: list[tuple[str, DependencyKey]] = []
-            seed_specs: list[tuple[str, DependencyKey, int, Any]] = []
-            request_params: list[ParamDeclaration] = []
-            default_params: list[tuple[str, Any]] = []
-            graph_deps: list[DependencyKey] = []
-
-            for binding in bindings:
-                if binding.is_variadic:
-                    msg = f"Provider {format_dependency_key(key)} cannot declare variadic parameter {binding.name!r}"
-                    raise DIRegistrationError(msg)
-
-                if binding.marker is not None:
-                    dep_key = binding.dependency_key
-                    if dep_key is None:
-                        if binding.has_default:
-                            if binding.default_factory is None:
-                                default_params.append((binding.name, binding.default))
-                            continue
-                        msg = (
-                            f"Provider {format_dependency_key(key)} parameter {binding.name!r} "
-                            "declares a TypeDependency marker without a concrete type annotation"
-                        )
-                        raise DIRegistrationError(msg)
-
-                    target_provider = self._providers.get(dep_key)
-                    if target_provider is None:
-                        if binding.has_default:
-                            if binding.default_factory is None:
-                                default_params.append((binding.name, binding.default))
-                            continue
-                        raise MissingProviderError(
-                            dep_key,
-                            consumer=f"provider {format_dependency_key(key)} parameter {binding.name!r}",
-                        )
-
-                    target_scope_index = self._scope_indices[target_provider.scope]
-                    if scope_index < target_scope_index:
-                        raise CaptiveDependencyError(key, provider.scope, dep_key, target_provider.scope)
-
-                    if target_provider.is_seed:
-                        seed_params.append((binding.name, dep_key))
-                        seed_specs.append(self._build_seed_spec(binding, dep_key))
-                    else:
-                        dep_params.append((binding.name, dep_key))
-                    graph_deps.append(dep_key)
-                    continue
-
-                seed_key = _match_seed_key(binding.annotation, self._providers)
-                if seed_key is not None:
-                    seed_provider = self._providers[seed_key]
-                    seed_scope_index = self._scope_indices[seed_provider.scope]
-                    if scope_index < seed_scope_index:
-                        raise CaptiveDependencyError(key, provider.scope, seed_key, seed_provider.scope)
-                    seed_params.append((binding.name, seed_key))
-                    seed_specs.append(self._build_seed_spec(binding, seed_key))
-                    graph_deps.append(seed_key)
-                    continue
-
-                param_decl = params_module.extract_param_declaration(
-                    binding.name,
-                    binding.raw_annotation,
-                    has_default=binding.has_default,
-                    default=binding.default,
-                    default_factory=binding.default_factory,
-                    require_explicit_marker=True,
-                )
-                if param_decl is not None:
-                    if request_scope_index is not None and scope_index < request_scope_index:
-                        raise CaptiveDependencyError(
-                            key,
-                            provider.scope,
-                            f"{param_decl.location}:{param_decl.wire_name}",
-                            "request",
-                        )
-                    request_params.append(param_decl)
-                    continue
-
-                if binding.has_default:
-                    if binding.default_factory is None:
-                        default_params.append((binding.name, binding.default))
-                    continue
-
-                has_unmarked_match = binding.name in self._providers or (
-                    isinstance(binding.annotation, type) and binding.annotation in self._providers
-                )
-                if has_unmarked_match:
-                    msg = (
-                        f"Unmarked parameter {binding.name!r} on provider {format_dependency_key(key)} "
-                        "cannot use implicit dependency injection; add an explicit Dependency marker"
-                    )
-                else:
-                    msg = (
-                        f"No provider or explicit marker for parameter {binding.name!r} "
-                        f"required by provider {format_dependency_key(key)}"
-                    )
-                raise MissingProviderError(
-                    binding.name,
-                    consumer=f"provider {format_dependency_key(key)}",
-                    message=msg,
-                )
-
-            bindings_by_key[key] = bindings
-            dep_params_by_key[key] = tuple(dep_params)
-            seed_params_by_key[key] = tuple(seed_params)
-            seed_specs_by_key[key] = tuple(seed_specs)
-            request_params_by_key[key] = tuple(request_params)
-            default_params_by_key[key] = tuple(default_params)
-            graph_deps_by_key[key] = graph_deps
+            (
+                bindings_by_key[key],
+                dep_params_by_key[key],
+                seed_params_by_key[key],
+                seed_specs_by_key[key],
+                request_params_by_key[key],
+                default_params_by_key[key],
+                graph_deps_by_key[key],
+            ) = self._resolve_provider_dependencies(key, provider, scope_index, request_scope_index)
 
         sorter: graphlib.TopologicalSorter[DependencyKey] = graphlib.TopologicalSorter()
         for key, deps in graph_deps_by_key.items():
@@ -632,6 +531,137 @@ class DIRegistry:
             )
             raise DIRegistrationError(msg)
 
+    def _resolve_provider_dependencies(
+        self,
+        key: DependencyKey,
+        provider: Provider,
+        scope_index: int,
+        request_scope_index: int | None,
+    ) -> tuple[
+        tuple[DependencyBinding, ...],
+        tuple[tuple[str, DependencyKey], ...],
+        tuple[tuple[str, DependencyKey], ...],
+        tuple[tuple[str, DependencyKey, int, Any], ...],
+        tuple[ParamDeclaration, ...],
+        tuple[tuple[str, Any], ...],
+        list[DependencyKey],
+    ]:
+        if provider.fn is None:
+            return (), (), (), (), (), (), []
+
+        bindings = self.resolve_callable_bindings(provider.fn, signature=provider.signature)
+        dep_params: list[tuple[str, DependencyKey]] = []
+        seed_params: list[tuple[str, DependencyKey]] = []
+        seed_specs: list[tuple[str, DependencyKey, int, Any]] = []
+        request_params: list[ParamDeclaration] = []
+        default_params: list[tuple[str, Any]] = []
+        graph_deps: list[DependencyKey] = []
+
+        for binding in bindings:
+            if binding.is_variadic:
+                msg = f"Provider {format_dependency_key(key)} cannot declare variadic parameter {binding.name!r}"
+                raise DIRegistrationError(msg)
+
+            if binding.marker is not None:
+                dep_key = binding.dependency_key
+                if dep_key is None:
+                    if binding.has_default:
+                        if binding.default_factory is None:
+                            default_params.append((binding.name, binding.default))
+                        continue
+                    msg = (
+                        f"Provider {format_dependency_key(key)} parameter {binding.name!r} "
+                        "declares a TypeDependency marker without a concrete type annotation"
+                    )
+                    raise DIRegistrationError(msg)
+
+                target_provider = self._providers.get(dep_key)
+                if target_provider is None:
+                    if binding.has_default:
+                        if binding.default_factory is None:
+                            default_params.append((binding.name, binding.default))
+                        continue
+                    raise MissingProviderError(
+                        dep_key,
+                        consumer=f"provider {format_dependency_key(key)} parameter {binding.name!r}",
+                    )
+
+                target_scope_index = self._scope_indices[target_provider.scope]
+                if scope_index < target_scope_index:
+                    raise CaptiveDependencyError(key, provider.scope, dep_key, target_provider.scope)
+
+                if target_provider.is_seed:
+                    seed_params.append((binding.name, dep_key))
+                    seed_specs.append(self._build_seed_spec(binding, dep_key))
+                else:
+                    dep_params.append((binding.name, dep_key))
+                graph_deps.append(dep_key)
+                continue
+
+            seed_key = _match_seed_key(binding.annotation, self._providers)
+            if seed_key is not None:
+                seed_provider = self._providers[seed_key]
+                seed_scope_index = self._scope_indices[seed_provider.scope]
+                if scope_index < seed_scope_index:
+                    raise CaptiveDependencyError(key, provider.scope, seed_key, seed_provider.scope)
+                seed_params.append((binding.name, seed_key))
+                seed_specs.append(self._build_seed_spec(binding, seed_key))
+                graph_deps.append(seed_key)
+                continue
+
+            param_decl = params_module.extract_param_declaration(
+                binding.name,
+                binding.raw_annotation,
+                has_default=binding.has_default,
+                default=binding.default,
+                default_factory=binding.default_factory,
+                require_explicit_marker=True,
+            )
+            if param_decl is not None:
+                if request_scope_index is not None and scope_index < request_scope_index:
+                    raise CaptiveDependencyError(
+                        key,
+                        provider.scope,
+                        f"{param_decl.location}:{param_decl.wire_name}",
+                        "request",
+                    )
+                request_params.append(param_decl)
+                continue
+
+            if binding.has_default:
+                if binding.default_factory is None:
+                    default_params.append((binding.name, binding.default))
+                continue
+
+            has_unmarked_match = binding.name in self._providers or (
+                isinstance(binding.annotation, type) and binding.annotation in self._providers
+            )
+            if has_unmarked_match:
+                msg = (
+                    f"Unmarked parameter {binding.name!r} on provider {format_dependency_key(key)} "
+                    "cannot use implicit dependency injection; add an explicit Dependency marker"
+                )
+            else:
+                msg = (
+                    f"No provider or explicit marker for parameter {binding.name!r} "
+                    f"required by provider {format_dependency_key(key)}"
+                )
+            raise MissingProviderError(
+                binding.name,
+                consumer=f"provider {format_dependency_key(key)}",
+                message=msg,
+            )
+
+        return (
+            bindings,
+            tuple(dep_params),
+            tuple(seed_params),
+            tuple(seed_specs),
+            tuple(request_params),
+            tuple(default_params),
+            graph_deps,
+        )
+
     @staticmethod
     def _validate_scopes(scopes: Sequence[str]) -> tuple[str, ...]:
         """Validate that ``scopes`` is a non-empty sequence of unique non-empty scope names."""
@@ -644,8 +674,9 @@ class DIRegistry:
             raise DIRegistrationError(msg)
         seen: set[str] = set()
         for name in scope_tuple:
-            if not isinstance(name, str) or not name:
-                msg = f"Each scope name must be a non-empty string, got {name!r}"
+            raw_name: Any = name
+            if not isinstance(raw_name, str) or not raw_name:
+                msg = f"Each scope name must be a non-empty string, got {raw_name!r}"
                 raise DIRegistrationError(msg)
             if name in seen:
                 msg = f"Duplicate scope name {name!r} in scopes {scope_tuple!r}"
@@ -689,15 +720,16 @@ class DIRegistry:
             raise DIRegistrationError(msg)
 
         _validate_dependency_key(key_or_provider)
-        if isinstance(provider, Provider):
-            return _rekey_provider(key_or_provider, provider, scope=scope)
-        if callable(provider):
+        raw_provider: object = provider
+        if isinstance(raw_provider, Provider):
+            return _rekey_provider(key_or_provider, raw_provider, scope=scope)
+        if callable(raw_provider):
             return Provider(
-                fn=provider,
+                fn=raw_provider,
                 key=key_or_provider,
                 scope=scope if scope is not None else "handler",
             )
-        msg = f"Provider for key {format_dependency_key(key_or_provider)} must be a Provider or callable, got {provider!r}"
+        msg = f"Provider for key {format_dependency_key(key_or_provider)} must be a Provider or callable, got {raw_provider!r}"
         raise DIRegistrationError(msg)
 
     @staticmethod
@@ -793,9 +825,10 @@ def coerce_dependencies(
     if dependencies is None:
         return {}
 
+    raw_dependencies: Any = dependencies
     result: dict[DependencyKey, Provider] = {}
-    if isinstance(dependencies, Mapping):
-        for key, value in dependencies.items():
+    if isinstance(raw_dependencies, Mapping):
+        for key, value in raw_dependencies.items():
             _validate_dependency_key(key)
             if isinstance(value, Provider):
                 resolved = _rekey_provider(key, value)
@@ -807,15 +840,15 @@ def coerce_dependencies(
             result[resolved.resolved_key] = resolved
         return result
 
-    if isinstance(dependencies, Sequence) and not isinstance(dependencies, (str, bytes, bytearray)):
-        for item in dependencies:
+    if isinstance(raw_dependencies, Sequence) and not isinstance(raw_dependencies, (str, bytes, bytearray)):
+        for item in raw_dependencies:
             if not isinstance(item, Provider):
                 msg = f"Sequence dependency entries must be Provider instances, got {item!r}"
                 raise DIRegistrationError(msg)
             result[item.resolved_key] = item
         return result
 
-    msg = f"Dependencies must be a mapping or sequence of Provider instances, got {type(dependencies).__name__}"
+    msg = f"Dependencies must be a mapping or sequence of Provider instances, got {type(raw_dependencies).__name__}"
     raise DIRegistrationError(msg)
 
 
@@ -892,7 +925,7 @@ def _defaults_equal(left: Any, right: Any) -> bool:
         return False
     try:
         return bool(left == right)
-    except Exception:
+    except (TypeError, ValueError, AttributeError):
         return False
 
 

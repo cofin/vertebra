@@ -50,7 +50,7 @@ sources:
     resource: src/rs/vertebra-db/src/py_cursor.rs
     title: "Shared BufferedCursorState and PlanLruCache"
   - id: db-cursor-guards
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t12-db-cursor-executing-guard.md
+    resource: src/rs/vertebra-db/src/py_cursor.rs
     title: "Hoisted vertebra_db::py_cursor lock_state and executing guards"
 tags:
   - sybase
@@ -104,4 +104,4 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-sybase --lib cursor_com
 [^mssql-lib]: `src/rs/vertebra-mssql/src/lib.rs` — Reference PyO3 clients, completion queue helper, and pymodule.
 [^mssql-cursor]: `src/rs/vertebra-mssql/src/cursor.rs` — Reference PyO3 PEP 249 sync and async cursors.
 [^db-py-cursor]: `src/rs/vertebra-db/src/py_cursor.rs` — Shared BufferedCursorState and PlanLruCache.
-[^db-cursor-guards]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t12-db-cursor-executing-guard.md` — Hoisted `vertebra_db::py_cursor` `lock_state` and executing guards.
+[^db-cursor-guards]: `src/rs/vertebra-db/src/py_cursor.rs` — Hoisted `vertebra_db::py_cursor` `lock_state` and executing guards.

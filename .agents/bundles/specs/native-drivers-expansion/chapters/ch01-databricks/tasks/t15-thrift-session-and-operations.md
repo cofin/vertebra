@@ -38,7 +38,7 @@ sources:
     resource: .agents/bundles/specs/native-drivers-expansion/spec.md
     title: "Requirements REQ-12 and REQ-15"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "PA-22 mutex poison recovery policy"
 tags:
   - databricks
@@ -122,4 +122,4 @@ None yet.
 
 [^tcliservice-idl]: https://github.com/databricks/databricks-sql-python/blob/main/src/databricks/sql/thrift_api/TCLIService/ttypes.py — Generated `TCLIService` types.
 [^root-spec]: `.agents/bundles/specs/native-drivers-expansion/spec.md` — Requirements REQ-12 and REQ-15.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — PA-22 mutex poison recovery policy.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — PA-22 mutex poison recovery policy.

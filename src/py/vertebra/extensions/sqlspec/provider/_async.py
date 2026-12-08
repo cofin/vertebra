@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, ClassVar
 
@@ -26,6 +27,8 @@ from vertebra.typing import VertebraError
 from vertebra.utils.sync_tools import SyncPool
 
 __all__ = ("SQLSpecAsyncProvider",)
+
+_logger = logging.getLogger(__name__)
 
 
 class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
@@ -78,13 +81,14 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
     async def handle_request(self, request: BrokerRpcRequest) -> BrokerRpcResponse:
         """Execute an asynchronous BrokerRpcRequest without event-loop thread blocking."""
         key = (request.slot_idx, request.generation)
+        handler = self._op_handlers.get(request.op)
+        if handler is None:
+            msg = f"Unsupported BrokerRpcRequest operation: {request.op!r}"
+            return self._error_response(request, key, VertebraError(msg))
         try:
-            handler = self._op_handlers.get(request.op)
-            if handler is None:
-                msg = f"Unsupported BrokerRpcRequest operation: {request.op!r}"
-                raise VertebraError(msg)
             return await handler(self, request, key)
         except Exception as exc:
+            _logger.debug("SQLSpecAsyncProvider RPC handler raised exception", exc_info=True)
             return self._error_response(request, key, exc)
 
     async def handle_raw_frame(self, frame: bytes | bytearray | memoryview) -> bytes:
@@ -340,12 +344,14 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
             if session is not None and was_in_tx:
                 await self._exec_rollback(session, key)
         except BaseException as exc:
+            _logger.debug("SQLSpecAsyncProvider rollback cleanup failed", exc_info=True)
             cleanup_exc = exc
         finally:
             if ctx_mgr is not None:
                 try:
                     await ctx_mgr.__aexit__(None, None, None)
                 except BaseException as exit_exc:
+                    _logger.debug("SQLSpecAsyncProvider context exit cleanup failed", exc_info=True)
                     if cleanup_exc is None:
                         cleanup_exc = exit_exc
 

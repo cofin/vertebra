@@ -11,7 +11,7 @@ Route through the `flow` skill and one matching lifecycle skill. Refine plans un
 Close and archive completed specs on the working branch without waiting for branch merge; when scope grows beyond the active spec, finish the current spec and open a follow-up spec via `/flow:plan`. Before deleting any spec during archive, curate evidence-backed OKF chapters across nested domain, architecture, pattern, testing, and gotcha folders ([`knowledge/index.md`](.agents/bundles/knowledge/index.md)). Keep `specs/` and `research/` lazy (only materialized when active specs or research briefs exist).
 
 <!-- project-customization: start -->
-Write direct, zero-slop prose and code: avoid AI puffery, negative parallelisms, formulaic transitions, and inline `#` comments in Python (use Google-style docstrings and PEP 585/604/695 types). Proactively fix adjacent lint, typing, or dead-code issues in touched in-scope files and suggest the exact canonical `/flow:<action>` command next.
+Write direct, zero-slop prose and code: avoid AI puffery, negative parallelisms, formulaic transitions, and inline `#` comments in Python (use Google-style docstrings and PEP 585/604/695 types). Validate only at untrusted boundaries; internal re-checks fail `make lint-all`. Proactively fix adjacent lint, typing, or dead-code issues in touched in-scope files and suggest the exact canonical `/flow:<action>` command next.
 
 Use `structured-choice-v1` for unresolved decisions (`1` question for dependent forks, `2–3` orthogonal leaf questions once on a settled frontier) through a compatible native tool or sequential-text fallback. Run correctness review and then fresh quality review before finish/archive.
 
@@ -34,12 +34,12 @@ Commits remain local unless the user explicitly asks for delivery. Never create,
 make setup-env   # Configure public uv, bun/npm, and cargo registries on hosts whose mirrors replace them; no-op elsewhere
 make install     # Fresh setup: destroy .venv + clean, setup-env, pin Python 3.12, uv sync --all-extras --dev --group doc, bun install/build, make dev
 make dev         # Build non-extension Rust crates and install debug PyO3 extensions (_vertebra, _bundler, _storage, _mysql, _bigquery, _mssql, _spanner, _duckdb, _oracle, _postgres, _sqlite, _redis, _valkey)
-make lint        # Auto-fix TS (Biome), Python (Ruff), Rust (rustfmt + Clippy --features tls,http3,compression,gcp), and run tsc --noEmit + Mypy + Pyright + check_extras + check_package_metadata + 13-extension fail-loud stubtest
-make lint-all    # Read-only CI lint, tsc --noEmit, Mypy, Pyright, check_extras, check_package_metadata, Clippy (--features tls,http3,compression,gcp), and 13-extension fail-loud stubtest gate across TS, Python, and Rust
+make lint        # Auto-fix TS (Biome), Python (Ruff), Rust (rustfmt + Clippy --features tls,http3,compression,gcp,vertebra-mysql/test-server), and run TS typecheck (tsc --noEmit + tsconfig.test.json) + Mypy + bare Pyright (src/py/vertebra, tools) + check_extras + check_package_metadata + 13-extension fail-loud stubtest
+make lint-all    # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs): Biome, tsc --noEmit + tsconfig.test.json, Ruff, Mypy, bare Pyright (src/py/vertebra, tools), check_extras, check_package_metadata, 13-extension fail-loud stubtest, rustfmt, and Clippy (--features tls,http3,compression,gcp,vertebra-mysql/test-server)
 make review-check # Optional local check for review capability manifests, skills, agents, and privacy constraints
 make review-route # Route changed files to owning review areas and shards (BASE=origin/main)
-make rs-test     # Remove /dev/shm/test-* and /dev/shm/*vertebra*, then run Rust workspace tests (--features tls,http3,compression,gcp) + non-http3 fail-loud check
-make py-test     # Build debug extensions (make dev), verify mypy.stubtest across every installed extension, and run the Python pytest suite
+make rs-test     # Remove /dev/shm/test-* and /dev/shm/*vertebra*, then run Rust workspace tests (--features tls,http3,compression,gcp,vertebra-mysql/test-server) + non-http3 fail-loud check
+make py-test     # Run Python pytest suite against already-built native extensions (no rebuild or stubtest; run make dev after Rust changes)
 make sqlite-test # Run vertebra-sqlite Rust tests, stubtest, and Python unit/conformance suites (make sqlite-wheel-check verifies wheel payload isolation)
 make duckdb-test # Run vertebra-duckdb Rust tests, stubtest, and Python unit/conformance suites (make duckdb-wheel-check verifies wheel payload isolation)
 make mysql-test  # Run vertebra-mysql Rust tests, stubtest, and Python MySQL suites (make mysql-wheel-check verifies wheel isolation)
@@ -49,13 +49,13 @@ make postgres-test # Run vertebra-postgres Rust tests and _postgres stubtest (ma
 make redis-test  # Run vertebra-redis Rust unit tests, stubtest, and Python Redis, RESP3, and queue-backend/channel suites (make redis-wheel-check verifies wheel isolation)
 make valkey-test # Run vertebra-valkey Rust unit tests, stubtest, and Python Valkey, RESP3, and queue-backend/channel suites (make valkey-wheel-check verifies wheel isolation)
 make db-conformance # Run live database conformance suite (ENGINE=<duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey> [VERSION=<v>] required)
-make postgres-bench-check # Run Criterion postgres_native test mode, script lint/mypy, and comparator unit suite
-make core-wheel-check # Build relocatable vertebra-server + vertebra-core wheel and smoke test vtb run (plus {storage,bigquery,spanner,bundler}-wheel-check for 13 total wheel checks)
+make postgres-bench-check # Run Criterion postgres_native test mode and comparator unit suite
+make core-wheel-check # Build relocatable vertebra-server + vertebra-core wheel and smoke test vtb run (plus make <pkg>-wheel-check via verify_wheels.py for all 12 companion crates, 13 total wheel checks)
 make ts-test     # Run the TypeScript Vitest suite with isolated localstorage
 make test        # Run all Rust, Python, and TypeScript test suites
 make coverage    # Run pytest with coverage (coverage.xml, htmlcov/)
-make check       # Full verification gate: make lint + make test + make coverage
-make docs        # Scan docstrings, check CLI docs, build Zensical site, run postbuild, and verify artifacts
+make check       # Full verification gate: make dev + make lint + make rs-test + make ts-test + make coverage
+make docs        # Scan docstrings, verify diagrams (render_diagrams --check), check CLI docs, build Zensical site, run postbuild, and verify artifacts
 make docs-serve  # Build docs and serve Zensical documentation locally at http://127.0.0.1:8000
 make docs-check  # Build docs (`make docs`) and verify live `zensical serve` responds with HTTP 200
 make docs-clean  # Remove site/ and .cache/ documentation artifacts
@@ -66,10 +66,10 @@ make bench       # make build, then tools.benchmarks (TARGETS=vtb, SCENARIOS=def
 make bench-all   # make build, then tools.benchmarks across all targets and full scenarios
 make bench-ft    # Build .venv-ft + src/rs/target-ft and benchmark free-threaded Python (FT_PYTHON=3.15t fallback 3.14t)
 make bench-report # Show latest benchmark report (make bench-diff compares latest run vs previous)
-make rs-bench    # Run Rust Criterion microbenchmarks across core and http
+make rs-bench    # Run Rust Criterion microbenchmarks across vertebra-core, vertebra-http, and vertebra-postgres
 make bench-micro # Run Python microbenchmarks across hot-path primitives and warm import times
-make bench-baseline # Record baseline performance metrics (NAME=pre-refactor by default)
-make bench-check # Compare current benchmarks against baseline and enforce regression thresholds
+make bench-baseline # Run rs-bench and record baseline performance metrics (NAME=pre-cleanup by default)
+make bench-check # Run rs-bench, compare current benchmarks against baseline (BASELINE=pre-cleanup by default), and enforce regression thresholds
 make release     # On a non-main branch: check package metadata, bump versions (bump=patch|minor|major, or no bump to finalize a pre-release), relock uv/cargo, build docs, print next steps (make pre-release version=X.Y.Z-alpha.N for pre-releases; release.yaml blocks git pins and tag/version mismatches)
 make upgrade     # Upgrade uv, cargo, bun, and pre-commit dependencies
 ```

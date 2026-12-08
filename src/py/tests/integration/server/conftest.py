@@ -292,8 +292,9 @@ def _probe_health_nonblocking(
                     response.extend(chunk)
                     if response.startswith(b"HTTP/1.1 200") and b"ok" in response:
                         return True
-        return False
     except OSError:
+        return False
+    else:
         return False
     finally:
         with contextlib.suppress(KeyError, ValueError):

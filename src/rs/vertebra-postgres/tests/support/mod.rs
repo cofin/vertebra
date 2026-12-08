@@ -1,6 +1,9 @@
 //! Loopback scripted PostgreSQL wire server helpers for `vertebra-postgres` integration tests.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared integration test support module is selectively used across test binaries"
+)]
 
 use std::collections::BTreeMap;
 use std::io;

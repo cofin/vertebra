@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any, ClassVar
 
@@ -14,6 +15,8 @@ from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.sqlalchemy.async_adapter import SQLAlchemyAsyncDBAPI
 from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool
 from vertebra.typing import ImproperConfigurationError
+
+_logger = logging.getLogger(__name__)
 
 
 class SyncExecutionContext(DefaultExecutionContext):
@@ -103,8 +106,10 @@ class _CommonDialectMixin:
             raw_parent = getattr(super(), "is_disconnect", None)
             if not (self._guard_parent_dbapi and getattr(self, "dbapi", None) is None) and callable(raw_parent):
                 return bool(raw_parent(e, connection, cursor))
-            return False
         except Exception:
+            _logger.debug("SQLAlchemy dialect is_disconnect check raised exception", exc_info=True)
+            return False
+        else:
             return False
 
     def _extract_error_code_for_disconnect(self, e: Exception) -> int | None:

@@ -52,17 +52,14 @@ def _make_synthetic_pair(
     submit_to_bridge: bool = False,
 ) -> tuple[Any, _SyntheticSessionPeer]:
     fn = cast(
-        Callable[
-            [int, str, list[tuple[bytes, bytes]] | None, bool],
-            tuple[Any, _SyntheticSessionPeer],
-        ],
+        "Callable[[int, str, list[tuple[bytes, bytes]] | None, bool], tuple[Any, _SyntheticSessionPeer]]",
         vars(_native)["_synthetic_webtransport_pair"],
     )
     return fn(session_id, path, headers, submit_to_bridge)
 
 
 def _init_inprocess_transport() -> None:
-    fn = cast(Callable[[str], None], vars(_native)["init_transport"])
+    fn = cast("Callable[[str], None]", vars(_native)["init_transport"])
     fn("inprocess")
 
 
@@ -87,7 +84,7 @@ def test_webtransport_session_and_stream_roundtrip(
             path=path,
             headers=headers,
         )
-        session = cast(WebTransportSession, raw_session)
+        session = cast("WebTransportSession", raw_session)
         assert session.session_id == session_id
         assert session.path == path
         assert session.headers == headers
@@ -137,7 +134,7 @@ def test_webtransport_closed_session_and_stream_errors() -> None:
 
     async def _run() -> None:
         raw_session, peer = _make_synthetic_pair(session_id=20, path="/wt/closed")
-        session = cast(WebTransportSession, raw_session)
+        session = cast("WebTransportSession", raw_session)
 
         client_peer = peer.push_client_stream(12)
         stream = await session.accept_bi()
@@ -189,7 +186,7 @@ def test_register_webtransport_handler_dispatches_through_batch_bridge(
         try:
             if use_native_register:
                 native_register = cast(
-                    Callable[[Any], None],
+                    "Callable[[Any], None]",
                     vars(_native)["register_webtransport_handler"],
                 )
                 native_register(_handler)
@@ -233,12 +230,12 @@ def test_webtransport_dispatcher_routes_and_closes_unknown_paths() -> None:
             await session.close(0, "chat-done")
 
         chat_raw, chat_peer = _make_synthetic_pair(session_id=40, path="/wt/chat?room=7")
-        await dispatcher(cast(WebTransportSession, chat_raw))
+        await dispatcher(cast("WebTransportSession", chat_raw))
         assert hits == ["/wt/chat?room=7"]
         assert chat_peer.closed_info() == (True, 0, "chat-done")
 
         miss_raw, miss_peer = _make_synthetic_pair(session_id=44, path="/wt/missing")
-        await dispatcher(cast(WebTransportSession, miss_raw))
+        await dispatcher(cast("WebTransportSession", miss_raw))
         assert miss_peer.closed_info() == (True, 404, "Not Found")
 
     asyncio.run(_run())
@@ -273,7 +270,7 @@ def test_register_webtransport_handler_rejects_non_callable() -> None:
     """Verify non-callable registration raises TypeError."""
     _init_inprocess_transport()
     native_register = cast(
-        Callable[[Any], None],
+        "Callable[[Any], None]",
         vars(_native)["register_webtransport_handler"],
     )
     with pytest.raises(TypeError):

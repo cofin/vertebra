@@ -15,6 +15,7 @@ import textwrap
 import threading
 import time
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -63,7 +64,8 @@ def test_worker_sigterm_enters_lame_duck_and_validates_shm_policy() -> None:
         zpages=zpages,
         stop_event=stop_event,
     )
-    assert not lame_duck.is_lame_duck
+    lame_duck_before = lame_duck.is_lame_duck
+    assert not lame_duck_before
     code_before, _ = zpages.handle_zpage("/healthz")
     assert code_before == 200
 
@@ -586,43 +588,36 @@ def test_zpages_thread_safe_concurrent_mutations_and_varz_reads() -> None:
     zpages = ZPagesRegistry("vertebra-concurrent")
     thread_count = 4
     barrier = threading.Barrier(thread_count)
-    errors: list[BaseException] = []
 
     def _worker_thread(tid: int) -> None:
-        try:
-            ld = LameDuckController()
-            ld.acquire_request(tid + 1)
-            recorder = EventLoopRecorder(max_samples=16, emit_otel=False)
-            barrier.wait(timeout=5.0)
-            worker_name = f"worker-{tid}"
-            zpages.register_worker(worker_name, ld, worker_id=tid, state="ready")
-            zpages.register_loop_recorder(worker_name, recorder)
-            for step in range(40):
-                zpages.set_var(f"var_{tid}", step)
-                zpages.record_rpc(f"svc/method_{tid}", ok=(step % 2 == 0))
-                recorder.record(
-                    EventLoopMetricSample(
-                        shard_id=0,
-                        backend="asyncio",
-                        lag_ms=float(step) * 0.25,
-                        active_tasks=step,
-                        recorded_at_ns=step + 1,
-                    )
+        ld = LameDuckController()
+        ld.acquire_request(tid + 1)
+        recorder = EventLoopRecorder(max_samples=16, emit_otel=False)
+        barrier.wait(timeout=5.0)
+        worker_name = f"worker-{tid}"
+        zpages.register_worker(worker_name, ld, worker_id=tid, state="ready")
+        zpages.register_loop_recorder(worker_name, recorder)
+        for step in range(40):
+            zpages.set_var(f"var_{tid}", step)
+            zpages.record_rpc(f"svc/method_{tid}", ok=(step % 2 == 0))
+            recorder.record(
+                EventLoopMetricSample(
+                    shard_id=0,
+                    backend="asyncio",
+                    lag_ms=float(step) * 0.25,
+                    active_tasks=step,
+                    recorded_at_ns=step + 1,
                 )
-                code, body = zpages.handle_zpage("/varz")
-                assert code == 200
-                assert isinstance(decode_json(body), dict)
-        except BaseException as exc:
-            errors.append(exc)
+            )
+            code, body = zpages.handle_zpage("/varz")
+            assert code == 200
+            assert isinstance(decode_json(body), dict)
 
-    threads = [threading.Thread(target=_worker_thread, args=(tid,)) for tid in range(thread_count)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=15.0)
-        assert not thread.is_alive()
+    with ThreadPoolExecutor(max_workers=thread_count) as executor:
+        futures = [executor.submit(_worker_thread, tid) for tid in range(thread_count)]
+        for fut in futures:
+            fut.result(timeout=15.0)
 
-    assert not errors
     code, raw = zpages.handle_zpage("/varz")
     assert code == 200
     decoded = decode_json(raw)

@@ -626,10 +626,7 @@ fn append_plan_rejects_malformed_streams() {
             "truncated body",
             [schema.clone(), batch[..batch.len() - 8].to_vec()].concat(),
         ),
-        (
-            "duplicate schema",
-            [schema.clone(), schema.clone()].concat(),
-        ),
+        ("duplicate schema", [schema.clone(), schema].concat()),
     ];
     for (label, bytes) in cases {
         let outcome = ArrowAppendPlan::build(&bytes, BigQueryWriteMode::Default);
@@ -928,8 +925,8 @@ fn append_plan_build_bytes_slices_frames_zero_copy_and_allows_multi_batch_over_9
     let base_ptr = stream_bytes.as_ptr() as usize;
     let end_ptr = base_ptr + stream_bytes.len();
 
-    let plan = ArrowAppendPlan::build_bytes(stream_bytes.clone(), BigQueryWriteMode::Pending)
-        .expect("plan");
+    let plan =
+        ArrowAppendPlan::build_bytes(stream_bytes, BigQueryWriteMode::Pending).expect("plan");
     assert_eq!(plan.requests.len(), 2);
     assert_eq!(plan.total_rows(), 7);
     assert_eq!(

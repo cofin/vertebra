@@ -183,7 +183,6 @@ impl RsgiScope {
         headers=None,
         authority=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn py_new(
         proto: &str,
         http_version: &str,

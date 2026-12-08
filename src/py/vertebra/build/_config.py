@@ -25,7 +25,7 @@ DEFAULT_CODEGEN_TARGETS: tuple[str, ...] = ("zod",)
 _VALID_CODEGEN_TARGET_SET: frozenset[str] = frozenset(CODEGEN_SCHEMA_TARGETS)
 
 
-def normalize_codegen_targets(raw: str | Sequence[str]) -> tuple[str, ...]:
+def normalize_codegen_targets(raw: object) -> tuple[str, ...]:
     """Validate and deduplicate schema codegen target names in declaration order.
 
     Args:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import traceback
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +19,8 @@ if TYPE_CHECKING:
     from vertebra.framework.di import DIContext
 
 __all__ = ("Command",)
+
+_logger = logging.getLogger(__name__)
 
 _base_cmd_mod = import_optional("django.core.management.base")
 if not TYPE_CHECKING:
@@ -103,7 +106,7 @@ class Command(_BaseCommand):
         di_registry: DIRegistry,
         app_di_context: DIContext | None = None,
     ) -> None:
-        effective_queues = queues if queues else ["default"]
+        effective_queues = queues or ["default"]
         lanes = [
             LaneConfig(
                 queue_name=q,
@@ -162,6 +165,7 @@ class Command(_BaseCommand):
                         func = getattr(obj, "func", obj)
                         backend.queue_service.register(TaskDef(name=env.task_name, fn=func, lane=env.lane))
                     except Exception as exc:
+                        _logger.debug("Failed to load Django task %r", env.task_name, exc_info=True)
                         tb = traceback.format_exc()
                         await backend.queue_service.backend.nack(env, error=exc, send_to_dlq=True)
                         backend.update_task_failed(env.task_id, error=exc, traceback_str=tb, worker_id=worker_id)
@@ -175,6 +179,7 @@ class Command(_BaseCommand):
                     )
                     backend.update_task_success(env.task_id, result=result, worker_id=worker_id)
                 except Exception as exc:
+                    _logger.debug("Django task %r execution failed", env.task_name, exc_info=True)
                     tb = traceback.format_exc()
                     backend.update_task_failed(env.task_id, error=exc, traceback_str=tb, worker_id=worker_id)
                 return "processed"

@@ -456,7 +456,7 @@ class AsyncSpannerDriver(
         tag: str | None = None,
     ) -> list[int]:
         """Execute multiple DML statements asynchronously in a single `ExecuteBatchDml` RPC."""
-        effective_tx_tag = transaction_tag or (tag if tag else None)
+        effective_tx_tag = transaction_tag or (tag or None)
         if not statements:
             return []
         if self._active_transaction is not None:
@@ -640,7 +640,7 @@ class AsyncSpannerDriver(
         exclude_txn_from_change_streams: bool = False,
     ) -> T:
         """Execute an async or sync `fn(tx)` inside an interactive `ReadWrite` transaction with abort retry."""
-        effective_tag = transaction_tag or (tag if tag else None)
+        effective_tag = transaction_tag or (tag or None)
         attempts = max(1, int(max_attempts))
         previous_transaction_id: bytes | None = None
         attempt = 0
@@ -660,7 +660,6 @@ class AsyncSpannerDriver(
                     result = maybe_coro
                 if tx.is_active:
                     await tx.commit()
-                return result
             except SpannerAbortedError as exc:
                 previous_transaction_id = tx.transaction_id or previous_transaction_id
                 with CancelScope(shield=True), contextlib.suppress(Exception):
@@ -672,6 +671,8 @@ class AsyncSpannerDriver(
                 with CancelScope(shield=True), contextlib.suppress(Exception):
                     await tx.rollback()
                 raise
+            else:
+                return result
 
     async def apply_mutations(
         self,

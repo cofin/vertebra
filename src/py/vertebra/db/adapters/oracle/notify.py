@@ -39,7 +39,7 @@ __all__ = (
 )
 
 
-def validate_oracle_channel_name(channel: str, *, queue_prefix: str = "VTB_AQ_") -> str:
+def validate_oracle_channel_name(channel: object, *, queue_prefix: object = "VTB_AQ_") -> str:
     """Validate a logical channel or queue name and return its uppercase Oracle AQ queue identifier.
 
     Args:
@@ -220,6 +220,9 @@ class _OracleNotificationSourceBase[
         )
         self._closed = False
 
+    def _is_closed(self) -> bool:
+        return self._closed
+
     def _reconnect_delay(self, attempt: int) -> float:
         return min(
             self._config.reconnect_max_delay,
@@ -330,10 +333,10 @@ class AsyncOracleNotificationSource(
         self._closed = False
         attempt = 0
         try:
-            while not self._closed and self._subscriptions:
+            while not self._is_closed() and self._subscriptions:
                 snapshot = list(self._subscriptions.items())
                 for queue_name, (logical_channel, consumer_name) in snapshot:
-                    if self._closed or queue_name not in self._subscriptions:
+                    if self._is_closed() or queue_name not in self._subscriptions:
                         continue
                     try:
                         listener = await self._get_or_open_listener(queue_name, consumer_name)
@@ -343,7 +346,7 @@ class AsyncOracleNotificationSource(
                         raise
                     except (OperationalError, InterfaceError) as exc:
                         await self._discard_listener(queue_name)
-                        if self._closed or not self._is_transient_disconnect(exc):
+                        if self._is_closed() or not self._is_transient_disconnect(exc):
                             raise
                         attempt += 1
                         if attempt > self._config.max_reconnect_attempts:
@@ -507,10 +510,10 @@ class SyncOracleNotificationSource(
         self._closed = False
         attempt = 0
         try:
-            while not self._closed and self._subscriptions:
+            while not self._is_closed() and self._subscriptions:
                 snapshot = list(self._subscriptions.items())
                 for queue_name, (logical_channel, consumer_name) in snapshot:
-                    if self._closed or queue_name not in self._subscriptions:
+                    if self._is_closed() or queue_name not in self._subscriptions:
                         continue
                     try:
                         listener = self._get_or_open_listener(queue_name, consumer_name)
@@ -518,7 +521,7 @@ class SyncOracleNotificationSource(
                         attempt = 0
                     except (OperationalError, InterfaceError) as exc:
                         self._discard_listener(queue_name)
-                        if self._closed or not self._is_transient_disconnect(exc):
+                        if self._is_closed() or not self._is_transient_disconnect(exc):
                             raise
                         attempt += 1
                         if attempt > self._config.max_reconnect_attempts:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from operator import attrgetter
@@ -42,6 +43,8 @@ if TYPE_CHECKING:
     from vertebra.db.cdc import ChangeFeed
 
 __all__ = ("SyncPostgreSQLDriver",)
+
+_logger = logging.getLogger(__name__)
 
 
 class SyncPostgreSQLDriver(
@@ -251,11 +254,13 @@ class SyncPostgreSQLDriver(
             try:
                 self.rollback()
             except BaseException as exc:
+                _logger.debug("Sync PostgreSQL close rollback failed", exc_info=True)
                 tx_error = exc
         self._evict_pinned_connections()
         try:
             self._close_events()
         except BaseException as exc:
+            _logger.debug("Sync PostgreSQL event close failed", exc_info=True)
             events_error = exc
         pool = self._pool
         if pool is not None:
@@ -263,6 +268,7 @@ class SyncPostgreSQLDriver(
                 if not getattr(pool, "closed", False):
                     pool.close()
             except BaseException as exc:
+                _logger.debug("Sync PostgreSQL pool close failed", exc_info=True)
                 pool_error = exc
             finally:
                 if self._owns_pool:
@@ -386,7 +392,7 @@ class SyncPostgreSQLDriver(
                     self._release_pooled_client(client, evict=True)
             raise
         else:
-            if owns_client and client is not None:
+            if owns_client:
                 self._release_pooled_client(client, evict=False)
             return max(cursor.rowcount, 0)
 
@@ -429,7 +435,7 @@ class SyncPostgreSQLDriver(
             try:
                 result: PostgresArrowResult = client.select_to_arrow(
                     annotated_sql,
-                    compiled_params if compiled_params else None,
+                    compiled_params or None,
                     parameter_oids=parameter_oids,
                     timeout=timeout,
                     threshold_rows=threshold_rows,
@@ -443,7 +449,7 @@ class SyncPostgreSQLDriver(
                     self._release_pooled_client(client, evict=True)
             raise
         else:
-            if owns_client and client is not None:
+            if owns_client:
                 self._release_pooled_client(client, evict=False)
             return PostgreSQLCore.arrow_result_to_cursor(result)
 
@@ -471,7 +477,7 @@ class SyncPostgreSQLDriver(
                 client, owns_client = self._acquire_session_client()
                 stream = client.stream_arrow_batches(
                     annotated_sql,
-                    compiled_params if compiled_params else None,
+                    compiled_params or None,
                     parameter_oids=parameter_oids,
                     batch_size=batch_size,
                     columns=columns,
@@ -533,7 +539,7 @@ class SyncPostgreSQLDriver(
                     self._release_pooled_client(client, evict=True)
             raise
         else:
-            if owns_client and client is not None:
+            if owns_client:
                 self._release_pooled_client(client, evict=False)
             return inserted
 
@@ -820,7 +826,6 @@ class SyncPostgreSQLDriver(
             client: SyncPostgresClient = pg_mod.SyncPostgresClient(**client_kwargs)
             try:
                 client.connect()
-                return client
             except Exception as exc:
                 with contextlib.suppress(Exception):
                     client.close()
@@ -830,6 +835,8 @@ class SyncPostgreSQLDriver(
                         invalidate_fn()
                     continue
                 raise
+            else:
+                return client
         msg = "Failed to open direct synchronous PostgreSQL client"
         raise InterfaceError(msg)
 

@@ -360,7 +360,10 @@ impl SyncDuckDBCursor {
     }
 
     #[getter]
-    #[allow(clippy::unused_self)]
+    #[allow(
+        clippy::unused_self,
+        reason = "PyO3 #[getter] requires &self to implement the DB-API 2.0 lastrowid property"
+    )]
     pub fn lastrowid(&self) -> Option<i64> {
         None
     }
@@ -616,7 +619,10 @@ impl AsyncDuckDBCursor {
     }
 
     #[getter]
-    #[allow(clippy::unused_self)]
+    #[allow(
+        clippy::unused_self,
+        reason = "PyO3 #[getter] requires &self to implement the DB-API 2.0 lastrowid property"
+    )]
     pub fn lastrowid(&self) -> Option<i64> {
         None
     }

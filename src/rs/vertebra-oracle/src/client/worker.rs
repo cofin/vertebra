@@ -174,7 +174,10 @@ impl OracleBreakHandle {
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(
+    clippy::type_complexity,
+    reason = "internal helper returns matrix of boxed Oracle dynamic bind values"
+)]
 fn try_build_uniform_batch_binds(
     chunk: &[BindArgs],
 ) -> Result<Option<Vec<Vec<Box<dyn oracledb::ToDbValue + Send + Sync>>>>, OracleError> {
@@ -904,7 +907,6 @@ impl WorkerSession {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_query_or_execute(
         &mut self,
         sql: &str,

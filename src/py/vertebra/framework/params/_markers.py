@@ -36,6 +36,7 @@ __all__ = (
     "RequestBody",
     "SkipValidation",
     "URLEncodedBody",
+    "_constraint_signature",
 )
 
 type ParameterLocation = Literal["path", "query", "header", "cookie", "body"]
@@ -157,8 +158,9 @@ class ParameterKwarg(KwargDefinition, frozen=True, gc=False, kw_only=True):
 
     def __post_init__(self) -> None:
         """Validate explicit wire name and parameter location values."""
-        if self.name is not None and (not isinstance(self.name, str) or not self.name):
-            msg = f"Parameter name must be a non-empty string, got {self.name!r}"
+        name: Any = self.name
+        if name is not None and (not isinstance(name, str) or not name):
+            msg = f"Parameter name must be a non-empty string, got {name!r}"
             raise ParamConflictError(msg)
         if self.param_type is not None and self.param_type not in _PARAM_LOCATIONS:
             msg = f"Parameter param_type must be one of {sorted(_PARAM_LOCATIONS)!r}, got {self.param_type!r}"

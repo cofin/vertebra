@@ -8,6 +8,7 @@ import decimal
 import threading
 import uuid
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from types import MappingProxyType
 from typing import Any
 
@@ -248,19 +249,25 @@ def test_duckdb_native_cursor_lazy_begin_opens_and_reopens_transactions() -> Non
     with SyncDuckDBClient(":memory:") as client:
         client.execute("CREATE TABLE nc_lazy (id INTEGER)")
         cursor = client.cursor(lazy_begin=True)
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         cursor.execute("INSERT INTO nc_lazy VALUES (1)")
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         client.rollback()
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         assert client.cursor().execute("SELECT count(*) FROM nc_lazy").fetchall() == [(0,)]
 
         cursor.execute("INSERT INTO nc_lazy VALUES (2)")
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         client.commit()
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         cursor.execute("INSERT INTO nc_lazy VALUES (3)")
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         client.rollback()
         assert client.cursor().execute("SELECT id FROM nc_lazy").fetchall() == [(2,)]
 
@@ -292,22 +299,15 @@ def test_duckdb_native_cursor_two_threads_share_one_cursor() -> None:
         cursor = client.cursor()
         barrier = threading.Barrier(2)
         returned: list[Any] = []
-        errors: list[BaseException] = []
 
         def worker(key: str) -> None:
-            try:
-                barrier.wait(timeout=10)
-                returned.append(cursor.execute(statements[key][0]))
-            except BaseException as exc:
-                errors.append(exc)
+            barrier.wait(timeout=10)
+            returned.append(cursor.execute(statements[key][0]))
 
-        threads = [threading.Thread(target=worker, args=(key,)) for key in statements]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=30)
-        assert all(not thread.is_alive() for thread in threads)
-        assert errors == []
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(worker, key) for key in statements]
+            for fut in futures:
+                fut.result(timeout=30)
         assert len(returned) == 2
         assert all(item is cursor for item in returned)
         names = _native_cursor_names(cursor)
@@ -611,19 +611,25 @@ async def test_duckdb_async_native_cursor_lazy_begin_opens_and_reopens_transacti
     async with AsyncDuckDBClient(":memory:") as client:
         await client.execute("CREATE TABLE anc_lazy (id INTEGER)")
         cursor = client.cursor(lazy_begin=True)
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         await cursor.execute("INSERT INTO anc_lazy VALUES (1)")
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         await client.rollback()
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         assert await (await client.cursor().execute("SELECT count(*) FROM anc_lazy")).fetchall() == [(0,)]
 
         await cursor.execute("INSERT INTO anc_lazy VALUES (2)")
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         await client.commit()
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         await cursor.execute("INSERT INTO anc_lazy VALUES (3)")
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         await client.rollback()
         assert await (await client.cursor().execute("SELECT id FROM anc_lazy")).fetchall() == [(2,)]
 

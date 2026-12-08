@@ -1509,7 +1509,7 @@ mod tests {
             .submit_response(BridgeResponse {
                 request_id: 9001,
                 status: 201,
-                headers_raw: headers_raw.clone(),
+                headers_raw,
                 body: bytes::Bytes::from_static(b"accepted"),
             })
             .unwrap();

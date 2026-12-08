@@ -365,7 +365,6 @@ pub(crate) async fn run_statement(
 }
 
 /// Prepare, run, and materialize one synchronous single-call statement without creating cursor state.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_single_call(
     py: Python<'_>,
     source: CursorSource,
@@ -884,7 +883,6 @@ pub(crate) async fn run_statement_cancellable(
 }
 
 /// Prepare and spawn one asynchronous single-call statement that materializes its result on completion.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_single_call<'py>(
     py: Python<'py>,
     source: CursorSource,
@@ -1260,7 +1258,6 @@ impl PgLoopOneshot {
 /// Run one pooled async single-call statement, using the loop-driven non-blocking fast path when
 /// an idle plain-socket connection already has the statement cached, and falling back to Tokio
 /// otherwise.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_pool_single_call<'py>(
     py: Python<'py>,
     pool: Arc<PostgresPool>,
@@ -2191,7 +2188,7 @@ mod tests {
             let col_a_dup = Column::try_new("a", 23, Format::Binary, -1, 0, 0).expect("col a dup");
 
             let select_res = QueryResult::try_new(
-                vec![col_a.clone(), col_b.clone()],
+                vec![col_a.clone(), col_b],
                 vec![
                     vec![PgValue::Int4(1), PgValue::Text("x".to_owned())],
                     vec![PgValue::Null, PgValue::Text("y".to_owned())],

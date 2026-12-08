@@ -597,9 +597,10 @@ class _BaseSidecarSSRClient:
                 s.settimeout(0.5)
                 try:
                     s.connect(("127.0.0.1", self._port))
-                    return True
                 except (ConnectionRefusedError, OSError):
                     pass
+                else:
+                    return True
             time.sleep(interval)
             interval = min(interval * 1.5, 1.0)
         return False

@@ -39,10 +39,10 @@ def get_git_commit(repo_root: Path) -> str:
             text=True,
             check=False,
         )
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
-    except Exception:
-        pass
+    except OSError:
+        return "unknown"
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
     return "unknown"
 
 
@@ -69,24 +69,21 @@ def find_criterion_estimates(repo_root: Path) -> dict[str, float]:
         for est_path in cdir.rglob("estimates.json"):
             if "new" not in est_path.parts:
                 continue
-            try:
-                rel_parts = est_path.parent.parent.relative_to(cdir).parts
-                bench_name = "::".join(rel_parts)
-                if bench_name in seen_benchmarks:
-                    continue
-
-                raw = json.loads(est_path.read_text(encoding="utf-8"))
-                val: float | None = None
-                for key in ("median", "Median", "mean", "Mean"):
-                    sec = raw.get(key)
-                    if isinstance(sec, dict) and "point_estimate" in sec:
-                        val = float(sec["point_estimate"])
-                        break
-                if val is not None:
-                    results[bench_name] = val
-                    seen_benchmarks.add(bench_name)
-            except Exception:
+            rel_parts = est_path.parent.parent.relative_to(cdir).parts
+            bench_name = "::".join(rel_parts)
+            if bench_name in seen_benchmarks:
                 continue
+
+            raw = json.loads(est_path.read_text(encoding="utf-8"))
+            val: float | None = None
+            for key in ("median", "Median", "mean", "Mean"):
+                sec = raw.get(key)
+                if isinstance(sec, dict) and "point_estimate" in sec:
+                    val = float(sec["point_estimate"])
+                    break
+            if val is not None:
+                results[bench_name] = val
+                seen_benchmarks.add(bench_name)
 
     return results
 
@@ -101,16 +98,16 @@ def find_latest_e2e_results(repo_root: Path) -> dict[str, float]:
     if duckdb_mod is None:
         return {}
 
+    conn = duckdb_mod.connect(str(db_path), read_only=True)
     try:
-        conn = duckdb_mod.connect(str(db_path), read_only=True)
         query = (
             "SELECT target, scenario, rps FROM benchmark_results "
             "WHERE run_id = (SELECT run_id FROM benchmark_runs ORDER BY started_at DESC LIMIT 1)"
         )
         rows = conn.execute(query).fetchall()
         return {f"{row[0]}::{row[1]}": float(row[2]) for row in rows}
-    except Exception:
-        return {}
+    finally:
+        conn.close()
 
 
 def collect_baseline(

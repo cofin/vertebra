@@ -8,6 +8,8 @@ import secrets
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
+import msgspec
+
 from vertebra.cache import SyncCacheStore
 from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -266,7 +268,7 @@ class _CacheSessionInterfaceMixin:
         if isinstance(raw, (bytes, bytearray, memoryview, str)):
             try:
                 decoded = decode_json(bytes(raw) if isinstance(raw, (bytearray, memoryview)) else raw)
-            except Exception:
+            except msgspec.DecodeError:
                 return None
             return decoded if isinstance(decoded, dict) else None
         return None

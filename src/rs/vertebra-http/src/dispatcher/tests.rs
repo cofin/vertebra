@@ -1026,7 +1026,7 @@ fn shm_dispatch_carries_router_path_params_after_each_body() {
         "/rest/red/tasks/t%3A1?view=full",
         bytes::Bytes::from_static(b"one"),
     );
-    first.path_params = params.clone();
+    first.path_params = params;
     let (second, _rx2) = make_pending_request(5, "/plain", bytes::Bytes::from_static(b"two"));
     let (mut third, _rx3) = make_pending_request(6, "/items/9", bytes::Bytes::new());
     third.path_params = encode_path_params([("item", "9")]);

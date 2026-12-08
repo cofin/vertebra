@@ -5,6 +5,7 @@ manifests using HMAC-SHA256 (HS256) JWS detached or compact envelopes.
 """
 
 import base64
+import binascii
 import hashlib
 import hmac
 from collections.abc import Callable
@@ -93,7 +94,7 @@ class AgentCardSigner:
 
                 if hmac.compare_digest(actual_sig, expected_sig):
                     return True
-            except Exception:
+            except (binascii.Error, ValueError, TypeError, msgspec.DecodeError):
                 continue
 
         return False

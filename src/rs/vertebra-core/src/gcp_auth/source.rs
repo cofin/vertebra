@@ -8,7 +8,10 @@ use super::{DEFAULT_OAUTH_TOKEN_URI, DEFAULT_UNIVERSE_DOMAIN};
 use crate::util::url_is_loopback;
 
 /// How token and IAM HTTP requests reach the network; metadata requests never use a proxy.
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "ProxyPolicy is stored once per client config rather than in hot collections"
+)]
 #[derive(Clone, Debug, Default)]
 pub enum ProxyPolicy {
     #[default]

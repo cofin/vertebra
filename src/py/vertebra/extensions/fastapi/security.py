@@ -14,8 +14,10 @@ from vertebra.framework.security import (
 from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
-    from starlette.authentication import AuthCredentials as _AuthCredentials
+    from starlette.authentication import AuthCredentials as _StarletteAuthCredentials
     from starlette.authentication import AuthenticationBackend as _AuthenticationBackend
+
+    _AuthCredentials: type[_StarletteAuthCredentials] | None
 else:
     _starlette_auth = import_optional("starlette.authentication")
     _AuthenticationBackend = (
@@ -25,10 +27,10 @@ else:
 
 __all__ = (
     "AuthenticatedPrincipal",
-    "JWTAuthBackend",
-    "JWTAuthGuard",
     "JWKSConfig",
     "JWKSVerifier",
+    "JWTAuthBackend",
+    "JWTAuthGuard",
     "RateLimitGuard",
 )
 
@@ -79,7 +81,7 @@ if TYPE_CHECKING:
     class JWTAuthBackend(_JWTAuthBackendBase, _AuthenticationBackend):
         """FastAPI authentication backend backed by framework ``JWTAuthGuard``."""
 
-        async def authenticate(self, conn: Any) -> tuple[_AuthCredentials, Any] | None:
+        async def authenticate(self, conn: Any) -> tuple[_StarletteAuthCredentials, Any] | None:
             """Validate Bearer JWT token on ``conn`` using ``JWTAuthGuard``."""
             ...
 

@@ -178,7 +178,10 @@ async fn spawn_test_server_with(bp: Option<BackpressureConfig>) -> TestServer {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_http11_hello() {
     let _guard = crate::lock_bridge();
     let srv = spawn_test_server().await;
@@ -193,7 +196,10 @@ async fn test_http11_hello() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_http11_not_found() {
     let _guard = crate::lock_bridge();
     let srv = spawn_test_server().await;
@@ -208,7 +214,10 @@ async fn test_http11_not_found() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_server_accepts_multiple_requests() {
     let _guard = crate::lock_bridge();
     let srv = spawn_test_server().await;
@@ -225,7 +234,10 @@ async fn test_server_accepts_multiple_requests() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_health_endpoint_reports_snapshot() {
     let _guard = crate::lock_bridge();
     let bp = BackpressureConfig {
@@ -268,7 +280,10 @@ async fn test_health_endpoint_reports_snapshot() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_health_endpoint_works_without_backpressure() {
     let _guard = crate::lock_bridge();
     let srv = spawn_test_server().await;
@@ -399,7 +414,10 @@ async fn test_bind_listener_so_reuseport_allows_dual_bind() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_server_executes_rust_cors_compression_and_static_mounts() {
     use std::collections::HashMap;
     use std::sync::atomic::AtomicUsize;
@@ -629,7 +647,10 @@ async fn test_server_executes_rust_cors_compression_and_static_mounts() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_server_enforces_payload_limits_profile_discovery_and_access_log() {
     use std::sync::atomic::AtomicUsize;
     use vertebra_http::access_log::AccessLogFormat;
@@ -851,7 +872,10 @@ async fn test_server_enforces_payload_limits_profile_discovery_and_access_log() 
 
 #[cfg(not(feature = "http3"))]
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_run_with_listener_fails_loud_without_http3_feature() {
     use vertebra_http::config::TlsConfig;
     use vertebra_http::http3::Http3Config;
@@ -1481,7 +1505,10 @@ async fn test_handle_with_peer_forwards_client_ip_to_access_logger() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_batch_bridge_publish_pubsub_delivers_sse_event() {
     let _guard = crate::lock_bridge();
     let srv = spawn_test_server().await;
@@ -1525,7 +1552,10 @@ async fn test_batch_bridge_publish_pubsub_delivers_sse_event() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_server_enforces_multipart_limits_and_boundary_before_worker_dispatch() {
     use std::sync::atomic::AtomicUsize;
     use vertebra_http::multipart::MultipartLimits;

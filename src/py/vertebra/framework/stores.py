@@ -125,7 +125,7 @@ class BaseKeyValueStore(_StoreBase):
         """Exit the async context manager and close underlying driver."""
         _ = (exc_type, exc_val, exc_tb)
         await self.close()
-        return None
+        return
 
     async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
         """Retrieve bytes for key if present and unexpired, optionally renewing TTL."""
@@ -146,7 +146,7 @@ class BaseKeyValueStore(_StoreBase):
             raw = await self._driver.get(full_key)
             if raw is None:
                 return None
-            val_bytes = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+            val_bytes = bytes(raw)
             if renew_for is not None:
                 ttl_ms = self._ttl_milliseconds(renew_for)
                 new_expires = None if ttl_ms is None else time.monotonic() + ttl_ms / 1000.0

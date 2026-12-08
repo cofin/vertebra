@@ -110,7 +110,8 @@ def test_django_backends_and_shared_provider_fingerprinting(monkeypatch: pytest.
     assert cfg.database_id == "ledger-db"
     assert cfg.dialect == "spangres"
     conn = spanner_wrapper.get_new_connection(conn_params)
-    assert isinstance(conn.driver, SyncSpannerDriver)
+    conn_driver: object = conn.driver
+    assert isinstance(conn_driver, SyncSpannerDriver)
 
     bq_cfg = BigQueryConfig(
         project_id="analytics-proj",
@@ -185,7 +186,8 @@ def test_django_arrow_queryset_orm_bridge_and_db_backends() -> None:
     )
     assert pg_wrapper.engine == "postgresql"
     assert isinstance(pg_wrapper, BaseDatabaseWrapper)
-    assert pg_wrapper.pooler_config.pgbouncer is True
+    initial_pgbouncer = pg_wrapper.pooler_config.pgbouncer
+    assert initial_pgbouncer is True
     assert pg_wrapper.pooler_config.pooler_mode == "transaction"
     assert pg_wrapper.build_alloydb_dialer() is not None
     direct_settings = pg_wrapper.derive_direct_settings()
@@ -198,7 +200,8 @@ def test_django_arrow_queryset_orm_bridge_and_db_backends() -> None:
         assert pg_wrapper.settings_dict["HOST"] == "10.0.0.6"
         assert pg_wrapper.settings_dict["PORT"] == 5432
         assert pg_wrapper.pooler_config.pooler_mode == "session"
-        assert pg_wrapper.pooler_config.pgbouncer is False
+        editor_pgbouncer = pg_wrapper.pooler_config.pgbouncer
+        assert editor_pgbouncer is False
     assert pg_wrapper.settings_dict["HOST"] == "10.0.0.5"
     assert pg_wrapper.settings_dict["PORT"] == 6432
     assert pg_wrapper.pooler_config.pooler_mode == "transaction"

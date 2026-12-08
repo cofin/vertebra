@@ -56,7 +56,7 @@ class ConfirmationTicket(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def to_dict(self) -> dict[str, Any]:
         """Convert ticket to standard dictionary."""
-        return cast(dict[str, Any], decode_json(encode_json_bytes(self)))
+        return cast("dict[str, Any]", decode_json(encode_json_bytes(self)))
 
 
 class ConfirmationGate:
@@ -319,7 +319,7 @@ class ConfirmationGate:
         target: str | None,
         payload: Mapping[str, Any] | None,
     ) -> bool:
-        if not token or not isinstance(token, str):
+        if not token:
             return False
         ticket = self._refresh_ticket(token)
         if ticket is None or ticket.status != "approved":
@@ -347,7 +347,7 @@ class ConfirmationGate:
         owner_id: str | None,
         scope: tuple[str, str, str] | None,
     ) -> bool:
-        if not token or not isinstance(token, str):
+        if not token:
             return False
         ticket = self._refresh_ticket(token)
         if ticket is None or ticket.status != "approved":

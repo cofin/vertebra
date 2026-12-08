@@ -127,36 +127,49 @@ class AsgiLifespan:
         """Return True if the application completed lifespan.startup.complete."""
         return self._supported
 
-    async def startup(self) -> dict[str, Any]:
-        """Execute the ASGI lifespan.startup handshake on the active event loop."""
-        loop = asyncio.get_running_loop()
-        self._receive_queue = asyncio.Queue()
-        self._startup_complete = asyncio.Event()
-        self._shutdown_complete = asyncio.Event()
+    def _reset_lifespan_state(
+        self,
+        receive_queue: asyncio.Queue[dict[str, Any]],
+        startup_complete: asyncio.Event,
+        shutdown_complete: asyncio.Event,
+    ) -> None:
+        self._receive_queue = receive_queue
+        self._startup_complete = startup_complete
+        self._shutdown_complete = shutdown_complete
         self._received_startup = False
         self._startup_error = None
         self._supported = False
 
-        await self._receive_queue.put({"type": "lifespan.startup"})
-        self._task = loop.create_task(self._run_app())
+    async def startup(self) -> dict[str, Any]:
+        """Execute the ASGI lifespan.startup handshake on the active event loop."""
+        loop = asyncio.get_running_loop()
+        receive_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        startup_complete = asyncio.Event()
+        shutdown_complete = asyncio.Event()
+        self._reset_lifespan_state(receive_queue, startup_complete, shutdown_complete)
+
+        await receive_queue.put({"type": "lifespan.startup"})
+        task = loop.create_task(self._run_app())
+        self._task = task
         try:
-            await asyncio.wait_for(self._startup_complete.wait(), timeout=self._timeout)
+            await asyncio.wait_for(startup_complete.wait(), timeout=self._timeout)
         except BaseException:
-            if self._task is not None and not self._task.done():
-                self._task.cancel()
+            if not task.done():
+                task.cancel()
                 with contextlib.suppress(BaseException):
-                    await self._task
+                    await task
             raise
-        if self._startup_error is not None:
-            if self._task is not None and not self._task.done():
-                self._task.cancel()
+        startup_error = self._startup_error
+        if startup_error is not None:
+            if not task.done():
+                task.cancel()
                 with contextlib.suppress(BaseException):
-                    await self._task
-            raise self._startup_error
-        if not self._supported and self._task is not None and not self._task.done():
-            self._task.cancel()
+                    await task
+            raise startup_error
+        if not self._supported and not task.done():
+            task.cancel()
             with contextlib.suppress(BaseException):
-                await self._task
+                await task
         return self._state
 
     async def shutdown(self) -> None:
@@ -347,6 +360,13 @@ class AsgiRunner:
         """Return the normalized mount prefix."""
         return self._mount_prefix
 
+    @staticmethod
+    def _require_unary_response(resp: AsgiResponse | None) -> AsgiResponse:
+        if resp is None:
+            msg = "Unary ASGI execution returned no response"
+            raise RuntimeError(msg)
+        return resp
+
     async def run_single(self, request: Request) -> AsgiResponse:
         """Drive ``self._app`` for a single request and return its ``AsgiResponse``."""
         scope = self._build_scope(request)
@@ -357,11 +377,7 @@ class AsgiRunner:
         send = AsgiSend(request_id=request_id, on_chunk=self._on_chunk)
 
         try:
-            resp = await self._drive_asgi_once(scope, body, receive, send, request_id)
-            if resp is None:
-                msg = "Unary ASGI execution returned no response"
-                raise RuntimeError(msg)
-            return resp
+            resp = self._require_unary_response(await self._drive_asgi_once(scope, body, receive, send, request_id))
         except PayloadTooLargeError:
             return self._payload_too_large_response(send, request_id)
         except Exception:
@@ -375,10 +391,12 @@ class AsgiRunner:
                 )
             return AsgiResponse(
                 status=500,
-                headers=send.response.headers if send.started else [],
+                headers=send.response.headers,
                 body=b"",
                 request_id=request_id,
             )
+        else:
+            return resp
 
     async def handle_path(
         self,
@@ -578,13 +596,7 @@ class AsgiRunner:
     def _emit_trailers(self, resp: AsgiResponse, request_id: int) -> None:
         """Submit trailing HTTP headers via ``submit_raw_response``."""
         req_id = resp.request_id or request_id
-        trailer_pairs = [
-            (
-                k.decode("latin-1") if isinstance(k, bytes) else str(k),
-                v.decode("latin-1") if isinstance(v, bytes) else str(v),
-            )
-            for k, v in resp.trailers
-        ]
+        trailer_pairs = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in resp.trailers]
         _native_submit_raw_response(
             req_id,
             resp.status,
@@ -736,28 +748,28 @@ class AsgiRunner:
 
     def _to_native_response(self, resp: AsgiResponse, request_id: int) -> _NativeResponse:
         """Convert an ``AsgiResponse`` to a Rust ``Response`` without extra body copies."""
-        hdr_arg: Any = resp.raw_headers if resp.raw_headers else (list(resp.headers) or None)
+        hdr_arg: Any = resp.raw_headers or (list(resp.headers) or None)
         req_id = resp.request_id or request_id
         if resp.file_path is not None:
             try:
                 return _NativeResponse.from_file(
                     resp.file_path,
                     status=resp.status,
-                    headers=cast("Any", hdr_arg),
+                    headers=hdr_arg,
                     request_id=req_id,
                 )
             except OSError:
-                return _NativeResponse(resp.status, bytes(resp.body), cast("Any", hdr_arg), req_id)
+                return _NativeResponse(resp.status, bytes(resp.body), hdr_arg, req_id)
         if resp.zero_copy_buffer is not None:
             return _NativeResponse.from_buffer(
                 resp.status,
                 resp.zero_copy_buffer,
-                cast("Any", hdr_arg),
+                hdr_arg,
                 req_id,
             )
         return _NativeResponse(
             resp.status,
             bytes(resp.body),
-            cast("Any", hdr_arg),
+            hdr_arg,
             req_id,
         )

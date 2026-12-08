@@ -36,7 +36,6 @@ fn is_ddl_or_cache_clear_tag(tag: &str) -> bool {
 /// Execute `sql` directly into an inline or `VTBARROW` shared-memory Arrow IPC stream without
 /// materializing `QueryResult.rows`, guarding cold custom result OIDs behind a non-executing
 /// `Parse("", sql, param_oids) + Describe(b'S', "") + Sync` preflight before `Bind + Execute`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_select_to_arrow(
     session: &Arc<SessionHandle>,
     op_gen: OperationGeneration,

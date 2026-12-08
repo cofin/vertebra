@@ -182,7 +182,7 @@ def parse_skill_frontmatter(text: str) -> tuple[dict[str, Any], str]:
         try:
             loaded = yaml.load(source, Loader=_json_yaml_loader())
             if isinstance(loaded, dict) and is_json_skill_metadata(loaded):
-                return cast(dict[str, Any], loaded), body
+                return cast("dict[str, Any]", loaded), body
         except (yaml.YAMLError, RecursionError):
             pass
         return {}, body
@@ -441,9 +441,7 @@ class SkillCatalog:
                 max_bytes_per_skill=config.max_bytes_per_skill,
             )
         ]
-        for src in config.sources:
-            if hasattr(src, "load_skills") and callable(src.load_skills):
-                sources.append(src)
+        sources.extend(src for src in config.sources if hasattr(src, "load_skills") and callable(src.load_skills))
         return cls(telemetry=telemetry, sources=sources, config=config)
 
     def add_listener(self, listener: Callable[..., Any]) -> None:
@@ -753,7 +751,7 @@ def _json_yaml_loader() -> type[Any]:
         re.compile(r"^(?:true|false)$", re.IGNORECASE),
         "tTfF",
     )
-    return cast(type[Any], loader)
+    return cast("type[Any]", loader)
 
 
 def _has_symlink_ancestor(path: Path, root: Path) -> bool:

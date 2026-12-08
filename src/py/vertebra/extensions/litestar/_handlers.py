@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import logging
 import threading
 from collections.abc import Iterable
 from typing import Any
@@ -24,6 +25,7 @@ __all__ = (
     "resolve_sync_to_thread",
 )
 
+_logger = logging.getLogger(__name__)
 _DEFAULT_CODECS_LOCK = threading.Lock()
 _DEFAULT_LITESTAR_CODECS: tuple[dict[Any, Any], tuple[Any, ...]] | None = None
 
@@ -215,6 +217,7 @@ def _get_default_litestar_codecs() -> tuple[dict[Any, Any], tuple[Any, ...]]:
             encoders = dict(getattr(baseline, "type_encoders", None) or {})
             decoders = tuple(getattr(baseline, "type_decoders", None) or ())
         except Exception:
+            _logger.debug("Failed to inspect default Litestar codecs", exc_info=True)
             encoders, decoders = {}, ()
         _DEFAULT_LITESTAR_CODECS = (encoders, decoders)
         return _DEFAULT_LITESTAR_CODECS

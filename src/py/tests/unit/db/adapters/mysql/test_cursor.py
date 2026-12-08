@@ -69,7 +69,8 @@ def test_sync_cursor_matrix_and_fetch_controls(mysql_server: MySQLWireTestServer
         initial_desc = cur.description
         assert initial_desc is None
         assert cur.rowcount == -1
-        assert cur.lastrowid is None
+        initial_lastrowid = cur.lastrowid
+        assert initial_lastrowid is None
         assert cur.arraysize == 1
 
         assert cur.fetchone() is None
@@ -79,25 +80,33 @@ def test_sync_cursor_matrix_and_fetch_controls(mysql_server: MySQLWireTestServer
         desc = cur.description
         assert desc is not None
         assert [col[0] for col in desc] == ["a", "b"]
-        assert all(len(col) == 7 and col[2:] == (None, None, None, None, None) for col in desc)
+        for col in desc:
+            raw_col: tuple[Any, ...] = col
+            assert len(raw_col) == 7
+            assert raw_col[2:] == (None, None, None, None, None)
 
         cur.execute("CREATE TEMPORARY TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)")
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
         assert cur.fetchall() == []
 
         cur.execute("INSERT INTO t (v) VALUES (?)", (10,))
         assert cur.rowcount == 1
-        assert cur.lastrowid is not None and cur.lastrowid >= 1
+        last_id = cur.lastrowid
+        assert last_id is not None
+        assert last_id >= 1
 
         cur.execute("INSERT INTO t (v) VALUES (?)", (20,))
         assert cur.rowcount == 1
 
         cur.execute("UPDATE t SET v = ? WHERE v >= ?", (99, 10))
         assert cur.rowcount == 2
-        assert cur.lastrowid is None
+        last_id = cur.lastrowid
+        assert last_id is None
 
         cur.execute("SELECT v FROM t WHERE v = -1")
-        assert cur.description is not None
+        desc = cur.description
+        assert desc is not None
         assert cur.fetchall() == []
 
         cur.execute("SELECT ? AS a, ? AS b", (1, 2))
@@ -108,12 +117,14 @@ def test_sync_cursor_matrix_and_fetch_controls(mysql_server: MySQLWireTestServer
 
         cur.executemany("INSERT INTO t (v) VALUES (?)", [(101,), (102,), (103,)])
         assert cur.rowcount == 3
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
 
         before_exec = mysql_server.execute_count
         cur.executemany("INSERT INTO t (v) VALUES (?)", [])
         assert cur.rowcount == 0
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
         assert mysql_server.execute_count == before_exec
 
         cur.execute("SELECT v FROM t ORDER BY id")
@@ -136,19 +147,24 @@ def test_sync_cursor_matrix_and_fetch_controls(mysql_server: MySQLWireTestServer
         cur.execute("CREATE TEMPORARY TABLE pk_t (id INT PRIMARY KEY, v INT)")
         cur.execute("INSERT INTO pk_t (id, v) VALUES (?, ?)", (1, 10))
         cur.execute("SELECT 1 AS ok")
-        assert cur.description is not None
+        desc = cur.description
+        assert desc is not None
         with pytest.raises(IntegrityError):
             cur.execute("INSERT INTO pk_t (id, v) VALUES (?, ?)", (1, 20))
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
         assert cur.rowcount == -1
-        assert cur.lastrowid is None
+        last_id = cur.lastrowid
+        assert last_id is None
 
         cur.execute("SELECT 1 AS ok")
         with pytest.raises(ProgrammingError):
             cur.execute("SELEC 1")
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
         assert cur.rowcount == -1
-        assert cur.lastrowid is None
+        last_id = cur.lastrowid
+        assert last_id is None
 
         with pytest.raises(InterfaceError):
             cur.execute("SELECT ?", "not-a-sequence")
@@ -188,16 +204,20 @@ async def test_cursor_lazy_begin_and_lease_lifecycle(
         await settle(
             mode, default_cur.execute(f"CREATE TEMPORARY TABLE {table_name} (id INT AUTO_INCREMENT PRIMARY KEY, v INT)")
         )
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         await settle(mode, default_cur.execute(f"INSERT INTO {table_name} (v) VALUES (?)", (1,)))
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
         await settle(mode, default_cur.close())
 
         tx_cur = client.cursor(lazy_begin=True)
         await settle(mode, tx_cur.execute(f"INSERT INTO {table_name} (v) VALUES (?)", (2,)))
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         await settle(mode, client.rollback())
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
 
         check_cur = client.cursor()
         await settle(mode, check_cur.execute(f"SELECT v FROM {table_name} ORDER BY id"))
@@ -205,14 +225,18 @@ async def test_cursor_lazy_begin_and_lease_lifecycle(
         await settle(mode, check_cur.close())
 
         await settle(mode, tx_cur.execute(f"INSERT INTO {table_name} (v) VALUES (?)", (3,)))
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         await settle(mode, client.commit())
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
 
         await settle(mode, tx_cur.execute(f"INSERT INTO {table_name} (v) VALUES (?)", (4,)))
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         await settle(mode, client.commit())
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
 
         await settle(mode, tx_cur.execute(f"SELECT v FROM {table_name} ORDER BY id"))
         assert await settle(mode, tx_cur.fetchall()) == [(1,), (3,), (4,)]
@@ -257,7 +281,8 @@ async def test_async_cursor_matrix_and_fetch_controls(mysql_server: MySQLWireTes
         initial_desc = cur.description
         assert initial_desc is None
         assert cur.rowcount == -1
-        assert cur.lastrowid is None
+        initial_lastrowid = cur.lastrowid
+        assert initial_lastrowid is None
         assert cur.arraysize == 1
 
         assert await cur.fetchone() is None
@@ -267,25 +292,33 @@ async def test_async_cursor_matrix_and_fetch_controls(mysql_server: MySQLWireTes
         desc = cur.description
         assert desc is not None
         assert [col[0] for col in desc] == ["a", "b"]
-        assert all(len(col) == 7 and col[2:] == (None, None, None, None, None) for col in desc)
+        for col in desc:
+            raw_col: tuple[Any, ...] = col
+            assert len(raw_col) == 7
+            assert raw_col[2:] == (None, None, None, None, None)
 
         await cur.execute("CREATE TEMPORARY TABLE at_t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)")
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
         assert await cur.fetchall() == []
 
         await cur.execute("INSERT INTO at_t (v) VALUES (?)", (10,))
         assert cur.rowcount == 1
-        assert cur.lastrowid is not None and cur.lastrowid >= 1
+        last_id = cur.lastrowid
+        assert last_id is not None
+        assert last_id >= 1
 
         await cur.execute("INSERT INTO at_t (v) VALUES (?)", (20,))
         assert cur.rowcount == 1
 
         await cur.execute("UPDATE at_t SET v = ? WHERE v >= ?", (99, 10))
         assert cur.rowcount == 2
-        assert cur.lastrowid is None
+        last_id = cur.lastrowid
+        assert last_id is None
 
         await cur.execute("SELECT v FROM at_t WHERE v = -1")
-        assert cur.description is not None
+        desc = cur.description
+        assert desc is not None
         assert await cur.fetchall() == []
 
         await cur.execute("SELECT ? AS a, ? AS b", (1, 2))
@@ -296,12 +329,14 @@ async def test_async_cursor_matrix_and_fetch_controls(mysql_server: MySQLWireTes
 
         await cur.executemany("INSERT INTO at_t (v) VALUES (?)", [(101,), (102,), (103,)])
         assert cur.rowcount == 3
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
 
         before_exec = mysql_server.execute_count
         await cur.executemany("INSERT INTO at_t (v) VALUES (?)", [])
         assert cur.rowcount == 0
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
         assert mysql_server.execute_count == before_exec
 
         await cur.execute("SELECT v FROM at_t ORDER BY id")
@@ -326,16 +361,20 @@ async def test_async_cursor_matrix_and_fetch_controls(mysql_server: MySQLWireTes
         await cur.execute("SELECT 1 AS ok")
         with pytest.raises(IntegrityError):
             await cur.execute("INSERT INTO apk_t (id, v) VALUES (?, ?)", (1, 20))
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
         assert cur.rowcount == -1
-        assert cur.lastrowid is None
+        last_id = cur.lastrowid
+        assert last_id is None
 
         await cur.execute("SELECT 1 AS ok")
         with pytest.raises(ProgrammingError):
             await cur.execute("SELEC 1")
-        assert cur.description is None
+        desc = cur.description
+        assert desc is None
         assert cur.rowcount == -1
-        assert cur.lastrowid is None
+        last_id = cur.lastrowid
+        assert last_id is None
 
         with pytest.raises(InterfaceError):
             await cur.execute("SELECT ?", "not-a-sequence")

@@ -155,7 +155,7 @@ async def test_changefeed_spilled_wakeup_without_queue_store_raises() -> None:
 
     wakeup_frame = b'{"event_id": "spilled-1", "channel": "orders", "wakeup": true, "spilled_to_queue": true}'
     sync_backend = ChangeFeedSyncEventBackend(
-        notify_source=cast(Any, _LoopbackSyncNotify([("orders", wakeup_frame)])),
+        notify_source=cast("Any", _LoopbackSyncNotify([("orders", wakeup_frame)])),
     )
     try:
         with pytest.raises(ImproperConfigurationError, match="BaseEventQueueStore"):
@@ -164,7 +164,7 @@ async def test_changefeed_spilled_wakeup_without_queue_store_raises() -> None:
         sync_backend.shutdown()
 
     async_backend = ChangeFeedAsyncEventBackend(
-        notify_source=cast(Any, _LoopbackAsyncNotify([("orders", wakeup_frame)])),
+        notify_source=cast("Any", _LoopbackAsyncNotify([("orders", wakeup_frame)])),
     )
     try:
         with pytest.raises(ImproperConfigurationError, match="BaseEventQueueStore"):
@@ -252,7 +252,7 @@ async def test_changefeed_schema_reconciliation_and_publish_many_order(
     notify = notify_cls[mode]()
     backend = backend_cls[mode](
         queue_store=queue_store,
-        notify_source=cast(Any, notify),
+        notify_source=cast("Any", notify),
         checkpoint_key=f"{mode}-batch",
     )
     try:
@@ -368,7 +368,7 @@ async def test_sqlspec_events_async_pump_survives_timeout_sync_poll_interval_and
 
     pg_source = _PumpedAsyncNotifySource()
     pg_cfg = PostgresAsyncConfig(dsn="postgresql://localhost:5432/app", share_pool=False)
-    pg_events = PostgresAsyncEventsBackend(pg_cfg, source=cast(Any, pg_source))
+    pg_events = PostgresAsyncEventsBackend(pg_cfg, source=cast("Any", pg_source))
     try:
         assert await pg_events.dequeue("orders", poll_interval=0.01) is None
         assert await pg_events.dequeue("orders", poll_interval=0.01) is None
@@ -385,7 +385,7 @@ async def test_sqlspec_events_async_pump_survives_timeout_sync_poll_interval_and
 
     ora_source = _PumpedAsyncNotifySource()
     ora_cfg = OracleAsyncConfig(dsn="oracle://scott:tiger@localhost:1521/FREEPDB1", share_pool=False)
-    ora_events = OracleAsyncEventsBackend(ora_cfg, source=cast(Any, ora_source))
+    ora_events = OracleAsyncEventsBackend(ora_cfg, source=cast("Any", ora_source))
     try:
         assert await ora_events.dequeue("alerts", poll_interval=0.01) is None
         assert ora_source.listen_calls == 1
@@ -401,7 +401,7 @@ async def test_sqlspec_events_async_pump_survives_timeout_sync_poll_interval_and
     cf_source = _PumpedAsyncNotifySource()
     cf_async = ChangeFeedAsyncEventBackend(
         ChangeFeed(CDCConfig(channel="cdc_async")),
-        notify_source=cast(Any, cf_source),
+        notify_source=cast("Any", cf_source),
     )
     try:
         assert await cf_async.dequeue("stream_a", poll_interval=0.01) is None
@@ -429,7 +429,7 @@ async def test_sqlspec_events_async_pump_survives_timeout_sync_poll_interval_and
             waiting.set()
             return orig_wait(timeout=timeout)
 
-        cast(Any, cf_sync._cond).wait = _signaling_wait
+        cast("Any", cf_sync._cond).wait = _signaling_wait
 
         def _delayed_pub() -> None:
             assert waiting.wait(timeout=5.0)
@@ -440,7 +440,7 @@ async def test_sqlspec_events_async_pump_survives_timeout_sync_poll_interval_and
         try:
             woken = cf_sync.dequeue("jobs", poll_interval=0.5)
         finally:
-            cast(Any, cf_sync._cond).wait = orig_wait
+            cast("Any", cf_sync._cond).wait = orig_wait
         pub_thread.join()
         assert woken is not None and woken.payload == {"job_id": 7}
     finally:
@@ -484,7 +484,7 @@ async def test_sqlspec_events_async_pump_survives_timeout_sync_poll_interval_and
 
             return _Ctx()
 
-    ora_table_sync = OracleSyncEventsBackend(cast(OracleSyncConfig, _OracleTableFallbackSyncCfg()))
+    ora_table_sync = OracleSyncEventsBackend(cast("OracleSyncConfig", _OracleTableFallbackSyncCfg()))
     claimed = ora_table_sync.dequeue("billing", poll_interval=0.01)
     assert claimed is not None and claimed.event_id == "ev-ora-1"
     assert any("FOR UPDATE SKIP LOCKED" in q for q in executed_oracle_sql)

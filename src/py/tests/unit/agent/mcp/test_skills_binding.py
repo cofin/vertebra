@@ -299,7 +299,7 @@ async def test_native_dispatch_gates_pinned_skills_and_preserves_slug_shape() ->
                 ),
             )
         )
-        return cast(dict[str, Any], decode_json(response.body))
+        return cast("dict[str, Any]", decode_json(response.body))
 
     discover = await post(core, "server/discover", {})
     caps = discover["result"]["capabilities"]
@@ -329,7 +329,7 @@ async def test_native_dispatch_gates_pinned_skills_and_preserves_slug_shape() ->
                 body=encode_json_bytes({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}),
             )
         )
-        return cast(dict[str, Any], decode_json(response.body))
+        return cast("dict[str, Any]", decode_json(response.body))
 
     slug_skill = (await session_post(caller, "skills/get", {"name": "inspect"}))["result"]["skill"]
     assert slug_skill["name"] == "inspect" and slug_skill["body"] == "Internal instructions"

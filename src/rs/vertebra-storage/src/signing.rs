@@ -1079,7 +1079,6 @@ fn get_or_create_signing_token_cache(
 }
 
 /// Sign a GCS V4 presigned URL locally via RSA when a private key is available, or remotely via IAM `signBlob`.
-#[allow(clippy::too_many_arguments)]
 pub async fn sign_gcs_v4_iam_url(
     config: &GcsSignConfig,
     credentials_options: Option<&HashMap<String, String>>,

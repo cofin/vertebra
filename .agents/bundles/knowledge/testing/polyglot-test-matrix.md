@@ -92,15 +92,15 @@ sources:
   - id: src-tests-unit-server-hotpath-py
     resource: src/py/tests/unit/server/test_hotpath_dispatch_and_freethreaded.py
     title: Server hot-path batch dispatch and free-threaded sharding tests
-  - id: src-ts-tests-agent-test-ts
-    resource: src/ts/vertebra-client/tests/agent.test.ts
-    title: TypeScript Vitest suite for agent, router, and WebMCP client modules
-  - id: src-ts-tests-react-vue-svelte-ts
-    resource: src/ts/vertebra-client/tests/unit/react_vue_svelte.test.ts
-    title: Behavioral Vitest suite for React, Vue, and Svelte @vertebra/client adapters
-  - id: src-ts-tests-angular-htmx-vite-ts
-    resource: src/ts/vertebra-client/tests/unit/angular_htmx_vite.test.ts
-    title: Behavioral Vitest suite for Angular, HTMX, and Vite @vertebra/client adapters
+  - id: src-ts-tests-agent-mcp-ts
+    resource: src/ts/vertebra-client/tests/agent/mcp.test.ts
+    title: TypeScript Vitest suites for MCP, A2A, agent stream, and workflow client modules
+  - id: src-ts-tests-react-ts
+    resource: src/ts/vertebra-client/tests/react.test.ts
+    title: Behavioral Vitest suites for React, Vue, and Svelte @vertebra/client adapters
+  - id: src-ts-tests-angular-ts
+    resource: src/ts/vertebra-client/tests/angular.test.ts
+    title: Behavioral Vitest suites for Angular, HTMX, and Vite @vertebra/client adapters
   - id: src-tests-unit-agent-mcp-core-py
     resource: src/py/tests/unit/agent/mcp/core/test_lifecycle.py
     title: MCPCore lifecycle, HTTP, tools, streams, resources, subscriptions, tasks, and skills unit suites under unit/agent/mcp/core/
@@ -131,9 +131,9 @@ sources:
   - id: src-spanner-stack-regressions
     resource: src/py/tests/unit/extensions/sqlspec/adapters/test_spanner.py
     title: Actual Spanner driver stack execution over external client ports
-  - id: src-verify-postgres-wheel
-    resource: tools/scripts/verify_postgres_wheel.py
-    title: Standalone vertebra-postgres wheel, sdist, and 14-class isolation verifier
+  - id: src-verify-wheels
+    resource: tools/scripts/verify_wheels.py
+    title: Table-driven companion and standalone wheel isolation verifier
   - id: src-pg-dataplane-tests
     resource: src/py/tests/unit/db/test_rls.py
     title: PostgreSQL and Oracle RLS tenant predicate and session GUC unit tests
@@ -211,7 +211,7 @@ sources:
     title: Extension AST import-boundary and SQLSpec public-seam gate tests
   - id: src-core-import-boundary-tests
     resource: src/py/tests/unit/test_import_boundaries.py
-    title: Core import-boundary gates and lint hand-off source scanners
+    title: Permanent core architectural import-boundary gates
   - id: src-postgres-notify-tests
     resource: src/py/tests/unit/db/adapters/postgres/test_notify.py
     title: PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests
@@ -235,13 +235,13 @@ Vertebra runs verification gates across Rust (`cargo test`), Python (`pytest` + 
 | Target | Command | What It Verifies |
 |---|---|---|
 | `make dev` | `cargo build --workspace` (non-extension crates) + `maturin develop --uv` across all 13 extensions (`_vertebra`, `_bundler`, `_storage`, `_mysql`, `_bigquery`, `_mssql`, `_spanner`, `_duckdb`, `_oracle`, `_postgres`, `_sqlite`, `_redis`, `_valkey`) | Debug native build required after Rust edits before `pytest` (`make build` runs the `--release` counterpart). |
-| `make rs-test` | `rm -rf /dev/shm/test-* /dev/shm/*vertebra*` + `cargo test --workspace --features tls,http3,compression,gcp` + non-`http3` `config::tests` & `server` fail-loud check | Unit and integration tests across all 16 workspace crates plus `--no-default-features` / `--features tls,compression` gate coverage. |
-| `make py-test` | `make dev` + `mypy.stubtest` across all 13 extensions + `uv run pytest src/py/tests -v` | `.pyi` stub parity plus Python suites under [`src/py/tests/`](../../../../src/py/tests/conftest.py)[^src-tests-conftest-py] (zero third-party `duckdb` dependency outside `--group bench`). |
-| `make {sqlite,duckdb,mysql,mssql,oracle,postgres,redis,valkey}-test`, `make db-conformance`, & wheel checks | Per-crate `cargo test`, `mypy.stubtest vertebra._<engine>`, engine unit + live conformance suites (`make db-conformance ENGINE=<duckdb\|mysql\|mariadb\|mssql\|oracle\|redis\|sqlite\|valkey> [VERSION=<v>]` under zero-skip `ConformanceGate`), all 13 `*-wheel-check` targets (`core`, `sqlite`, `duckdb`, `mysql`, `mssql`, `oracle`, `postgres` via [`verify_postgres_wheel.py`](../../../../tools/scripts/verify_postgres_wheel.py)[^src-verify-postgres-wheel], `redis`, `valkey`, `storage`, `bigquery`, `spanner`, `bundler`), and `postgres-bench-check` ([`test_postgres_benchmarks.py`](../../../../src/py/tests/unit/tools/test_postgres_benchmarks.py)[^src-postgres-bench-tests]) | Scoped native database/cache crate, stub, live conformance (`oracle-test` runs `src/py/tests/unit/db/adapters/oracle`; `redis-test`/`valkey-test` run `test_queue_backends_and_channels.py`), benchmark comparator, and PEP 420 wheel isolation gates. |
+| `make rs-test` | `rm -rf /dev/shm/test-* /dev/shm/*vertebra*` + `cargo test --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server` + non-`http3` `config::tests` & `server` fail-loud check | Unit and integration tests across all 17 workspace crates plus `--no-default-features` / `--features tls,compression` gate coverage. |
+| `make py-test` | `uv run --no-sync pytest $(PYTEST_ARGS) src/py/tests -q` | Python suites under [`src/py/tests/`](../../../../src/py/tests/conftest.py)[^src-tests-conftest-py] against already-built native extensions (run `make dev` after Rust changes; zero third-party `duckdb` dependency outside `--group bench`). |
+| `make {sqlite,duckdb,mysql,mssql,oracle,postgres,redis,valkey}-test`, `make db-conformance`, & wheel checks | Per-crate `cargo test`, `mypy.stubtest vertebra._<engine>`, engine unit + live conformance suites (`make db-conformance ENGINE=<duckdb\|mysql\|mariadb\|mssql\|oracle\|redis\|sqlite\|valkey> [VERSION=<v>]` under zero-skip `ConformanceGate`), all 13 `*-wheel-check` targets (`core`, and the 12 companion/standalone crates via [`verify_wheels.py`](../../../../tools/scripts/verify_wheels.py)[^src-verify-wheels]), and `postgres-bench-check` ([`test_postgres_benchmarks.py`](../../../../src/py/tests/unit/tools/test_postgres_benchmarks.py)[^src-postgres-bench-tests]) | Scoped native database/cache crate, stub, live conformance (`oracle-test` runs `src/py/tests/unit/db/adapters/oracle`; `redis-test`/`valkey-test` run `test_queue_backends_and_channels.py`), benchmark comparator, and PEP 420 wheel isolation gates. |
 | `make ts-test` | `cd src/ts/vertebra-client && NODE_OPTIONS="--localstorage-file=..." bun run test` | Vitest suites under [`package.json`](../../../../src/ts/vertebra-client/package.json)[^src-package-json], including behavioral React/Vue/Svelte and Angular/HTMX/Vite adapter suites. |
-| `make lint-all` | `biome check .` + `tsc --noEmit` + `ruff check` & `ruff format --check` + `mypy` (`src/py/vertebra`, `src/py/tests/{unit,integration}`, `tools/{scripts,pgo,benchmarks,docs}`, `docs/examples`) + `pyright src/py/vertebra` + `tools/scripts/check_extras.py` + fail-loud 13-extension `find_spec` & `mypy.stubtest` + `cargo fmt --check` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp -- -D warnings` | Read-only CI lint, strict TS + Python type-check, extras parity, and fail-loud stub gate (`uv run --no-sync` on all `uv` steps; `make lint` applies auto-fixes). |
-| `make docs` | `scan_public_docstrings` + `generate_cli_docs --check` + `zensical build --clean` + `postbuild` + `verify_docs_artifacts` | Docstring/CLI parity, Zensical build, `llms.txt`, and `<= 120 KB` / `<= 14` TOC HTML bounds. |
-| `make check` | `lint` + `test` (`rs-test` + `py-test` + `ts-test`) + `coverage` | Full release verification gate. |
+| `make lint-all` | Composed `lint-ts` (`biome check .` + `tsc --noEmit` + `tsc -p tsconfig.test.json`), `lint-py` (`ruff check`, `ruff format --check`, `mypy`, bare `pyright` over `src/py/vertebra` and `tools`, `check_extras.py`, `check_package_metadata.py`), `stubtest` (fail-loud 13-extension `find_spec` & `mypy.stubtest`), and `lint-rs` (`cargo fmt --check` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings`) | Read-only CI lint, strict TS + Python type-check, extras/metadata parity, and fail-loud stub gate (`uv run --no-sync` on all `uv` steps; `make lint` applies auto-fixes). |
+| `make docs` | `scan_public_docstrings` (`.pyi`-only `--check-overloads`) + `render_diagrams --check` + `generate_cli_docs --check` + `zensical build --clean` + `postbuild` + `verify_docs_artifacts` | Docstring/CLI parity, Zensical build, `llms.txt`, and `<= 120 KB` / `<= 14` TOC HTML bounds. |
+| `make check` | `dev` + `lint` + `rs-test` + `ts-test` + `coverage` | Full release verification gate (single `stubtest` and single `pytest` run). |
 
 ## 3. CI Matrix (`.github/workflows/ci.yml` & `security.yml`)
 
@@ -249,16 +249,16 @@ Vertebra runs verification gates across Rust (`cargo test`), Python (`pytest` + 
 
 | Job | Runs When | Command | Matrix |
 |---|---|---|---|
-| `lint-ts` | `typescript`, `ci`, or `run_full` | `bun install --frozen-lockfile`, `bunx biome check .`, `bunx tsc --noEmit` | `ubuntu-slim` |
-| `build-ts` | `typescript`, `python`, `rust`, `packaging`, `ci`, or `run_full` | `bun run build`, uploaded as the `ts-bundle` artifact | `ubuntu-slim` |
-| `lint-python` | `python`, `rust`, `ci`, or `run_full` | `uv sync --frozen --no-install-local --all-extras --group test --group lint --group build --group polars`, then `ruff check`, `ruff format --check`, `mypy`, `pyright src/py/vertebra`, `check_extras.py`, `check_package_metadata.py` | `ubuntu-slim` |
-| `lint-rust` | `rust`, `ci`, or `run_full` | `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp -- -D warnings` | `ubuntu-latest` |
+| `lint-ts` | `typescript`, `ci`, or `run_full` | `bun install --frozen-lockfile`, `make lint-ts` (`biome check .`, `tsc --noEmit`, `tsc -p tsconfig.test.json`) | `ubuntu-slim` |
+| `build-ts` | `typescript`, `python`, `rust`, `packaging`, `ci`, or `run_full` | `bun run build`, uploaded as the `ts-bundle` artifact | `ubuntu-latest` |
+| `lint-python` | `python`, `rust`, `ci`, or `run_full` | `uv sync --frozen --no-install-local --all-extras --group test --group lint --group build --group polars`, then `make lint-py` (`ruff check`, `ruff format --check`, `mypy`, bare `pyright`, `check_extras.py`, `check_package_metadata.py`) | `ubuntu-slim` |
+| `lint-rust` | `rust`, `ci`, or `run_full` | `make lint-rs` (`cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings`) | `ubuntu-latest` |
 | `test-typescript` | `typescript`, `ci`, or `run_full`, after `build-ts` | `bun run test` against the downloaded `ts-bundle` | `ubuntu-slim` |
-| `build-docs` | `docs`, `ci`, or `run_full` | `uv sync --frozen --no-install-project --only-group doc`, docstring scan, CLI docs check, `zensical build --clean`, `postbuild`, `verify_docs_artifacts` | `ubuntu-slim` |
+| `build-docs` | `docs`, `ci`, or `run_full` | `uv sync --frozen --no-install-project --only-group doc`, `make docs` | `ubuntu-slim` |
 | `build-native` | `python`, `rust`, `packaging`, `ci`, or `run_full`, after `build-ts` and the lint jobs that ran | `build_ci_wheels.py build --profile dev --with-server` (sdists on `3.12`), wheel install, 13-extension `mypy.stubtest`, uploaded as `ci-wheels-<python>` | Python `3.12`, `3.14t`, `3.15t` on pull requests; plus `3.13`, `3.14`, `3.15` on the full matrix |
 | `test-python` | `python`, `rust`, `ci`, or `run_full`, after `build-native` | `uv sync --frozen --no-install-local --group test`, wheel install, `pytest -n auto --dist loadscope src/py/tests/unit`, `pytest src/py/tests/integration`; coverage (`coverage.xml`) on `3.12` | Same Python matrix as `build-native` |
 | `verify-wheels` | `packaging`, `python`, `rust`, `ci`, or `run_full`, after `build-native` | `build_ci_wheels.py verify --wheel-dir dist/wheels --sdist-dir dist/sdist` | `ubuntu-latest` |
-| `test-rust` | `rust`, `ci`, or `run_full`, after `lint-rust` | Windows `cargo check` (`x86_64-pc-windows-msvc`) + `make rs-test` (`tls,http3,compression,gcp`) | `ubuntu-latest` |
+| `test-rust` | `rust`, `ci`, or `run_full`, after `lint-rust` | Windows `cargo check` (`x86_64-pc-windows-msvc`) + `make rs-test` (`tls,http3,compression,gcp,vertebra-mysql/test-server`) | `ubuntu-latest` |
 | `test-rust-macos` | (`rust_macos`, `ci`, or `run_full`) and (full matrix, `full-ci` label, or `macos` label) | `cargo test --workspace --features tls,http3,compression,gcp` | `macos-latest` |
 | `postgres-conformance` | `db_code`, `ci`, or `run_full`, after `build-native` | `test_driver_conformance.py -v` filtered by `VERTEBRA_CONFORMANCE_ENGINES=postgres`, `VERTEBRA_CONFORMANCE_POSTGRES_VERSION=<pg_version>`, and `VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS=1`, plus live replication/feature/deadline suites on PG `18` | PG `14` and `18` on pull requests; `14`–`18` on the full matrix |
 | `test-db-conformance` | `db_code`, `ci`, or `run_full`, after `build-native` | `make db-conformance ENGINE=<engine> VERSION=<version>` (`test_driver_conformance.py` + `test_{duckdb,mysql,mssql}_native.py`) with the zero-skip `ConformanceGate` (`VERTEBRA_CONFORMANCE_ENGINES`) and `ServiceVersionMatrix` | Pull requests: one `3.12` row each for `duckdb`, `sqlite`, `mysql` `8.4`, `mariadb` `11.8`, `mssql` `2025`, `redis`, `valkey`. Full matrix: 16 rows adding `3.14t` rows for `duckdb`, `sqlite`, `redis`, `valkey`, `mysql` `8.4`, plus `mysql` `8.0`/`9.7`, `mariadb` `11.4`, `mssql` `2022` |
@@ -286,7 +286,7 @@ Unit tests under `src/py/tests/unit/` follow a mirrored `tests/unit/<pkg>/test_<
 | `unit/test_import_boundaries.py`, `db/test_import_boundaries.py`, `extensions/test_import_boundaries.py` | Consolidated AST and import-boundary gates across core, database, and extension packages[^src-core-import-boundary-tests][^src-db-import-boundary-tests][^src-ext-import-boundary-tests]. |
 | `unit/test_{typing,freethreaded_gil,conftest_shm_cleanup}.py` | Cross-cutting Python typing contract, free-threaded GIL, and shared-memory cleanup suites. |
 
-`src/py/tests/unit/test_import_boundaries.py` holds permanent import-boundary gates alongside temporary `schema_components`, function-scoped-import, and `eval` source scanners pending Ruff `TID251`, `PLC0415`, and `S307` enforcement[^src-core-import-boundary-tests]. Sync and async twin tests with identical assertions parametrize over `mode` (`"sync"`, `"async"`) and resolve results via `settle(mode, value)` instead of duplicating test bodies. Shared test doubles live in `_<topic>_doubles.py` or `_doubles.py` modules rather than importing another `test_*.py` file.
+`src/py/tests/unit/test_import_boundaries.py` holds the 5 permanent architectural import-boundary gates (framework extension subprocess isolation, cross-extension AST import ban, database adapter upward import ban against `vertebra.agent`, Google embedder boundary against `vertebra.storage`, and Valkey queue backend isolation from `vertebra.framework.queues.redis`)[^src-core-import-boundary-tests]. Sync and async twin tests with identical assertions parametrize over `mode` (`"sync"`, `"async"`) and resolve results via `settle(mode, value)` instead of duplicating test bodies. Shared test doubles live in `_<topic>_doubles.py` or `_doubles.py` modules rather than importing another `test_*.py` file.
 
 ## 5. Suite Inventory, Shared-Memory Hygiene & Boundary Evidence
 
@@ -299,7 +299,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
   - PostgreSQL suites cover transactions, COPY, Arrow streams, listeners, notify sources, RLS/CDC, and benchmarks[^src-postgres-transaction-tests][^src-postgres-copy-tests][^src-postgres-arrow-streams-tests][^src-postgres-notify-tests][^src-pg-dataplane-tests][^src-db-cdc-tests][^src-postgres-bench-tests].
   - Framework and extension suites cover queue workers, backends, SQLAlchemy `+vtb` dialects, SQLSpec stacks, `SyncBrokerPool` proxies, Alchemy cache regions, and BigQuery/Spanner stacks[^src-queue-worker-scheduler-tests][^src-queue-backends-channels-tests][^src-sqlalchemy-dialect-tests][^src-sqlspec-stack-tests][^src-broker-proxy-tests][^src-ext-cache-adk-tests][^src-bigquery-stack-regressions][^src-spanner-stack-regressions].
   - Agent and MCP suites cover core dispatch, protocol sessions, SSE, skills, UI extensions, registry, and provider regressions[^src-tests-unit-agent-mcp-core-py][^src-tests-unit-agent-mcp-sessions-py][^src-tests-unit-agent-mcp-skills-py][^src-agent-mcp-registry-py][^src-provider-regressions][^src-provider-schema-regressions][^src-provider-snapshot-regressions].
-- **Rust & TypeScript**: Integration harnesses in `vertebra-core`, `vertebra-http`, `vertebra-storage`[^src-storage-native-tests], and `vertebra-db`[^src-storage-shm-tests]; Vitest suites in [`tests/agent.test.ts`](../../../../src/ts/vertebra-client/tests/agent.test.ts)[^src-ts-tests-agent-test-ts], [`tests/unit/react_vue_svelte.test.ts`](../../../../src/ts/vertebra-client/tests/unit/react_vue_svelte.test.ts)[^src-ts-tests-react-vue-svelte-ts], [`tests/unit/angular_htmx_vite.test.ts`](../../../../src/ts/vertebra-client/tests/unit/angular_htmx_vite.test.ts)[^src-ts-tests-angular-htmx-vite-ts], and sibling client modules; and zero-skip cross-engine SQL/Arrow conformance in [`test_driver_conformance.py`](../../../../src/py/tests/integration/db/test_driver_conformance.py)[^src-db-conformance].
+- **Rust & TypeScript**: Integration harnesses in `vertebra-core`, `vertebra-http`, `vertebra-storage`[^src-storage-native-tests], and `vertebra-db`[^src-storage-shm-tests]; Vitest suites in [`tests/agent/mcp.test.ts`](../../../../src/ts/vertebra-client/tests/agent/mcp.test.ts)[^src-ts-tests-agent-mcp-ts] (with sibling `a2a.test.ts`, `stream.test.ts`, and `workflow.test.ts`), [`tests/react.test.ts`](../../../../src/ts/vertebra-client/tests/react.test.ts)[^src-ts-tests-react-ts] (with sibling `vue.test.ts` and `svelte.test.ts`), [`tests/angular.test.ts`](../../../../src/ts/vertebra-client/tests/angular.test.ts)[^src-ts-tests-angular-ts] (with sibling `htmx.test.ts` and `vite.test.ts`), and sibling client modules; and zero-skip cross-engine SQL/Arrow conformance in [`test_driver_conformance.py`](../../../../src/py/tests/integration/db/test_driver_conformance.py)[^src-db-conformance].
 - **SHM Hygiene**: [`conftest.py`](../../../../src/py/tests/conftest.py)[^src-tests-conftest-py] pins AnyIO to `asyncio` and generates `test-<uuid8>` SHM names. An xdist worker (`PYTEST_XDIST_WORKER` set) removes only the names `shm_name` handed out in that test. A single-process run sweeps `/dev/shm/{test-*,vtb-*,*vertebra*}` after each test, and the controller sweeps once at session end. Use targeted `cargo test -p <crate>` during parallel runs to avoid `make rs-test` SHM sweeps. Limitation: two separate `pytest` commands running at the same time each act as a controller and can remove each other's segments, so run them one after the other or use one command with `-n`.
 
 ## Protocol and browser verification
@@ -329,9 +329,9 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-duckdb-driver-tests]: `src/py/tests/unit/db/adapters/duckdb/test_driver.py` — DuckDB native driver, bootstrap, and Arrow SHM streaming tests.
 [^src-tests-unit-conftest-py]: `src/py/tests/unit/conftest.py::resp3_server` — Loopback RESP3 server fixture for Redis and Valkey unit tests.
 [^src-tests-unit-server-hotpath-py]: `src/py/tests/unit/server/test_hotpath_dispatch_and_freethreaded.py` — Server hot-path batch dispatch and free-threaded sharding tests.
-[^src-ts-tests-agent-test-ts]: `src/ts/vertebra-client/tests/agent.test.ts` — TypeScript Vitest suite for agent, router, and WebMCP client modules.
-[^src-ts-tests-react-vue-svelte-ts]: `src/ts/vertebra-client/tests/unit/react_vue_svelte.test.ts` — Behavioral Vitest suite for React, Vue, and Svelte adapters.
-[^src-ts-tests-angular-htmx-vite-ts]: `src/ts/vertebra-client/tests/unit/angular_htmx_vite.test.ts` — Behavioral Vitest suite for Angular, HTMX, and Vite adapters.
+[^src-ts-tests-agent-mcp-ts]: `src/ts/vertebra-client/tests/agent/mcp.test.ts` — TypeScript Vitest suites for MCP, A2A, agent stream, and workflow client modules.
+[^src-ts-tests-react-ts]: `src/ts/vertebra-client/tests/react.test.ts` — Behavioral Vitest suites for React, Vue, and Svelte adapters.
+[^src-ts-tests-angular-ts]: `src/ts/vertebra-client/tests/angular.test.ts` — Behavioral Vitest suites for Angular, HTMX, and Vite adapters.
 [^src-tests-unit-agent-mcp-core-py]: `src/py/tests/unit/agent/mcp/core/test_lifecycle.py` — MCPCore lifecycle, HTTP, tools, streams, resources, subscriptions, tasks, and skills unit suites under `src/py/tests/unit/agent/mcp/core/`.
 [^src-tests-unit-agent-mcp-sessions-py]: `src/py/tests/unit/agent/mcp/test_sessions.py` — MCP session stores, protocol negotiation, routes, registry, and stdio unit suites under `src/py/tests/unit/agent/mcp/`.
 [^src-tests-unit-agent-mcp-skills-py]: `src/py/tests/unit/agent/mcp/test_skills.py` — MCP notifications, resource subscriptions, skills, UI extensions, and WebMCP suite.
@@ -342,7 +342,7 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-ext-cache-adk-tests]: `src/py/tests/unit/extensions/alchemy/test_cache.py` — Alchemy cache regions unit tests.
 [^src-bigquery-stack-regressions]: `src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery.py` — Actual BigQuery driver stack execution over loopback REST.
 [^src-spanner-stack-regressions]: `src/py/tests/unit/extensions/sqlspec/adapters/test_spanner.py` — Actual Spanner driver stack execution over external client ports.
-[^src-verify-postgres-wheel]: `tools/scripts/verify_postgres_wheel.py` — Standalone vertebra-postgres wheel, sdist, and 14-class isolation verifier.
+[^src-verify-wheels]: `tools/scripts/verify_wheels.py` — Table-driven companion and standalone wheel isolation verifier.
 [^src-pg-dataplane-tests]: `src/py/tests/unit/db/test_rls.py` — PostgreSQL and Oracle RLS tenant predicate and session GUC unit tests.
 [^src-db-cdc-tests]: `src/py/tests/unit/db/test_cdc.py` — ChangeFeed CDC spill bridge and logical emit unit tests.
 [^src-datafusion-tests]: `src/py/tests/unit/db/adapters/datafusion/test_datafusion.py` — Embedded DataFusion engine, object store parquet, and memfd SHM unit tests.
@@ -368,6 +368,6 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-db-doubles]: `src/py/tests/unit/db/_doubles.py` — Shared database broker, lease, awaitable, reader, and conformer doubles plus settle helper.
 [^src-db-pipeline-contract]: `src/py/tests/unit/db/_pipeline_contract.py` — Shared cross-engine pipeline exit contract scenarios.
 [^src-ext-import-boundary-tests]: `src/py/tests/unit/extensions/test_import_boundaries.py` — Extension AST import-boundary and SQLSpec public-seam gate tests.
-[^src-core-import-boundary-tests]: `src/py/tests/unit/test_import_boundaries.py` — Core import-boundary gates and lint hand-off source scanners.
+[^src-core-import-boundary-tests]: `src/py/tests/unit/test_import_boundaries.py` — Permanent core architectural import-boundary gates.
 [^src-postgres-notify-tests]: `src/py/tests/unit/db/adapters/postgres/test_notify.py` — PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests.
 [^src-docs-example-tests]: `src/py/tests/unit/docs/test_examples.py` exercises documentation examples.

@@ -431,11 +431,14 @@ class MCPStreamableHttpClient:
             allow_requests=self._session_mode,
         )
 
+    def _is_connected(self) -> bool:
+        return self._connected
+
     async def _prepare(self) -> dict[str, Any] | None:
-        if self._connected:
+        if self._is_connected():
             return None
         async with self._start_lock:
-            if self._connected:
+            if self._is_connected():
                 return None
             if not self._session_mode:
                 try:
@@ -647,7 +650,7 @@ class MCPStreamableHttpClient:
             }
         ):
             raise MCPClientError("Invalid MCP task result")
-        return cast(MCPTask, task)
+        return cast("MCPTask", task)
 
 
 _INPUT_METHODS = {"tools/call", "prompts/get", "resources/read"}

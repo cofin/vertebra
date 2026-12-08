@@ -1682,7 +1682,7 @@ mod tests {
             assert!(!bad_pw_err.to_string().contains("wrong-password"));
             assert!(!bad_pw_err.to_string().contains("prod-pw-999"));
 
-            let mut tampered = pfx.clone();
+            let mut tampered = pfx;
             let last = tampered.len() - 1;
             tampered[last] ^= 0xFF;
             let mac_err = SepsCredentialStore::parse(&tampered, Some("wallet-pass-123"))

@@ -32,7 +32,7 @@ FALSE_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "no", "off", "f",
 class SingletonMeta(type):
     """Thread-safe metaclass that caches and returns a single instance per subclass."""
 
-    _instances: ClassVar[dict[type[Any], Any]] = {}
+    _instances: ClassVar[dict[SingletonMeta, Any]] = {}
     _lock: ClassVar[threading.Lock] = threading.Lock()
 
     def __call__(cls, *args: Any, **kwargs: Any) -> Any:
@@ -139,7 +139,7 @@ def read_pyproject_section(
     try:
         with pyproject_path.open("rb") as fh:
             data = tomllib.load(fh)
-    except Exception:
+    except (OSError, tomllib.TOMLDecodeError):
         return {}
 
     tool_section = data.get("tool")

@@ -7,6 +7,7 @@ import importlib
 import sys
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -141,24 +142,20 @@ def test_telemetry_recorders_conserve_items_under_concurrent_record_and_drain(re
     total_expected = writer_count * items_per_writer
     barrier = threading.Barrier(writer_count + 1)
     drained_ids: list[str] = []
-    errors: list[BaseException] = []
 
     if recorder_kind == "span":
         exporter = SpanExporter(capacity=2048)
 
         def _write_span(worker_id: int) -> None:
-            try:
-                barrier.wait(timeout=5.0)
-                for idx in range(items_per_writer):
-                    exporter.record_span(
-                        SpanData(
-                            name=f"w{worker_id}:{idx}",
-                            trace_id="4bf92f3577b34da6a3ce929d0e0e4736",
-                            span_id="00f067aa0ba902b7",
-                        )
+            barrier.wait(timeout=5.0)
+            for idx in range(items_per_writer):
+                exporter.record_span(
+                    SpanData(
+                        name=f"w{worker_id}:{idx}",
+                        trace_id="4bf92f3577b34da6a3ce929d0e0e4736",
+                        span_id="00f067aa0ba902b7",
                     )
-            except BaseException as exc:
-                errors.append(exc)
+                )
 
         def _drain_span() -> list[str]:
             return [item.name for item in exporter.drain_spans()]
@@ -169,18 +166,15 @@ def test_telemetry_recorders_conserve_items_under_concurrent_record_and_drain(re
         genai_rec = GenAiRecorder(max_samples=2048)
 
         def _write_genai(worker_id: int) -> None:
-            try:
-                barrier.wait(timeout=5.0)
-                for idx in range(items_per_writer):
-                    genai_rec.record_generation(
-                        model=f"w{worker_id}:{idx}",
-                        input_tokens=1,
-                        output_tokens=1,
-                        duration_seconds=0.01,
-                        usd_cost=0.0,
-                    )
-            except BaseException as exc:
-                errors.append(exc)
+            barrier.wait(timeout=5.0)
+            for idx in range(items_per_writer):
+                genai_rec.record_generation(
+                    model=f"w{worker_id}:{idx}",
+                    input_tokens=1,
+                    output_tokens=1,
+                    duration_seconds=0.01,
+                    usd_cost=0.0,
+                )
 
         def _drain_genai() -> list[str]:
             return [item.model for item in genai_rec.drain()]
@@ -191,25 +185,22 @@ def test_telemetry_recorders_conserve_items_under_concurrent_record_and_drain(re
         pool_rec = DbPoolRecorder()
 
         def _write_pool(worker_id: int) -> None:
-            try:
-                barrier.wait(timeout=5.0)
-                for idx in range(items_per_writer):
-                    pool_rec.record_sample(
-                        DbPoolMetricSample(
-                            pool_name=f"w{worker_id}:{idx}",
-                            active_leases=1,
-                            primary_in_use=1,
-                            overflow_in_use=0,
-                            max_capacity=4,
-                            waiting_threads=0,
-                            total_timeouts=0,
-                            total_reclaimed=0,
-                            statement_cache_hits=0,
-                            statement_cache_misses=0,
-                        )
+            barrier.wait(timeout=5.0)
+            for idx in range(items_per_writer):
+                pool_rec.record_sample(
+                    DbPoolMetricSample(
+                        pool_name=f"w{worker_id}:{idx}",
+                        active_leases=1,
+                        primary_in_use=1,
+                        overflow_in_use=0,
+                        max_capacity=4,
+                        waiting_threads=0,
+                        total_timeouts=0,
+                        total_reclaimed=0,
+                        statement_cache_hits=0,
+                        statement_cache_misses=0,
                     )
-            except BaseException as exc:
-                errors.append(exc)
+                )
 
         def _drain_pool() -> list[str]:
             return [item.pool_name for item in pool_rec.drain_samples()]
@@ -220,25 +211,19 @@ def test_telemetry_recorders_conserve_items_under_concurrent_record_and_drain(re
     done_writing = threading.Event()
 
     def _drainer() -> None:
-        try:
-            barrier.wait(timeout=5.0)
-            while not done_writing.is_set():
-                drained_ids.extend(drain_fn())
+        barrier.wait(timeout=5.0)
+        while not done_writing.is_set():
             drained_ids.extend(drain_fn())
-        except BaseException as exc:
-            errors.append(exc)
+        drained_ids.extend(drain_fn())
 
-    writers = [threading.Thread(target=writer_fn, args=(wid,)) for wid in range(writer_count)]
-    drainer = threading.Thread(target=_drainer)
-    drainer.start()
-    for t in writers:
-        t.start()
-    for t in writers:
-        t.join(timeout=10.0)
-    done_writing.set()
-    drainer.join(timeout=10.0)
+    with ThreadPoolExecutor(max_workers=writer_count + 1) as executor:
+        drainer_fut = executor.submit(_drainer)
+        writer_futs = [executor.submit(writer_fn, wid) for wid in range(writer_count)]
+        for fut in writer_futs:
+            fut.result(timeout=10.0)
+        done_writing.set()
+        drainer_fut.result(timeout=10.0)
 
-    assert not errors
     assert len(drained_ids) == total_expected
     assert len(set(drained_ids)) == total_expected
 
@@ -299,30 +284,24 @@ def test_event_loop_recorder_ring_bounding_percentiles_and_latest_by_shard(max_s
 
     concurrent_recorder = EventLoopRecorder(max_samples=512)
     barrier = threading.Barrier(4)
-    errors: list[BaseException] = []
 
     def _writer(shard_id: int) -> None:
-        try:
-            barrier.wait(timeout=5.0)
-            for step in range(50):
-                concurrent_recorder.record(
-                    EventLoopMetricSample(
-                        shard_id=shard_id,
-                        backend="asyncio",
-                        lag_ms=0.5 + step * 0.1,
-                        active_tasks=step,
-                        recorded_at_ns=step + 1,
-                    )
+        barrier.wait(timeout=5.0)
+        for step in range(50):
+            concurrent_recorder.record(
+                EventLoopMetricSample(
+                    shard_id=shard_id,
+                    backend="asyncio",
+                    lag_ms=0.5 + step * 0.1,
+                    active_tasks=step,
+                    recorded_at_ns=step + 1,
                 )
-        except BaseException as exc:
-            errors.append(exc)
+            )
 
-    threads = [threading.Thread(target=_writer, args=(sid,)) for sid in range(4)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=10.0)
-    assert not errors
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(_writer, sid) for sid in range(4)]
+        for fut in futures:
+            fut.result(timeout=10.0)
     assert concurrent_recorder.lag_histogram().count == 200
     assert set(concurrent_recorder.latest_by_shard()) == {0, 1, 2, 3}
 
@@ -574,7 +553,9 @@ def test_telemetry_package_lazy_exports_resolve_without_eager_optional_imports(
     try:
         fresh_pkg = importlib.import_module("vertebra.telemetry")
         assert expected_submodule not in sys.modules
-        assert sys.modules["opentelemetry"] is None
+        assert "opentelemetry" in sys.modules
+        otel_entry: object = sys.modules["opentelemetry"]
+        assert otel_entry is None
         assert export_name in fresh_pkg.__all__
         assert export_name in dir(fresh_pkg)
 

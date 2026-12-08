@@ -302,10 +302,14 @@ class SqlPostgresCheckpointStore:
         if self._initialized:
             return
         async with self._lock:
-            if self._initialized:
-                return
-            await self._driver.execute(self.ddl())
-            self._initialized = True
+            await self._create_table_locked()
+
+    async def _create_table_locked(self) -> None:
+        """Create the checkpoint table when still uninitialized under ``_lock``."""
+        if self._initialized:
+            return
+        await self._driver.execute(self.ddl())
+        self._initialized = True
 
     async def load(self, identity_key: IdentityKey) -> PostgresCheckpoint | None:
         """Load the persisted checkpoint for ``identity_key`` or return ``None``."""
@@ -618,6 +622,32 @@ class PostgresChangeSource(AsyncChangeSource):
             if task.done() and self._ack_task is task:
                 self._ack_task = None
 
+    async def _wait_for_pending_ack(self, pending_task: asyncio.Task[PostgresCheckpoint], deadline: float) -> None:
+        """Await an in-flight checkpoint acknowledgement task within the close deadline."""
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0.0:
+            raise PostgresReplicationGapError(
+                "Timed out waiting for in-flight checkpoint acknowledgement during aclose",
+                reason="checkpoint_uncertain",
+                identity_key=self._identity.identity_key if self._identity else None,
+            )
+        try:
+            await asyncio.wait_for(asyncio.shield(pending_task), timeout=remaining)
+        except TimeoutError as exc:
+            raise PostgresReplicationGapError(
+                "Timed out waiting for in-flight checkpoint acknowledgement during aclose",
+                reason="checkpoint_uncertain",
+                identity_key=self._identity.identity_key if self._identity else None,
+            ) from exc
+        except asyncio.CancelledError:
+            current_task = asyncio.current_task()
+            if not pending_task.cancelled() or (current_task is not None and current_task.cancelling() > 0):
+                raise
+        except PostgresCheckpointConflictError:
+            pass
+        except PostgresReplicationGapError:
+            pass
+
     async def aclose(self) -> None:
         """Close the change source within bounded timeout, reconciling uncertain state."""
         self._closed = True
@@ -627,29 +657,7 @@ class PostgresChangeSource(AsyncChangeSource):
         primary_error: BaseException | None = None
         try:
             if pending_task is not None and not pending_task.done():
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0.0:
-                    raise PostgresReplicationGapError(
-                        "Timed out waiting for in-flight checkpoint acknowledgement during aclose",
-                        reason="checkpoint_uncertain",
-                        identity_key=self._identity.identity_key if self._identity else None,
-                    )
-                try:
-                    await asyncio.wait_for(asyncio.shield(pending_task), timeout=remaining)
-                except TimeoutError as exc:
-                    raise PostgresReplicationGapError(
-                        "Timed out waiting for in-flight checkpoint acknowledgement during aclose",
-                        reason="checkpoint_uncertain",
-                        identity_key=self._identity.identity_key if self._identity else None,
-                    ) from exc
-                except asyncio.CancelledError:
-                    current_task = asyncio.current_task()
-                    if not pending_task.cancelled() or (current_task is not None and current_task.cancelling() > 0):
-                        raise
-                except PostgresCheckpointConflictError:
-                    pass
-                except PostgresReplicationGapError:
-                    pass
+                await self._wait_for_pending_ack(pending_task, deadline)
             if self._needs_reconcile:
                 await self._reconcile_under_lock(
                     deadline=deadline,
@@ -722,33 +730,37 @@ class PostgresChangeSource(AsyncChangeSource):
         if self._initialized:
             return
         async with self._init_lock:
-            if self._initialized:
-                return
-            try:
-                identity = await self._driver._replication_identity(
-                    self._config.slot,
-                    self._config.publication,
-                )
-            except PostgresReplicationGapError:
-                raise
-            except Exception as exc:
-                gap_reason = self._classify_gap_reason(exc)
-                if gap_reason is not None:
-                    raise PostgresReplicationGapError(
-                        str(exc),
-                        reason=gap_reason,
-                    ) from exc
-                raise
-            loaded = await asyncio.wait_for(
-                self._store.load(identity.identity_key),
-                timeout=self._config.checkpoint_timeout_seconds,
+            await self._initialize_locked()
+
+    async def _initialize_locked(self) -> None:
+        """Resolve replication identity and load initial checkpoint when uninitialized under ``_init_lock``."""
+        if self._initialized:
+            return
+        try:
+            identity = await self._driver._replication_identity(
+                self._config.slot,
+                self._config.publication,
             )
-            if loaded is not None:
-                self._validate_identity_match(identity, loaded)
-                self._checkpoint = loaded
-                self._sync_feed_cursor(loaded.next_event_id)
-            self._identity = identity
-            self._initialized = True
+        except PostgresReplicationGapError:
+            raise
+        except Exception as exc:
+            gap_reason = self._classify_gap_reason(exc)
+            if gap_reason is not None:
+                raise PostgresReplicationGapError(
+                    str(exc),
+                    reason=gap_reason,
+                ) from exc
+            raise
+        loaded = await asyncio.wait_for(
+            self._store.load(identity.identity_key),
+            timeout=self._config.checkpoint_timeout_seconds,
+        )
+        if loaded is not None:
+            self._validate_identity_match(identity, loaded)
+            self._checkpoint = loaded
+            self._sync_feed_cursor(loaded.next_event_id)
+        self._identity = identity
+        self._initialized = True
 
     def _sync_feed_cursor(self, next_event_id: int) -> None:
         """Monotonically advance the backing ChangeFeed event sequence counter."""
@@ -801,8 +813,7 @@ class PostgresChangeSource(AsyncChangeSource):
         backoff = self._config.initial_backoff_seconds
         while True:
             self._check_lifecycle()
-            if self._needs_reconcile:
-                await self._reconcile_uncertainty()
+            if await self._reconcile_if_needed():
                 continue
             try:
                 stream = await self._driver._open_replication_stream(
@@ -815,8 +826,7 @@ class PostgresChangeSource(AsyncChangeSource):
                 raise
             except Exception as exc:
                 self._check_lifecycle()
-                if self._needs_reconcile:
-                    await self._reconcile_uncertainty()
+                if await self._reconcile_if_needed():
                     continue
                 gap_reason = self._classify_gap_reason(exc)
                 if gap_reason is not None:
@@ -904,6 +914,13 @@ class PostgresChangeSource(AsyncChangeSource):
             clear_pending_and_stream=True,
             timeout_message=None,
         )
+
+    async def _reconcile_if_needed(self) -> bool:
+        """Reload durable checkpoint when concurrent state marked commit uncertainty."""
+        if not self._needs_reconcile:
+            return False
+        await self._reconcile_uncertainty()
+        return True
 
     def _prune_acked_lsns(self, commit_end_lsn: int) -> None:
         """Drop LSN-to-event mappings at or below a durably acknowledged commit_end_lsn."""
@@ -1004,7 +1021,6 @@ class PostgresChangeSource(AsyncChangeSource):
             if stream is not None:
                 stream.acknowledge(commit_end_lsn)
             self._needs_reconcile = False
-            return saved
         except PostgresCheckpointConflictError:
             self._terminated = True
             self._stop_event.set()
@@ -1018,7 +1034,7 @@ class PostgresChangeSource(AsyncChangeSource):
             await self._close_active_stream(suppress_error=True)
             raise PostgresCheckpointConflictError(
                 str(exc),
-                identity_key=self._identity.identity_key if self._identity else None,
+                identity_key=self._identity.identity_key,
             ) from exc
         except Exception as exc:
             self._needs_reconcile = True
@@ -1027,12 +1043,14 @@ class PostgresChangeSource(AsyncChangeSource):
             raise PostgresReplicationGapError(
                 f"Checkpoint acknowledgement failed for lsn {commit_end_lsn}: {exc}",
                 reason="checkpoint_uncertain",
-                identity_key=self._identity.identity_key if self._identity else None,
+                identity_key=self._identity.identity_key,
             ) from exc
         except BaseException:
             self._needs_reconcile = True
             self._pending_record = None
             raise
+        else:
+            return saved
         finally:
             self._yield_gate.set()
 
@@ -1110,16 +1128,27 @@ class _AsyncSqlCheckpointDriver(Protocol):
         ...
 
 
-def _validate_identity_key(identity_key: IdentityKey) -> IdentityKey:
+def _validate_identity_key(identity_key: object) -> IdentityKey:
     """Validate a 4-tuple replication identity key and its slot identifier."""
+    if not isinstance(identity_key, tuple) or len(identity_key) != 4:
+        raise ValueError(
+            "identity_key must be a 4-tuple of non-empty strings "
+            "(system_identifier, database, slot, publication_fingerprint)"
+        )
+    system_id, database, slot, pub_fingerprint = identity_key
     if (
-        not isinstance(identity_key, tuple)
-        or len(identity_key) != 4
-        or any(not isinstance(part, str) or not part for part in identity_key)
+        not isinstance(system_id, str)
+        or not system_id
+        or not isinstance(database, str)
+        or not database
+        or not isinstance(slot, str)
+        or not slot
+        or not isinstance(pub_fingerprint, str)
+        or not pub_fingerprint
     ):
         raise ValueError(
             "identity_key must be a 4-tuple of non-empty strings "
             "(system_identifier, database, slot, publication_fingerprint)"
         )
-    validate_identifier(identity_key[2], "slot", allow_dots=False)
-    return identity_key
+    validate_identifier(slot, "slot", allow_dots=False)
+    return (system_id, database, slot, pub_fingerprint)

@@ -344,7 +344,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
             )
         return await original_handle(req)
 
-    cast(Any, core).handle = _asgi_handle
+    cast("Any", core).handle = _asgi_handle
     disconnect_gate = anyio.Event()
     sent_events: list[dict[str, Any]] = []
     first_chunk_received = anyio.Event()
@@ -393,7 +393,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
             )
         return await original_handle(req)
 
-    cast(Any, core).handle = _starlette_handle
+    cast("Any", core).handle = _starlette_handle
     star_req = StarletteRequest(
         {
             "type": "http",
@@ -410,7 +410,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
     await star_iter.aclose()
     assert starlette_closed[0] is True
 
-    cast(Any, core).handle = original_handle
+    cast("Any", core).handle = original_handle
 
     wsgi_stream, wsgi_closed = _open_session_stream()
 
@@ -424,7 +424,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
             )
         return await original_handle(req)
 
-    cast(Any, core).handle = _wsgi_handle
+    cast("Any", core).handle = _wsgi_handle
     wsgi_app = WsgiMCPApp(core)
     wsgi_meta: dict[str, Any] = {}
 
@@ -446,7 +446,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
     chunk = await anyio.to_thread.run_sync(next, iter(wsgi_iter))
     assert b"wsgi-chunk" in chunk
     assert wsgi_meta["status"].startswith("200")
-    await anyio.to_thread.run_sync(cast(Any, wsgi_iter).close)
+    await anyio.to_thread.run_sync(cast("Any", wsgi_iter).close)
     assert wsgi_closed[0] is True
 
     flask_stream, flask_closed = _open_session_stream()
@@ -461,7 +461,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
             )
         return await original_handle(req)
 
-    cast(Any, core).handle = _flask_handle
+    cast("Any", core).handle = _flask_handle
     flask_res = wsgi_app.handle_flask_view(
         SimpleNamespace(
             method="GET",
@@ -476,13 +476,13 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
     core.stream_broker.publish(sid, SseFrame(id="fl-1", event="message", data="flask-chunk"))
     flask_chunk = await anyio.to_thread.run_sync(next, iter(flask_iter))
     assert isinstance(flask_chunk, bytes) and b"flask-chunk" in flask_chunk
-    await anyio.to_thread.run_sync(cast(Any, flask_iter).close)
+    await anyio.to_thread.run_sync(cast("Any", flask_iter).close)
     assert flask_closed[0] is True
 
     django_reg = ToolRegistry()
     django_core = MCPCore(config=MCPConfig(server_name="dj-sse"), registry=django_reg)
     dj_sid = await _init_session(django_core)
-    cast(Any, django_reg)._mcp_app = WsgiMCPApp(django_core)
+    cast("Any", django_reg)._mcp_app = WsgiMCPApp(django_core)
     dj_inner = django_core.stream_broker.open_stream(dj_sid, owner_id=None, heartbeat_seconds=5.0)
     dj_tracking, django_stream_closed = _wrap_tracking_stream(dj_inner)
 
@@ -498,7 +498,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
             )
         return await orig_dj_handle(req)
 
-    cast(Any, django_core).handle = _dj_handle
+    cast("Any", django_core).handle = _dj_handle
     dj_resp = dispatch_django_mcp(
         django_reg,
         SimpleNamespace(
@@ -564,7 +564,7 @@ async def test_mcp_adapters_stream_incrementally_and_close_on_disconnect() -> No
             )
         return MCPHttpResponse(status=204, headers={"Allow": "GET, POST, DELETE, OPTIONS"}, body=b"")
 
-    cast(Any, ls_service).handle = _ls_stream_handle
+    cast("Any", ls_service).handle = _ls_stream_handle
     mcp_route = next(h for h in litestar_app.routes if h.path == "/mcp")
     assert isinstance(mcp_route, HTTPRoute)
     assert set(mcp_route.methods) >= {"POST", "GET", "DELETE", "OPTIONS"}

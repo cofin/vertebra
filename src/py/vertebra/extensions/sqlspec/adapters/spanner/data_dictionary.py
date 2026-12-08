@@ -367,7 +367,7 @@ def _table_metadata_from_rows(
         schema_val = str(row.get("schema_name") or row.get("table_schema") or default_schema)
         result.append(
             cast(
-                TableMetadata,
+                "TableMetadata",
                 {
                     "schema_name": schema_val,
                     "table_schema": schema_val,
@@ -405,7 +405,7 @@ def _column_metadata_from_rows(
         data_type = str(row.get("data_type") or row.get("spanner_type") or "STRING")
         result.append(
             cast(
-                ColumnMetadata,
+                "ColumnMetadata",
                 {
                     "schema_name": str(row.get("schema_name") or row.get("table_schema") or default_schema),
                     "table_name": row_table,
@@ -452,7 +452,7 @@ def _index_metadata_from_rows(
             continue
         result.append(
             cast(
-                IndexMetadata,
+                "IndexMetadata",
                 {
                     "schema_name": str(row.get("schema_name") or row.get("table_schema") or default_schema),
                     "table_name": str(row.get("table_name") or ""),
@@ -472,23 +472,21 @@ def _foreign_key_metadata_from_rows(
     rows: list[dict[str, Any]],
     default_schema: str,
 ) -> list[ForeignKeyMetadata]:
-    result: list[ForeignKeyMetadata] = []
-    for row in rows:
-        result.append(
-            cast(
-                ForeignKeyMetadata,
-                {
-                    "table_name": str(row.get("table_name") or ""),
-                    "column_name": str(row.get("column_name") or ""),
-                    "referenced_table_name": str(row.get("referenced_table_name") or ""),
-                    "referenced_column_name": str(row.get("referenced_column_name") or ""),
-                    "constraint_name": str(row.get("constraint_name") or ""),
-                    "table_schema": str(row.get("table_schema") or row.get("schema_name") or default_schema),
-                    "referenced_table_schema": str(row.get("referenced_table_schema") or default_schema),
-                },
-            )
+    return [
+        cast(
+            "ForeignKeyMetadata",
+            {
+                "table_name": str(row.get("table_name") or ""),
+                "column_name": str(row.get("column_name") or ""),
+                "referenced_table_name": str(row.get("referenced_table_name") or ""),
+                "referenced_column_name": str(row.get("referenced_column_name") or ""),
+                "constraint_name": str(row.get("constraint_name") or ""),
+                "table_schema": str(row.get("table_schema") or row.get("schema_name") or default_schema),
+                "referenced_table_schema": str(row.get("referenced_table_schema") or default_schema),
+            },
         )
-    return result
+        for row in rows
+    ]
 
 
 def _spanner_capabilities(

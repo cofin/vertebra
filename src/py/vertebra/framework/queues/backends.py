@@ -318,7 +318,7 @@ class SHMQueueBackend:
         err_msg = str(error)
 
         if send_to_dlq or envelope.attempt >= envelope.max_retries:
-            if raw is not None and not ring.cas_record(rec_key, raw, None):
+            if not ring.cas_record(rec_key, raw, None):
                 return None
             dlq_id = uuid.uuid4().hex
             entry = DeadLetterEntry(
@@ -359,11 +359,8 @@ class SHMQueueBackend:
         new_status = "scheduled" if has_delay else "ready"
         new_payload = self._envelope_to_dict(rescheduled_env, status=new_status, seq=time.time_ns())
         new_bytes = encode_json_bytes(new_payload)
-        if raw is not None:
-            if not ring.cas_record(rec_key, raw, new_bytes):
-                return None
-        else:
-            ring.put_record(rec_key, new_bytes)
+        if not ring.cas_record(rec_key, raw, new_bytes):
+            return None
         if not has_delay:
             self._emit_wakeup()
         return None

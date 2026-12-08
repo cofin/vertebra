@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -15,6 +16,8 @@ __all__ = (
     "ArrowQuerySet",
     "ArrowQuerySetMixin",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class ArrowQuerySetMixin:
@@ -125,6 +128,7 @@ class ArrowQuerySetMixin:
         try:
             conn = connections[db_alias]
         except Exception:
+            _logger.debug("Django database connection %r unavailable for Arrow fast path", db_alias, exc_info=True)
             return None
         select_to_arrow = getattr(conn, "select_to_arrow", None)
         if not callable(select_to_arrow):

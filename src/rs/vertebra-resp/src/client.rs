@@ -1217,7 +1217,6 @@ impl RespEngine {
             .ok_or_else(|| RespError::data("Expected integer from XACK"))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn xautoclaim(
         &self,
         key: Vec<u8>,
@@ -1253,7 +1252,6 @@ impl RespEngine {
             .ok_or_else(|| RespError::data("Expected integer from XDEL"))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn zadd(
         &self,
         key: Vec<u8>,
@@ -2107,7 +2105,6 @@ pub mod py_helpers {
         queue: SyncMutex<Vec<QueuedCommand>>,
     }
 
-    #[allow(clippy::too_many_arguments)]
     impl PipelineBuilder {
         #[must_use]
         pub fn new(engine: Arc<RespEngine>, transaction: bool) -> Self {

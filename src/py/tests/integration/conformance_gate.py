@@ -138,9 +138,11 @@ class ConformanceGate:
         if self._xfailed:
             sample = ", ".join(f"{nodeid} ({when}: {reason})" for nodeid, when, reason in self._xfailed[:5])
             errors.append(f"{self.ENGINES_ENV} rejected {len(self._xfailed)} xfail/xpass test(s): {sample}")
-        for eng in sorted(self._engines):
-            if not self._executed_by_engine.get(eng):
-                errors.append(f"{self.ENGINES_ENV} engine {eng!r} executed 0 conformance tests")
+        errors.extend(
+            f"{self.ENGINES_ENV} engine {eng!r} executed 0 conformance tests"
+            for eng in sorted(self._engines)
+            if not self._executed_by_engine.get(eng)
+        )
         return errors
 
 
@@ -196,7 +198,7 @@ class ServiceVersionMatrix:
         resolved_env = os.environ if environ is None else environ
         env_var = cls.version_env_var(key)
         raw_version = resolved_env.get(env_var, "").strip()
-        version = raw_version if raw_version else cls.DEFAULTS[key]
+        version = raw_version or cls.DEFAULTS[key]
         family_map = cls.FIXTURES[key]
         if version not in family_map:
             allowed_versions = ", ".join(sorted(family_map))

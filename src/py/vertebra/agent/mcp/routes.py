@@ -8,6 +8,7 @@ dispatch to MCPCore.
 from __future__ import annotations
 
 import contextlib
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
@@ -57,6 +58,8 @@ __all__ = [
     "decode_mcp_header_value",
     "render_well_known_mcp_json",
 ]
+
+_logger = logging.getLogger(__name__)
 
 
 class MCPBindingsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -518,6 +521,7 @@ class AsgiMCPApp:
                         try:
                             event = await receive()
                         except BaseException:
+                            _logger.debug("MCP disconnect watcher exiting after receive exception", exc_info=True)
                             return
                         if isinstance(event, Mapping) and event.get("type") == "http.disconnect":
                             tg.cancel_scope.cancel()
@@ -528,8 +532,7 @@ class AsgiMCPApp:
                 async def _pump_stream() -> None:
                     try:
                         async for chunk in stream:
-                            data = chunk if isinstance(chunk, bytes) else bytes(chunk)
-                            await send({"type": "http.response.body", "body": data, "more_body": True})
+                            await send({"type": "http.response.body", "body": chunk, "more_body": True})
                         await send({"type": "http.response.body", "body": b"", "more_body": False})
                     finally:
                         tg.cancel_scope.cancel()
@@ -817,4 +820,4 @@ class _WsgiStreamIterator:
             chunk = await self._stream.__anext__()
         except StopAsyncIteration:
             return None
-        return chunk if isinstance(chunk, bytes) else bytes(chunk)
+        return chunk

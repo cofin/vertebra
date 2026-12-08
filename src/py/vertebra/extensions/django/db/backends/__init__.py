@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import types
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Self
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 
 from vertebra._vertebra import AlloyDBDialer, CloudSQLDialer, LeaseBroker, LeaseGrant
 from vertebra.db.driver._common import BaseDatabaseConfig
 from vertebra.db.registry import DatabaseRegistry
+from vertebra.extensions.django.db.backends._cursor import (
+    _FormatCursorWrapper as _FormatCursorWrapper,
+)
+from vertebra.extensions.django.db.backends._cursor import (
+    _NamedFormatCursorWrapper as _NamedFormatCursorWrapper,
+)
+from vertebra.extensions.django.db.backends._cursor import (
+    bind_named_args as bind_named_args,
+)
 from vertebra.extensions.django.orm import rows_to_structs
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
@@ -29,6 +39,8 @@ __all__ = (
     "bind_named_args",
     "translate_format_placeholders",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class BackendPoolerConfig(msgspec.Struct, frozen=True, gc=False):
@@ -309,9 +321,11 @@ class DatabaseWrapperMixin:
         try:
             with self.connection.cursor() as cur:
                 cur.execute(self.ping_sql)
-            return True
         except Exception:
+            _logger.debug("Django database usability ping failed", exc_info=True)
             return False
+        else:
+            return True
 
     def _build_native_config(self) -> BaseDatabaseConfig:
         """Build native configuration from connection parameters."""
@@ -450,17 +464,6 @@ def translate_format_placeholders(
     return "".join(out), arg_index
 
 
-def bind_named_args(args: Any, count: int, prefix: str) -> Any:
-    """Convert positional sequence arguments into ``{<prefix>0: ..., <prefix>1: ...}`` bindings."""
-    if args is None:
-        return ()
-    if isinstance(args, Mapping) or count == 0:
-        return args
-    if isinstance(args, Sequence) and not isinstance(args, (str, bytes, bytearray)):
-        return {f"{prefix}{i}": val for i, val in enumerate(args)}
-    return args
-
-
 _DIRECT_SCHEMA_EDITOR_CLASSES: dict[type[Any], type[Any]] = {}
 
 
@@ -514,49 +517,3 @@ def _direct_schema_editor_class(base_cls: type[Any]) -> type[Any]:
     direct_cls.__qualname__ = f"Direct{base_cls.__qualname__}"
     _DIRECT_SCHEMA_EDITOR_CLASSES[base_cls] = direct_cls
     return direct_cls
-
-
-class _FormatCursorWrapper:
-    """Base cursor wrapper delegating DBAPI protocol methods to an underlying cursor."""
-
-    def __init__(self, cursor: Any) -> None:
-        """Initialize cursor wrapper with underlying DBAPI cursor."""
-        self.cursor = cursor
-
-    def __getattr__(self, name: str) -> Any:
-        """Delegate attribute lookup to underlying cursor."""
-        return getattr(self.cursor, name)
-
-    def __iter__(self) -> Any:
-        """Iterate over result rows."""
-        return iter(self.cursor)
-
-    def __enter__(self) -> Self:
-        """Enter cursor context."""
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Exit cursor context and close cursor."""
-        self.cursor.close()
-
-
-class _NamedFormatCursorWrapper(_FormatCursorWrapper):
-    """Base cursor wrapper translating ``%s`` placeholders to indexed named parameter bindings."""
-
-    _param_prefix: str
-
-    def execute(self, query: str, args: Any = None) -> Any:
-        """Execute query with translated named placeholders."""
-        if args is None:
-            return self.cursor.execute(query)
-        translated, count = self._translate_sql(query)
-        return self.cursor.execute(translated, bind_named_args(args, count, self._param_prefix))
-
-    def executemany(self, query: str, args: Any) -> Any:
-        """Execute multiple parameter sets with translated named placeholders."""
-        translated, count = self._translate_sql(query)
-        bound = [bind_named_args(row, count, self._param_prefix) for row in args] if count > 0 else args
-        return self.cursor.executemany(translated, bound)
-
-    def _translate_sql(self, query: str) -> tuple[str, int]:
-        raise NotImplementedError

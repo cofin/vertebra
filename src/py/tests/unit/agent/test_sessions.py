@@ -68,7 +68,7 @@ async def test_all_five_session_stores() -> None:
             columns = [col[0] for col in cur.description]
             return dict(zip(columns, row, strict=True))
 
-    sql_store = SQLSpecSessionStore(cast(Any, AsyncSQLiteDriver(conn)))
+    sql_store = SQLSpecSessionStore(cast("Any", AsyncSQLiteDriver(conn)))
     await sql_store.save("elena", "s3", msgs)
     loaded_sql = await sql_store.load("elena", "s3")
     assert loaded_sql is not None
@@ -137,7 +137,7 @@ async def test_all_five_session_stores() -> None:
         async def delete(self, path: str) -> None:
             self.objects.pop(path, None)
 
-    object_store = ObjectStoreSessionStore(cast(Any, MockObjectStore()), prefix="sessions/")
+    object_store = ObjectStoreSessionStore(cast("Any", MockObjectStore()), prefix="sessions/")
     await object_store.save("ivan", "s5", msgs)
     loaded_obj = await object_store.load("ivan", "s5")
     assert loaded_obj is not None
@@ -165,13 +165,13 @@ class _DummyAsyncDriver:
 def test_sqlspec_session_store_rejects_invalid_table_name(bad_table: str) -> None:
     """Verify SQLSpecSessionStore validates table_name at initialization."""
     with pytest.raises(ValueError):
-        SQLSpecSessionStore(cast(Any, _DummyAsyncDriver()), table_name=bad_table)
+        SQLSpecSessionStore(cast("Any", _DummyAsyncDriver()), table_name=bad_table)
 
 
 @pytest.mark.anyio
 async def test_sqlspec_session_store_lock_manager_serializes_and_evicts() -> None:
     """Verify _LockManager serializes concurrent tasks on the same session and evicts idle locks."""
-    store = SQLSpecSessionStore(cast(Any, _DummyAsyncDriver()), table_name="valid_sessions")
+    store = SQLSpecSessionStore(cast("Any", _DummyAsyncDriver()), table_name="valid_sessions")
     active = 0
     max_active = 0
     completed = 0
@@ -200,16 +200,16 @@ def test_session_store_keys_percent_encode_owner_and_session() -> None:
     """CacheSessionStore and ObjectStoreSessionStore percent-encode delimiters in keys and paths."""
     cache_store = CacheSessionStore(object())
     assert cache_store._format_key("a:b", "c:d") == "vertebra:agent:session:a%3Ab:c%3Ad"
-    obj_store = ObjectStoreSessionStore(cast(Any, object()))
+    obj_store = ObjectStoreSessionStore(cast("Any", object()))
     assert obj_store._format_path("a/b", "../escape") == "agent-sessions/a%2Fb/..%2Fescape.json"
 
 
 def test_sqlspec_session_store_requires_driver_and_rejects_adk_store() -> None:
     """SQLSpecSessionStore requires a driver argument and rejects the removed adk_store keyword."""
     with pytest.raises(TypeError):
-        cast(Any, SQLSpecSessionStore)()
+        cast("Any", SQLSpecSessionStore)()
     with pytest.raises(TypeError):
-        cast(Any, SQLSpecSessionStore)(_DummyAsyncDriver(), adk_store=object())
+        cast("Any", SQLSpecSessionStore)(_DummyAsyncDriver(), adk_store=object())
 
 
 @pytest.mark.anyio
@@ -229,9 +229,9 @@ async def test_object_store_session_store_missing_returns_none_and_errors_propag
         async def delete(self, path: str) -> None:
             return None
 
-    missing_store = ObjectStoreSessionStore(cast(Any, _ErroringObjectStore(FileNotFoundError("missing"))))
+    missing_store = ObjectStoreSessionStore(cast("Any", _ErroringObjectStore(FileNotFoundError("missing"))))
     assert await missing_store.load("alice", "s1") is None
 
-    denied_store = ObjectStoreSessionStore(cast(Any, _ErroringObjectStore(PermissionError("access denied"))))
+    denied_store = ObjectStoreSessionStore(cast("Any", _ErroringObjectStore(PermissionError("access denied"))))
     with pytest.raises(PermissionError, match="access denied"):
         await denied_store.load("alice", "s1")

@@ -1,4 +1,4 @@
-"""AST scanner for public docstring compiler leaks, @overload docstrings, and TypedDict/Struct field hygiene."""
+"""AST scanner for public docstring compiler leaks, .pyi @overload docstrings, and TypedDict/Struct field hygiene."""
 
 import argparse
 import ast
@@ -100,9 +100,17 @@ def scan_public_docstring_leaks(paths: Sequence[Path]) -> list[DocstringLeakViol
 
 
 def scan_overload_docstrings(paths: Sequence[Path]) -> list[OverloadDocstringViolation]:
-    """Scan Python and stub files for @overload-decorated functions or methods that carry docstrings."""
+    """Scan `.pyi` stub files for `@overload`-decorated functions or methods that carry docstrings.
+
+    Ruff `D418` enforces `@overload` docstring prohibition across `.py` modules,
+    but explicitly skips `.pyi` stub files because stubs omit implementations.
+    `PYI021` cannot substitute because Vertebra `.pyi` stubs intentionally carry
+    extension API docstrings for Griffe/Zensical rendering.
+    """
     violations: list[OverloadDocstringViolation] = []
     for file_path in _iter_python_files(paths):
+        if file_path.suffix != ".pyi":
+            continue
         violations.extend(_scan_module_overloads(file_path))
     return violations
 
@@ -160,7 +168,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Fail when public classes, functions, or methods leak compiler/ABI/layout notes.",
     )
-    parser.add_argument("--check-overloads", action="store_true", help="Fail when @overload stubs define docstrings.")
+    parser.add_argument(
+        "--check-overloads",
+        action="store_true",
+        help="Fail when .pyi @overload stubs define docstrings.",
+    )
     parser.add_argument(
         "--check-typeddicts",
         action="store_true",
@@ -295,7 +307,7 @@ def _is_overload_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool
 
 
 def _scan_module_overloads(file_path: Path) -> list[OverloadDocstringViolation]:
-    """Inspect top-level functions and class methods in file_path for documented @overload stubs."""
+    """Inspect top-level functions and class methods in a `.pyi` stub for documented `@overload` entries."""
     tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
     violations: list[OverloadDocstringViolation] = []
 

@@ -84,10 +84,7 @@ def test_capability_exports_on_driver_and_lazy_db_root_with_zero_upward_imports(
     saved = {
         name: sys.modules.pop(name)
         for name in list(sys.modules)
-        if name == "vertebra.db"
-        or name.startswith("vertebra.db.")
-        or name == "vertebra.embeddings"
-        or name.startswith("vertebra.embeddings.")
+        if name in {"vertebra.db", "vertebra.embeddings"} or name.startswith(("vertebra.db.", "vertebra.embeddings."))
     }
     try:
         fresh_db = importlib.import_module("vertebra.db")
@@ -98,11 +95,8 @@ def test_capability_exports_on_driver_and_lazy_db_root_with_zero_upward_imports(
         assert not any(name == "vertebra.embeddings" or name.startswith("vertebra.embeddings.") for name in sys.modules)
     finally:
         for name in list(sys.modules):
-            if (
-                name == "vertebra.db"
-                or name.startswith("vertebra.db.")
-                or name == "vertebra.embeddings"
-                or name.startswith("vertebra.embeddings.")
+            if name in {"vertebra.db", "vertebra.embeddings"} or name.startswith(
+                ("vertebra.db.", "vertebra.embeddings.")
             ):
                 sys.modules.pop(name, None)
         sys.modules.update(saved)
@@ -129,9 +123,9 @@ def _collect_ast_upward_import_violations(
                 anchor = pkg_parts[: len(pkg_parts) - (node.level - 1)]
                 base_mod = ".".join([*anchor, node.module] if node.module else anchor)
                 targets.append(base_mod)
-                for alias in node.names:
-                    if alias.name != "*":
-                        targets.append(f"{base_mod}.{alias.name}" if base_mod else alias.name)
+                targets.extend(
+                    f"{base_mod}.{alias.name}" if base_mod else alias.name for alias in node.names if alias.name != "*"
+                )
         elif isinstance(node, ast.Call):
             callee = (
                 node.func.id
@@ -155,9 +149,11 @@ def _collect_ast_upward_import_violations(
                         anchor = pkg_parts[: max(0, len(pkg_parts) - (dots - 1))]
                         resolved = ".".join([*anchor, rest] if rest else anchor)
                         targets.append(resolved)
-        for target in targets:
-            if any(target == prefix or target.startswith(f"{prefix}.") for prefix in forbidden_prefixes):
-                violations.append(target)
+        violations.extend(
+            target
+            for target in targets
+            if any(target == prefix or target.startswith(f"{prefix}.") for prefix in forbidden_prefixes)
+        )
     return sorted(set(violations))
 
 
@@ -276,9 +272,11 @@ def _engine_purity_violations(source: str, *, registry: bool = False) -> list[st
                 if not (config_registration or driver_annotation):
                     violations.append(f"line {node.lineno}: forbidden adapter import {node.module}.{imported.name}")
         elif isinstance(node, ast.Import):
-            for imported in node.names:
-                if imported.name.startswith("vertebra.db.adapters"):
-                    violations.append(f"line {node.lineno}: forbidden adapter import {imported.name}")
+            violations.extend(
+                f"line {node.lineno}: forbidden adapter import {imported.name}"
+                for imported in node.names
+                if imported.name.startswith("vertebra.db.adapters")
+            )
         elif (
             isinstance(node, ast.Constant)
             and isinstance(node.value, str)

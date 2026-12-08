@@ -108,11 +108,13 @@ async def test_cursor_closed_bind_validation_and_session_flag(mode: Literal["syn
         assert await settle(mode, cur.executemany("BEGIN DBMS_SESSION.SET_IDENTIFIER(:1); END;", [])) is cur
         assert cur.rowcount == 0
         assert cur.description is None
-        assert cur.touches_session_context is True
+        touches_ctx = cur.touches_session_context
+        assert touches_ctx is True
 
         assert await settle(mode, cur.executemany("INSERT INTO t (id) VALUES (:1)", [])) is cur
         assert cur.rowcount == 0
-        assert cur.touches_session_context is False
+        touches_ctx = cur.touches_session_context
+        assert touches_ctx is False
 
         invalid_params: list[Any] = ["not-a-seq", b"bytes", 42, {123: "v"}]
         for bad_params in invalid_params:
@@ -163,21 +165,26 @@ async def test_cursor_lazy_begin_and_lease_lifecycle(mode: Literal["sync", "asyn
         default_cur = client.cursor()
         with pytest.raises((ConnectionFailure, OperationalError)):
             await settle(mode, default_cur.execute("INSERT INTO t VALUES (1)"))
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
 
         tx_cur = client.cursor(lazy_begin=True)
         with pytest.raises((ConnectionFailure, OperationalError)):
             await settle(mode, tx_cur.execute("INSERT INTO t VALUES (1)"))
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
 
         await settle(mode, client.commit())
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
 
         with pytest.raises((ConnectionFailure, OperationalError)):
             await settle(mode, tx_cur.execute("INSERT INTO t VALUES (2)"))
-        assert client.in_transaction is True
+        in_tx = client.in_transaction
+        assert in_tx is True
         await settle(mode, client.rollback())
-        assert client.in_transaction is False
+        in_tx = client.in_transaction
+        assert in_tx is False
 
         calls: list[str] = []
         client.attach_lease(lambda: calls.append("first"))

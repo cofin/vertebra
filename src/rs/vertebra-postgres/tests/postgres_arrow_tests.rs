@@ -3477,7 +3477,7 @@ fn ipc_transfers_shm_capsule_into_frozen_py_result_and_keeps_views_alive_past_re
 
     let mut stream_writer = PostgresArrowIpcWriter::try_new(
         Arc::clone(&schema),
-        col_names.clone(),
+        col_names,
         ArrowStorageMode::AlwaysShm,
         DEFAULT_MAX_ARROW_RESULT_BYTES,
     )

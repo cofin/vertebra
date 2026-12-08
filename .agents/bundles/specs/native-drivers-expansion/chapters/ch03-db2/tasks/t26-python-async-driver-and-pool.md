@@ -46,7 +46,7 @@ sources:
     resource: .agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md
     title: "Native cursor, single runner, and connection-scoped lease rules"
   - id: cleanup-base
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t05-mssql-driver-base-and-typed-client.md
+    resource: src/py/vertebra/db/adapters/mssql/_base.py
     title: "Shared _<Engine>DriverBase inheritance and typed native client rules"
 tags:
   - db2
@@ -117,4 +117,4 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/db2/test_driver.py -q --tb
 
 [^drivers-chapter]: `.agents/bundles/knowledge/domains/data/database-drivers-and-dialers.md` — Shielded rollback on BaseException and single-call async rules.
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Native cursor, single runner, and connection-scoped lease rules.
-[^cleanup-base]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t05-mssql-driver-base-and-typed-client.md` — Shared `_<Engine>DriverBase` inheritance and typed native client rules.
+[^cleanup-base]: `src/py/vertebra/db/adapters/mssql/_base.py` — Shared `_<Engine>DriverBase` inheritance and typed native client rules.

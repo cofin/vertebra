@@ -139,9 +139,12 @@ class ChannelsBackend:
         if self._sync_notification_source is not None:
             self._sync_notification_source.unsubscribe(topics)
 
+    def _is_closed(self) -> bool:
+        return self._closed
+
     def listen(self, channels: Iterable[str] | None = None) -> Iterator[ChannelMessage]:
         """Create an eagerly registered blocking fan-out iterator over ``ChannelMessage`` items."""
-        if self._closed:
+        if self._is_closed():
             return iter(())
         topic_filter: frozenset[str] | None = None
         if channels is not None:
@@ -151,7 +154,7 @@ class ChannelsBackend:
 
         sub_queue: queue.Queue[ChannelMessage | None] = queue.Queue(maxsize=self._maxsize)
         with self._sub_lock:
-            if self._closed:
+            if self._is_closed():
                 return iter(())
             if self._pending:
                 remaining: collections.deque[ChannelMessage] = collections.deque(maxlen=self._maxsize)

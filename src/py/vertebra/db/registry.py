@@ -295,6 +295,7 @@ class DatabaseRegistry:
                     if inspect.isawaitable(result):
                         await result
                 except Exception as exc:
+                    _logger.debug("Registry driver close raised exception", exc_info=True)
                     if first_error is None:
                         first_error = exc
         if first_error is not None:
@@ -411,7 +412,7 @@ class DatabaseRegistry:
                 cache[key] = created
             return created
 
-    def _build_async_driver(self, config: AnyDatabaseConfig | BaseDatabaseConfig) -> AnyDatabaseDriver:
+    def _build_async_driver(self, config: object) -> AnyDatabaseDriver:
         if isinstance(config, (CloudSQLConfig, AlloyDBConfig)):
             return self.get_dialer(config, sync=False)
         if isinstance(config, BaseDatabaseConfig):
@@ -419,7 +420,7 @@ class DatabaseRegistry:
         msg = f"Unsupported config type: {type(config)!r}"
         raise TypeError(msg)
 
-    def _build_sync_driver(self, config: AnyDatabaseConfig | BaseDatabaseConfig) -> AnySyncDatabaseDriver:
+    def _build_sync_driver(self, config: object) -> AnySyncDatabaseDriver:
         if isinstance(config, (CloudSQLConfig, AlloyDBConfig)):
             return self.get_dialer(config, sync=True)
         if isinstance(config, BaseDatabaseConfig):
@@ -498,7 +499,7 @@ def provide_driver(
 
 
 def provide_driver(
-    name_or_config: str | BaseDatabaseConfig = "default",
+    name_or_config: object = "default",
     *,
     sync: bool = False,
     registry: DatabaseRegistry | None = None,

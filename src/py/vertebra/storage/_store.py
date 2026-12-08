@@ -66,12 +66,12 @@ if TYPE_CHECKING:
     from vertebra.storage._signing import SigningConfig
 
 __all__ = (
+    "ArtifactReference",
     "AsyncGcpIdTokenCache",
     "AsyncGcpTokenCache",
     "AsyncObjectStore",
     "AsyncReadableFile",
     "AsyncWritableFile",
-    "ArtifactReference",
     "AzureConfig",
     "GCSConfig",
     "GcpIdTokenSnapshot",
@@ -147,28 +147,29 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         signing: SigningConfig | None = None,
         token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
     ) -> None:
-        if target is None:
+        raw_target: Any = target
+        if raw_target is None:
             msg = "Storage target configuration or URI is required"
             raise ImproperConfigurationError(msg)
         self._source_config_or_uri = target
         self._source_options = dict(options) if options is not None else None
         create_local_dirs = True
-        if isinstance(target, str):
-            resolved_url = target
+        if isinstance(raw_target, str):
+            resolved_url = raw_target
             merged_opts = dict(options or {})
         elif isinstance(
-            target,
+            raw_target,
             (LocalConfig, S3Config, GCSConfig, AzureConfig, OCIConfig, R2Config, HTTPConfig, MemoryConfig),
         ):
-            if isinstance(target, LocalConfig):
-                create_local_dirs = target.create_dirs
-            resolved_url, cfg_opts = target.to_url_and_options()
+            if isinstance(raw_target, LocalConfig):
+                create_local_dirs = raw_target.create_dirs
+            resolved_url, cfg_opts = raw_target.to_url_and_options()
             merged_opts = dict(cfg_opts)
             if options:
                 merged_opts.update(options)
-            signing = signing if signing is not None else _derive_signing_from_config(target)
+            signing = signing if signing is not None else _derive_signing_from_config(raw_target)
         else:
-            msg = f"Unsupported storage target configuration: {type(target).__name__}"
+            msg = f"Unsupported storage target configuration: {type(raw_target).__name__}"
             raise ImproperConfigurationError(msg)
 
         cleaned_url, scheme, parsed = self._validate_url(resolved_url)
@@ -178,7 +179,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         self._scheme = scheme
         self._options = merged_opts
         self._signer: _ObjectStoreSigner | None = _ObjectStoreSigner(self, signing) if signing is not None else None
-        self._gcp_token_cache = token_cache
+        self._gcp_token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = token_cache
         self._backfill_options_from_signing()
         self._local_root: Path | None = None
         if self._scheme in {"file", "local"}:
@@ -844,13 +845,14 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
         _native_instance: Any = None,
     ) -> None:
-        if token_cache is not None and not isinstance(token_cache, (SyncGcpTokenCache, AsyncGcpTokenCache)):
-            msg = f"token_cache must be a SyncGcpTokenCache or AsyncGcpTokenCache, got {type(token_cache).__name__}"
+        raw_cache: Any = token_cache
+        if raw_cache is not None and not isinstance(raw_cache, (SyncGcpTokenCache, AsyncGcpTokenCache)):
+            msg = f"token_cache must be a SyncGcpTokenCache or AsyncGcpTokenCache, got {type(raw_cache).__name__}"
             raise ImproperConfigurationError(msg)
         resolved_cache = (
-            token_cache
-            if isinstance(token_cache, SyncGcpTokenCache)
-            else (token_cache.to_sync() if isinstance(token_cache, AsyncGcpTokenCache) else None)
+            raw_cache
+            if isinstance(raw_cache, SyncGcpTokenCache)
+            else (raw_cache.to_sync() if isinstance(raw_cache, AsyncGcpTokenCache) else None)
         )
         super().__init__(target, options=options, signing=signing, token_cache=resolved_cache)
         native_mod = self._ensure_native_module()
@@ -1455,13 +1457,14 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
         _native_instance: Any = None,
     ) -> None:
-        if token_cache is not None and not isinstance(token_cache, (SyncGcpTokenCache, AsyncGcpTokenCache)):
-            msg = f"token_cache must be a SyncGcpTokenCache or AsyncGcpTokenCache, got {type(token_cache).__name__}"
+        raw_cache: Any = token_cache
+        if raw_cache is not None and not isinstance(raw_cache, (SyncGcpTokenCache, AsyncGcpTokenCache)):
+            msg = f"token_cache must be a SyncGcpTokenCache or AsyncGcpTokenCache, got {type(raw_cache).__name__}"
             raise ImproperConfigurationError(msg)
         resolved_cache = (
-            token_cache
-            if isinstance(token_cache, AsyncGcpTokenCache)
-            else (token_cache.to_async() if isinstance(token_cache, SyncGcpTokenCache) else None)
+            raw_cache
+            if isinstance(raw_cache, AsyncGcpTokenCache)
+            else (raw_cache.to_async() if isinstance(raw_cache, SyncGcpTokenCache) else None)
         )
         super().__init__(target, options=options, signing=signing, token_cache=resolved_cache)
         native_mod = self._ensure_native_module()

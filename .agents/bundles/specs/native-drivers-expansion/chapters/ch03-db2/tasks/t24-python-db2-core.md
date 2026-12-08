@@ -45,10 +45,10 @@ sources:
     resource: src/py/vertebra/utils/module_loader.py::ensure_module
     title: "Optional extension loader raising MissingDependencyError"
   - id: cleanup-config
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t01-shared-tls-and-dialer-builder.md
+    resource: src/py/vertebra/db/driver/_common.py
     title: "Shared normalize_tls_profile helper contract"
   - id: cleanup-base
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t05-mssql-driver-base-and-typed-client.md
+    resource: src/py/vertebra/db/adapters/mssql/_base.py
     title: "Shared _<Engine>DriverBase(CommonDriverMixin) pattern for sync/async twins"
 tags:
   - db2
@@ -108,5 +108,5 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/db2/test_core.py -q --tb=s
 
 [^mssql-core]: `src/py/vertebra/db/adapters/mssql/core.py` — Reference core helper and ensure_module extra wiring.
 [^module-loader]: `src/py/vertebra/utils/module_loader.py::ensure_module` — Optional extension loader raising MissingDependencyError.
-[^cleanup-config]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t01-shared-tls-and-dialer-builder.md` — Shared `normalize_tls_profile` helper contract.
-[^cleanup-base]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t05-mssql-driver-base-and-typed-client.md` — Shared `_<Engine>DriverBase(CommonDriverMixin)` pattern for sync/async twins.
+[^cleanup-config]: `src/py/vertebra/db/driver/_common.py` — Shared `normalize_tls_profile` helper contract.
+[^cleanup-base]: `src/py/vertebra/db/adapters/mssql/_base.py` — Shared `_<Engine>DriverBase(CommonDriverMixin)` pattern for sync/async twins.

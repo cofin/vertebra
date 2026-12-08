@@ -104,7 +104,7 @@ def _sql_placeholders_to_sqlite(sql: str) -> tuple[str, list[int] | None]:
                 continue
         out.append(ch)
         i += 1
-    return "".join(out), positions if positions else None
+    return "".join(out), positions or None
 
 
 def _strip_leading_sql_comments(sql: str) -> str:
@@ -789,7 +789,7 @@ class FakeSyncPostgresCursor(_BaseFakePostgresCursor):
     ) -> FakeSyncPostgresCursor:
         self._ensure_open()
         compiled = compile_postgres_binds(sql, params)
-        compiled_params = compiled.params if compiled.params else None
+        compiled_params = compiled.params or None
         if self._client is not None:
             if self._lazy_begin and not self._client.in_transaction:
                 self._client.begin()
@@ -1384,12 +1384,10 @@ class FakeAsyncPostgresReplication:
     async def next(self) -> PostgresReplicationRecord | None:
         if self.closed:
             return None
-        while not self.closed:
-            with self._cluster._lock:
-                if self._cluster.replication_records:
-                    return self._cluster.replication_records.popleft()
-            await asyncio.sleep(0)
-            return None
+        with self._cluster._lock:
+            if self._cluster.replication_records:
+                return self._cluster.replication_records.popleft()
+        await asyncio.sleep(0)
         return None
 
     def __aiter__(self) -> FakeAsyncPostgresReplication:
@@ -1430,7 +1428,7 @@ class FakeAsyncPostgresCursor(_BaseFakePostgresCursor):
     ) -> FakeAsyncPostgresCursor:
         self._ensure_open()
         compiled = compile_postgres_binds(sql, params)
-        compiled_params = compiled.params if compiled.params else None
+        compiled_params = compiled.params or None
         if self._client is not None:
             if self._lazy_begin and not self._client.in_transaction:
                 await self._client.begin()

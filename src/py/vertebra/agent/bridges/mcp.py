@@ -213,7 +213,7 @@ def _official_result(response: dict[str, Any], request_id: str, sdk: Any, json_f
     if (variant := parsed.WhichOneof("payload")) is None:
         raise ValueError("Invalid A2A SendMessage result")
     sdk.validate_proto_required_fields(parsed)
-    return cast(dict[str, Any], json_format.MessageToDict(getattr(parsed, variant)))
+    return cast("dict[str, Any]", json_format.MessageToDict(getattr(parsed, variant)))
 
 
 def _tool_for_skill(skill: AgentSkill, send: _SendSkill, prefix: str | None) -> Tool:
@@ -280,7 +280,7 @@ def _remote_tools(
         return (
             {"error": response["error"]}
             if "error" in response
-            else cast(dict[str, Any], response.get("result", response))
+            else cast("dict[str, Any]", response.get("result", response))
         )
 
     async def send_official(message: Message, context: AgentContext | None) -> dict[str, Any]:

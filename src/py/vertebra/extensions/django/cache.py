@@ -43,7 +43,7 @@ class CacheBackend(_BaseCache):
         cfg = dict(params or {})
         super().__init__(cfg)
         raw_timeout = cfg.get("timeout", cfg.get("TIMEOUT", 300))
-        if isinstance(raw_timeout, float) and not isinstance(raw_timeout, bool):
+        if isinstance(raw_timeout, float):
             self.default_timeout = raw_timeout
         elif isinstance(raw_timeout, timedelta):
             self.default_timeout = raw_timeout.total_seconds()
@@ -353,7 +353,7 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(msg)
 
 
-def _normalize_location(server: str | Sequence[str]) -> str:
+def _normalize_location(server: object) -> str:
     """Normalize a string or sequence ``CACHES[alias]['LOCATION']`` into a primary URL string."""
     if isinstance(server, str):
         return server.strip()

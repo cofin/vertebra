@@ -379,7 +379,10 @@ fn arrow_type_to_duckdb_ddl(dt: &DataType) -> String {
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(
+    clippy::type_complexity,
+    reason = "internal helper returns decomposed catalog, schema, table, and quoted table parts"
+)]
 fn quote_qualified_table(
     table: &str,
 ) -> Result<(Option<String>, Option<String>, String, String), DuckDBClientError> {
@@ -475,7 +478,6 @@ pub(crate) fn parse_arrow_ipc_batches(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn load_arrow_stream_on_conn(
     conn: &mut Connection,
     catalog_opt: Option<&str>,

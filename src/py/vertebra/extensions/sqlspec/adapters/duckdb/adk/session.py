@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
@@ -51,6 +52,8 @@ __all__ = (
     "DuckDBAsyncADKStore",
     "DuckDBSyncADKStore",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class _DuckDBADKSessionSQLMixin:
@@ -645,6 +648,7 @@ class DuckDBSyncADKStore(_DuckDBADKSessionSQLMixin, AdapterSyncADKStore):
                 try:
                     driver.rollback()
                 except Exception as rb_exc:
+                    _logger.debug("Sync DuckDB ADK session rollback failed", exc_info=True)
                     exc.add_note(f"rollback failed: {rb_exc!r}")
                 raise
         return len(rows)
@@ -728,6 +732,7 @@ class DuckDBAsyncADKStore(_DuckDBADKSessionSQLMixin, AdapterAsyncADKStore):
                 try:
                     await driver.rollback()
                 except Exception as rb_exc:
+                    _logger.debug("Async DuckDB ADK session rollback failed", exc_info=True)
                     exc.add_note(f"rollback failed: {rb_exc!r}")
                 raise
         return len(rows)

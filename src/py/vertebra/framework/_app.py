@@ -185,7 +185,7 @@ class Vertebra:
                 app_config.plugins.append(openapi_plugin_cls(app_config.openapi_config))
 
         for hook in list(app_config.on_app_init):
-            updated = hook(app_config)
+            updated: Any = hook(app_config)
             if isinstance(updated, AppConfig):
                 app_config = updated
 
@@ -1356,7 +1356,7 @@ class Vertebra:
                     continue
                 seen.add(plugin_id)
                 if isinstance(plugin, InitPluginProtocol):
-                    updated = plugin.on_app_init(app_config)
+                    updated: Any = plugin.on_app_init(app_config)
                     if isinstance(updated, AppConfig):
                         app_config = updated
                     initialized_any = True

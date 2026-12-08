@@ -76,7 +76,7 @@ def mcp_tool(
             raise ValueError("ui_visibility must be a sequence of 'model' and/or 'app'")
         seen_vis: list[str] = []
         for token in ui_visibility:
-            if not isinstance(token, str) or token not in UI_VISIBILITY_VALUES:
+            if token not in UI_VISIBILITY_VALUES:
                 raise ValueError(
                     f"Invalid ui_visibility value {token!r}; expected entries from {sorted(UI_VISIBILITY_VALUES)}"
                 )
@@ -94,7 +94,7 @@ def mcp_tool(
             ui_block["visibility"] = validated_visibility
         if ui_block:
             merged_meta["ui"] = ui_block
-    final_meta = merged_meta if merged_meta else None
+    final_meta = merged_meta or None
 
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
         target_fn: Any = fn

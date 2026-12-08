@@ -37,12 +37,14 @@ __all__ = (
     "REDIS_QUEUE_DIALECT",
     "VALKEY_QUEUE_DIALECT",
     "AsyncRESPQueueStore",
+    "AsyncRESPStreamClient",
     "RESPQueueDialect",
     "RESPQueueStoreBase",
-    "AsyncRESPStreamClient",
     "RESPStreamQueueBackend",
     "SyncRESPQueueStore",
     "SyncRESPStreamClient",
+    "_BaseRESPStreamAdapter",
+    "_BaseSyncRESPStreamAdapter",
 )
 
 logger = logging.getLogger(__name__)
@@ -177,8 +179,8 @@ class AsyncRESPStreamClient(Protocol):
         """Set key with optional NX and PX options."""
         ...
 
-    async def get(self, key: str) -> str | None:
-        """Get string value by key."""
+    async def get(self, key: str) -> str | bytes | None:
+        """Get string or byte value by key."""
         ...
 
     async def aclose(self) -> None:
@@ -215,8 +217,8 @@ class SyncRESPStreamClient(Protocol):
         """Set key with optional NX and PX options."""
         ...
 
-    def get(self, key: str) -> str | None:
-        """Get string value by key."""
+    def get(self, key: str) -> str | bytes | None:
+        """Get string or byte value by key."""
         ...
 
     def publish(self, channel: str, message: Any) -> int:
@@ -633,7 +635,7 @@ class RESPStreamQueueBackend:
 
     async def on_drain(self) -> None:
         """Optional drain lifecycle hook invoked when a worker enters lame-duck shutdown."""
-        return None
+        return
 
     async def close(self) -> None:
         """Close client connections."""
@@ -647,8 +649,6 @@ class RESPStreamQueueBackend:
         sync_cli = getattr(self._client, "sync_client", None)
         if sync_cli is not None:
             return cast("SyncRESPStreamClient", sync_cli)
-        if isinstance(self._client, SyncRESPStreamClient):
-            return self._client
         self._sync_client = self._build_sync_client(self._config)
         return self._sync_client
 
@@ -799,13 +799,13 @@ def _decode_str(val: Any) -> str:
 
 
 def _decode_stream_entries(raw: Any) -> list[tuple[str, dict[str, Any]]]:
-    entries: list[tuple[str, dict[str, Any]]] = []
     if not raw:
-        return entries
-    for item in raw:
-        if isinstance(item, (list, tuple)) and len(item) >= 2:
-            entries.append((_decode_str(item[0]), _normalize_stream_fields(item[1])))
-    return entries
+        return []
+    return [
+        (_decode_str(item[0]), _normalize_stream_fields(item[1]))
+        for item in raw
+        if isinstance(item, (list, tuple)) and len(item) >= 2
+    ]
 
 
 class _BaseRESPStreamAdapter:

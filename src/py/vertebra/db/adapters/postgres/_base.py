@@ -187,7 +187,6 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
                 client = pg_mod.AsyncPostgresClient(**client_kwargs)
             try:
                 await client.connect()
-                return client
             except Exception as exc:
                 with CancelScope(shield=True), contextlib.suppress(Exception):
                     await _maybe_await(client.close())
@@ -197,6 +196,8 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
                         invalidate_fn()
                     continue
                 raise
+            else:
+                return client
         msg = "Failed to open direct asynchronous PostgreSQL client"
         raise InterfaceError(msg)
 

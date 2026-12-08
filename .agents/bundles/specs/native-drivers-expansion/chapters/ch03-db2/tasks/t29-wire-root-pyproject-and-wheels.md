@@ -51,7 +51,7 @@ sources:
     resource: pyproject.toml
     title: "Root extras, uv sources, maturin excludes, and bumpversion"
   - id: cleanup-wheels
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md
+    resource: tools/scripts/verify_wheels.py
     title: "Table-driven verify_wheels.py CompanionWheelSpec and forbidden_native_libs contract"
   - id: optional-wheels-test
     resource: src/py/tests/unit/db/test_optional_driver_wheels.py
@@ -115,5 +115,5 @@ uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py -k d
 
 [^wheel-builder]: `tools/scripts/build_ci_wheels.py` — CI wheel build and sdist verifier matrix.
 [^root-pyproject]: `pyproject.toml` — Root extras, uv sources, maturin excludes, and bumpversion.
-[^cleanup-wheels]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md` — Table-driven `verify_wheels.py` `CompanionWheelSpec` and `forbidden_native_libs` contract.
+[^cleanup-wheels]: `tools/scripts/verify_wheels.py` — Table-driven `verify_wheels.py` `CompanionWheelSpec` and `forbidden_native_libs` contract.
 [^optional-wheels-test]: `src/py/tests/unit/db/test_optional_driver_wheels.py` — Wheel verifier and companion isolation unit tests.

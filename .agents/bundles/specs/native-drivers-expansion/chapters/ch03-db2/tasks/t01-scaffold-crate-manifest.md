@@ -52,7 +52,7 @@ sources:
     resource: src/rs/vertebra-db/Cargo.toml
     title: "vertebra-db feature list including rustls-provider"
   - id: cleanup-lints
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t27-clippy-workspace-lints.md
+    resource: src/rs/Cargo.toml
     title: "Workspace Clippy lint inheritance requirement"
   - id: crate-justybase-db2
     resource: https://crates.io/crates/justybase-db2/0.1.0-alpha.3
@@ -115,5 +115,5 @@ uv run --no-sync python -c "import tomllib, pathlib; v = tomllib.loads(pathlib.P
 [^oracle-crate]: `src/rs/vertebra-oracle/Cargo.toml` — Exact prerelease pin precedent.
 [^mssql-build]: `src/rs/vertebra-mssql/build.rs` — PyO3 rpath build script.
 [^db-features]: `src/rs/vertebra-db/Cargo.toml` — vertebra-db feature list including rustls-provider.
-[^cleanup-lints]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t27-clippy-workspace-lints.md` — Workspace Clippy lint inheritance requirement.
+[^cleanup-lints]: `src/rs/Cargo.toml` — Workspace Clippy lint inheritance requirement.
 [^crate-justybase-db2]: https://crates.io/crates/justybase-db2/0.1.0-alpha.3 — Pure-Rust DRDA client crate for IBM Db2 LUW.

@@ -84,11 +84,11 @@ def _isolate_third_party_duckdb_alembic_impl(monkeypatch: pytest.MonkeyPatch) ->
 
 def test_sqlalchemy_dialects_dbapi_and_alembic_integration() -> None:
     """Verify +vtb dialect registration, DBAPI cursor, and Alembic 1.18+ DefaultImpl integrations."""
-    assert DefaultImpl.get_by_dialect(cast(Any, SyncPostgreSQLDialect)()).__name__ == "PostgresqlImpl"
+    assert DefaultImpl.get_by_dialect(cast("Any", SyncPostgreSQLDialect)()).__name__ == "PostgresqlImpl"
     assert DefaultImpl.get_by_dialect(SyncSQLiteDialect()).__name__ == "SQLiteImpl"
     assert DefaultImpl.get_by_dialect(SyncOracleDialect()).__name__ == "OracleImpl"
     assert DefaultImpl.get_by_dialect(SyncMySQLDialect()).__name__ == "MySQLImpl"
-    assert DefaultImpl.get_by_dialect(cast(Any, SyncMSSQLDialect)()).__name__ == "MSSQLImpl"
+    assert DefaultImpl.get_by_dialect(cast("Any", SyncMSSQLDialect)()).__name__ == "MSSQLImpl"
 
     dbapi = SyncDBAPIModule()
     conn = dbapi.connect("sqlite+vtb:///:memory:")
@@ -236,4 +236,4 @@ def test_alembic_impl_dialect_resolution_gcp() -> None:
     """Verify DefaultImpl.get_by_dialect resolves custom BigQuery, Spanner, and Spangres Alembic impls."""
     assert DefaultImpl.get_by_dialect(SyncBigQueryDialect()) is BigQueryAlembicImpl
     assert DefaultImpl.get_by_dialect(SyncSpannerDialect()) is SpannerAlembicImpl
-    assert DefaultImpl.get_by_dialect(cast(Any, SyncSpangresDialect)()) is SpangresAlembicImpl
+    assert DefaultImpl.get_by_dialect(cast("Any", SyncSpangresDialect)()) is SpangresAlembicImpl

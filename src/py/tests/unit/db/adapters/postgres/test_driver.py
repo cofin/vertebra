@@ -65,11 +65,11 @@ from vertebra.db.adapters.postgres import (
     SyncPostgreSQLDriver,
 )
 from vertebra.db.adapters.postgres.options import build_native_client_options
+from vertebra.db.adapters.postgres.pipeline import _project_public_row
 from vertebra.db.adapters.postgres.types import (
     PgTemporal,
     PostgresPipelineOperation,
     PostgresQueryResult,
-    _project_public_row,
 )
 from vertebra.db.adapters.redis import RedisConfig, SyncRedisDriver
 from vertebra.db.adapters.valkey import SyncValkeyDriver, ValkeyConfig
@@ -397,14 +397,16 @@ def test_native_sync_lifecycle_and_parameter_copy_isolation() -> None:
             port=port,
             sslmode="disable",
         )
-        assert client.closed is True
+        initial_closed = client.closed
+        assert initial_closed is True
         assert client.parameters == {}
         assert accept_count == 0
         assert not hasattr(client, "backend_key")
         assert not hasattr(client, "secret_key")
 
         client.connect()
-        assert client.closed is False
+        connected_closed = client.closed
+        assert connected_closed is False
         assert accept_count == 1
         assert startup_seen["user"] == "alice"
         assert startup_seen["database"] == "appdb"
@@ -631,7 +633,8 @@ async def test_native_async_ready_noop_cancel_and_callback_setup_failure() -> No
             sslmode="disable",
         )
         await client.connect()
-        assert client.closed is False
+        connected_closed = client.closed
+        assert connected_closed is False
 
         async def _connect_ready() -> None:
             await client.connect()
@@ -640,7 +643,8 @@ async def test_native_async_ready_noop_cancel_and_callback_setup_failure() -> No
         noop_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await noop_task
-        assert client.closed is False
+        after_cancel_closed = client.closed
+        assert after_cancel_closed is False
         assert not eof_observed.is_set()
 
         await client.close()

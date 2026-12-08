@@ -146,6 +146,9 @@ def build(
                 "--tauri-sidecar requires --runtime-archive, --runtime-sha256, --wheelhouse, "
                 "--requirements-lock, --server-binary, and --server-sha256"
             )
+        artifact_dir = (output or (resolved_project / "src-tauri" / "binaries")).absolute()
+        if artifact_dir.is_symlink() or (artifact_dir.exists() and not artifact_dir.is_dir()):
+            raise click.ClickException("--output for a Tauri sidecar must be a directory")
         try:
             platform_spec = None if target in _SCOPE_TARGETS else target
             native_target = BuildTarget.resolve(platform_spec, python_version=python_version)
@@ -158,10 +161,7 @@ def build(
                 profile=profile,
                 include_agent_skills=include_agent_skills,
             )
-            artifact_dir = (output or (resolved_project / "src-tauri" / "binaries")).absolute()
             filename = OnefileBuilder.tauri_sidecar_filename(_project_name(resolved_project), native_target)
-            if artifact_dir.is_symlink() or (artifact_dir.exists() and not artifact_dir.is_dir()):
-                raise ValueError("--output for a Tauri sidecar must be a directory")
             with TemporaryDirectory(prefix="vertebra-tauri-") as workspace, console.status("Building native sidecar…"):
                 staged = builder.build_sidecar(
                     Path(workspace) / "distribution",

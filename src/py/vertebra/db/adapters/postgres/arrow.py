@@ -326,21 +326,13 @@ async def _load_async_iterable_arrow(
                 )
             else:
                 pa = ensure_pyarrow()
-                if isinstance(inferred_schema, pa.Schema):
-                    empty_ipc = _serialize_empty_schema_ipc(
-                        pa,
-                        inferred_schema,
-                        max_bytes=DEFAULT_ARROW_COPY_MAX_BYTES,
-                    )
-                    copy_in = await client.copy_from_arrow(
-                        table_name,
-                        empty_ipc,
-                        columns=columns,
-                        schema_name=schema_name,
-                    )
-                else:
-                    msg = "empty asynchronous Arrow source does not expose a pyarrow.Schema"
-                    raise DataError(msg)
+                empty_ipc = _empty_schema_ipc(pa, inferred_schema)
+                copy_in = await client.copy_from_arrow(
+                    table_name,
+                    empty_ipc,
+                    columns=columns,
+                    schema_name=schema_name,
+                )
 
         row_count = await copy_in.finish()
         return int(row_count)
@@ -353,7 +345,19 @@ async def _load_async_iterable_arrow(
         await _aclose_async_iter(ait)
 
 
-def _validate_limits(max_rows: int, max_bytes: int) -> None:
+def _empty_schema_ipc(pa: Any, inferred_schema: Any) -> bytes:
+    """Serialize an empty PyArrow schema to IPC bytes or raise DataError when absent."""
+    if not isinstance(inferred_schema, pa.Schema):
+        msg = "empty asynchronous Arrow source does not expose a pyarrow.Schema"
+        raise DataError(msg)
+    return _serialize_empty_schema_ipc(
+        pa,
+        inferred_schema,
+        max_bytes=DEFAULT_ARROW_COPY_MAX_BYTES,
+    )
+
+
+def _validate_limits(max_rows: object, max_bytes: object) -> None:
     """Validate positive integer row and byte bounds before touching Arrow streams."""
     if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
         msg = f"max_rows must be an integer >= 1, got {max_rows!r}"
@@ -417,7 +421,7 @@ def _iter_bounded_batch_ipc(
 
 def _unwrap_vtbarrow_view(raw_bytes_view: memoryview) -> memoryview:
     """Strip an optional 16-byte VTBARROW shared-memory header from a byte-cast memoryview."""
-    if raw_bytes_view[: len(_VTBARROW_MAGIC)] != _VTBARROW_MAGIC:
+    if raw_bytes_view[: len(_VTBARROW_MAGIC)].tobytes() != _VTBARROW_MAGIC:
         return raw_bytes_view
     if len(raw_bytes_view) < _VTBARROW_HEADER_SIZE:
         msg = f"VTBARROW buffer of {len(raw_bytes_view)} bytes is truncated (expected >= {_VTBARROW_HEADER_SIZE} bytes)"

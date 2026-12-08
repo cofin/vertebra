@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import msgspec
 import rich_click as click
 from rich.console import Console
 from rich.table import Table
@@ -271,12 +273,12 @@ def run(
                             )
                             try:
                                 _run_load(driver_name, warmup_config)
-                            except Exception:
+                            except (OSError, subprocess.SubprocessError, ValueError, msgspec.DecodeError):
                                 console.print("    [yellow]Warmup failed, continuing...[/yellow]")
 
                         try:
                             raw_result = _run_load(driver_name, config)
-                        except Exception as exc:
+                        except (OSError, subprocess.SubprocessError, ValueError, msgspec.DecodeError) as exc:
                             console.print(f"    [red]Error: {exc}[/red]")
                             continue
 

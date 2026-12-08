@@ -20,7 +20,18 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.valkey._sync import SyncValkeyDriver
     from vertebra.storage._store import AsyncObjectStore, SyncObjectStore
 
-__all__ = ()
+__all__ = (
+    "_AsyncCacheBackend",
+    "_AsyncMemoryBackend",
+    "_AsyncObjectBackend",
+    "_AsyncRespBackend",
+    "_AsyncShmBackend",
+    "_SyncCacheBackend",
+    "_SyncMemoryBackend",
+    "_SyncObjectBackend",
+    "_SyncRespBackend",
+    "_SyncShmBackend",
+)
 
 
 class _SyncCacheBackend(Protocol):

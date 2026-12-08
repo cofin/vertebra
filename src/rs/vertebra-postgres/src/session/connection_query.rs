@@ -226,7 +226,6 @@ impl PostgresConnection {
         (effective_param_oids, param_formats, result_formats)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn encode_parse_describe_execute_sync(
         &mut self,
         evicted: &[String],

@@ -121,7 +121,13 @@ impl Supervisor {
         }
 
         let mut startup_failure_detected = false;
-        #[cfg_attr(not(unix), allow(unused_mut))]
+        #[cfg_attr(
+            not(unix),
+            allow(
+                unused_mut,
+                reason = "respawned_workers is only populated in Unix supervisor paths"
+            )
+        )]
         let mut respawned_workers = Vec::new();
 
         {

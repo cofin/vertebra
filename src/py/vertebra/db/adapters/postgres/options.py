@@ -165,7 +165,7 @@ class PostgresClientOptions(msgspec.Struct, frozen=True):
         return kwargs
 
 
-def validate_cockroach_cluster(cluster: str) -> str:
+def validate_cockroach_cluster(cluster: object) -> str:
     """Validate a CockroachDB cluster routing identifier (`--cluster=<id>`)."""
     if not isinstance(cluster, str) or not cluster or any(ch.isspace() or ch == "\0" for ch in cluster):
         raise ImproperConfigurationError("cockroach_cluster must be a non-empty string without whitespace or NUL bytes")

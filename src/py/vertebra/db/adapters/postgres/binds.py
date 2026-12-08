@@ -118,7 +118,8 @@ def compile_postgres_binds(
     Delegates placeholder scanning and parameter ordering to ``vertebra._postgres.compile_binds``
     and normalizes the resulting parameter tuple into owned immutable values.
     """
-    if not isinstance(sql, str):
+    raw_sql: Any = sql
+    if not isinstance(raw_sql, str):
         raise ProgrammingError("SQL query must be a str")
 
     compiled_sql, ordered_params = _resolve_native_compile_binds()(sql, parameters)

@@ -9,6 +9,7 @@ import hmac
 import ssl
 import threading
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -610,7 +611,7 @@ def test_aws_rds_root_ca_pem_loads_into_ssl_context() -> None:
             for rdn in subject:
                 if isinstance(rdn, tuple):
                     for pair in rdn:
-                        if isinstance(pair, tuple) and len(pair) == 2 and pair[0] == "commonName":
+                        if isinstance(pair, tuple) and pair[0] == "commonName":
                             common_names.add(str(pair[1]))
     assert any("2019" in cn or "Root CA" in cn for cn in common_names)
     assert any("RSA2048 G1" in cn for cn in common_names)
@@ -1516,7 +1517,6 @@ def test_token_provider_shared_across_event_loops_completes_with_single_flight_p
 
     provider = AzureEntraTokenProvider(scope=AZURE_POSTGRES_SCOPE, fetcher=_fetch, clock=lambda: 1000.0)
     results: dict[str, list[str]] = {}
-    errors: dict[str, BaseException] = {}
 
     async def _refresh_three_times() -> list[str]:
         return await asyncio.wait_for(
@@ -1525,19 +1525,13 @@ def test_token_provider_shared_across_event_loops_completes_with_single_flight_p
         )
 
     def _run_loop(name: str) -> None:
-        try:
-            results[name] = asyncio.run(_refresh_three_times())
-        except BaseException as exc:
-            errors[name] = exc
+        results[name] = asyncio.run(_refresh_three_times())
 
-    threads = [threading.Thread(target=_run_loop, args=(name,), daemon=True) for name in ("loop-a", "loop-b")]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=10.0)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(_run_loop, name) for name in ("loop-a", "loop-b")]
+        for fut in futures:
+            fut.result(timeout=10.0)
 
-    assert errors == {}
-    assert [thread.is_alive() for thread in threads] == [False, False]
     expected = [f"test-token-placeholder-{AZURE_POSTGRES_SCOPE}"] * 3
     assert results == {"loop-a": expected, "loop-b": expected}
     assert sorted(max_in_flight.values()) == [1, 1]

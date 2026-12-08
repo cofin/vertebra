@@ -11,6 +11,7 @@ import base64
 import contextlib
 import functools
 import hashlib
+import logging
 import re
 import secrets
 from collections import OrderedDict
@@ -103,6 +104,8 @@ __all__ = (
     "get_owner_key",
 )
 
+_logger = logging.getLogger(__name__)
+
 PUSH_NOTIFICATION_NOT_SUPPORTED: int = -32003
 CONTENT_TYPE_NOT_SUPPORTED: int = -32005
 EXTENDED_CARD_NOT_CONFIGURED: int = -32006
@@ -116,7 +119,7 @@ type A2AMessageResponder = Callable[[Message, AgentContext], Awaitable[Message |
 
 def get_owner_key(context: AgentContext | None) -> str:
     """Derive caller ownership key from AgentContext identity."""
-    if context is not None and context.identity is not None:
+    if context is not None:
         key = context.identity.owner_key()
         if key:
             return key
@@ -1128,19 +1131,19 @@ class A2AService(StreamHostMixin):
             )
 
     async def _validate_push_url(self, config: PushNotificationConfig) -> None:
+        if config.authentication is not None and config.authentication.credentials:
+            credentials = config.authentication.credentials
+            if (
+                not config.authentication.schemes
+                or not re.fullmatch(r"[A-Za-z][A-Za-z0-9!#$%&'*+.^_`|~-]*", config.authentication.schemes[0])
+                or any(not 32 <= ord(char) <= 126 for char in credentials)
+            ):
+                raise JSONRPCException(
+                    JSONRPCError(code=INVALID_PARAMS, message="Invalid webhook authentication credentials or scheme")
+                )
+        if config.token and any(not 33 <= ord(char) <= 126 for char in config.token):
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Invalid webhook token"))
         try:
-            if config.authentication is not None and config.authentication.credentials:
-                credentials = config.authentication.credentials
-                if (
-                    not config.authentication.schemes
-                    or not re.fullmatch(r"[A-Za-z][A-Za-z0-9!#$%&'*+.^_`|~-]*", config.authentication.schemes[0])
-                    or any(not 32 <= ord(char) <= 126 for char in credentials)
-                ):
-                    msg = "Invalid webhook authentication credentials or scheme"
-                    raise ValueError(msg)
-            if config.token and any(not 33 <= ord(char) <= 126 for char in config.token):
-                msg = "Invalid webhook token"
-                raise ValueError(msg)
             await self.push_dispatcher._ensure_target(config.url)
         except ValueError as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
@@ -1273,6 +1276,13 @@ class A2AService(StreamHostMixin):
         finally:
             store.unwatch_settlement(task_id, notify)
 
+    async def _execute_settled_message(self, task: Task) -> tuple[TaskStatus, tuple[Artifact, ...]]:
+        status, artifacts = await self._execute_message(task)
+        if status.state in {"submitted", "working"}:
+            msg = "An A2A executor must return a settled or interrupted task state"
+            raise ValueError(msg)
+        return status, artifacts
+
     async def _run_message(
         self, reservation: TaskReservation, initial_event: TaskStatusUpdateEvent, context: AgentContext
     ) -> Task:
@@ -1282,16 +1292,14 @@ class A2AService(StreamHostMixin):
         try:
             with self.telemetry.span_a2a_task(task_id, "working"):
                 self._dispatch_update(reservation.key[0], initial_event)
-                status, artifacts = await self._execute_message(task)
-                if status.state in {"submitted", "working"}:
-                    msg = "An A2A executor must return a settled or interrupted task state"
-                    raise ValueError(msg)
+                status, artifacts = await self._execute_settled_message(task)
         except asyncio.CancelledError:
             current = await self._store(self.task_store.get, task_id, reservation.key[0])
             if current.status.state == "canceled":
                 return current
             status, artifacts = TaskStatus(state="failed"), ()
         except Exception:
+            _logger.debug("A2A task execution failed", exc_info=True)
             status, artifacts = TaskStatus(state="failed"), ()
         finally:
             reset_agent_context(token)
@@ -1425,7 +1433,7 @@ class A2AService(StreamHostMixin):
         entry = self._recent_events.get(id(frame))
         if entry is not None and entry[0] is frame:
             return entry[1]
-        return cast(A2ATaskUpdate, decode_json(frame.data, type=A2ATaskUpdate))
+        return cast("A2ATaskUpdate", decode_json(frame.data, type=A2ATaskUpdate))
 
     def _close_stream(self, task_id: str) -> None:
         """Release an evicted task's replay buffer and its hub topics."""
@@ -1505,7 +1513,7 @@ HUB_WIRE: ContextVar[HubWireRequest | None] = ContextVar("vertebra_a2a_hub_wire"
 
 def serialize_struct(obj: Any) -> dict[str, Any]:
     """Serialize msgspec Struct to a standard Python dictionary."""
-    return cast(dict[str, Any], decode_json(encode_json_bytes(obj)))
+    return cast("dict[str, Any]", decode_json(encode_json_bytes(obj)))
 
 
 _EVENT_MEMO_SIZE = 1024

@@ -65,7 +65,7 @@ fn test_wal_file_concurrent_readers() {
     let path = tmp.path().to_str().unwrap().to_string();
 
     let config = SqliteClientConfig {
-        path: path.clone(),
+        path,
         wal_mode: true,
         synchronous: SqliteSynchronous::Normal,
         max_readers: 4,
@@ -290,7 +290,7 @@ fn test_online_backup_and_restore() {
     let target_path = target_tmp.path().to_str().unwrap().to_string();
 
     let source_pool = SqlitePool::open(SqliteClientConfig {
-        path: source_path.clone(),
+        path: source_path,
         wal_mode: true,
         ..Default::default()
     })
@@ -316,7 +316,7 @@ fn test_online_backup_and_restore() {
 
     // Open target file and verify contents
     let target_pool = SqlitePool::open(SqliteClientConfig {
-        path: target_path.clone(),
+        path: target_path,
         ..Default::default()
     })
     .expect("open target pool");

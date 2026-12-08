@@ -59,9 +59,9 @@ sources:
   - id: src-wheel-verify-py
     resource: tools/scripts/_wheel_verify.py
     title: "Shared wheel and sdist ownership verifier"
-  - id: src-verify-postgres-wheel-py
-    resource: tools/scripts/verify_postgres_wheel.py
-    title: "PostgreSQL wheel and sdist isolation verifier"
+  - id: src-verify-wheels-py
+    resource: tools/scripts/verify_wheels.py
+    title: "Table-driven companion and standalone wheel isolation verifier"
   - id: src-build-packaging-init-py
     resource: src/py/vertebra/build/packaging/__init__.py
     title: "Python implementation module (src/py/vertebra/build/packaging/__init__.py)"
@@ -128,7 +128,7 @@ sources:
 
 - **Wheel Ownership**: `vertebra-core` and all 12 companion distributions (`bigquery`, `bundler`, `duckdb`, `mssql`, `mysql`, `oracle`, `postgres`, `redis`, `spanner`, `sqlite`, `storage`, `valkey`) ship isolated wheels and sdists. Each companion manifest pins `vertebra-core==0.3.0`, includes only its own `vertebra/_<name>.pyi`, and excludes `vertebra/**/*.py`, `*.so`, `py.typed`, and sibling `.pyi` stubs; root [`pyproject.toml`](../../../../../pyproject.toml)[^src-pyproject-toml] excludes all 12 companion stubs from `vertebra-core`.
 - **Extras Parity Gate**: [`tools/scripts/check_extras.py`](../../../../../tools/scripts/check_extras.py)[^src-check-extras-py] (run in `make lint` and `make lint-all`) verifies bidirectional parity between optional imports in `src/py/vertebra/**/*.py` and `[project.optional-dependencies]`.
-- **Wheel Verification Targets**: [`_wheel_verify.py`](../../../../../tools/scripts/_wheel_verify.py)[^src-wheel-verify-py] and [`verify_postgres_wheel.py`](../../../../../tools/scripts/verify_postgres_wheel.py)[^src-verify-postgres-wheel-py] back `make <name>-wheel-check`, building wheels/sdists and verifying archive isolation in fresh environments [^src-release-yaml][^src-bundler-wheel-manifest][^src-bigquery-wheel-manifest][^src-postgres-wheel-manifest][^src-sqlite-wheel-manifest][^src-redis-wheel-manifest][^src-valkey-wheel-manifest][^src-spanner-wheel-manifest][^src-storage-wheel-manifest].
+- **Wheel Verification Targets**: [`_wheel_verify.py`](../../../../../tools/scripts/_wheel_verify.py)[^src-wheel-verify-py] and [`verify_wheels.py`](../../../../../tools/scripts/verify_wheels.py)[^src-verify-wheels-py] back `make <name>-wheel-check`, building wheels/sdists and verifying archive isolation in fresh environments [^src-release-yaml][^src-bundler-wheel-manifest][^src-bigquery-wheel-manifest][^src-postgres-wheel-manifest][^src-sqlite-wheel-manifest][^src-redis-wheel-manifest][^src-valkey-wheel-manifest][^src-spanner-wheel-manifest][^src-storage-wheel-manifest].
 
 Provenance sources: [^src-cli-build-py], [^src-tools-pgo-init-py], [^src-makefile].
 
@@ -169,4 +169,4 @@ Provenance sources: [^src-cli-build-py], [^src-tools-pgo-init-py], [^src-makefil
 [^src-storage-wheel-manifest]: `src/rs/vertebra-storage/pyproject.toml` — Storage wheel source ownership.
 [^src-bundler-wheel-manifest]: `src/rs/vertebra-bundler/pyproject.toml` — Bundler wheel source ownership.
 [^src-wheel-verify-py]: `tools/scripts/_wheel_verify.py` — Shared wheel and sdist ownership verifier.
-[^src-verify-postgres-wheel-py]: `tools/scripts/verify_postgres_wheel.py` — PostgreSQL wheel and sdist isolation verifier.
+[^src-verify-wheels-py]: `tools/scripts/verify_wheels.py` — Table-driven companion and standalone wheel isolation verifier.

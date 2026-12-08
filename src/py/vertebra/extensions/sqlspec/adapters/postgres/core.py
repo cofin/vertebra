@@ -35,8 +35,6 @@ from vertebra._vertebra import (
     DatabaseError,
     GoogleCloudAuthError,
     GoogleCloudError,
-    InterfaceError,
-    InternalError,
     NotSupportedError,
     PoolExhaustedError,
     ProgrammingError,
@@ -225,9 +223,6 @@ def map_native_database_exception(exc: BaseException) -> Exception | None:
     ):
         return SQLParsingError(message)
 
-    if isinstance(exc, (InterfaceError, InternalError, DatabaseError, GoogleCloudError)):
-        return OperationalError(message)
-
     return OperationalError(message)
 
 
@@ -358,8 +353,7 @@ def pg_json_dumps(value: Any, *, serializer: Any = None) -> str:
     if serializer is not None:
         encoded = serializer(value)
         return encoded.decode("utf-8") if isinstance(encoded, (bytes, bytearray)) else str(encoded)
-    encoded = encode_json(value)
-    return encoded.decode("utf-8") if isinstance(encoded, (bytes, bytearray)) else str(encoded)
+    return encode_json(value)
 
 
 def pg_json_loads(value: Any, *, deserializer: Any = None) -> Any:

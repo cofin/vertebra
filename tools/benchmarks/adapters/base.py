@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import urlsplit, urlunsplit
 
@@ -194,10 +195,8 @@ def sample_threaded(fn: Callable[[], Any], *, iterations: int, warmup: int, thre
         raise ValueError(msg)
 
     barrier = threading.Barrier(threads)
-    per_thread_samples: list[list[int]] = [[] for _ in range(threads)]
-    errors: list[BaseException | None] = [None] * threads
 
-    def _worker(worker_index: int) -> None:
+    def _worker() -> list[int]:
         try:
             for _ in range(warmup):
                 fn()
@@ -207,17 +206,16 @@ def sample_threaded(fn: Callable[[], Any], *, iterations: int, warmup: int, thre
                 start = time.perf_counter_ns()
                 fn()
                 local_samples.append(max(1, time.perf_counter_ns() - start))
-            per_thread_samples[worker_index] = local_samples
-        except BaseException as exc:
+        except BaseException:
             barrier.abort()
-            errors[worker_index] = exc
+            raise
+        else:
+            return local_samples
 
-    workers = [threading.Thread(target=_worker, args=(idx,), daemon=True) for idx in range(threads)]
-    for worker in workers:
-        worker.start()
-    for worker in workers:
-        worker.join()
+    with ThreadPoolExecutor(max_workers=threads) as executor:
+        futures = [executor.submit(_worker) for _ in range(threads)]
 
+    errors = [fut.exception() for fut in futures]
     primary_error = next(
         (err for err in errors if err is not None and not isinstance(err, threading.BrokenBarrierError)),
         None,
@@ -229,8 +227,8 @@ def sample_threaded(fn: Callable[[], Any], *, iterations: int, warmup: int, thre
         raise fallback_error
 
     aggregated: list[int] = []
-    for chunk in per_thread_samples:
-        aggregated.extend(chunk)
+    for fut in futures:
+        aggregated.extend(fut.result())
     return aggregated
 
 
@@ -338,7 +336,7 @@ def from_postgres_report(
     *,
     gil_enabled: bool | None = None,
 ) -> AdapterBenchmarkReport:
-    """Convert a legacy `PostgresBenchmarkReport` into an `AdapterBenchmarkReport`."""
+    """Convert a `PostgresBenchmarkReport` into an `AdapterBenchmarkReport`."""
     cases = tuple(
         AdapterBenchmarkCase(
             case=entry.case,

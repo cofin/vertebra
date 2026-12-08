@@ -364,23 +364,22 @@ class ApexOpenAPIGenerator:
 
     def to_a2a_skills(self) -> list[AgentSkill]:
         """Convert registered ORDS endpoints and Duality Views into A2A agent skills."""
-        skills: list[AgentSkill] = []
-        for ep in self._endpoints:
-            skills.append(
-                AgentSkill(
-                    id=ep.operation_id,
-                    name=ep.operation_id,
-                    description=ep.description or f"ORDS {ep.method} {ep.uri_template}",
-                    tags=("oracle", "ords", ep.module_name),
-                )
+        skills: list[AgentSkill] = [
+            AgentSkill(
+                id=ep.operation_id,
+                name=ep.operation_id,
+                description=ep.description or f"ORDS {ep.method} {ep.uri_template}",
+                tags=("oracle", "ords", ep.module_name),
             )
-        for dv in self._duality_views:
-            skills.append(
-                AgentSkill(
-                    id=f"duality_{dv.view_name.lower()}",
-                    name=dv.view_name,
-                    description=f"Duality view over {dv.root_table}",
-                    tags=("oracle", "26ai", "duality-view"),
-                )
+            for ep in self._endpoints
+        ]
+        skills.extend(
+            AgentSkill(
+                id=f"duality_{dv.view_name.lower()}",
+                name=dv.view_name,
+                description=f"Duality view over {dv.root_table}",
+                tags=("oracle", "26ai", "duality-view"),
             )
+            for dv in self._duality_views
+        )
         return skills

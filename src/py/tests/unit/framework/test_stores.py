@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
@@ -146,7 +147,6 @@ def test_storage_and_stores_plugins_keep_separate_keys_for_one_alias(storage_fir
 def test_base_key_value_store_l1_cache_thread_safety() -> None:
     """Concurrent L1 mutations and invalidations on MemoryStore succeed without RuntimeError."""
     store = MemoryStore(max_l1_entries=64)
-    errors: list[BaseException] = []
     barrier = threading.Barrier(4)
 
     def worker(worker_id: int) -> None:
@@ -161,15 +161,11 @@ def test_base_key_value_store_l1_cache_thread_safety() -> None:
                     store._on_driver_invalidate([f"vertebra:{key}"])
                 if step % 13 == 0:
                     loop.run_until_complete(store.delete(key))
-        except BaseException as exc:
-            errors.append(exc)
         finally:
             loop.close()
 
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert errors == []
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(worker, i) for i in range(4)]
+        for fut in futures:
+            fut.result()
     assert len(store._l1_cache) <= 64

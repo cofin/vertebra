@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -27,6 +28,7 @@ __all__ = (
     "offload_asgi_middlewares",
 )
 
+_logger = logging.getLogger(__name__)
 _STATIC_BLOCKING_MIDDLEWARE_NAMES: frozenset[str] = frozenset(
     {"SessionMiddleware", "AuthenticationMiddleware", "TrustedHostMiddleware"}
 )
@@ -103,6 +105,7 @@ def extract_asgi_openapi_spec(
         try:
             schema_dict = openapi_fn()
         except Exception:
+            _logger.debug("ASGI app openapi() extraction failed; skipping OpenAPI offload", exc_info=True)
             return None
         if isinstance(schema_dict, dict):
             return build_openapi_offload_spec(openapi_url, schema_dict)

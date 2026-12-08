@@ -303,7 +303,6 @@ impl std::fmt::Debug for DuckDBInner {
 }
 
 impl DuckDBInner {
-    #[allow(clippy::too_many_arguments)]
     pub fn open(
         database: &str,
         read_only: bool,

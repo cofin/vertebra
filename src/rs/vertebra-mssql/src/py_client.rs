@@ -82,7 +82,6 @@ fn extract_arrow_ingest_source(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_mssql_config(
     dsn: &str,
     host: Option<String>,
@@ -288,7 +287,6 @@ impl SyncMSSQLClient {
         cloudsql_proxy_addr=None,
         aad_token=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         dsn: &str,
@@ -720,7 +718,6 @@ impl AsyncMSSQLClient {
         cloudsql_proxy_addr=None,
         aad_token=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         dsn: &str,

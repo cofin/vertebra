@@ -1023,9 +1023,9 @@ async def test_a2a_message_stream_and_tasks_resubscribe_sse_replay() -> None:
 
     replayed_events: list[dict[str, Any]] = []
     async for chunk in replay_body:
-        for line in chunk.decode("utf-8").strip().splitlines():
-            if line.startswith("data: "):
-                replayed_events.append(decode_json(line[6:]))
+        replayed_events.extend(
+            decode_json(line[6:]) for line in chunk.decode("utf-8").strip().splitlines() if line.startswith("data: ")
+        )
 
     assert len(replayed_events) >= 2
     assert replayed_events[-1]["status"]["state"] == "completed"

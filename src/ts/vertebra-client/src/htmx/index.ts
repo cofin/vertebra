@@ -10,46 +10,44 @@ function isFormContentType(value: unknown): boolean {
   return FORM_ENCODINGS.some((encoding) => lower.includes(encoding));
 }
 
+function elementHasFormAttributes(element: Element): boolean {
+  return isFormContentType(element.getAttribute("hx-encoding")) || isFormContentType(element.getAttribute("enctype"));
+}
+
+function targetHasFormEncoding(elt: unknown): boolean {
+  if (elt === null || typeof elt !== "object") {
+    return false;
+  }
+  if ("getAttribute" in elt && typeof elt.getAttribute === "function") {
+    if (elementHasFormAttributes(elt as Element)) {
+      return true;
+    }
+  } else if ("enctype" in elt && isFormContentType((elt as { enctype?: unknown }).enctype)) {
+    return true;
+  }
+
+  if ("closest" in elt && typeof elt.closest === "function") {
+    const ancestor = (elt as Element).closest("[hx-encoding], form[enctype]");
+    if (ancestor && elementHasFormAttributes(ancestor)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function hasFormHeader(headers: Record<string, string>): boolean {
+  return Object.entries(headers).some(
+    ([key, value]) => key.toLowerCase() === "content-type" && isFormContentType(value),
+  );
+}
+
 function hasFormEncoding(
   detail: Record<string, unknown>,
   headers: Record<string, string>,
   target: EventTarget | null,
 ): boolean {
-  for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() === "content-type" && isFormContentType(value)) {
-      return true;
-    }
-  }
-
-  if (isFormContentType(detail.encoding)) {
-    return true;
-  }
-
-  const elt = detail.elt ?? target;
-  if (elt !== null && typeof elt === "object") {
-    if ("getAttribute" in elt && typeof elt.getAttribute === "function") {
-      const hxEncoding = (elt as Element).getAttribute("hx-encoding");
-      const enctype = (elt as Element).getAttribute("enctype");
-      if (isFormContentType(hxEncoding) || isFormContentType(enctype)) {
-        return true;
-      }
-    } else if ("enctype" in elt && isFormContentType((elt as { enctype?: unknown }).enctype)) {
-      return true;
-    }
-
-    if ("closest" in elt && typeof elt.closest === "function") {
-      const ancestor = (elt as Element).closest("[hx-encoding], form[enctype]");
-      if (ancestor) {
-        const hxEncoding = ancestor.getAttribute("hx-encoding");
-        const enctype = ancestor.getAttribute("enctype");
-        if (isFormContentType(hxEncoding) || isFormContentType(enctype)) {
-          return true;
-        }
-      }
-    }
-  }
-
-  return false;
+  return hasFormHeader(headers) || isFormContentType(detail.encoding) || targetHasFormEncoding(detail.elt ?? target);
 }
 
 /**

@@ -1047,7 +1047,6 @@ fn targets_to_wsgi_items(targets: BatchTargets) -> WsgiBatchItems {
     name = "drive_wsgi_batch",
     signature = (app, batch, *, root_path="", server_name="localhost", server_port=8000, url_scheme="http", indices=None)
 )]
-#[allow(clippy::too_many_arguments)]
 pub fn drive_wsgi_batch(
     py: Python<'_>,
     app: &Bound<'_, PyAny>,

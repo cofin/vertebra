@@ -49,6 +49,13 @@ if TYPE_CHECKING:
     from vertebra.server._loops import EventLoopPool
 
 __all__ = (
+    "_await_async_item",
+    "_build_route_exception_context",
+    "_guard_native_coro",
+    "_has_custom_not_found",
+    "_submit_coerced",
+    "_submit_exception",
+    "_submit_with_before_send",
     "get_worker_executor",
     "shutdown_worker_executor",
 )
@@ -624,10 +631,8 @@ async def _collect_async_stream_bytes(body_iter: AsyncIterable[Any]) -> bytes:
     """Drain an asynchronous byte iterable into a single bytes buffer for ``_coerce_response`` materialization."""
     aiterator = aiter(body_iter)
     aclose_fn = getattr(aiterator, "aclose", None)
-    parts: list[bytes] = []
     try:
-        async for item in aiterator:
-            parts.append(_coerce_stream_chunk(item))
+        parts = [_coerce_stream_chunk(item) async for item in aiterator]
         return b"".join(parts)
     finally:
         if callable(aclose_fn):

@@ -179,22 +179,14 @@ class IapIdentitySource:
             self.audience: str | tuple[str, ...] | _AudienceResolver = audience
         elif isinstance(audience, str):
             self.audience = _validate_iap_audience(audience)
-        elif isinstance(audience, Sequence) and not isinstance(audience, (bytes, bytearray)):
+        else:
             validated_list = tuple(dict.fromkeys(_validate_iap_audience(item) for item in audience))
             if not validated_list:
                 msg = f"Invalid IAP audience {audience!r}; expected at least one entry"
                 raise ValueError(msg)
             self.audience = validated_list
-        else:
-            msg = f"Invalid IAP audience {audience!r}; expected '/projects/<number>/...', 'https://...', or callable"
-            raise ValueError(msg)
 
-        if (
-            not isinstance(header_name, str)
-            or not header_name
-            or not header_name.isascii()
-            or contains_control_or_whitespace(header_name)
-        ):
+        if not header_name or not header_name.isascii() or contains_control_or_whitespace(header_name):
             msg = "header_name must be a non-empty ASCII token without whitespace or control characters"
             raise ValueError(msg)
 
@@ -216,7 +208,7 @@ class IapIdentitySource:
         if max_lifetime_seconds is not None and max_lifetime_seconds <= 0:
             msg = "max_lifetime_seconds must be positive when configured"
             raise ValueError(msg)
-        allowed_algs = tuple(alg for alg in algorithms if isinstance(alg, str) and alg.strip().lower() != "none")
+        allowed_algs = tuple(alg for alg in algorithms if alg.strip().lower() != "none")
         if not allowed_algs:
             msg = "algorithms must include at least one non-'none' signing algorithm"
             raise ValueError(msg)
@@ -307,7 +299,7 @@ class IapIdentitySource:
                 options={"require": required_claims},
             )
         except Exception as exc:
-            logger.warning("IAP assertion verification failed (%s)", type(exc).__name__)
+            logger.warning("IAP assertion verification failed (%s)", type(exc).__name__, exc_info=True)
             return None
 
         if not isinstance(claims, Mapping):
@@ -368,6 +360,7 @@ class IapIdentitySource:
                 resolved = self.audience(request)
                 return validate_strict_audiences(resolved, label="IAP audience")
             except Exception:
+                logger.debug("IAP audience resolver failed", exc_info=True)
                 return None
         if isinstance(self.audience, str):
             return (self.audience,)
@@ -394,7 +387,9 @@ class IapIdentitySource:
             try:
                 fetched = self._fetch_jwks()
             except Exception as exc:
-                logger.warning("Failed to fetch IAP JWK set from %s (%s)", self.key_url, type(exc).__name__)
+                logger.warning(
+                    "Failed to fetch IAP JWK set from %s (%s)", self.key_url, type(exc).__name__, exc_info=True
+                )
                 return self._cached_jwks.get(kid) if is_fresh else None
             self._cached_jwks = self._index_jwks(fetched)
             self._cached_at = now
@@ -531,7 +526,7 @@ def caller_identity_from_principal(
 ) -> CallerIdentity:
     """Convert a verified ``AuthenticatedPrincipal`` into a ``CallerIdentity``."""
     claims = principal.claims
-    user_id = principal.sub if principal.sub else None
+    user_id = principal.sub or None
     raw_email = claims.get("email")
     email = raw_email if isinstance(raw_email, str) and raw_email else None
     raw_tenant = claims.get(tenant_claim)
@@ -594,7 +589,7 @@ class JwksIdentitySource:
         try:
             principal = self.verifier.verify_token_sync(token)
         except Exception as exc:
-            logger.warning("JWKS bearer verification failed (%s)", type(exc).__name__)
+            logger.warning("JWKS bearer verification failed (%s)", type(exc).__name__, exc_info=True)
             return None
         return caller_identity_from_principal(
             principal,
@@ -610,7 +605,7 @@ class JwksIdentitySource:
         try:
             principal = await self.verifier.verify_token(token)
         except Exception as exc:
-            logger.warning("JWKS bearer verification failed (%s)", type(exc).__name__)
+            logger.warning("JWKS bearer verification failed (%s)", type(exc).__name__, exc_info=True)
             return None
         return caller_identity_from_principal(
             principal,

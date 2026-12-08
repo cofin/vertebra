@@ -83,7 +83,10 @@ pub struct ShmRegion {
     ptr: NonNull<u8>,
     len: usize,
     map_ptr: NonNull<u8>,
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "map_len is only passed to munmap on Unix targets")
+    )]
     map_len: usize,
     owner_header_offset: Option<usize>,
     handle: ShmHandle,
@@ -185,7 +188,10 @@ impl ShmRegion {
         {
             return create_windows_region(size);
         }
-        #[allow(unreachable_code)]
+        #[allow(
+            unreachable_code,
+            reason = "fallback return for targets that are neither unix nor windows"
+        )]
         Err(ShmError::InvalidSize)
     }
 
@@ -208,7 +214,10 @@ impl ShmRegion {
             // SAFETY: Caller guarantees `handle` is a valid mapping handle sized for `size` page-aligned bytes.
             return unsafe { map_windows_region(handle, size) };
         }
-        #[allow(unreachable_code)]
+        #[allow(
+            unreachable_code,
+            reason = "fallback return for targets that are neither unix nor windows"
+        )]
         Err(ShmError::InvalidSize)
     }
 
@@ -1330,7 +1339,10 @@ fn try_unlink_stale_locked(
         true
     } else {
         let errno = io::Error::last_os_error().raw_os_error();
-        #[allow(unreachable_patterns)]
+        #[allow(
+            unreachable_patterns,
+            reason = "ENOTSUP and EOPNOTSUPP share the same value on Linux but differ on other Unix targets"
+        )]
         if !matches!(errno, Some(libc::ENOTSUP) | Some(libc::EOPNOTSUPP)) {
             return false;
         }

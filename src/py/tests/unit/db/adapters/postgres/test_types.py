@@ -7,6 +7,7 @@ from typing import Any, cast
 
 import pytest
 
+from vertebra.db.adapters.postgres.pipeline import _project_public_row
 from vertebra.db.adapters.postgres.types import (
     PgArray,
     PgBitString,
@@ -21,7 +22,6 @@ from vertebra.db.adapters.postgres.types import (
     PostgresPipelineOperation,
     PostgresPipelineOutcome,
     PostgresQueryResult,
-    _project_public_row,
 )
 
 

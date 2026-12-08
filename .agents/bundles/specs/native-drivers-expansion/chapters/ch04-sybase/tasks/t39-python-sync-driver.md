@@ -40,7 +40,7 @@ sources:
     resource: src/py/vertebra/db/adapters/mssql/_sync.py
     title: "Reference SyncDatabaseDriver adapter with checkout lease"
   - id: driver-base-pattern
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t05-mssql-driver-base-and-typed-client.md
+    resource: src/py/vertebra/db/adapters/mssql/_base.py
     title: "Shared _<Engine>DriverBase inheritance and typed native client rules"
   - id: adr-006
     resource: .agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md
@@ -98,5 +98,5 @@ uv run --no-sync pytest src/py/tests/unit/db/adapters/sybase/test_driver.py -q -
 - [ ] `src/py/tests/unit/db/adapters/sybase/test_driver.py` passes with all seven matrix rows.
 
 [^mssql-sync-driver]: `src/py/vertebra/db/adapters/mssql/_sync.py` — Reference SyncDatabaseDriver adapter with checkout lease.
-[^driver-base-pattern]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch04-db-adapters/tasks/t05-mssql-driver-base-and-typed-client.md` — Shared `_<Engine>DriverBase` inheritance and typed native client rules.
+[^driver-base-pattern]: `src/py/vertebra/db/adapters/mssql/_base.py` — Shared `_<Engine>DriverBase` inheritance and typed native client rules.
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Native PEP 249 cursors and connection-scoped leases.

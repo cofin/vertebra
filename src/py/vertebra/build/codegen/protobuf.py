@@ -409,8 +409,10 @@ class ProtobufGenerator(SchemaEmitter):
             f"package {self.package};",
         ]
 
-        for name in sorted(self._declared):
-            blocks.append(self._render_message(name, self._declared[name].fields, self._declared[name].optional_fields))
+        blocks.extend(
+            self._render_message(name, self._declared[name].fields, self._declared[name].optional_fields)
+            for name in sorted(self._declared)
+        )
 
         for msg_name, msg_fields in synthetic_messages:
             if msg_name not in self._declared:
@@ -427,9 +429,7 @@ class ProtobufGenerator(SchemaEmitter):
         proc_names = {r.handler_name for r in proc_routes}
         routes = [r for r in raw_routes if not (r.handler_name.startswith("rpc_") and r.handler_name[4:] in proc_names)]
         existing_handlers = {r.handler_name for r in routes}
-        for pr in proc_routes:
-            if pr.handler_name not in existing_handlers:
-                routes.append(pr)
+        routes.extend(pr for pr in proc_routes if pr.handler_name not in existing_handlers)
         return self.generate(routes)
 
     @staticmethod

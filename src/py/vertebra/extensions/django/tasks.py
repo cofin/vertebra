@@ -9,7 +9,7 @@ import threading
 import traceback
 from collections import OrderedDict
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 
@@ -271,7 +271,6 @@ class TaskBackend(_BaseTaskBackend):
                 app_di_context=eff_app_ctx,
             )
             self.update_task_success(env.task_id, result=res, worker_id=worker_id)
-            return res
         except Exception as exc:
             self.update_task_failed(
                 env.task_id,
@@ -280,6 +279,8 @@ class TaskBackend(_BaseTaskBackend):
                 worker_id=worker_id,
             )
             raise
+        else:
+            return res
 
     def _store_record(self, record: _TaskRecord) -> None:
         """Insert or update ``record`` in the bounded LRU result map and persist externally if configured."""
@@ -318,8 +319,10 @@ class TaskBackend(_BaseTaskBackend):
     @staticmethod
     def _resolve_lane(queue_name: str) -> TaskLane:
         """Map a Django queue name onto a Vertebra execution lane."""
-        if queue_name in ("cpu", "io", "agent"):
-            return cast("TaskLane", queue_name)
+        if queue_name == "cpu":
+            return "cpu"
+        if queue_name == "agent":
+            return "agent"
         return "io"
 
     def _prepare_enqueue(

@@ -332,7 +332,10 @@ fn spawn_echo_and_stream_worker() -> mpsc::Sender<PendingRequest> {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_run_with_listener_serves_live_http3_and_advertises_alt_svc() {
     let _guard = crate::lock_bridge();
     let (cert_file, key_file, cert_der) = generate_test_tls_files();
@@ -509,7 +512,10 @@ fn quic_client_endpoint(
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_strict_tls_profile_restricts_http3_key_exchange_groups() {
     use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 
@@ -632,7 +638,10 @@ async fn test_strict_tls_profile_restricts_http3_key_exchange_groups() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_http3_shutdown_drains_inflight_request() {
     let _guard = crate::lock_bridge();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -726,7 +735,10 @@ async fn test_http3_shutdown_drains_inflight_request() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_run_with_listener_omits_alt_svc_when_http3_disabled_and_fails_loud_without_tls() {
     let _guard = crate::lock_bridge();
     let (cert_file, key_file, cert_der) = generate_test_tls_files();
@@ -1152,7 +1164,10 @@ async fn test_webtransport_connect_returns_501_when_disabled_or_unattached() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_server_webtransport_connect_guards_shm_and_bridges_embedded_sink() {
     let _guard = crate::lock_bridge();
     let _ = BatchBridge::init(256, 1_048_576, 4, 1);

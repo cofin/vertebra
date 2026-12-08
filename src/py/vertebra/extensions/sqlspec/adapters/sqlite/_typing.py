@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from os import PathLike
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
@@ -46,6 +47,8 @@ __all__ = (
     "SQLiteSyncConnectionContext",
     "SQLiteSyncSessionContext",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class SQLiteConnectionParams(TypedDict, total=False):
@@ -158,6 +161,7 @@ class SQLiteSyncConnectionContext(_SyncConnectionBase):
             try:
                 reset_fn()
             except BaseException as exc:
+                _logger.debug("SQLite session reset hook failed", exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, "SQLite session reset hook failed")
         if callable(getattr(conn, "execute", None)) and not _is_unopened_native_driver(conn, check_closed=True):
             if callable(getattr(conn, "select", None)):
@@ -168,6 +172,7 @@ class SQLiteSyncConnectionContext(_SyncConnectionBase):
                             escaped = db_name.replace('"', '""')
                             conn.execute(f'DETACH DATABASE "{escaped}"')
                 except BaseException as exc:
+                    _logger.debug("SQLite database detach failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, exc, "SQLite database detach failed")
                 try:
                     temp_rows = conn.select("SELECT type, name FROM temp.sqlite_master WHERE name NOT LIKE 'sqlite_%'")
@@ -182,15 +187,18 @@ class SQLiteSyncConnectionContext(_SyncConnectionBase):
                                 escaped = obj_name.replace('"', '""')
                                 conn.execute(f'DROP {obj_type.upper()} IF EXISTS temp."{escaped}"')
                 except BaseException as exc:
+                    _logger.debug("SQLite temp object cleanup failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, exc, "SQLite temp object cleanup failed")
             try:
                 conn.execute("PRAGMA optimize")
             except BaseException as exc:
+                _logger.debug("SQLite PRAGMA optimize failed", exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, "SQLite PRAGMA optimize failed")
             for stmt in _build_baseline_reset_pragmas(config):
                 try:
                     conn.execute(stmt)
                 except BaseException as exc:
+                    _logger.debug("SQLite reset PRAGMA failed (%s)", stmt, exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, exc, f"SQLite reset PRAGMA failed ({stmt})")
         if primary_exc is not None:
             raise primary_exc
@@ -222,6 +230,7 @@ class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
                     if inspect.isawaitable(res):
                         await res
             except BaseException as exc:
+                _logger.debug("SQLite async session reset hook failed", exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async session reset hook failed")
         if callable(getattr(conn, "execute", None)) and not _is_unopened_native_driver(conn, check_closed=True):
             if callable(getattr(conn, "select", None)):
@@ -238,6 +247,7 @@ class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
                                 if inspect.isawaitable(exec_res):
                                     await exec_res
                 except BaseException as exc:
+                    _logger.debug("SQLite async database detach failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async database detach failed")
                 try:
                     with CancelScope(shield=True):
@@ -259,6 +269,7 @@ class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
                                     if inspect.isawaitable(exec_res):
                                         await exec_res
                 except BaseException as exc:
+                    _logger.debug("SQLite async temp object cleanup failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async temp object cleanup failed")
             try:
                 with CancelScope(shield=True):
@@ -266,6 +277,7 @@ class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
                     if inspect.isawaitable(opt_res):
                         await opt_res
             except BaseException as exc:
+                _logger.debug("SQLite async PRAGMA optimize failed", exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async PRAGMA optimize failed")
             for stmt in _build_baseline_reset_pragmas(config):
                 try:
@@ -274,6 +286,7 @@ class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
                         if inspect.isawaitable(stmt_res):
                             await stmt_res
                 except BaseException as exc:
+                    _logger.debug("SQLite async reset PRAGMA failed (%s)", stmt, exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, exc, f"SQLite async reset PRAGMA failed ({stmt})")
         if primary_exc is not None:
             raise primary_exc

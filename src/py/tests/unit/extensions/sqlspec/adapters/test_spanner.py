@@ -649,7 +649,7 @@ async def test_spanner_farmhash_fingerprint_cached_core_close_and_adk_error_prop
 
     sync_stub = _ClosableCoreStub()
     sync_cfg = SpannerSyncConfig(project_id="p", instance_id="i", database_id="d", share_pool=False)
-    cast(Any, sync_cfg)._cached_core = sync_stub
+    cast("Any", sync_cfg)._cached_core = sync_stub
     sync_cfg.close()
     assert sync_stub.closed_count == 1
     assert sync_cfg._cached_core is None
@@ -657,8 +657,8 @@ async def test_spanner_farmhash_fingerprint_cached_core_close_and_adk_error_prop
     async_stub = _AsyncClosableCoreStub()
     sync_helper_stub = _ClosableCoreStub()
     async_cfg = SpannerAsyncConfig(project_id="p", instance_id="i", database_id="d", share_pool=False)
-    cast(Any, async_cfg)._cached_core = async_stub
-    cast(Any, async_cfg)._cached_sync_core = sync_helper_stub
+    cast("Any", async_cfg)._cached_core = async_stub
+    cast("Any", async_cfg)._cached_sync_core = sync_helper_stub
     await async_cfg.close()
     assert async_stub.closed_count == 1
     assert sync_helper_stub.closed_count == 1
@@ -948,7 +948,7 @@ def test_spanner_lazy_exports_and_no_adk_eager_import() -> None:
 def test_spanner_and_spangres_config_and_store_resolution() -> None:
     """Verify GoogleSQL and Spangres SQLSpec dialect wiring, adapter resolution, and shim unwrapping."""
     native = _RecordingSpannerSyncNative(dialect="googlesql")
-    shim = SpannerConnectionShim(cast(Any, native))
+    shim = SpannerConnectionShim(cast("Any", native))
     assert shim.project_id == "proj-spanner"
     assert shim.database_path == "projects/proj-spanner/instances/inst-spanner/databases/db-spanner"
 
@@ -1166,7 +1166,9 @@ def test_spanner_statement_stack_batch_dml_and_arrow_bridge() -> None:
     )
     results = drv.execute_stack(dml_stack)
     assert len(results) == 2
-    assert all(isinstance(item, StackResult) and item.rows_affected == 1 for item in results)
+    for item in results:
+        assert isinstance(item, StackResult)
+        assert item.rows_affected == 1
     assert any(call[0] == "execute_batch_dml" and len(call[1]) == 2 for call in native.calls)
 
     native.calls.clear()
@@ -1407,10 +1409,14 @@ def test_spanner_sessions_distinct_drivers_closed_and_stale_reads() -> None:
     )
     with sync_cfg.provide_session() as driver_one, sync_cfg.provide_session() as driver_two:
         assert driver_one is not driver_two
-        assert driver_one.connection is sync_native
-        assert driver_two.connection is sync_native
-    assert not driver_one.connection
-    assert not driver_two.connection
+        active_conn_one: object = driver_one.connection
+        active_conn_two: object = driver_two.connection
+        assert active_conn_one is sync_native
+        assert active_conn_two is sync_native
+    closed_conn_one: object = driver_one.connection
+    closed_conn_two: object = driver_two.connection
+    assert not closed_conn_one
+    assert not closed_conn_two
     assert repr(driver_one.connection) == "<ClosedConnection>"
     assert repr(driver_two.connection) == "<ClosedConnection>"
 
@@ -1425,7 +1431,8 @@ def test_spanner_sessions_distinct_drivers_closed_and_stale_reads() -> None:
     assert not any(call[0] == "begin" for call in sync_native.calls)
 
     with pytest.raises(RuntimeError, match="boom"), sync_cfg.provide_session(transaction=True) as tx_drv:
-        assert tx_drv.in_transaction is True
+        in_tx_before = tx_drv.in_transaction
+        assert in_tx_before is True
         raise RuntimeError("boom")
     assert tx_drv.in_transaction is False
     assert any(call[0] == "rollback" for call in sync_native.calls)
@@ -1442,10 +1449,14 @@ def test_spanner_sessions_distinct_drivers_closed_and_stale_reads() -> None:
     async def _verify_async() -> None:
         async with async_cfg.provide_session() as a_one, async_cfg.provide_session() as a_two:
             assert a_one is not a_two
-            assert a_one.connection is async_native
-            assert a_two.connection is async_native
-        assert not a_one.connection
-        assert not a_two.connection
+            active_a_one: object = a_one.connection
+            active_a_two: object = a_two.connection
+            assert active_a_one is async_native
+            assert active_a_two is async_native
+        closed_a_one: object = a_one.connection
+        closed_a_two: object = a_two.connection
+        assert not closed_a_one
+        assert not closed_a_two
         assert repr(a_one.connection) == "<ClosedConnection>"
         assert repr(a_two.connection) == "<ClosedConnection>"
 

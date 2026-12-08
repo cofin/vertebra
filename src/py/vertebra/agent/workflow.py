@@ -133,16 +133,22 @@ class WorkflowOutputBinding(msgspec.Struct, frozen=True, gc=False, kw_only=True,
         """Read dictionary fields and array indices with no attribute access."""
         try:
             value = outputs[self.step_id]
-            for segment in self.path:
-                match value, segment:
-                    case dict() as fields, str() as field:
-                        value = fields[field]
-                    case list() as items, int() as index if type(index) is int and index >= 0:
-                        value = items[index]
-                    case _:
-                        raise KeyError(segment)
-        except (KeyError, IndexError) as exc:
+        except KeyError as exc:
             raise ValueError(f"Workflow output binding from '{self.step_id}' does not resolve") from exc
+        for segment in self.path:
+            match value, segment:
+                case dict() as fields, str() as field:
+                    try:
+                        value = fields[field]
+                    except KeyError as exc:
+                        raise ValueError(f"Workflow output binding from '{self.step_id}' does not resolve") from exc
+                case list() as items, int() as index if type(index) is int and index >= 0:
+                    try:
+                        value = items[index]
+                    except IndexError as exc:
+                        raise ValueError(f"Workflow output binding from '{self.step_id}' does not resolve") from exc
+                case _:
+                    raise ValueError(f"Workflow output binding from '{self.step_id}' does not resolve")
         return value
 
 
@@ -732,13 +738,14 @@ class WorkflowEngine:
             live_state.status = "completed"
             live_state.active_nodes = []
             await _sync_and_broadcast()
-            return ctx
 
         except BaseException as exc:
             live_state.status = "failed"
             live_state.active_nodes = []
             await _sync_and_broadcast()
             raise exc
+        else:
+            return ctx
 
 
 class _PreparedStep(msgspec.Struct, frozen=True, kw_only=True):
@@ -887,8 +894,10 @@ class _PlanRun:
             error: Exception | None = None
             try:
                 for step in ready:
-                    batch.append(await self._prepare(current, step))
+                    prepared = await self._prepare(current, step)
+                    batch.append(prepared)
             except Exception as exc:
+                _LOGGER.debug("Workflow step preparation raised exception", exc_info=True)
                 error = exc
             except BaseException:
                 self._reject_proposals(batch)
@@ -1179,6 +1188,7 @@ class _PlanRun:
                 )
             raise
         except Exception as exc:
+            _LOGGER.debug("Workflow step execution failed", exc_info=True)
             outcome = "uncertain" if ambiguous_on_failure else "failed"
             error = type(exc).__name__
         with anyio.CancelScope(shield=True):
@@ -1199,6 +1209,7 @@ class _PlanRun:
             try:
                 output = await tool.call(arguments, context=context)
             except Exception as exc:
+                _LOGGER.debug("Workflow tool invocation raised exception", exc_info=True)
                 failure = exc
             finally:
                 group.cancel_scope.cancel()
@@ -1248,7 +1259,7 @@ class _PlanRun:
             if scope.cancelled_caught:
                 _LOGGER.warning("Workflow progress notification exceeded its timeout")
         except Exception as exc:
-            _LOGGER.warning("Workflow progress notification failed (%s)", type(exc).__name__)
+            _LOGGER.warning("Workflow progress notification failed (%s)", type(exc).__name__, exc_info=True)
 
 
 def _ordered(value: Any) -> Any:

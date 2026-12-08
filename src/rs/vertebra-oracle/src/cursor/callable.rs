@@ -181,7 +181,6 @@ pub(crate) struct PreparedCallable {
     pub(crate) return_var: Option<Py<PyAny>>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_callable(
     py: Python<'_>,
     name: &str,

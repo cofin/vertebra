@@ -20,6 +20,15 @@ from typing import Any, Literal
 
 import msgspec
 
+from vertebra._vertebra import AsyncHttpClient
+from vertebra.agent import Agent, AgentRuntime, TurnRequest
+from vertebra.agent.agents import AgentMessage
+from vertebra.agent.providers.anthropic import AnthropicProvider
+from vertebra.agent.providers.bedrock import BedrockProvider
+from vertebra.agent.providers.chat import OpenAICompatibleProvider
+from vertebra.agent.providers.google import GoogleGenAIProvider
+from vertebra.agent.providers.ollama import OllamaProvider
+from vertebra.agent.providers.responses import OpenAIProvider
 from vertebra.utils.serializers import encode_json, encode_json_bytes
 
 __all__ = ("ProviderStreamResult", "benchmark_provider_stream", "main")
@@ -148,14 +157,6 @@ async def _serve(dialect: str, tokens: int, mode: str) -> None:
 
 
 def _provider(dialect: str, url: str) -> Any:
-    from vertebra._vertebra import AsyncHttpClient
-    from vertebra.agent.providers.anthropic import AnthropicProvider
-    from vertebra.agent.providers.bedrock import BedrockProvider
-    from vertebra.agent.providers.chat import OpenAICompatibleProvider
-    from vertebra.agent.providers.google import GoogleGenAIProvider
-    from vertebra.agent.providers.ollama import OllamaProvider
-    from vertebra.agent.providers.responses import OpenAIProvider
-
     client = AsyncHttpClient(trust_env=False)
     factories: dict[str, Callable[[], Any]] = {
         "openai_chat": lambda: OpenAICompatibleProvider("bench", profile="vllm", base_url=url, client=client),
@@ -176,9 +177,6 @@ def _provider(dialect: str, url: str) -> Any:
 
 
 async def _consume(dialect: str, url: str, seam: str) -> None:
-    from vertebra.agent import Agent, AgentRuntime, TurnRequest
-    from vertebra.agent.agents import AgentMessage
-
     provider = _provider(dialect, url)
     if seam == "turn":
         async for _ in AgentRuntime(Agent(name="bench"), model_provider=provider).stream_turn(TurnRequest(prompt="go")):

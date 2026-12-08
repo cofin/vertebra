@@ -58,9 +58,7 @@ class PostgresColumn(msgspec.Struct, frozen=True, gc=False):
 
     def __post_init__(self) -> None:
         """Validate column descriptor types and integer bounds."""
-        if not isinstance(self.name, str):
-            msg = "PostgresColumn.name must be a str"
-            raise TypeError(msg)
+        _validate_str(self.name, "PostgresColumn.name must be a str")
         _validate_int(self.type_oid, "type_oid", 1, _U32_MAX)
         _validate_int(self.format, "format", 0, 1)
         _validate_int(self.type_modifier, "type_modifier", _I32_MIN, _I32_MAX)
@@ -79,12 +77,12 @@ class PostgresQueryResult(msgspec.Struct, frozen=True, gc=False):
 
     def __post_init__(self) -> None:
         """Validate column/row tuple types, row width parity, and command metadata."""
-        if not isinstance(self.columns, tuple) or not all(isinstance(col, PostgresColumn) for col in self.columns):
-            msg = "PostgresQueryResult.columns must be a tuple of PostgresColumn"
-            raise TypeError(msg)
-        if not isinstance(self.rows, tuple):
-            msg = "PostgresQueryResult.rows must be a tuple of row tuples"
-            raise TypeError(msg)
+        _validate_tuple(
+            self.columns,
+            "PostgresQueryResult.columns must be a tuple of PostgresColumn",
+            item_type=PostgresColumn,
+        )
+        _validate_tuple(self.rows, "PostgresQueryResult.rows must be a tuple of row tuples")
         expected_width = len(self.columns)
         scalar_types = _SCALAR_RESULT_TYPES
         for row in self.rows:
@@ -98,9 +96,7 @@ class PostgresQueryResult(msgspec.Struct, frozen=True, gc=False):
                 if type(cell) not in scalar_types:
                     _reject_nested_parameter(cell)
         _validate_int(self.affected_rows, "affected_rows", 0, _U64_MAX)
-        if not isinstance(self.command_tag, str):
-            msg = "PostgresQueryResult.command_tag must be a str"
-            raise TypeError(msg)
+        _validate_str(self.command_tag, "PostgresQueryResult.command_tag must be a str")
         if self.transaction_status not in ("I", "T", "E"):
             msg = "PostgresQueryResult.transaction_status must be 'I', 'T', or 'E'"
             raise ValueError(msg)
@@ -117,12 +113,8 @@ class PostgresArrowResult(msgspec.Struct, frozen=True):
     def __post_init__(self) -> None:
         """Validate row_count bounds, column label tuple, and buffer/used_shm parity."""
         _validate_int(self.row_count, "row_count", 0, _U64_MAX)
-        if not isinstance(self.used_shm, bool):
-            msg = "PostgresArrowResult.used_shm must be a bool"
-            raise TypeError(msg)
-        if not isinstance(self.columns, tuple) or not all(isinstance(col, str) for col in self.columns):
-            msg = "PostgresArrowResult.columns must be a tuple of str"
-            raise TypeError(msg)
+        _validate_bool(self.used_shm, "PostgresArrowResult.used_shm must be a bool")
+        _validate_tuple(self.columns, "PostgresArrowResult.columns must be a tuple of str", item_type=str)
         if not self.used_shm:
             if type(self.buffer) is not bytes:
                 msg = "PostgresArrowResult.buffer must be exact bytes when used_shm is False"
@@ -164,12 +156,9 @@ class PgArray(msgspec.Struct, frozen=True, gc=False):
 
     def __post_init__(self) -> None:
         """Validate array rank, dimension bounds, lower bounds, and flat element count."""
-        if not isinstance(self.values, tuple):
-            msg = "PgArray.values must be a tuple"
-            raise TypeError(msg)
-        if not isinstance(self.dimensions, tuple) or not isinstance(self.lower_bounds, tuple):
-            msg = "PgArray.dimensions and lower_bounds must be tuples"
-            raise TypeError(msg)
+        _validate_tuple(self.values, "PgArray.values must be a tuple")
+        _validate_tuple(self.dimensions, "PgArray.dimensions and lower_bounds must be tuples")
+        _validate_tuple(self.lower_bounds, "PgArray.dimensions and lower_bounds must be tuples")
         _validate_int(self.element_oid, "element_oid", 1, _U32_MAX)
         rank = len(self.dimensions)
         if rank > 6:
@@ -212,20 +201,14 @@ class PgComposite(msgspec.Struct, frozen=True, gc=False):
     def __post_init__(self) -> None:
         """Validate composite OID, field names, field OIDs, and value parity."""
         _validate_int(self.type_oid, "type_oid", 1, _U32_MAX)
-        if (
-            not isinstance(self.field_names, tuple)
-            or not isinstance(self.field_oids, tuple)
-            or not isinstance(self.values, tuple)
-        ):
-            msg = "PgComposite field_names, field_oids, and values must be tuples"
-            raise TypeError(msg)
+        _validate_tuple(self.field_names, "PgComposite field_names, field_oids, and values must be tuples")
+        _validate_tuple(self.field_oids, "PgComposite field_names, field_oids, and values must be tuples")
+        _validate_tuple(self.values, "PgComposite field_names, field_oids, and values must be tuples")
         if not (len(self.field_names) == len(self.field_oids) == len(self.values)):
             msg = "PgComposite field_names, field_oids, and values must have equal length"
             raise ValueError(msg)
         for name in self.field_names:
-            if not isinstance(name, str):
-                msg = "PgComposite field_names must contain str values"
-                raise TypeError(msg)
+            _validate_str(name, "PgComposite field_names must contain str values")
         for oid in self.field_oids:
             _validate_int(oid, "field_oid", 1, _U32_MAX)
         for item in self.values:
@@ -362,8 +345,7 @@ class PgJson(msgspec.Struct, frozen=True, gc=False):
                     msg = "PgJson does not allow cyclic containers"
                     raise ValueError(msg)
                 next_ancestors = ancestors | {node_id}
-                for item in node:
-                    stack.append((item, next_ancestors))
+                stack.extend((item, next_ancestors) for item in node)
                 continue
             if isinstance(node, dict):
                 node_id = id(node)
@@ -416,9 +398,7 @@ class PgVector(msgspec.Struct, frozen=True, gc=False):
         if self.kind not in ("vector", "halfvec"):
             msg = "PgVector.kind must be 'vector' or 'halfvec'"
             raise ValueError(msg)
-        if not isinstance(self.values, tuple):
-            msg = "PgVector.values must be a tuple"
-            raise TypeError(msg)
+        _validate_tuple(self.values, "PgVector.values must be a tuple")
         dim = len(self.values)
         if dim < 1 or dim > 16000:
             msg = f"PgVector dimension {dim} must be between 1 and 16000 inclusive"
@@ -426,7 +406,7 @@ class PgVector(msgspec.Struct, frozen=True, gc=False):
         max_abs = _F16_MAX if self.kind == "halfvec" else _F32_MAX
         need_float_copy = False
         for item in self.values:
-            if isinstance(item, bool) or not isinstance(item, (int, float)):
+            if isinstance(item, bool):
                 msg = "PgVector elements must be finite int or float values (not bool)"
                 raise TypeError(msg)
             fval = float(item)
@@ -462,30 +442,14 @@ class PostgresErrorInfo(msgspec.Struct, frozen=True, gc=False):
     def __post_init__(self) -> None:
         """Validate SQLSTATE, message, severity, and diagnostic key-value pairs."""
         if self.sqlstate is not None:
-            if not isinstance(self.sqlstate, str):
-                msg = "PostgresErrorInfo.sqlstate must be str or None"
-                raise TypeError(msg)
+            _validate_str(self.sqlstate, "PostgresErrorInfo.sqlstate must be str or None")
             if len(self.sqlstate) != 5 or not self.sqlstate.isascii():
                 msg = "PostgresErrorInfo.sqlstate must be a 5-character ASCII string"
                 raise ValueError(msg)
-        if not isinstance(self.message, str):
-            msg = "PostgresErrorInfo.message must be a str"
-            raise TypeError(msg)
-        if self.severity is not None and not isinstance(self.severity, str):
-            msg = "PostgresErrorInfo.severity must be str or None"
-            raise TypeError(msg)
-        if not isinstance(self.diagnostics, tuple):
-            msg = "PostgresErrorInfo.diagnostics must be a tuple of (str, str) pairs"
-            raise TypeError(msg)
-        for pair in self.diagnostics:
-            if (
-                not isinstance(pair, tuple)
-                or len(pair) != 2
-                or not isinstance(pair[0], str)
-                or not isinstance(pair[1], str)
-            ):
-                msg = "Each diagnostic entry must be a (str, str) tuple"
-                raise TypeError(msg)
+        _validate_str(self.message, "PostgresErrorInfo.message must be a str")
+        if self.severity is not None:
+            _validate_str(self.severity, "PostgresErrorInfo.severity must be str or None")
+        _validate_diagnostics(self.diagnostics)
 
 
 class PostgresPipelineOperation(msgspec.Struct, frozen=True, gc=False):
@@ -498,12 +462,8 @@ class PostgresPipelineOperation(msgspec.Struct, frozen=True, gc=False):
 
     def __post_init__(self) -> None:
         """Validate SQL text, parameters tuple, parameter_oids parity, and projection kind."""
-        if not isinstance(self.sql, str):
-            msg = "PostgresPipelineOperation.sql must be a str"
-            raise TypeError(msg)
-        if not isinstance(self.parameters, tuple):
-            msg = "PostgresPipelineOperation.parameters must be a tuple"
-            raise TypeError(msg)
+        _validate_str(self.sql, "PostgresPipelineOperation.sql must be a str")
+        _validate_tuple(self.parameters, "PostgresPipelineOperation.parameters must be a tuple")
         if self.kind not in ("execute", "select"):
             msg = "PostgresPipelineOperation.kind must be 'execute' or 'select'"
             raise ValueError(msg)
@@ -513,9 +473,7 @@ class PostgresPipelineOperation(msgspec.Struct, frozen=True, gc=False):
             else:
                 _reject_nested_parameter(param)
         if self.parameter_oids is not None:
-            if not isinstance(self.parameter_oids, tuple):
-                msg = "PostgresPipelineOperation.parameter_oids must be a tuple or None"
-                raise TypeError(msg)
+            _validate_tuple(self.parameter_oids, "PostgresPipelineOperation.parameter_oids must be a tuple or None")
             if len(self.parameter_oids) != len(self.parameters):
                 msg = "parameter_oids length must match parameters length"
                 raise ValueError(msg)
@@ -538,21 +496,22 @@ class PostgresPipelineOutcome(msgspec.Struct, frozen=True, gc=False):
     def __post_init__(self) -> None:
         """Validate outcome status discriminant and mutually exclusive payload fields."""
         _validate_int(self.index, "index", 0, _I32_MAX)
-        if self.status == "result":
+        status: object = self.status
+        if status == "result":
             if not isinstance(self.result, PostgresQueryResult):
                 msg = "status='result' requires a PostgresQueryResult"
                 raise ValueError(msg)
             if self.error is not None or self.failed_index is not None:
                 msg = "status='result' must have error=None and failed_index=None"
                 raise ValueError(msg)
-        elif self.status == "error":
+        elif status == "error":
             if not isinstance(self.error, PostgresErrorInfo):
                 msg = "status='error' requires a PostgresErrorInfo"
                 raise ValueError(msg)
             if self.result is not None or self.failed_index is not None:
                 msg = "status='error' must have result=None and failed_index=None"
                 raise ValueError(msg)
-        elif self.status == "skipped":
+        elif status == "skipped":
             if self.failed_index is None:
                 msg = "status='skipped' requires failed_index"
                 raise ValueError(msg)
@@ -564,7 +523,7 @@ class PostgresPipelineOutcome(msgspec.Struct, frozen=True, gc=False):
                 msg = "status='skipped' must have result=None and error=None"
                 raise ValueError(msg)
         else:
-            msg = f"Invalid PostgresPipelineOutcome.status: {self.status!r}"
+            msg = f"Invalid PostgresPipelineOutcome.status: {status!r}"
             raise ValueError(msg)
 
 
@@ -591,9 +550,7 @@ class PostgresReplicationIdentity(msgspec.Struct, frozen=True, gc=False):
             ("slot", self.slot),
             ("publication_fingerprint", self.publication_fingerprint),
         ):
-            if not isinstance(value, str):
-                msg = f"PostgresReplicationIdentity.{field_name} must be a str"
-                raise TypeError(msg)
+            _validate_str(value, f"PostgresReplicationIdentity.{field_name} must be a str")
             if not value or not value.strip() or "\x00" in value:
                 msg = f"PostgresReplicationIdentity.{field_name} must be a non-empty str without NUL bytes"
                 raise ValueError(msg)
@@ -619,19 +576,15 @@ class PostgresReplicationRecord(msgspec.Struct, frozen=True):
 
     def __post_init__(self) -> None:
         """Validate replication record kind, dictionary payload, LSN bounds, and generation."""
-        if not isinstance(self.kind, str):
-            msg = "PostgresReplicationRecord.kind must be a str"
-            raise TypeError(msg)
+        _validate_str(self.kind, "PostgresReplicationRecord.kind must be a str")
         if self.kind not in _REPLICATION_RECORD_KINDS:
             msg = f"Invalid PostgresReplicationRecord.kind: {self.kind!r}"
             raise ValueError(msg)
-        if not isinstance(self.payload, dict):
-            msg = "PostgresReplicationRecord.payload must be a dict"
-            raise TypeError(msg)
-        for key in self.payload:
-            if not isinstance(key, str):
-                msg = "PostgresReplicationRecord.payload keys must be str"
-                raise TypeError(msg)
+        _validate_dict_str_keys(
+            self.payload,
+            "PostgresReplicationRecord.payload must be a dict",
+            "PostgresReplicationRecord.payload keys must be str",
+        )
         if self.commit_end_lsn is not None:
             _validate_int(self.commit_end_lsn, "commit_end_lsn", 0, _U64_MAX)
         _validate_int(self.generation, "generation", 0)
@@ -701,11 +654,49 @@ _REPLICATION_RECORD_KINDS: Final[frozenset[str]] = frozenset(
 )
 
 
-def _project_public_row(row: tuple[PostgresValue, ...]) -> tuple[PostgresValue, ...]:
-    """Map only top-level PgJson(None) cells to None for high-level public driver rows."""
-    if not any(isinstance(cell, PgJson) and cell.value is None for cell in row):
-        return row
-    return tuple(None if isinstance(cell, PgJson) and cell.value is None else cell for cell in row)
+def _validate_str(value: object, message: str) -> None:
+    """Validate that value is an instance of str."""
+    if not isinstance(value, str):
+        raise TypeError(message)
+
+
+def _validate_bool(value: object, message: str) -> None:
+    """Validate that value is an instance of bool."""
+    if not isinstance(value, bool):
+        raise TypeError(message)
+
+
+def _validate_tuple(value: object, message: str, *, item_type: type[object] | None = None) -> None:
+    """Validate that value is a tuple and optionally that every element matches item_type."""
+    if not isinstance(value, tuple):
+        raise TypeError(message)
+    if item_type is not None and not all(isinstance(item, item_type) for item in value):
+        raise TypeError(message)
+
+
+def _validate_diagnostics(diagnostics: object) -> None:
+    """Validate that diagnostics is a tuple of (str, str) pairs."""
+    if not isinstance(diagnostics, tuple):
+        msg = "PostgresErrorInfo.diagnostics must be a tuple of (str, str) pairs"
+        raise TypeError(msg)
+    for pair in diagnostics:
+        if (
+            not isinstance(pair, tuple)
+            or len(pair) != 2
+            or not isinstance(pair[0], str)
+            or not isinstance(pair[1], str)
+        ):
+            msg = "Each diagnostic entry must be a (str, str) tuple"
+            raise TypeError(msg)
+
+
+def _validate_dict_str_keys(value: object, dict_message: str, key_message: str) -> None:
+    """Validate that value is a dict whose keys are all str."""
+    if not isinstance(value, dict):
+        raise TypeError(dict_message)
+    for key in value:
+        if not isinstance(key, str):
+            raise TypeError(key_message)
 
 
 def _validate_int(

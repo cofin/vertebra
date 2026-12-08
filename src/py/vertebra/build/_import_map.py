@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from vertebra import __version__
 from vertebra.build._config import JsConfig
 from vertebra.utils.serializers import decode_json, format_json
 
@@ -209,8 +210,6 @@ def _resolve_client_version(package_json_path: Path | None = None) -> str:
     try:
         return importlib.metadata.version("vertebra-core")
     except importlib.metadata.PackageNotFoundError:
-        from vertebra import __version__
-
         return __version__
 
 

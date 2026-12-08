@@ -116,3 +116,6 @@ required-features = ["gcp"]
 [[test]]
 name = "postgres_vector_tests"
 required-features = ["codecs-pg"]
+
+[lints]
+workspace = true

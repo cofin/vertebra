@@ -67,7 +67,10 @@ async fn test_dispatch_sends_to_bridge() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_complete_unblocks_hyper() {
     let _guard = crate::lock_bridge();
     ensure_bridge();
@@ -484,7 +487,10 @@ async fn shm_reader_stops_and_joins_before_reclaim_and_drains_after_respawn() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
 async fn test_bridge_256_concurrent_requests_complete_via_direct_response_sink_without_deadlock() {
     use vertebra_core::bridge::BridgeResponse;
     use vertebra_http::dispatcher::DispatchBackend;

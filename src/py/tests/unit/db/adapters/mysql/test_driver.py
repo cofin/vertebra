@@ -841,13 +841,9 @@ def _raise_with_cause(outer: Exception, cause: Exception) -> Exception:
         (lambda: _FakeMySQLError("Lost connection during query", vendor_code=2013), 2013, True),
         (lambda: _FakeMySQLError(2013, "Lost connection"), 2013, True),
         (
-            lambda: (
-                RuntimeError("outer")
-                if False
-                else _raise_with_cause(
-                    _FakeMySQLError("wrapped"),
-                    _FakeMySQLError("inner gone away", vendor_code=2006),
-                )
+            lambda: _raise_with_cause(
+                _FakeMySQLError("wrapped"),
+                _FakeMySQLError("inner gone away", vendor_code=2006),
             ),
             2006,
             True,

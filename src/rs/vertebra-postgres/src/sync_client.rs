@@ -663,7 +663,6 @@ impl Drop for OwnedBusyGuard {
 }
 
 /// Shared 25-parameter constructor validator used by both `SyncPostgresClient` and `AsyncPostgresClient`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_validated_config(
     py: Python<'_>,
     user: String,
@@ -1411,7 +1410,6 @@ impl SyncPostgresClient {
         cloud_auth_options = None,
         iam_auth_options = None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         py: Python<'_>,
         user: String,
@@ -1763,7 +1761,6 @@ impl SyncPostgresClient {
         threshold_rows = 256,
         max_result_bytes = 268435456
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn select_to_arrow(
         &self,
         py: Python<'_>,

@@ -288,7 +288,7 @@ class ToolRegistry:
 
     def validate_ui_links(self, *, allowed_mime_types: Sequence[str] = (UI_MIME_TYPE,)) -> None:
         """Verify all ``ui://`` resources and tool UI resource links resolve with allowed MIME types."""
-        allowed = {_normalize_mime_type(mime) for mime in allowed_mime_types if isinstance(mime, str) and mime.strip()}
+        allowed = {_normalize_mime_type(mime) for mime in allowed_mime_types if mime.strip()}
 
         for res in self._resources.values():
             if res.uri.startswith("ui://") and _normalize_mime_type(res.mimeType) not in allowed:
@@ -584,9 +584,12 @@ class ToolRegistry:
 
 def _project_tool(spec: ToolSpec, *, apps_enabled: bool) -> dict[str, Any]:
     """Build the MCP tool mapping for ``spec``."""
-    item: dict[str, Any] = {"name": spec.name, "description": spec.description, "inputSchema": spec.input_schema}
-    if spec.title is not None:
-        item["title"] = spec.title
+    item: dict[str, Any] = {
+        "name": spec.name,
+        "description": spec.description,
+        "inputSchema": spec.input_schema,
+        "title": spec.title,
+    }
     if spec.output_schema is not None:
         item["outputSchema"] = spec.output_schema
     annotations = spec.annotations.to_mcp_dict()

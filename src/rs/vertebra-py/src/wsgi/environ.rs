@@ -608,7 +608,6 @@ impl WsgiEnviron {
 impl WsgiEnviron {
     #[staticmethod]
     #[pyo3(signature = (*, method="GET", path="/", query_string="", headers=None, body=None, server_name="localhost", server_port=8000, url_scheme="http"))]
-    #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         method: &str,
         path: &str,

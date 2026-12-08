@@ -10,6 +10,7 @@ import threading
 import time
 import types
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -503,7 +504,6 @@ def test_embedding_broker_multi_loop_thread_isolation() -> None:
         config=EmbeddingBrokerConfig(coalesce_window_ms=1.0, bulk_chunk_size=2, isolate_gil_subprocess=False),
     )
     results: dict[int, list[float]] = {}
-    errors: list[BaseException] = []
     start_barrier = threading.Barrier(2)
 
     def worker(idx: int) -> None:
@@ -514,18 +514,13 @@ def test_embedding_broker_multi_loop_thread_isolation() -> None:
             results[idx] = [single.to_list()[0], float(batch.count)]
             await broker.close()
 
-        try:
-            asyncio.run(_run())
-        except BaseException as exc:
-            errors.append(exc)
+        asyncio.run(_run())
 
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=10.0)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(worker, i) for i in range(2)]
+        for fut in futures:
+            fut.result(timeout=10.0)
 
-    assert not errors
     assert results[0][1] == 2.0
     assert results[1][1] == 2.0
 
@@ -556,10 +551,11 @@ async def test_embedding_broker_sidecar_shm_cleanup_and_crash_recovery(monkeypat
         assert _current_pid_shm_entries() == []
 
         state = healthy._state_for_loop()
-        assert state.subprocess is not None
-        first_pid = state.subprocess.pid
-        state.subprocess.kill()
-        await state.subprocess.wait()
+        initial_proc = state.subprocess
+        assert initial_proc is not None
+        first_pid = initial_proc.pid
+        initial_proc.kill()
+        await initial_proc.wait()
         recovered = await healthy.submit_batch_in_subprocess(["recovered-item"])
         assert recovered.count == 1
         assert state.subprocess is not None and state.subprocess.pid != first_pid

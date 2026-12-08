@@ -15,7 +15,12 @@ from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json_bytes
 from vertebra.utils.type_guards import is_msgspec_struct
 
-__all__ = ()
+__all__ = (
+    "_ProviderStream",
+    "_consume_sync_iterator_chunk",
+    "_unlink_arrow_shm",
+    "_write_vtbarrow_cursor",
+)
 
 
 class _ProviderStream:

@@ -35,7 +35,7 @@ You are a write-enabled specialist executing fixes and implementations in `pytho
 ## Scope
 
 - Paths: `[areas.python-framework]` in [`areas.toml`](../skills/review-core/references/areas.toml).
-- Checklist: `PY-01`..`PY-12` in [`checklist.md`](../skills/review-core/references/checklist.md).
+- Checklist: `PY-01`..`PY-14` in [`checklist.md`](../skills/review-core/references/checklist.md).
 - Rulebook: [Module and class layout](../bundles/knowledge/patterns/python/module-and-class-layout.md).
 
 # Responsibilities

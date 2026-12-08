@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal, cast
 
 import pytest
@@ -410,27 +411,20 @@ def test_change_feed_concurrent_publish_event_assigns_unique_contiguous_ids(spil
     barrier = threading.Barrier(num_threads)
     results_lock = threading.Lock()
     published: list[tuple[str, Any]] = []
-    errors: list[BaseException] = []
 
     def _worker(worker_id: int) -> None:
-        try:
-            barrier.wait(timeout=5.0)
-            local_results = [
-                feed.publish_event("INSERT", {"worker": worker_id, "seq": seq}) for seq in range(events_per_thread)
-            ]
-            with results_lock:
-                published.extend(local_results)
-        except BaseException as exc:
-            with results_lock:
-                errors.append(exc)
+        barrier.wait(timeout=5.0)
+        local_results = [
+            feed.publish_event("INSERT", {"worker": worker_id, "seq": seq}) for seq in range(events_per_thread)
+        ]
+        with results_lock:
+            published.extend(local_results)
 
-    threads = [threading.Thread(target=_worker, args=(idx,)) for idx in range(num_threads)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=10.0)
+    with ThreadPoolExecutor(max_workers=num_threads) as executor:
+        futures = [executor.submit(_worker, idx) for idx in range(num_threads)]
+        for fut in futures:
+            fut.result(timeout=10.0)
 
-    assert not errors
     assert len(published) == total_events
     event_ids = [evt.event_id for _, evt in published]
     assert len(set(event_ids)) == total_events

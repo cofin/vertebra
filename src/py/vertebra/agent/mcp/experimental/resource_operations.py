@@ -214,23 +214,27 @@ class ResourceOperationsBinding:
         mime_type = contents.get("mimeType")
         if not isinstance(mime_type, str) or not mime_type:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="contents requires a MIME type"))
-        try:
-            if "text" in contents:
-                text = contents["text"]
-                if not isinstance(text, str) or len(text) > self._max_bytes:
-                    raise ValueError
-                data = text.encode()
-            else:
-                blob = contents["blob"]
-                if not isinstance(blob, str) or len(blob) > 4 * ((self._max_bytes + 2) // 3):
-                    raise ValueError
+        if "text" in contents:
+            text = contents["text"]
+            if not isinstance(text, str) or len(text) > self._max_bytes:
+                raise JSONRPCException(
+                    JSONRPCError(code=INVALID_PARAMS, message="Invalid or oversized resource contents")
+                )
+            data = text.encode()
+        else:
+            blob = contents["blob"]
+            if not isinstance(blob, str) or len(blob) > 4 * ((self._max_bytes + 2) // 3):
+                raise JSONRPCException(
+                    JSONRPCError(code=INVALID_PARAMS, message="Invalid or oversized resource contents")
+                )
+            try:
                 data = base64.b64decode(blob, validate=True)
-            if len(data) > self._max_bytes:
-                raise ValueError
-        except (ValueError, binascii.Error) as exc:
-            raise JSONRPCException(
-                JSONRPCError(code=INVALID_PARAMS, message="Invalid or oversized resource contents")
-            ) from exc
+            except (ValueError, binascii.Error) as exc:
+                raise JSONRPCException(
+                    JSONRPCError(code=INVALID_PARAMS, message="Invalid or oversized resource contents")
+                ) from exc
+        if len(data) > self._max_bytes:
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Invalid or oversized resource contents"))
         return ResourceRevision(
             revision=token_urlsafe(18), mime_type=mime_type, data=data, last_modified=datetime.now(UTC)
         )

@@ -152,11 +152,12 @@ lanes = { default = 8, embeddings = 1 }
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
     captured: dict[str, Any] = {}
-    monkeypatch.setattr(
-        cli_run_mod,
-        "run_supervisor",
-        lambda *, env, **_kw: captured.update({"env": dict(env)}) or 0,
-    )
+
+    def _fake_run_supervisor(*, env: dict[str, str], **_kw: Any) -> int:
+        captured["env"] = dict(env)
+        return 0
+
+    monkeypatch.setattr(cli_run_mod, "run_supervisor", _fake_run_supervisor)
     res = runner.invoke(cli, ["run", "demo:app", "--no-banner"])
     assert res.exit_code == 0, res.output
     assert captured["env"]["VERTEBRA_WITH_WORKERS"] == "1"

@@ -726,7 +726,7 @@ describe("LiveState ticket transport", () => {
   });
 
   it("does not open or replay a pending ticket request after logout during token refresh", async () => {
-    let finishRefresh: (refreshed: boolean) => void = () => {};
+    let finishRefresh: ((refreshed: boolean) => void) | undefined;
     let token: string | null = "expired-token";
     const onUnauthorized = vi.fn(
       () =>
@@ -751,6 +751,7 @@ describe("LiveState ticket transport", () => {
     token = null;
     dispose();
     expect(signal?.aborted).toBe(true);
+    if (!finishRefresh) throw new Error("expected refresh callback");
     finishRefresh(true);
     await vi.advanceTimersByTimeAsync(100_000);
     expect(fetch).toHaveBeenCalledTimes(1);

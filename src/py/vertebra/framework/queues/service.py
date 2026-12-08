@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import logging
 import threading
 import time
 import urllib.parse
@@ -37,6 +38,8 @@ if TYPE_CHECKING:
     from vertebra.framework.queues.scheduler import CronScheduler
 
 __all__ = ("QueueService",)
+
+_logger = logging.getLogger(__name__)
 
 
 class QueueService:
@@ -343,7 +346,6 @@ class QueueService:
             ack_res = await self._backend.ack(envelope)
             if outcome is not None:
                 outcome.status = "fenced" if ack_res is False else "acked"
-            return result
         except TaskReleasedError:
             if outcome is not None:
                 outcome.status = "released"
@@ -371,6 +373,8 @@ class QueueService:
                 outcome.status = "failed"
                 outcome.dead_lettered = dlq_entry is not None
             raise
+        else:
+            return result
 
     async def drain_once(
         self,
@@ -406,7 +410,6 @@ class QueueService:
                 if result is TASK_RELEASED:
                     return TASK_RELEASED
                 await self._backend.ack(envelope)
-                return result
             except TaskReleasedError:
                 return TASK_RELEASED
             except asyncio.CancelledError:
@@ -425,6 +428,8 @@ class QueueService:
                 if delay > 0:
                     await asyncio.sleep(delay)
                 attempt += 1
+            else:
+                return result
 
     async def run_due_schedules(
         self,
@@ -461,6 +466,7 @@ class QueueService:
                 try:
                     await ctx.aclose()
                 except BaseException as exc:
+                    _logger.debug("QueueService DI context close raised exception", exc_info=True)
                     if first_exc is None:
                         first_exc = exc
         finally:

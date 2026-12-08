@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import logging
 import threading
 import time
 import uuid
@@ -50,6 +51,8 @@ __all__ = (
     "PostgresEventQueueStore",
     "PostgresSyncEventsBackend",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class PostgresEventQueueStore(BaseEventQueueStore["PostgresSyncConfig | PostgresAsyncConfig"]):
@@ -417,6 +420,7 @@ class PostgresSyncEventsBackend(SyncEventBackendProtocol):
                     self._raw_queues[ev_ch].append(event)
                     self._cond.notify_all()
         except BaseException as exc:
+            _logger.debug("PostgreSQL sync event pump raised exception", exc_info=True)
             with self._cond:
                 self._pump_error = exc
                 self._cond.notify_all()
@@ -670,6 +674,7 @@ class PostgresAsyncEventsBackend(AsyncEventBackendProtocol):
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
+            _logger.debug("PostgreSQL async event pump raised exception", exc_info=True)
             self._pump_error = exc
 
 
@@ -678,8 +683,7 @@ _SPILL_KEY = "__vtb_spilled__"
 
 def _encode_spill_wakeup(event_id: str) -> str:
     """Encode a compact LISTEN/NOTIFY wakeup pointer referencing a spilled queue row."""
-    raw = encode_json({"event_id": event_id, _SPILL_KEY: True})
-    return raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    return encode_json({"event_id": event_id, _SPILL_KEY: True})
 
 
 def _decode_spill_marker(raw_payload: Any) -> str | None:
@@ -735,7 +739,7 @@ def _decode_pg_notify_event(event_channel: str, raw_payload: Any) -> EventMessag
     return EventMessage(
         event_id=decoded.event_id,
         channel=event_channel,
-        payload=decoded.payload if isinstance(decoded.payload, dict) else {"value": decoded.payload},
+        payload=decoded.payload,
         metadata=decoded.metadata if isinstance(decoded.metadata, dict) else None,
         attempts=1,
         available_at=now,

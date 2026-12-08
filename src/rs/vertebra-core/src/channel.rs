@@ -144,7 +144,10 @@ impl AsRef<[u8]> for SlotView {
 pub struct SpscRing {
     /// Keeps the shared memory region alive for the lifetime of the ring.
     /// Not accessed directly after construction, but the Arc prevents deallocation.
-    #[allow(dead_code)] // Intentional: Arc kept alive for memory lifetime, not accessed
+    #[allow(
+        dead_code,
+        reason = "Arc<ShmRegion> is retained to keep the shared memory mapping alive for the ring lifetime"
+    )]
     region: Arc<ShmRegion>,
     header: *mut ShmHeader,
     data: *mut u8,
@@ -1328,7 +1331,10 @@ impl AsRef<[u8]> for MpmcSlotView {
 pub struct MpmcRing {
     /// Keeps the shared memory region alive for the lifetime of the ring.
     /// Not accessed directly after construction, but the Arc prevents deallocation.
-    #[allow(dead_code)] // Intentional: Arc kept alive for memory lifetime, not accessed
+    #[allow(
+        dead_code,
+        reason = "Arc<ShmRegion> is retained to keep the shared memory mapping alive for the ring lifetime"
+    )]
     region: Arc<ShmRegion>,
     header: *mut ShmHeader,
     sequences: *mut CacheLine<AtomicU64>,

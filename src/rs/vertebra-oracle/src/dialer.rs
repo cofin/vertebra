@@ -983,7 +983,7 @@ fn dial_oracledb_inner(
         relay_bundle = Some((upstream_sock, guard));
         local_str
     } else {
-        resolved.connect_string.clone()
+        resolved.connect_string
     };
 
     ora_cfg = ora_cfg

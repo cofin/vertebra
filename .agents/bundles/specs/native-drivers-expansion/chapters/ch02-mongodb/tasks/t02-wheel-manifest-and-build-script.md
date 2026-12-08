@@ -44,7 +44,7 @@ sources:
     resource: tools/scripts/check_package_metadata.py
     title: "Required PyPI metadata verifier"
   - id: packaging-split
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md
+    resource: src/py/tests/unit/build/packaging/test_extension_wheels.py
     title: "Post-cleanup test_extension_wheels.py isolation test location"
   - id: root-pyproject
     resource: pyproject.toml
@@ -109,5 +109,5 @@ cargo check --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --quiet
 [^redis-pyproject]: `src/rs/vertebra-redis/pyproject.toml` — Companion maturin manifest template.
 [^redis-build]: `src/rs/vertebra-redis/build.rs` — PyO3 link-arg and Unix rpath build script.
 [^metadata-checker]: `tools/scripts/check_package_metadata.py` — Required PyPI metadata verifier.
-[^packaging-split]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md` — Post-cleanup `test_extension_wheels.py` isolation test location.
+[^packaging-split]: `src/py/tests/unit/build/packaging/test_extension_wheels.py` — Post-cleanup `test_extension_wheels.py` isolation test location.
 [^root-pyproject]: `pyproject.toml` — `[tool.bumpversion].current_version`.

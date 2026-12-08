@@ -20,7 +20,6 @@ from vertebra.db.driver._resp import (
 from vertebra.db.driver._resp import (
     parse_cluster_redirect as _shared_parse_cluster_redirect,
 )
-from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -98,16 +97,6 @@ def build_redis_client_kwargs(
 crc16_xmodem = RedisCore.crc16_xmodem
 hash_slot = RedisCore.hash_slot
 parse_cluster_redirect = RedisCore.parse_cluster_redirect
-
-
-def _reject_memory_url(url: str) -> None:
-    """Validate that the given URL is a supported Redis scheme."""
-    if url.startswith("memory://"):
-        msg = "Redis driver does not support memory:// URLs"
-        raise ImproperConfigurationError(msg)
-    if url.startswith("valkey://") or url.startswith("valkeys://"):
-        msg = "valkey:// URLs are not supported by the Redis driver; use vertebra.db.adapters.valkey instead."
-        raise ImproperConfigurationError(msg)
 
 
 def _normalize_nodes(nodes: Sequence[tuple[str, int] | str]) -> list[tuple[str, int]]:

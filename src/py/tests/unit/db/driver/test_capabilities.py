@@ -682,7 +682,8 @@ async def test_capability_protocols_static_subtyping_and_end_to_end_behavior() -
 
     raw_sync_pipe = sync_capable.pipeline()
     assert isinstance(raw_sync_pipe, SyncPipeline)
-    assert not isinstance(raw_sync_pipe, AsyncPipeline)
+    sync_pipe_obj: object = raw_sync_pipe
+    assert not isinstance(sync_pipe_obj, AsyncPipeline)
     with raw_sync_pipe as sync_pipe:
         sync_pipe.execute("INSERT INTO items VALUES (1)")
         sync_pipe.select("SELECT 1")
@@ -690,7 +691,8 @@ async def test_capability_protocols_static_subtyping_and_end_to_end_behavior() -
 
     raw_async_pipe = async_capable.pipeline()
     assert isinstance(raw_async_pipe, AsyncPipeline)
-    assert not isinstance(raw_async_pipe, SyncPipeline)
+    async_pipe_obj: object = raw_async_pipe
+    assert not isinstance(async_pipe_obj, SyncPipeline)
     async with raw_async_pipe as async_pipe:
         async_pipe.execute("INSERT INTO items VALUES (2)")
         async_pipe.select("SELECT 2")

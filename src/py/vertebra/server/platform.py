@@ -203,9 +203,10 @@ class SHMAllocationPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             try:
                 st = os.statvfs(self.shm_dir)
                 free_bytes = st.f_bavail * st.f_frsize
-                return free_bytes >= self.min_free_bytes
             except OSError:
                 return False
+            else:
+                return free_bytes >= self.min_free_bytes
         return True
 
     def allocate_anonymous_shm_fd(self, name: str, size: int) -> tuple[int, str]:
@@ -753,7 +754,7 @@ class HealthProbeServer:
             raw_backlog = self._metrics_provider()
             if inspect.isawaitable(raw_backlog):
                 raw_backlog = await raw_backlog
-            if isinstance(raw_backlog, collections.abc.Mapping) and raw_backlog:
+            if raw_backlog:
                 lines.extend(
                     (
                         "# HELP vertebra_worker_queue_backlog Pending queued task count per queue.",

@@ -1028,7 +1028,8 @@ async def test_async_redis_notification_source_nonblocking_notifier_fd(monkeypat
 
         first_event_task: asyncio.Task[tuple[str, bytes]] = asyncio.create_task(_consume_one())
         await asyncio.wait_for(ok_listener.subscribed.wait(), timeout=5.0)
-        assert source._reader_registered is True
+        reader_registered = source._reader_registered
+        assert reader_registered is True
         assert ok_listener.submitted_channels == [["jobs"]]
         ok_listener.push_message("jobs", b"wakeup-1")
         ch_name, payload_bytes = await asyncio.wait_for(first_event_task, timeout=1.0)

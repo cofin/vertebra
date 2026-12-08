@@ -17,7 +17,7 @@ description: Use when reviewing Python framework architecture, server runners, L
 ## Scope
 
 - Paths: `[areas.python-framework]` in [`areas.toml`](../review-core/references/areas.toml).
-- Checklist: `PY-01`..`PY-12` in [`checklist.md`](../review-core/references/checklist.md).
+- Checklist: `PY-01`..`PY-14` in [`checklist.md`](../review-core/references/checklist.md).
 - Ledger and finding grammar: [`ledger-format.md`](../review-core/references/ledger-format.md).
 
 ## Rulebook

@@ -300,7 +300,7 @@ class RecordingSyncConn:
         if self.scalar is not None:
             return [(self.scalar,)], (self.columns or ["val"])
         cols = self.columns or (list(self.rows[0].keys()) if self.rows else [])
-        tuple_rows = [tuple(row[col] for col in cols) if isinstance(row, dict) else tuple(row) for row in self.rows]
+        tuple_rows = [tuple(row[col] for col in cols) for row in self.rows]
         return tuple_rows, cols
 
     def select(self, sql: str, parameters: Any = None, **kwargs: Any) -> list[dict[str, Any]]:
@@ -390,7 +390,7 @@ class RecordingAsyncConn:
         _ = kwargs
         self.calls.append(("execute_with_description", sql, parameters))
         cols = self.columns or (list(self.rows[0].keys()) if self.rows else [])
-        tuple_rows = [tuple(row[col] for col in cols) if isinstance(row, dict) else tuple(row) for row in self.rows]
+        tuple_rows = [tuple(row[col] for col in cols) for row in self.rows]
         return tuple_rows, cols
 
     async def select(self, sql: str, parameters: Any = None, **kwargs: Any) -> list[dict[str, Any]]:
@@ -496,7 +496,7 @@ class InMemoryBigQueryEngine:
                 return 1
 
         if "VERTEBRA_ADK_MEMORIES" in upper:
-            if upper.startswith("INSERT ") or upper.startswith("MERGE "):
+            if upper.startswith(("INSERT ", "MERGE ")):
                 self.memories = [m for m in self.memories if m.get("id") != params.get("id")]
                 self.memories.append(dict(params))
                 return 1
@@ -542,7 +542,7 @@ class InMemoryBigQueryEngine:
             return 1
 
         if "VERTEBRA_ADK_ARTIFACTS" in upper:
-            if upper.startswith("INSERT ") or upper.startswith("MERGE "):
+            if upper.startswith(("INSERT ", "MERGE ")):
                 self.artifacts.append(dict(params))
                 return 1
             if upper.startswith("DELETE "):

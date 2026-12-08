@@ -12,6 +12,9 @@ from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
     "ParsedPostgresDsn",
+    "_normalize_unix_socket_path",
+    "_parse_bool",
+    "_parse_float",
     "parse_libpq_conninfo",
     "parse_postgres_dsn",
     "parse_query_pairs_strict",

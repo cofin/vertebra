@@ -159,7 +159,7 @@ class _BaseSHMSessionBroker:
         """Return a stable dictionary key for a lease object."""
         if isinstance(lease, (SyncConnectionLease, AsyncConnectionLease)):
             return lease.lease_id
-        if isinstance(lease, _HasLeaseId) and isinstance(lease.lease_id, str):
+        if isinstance(lease, _HasLeaseId):
             return lease.lease_id
         if isinstance(lease, _HasSlotGeneration):
             return f"{lease.slot_index}:{lease.generation}"
@@ -193,10 +193,11 @@ class _BaseSHMSessionBroker:
         if isinstance(target_lease, AsyncConnectionLease):
             target_lease.release_sync()
             return True
+        release_fn = getattr(target_lease, "release", None)
         if (
-            isinstance(target_lease, _ReleasableLease)
-            and callable(target_lease.release)
-            and not is_coroutine_callable(target_lease.release)
+            callable(release_fn)
+            and not is_coroutine_callable(release_fn)
+            and isinstance(target_lease, _ReleasableLease)
         ):
             target_lease.release()
             return True
@@ -596,9 +597,9 @@ def _validate_session_transport(transport: object) -> tuple[SessionBrokerTranspo
     if isinstance(transport, AsyncSHMBrokerTransport):
         return transport, True
     if (
-        isinstance(transport, (SyncBrokerLeaseSource, AsyncBrokerLeaseSource))
-        and callable(transport.acquire)
-        and callable(transport.quarantine)
+        callable(getattr(transport, "acquire", None))
+        and callable(getattr(transport, "quarantine", None))
+        and isinstance(transport, (SyncBrokerLeaseSource, AsyncBrokerLeaseSource))
     ):
         return transport, is_coroutine_callable(transport.acquire)
     msg = (

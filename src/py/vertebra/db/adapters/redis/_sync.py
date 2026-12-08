@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 from vertebra.db.adapters.redis.config import RedisConfig
 from vertebra.db.adapters.redis.core import (
     PubSubMessage,
-    _reject_memory_url,
     build_redis_client_kwargs,
     hash_slot,
 )
@@ -16,7 +15,7 @@ from vertebra.db.adapters.redis.notify import (
     SyncRedisNotificationSource,
 )
 from vertebra.db.driver import REDIS_DIALECT_TAG
-from vertebra.db.driver._resp_driver import _SyncRESPDriverBase
+from vertebra.db.driver._resp_driver import _reject_memory_url, _SyncRESPDriverBase
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -75,7 +74,7 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
                 listener(invalidations)
         return len(invalidations)
 
-    def delete(self, key: str) -> bool:
+    def delete(self, key: str | Sequence[str]) -> bool:
         """Delete key from Redis, returning True if key was removed."""
         keys_arg = [key] if isinstance(key, str) else list(key)
         return bool(self._run_with_client(lambda client: client.delete(keys_arg)))
@@ -133,7 +132,7 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
                 msg = PubSubMessage(kind=kind, channel=ch, payload=payload, pattern=pat)
                 messages.append(msg)
                 if self._broker is not None:
-                    cast("Any", self._broker).publish(ch, payload)
+                    self._broker.publish(ch, payload)
         return messages
 
     def reconnect(self, password: str | None = None) -> None:
@@ -153,11 +152,12 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
             try:
                 self._client.reconnect(password=token)
                 self._client_token = token
-                return
             except Exception as exc:
                 if attempt == 0 and self._is_auth_rejection(exc):
                     continue
                 raise
+            else:
+                return
 
     def notification_source(
         self,

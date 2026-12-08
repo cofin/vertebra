@@ -26,6 +26,16 @@ if TYPE_CHECKING:
 
     from vertebra.db.driver.capabilities import AsyncQueueStore
 
+__all__ = (
+    "_SqlQueueBackendBase",
+    "decode_entry_envelope",
+    "decode_envelope_bytes",
+    "envelope_to_queue_entry",
+    "error_type_and_message",
+    "pop_dead_letter_entry",
+    "unpack_queue_settings",
+)
+
 
 def envelope_to_queue_entry(envelope: TaskEnvelope) -> QueueEntry:
     """Convert a ``TaskEnvelope`` into a driver-level ``QueueEntry``."""
@@ -299,7 +309,7 @@ class _SqlQueueBackendBase:
 
     async def on_drain(self) -> None:
         """Optional drain lifecycle hook invoked when a worker enters lame-duck shutdown."""
-        return None
+        return
 
     async def close(self) -> None:
         """Close backing queue stores."""

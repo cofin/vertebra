@@ -3,6 +3,7 @@
 import asyncio
 import threading
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import anyio
@@ -627,7 +628,6 @@ def test_memory_session_store_serves_several_threads() -> None:
     threads, kept_per_thread = 4, 125
     store = MCPSessionStore(ttl_seconds=3600.0, max_sessions=threads * kept_per_thread * 2)
     uri = "file:///shared.txt"
-    failures: list[BaseException] = []
     start = threading.Barrier(threads)
 
     async def work(owner: str) -> None:
@@ -639,19 +639,13 @@ def test_memory_session_store_serves_several_threads() -> None:
             assert await store.delete(dropped.session_id, owner) == dropped
 
     def run(owner: str) -> None:
-        try:
-            start.wait()
-            asyncio.run(work(owner))
-        except BaseException as exc:
-            failures.append(exc)
+        start.wait()
+        asyncio.run(work(owner))
 
-    pool = [threading.Thread(target=run, args=(f"owner-{index}",)) for index in range(threads)]
-    for thread in pool:
-        thread.start()
-    for thread in pool:
-        thread.join()
-
-    assert failures == []
+    with ThreadPoolExecutor(max_workers=threads) as executor:
+        futures = [executor.submit(run, f"owner-{index}") for index in range(threads)]
+        for fut in futures:
+            fut.result()
     sessions = asyncio.run(store.active_sessions())
     assert len(sessions) == threads * kept_per_thread
     assert {s.owner_id for s in sessions} == {f"owner-{index}" for index in range(threads)}

@@ -221,7 +221,7 @@ def test_sync_pool_pid_reuse_transaction_pinning_saturation_and_reset_replacemen
             close_timeout=2.0,
         )
         c1 = pool.acquire()
-        assert not c1.closed
+        assert not bool(c1.closed)
         c1.begin()
         p1 = c1.query("SELECT pg_backend_pid() AS pid").rows[0][0]
         assert p1 == 4001
@@ -232,7 +232,7 @@ def test_sync_pool_pid_reuse_transaction_pinning_saturation_and_reset_replacemen
             pool.acquire()
 
         c1.close()
-        assert c1.closed
+        assert bool(c1.closed)
         with pytest.raises(InterfaceError):
             c1.query("SELECT pg_backend_pid() AS pid")
 

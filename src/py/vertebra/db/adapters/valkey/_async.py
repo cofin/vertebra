@@ -11,9 +11,6 @@ from vertebra.db.adapters.valkey.config import ValkeyConfig
 from vertebra.db.adapters.valkey.core import (
     PubSubMessage,
     ValkeyCore,
-    _build_valkey_client_config,
-    _decode_pubsub_item,
-    _reject_valkey_url,
     hash_slot,
 )
 from vertebra.db.adapters.valkey.notify import (
@@ -21,7 +18,12 @@ from vertebra.db.adapters.valkey.notify import (
     ValkeyNotifyConfig,
 )
 from vertebra.db.driver import VALKEY_DIALECT_TAG
-from vertebra.db.driver._resp_driver import _AsyncRESPDriverBase
+from vertebra.db.driver._resp_driver import (
+    _AsyncRESPDriverBase,
+    _build_valkey_client_config,
+    _decode_pubsub_item,
+    _reject_valkey_url,
+)
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -98,7 +100,7 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
     async def eval_script(
         self,
         script: str,
-        keys: Sequence[str] = (),
+        keys: Sequence[str | bytes] = (),
         args: Sequence[bytes | str | int | float] = (),
     ) -> Any:
         """Execute a Lua script via EVALSHA with automatic EVAL fallback."""
@@ -263,13 +265,14 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
             self._client_token = token
             try:
                 await self._client.ping()
-                return
             except Exception as exc:
                 if attempt == 0 and self._is_auth_rejection(exc):
                     with contextlib.suppress(Exception):
                         await self._close_client(self._client)
                     continue
                 raise
+            else:
+                return
 
     def notification_source(
         self,
@@ -375,7 +378,7 @@ class _AsyncValkeySubscriptionStream:
         if listener is None:
             return
         while not self._driver.closed:
-            msg = await listener.next_message()
+            msg: Any = await listener.next_message()
             if msg is None:
                 break
             if isinstance(msg, dict):

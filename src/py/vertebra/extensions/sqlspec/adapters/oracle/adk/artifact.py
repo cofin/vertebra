@@ -126,7 +126,7 @@ class _OracleADKArtifactSQLMixin:
             "user_id": user_id,
             "session_id": session_id or "",
             "filename": filename,
-            "version": int(reference.version) if reference.version is not None else 0,
+            "version": int(reference.version),
             "mime_type": reference.content_type,
             "canonical_uri": reference.uri,
             "custom_metadata": meta_raw,

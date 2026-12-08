@@ -62,7 +62,7 @@ class SqlTracePropagator:
     @staticmethod
     def append_sqlcommenter(
         sql: str,
-        trace: TraceContext,
+        trace: TraceContext | str,
         *,
         db_driver: str = "vertebra-pg",
         route: str | None = None,
@@ -71,7 +71,7 @@ class SqlTracePropagator:
         """Append a Google sqlcommenter trace comment for Cloud SQL / AlloyDB Query Insights."""
         if "/*traceparent=" in sql:
             return sql
-        traceparent = trace.format() if isinstance(trace, TraceContext) else str(trace)
+        traceparent = trace.format() if isinstance(trace, TraceContext) else trace
         pairs: list[tuple[str, str]] = [
             ("db_driver", db_driver),
             ("traceparent", traceparent),

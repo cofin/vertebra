@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 from datetime import datetime
 from typing import Any, ClassVar, NotRequired
 
@@ -111,7 +112,7 @@ class BigQueryLitestarStore(AdapterLitestarStore):
         if isinstance(value, str):
             try:
                 return base64.b64decode(value, validate=True)
-            except Exception:
+            except (binascii.Error, ValueError):
                 return value.encode("utf-8")
         return super()._coerce_bytes(value)
 

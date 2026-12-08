@@ -26,10 +26,10 @@ if TYPE_CHECKING:
     from types import TracebackType
 
 __all__ = (
+    "EMBEDDED_NATIVE_DRIVERS",
     "CountingAsyncCursor",
     "CountingDriver",
     "CountingSyncCursor",
-    "EMBEDDED_NATIVE_DRIVERS",
     "FakeAsyncPool",
     "FakeCursorWithRowId",
     "FakeSyncPool",

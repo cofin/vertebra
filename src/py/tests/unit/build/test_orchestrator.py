@@ -435,7 +435,9 @@ def test_public_bundler_facade_config_first_api(tmp_path: Path) -> None:
         assert bundler.dev_config is not None
         result = bundler.build()
         assert isinstance(result, BundleResult)
-        assert any(isinstance(out, BundleOutput) and out.path == "main.js" for out in result.outputs)
+        matching_outputs: list[object] = [out for out in result.outputs if out.path == "main.js"]
+        assert matching_outputs
+        assert all(isinstance(out, BundleOutput) for out in matching_outputs)
         bundler.start_dev()
         assert bundler.is_dev_mode() is True
     assert bundler.is_dev_mode() is False

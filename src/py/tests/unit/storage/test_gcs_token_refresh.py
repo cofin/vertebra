@@ -537,9 +537,9 @@ async def test_sync_and_async_object_store_share_token_cache_across_data_plane_a
     monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(ambient_sa_path))
 
     with pytest.raises(ImproperConfigurationError, match="token_cache"):
-        SyncObjectStore("gs://b", token_cache=cast(Any, "not-a-cache"))
+        SyncObjectStore("gs://b", token_cache=cast("Any", "not-a-cache"))
     with pytest.raises(ImproperConfigurationError, match="token_cache"):
-        AsyncObjectStore("gs://b", token_cache=cast(Any, "not-a-cache"))
+        AsyncObjectStore("gs://b", token_cache=cast("Any", "not-a-cache"))
 
     adc_path = tmp_path / "shared_adc.json"
     adc_path.write_text(

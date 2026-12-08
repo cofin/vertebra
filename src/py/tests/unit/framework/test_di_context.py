@@ -8,6 +8,7 @@ import inspect
 import threading
 import time
 from collections.abc import AsyncGenerator, Generator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, Any
 
 import msgspec
@@ -245,7 +246,8 @@ def test_context_init_validation_and_prevalidated_scope_index() -> None:
     unfrozen = DIRegistry()
     auto_ctx = DIContext(unfrozen, "app")
     assert unfrozen.is_frozen is True
-    assert auto_ctx.closed is False
+    closed_before = auto_ctx.closed
+    assert closed_before is False
     auto_ctx.close()
     assert auto_ctx.closed is True
 
@@ -699,13 +701,14 @@ async def test_double_yield_generator_raises_di_exception(mode: str) -> None:
 async def test_empty_generator_without_yield_raises_di_exception(is_async: bool) -> None:
     """Verify a generator provider returning without yielding raises DIException."""
 
+    empty_values: tuple[int, ...] = ()
+
     def empty_sync() -> Generator[int, None, None]:
-        if False:
-            yield 1
+        yield from empty_values
 
     async def empty_async() -> AsyncGenerator[int, None]:
-        if False:
-            yield 1
+        for value in empty_values:
+            yield value
 
     registry = DIRegistry([Provider(empty_async if is_async else empty_sync, key="empty", scope="request")]).freeze()
 
@@ -775,7 +778,6 @@ def test_concurrent_app_scope_init_runs_once_across_eight_threads(mode: str) -> 
     init_calls = 0
     init_lock = threading.Lock()
     results: list[Any] = [None] * thread_count
-    errors: list[BaseException] = []
 
     def make_sync_app() -> object:
         nonlocal init_calls
@@ -800,24 +802,18 @@ def test_concurrent_app_scope_init_runs_once_across_eight_threads(mode: str) -> 
     app_ctx = DIContext(registry, "app")
 
     def worker(slot: int) -> None:
-        try:
-            barrier.wait(timeout=5.0)
-            if mode == "async_separate_loops":
-                results[slot] = asyncio.run(app_ctx.solve("shared_app"))
-            else:
-                results[slot] = app_ctx.solve_sync("shared_app")
-        except BaseException as exc:
-            errors.append(exc)
+        barrier.wait(timeout=5.0)
+        if mode == "async_separate_loops":
+            results[slot] = asyncio.run(app_ctx.solve("shared_app"))
+        else:
+            results[slot] = app_ctx.solve_sync("shared_app")
 
-    threads = [threading.Thread(target=worker, args=(idx,)) for idx in range(thread_count)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=10.0)
-        assert not thread.is_alive()
+    with ThreadPoolExecutor(max_workers=thread_count) as executor:
+        futures = [executor.submit(worker, idx) for idx in range(thread_count)]
+        for fut in futures:
+            fut.result(timeout=10.0)
 
     app_ctx.close()
-    assert errors == []
     assert init_calls == 1
     first = results[0]
     assert first is not None
@@ -1340,7 +1336,6 @@ def test_concurrent_reads_of_ready_app_provider_hit_lock_free_path(mode: str) ->
     init_calls = 0
     expected = AppConfig("published")
     results: list[Any] = [None] * thread_count
-    errors: list[BaseException] = []
 
     def make_sync() -> AppConfig:
         nonlocal init_calls
@@ -1372,28 +1367,22 @@ def test_concurrent_reads_of_ready_app_provider_hit_lock_free_path(mode: str) ->
     cell._cond = forbidden
 
     def worker(slot: int) -> None:
-        try:
-            barrier.wait(timeout=5.0)
-            if mode == "async_separate_loops":
-                results[slot] = asyncio.run(app_ctx.solve("ready_app"))
-            else:
-                results[slot] = app_ctx.solve_sync("ready_app")
-        except BaseException as exc:
-            errors.append(exc)
+        barrier.wait(timeout=5.0)
+        if mode == "async_separate_loops":
+            results[slot] = asyncio.run(app_ctx.solve("ready_app"))
+        else:
+            results[slot] = app_ctx.solve_sync("ready_app")
 
     try:
-        threads = [threading.Thread(target=worker, args=(idx,)) for idx in range(thread_count)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=10.0)
-            assert not thread.is_alive()
+        with ThreadPoolExecutor(max_workers=thread_count) as executor:
+            futures = [executor.submit(worker, idx) for idx in range(thread_count)]
+            for fut in futures:
+                fut.result(timeout=10.0)
     finally:
         app_ctx._lock = orig_ctx_lock
         cell._cond = orig_cell_cond
         app_ctx.close()
 
-    assert errors == []
     assert init_calls == 1
     assert all(item is expected for item in results)
 

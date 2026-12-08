@@ -19,7 +19,19 @@ if TYPE_CHECKING:
     from http.client import HTTPMessage
     from typing import IO
 
-__all__ = ("is_loopback_host",)
+__all__ = (
+    "_normalize_host",
+    "_parse_iso8601_timestamp",
+    "_read_credential_response",
+    "_read_secret_token_file",
+    "_validate_aws_imds_base_url",
+    "_validate_aws_sts_url",
+    "_validate_azure_authority_host",
+    "_validate_ecs_credentials_url",
+    "_validate_tenant_id",
+    "_validate_timing_bounds",
+    "is_loopback_host",
+)
 
 
 def is_loopback_host(host: str) -> bool:
@@ -244,8 +256,8 @@ def _resolve_ambient_aws_region() -> str:
 
 def _validate_timing_bounds(
     region: str | None,
-    token_ttl_seconds: int,
-    refresh_margin_seconds: float,
+    token_ttl_seconds: object,
+    refresh_margin_seconds: object,
     *,
     max_ttl_seconds: int,
 ) -> str:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import date, datetime, time
@@ -24,7 +25,6 @@ from vertebra.db.adapters.postgres.types import (
     PostgresPipelineOperation,
     PostgresPipelineOutcome,
     PostgresValue,
-    _project_public_row,
 )
 from vertebra.db.driver import DataError, InterfaceError
 
@@ -36,6 +36,8 @@ __all__ = (
     "SyncPipelineClientProtocol",
     "SyncPostgresPipeline",
 )
+
+_logger = logging.getLogger(__name__)
 
 type PostgresPipelineParameters = (
     Sequence[PostgresValue | PgParameter] | Mapping[str, PostgresValue | PgParameter] | None
@@ -183,20 +185,18 @@ class _PostgresPipelineBase[ClientT, ReleaseT]:
         if isinstance(parameters, Mapping):
             msg = "Mapping parameters require a named-parameter bind compiler; pass a positional Sequence for $N SQL"
             raise InterfaceError(msg)
-        if isinstance(parameters, (str, bytes, bytearray, memoryview)) or not isinstance(parameters, Sequence):
+        raw_parameters: Any = parameters
+        if isinstance(raw_parameters, (str, bytes, bytearray, memoryview)) or not isinstance(raw_parameters, Sequence):
             msg = "Pipeline parameters must be a non-string Sequence or None"
             raise InterfaceError(msg)
         return sql, tuple(parameters)
 
     @staticmethod
-    def _build_queued_operation(
-        prepare: PreparePostgresQuery,
-        kind: Literal["execute", "select"],
-        sql: str,
-        parameters: PostgresPipelineParameters,
-    ) -> PostgresPipelineOperation:
-        """Compile and deep-snapshot one queued pipeline operation at enqueue time."""
-        prepared_sql, prepared_params = prepare(sql, parameters)
+    def _validate_prepared_query(
+        prepared_sql: object,
+        prepared_params: object,
+    ) -> tuple[str, Sequence[object]]:
+        """Validate that a prepare callback returned ``(str, non-string Sequence)``."""
         if not isinstance(prepared_sql, str):
             msg = "prepare callback must return (str, tuple[...])"
             raise InterfaceError(msg)
@@ -206,6 +206,18 @@ class _PostgresPipelineBase[ClientT, ReleaseT]:
         ):
             msg = "prepare callback parameters must be a non-string Sequence"
             raise InterfaceError(msg)
+        return prepared_sql, prepared_params
+
+    @staticmethod
+    def _build_queued_operation(
+        prepare: PreparePostgresQuery,
+        kind: Literal["execute", "select"],
+        sql: str,
+        parameters: PostgresPipelineParameters,
+    ) -> PostgresPipelineOperation:
+        """Compile and deep-snapshot one queued pipeline operation at enqueue time."""
+        raw_sql, raw_params = prepare(sql, parameters)
+        prepared_sql, prepared_params = _PostgresPipelineBase._validate_prepared_query(raw_sql, raw_params)
         snap_params = tuple(_snapshot_outer_parameter(p) for p in prepared_params)
         return PostgresPipelineOperation(sql=prepared_sql, parameters=snap_params, kind=kind)
 
@@ -229,6 +241,7 @@ class SyncPostgresPipeline(_PostgresPipelineBase[SyncPipelineClientProtocol, Cal
             try:
                 self._run_release_once()
             except Exception as release_err:
+                _logger.debug("Sync pipeline enter release cleanup failed", exc_info=True)
                 exc.add_note(f"pipeline release cleanup failed: {release_err!r}")
             raise
         return self
@@ -265,6 +278,7 @@ class SyncPostgresPipeline(_PostgresPipelineBase[SyncPipelineClientProtocol, Cal
                 try:
                     self.results()
                 except BaseException as err:
+                    _logger.debug("Sync pipeline exit flush failed", exc_info=True)
                     self._failed = True
                     flush_err = err
         else:
@@ -282,6 +296,7 @@ class SyncPostgresPipeline(_PostgresPipelineBase[SyncPipelineClientProtocol, Cal
             try:
                 self._client.pipeline_finish(scope_id, commit_ok)
             except Exception as err:
+                _logger.debug("Sync pipeline_finish cleanup failed", exc_info=True)
                 if active_exc is not None:
                     active_exc.add_note(f"pipeline_finish cleanup failed: {err!r}")
                 else:
@@ -290,6 +305,7 @@ class SyncPostgresPipeline(_PostgresPipelineBase[SyncPipelineClientProtocol, Cal
         try:
             self._run_release_once()
         except Exception as err:
+            _logger.debug("Sync pipeline release cleanup failed", exc_info=True)
             if active_exc is not None:
                 active_exc.add_note(f"pipeline release cleanup failed: {err!r}")
             else:
@@ -324,6 +340,7 @@ class AsyncPostgresPipeline(_PostgresPipelineBase[AsyncPipelineClientProtocol, C
             try:
                 await self._run_release_once()
             except Exception as release_err:
+                _logger.debug("Async pipeline enter release cleanup failed", exc_info=True)
                 exc.add_note(f"pipeline release cleanup failed: {release_err!r}")
             raise
         return self
@@ -360,6 +377,7 @@ class AsyncPostgresPipeline(_PostgresPipelineBase[AsyncPipelineClientProtocol, C
                 try:
                     await self.results()
                 except BaseException as err:
+                    _logger.debug("Async pipeline exit flush failed", exc_info=True)
                     self._failed = True
                     flush_err = err
         else:
@@ -381,6 +399,7 @@ class AsyncPostgresPipeline(_PostgresPipelineBase[AsyncPipelineClientProtocol, C
                     with CancelScope(shield=True):
                         await self._client.pipeline_finish(scope_id, False)
             except Exception as err:
+                _logger.debug("Async pipeline_finish cleanup failed", exc_info=True)
                 if active_exc is not None:
                     active_exc.add_note(f"pipeline_finish cleanup failed: {err!r}")
                 else:
@@ -393,6 +412,7 @@ class AsyncPostgresPipeline(_PostgresPipelineBase[AsyncPipelineClientProtocol, C
                 with CancelScope(shield=True):
                     await self._run_release_once()
         except Exception as err:
+            _logger.debug("Async pipeline release cleanup failed", exc_info=True)
             if active_exc is not None:
                 active_exc.add_note(f"pipeline release cleanup failed: {err!r}")
             else:
@@ -535,6 +555,13 @@ def _snapshot_outer_parameter(param: object) -> PostgresValue | PgParameter:
         snap_inner = _snapshot_sql_value(param.value, frozenset({id(param)}))
         return PgParameter(value=snap_inner, type_oid=param.type_oid)
     return _snapshot_sql_value(param, frozenset())
+
+
+def _project_public_row(row: tuple[PostgresValue, ...]) -> tuple[PostgresValue, ...]:
+    """Map only top-level PgJson(None) cells to None for high-level public driver rows."""
+    if not any(isinstance(cell, PgJson) and cell.value is None for cell in row):
+        return row
+    return tuple(None if isinstance(cell, PgJson) and cell.value is None else cell for cell in row)
 
 
 def _project_pipeline_outcomes(

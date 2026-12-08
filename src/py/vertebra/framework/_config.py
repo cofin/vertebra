@@ -91,7 +91,7 @@ class AppConfig(msgspec.Struct, kw_only=True):
 _ISOLATION_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@/-]*")
 
 
-def _isolation_path(path: str) -> str:
+def _isolation_path(path: object) -> str:
     """Validate and normalize an absolute unescaped cross-origin isolation path."""
     if (
         not isinstance(path, str)

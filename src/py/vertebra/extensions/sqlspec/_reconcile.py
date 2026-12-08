@@ -385,16 +385,21 @@ def _resolve_adk_stores(
     stores: list[Any] = []
     mem_mod: Any | None = None
     art_mod: Any | None = None
+
+    def _resolve_memory_store_cls() -> Any:
+        memory_store_cls = adk_mod.resolve_adk_memory_store_class(config)
+        if memory_store_cls is None:
+            msg = "ADK memory reconciliation is enabled, but no ADKMemoryStore class could be resolved."
+            raise MigrationError(msg)
+        return memory_store_cls
+
     try:
         if enable_sessions:
             session_store_cls = adk_mod.resolve_adk_store_class(config, "ADKStore")
             stores.append(session_store_cls(config=config))
         if enable_memory:
             mem_mod = ensure_module("sqlspec.extensions.adk.memory.store", package="google-adk")
-            memory_store_cls = adk_mod.resolve_adk_memory_store_class(config)
-            if memory_store_cls is None:
-                msg = "ADK memory reconciliation is enabled, but no ADKMemoryStore class could be resolved."
-                raise MigrationError(msg)
+            memory_store_cls = _resolve_memory_store_cls()
             stores.append(memory_store_cls(config=config))
         if has_artifacts:
             art_mod = ensure_module("sqlspec.extensions.adk.artifact.store", package="google-adk")

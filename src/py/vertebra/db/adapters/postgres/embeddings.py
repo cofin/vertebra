@@ -137,13 +137,13 @@ class PostgresEmbeddingPushdown:
                 cell = decode_pgvector_f32(bytes(cell))
             elif isinstance(cell, str):
                 cell = decode_json(cell)
-            if not isinstance(cell, (tuple, list)) or len(cell) != dimensions:
-                raise ValueError("missing vector")
-            result: list[float] = []
-            for value in cell:
-                if isinstance(value, bool) or not isinstance(value, (int, float)):
-                    raise ValueError("invalid vector element")
-                result.append(float(value))
-            return result
         except (TypeError, ValueError) as exc:
             raise DataError("PostgreSQL embedding row has no valid vector") from exc
+        if not isinstance(cell, (tuple, list)) or len(cell) != dimensions:
+            raise DataError("PostgreSQL embedding row has no valid vector")
+        result: list[float] = []
+        for value in cell:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise DataError("PostgreSQL embedding row has no valid vector")
+            result.append(float(value))
+        return result

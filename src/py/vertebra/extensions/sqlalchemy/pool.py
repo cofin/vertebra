@@ -287,7 +287,7 @@ class SyncBrokerPool(Pool):
         if isinstance(raw_key, tuple):
             return "|".join(str(part) for part in raw_key)
         rendered = str(raw_key)
-        return rendered if rendered else None
+        return rendered or None
 
     @staticmethod
     def _await_if_needed(value: Any) -> Any:
@@ -350,11 +350,14 @@ class SyncBrokerPool(Pool):
             max_overflow=max_overflow if isinstance(max_overflow, int) and not isinstance(max_overflow, bool) else None,
         )
 
+    def _is_partition_registered(self) -> bool:
+        return self._partition_registered
+
     def _ensure_partition_registered(self, target: PoolBrokerTransport) -> None:
-        if self._partition_registered:
+        if self._is_partition_registered():
             return
         with self._register_lock:
-            if self._partition_registered:
+            if self._is_partition_registered():
                 return
             self._register_partition(target)
             self._partition_registered = True
@@ -473,13 +476,13 @@ class SyncBrokerPool(Pool):
             if self._is_asyncio and not in_greenlet():
                 if isinstance(conn, _TerminableConnection) and callable(conn.terminate):
                     conn.terminate()
-                elif not (isinstance(conn, _CloseableConnection) and is_coroutine_callable(conn.close)):
+                elif not is_coroutine_callable(conn.close):
                     entry.close()
                 cast("Any", entry).dbapi_connection = None
                 return
             entry.close()
         except Exception as exc:
-            logger.debug("Ignored entry close failure while closing broker pool entry: %s", exc)
+            logger.debug("Ignored entry close failure while closing broker pool entry: %s", exc, exc_info=True)
 
     def _handle_invalidate(
         self,
@@ -651,18 +654,17 @@ class _TerminableConnection(Protocol):
     def terminate(self) -> Any: ...
 
 
-@runtime_checkable
-class _CloseableConnection(Protocol):
-    def close(self) -> Any: ...
-
-
 def _resolve_pool_broker_target(broker: object) -> PoolBrokerTransport:
     """Unwrap a session broker and validate the underlying lease transport or protocol."""
     if isinstance(broker, _BaseSHMSessionBroker):
         return broker.transport
     if isinstance(broker, (SyncSHMBrokerTransport, AsyncSHMBrokerTransport)):
         return broker
-    if isinstance(broker, SyncBrokerLeaseSource) and callable(broker.acquire) and callable(broker.quarantine):
+    if (
+        callable(getattr(broker, "acquire", None))
+        and callable(getattr(broker, "quarantine", None))
+        and isinstance(broker, SyncBrokerLeaseSource)
+    ):
         return cast("PoolBrokerTransport", broker)
     msg = (
         f"Unsupported broker type {type(broker).__name__!r}: expected "
@@ -672,7 +674,7 @@ def _resolve_pool_broker_target(broker: object) -> PoolBrokerTransport:
     raise TypeError(msg)
 
 
-def _validate_pool_bounds(pool_size: int | None, max_overflow: int | None) -> tuple[int, int]:
+def _validate_pool_bounds(pool_size: object, max_overflow: object) -> tuple[int, int]:
     resolved_size = _DEFAULT_POOL_SIZE if pool_size is None else pool_size
     resolved_overflow = _DEFAULT_MAX_OVERFLOW if max_overflow is None else max_overflow
     if isinstance(resolved_size, bool) or not isinstance(resolved_size, int) or resolved_size < 0:

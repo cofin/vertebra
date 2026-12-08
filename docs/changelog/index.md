@@ -39,6 +39,8 @@ All notable changes to Vertebra are documented on this page.
 - Updated ecosystem dependency floors and alignment for `advanced-alchemy>=1.13.0b5` (public `advanced_alchemy.cache.NO_VALUE` import and `ZeroCopyServiceMixin.to_schema` Pydantic dataclass delegation), `sqlspec>=0.75.0` (strict mapping check in `adk_settings` and MySQL ADK `LONGTEXT` content column), `litestar-queues>=0.16.0` (`DITaskDependencyProvider.dependency_parameter_names`, `list_tasks` on `StoreQueueBackend` and `SHMQueueBackend`, and `create_sqlspec_queue_config` option forwarding), `litestar-security>=0.10.0` (`header_credential` support on `JWTAuthenticationMechanism` and `IngressIdentityMechanism`), `litestar-mcp>=0.22.0` (`executor` / `task_executor` passthrough on `create_shm_mcp_task_config` and `create_mcp_plugin`), and `litestar-vite>=0.35.0`.
 - Hardened `vertebra.utils.validation.FrozenDict` against `__init__` re-initialization and attribute mutation, and enforced canonical authority matching in `validate_https_url` (rejecting mixed-case hostnames, trailing empty colons, and leading-zero ports).
 - Removed brittle `Makefile`, `pyproject.toml`, and docs-config text pins and style source scanners from the core and tooling unit test suites while keeping release, CI cache/status-check, and relocatable-server contract guards.
+- Narrowed broad exception handlers across `vertebra` so unexpected errors propagate instead of being silently swallowed, while boundary and cleanup handlers log traceback context or re-raise.
+- Tightened TypeScript type definitions in `@vertebra/client` and cleaned up redundant runtime checks and internal module exports across Python and Rust.
 
 ### Removed
 
@@ -56,6 +58,7 @@ All notable changes to Vertebra are documented on this page.
 - Removed pure-Python fallback codecs, statement builders, and IAM token-cache branches behind `vertebra._vertebra` probes across database adapters (`OracleCore` TNS parsing, TTC session attributes, 26ai `VECTOR`, and `OSON` codecs; `MSSQLCore.rewrite_placeholders`; `PostgreSQLCore.encode_jsonb` and `decode_pgcopy_rows`; `PostgreSQLConfig` and `MySQLConfig` GCP IAM token resolution; and `DuckDBConfig.bootstrap_statements`); `PostgreSQLCore.encode_pgcopy_rows` retains its Python encoder only for non-zero `flags` or header extension bytes.
 - Removed the `PostgreSQLConfig.pgbouncer_mode` alias field (including DB-API connect-arg forwarding; use `pgbouncer` or `pooler_mode` instead) and the unused `ValkeyConfig.to_redis_config` method.
 - Removed the `adk_store=` constructor parameter from `vertebra.agent.sessions.SQLSpecSessionStore` (pass an `AsyncDriverAdapterBase` driver directly) and removed the legacy module-path aliases for moved agent classes (`GoogleGenAIProvider`, `ConfirmationGate`, `ConfirmationTicket`, `ConfirmationCapacityError`, `A2AConfig`, `PushNotificationDispatcher`, `CacheA2ATaskStore`, `CacheSseStreamBroker`, and the old `bridge` submodule under `vertebra.agent.mcp`).
+- Removed the `vertebra-core[cryptography]` optional extra (moved to the `test` dependency group now that `generate_ephemeral_keypair` uses the Rust backend exclusively).
 
 ## 0.11.0
 

@@ -302,7 +302,7 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
         **kwargs: Any,
     ) -> ArrowCursor:
         """Execute a query and materialize the result set as a zero-copy `VTBARROW` `ArrowCursor`."""
-        raw_cursor = self._run_with_client(lambda client: client.select_to_arrow(sql, parameters))
+        raw_cursor: Any = self._run_with_client(lambda client: client.select_to_arrow(sql, parameters))
         if isinstance(raw_cursor, ArrowCursor):
             return raw_cursor
         return ArrowCursor(raw_cursor)
@@ -317,7 +317,7 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
     ) -> Iterator[ArrowCursor]:
         """Execute a query and yield `VTBARROW` `ArrowCursor` chunks of at most `batch_size` rows."""
         chunk = max(1, int(batch_size))
-        raw_batches = self._run_with_client(lambda client: client.stream_arrow_batches(sql, parameters, chunk))
+        raw_batches: Any = self._run_with_client(lambda client: client.stream_arrow_batches(sql, parameters, chunk))
         for item in raw_batches:
             yield item if isinstance(item, ArrowCursor) else ArrowCursor(item)
 

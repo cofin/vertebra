@@ -175,6 +175,7 @@ def wrap_with_error_handler(
         try:
             app_iter = app(environ, _tracking_start_response)
         except Exception as exc:
+            _logger.debug("WSGI application raised exception", exc_info=True)
             return [_handle_exception(exc)]
 
         if isinstance(app_iter, WsgiFileWrapper):
@@ -273,6 +274,7 @@ class _ErrorHandlingStream:
             self.close()
             raise
         except Exception as exc:
+            _logger.debug("WSGI response iterator raised exception", exc_info=True)
             try:
                 error_body = self._on_error(exc)
             finally:

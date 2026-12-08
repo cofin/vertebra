@@ -189,11 +189,9 @@ jobs:
           restore-keys: |
             bun-${{ runner.os }}-
       - name: Install and check TypeScript package
-        working-directory: src/ts/vertebra-client
         run: |
-          bun install --frozen-lockfile
-          bunx biome check .
-          bunx tsc --noEmit
+          (cd src/ts/vertebra-client && bun install --frozen-lockfile)
+          make lint-ts
 
   build-ts:
     runs-on: ubuntu-latest
@@ -263,13 +261,7 @@ jobs:
       - name: Install Python lint dependencies without compiling Rust
         run: uv sync --frozen --no-install-local --all-extras --group test --group lint --group build --group polars
       - name: Check Python lint, formatting, static types, and extras parity
-        run: |
-          uv run --no-sync ruff check src/py/vertebra src/py/tests tools/scripts tools/pgo tools/benchmarks tools/docs docs/examples
-          uv run --no-sync ruff format --check src/py/vertebra src/py/tests tools/scripts tools/pgo tools/benchmarks tools/docs docs/examples
-          uv run --no-sync mypy src/py/vertebra src/py/tests/unit src/py/tests/integration tools/scripts tools/pgo tools/benchmarks tools/docs docs/examples
-          uv run --no-sync pyright src/py/vertebra
-          uv run --no-sync python tools/scripts/check_extras.py
-          uv run --no-sync python tools/scripts/check_package_metadata.py
+        run: make lint-py
 
   lint-rust:
     runs-on: ubuntu-latest
@@ -297,10 +289,7 @@ jobs:
           sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
           sccache-region: ${{ vars.SCCACHE_REGION || 'auto' }}
       - name: Check Rust formatting and Clippy lints
-        working-directory: src/rs
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --features tls,http3,compression,gcp -- -D warnings
+        run: make lint-rs
 
   test-typescript:
     runs-on: ubuntu-slim
@@ -352,13 +341,7 @@ jobs:
       - name: Install documentation dependencies
         run: uv sync --frozen --no-install-project --only-group doc
       - name: Build and verify documentation
-        run: |
-          rm -rf site .cache
-          PYTHONPATH="src/py:." uv run --no-sync python -m tools.docs.scan_public_docstrings --check-leaks --check-overloads --check-typeddicts --stage-inventory-cache /tmp/vertebra-mkdocs-cache src/py/vertebra
-          PYTHONPATH="src/py:." uv run --no-sync python -m tools.docs.generate_cli_docs --check
-          XDG_CACHE_HOME="/tmp/vertebra-mkdocs-cache" PYTHONPATH="src/py:." uv run --no-sync zensical build --clean
-          PYTHONPATH="src/py:." uv run --no-sync python -m tools.docs.postbuild --site-dir site --docs-dir docs --zensical-config zensical.toml --rust-doc-dir "src/rs/target/doc"
-          PYTHONPATH="src/py:." uv run --no-sync python -m tools.docs.verify_docs_artifacts --site-dir site
+        run: make docs
 
   build-native:
     runs-on: ubuntu-latest
@@ -438,8 +421,7 @@ jobs:
       - name: Verify native extension stubs (stubtest)
         run: |
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
-          uv run --no-sync python -c 'import importlib.util, sys; missing = [m for m in ("vertebra._vertebra", "vertebra._bundler", "vertebra._storage", "vertebra._mysql", "vertebra._bigquery", "vertebra._mssql", "vertebra._spanner", "vertebra._duckdb", "vertebra._oracle", "vertebra._postgres", "vertebra._sqlite", "vertebra._redis", "vertebra._valkey") if importlib.util.find_spec(m) is None]; sys.exit(f"Missing native extensions: {missing}") if missing else None'
-          uv run --no-sync python -m mypy.stubtest vertebra._vertebra vertebra._bundler vertebra._storage vertebra._mysql vertebra._bigquery vertebra._mssql vertebra._spanner vertebra._duckdb vertebra._oracle vertebra._postgres vertebra._sqlite vertebra._redis vertebra._valkey
+          make stubtest
       - name: Report sccache stats
         if: vars.SCCACHE_BACKEND != ''
         run: sccache --show-stats || true

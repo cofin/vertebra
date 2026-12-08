@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import functools
 import inspect
+import logging
 import threading
 import weakref
 from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Generator, Mapping
@@ -34,6 +35,8 @@ if TYPE_CHECKING:
     from vertebra.framework.params import ParamKey
 
 __all__ = ("DIContext", "PreparedDIContext")
+
+_logger = logging.getLogger(__name__)
 
 
 class PreparedDIContext:
@@ -428,17 +431,13 @@ class DIContext:
 
     def rebind_registry(self, registry: DIRegistry) -> None:
         """Rebind this context to a compatible frozen registry while preserving cache and teardowns."""
-        if self._closed:
-            msg = f"Cannot rebind registry on closed DIContext for scope {self._scope!r}"
-            raise DIContextClosedError(msg)
-        if not registry.is_frozen:
-            msg = "DIRegistry must be frozen before rebinding a DIContext"
-            raise DIRegistrationError(msg)
-
         with self._lock:
             if self._closed:
                 msg = f"Cannot rebind registry on closed DIContext for scope {self._scope!r}"
                 raise DIContextClosedError(msg)
+            if not registry.is_frozen:
+                msg = "DIRegistry must be frozen before rebinding a DIContext"
+                raise DIRegistrationError(msg)
             registry.check_divergence(self._registry, shared_scopes=(self._scope,))
             new_scope_index = registry.validate_scope(
                 self._scope,
@@ -479,10 +478,7 @@ class DIContext:
             raise DIContextClosedError(msg)
         if not keys:
             return ()
-        results: list[Any] = []
-        for key in keys:
-            results.append(await self.solve(key))
-        return tuple(results)
+        return tuple([await self.solve(key) for key in keys])
 
     async def solve_arguments(
         self,
@@ -607,7 +603,7 @@ class DIContext:
         resolved = await self.solve_arguments(fn, supplied=supplied)
         call_kwargs = {**resolved, **kwargs}
         is_async = inspect.iscoroutinefunction(fn) or (
-            callable(fn) and not inspect.isclass(fn) and inspect.iscoroutinefunction(type(fn).__call__)
+            not inspect.isclass(fn) and inspect.iscoroutinefunction(type(fn).__call__)
         )
         if is_async:
             async_fn: Any = fn
@@ -1156,6 +1152,7 @@ def _step_sync_teardown(
             return active_exc
         return None
     except BaseException as err:
+        _logger.debug("Sync DI generator teardown raised exception", exc_info=True)
         return err
     with contextlib.suppress(RuntimeError):
         gen.close()
@@ -1177,6 +1174,7 @@ async def _step_async_teardown(
             return active_exc
         return None
     except BaseException as err:
+        _logger.debug("Async DI generator teardown raised exception", exc_info=True)
         return err
     with contextlib.suppress(RuntimeError):
         await agen.aclose()

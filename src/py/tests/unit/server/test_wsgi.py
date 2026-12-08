@@ -228,11 +228,15 @@ def test_wsgi_adapter_invalid_status_string_raises() -> None:
         adapter.handle_request(Request.from_parts("GET", "/hello", request_id=7))
 
 
+def _raise_value_error(message: str) -> None:
+    raise ValueError(message)
+
+
 def test_wsgi_adapter_exc_info_before_headers_sent() -> None:
     def recovery_app(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
         start_response("200 OK", [("Content-Type", "text/plain")])
         try:
-            raise ValueError("changed mind")
+            _raise_value_error("changed mind")
         except ValueError:
             start_response("503 Service Unavailable", [], sys.exc_info())
         return [b"maintenance"]
@@ -248,7 +252,7 @@ def test_wsgi_adapter_exc_info_after_headers_sent_reraises() -> None:
         start_response("200 OK", [])
         yield b"partial"
         try:
-            raise ValueError("too late")
+            _raise_value_error("too late")
         except ValueError:
             start_response("500 Error", [], sys.exc_info())
 

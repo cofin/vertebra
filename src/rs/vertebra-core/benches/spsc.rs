@@ -208,7 +208,7 @@ fn bench_spsc_recv_hybrid_pure_wakeup(c: &mut Criterion) {
     let ring_sender = Arc::clone(&ring);
     let stop_sender = Arc::clone(&stop);
     let request_counter_sender = Arc::clone(&request_counter);
-    let payload_sender = payload.clone();
+    let payload_sender = payload;
 
     let sender_handle = thread::spawn(move || {
         let mut last_seen = 0u64;

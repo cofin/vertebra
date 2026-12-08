@@ -331,8 +331,64 @@ docstring-code-line-length = 60
 exclude = ["*.md"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
+select = [
+    "E",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "TID251",
+    "D418",
+    "S307",
+    "PLC0415",
+    "TC006",
+    "RET501",
+    "RET504",
+    "RET505",
+    "PIE790",
+    "PIE810",
+    "FURB110",
+    "RUF022",
+    "TRY203",
+    "TRY300",
+    "TRY301",
+    "PERF401",
+    "BLE001",
+    "S110",
+    "S112",
+    "C901",
+    "PLR0911",
+    "PLR0912",
+    "PLR0915",
+]
 ignore = ["E501"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 56
+
+[tool.ruff.lint.pylint]
+max-branches = 55
+max-statements = 157
+max-returns = 28
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"vertebra._typing".msg = "Import from `vertebra.typing` instead of private `vertebra._typing`."
+"importlib.import_module".msg = "Use `vertebra.utils.module_loader` instead of `importlib.import_module`."
+"msgspec.json.schema_components".msg = "Use `vertebra.utils.serializers.schema_components` instead of `msgspec.json.schema_components`."
+
+[tool.ruff.lint.per-file-ignores]
+"src/py/vertebra/__init__.py" = ["PLC0415"]
+"src/py/vertebra/_typing.py" = ["PLC0415"]
+"src/py/vertebra/typing.py" = ["TID251", "PLC0415"]
+"src/py/vertebra/utils/module_loader.py" = ["TID251"]
+"src/py/vertebra/build/packaging/_onefile_extract.py" = ["TID251"]
+"src/py/vertebra/utils/serializers/_schema.py" = ["TID251"]
+"src/py/vertebra/framework/di/_core.py" = ["S307"]
+"src/py/vertebra/server/_dispatch.py" = ["BLE001"]
+"src/py/vertebra/server/_responses.py" = ["BLE001"]
+"src/py/tests/**" = ["TID251", "S307", "PLC0415", "C901", "PLR0911", "PLR0912", "PLR0915"]
+"tools/**" = ["TID251"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["vertebra"]
@@ -361,7 +417,7 @@ omit = [
 
 [tool.pyright]
 pythonVersion = "3.12"
-include = ["src/py/vertebra"]
+include = ["src/py/vertebra", "tools"]
 exclude = ["**/__pycache__", "src/py/vertebra/server/_js/bundle"]
 extraPaths = ["src/py"]
 typeCheckingMode = "standard"
@@ -369,10 +425,18 @@ reportMissingImports = "error"
 reportMissingTypeStubs = "none"
 reportUnusedImport = "error"
 reportUnusedVariable = "warning"
+reportUnnecessaryIsInstance = "error"
+reportUnnecessaryComparison = "error"
+reportUnnecessaryCast = "error"
+reportUnnecessaryContains = "error"
+reportUnusedClass = "error"
+reportUnusedFunction = "error"
 
 [tool.mypy]
 python_version = "3.12"
 strict = true
+warn_unreachable = true
+enable_error_code = ["redundant-expr", "truthy-bool", "redundant-self"]
 mypy_path = ["src/py"]
 files = [
     "src/py/vertebra",

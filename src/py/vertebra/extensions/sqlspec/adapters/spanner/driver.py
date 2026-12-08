@@ -307,7 +307,8 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         continue_on_error: bool = False,
     ) -> tuple[StackResult, ...]:
         """Execute a ``StatementStack``, coalescing pure DML stacks into ``ExecuteBatchDml``."""
-        if not isinstance(stack, StatementStack):
+        raw_stack: Any = stack
+        if not isinstance(raw_stack, StatementStack):
             msg = "execute_stack expects a StatementStack instance"
             raise TypeError(msg)
         if not stack:
@@ -520,7 +521,7 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
             statement,
             *parameters,
             statement_config=statement_config,
-            return_format=cast(Any, return_format),
+            return_format=cast("Any", return_format),
             native_only=native_only,
             batch_size=batch_size,
             arrow_schema=arrow_schema,
@@ -824,7 +825,8 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         continue_on_error: bool = False,
     ) -> tuple[StackResult, ...]:
         """Asynchronously execute a ``StatementStack``, coalescing pure DML stacks into ``ExecuteBatchDml``."""
-        if not isinstance(stack, StatementStack):
+        raw_stack: Any = stack
+        if not isinstance(raw_stack, StatementStack):
             msg = "execute_stack expects a StatementStack instance"
             raise TypeError(msg)
         if not stack:
@@ -1037,7 +1039,7 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
             statement,
             *parameters,
             statement_config=statement_config,
-            return_format=cast(Any, return_format),
+            return_format=cast("Any", return_format),
             native_only=native_only,
             batch_size=batch_size,
             arrow_schema=arrow_schema,

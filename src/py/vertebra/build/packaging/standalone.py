@@ -861,24 +861,27 @@ def _staged_paths(directory: Path) -> list[str]:
 def _validate_staged_output(directory: Path) -> None:
     error = "Destination does not match a generated Tauri sidecar output. Choose a dedicated staging directory."
     first, second = (directory / filename for filename in _STAGE_MANIFESTS)
+    if any(not path.is_file() or path.is_symlink() for path in (first, second)):
+        raise ValueError(error)
     try:
-        if any(not path.is_file() or path.is_symlink() for path in (first, second)):
-            raise ValueError(error)
         data = first.read_bytes()
+        second_data = second.read_bytes()
         manifest = decode_json(data, type=dict[str, Any])
-        runtime = manifest.get("runtime")
-        if (
-            data != second.read_bytes()
-            or not isinstance(runtime, dict)
-            or runtime.get("python") != _RUNTIME_PYTHON
-            or manifest.get("server_binary") != _RUNTIME_SERVER
-            or manifest.get("entry_kind") not in {"server", "command"}
-            or not (directory / "__main__.py").is_file()
-            or not (directory / _RUNTIME_PYTHON).is_file()
-            or not (directory / "site-packages").is_dir()
-            or manifest.get("staged_paths") != _staged_paths(directory)
-            or runtime.get("server_sha256") != _file_hash(directory / _RUNTIME_SERVER)
-        ):
-            raise ValueError(error)
+        staged_paths = _staged_paths(directory)
+        server_hash = _file_hash(directory / _RUNTIME_SERVER)
     except (OSError, ValueError):
         raise ValueError(error) from None
+    runtime = manifest.get("runtime")
+    if (
+        data != second_data
+        or not isinstance(runtime, dict)
+        or runtime.get("python") != _RUNTIME_PYTHON
+        or manifest.get("server_binary") != _RUNTIME_SERVER
+        or manifest.get("entry_kind") not in {"server", "command"}
+        or not (directory / "__main__.py").is_file()
+        or not (directory / _RUNTIME_PYTHON).is_file()
+        or not (directory / "site-packages").is_dir()
+        or manifest.get("staged_paths") != staged_paths
+        or runtime.get("server_sha256") != server_hash
+    ):
+        raise ValueError(error)

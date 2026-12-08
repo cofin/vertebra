@@ -33,7 +33,7 @@ sources:
     resource: src/rs/vertebra-bigquery/src/cursor.rs
     title: "Reference AsyncBigQueryCursor"
   - id: cleanup-cursor-guard
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t12-db-cursor-executing-guard.md
+    resource: src/rs/vertebra-db/src/py_cursor.rs
     title: "Shared lock_state and non-attaching guard rules for Tokio worker threads"
   - id: adr-006
     resource: .agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md
@@ -92,5 +92,5 @@ cargo test --manifest-path src/rs/Cargo.toml -p vertebra-databricks --lib async_
 - `async_cursor::` tests pass; end-to-end async coverage lands in `t22`.
 
 [^bigquery-cursor]: `src/rs/vertebra-bigquery/src/cursor.rs` — Reference async cursor.
-[^cleanup-cursor-guard]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t12-db-cursor-executing-guard.md` — Shared `lock_state` and non-attaching guard rules for Tokio worker threads.
+[^cleanup-cursor-guard]: `src/rs/vertebra-db/src/py_cursor.rs` — Shared `lock_state` and non-attaching guard rules for Tokio worker threads.
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Native cursor rules.

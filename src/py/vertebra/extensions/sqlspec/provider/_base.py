@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from vertebra.db.arrow import ArrowCursor
     from vertebra.extensions.sqlspec.provider.arrow import _ProviderStream
 
-__all__ = ()
+__all__ = ("_BaseSQLSpecProvider",)
 
 type SyncSQLSpecUpstream = SyncDatabaseConfig[Any, Any, Any] | NoPoolSyncConfig[Any, Any] | SyncDriverAdapterBase
 type AsyncSQLSpecUpstream = AsyncDatabaseConfig[Any, Any, Any] | NoPoolAsyncConfig[Any, Any] | AsyncDriverAdapterBase

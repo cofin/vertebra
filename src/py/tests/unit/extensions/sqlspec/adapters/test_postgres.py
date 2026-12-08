@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -174,17 +175,18 @@ async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_rele
         assert cfg.driver_config.session_gucs.get("TimeZone") == "UTC"
 
         stream = TrackingStream()
-        try:
-            with cfg.provide_session() as d1, cfg.provide_session() as d2:
-                assert d1 is not d2
-                assert isinstance(d1, SQLSpecPostgresSyncDriver)
-                d1._open_streams.append(stream)
-                d1.begin()
-                assert d1.connection.in_transaction is True
-                if raise_on_exit:
-                    raise RuntimeError("session failure")
-        except RuntimeError:
-            assert raise_on_exit is True
+        with (
+            pytest.raises(RuntimeError, match="session failure") if raise_on_exit else contextlib.nullcontext(),
+            cfg.provide_session() as d1,
+            cfg.provide_session() as d2,
+        ):
+            assert d1 is not d2
+            assert isinstance(d1, SQLSpecPostgresSyncDriver)
+            d1._open_streams.append(stream)
+            d1.begin()
+            assert d1.connection.in_transaction is True
+            if raise_on_exit:
+                raise RuntimeError("session failure")
         assert stream.closed_errors == [raise_on_exit]
         assert d1.connection is not native_sync
         assert d2.connection is not native_sync
@@ -215,7 +217,7 @@ async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_rele
     assert async_cfg.driver_config.max_size == 4
 
     async_stream = TrackingStream()
-    try:
+    with pytest.raises(RuntimeError, match="async session failure") if raise_on_exit else contextlib.nullcontext():
         async with async_cfg.provide_session() as a1, async_cfg.provide_session() as a2:
             assert a1 is not a2
             assert isinstance(a1, SQLSpecPostgresAsyncDriver)
@@ -224,8 +226,6 @@ async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_rele
             assert a1.connection.in_transaction is True
             if raise_on_exit:
                 raise RuntimeError("async session failure")
-    except RuntimeError:
-        assert raise_on_exit is True
     assert async_stream.closed_errors == [raise_on_exit]
     assert a1.connection is not native_async
     assert a2.connection is not native_async
@@ -769,7 +769,7 @@ async def test_postgres_adk_session_deltas_merged_state_and_missing_tables(is_as
     bad_event_record: Any = {**event_record, "user_id": "other-user"}
 
     if not is_async_mode:
-        sync_store = PostgresSyncADKStore(cast(PostgresSyncConfig, _InMemoryPgADKSyncConfig(state)))
+        sync_store = PostgresSyncADKStore(cast("PostgresSyncConfig", _InMemoryPgADKSyncConfig(state)))
         created = sync_store.create_session(
             "sess-1",
             "app-1",
@@ -814,7 +814,7 @@ async def test_postgres_adk_session_deltas_merged_state_and_missing_tables(is_as
         assert str(missing_exc.value) == "Session 'missing-sess' not found during append_event_and_update_state."
 
         missing_store = PostgresSyncADKStore(
-            cast(PostgresSyncConfig, _InMemoryPgADKSyncConfig(_InMemoryPostgresADKState(missing_table=True)))
+            cast("PostgresSyncConfig", _InMemoryPgADKSyncConfig(_InMemoryPostgresADKState(missing_table=True)))
         )
         assert missing_store.get_session("app-1", "user-1", "sess-1") is None
         assert missing_store.list_sessions("app-1", "user-1") == []
@@ -824,7 +824,7 @@ async def test_postgres_adk_session_deltas_merged_state_and_missing_tables(is_as
         assert missing_store.get_metadata("k") is None
         return
 
-    async_store = PostgresAsyncADKStore(cast(PostgresAsyncConfig, _InMemoryPgADKAsyncConfig(state)))
+    async_store = PostgresAsyncADKStore(cast("PostgresAsyncConfig", _InMemoryPgADKAsyncConfig(state)))
     created_async = await async_store.create_session(
         "sess-1",
         "app-1",
@@ -869,7 +869,7 @@ async def test_postgres_adk_session_deltas_merged_state_and_missing_tables(is_as
     assert str(async_missing_exc.value) == "Session 'missing-sess' not found during append_event_and_update_state."
 
     missing_async = PostgresAsyncADKStore(
-        cast(PostgresAsyncConfig, _InMemoryPgADKAsyncConfig(_InMemoryPostgresADKState(missing_table=True)))
+        cast("PostgresAsyncConfig", _InMemoryPgADKAsyncConfig(_InMemoryPostgresADKState(missing_table=True)))
     )
     assert await missing_async.get_session("app-1", "user-1", "sess-1") is None
     assert await missing_async.list_sessions("app-1", "user-1") == []
@@ -899,7 +899,7 @@ async def test_postgres_adk_memory_delete_by_session_owner_scoping_and_ddl(is_as
     }
 
     if not is_async_mode:
-        sync_mem = PostgresSyncADKMemoryStore(cast(PostgresSyncConfig, _InMemoryPgADKSyncConfig(state, adk_cfg)))
+        sync_mem = PostgresSyncADKMemoryStore(cast("PostgresSyncConfig", _InMemoryPgADKSyncConfig(state, adk_cfg)))
         sync_mem.create_tables()
         assert "VECTOR(256)" in state.scripts[-1]
         assert "USING scann (embedding)" in state.scripts[-1]
@@ -912,15 +912,15 @@ async def test_postgres_adk_memory_delete_by_session_owner_scoping_and_ddl(is_as
         assert del_params == ("s1", "app-a", "u1")
 
         missing_state = _InMemoryPostgresADKState(missing_table=True)
-        missing_mem = PostgresSyncADKMemoryStore(cast(PostgresSyncConfig, _InMemoryPgADKSyncConfig(missing_state)))
+        missing_mem = PostgresSyncADKMemoryStore(cast("PostgresSyncConfig", _InMemoryPgADKSyncConfig(missing_state)))
         assert missing_mem.search_entries("hello", "app-a", "u1") == []
-        missing_art = PostgresSyncADKArtifactStore(cast(PostgresSyncConfig, _InMemoryPgADKSyncConfig(missing_state)))
+        missing_art = PostgresSyncADKArtifactStore(cast("PostgresSyncConfig", _InMemoryPgADKSyncConfig(missing_state)))
         assert missing_art.get_artifact("app-a", "u1", "f.txt") is None
         assert missing_art.list_artifact_keys("app-a", "u1") == []
         assert missing_art.list_artifact_versions("app-a", "u1", "f.txt") == []
         return
 
-    async_mem = PostgresAsyncADKMemoryStore(cast(PostgresAsyncConfig, _InMemoryPgADKAsyncConfig(state, adk_cfg)))
+    async_mem = PostgresAsyncADKMemoryStore(cast("PostgresAsyncConfig", _InMemoryPgADKAsyncConfig(state, adk_cfg)))
     await async_mem.create_tables()
     assert "VECTOR(256)" in state.scripts[-1]
     assert "USING scann (embedding)" in state.scripts[-1]
@@ -932,10 +932,12 @@ async def test_postgres_adk_memory_delete_by_session_owner_scoping_and_ddl(is_as
     assert del_params == ("s1", "app-a", "u1")
 
     missing_state = _InMemoryPostgresADKState(missing_table=True)
-    missing_async_mem = PostgresAsyncADKMemoryStore(cast(PostgresAsyncConfig, _InMemoryPgADKAsyncConfig(missing_state)))
+    missing_async_mem = PostgresAsyncADKMemoryStore(
+        cast("PostgresAsyncConfig", _InMemoryPgADKAsyncConfig(missing_state))
+    )
     assert await missing_async_mem.search_entries("hello", "app-a", "u1") == []
     missing_async_art = PostgresAsyncADKArtifactStore(
-        cast(PostgresAsyncConfig, _InMemoryPgADKAsyncConfig(missing_state))
+        cast("PostgresAsyncConfig", _InMemoryPgADKAsyncConfig(missing_state))
     )
     assert await missing_async_art.get_artifact("app-a", "u1", "f.txt") is None
     assert await missing_async_art.list_artifact_keys("app-a", "u1") == []

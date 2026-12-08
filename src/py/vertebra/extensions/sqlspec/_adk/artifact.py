@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -33,6 +34,8 @@ __all__ = (
     "CloudSyncADKArtifactStore",
     "StoredArtifact",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class _ADKArtifactStoreCore(_ADKAdapterHooksMixin):
@@ -291,6 +294,7 @@ class AdapterSyncADKArtifactStore(_ADKArtifactStoreCore, _BaseSyncADKArtifactSto
                     try:
                         driver.rollback()
                     except Exception as rb_exc:
+                        _logger.debug("Sync ADK artifact rollback failed", exc_info=True)
                         exc.add_note(f"rollback failed: {rb_exc!r}")
                     raise
             return [self._decode_artifact_row(r) for r in rows]
@@ -327,6 +331,7 @@ class AdapterSyncADKArtifactStore(_ADKArtifactStoreCore, _BaseSyncADKArtifactSto
                     try:
                         driver.rollback()
                     except Exception as rb_exc:
+                        _logger.debug("Sync ADK artifact rollback failed", exc_info=True)
                         exc.add_note(f"rollback failed: {rb_exc!r}")
                     raise
             else:
@@ -460,6 +465,7 @@ class AdapterAsyncADKArtifactStore(_ADKArtifactStoreCore, _BaseAsyncADKArtifactS
                     try:
                         await driver.rollback()
                     except Exception as rb_exc:
+                        _logger.debug("Async ADK artifact rollback failed", exc_info=True)
                         exc.add_note(f"rollback failed: {rb_exc!r}")
                     raise
             return [self._decode_artifact_row(r) for r in rows]
@@ -496,6 +502,7 @@ class AdapterAsyncADKArtifactStore(_ADKArtifactStoreCore, _BaseAsyncADKArtifactS
                     try:
                         await driver.rollback()
                     except Exception as rb_exc:
+                        _logger.debug("Async ADK artifact rollback failed", exc_info=True)
                         exc.add_note(f"rollback failed: {rb_exc!r}")
                     raise
             else:

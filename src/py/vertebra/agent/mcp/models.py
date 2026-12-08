@@ -223,7 +223,7 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
         if self.subscription_authorizer is not None and not callable(self.subscription_authorizer):
             raise TypeError("MCPConfig.subscription_authorizer must be callable")
         for mime in self.ui_mime_types or ():
-            if not isinstance(mime, str) or not mime.strip():
+            if not mime.strip():
                 raise ValueError("MCPConfig.ui_mime_types entries must be non-empty strings")
 
 
@@ -352,7 +352,8 @@ def coerce_mcp_icons(icons: Sequence[MCPIcon | Mapping[str, Any]] | None) -> tup
     if not icons:
         return ()
     resolved: list[MCPIcon] = []
-    for item in icons:
+    for raw_item in icons:
+        item: Any = raw_item
         if isinstance(item, MCPIcon):
             resolved.append(item)
         elif isinstance(item, Mapping):

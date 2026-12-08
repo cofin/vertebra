@@ -176,11 +176,10 @@ def parse_task_page_token(token: str, scope: str) -> tuple[datetime, str]:
         decoded = decode_json(base64.b64decode(token + "=" * (-len(token) % 4), altchars=b"-_", validate=True))
         token_scope, timestamp, task_id = msgspec.convert(decoded, tuple[str, str, str])
         boundary = parse_timestamp(timestamp)
-        if token_scope != scope or boundary is None or not task_id:
-            msg = "Page token scope or boundary is invalid"
-            raise ValueError(msg)
     except (ValueError, TypeError) as exc:
         raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Invalid task page token")) from exc
+    if token_scope != scope or boundary is None or not task_id:
+        raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Invalid task page token"))
     return boundary, task_id
 
 

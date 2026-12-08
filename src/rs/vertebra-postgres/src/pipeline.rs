@@ -777,7 +777,10 @@ impl PostgresConnection {
 
     /// Execute a single-`Sync` [`PipelineBatch`] and demultiplex ordered `Result`, `Error`, and
     /// `Skipped` outcomes drained boundedly through trailing `ReadyForQuery` (`'I'` / `'T'` / `'E'`).
-    #[allow(clippy::result_large_err)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "PipelineFailure carries partial outcomes and transaction status on error path"
+    )]
     pub async fn pipeline_results(
         &mut self,
         batch: &PipelineBatch,
@@ -808,7 +811,10 @@ impl PostgresConnection {
     }
 
     /// Demultiplex an already-flushed [`SubmittedPipeline`] through trailing `ReadyForQuery`.
-    #[allow(clippy::result_large_err)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "PipelineFailure carries partial outcomes and transaction status on error path"
+    )]
     pub async fn collect_submitted_pipeline(
         &mut self,
         mut submitted: SubmittedPipeline,
@@ -1242,7 +1248,6 @@ impl PostgresConnection {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn decode_pipeline_row(
     body: &postgres_protocol::message::backend::DataRowBody,
     cols: &[Column],

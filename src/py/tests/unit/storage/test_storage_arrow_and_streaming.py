@@ -1487,7 +1487,8 @@ async def test_async_writer_flush_and_aclose_return_put_result() -> None:
     await wf.write(b"abcdef")
     await wf.flush()
     assert wf.tell() == 6
-    assert wf.result is None
+    initial_result = wf.result
+    assert initial_result is None
     result = await wf.aclose()
     assert isinstance(result, PutResult)
     assert result is wf.result
@@ -1575,7 +1576,7 @@ def test_put_stream_create_only_concurrent_writers(backend: str, mode: str, tmp_
                 if_not_exists=(mode == "if_not_exists"),
                 if_none_match="*" if mode == "if_none_match" else None,
             )
-        except Exception as exc:
+        except FileExistsError as exc:
             return (idx, None, exc)
         else:
             return (idx, result, None)
@@ -1611,7 +1612,7 @@ def test_open_writer_create_only_concurrent_writers(backend: str, tmp_path: Path
                 wf.write(f"w{idx:02d}-part1-".encode())
                 barrier.wait(timeout=10.0)
                 wf.write(f"w{idx:02d}-tail".encode())
-        except Exception as exc:
+        except FileExistsError as exc:
             return (idx, wf, exc)
         else:
             return (idx, wf, None)
@@ -1659,7 +1660,7 @@ def test_sqlspec_write_arrow_sync_overwrite_false_concurrent_writers(
         barrier.wait(timeout=10.0)
         try:
             backend_store.write_arrow_sync(key, tables[idx], overwrite=False, file_format=file_format)
-        except Exception as exc:
+        except FileExistsError as exc:
             return (idx, exc)
         else:
             return (idx, None)

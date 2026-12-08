@@ -17,10 +17,10 @@ from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
+    "GCS_DEFAULT_SCOPES",
     "ArtifactReference",
     "AzureConfig",
     "GCSConfig",
-    "GCS_DEFAULT_SCOPES",
     "HTTPConfig",
     "LocalConfig",
     "MemoryConfig",
@@ -288,9 +288,10 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         try:
             cache = self.async_token_cache(allow_ambient_adc=allow_ambient_adc, scopes=scopes)
             snap = await cache.get_token()
-            return snap.access_token
         except (GoogleCloudAuthError, RuntimeError, ValueError, OSError):
             return None
+        else:
+            return snap.access_token
 
     def _resolve_adc_file(self, *, allow_ambient: bool = True) -> Path | None:
         """Locate an explicit or ambient Application Default Credentials JSON file."""

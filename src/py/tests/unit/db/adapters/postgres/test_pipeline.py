@@ -673,13 +673,15 @@ async def _run_postgres_single_sync_scenario(
         async with _enter_cm(mode, driver.pipeline()) as pipe:
             pipe.execute(sql.insert, (2, "inner_discarded"))
             raise RuntimeError("abort_inner")
-    assert driver.in_transaction is True
+    in_tx_after_inner = driver.in_transaction
+    assert in_tx_after_inner is True
     with pytest.raises(RuntimeError, match="abort_inner_flushed"):
         async with _enter_cm(mode, driver.pipeline()) as pipe:
             pipe.execute(sql.insert, (3, "inner_flushed"))
             assert await settle(mode, pipe.results()) == [1]
             raise RuntimeError("abort_inner_flushed")
-    assert driver.in_transaction is True
+    in_tx_after_flushed = driver.in_transaction
+    assert in_tx_after_flushed is True
     await settle(mode, driver.commit())
     assert driver.in_transaction is False
     assert await settle(mode, driver.select(sql.select)) == [{"id": 1, "label": "outer_kept"}]

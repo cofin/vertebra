@@ -40,7 +40,6 @@ fn shared_grants() -> Option<&'static SharedGrantTable> {
 /// above its limit, and `RuntimeError` when no ingress grant store is reachable.
 #[pyfunction]
 #[pyo3(signature = (digest, mount, audience, origin, topic, session, expires_at_ms, session_expires_at_ms))]
-#[allow(clippy::too_many_arguments)]
 pub fn realtime_grant_put(
     py: Python<'_>,
     digest: &[u8],

@@ -8,6 +8,7 @@ import struct
 import threading
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal
 
 import pytest
@@ -434,7 +435,6 @@ async def test_async_single_call_cancellation() -> None:
     sleep_started = threading.Event()
     cancel_received = threading.Event()
     cancel_payload: list[bytes] = []
-    errors: list[BaseException] = []
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -468,37 +468,34 @@ async def test_async_single_call_cancellation() -> None:
                 cancel_received.set()
 
             main_thread.join(timeout=5.0)
-        except BaseException as exc:
-            errors.append(exc)
         finally:
             srv.close()
 
-    thread = threading.Thread(target=_runner, daemon=True)
-    thread.start()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        server_future = executor.submit(_runner)
 
-    client = make_async_client(port)
-    await client.connect()
-    try:
+        client = make_async_client(port)
+        await client.connect()
+        try:
 
-        async def _run_sleep() -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-            return await client.fetch_rows("SELECT pg_sleep(5)")
+            async def _run_sleep() -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+                return await client.fetch_rows("SELECT pg_sleep(5)")
 
-        task = asyncio.create_task(_run_sleep())
-        assert await asyncio.to_thread(sleep_started.wait, 5.0)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+            task = asyncio.create_task(_run_sleep())
+            assert await asyncio.to_thread(sleep_started.wait, 5.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
 
-        assert await asyncio.to_thread(cancel_received.wait, 5.0)
-        deadline = time.monotonic() + 5.0
-        while not client.closed and time.monotonic() < deadline:
-            await asyncio.sleep(0.01)
-        assert client.closed
-        with pytest.raises(InterfaceError, match="session is not connected"):
-            await client.fetch_rows("SELECT 1")
-    finally:
-        await client.close()
-        thread.join(timeout=5.0)
+            assert await asyncio.to_thread(cancel_received.wait, 5.0)
+            deadline = time.monotonic() + 5.0
+            while not client.closed and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert client.closed
+            with pytest.raises(InterfaceError, match="session is not connected"):
+                await client.fetch_rows("SELECT 1")
+        finally:
+            await client.close()
+        server_future.result(timeout=5.0)
 
-    assert not errors
     assert cancel_payload == [struct.pack("!iiii", 16, 80877102, 101, 202)]

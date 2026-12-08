@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import logging
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -31,6 +32,8 @@ if TYPE_CHECKING:
     from vertebra._duckdb import AsyncDuckDBClient, AsyncDuckDBCursor
 
 __all__ = ("AsyncDuckDBDriver",)
+
+_logger = logging.getLogger(__name__)
 
 
 class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
@@ -460,6 +463,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         try:
             await self._refresh_dynamic_secrets(force=True)
         except Exception as refresh_exc:
+            _logger.debug("DuckDB async secret refresh after credential rejection failed", exc_info=True)
             exc.add_note(f"DuckDB secret refresh after credential rejection failed: {refresh_exc}")
 
     async def _cleanup_failed_startup_client(self) -> None:

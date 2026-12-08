@@ -18,7 +18,7 @@ _CHAN_MAX_PAYLOAD_BYTES = 256
 
 def _native_pubsub_publish() -> Callable[[str, Buffer | str, str | None], int | None]:
     return cast(
-        Callable[[str, Buffer | str, str | None], int | None],
+        "Callable[[str, Buffer | str, str | None], int | None]",
         vars(_native)["pubsub_publish"],
     )
 
@@ -126,4 +126,4 @@ def test_pubsub_publish_rejects_non_buffer_payload(monkeypatch: pytest.MonkeyPat
     init_transport("inprocess", 4096, 16, 16)
 
     with pytest.raises(TypeError):
-        pubsub_publish("alerts", cast(Any, 12345))
+        pubsub_publish("alerts", cast("Any", 12345))

@@ -521,7 +521,7 @@ class AgentChatController(StreamHostMixin):
 
     def _resolve_owner(self, context: AgentContext | None) -> str:
         ctx = context or AgentContext.current()
-        if ctx is not None and ctx.identity is not None:
+        if ctx is not None:
             owner = ctx.identity.owner_key()
             if owner:
                 return owner

@@ -479,16 +479,16 @@ async def test_readable_file_streaming_iterators_and_zero_length_read() -> None:
 def test_fail_closed_empty_or_missing_target_raises_improper_configuration() -> None:
     """SyncObjectStore and AsyncObjectStore reject a missing target with TypeError and None with ImproperConfigurationError."""
     with pytest.raises(TypeError):
-        cast(Any, SyncObjectStore)()
+        cast("Any", SyncObjectStore)()
 
     with pytest.raises(TypeError):
-        cast(Any, AsyncObjectStore)()
+        cast("Any", AsyncObjectStore)()
 
     with pytest.raises(ImproperConfigurationError):
-        cast(Any, SyncObjectStore)(None)
+        cast("Any", SyncObjectStore)(None)
 
     with pytest.raises(ImproperConfigurationError):
-        cast(Any, AsyncObjectStore)(None)
+        cast("Any", AsyncObjectStore)(None)
 
 
 @pytest.mark.parametrize(

@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from typing import TYPE_CHECKING, Any
 
 from vertebra.agent.core.context import AgentContext, bind_agent_context, reset_agent_context
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.core.schema import ToolArgumentError
-from vertebra.agent.mcp._core.base import CoreBase, logger
+from vertebra.agent.mcp._core.base import CoreBase
 from vertebra.agent.mcp.tasks import TaskLookupError, TaskRecord, TaskStateError
 
 if TYPE_CHECKING:
     from vertebra.agent.core.schema import Tool
 
 __all__ = ("TaskHandlers",)
+
+logger = logging.getLogger("vertebra.agent.mcp.service")
 
 
 class TaskHandlers(CoreBase):
@@ -66,7 +69,7 @@ class TaskHandlers(CoreBase):
                 except (asyncio.CancelledError, TaskLookupError):
                     raise
                 except Exception as exc:
-                    logger.warning("MCP task tool execution failed: %s", type(exc).__name__)
+                    logger.warning("MCP task tool execution failed: %s", type(exc).__name__, exc_info=True)
                     output = self._format_tool_output("Tool execution failed", is_error=True)
                     await self.task_store.complete(task_id, output)
                 else:

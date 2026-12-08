@@ -522,7 +522,6 @@ impl BigQueryClient {
     }
 
     /// Read a BigQuery table via Storage Read API v1 with an explicit Arrow compression codec.
-    #[allow(clippy::too_many_arguments)]
     pub async fn read_table_to_shm_arrow_with_compression(
         &self,
         project_id: &str,

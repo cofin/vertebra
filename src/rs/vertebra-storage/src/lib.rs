@@ -471,7 +471,10 @@ impl PyObjectMeta {
     }
 
     /// Return every field in declaration order with a single call.
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "PyO3 tuple return unpacks all ObjectMeta fields in a single FFI crossing"
+    )]
     fn fields(
         &self,
     ) -> (
@@ -774,7 +777,6 @@ impl PySyncObjectStore {
     }
 
     #[pyo3(signature = (path, data, *, content_type=None, attributes=None, if_not_exists=false, if_match=None, if_none_match=None, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None, kms_key_name=None))]
-    #[allow(clippy::too_many_arguments)]
     fn put(
         &self,
         py: Python<'_>,
@@ -813,7 +815,6 @@ impl PySyncObjectStore {
     }
 
     #[pyo3(signature = (path, file_path, *, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None, kms_key_name=None))]
-    #[allow(clippy::too_many_arguments)]
     fn put_file(
         &self,
         py: Python<'_>,
@@ -884,7 +885,6 @@ impl PySyncObjectStore {
     }
 
     #[pyo3(signature = (path, *, content_type=None, attributes=None, if_not_exists=false, if_match=None, if_none_match=None, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None, kms_key_name=None))]
-    #[allow(clippy::too_many_arguments)]
     fn create_multipart(
         &self,
         py: Python<'_>,
@@ -1112,7 +1112,6 @@ impl PyAsyncObjectStore {
     }
 
     #[pyo3(signature = (path, data, *, content_type=None, attributes=None, if_not_exists=false, if_match=None, if_none_match=None, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None, kms_key_name=None))]
-    #[allow(clippy::too_many_arguments)]
     fn put(
         &self,
         py: Python<'_>,
@@ -1149,7 +1148,6 @@ impl PyAsyncObjectStore {
     }
 
     #[pyo3(signature = (path, file_path, *, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None, kms_key_name=None))]
-    #[allow(clippy::too_many_arguments)]
     fn put_file(
         &self,
         py: Python<'_>,
@@ -1222,7 +1220,6 @@ impl PyAsyncObjectStore {
     }
 
     #[pyo3(signature = (path, *, content_type=None, attributes=None, if_not_exists=false, if_match=None, if_none_match=None, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None, kms_key_name=None))]
-    #[allow(clippy::too_many_arguments)]
     fn create_multipart(
         &self,
         py: Python<'_>,
@@ -1446,7 +1443,6 @@ fn py_verify_hmac_url(
 
 #[pyfunction]
 #[pyo3(signature = (bucket, region, access_key_id, secret_access_key, method, object_path, expires_in_secs=3600, timestamp=None, endpoint=None, virtual_hosted_style=false))]
-#[allow(clippy::too_many_arguments)]
 fn py_sign_s3_v4_url(
     py: Python<'_>,
     bucket: &str,
@@ -1477,7 +1473,6 @@ fn py_sign_s3_v4_url(
 
 #[pyfunction]
 #[pyo3(signature = (bucket, region, access_key_id, secret_access_key, method, signed_url, timestamp, endpoint=None, virtual_hosted_style=false))]
-#[allow(clippy::too_many_arguments)]
 fn py_verify_s3_v4_url(
     py: Python<'_>,
     bucket: &str,
@@ -1506,7 +1501,6 @@ fn py_verify_s3_v4_url(
 
 #[pyfunction]
 #[pyo3(signature = (bucket, service_account_email, method, object_path, expires_in_secs=3600, timestamp=None, iam_endpoint="https://iamcredentials.googleapis.com", access_token=None, private_key_pem=None, endpoint=None, token_cache_capsule=None))]
-#[allow(clippy::too_many_arguments)]
 fn py_sign_gcs_v4_iam_url(
     py: Python<'_>,
     bucket: &str,
@@ -1550,7 +1544,6 @@ fn py_sign_gcs_v4_iam_url(
 
 #[pyfunction]
 #[pyo3(signature = (tenancy_ocid, user_ocid, fingerprint, private_key_pem, method, url, body=None, content_type=None, timestamp=None))]
-#[allow(clippy::too_many_arguments)]
 fn py_sign_oci_cavage_headers(
     py: Python<'_>,
     tenancy_ocid: &str,
@@ -1591,7 +1584,6 @@ fn py_sign_oci_cavage_headers(
 
 #[pyfunction]
 #[pyo3(signature = (account, container, access_key, method, blob_path, expires_in_secs=3600, timestamp=None, endpoint=None))]
-#[allow(clippy::too_many_arguments)]
 fn py_sign_azure_sas_url(
     py: Python<'_>,
     account: &str,
@@ -1616,7 +1608,6 @@ fn py_sign_azure_sas_url(
 
 #[pyfunction]
 #[pyo3(signature = (bucket, service_account_email, method, signed_url, timestamp=None, verify_key_pem=None, access_key_id=None, secret_access_key=None, endpoint=None))]
-#[allow(clippy::too_many_arguments)]
 fn py_verify_gcs_v4_url(
     py: Python<'_>,
     bucket: &str,
@@ -1644,7 +1635,6 @@ fn py_verify_gcs_v4_url(
 
 #[pyfunction]
 #[pyo3(signature = (account, container, access_key, method, signed_url, timestamp=None, endpoint=None))]
-#[allow(clippy::too_many_arguments)]
 fn py_verify_azure_sas_url(
     py: Python<'_>,
     account: &str,
@@ -1668,7 +1658,6 @@ fn py_verify_azure_sas_url(
 
 #[pyfunction]
 #[pyo3(signature = (bucket, namespace, region, par_token, signed_url, object_path=None, expires_at=None, timestamp=None, endpoint=None))]
-#[allow(clippy::too_many_arguments)]
 fn py_verify_oci_par_url(
     py: Python<'_>,
     bucket: &str,
@@ -1719,7 +1708,6 @@ fn py_chunk_r2_uniform_parts(
 
 #[pyfunction]
 #[pyo3(signature = (service, region, access_key_id, secret_access_key, method, url, payload, content_type="application/json", timestamp=None, session_token=None))]
-#[allow(clippy::too_many_arguments)]
 fn py_sign_aws_sigv4_headers(
     py: Python<'_>,
     service: &str,
@@ -1747,7 +1735,6 @@ fn py_sign_aws_sigv4_headers(
 
 #[pyfunction]
 #[pyo3(signature = (bucket, service_account_email, method, object_path, expires_in_secs=3600, timestamp=None, iam_endpoint="https://iamcredentials.googleapis.com", access_token=None, private_key_pem=None, endpoint=None, token_cache_capsule=None))]
-#[allow(clippy::too_many_arguments)]
 fn py_sign_gcs_v4_iam_url_async(
     py: Python<'_>,
     bucket: String,
@@ -1796,7 +1783,6 @@ fn py_sign_gcs_v4_iam_url_async(
 
 #[pyfunction]
 #[pyo3(signature = (bucket, namespace, region, par_token, object_path, expires_in_secs=3600, endpoint=None))]
-#[allow(clippy::too_many_arguments)]
 fn sign_oci_par_url(
     py: Python<'_>,
     bucket: &str,
@@ -1820,7 +1806,6 @@ fn sign_oci_par_url(
 
 #[pyfunction]
 #[pyo3(signature = (bucket, service_account_email, method, object_path, expires_in_secs=3600, timestamp=None, endpoint=None))]
-#[allow(clippy::too_many_arguments)]
 fn build_gcs_v4_canonical_request(
     py: Python<'_>,
     bucket: &str,

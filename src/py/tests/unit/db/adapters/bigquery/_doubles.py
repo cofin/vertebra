@@ -334,7 +334,7 @@ class BigQueryToolClient:
 
     def close(self) -> None:
         """Close the wire double."""
-        return None
+        return
 
 
 class BigQueryToolCursor:

@@ -36,10 +36,10 @@ sources:
     resource: tools/scripts/build_ci_wheels.py
     title: "CI wheel and sdist build list"
   - id: cleanup-wheels
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md
+    resource: tools/scripts/verify_wheels.py
     title: "Consolidated table-driven verify_wheels.py and WHEEL_PACKAGES contract"
   - id: cleanup-makefile
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t16-makefile-compose-lint-and-build.md
+    resource: Makefile
     title: "Variable-driven EXTENSIONS and STUBTEST_MODULES Makefile recipes"
   - id: makefile
     resource: Makefile
@@ -105,7 +105,7 @@ uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py -q -
 - Dry runs, lint, mypy, and `test_optional_driver_wheels.py` exit `0`.
 
 [^wheel-builder]: `tools/scripts/build_ci_wheels.py` — CI wheel build driver.
-[^cleanup-wheels]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md` — Consolidated `verify_wheels.py` and `WHEEL_PACKAGES` contract.
-[^cleanup-makefile]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t16-makefile-compose-lint-and-build.md` — Variable-driven `EXTENSIONS` and `STUBTEST_MODULES` Makefile recipes.
+[^cleanup-wheels]: `tools/scripts/verify_wheels.py` — Consolidated `verify_wheels.py` and `WHEEL_PACKAGES` contract.
+[^cleanup-makefile]: `Makefile` — Variable-driven `EXTENSIONS` and `STUBTEST_MODULES` Makefile recipes.
 [^makefile]: `Makefile` — Repository build and check targets.
 [^wheel-tests]: `src/py/tests/unit/db/test_optional_driver_wheels.py` — Optional wheel verifier unit test suite.

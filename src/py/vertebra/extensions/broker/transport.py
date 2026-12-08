@@ -333,9 +333,7 @@ class _BaseSHMBrokerTransport:
             return self._request_seq
 
     def _attach_unix_socket(self, socket_path: str) -> LeaseBroker:
-        if self._config.attach_secret is None or (
-            isinstance(self._config.attach_secret, (bytes, str)) and len(self._config.attach_secret) == 0
-        ):
+        if not self._config.attach_secret:
             raise BrokerAuthenticationError("attach_secret is required when attaching over Unix domain socket")
         raw_fd, shm_size = BrokerAttachClient.attach(
             socket_path,
@@ -388,12 +386,13 @@ class _BaseSHMBrokerTransport:
                 self._config.max_overflow,
                 self._config.statement_cache_capacity,
             )
-            return native, False
         except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
             owner_pid = self._extract_owner_pid(name, exc)
             if isinstance(exc, FileExistsError) or (not isinstance(exc, FileNotFoundError) and owner_pid is not None):
                 raise BrokerSegmentInUseError(name, owner_pid=owner_pid, message=str(exc)) from exc
             raise BrokerAttachError(f"worker failed to attach to broker segment {name!r}: {exc}") from exc
+        else:
+            return native, False
 
     @staticmethod
     def _empty_pool_counters() -> dict[str, int]:
@@ -586,8 +585,6 @@ class _BaseSHMBrokerTransport:
         if isinstance(target, tuple):
             return None, int(target[0]), int(target[1])
         if generation is not None:
-            if not isinstance(target, int | str):
-                raise ValueError(f"cannot resolve broker lease target: {target!r}")
             return None, int(target), int(generation)
         if isinstance(target, str):
             with self._lock:
@@ -671,7 +668,7 @@ class _BaseSHMBrokerTransport:
             lease_slot=lease.slot_index if lease is not None else 0,
             lease_generation=lease.generation if lease is not None else 0,
             sql=sql or None,
-            params=resolved_params if resolved_params else None,
+            params=resolved_params or None,
             savepoint=savepoint,
             chunk_rows=chunk_rows,
         )

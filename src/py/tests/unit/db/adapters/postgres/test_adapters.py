@@ -1188,20 +1188,26 @@ async def test_postgres_in_transaction_without_client_attribute() -> None:
 
     sync_drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=_NoTxAttrSyncPool())
     try:
-        assert sync_drv.in_transaction is False
+        sync_in_tx = sync_drv.in_transaction
+        assert sync_in_tx is False
         sync_drv.begin()
-        assert sync_drv.in_transaction is True
+        sync_in_tx = sync_drv.in_transaction
+        assert sync_in_tx is True
         sync_drv.rollback()
-        assert sync_drv.in_transaction is False
+        sync_in_tx = sync_drv.in_transaction
+        assert sync_in_tx is False
     finally:
         sync_drv.close()
 
     async_drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=_NoTxAttrAsyncPool())
     try:
-        assert async_drv.in_transaction is False
+        async_in_tx = async_drv.in_transaction
+        assert async_in_tx is False
         await async_drv.begin()
-        assert async_drv.in_transaction is True
+        async_in_tx = async_drv.in_transaction
+        assert async_in_tx is True
         await async_drv.rollback()
-        assert async_drv.in_transaction is False
+        async_in_tx = async_drv.in_transaction
+        assert async_in_tx is False
     finally:
         await async_drv.close()

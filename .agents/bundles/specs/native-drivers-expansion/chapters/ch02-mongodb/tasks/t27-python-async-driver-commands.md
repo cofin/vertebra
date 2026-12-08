@@ -40,7 +40,7 @@ sources:
     resource: .agents/bundles/specs/native-drivers-expansion/spec.md
     title: "REQ-02 and REQ-21 async document API"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "R1/PA-09 typed broker, R3 shared _base.py, R5 layout, and R7 parametrized twin tests"
 tags:
   - python
@@ -107,4 +107,4 @@ AnyIO is the only async test backend in `src/py/tests/conftest.py`.
 [^redis-async]: `src/py/vertebra/db/adapters/redis/_async.py` — Non-SQL async driver template.
 [^driver-common]: `src/py/vertebra/db/driver/_common.py::CommonDriverMixin` — Shared driver mixin.
 [^root-spec]: `.agents/bundles/specs/native-drivers-expansion/spec.md` — REQ-02 and REQ-21 contracts.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — R1/PA-09, R3, R5, and R7 rules.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — R1/PA-09, R3, R5, and R7 rules.

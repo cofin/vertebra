@@ -170,7 +170,6 @@ class RetryPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         require_non_negative_finite(self.max_delay_seconds, "RetryPolicy.max_delay_seconds")
         if (
             isinstance(self.jitter_ratio, bool)
-            or not isinstance(self.jitter_ratio, (int, float))
             or not math.isfinite(self.jitter_ratio)
             or not (0.0 <= self.jitter_ratio <= 1.0)
         ):
@@ -217,7 +216,7 @@ class TurnRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     @property
     def effective_messages(self) -> tuple[AgentMessage, ...]:
         """Return the transcript history from history or messages."""
-        return self.history if self.history else self.messages
+        return self.history or self.messages
 
 
 class TurnResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -389,7 +388,7 @@ class AgentRuntime:
         active_agent = self._resolve_active_agent(request.agent_name)
         messages = list(request.effective_messages)
         prompt = request.effective_prompt
-        owner_id = resolved_context.identity.owner_key() if resolved_context and resolved_context.identity else None
+        owner_id = resolved_context.identity.owner_key() if resolved_context is not None else None
         pending = messages[-1] if messages and messages[-1].pending_agent else None
         resume_prompt = prompt if pending is not None else ""
         if pending is not None:
@@ -730,7 +729,7 @@ class AgentRuntime:
         relay: _TurnRelay | None,
     ) -> None:
         stream: AsyncIterator[Any] = (
-            cast(ModelProvider, provider).stream_chat(messages, tools, instruction, context=context)
+            cast("ModelProvider", provider).stream_chat(messages, tools, instruction, context=context)
             if start_batches is None
             else start_batches(messages, tools, instruction, context=context)
         )
@@ -786,7 +785,6 @@ class AgentRuntime:
             or not delta.call_id
             or not isinstance(delta.tool_name, str)
             or not delta.tool_name
-            or (delta.arguments is not None and not isinstance(delta.arguments, dict))
             or delta.call_id in attempt.calls
         ):
             raise ValueError("Model produced an invalid or duplicate tool call")
@@ -816,6 +814,7 @@ class AgentRuntime:
                 try:
                     result = await operation()
                 except Exception as exc:
+                    _LOGGER.debug("Agent runtime operation raised exception", exc_info=True)
                     failure = exc
                 finally:
                     group.cancel_scope.cancel()
@@ -823,7 +822,7 @@ class AgentRuntime:
                 raise _TurnCancelled
             if failure is not None:
                 raise failure
-            return cast(T, result)
+            return cast("T", result)
 
     @staticmethod
     def _filter_provider_replay(

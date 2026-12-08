@@ -605,9 +605,11 @@ async def test_asgi_protocol_unary_multi_chunk_and_disconnect() -> None:
         }
     )
     assert proto.started is True
-    assert proto.complete is False
+    complete_after_start = proto.complete
+    assert complete_after_start is False
     await proto.send({"type": "http.response.body", "body": b"part-a|", "more_body": True})
-    assert proto.complete is False
+    complete_after_first_chunk = proto.complete
+    assert complete_after_first_chunk is False
     await proto.send({"type": "http.response.body", "body": b"part-b", "more_body": False})
     assert proto.complete is True
 

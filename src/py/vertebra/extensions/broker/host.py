@@ -384,12 +384,14 @@ class BrokerHost:
             with self._lock:
                 self._rolled_back_leases += 1
         except Exception:
+            logger.debug("Broker rollback failed for reclaimed lease %s", lease.slot_index, exc_info=True)
             with self._lock:
                 self._rollback_errors += 1
             if dispose_fn is not None:
                 try:
                     dispose_fn(lease)
                 except Exception as exc:
+                    logger.debug("Broker on_dispose callback failed", exc_info=True)
                     self._record_disposal_error(
                         lease=lease,
                         stage="on_dispose",
@@ -400,6 +402,7 @@ class BrokerHost:
             try:
                 self._transport.dispose_quarantined(lease.slot_index, lease.generation)
             except Exception as exc:
+                logger.debug("Broker dispose_quarantined failed", exc_info=True)
                 self._record_disposal_error(
                     lease=lease,
                     stage="dispose_quarantined",
@@ -553,6 +556,7 @@ class _HostExecutor:
             try:
                 result_box.append(fn())
             except BaseException as exc:
+                logger.debug("Broker host worker raised exception forwarded to caller", exc_info=True)
                 error_box.append(exc)
             finally:
                 done.set()

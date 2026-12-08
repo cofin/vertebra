@@ -241,7 +241,7 @@ describe("SseClient & WebSocketClient", () => {
       protocols: ["custom.v1"],
       baseDelayMs: 10,
     });
-    client.subscribe("room", () => {});
+    client.subscribe("room", () => undefined);
     client.connect();
     await vi.advanceTimersByTimeAsync(0);
     expect(getAuthTicket).toHaveBeenCalledTimes(1);
@@ -263,7 +263,7 @@ describe("SseClient & WebSocketClient", () => {
   });
 
   it("aborts pending tickets on close and prevents a late obsolete connection", async () => {
-    let release: (ticket: string) => void = () => {};
+    let release: ((ticket: string) => void) | undefined;
     const getAuthTicket = vi.fn(
       (_signal: AbortSignal) =>
         new Promise<string>((resolve) => {
@@ -276,6 +276,7 @@ describe("SseClient & WebSocketClient", () => {
     expect(signal?.aborted).toBe(false);
     client.close();
     expect(signal?.aborted).toBe(true);
+    if (!release) throw new Error("expected ticket resolver");
     release("expired");
     await vi.advanceTimersByTimeAsync(100_000);
     expect(MockWebSocket.instances).toHaveLength(0);
@@ -283,7 +284,12 @@ describe("SseClient & WebSocketClient", () => {
   });
 
   it("bounds acquisition and handshake attempts by the timeout and reconnect limit", async () => {
-    const getAuthTicket = vi.fn((_signal: AbortSignal) => new Promise<string>(() => {}));
+    const getAuthTicket = vi.fn(
+      (_signal: AbortSignal) =>
+        new Promise<string>(() => {
+          // Intentionally unresolved so connectTimeoutMs triggers abort.
+        }),
+    );
     const client = new WebSocketClient("wss://api.example.com/live/room", {
       getAuthTicket,
       connectTimeoutMs: 20,
@@ -299,7 +305,7 @@ describe("SseClient & WebSocketClient", () => {
   });
 
   it("injects a native bearer header per attempt and closes a socket that completes after logout", async () => {
-    let complete: (socket: WebSocketConnection) => void = () => {};
+    let complete: ((socket: WebSocketConnection) => void) | undefined;
     const connectSocket = vi.fn(
       (_url: string, _options: WebSocketConnectOptions) =>
         new Promise<WebSocketConnection>((resolve) => {
@@ -320,6 +326,7 @@ describe("SseClient & WebSocketClient", () => {
     client.close();
     expect(params?.signal.aborted).toBe(true);
     const stale = new MockWebSocket("wss://api.example.com/live/room");
+    if (!complete) throw new Error("expected connectSocket resolver");
     complete(stale as unknown as WebSocketConnection);
     await vi.advanceTimersByTimeAsync(0);
     expect(stale.readyState).toBe(MockWebSocket.CLOSED);
@@ -467,7 +474,7 @@ describe("SseClient & WebSocketClient", () => {
         maxReconnectAttempts,
         ...(ticketed ? { getAuthTicket } : {}),
       });
-      client.subscribe("room", () => {});
+      client.subscribe("room", () => undefined);
       await vi.advanceTimersByTimeAsync(0);
 
       const gaps: Array<number | null> = [];
@@ -501,7 +508,7 @@ describe("SseClient & WebSocketClient", () => {
           stableConnectionMs,
           heartbeatTimeoutMs: 60_000,
         });
-        client.subscribe("room", () => {});
+        client.subscribe("room", () => undefined);
         socketAt(0).close(4001);
         expect(await msUntilNext(MockWebSocket.instances, 1000)).toBe(75);
 
@@ -560,7 +567,7 @@ describe("SseClient & WebSocketClient", () => {
         location: { protocol: "http:", host: "localhost:8000", reload: vi.fn() },
         dispatchEvent: vi.fn(),
       });
-      vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
       const hmr = new HotReloadClient("/__vertebra/hmr");
       hmr.connect();
 
@@ -582,7 +589,7 @@ describe("SseClient & WebSocketClient", () => {
       { ending: "a clean server close with code 1000", code: 1000 },
     ])("leaves no timer and opens no socket after $ending", async ({ code }) => {
       const client = new WebSocketClient("wss://api.example.com/ws", { baseDelayMs: 100 });
-      client.subscribe("room", () => {});
+      client.subscribe("room", () => undefined);
       socketAt(0).simulateOpen();
       await vi.advanceTimersByTimeAsync(100);
       if (code === null) client.close();
@@ -615,7 +622,7 @@ describe("SseClient & WebSocketClient", () => {
       const onConnectionChange = vi.fn();
       const binaryHeartbeat = vi.fn(() => PROBE);
       const client = new WebSocketClient("wss://api.example.com/live/room", {
-        onBinaryMessage: () => {},
+        onBinaryMessage: () => undefined,
         binaryHeartbeat,
         onConnectionChange,
         baseDelayMs: 100,
@@ -630,8 +637,8 @@ describe("SseClient & WebSocketClient", () => {
 
     it("forgets the last event id of a topic once its last subscriber leaves", () => {
       const client = new WebSocketClient("wss://api.example.com/ws");
-      const leaveOrders = client.subscribe("orders", () => {});
-      client.subscribe("chat", () => {});
+      const leaveOrders = client.subscribe("orders", () => undefined);
+      client.subscribe("chat", () => undefined);
       const socket = socketAt(0);
       socket.simulateOpen();
       socket.simulateMessage(event("orders", "7"));
@@ -646,7 +653,7 @@ describe("SseClient & WebSocketClient", () => {
       socket.simulateMessage(event("orders", "8"));
       expect(client.getLastEventId("orders")).toBeNull();
 
-      client.subscribe("orders", () => {});
+      client.subscribe("orders", () => undefined);
       expect(JSON.parse(socket.sent.at(-1) ?? "null")).toEqual({
         type: "subscribe",
         topic: "orders",
@@ -659,7 +666,7 @@ describe("SseClient & WebSocketClient", () => {
     it("holds one event id after 9999 of 10000 topics unsubscribe", () => {
       const client = new WebSocketClient("wss://api.example.com/ws");
       const topics = Array.from({ length: 10_000 }, (_, index) => `topic-${index}`);
-      const leave = topics.map((topic) => client.subscribe(topic, () => {}));
+      const leave = topics.map((topic) => client.subscribe(topic, () => undefined));
       const socket = socketAt(0);
       socket.simulateOpen();
       for (const topic of topics) socket.simulateMessage(event(topic, "1"));
@@ -693,7 +700,7 @@ describe("SseClient & WebSocketClient", () => {
         client = openBinaryClient(options).client;
       } else {
         client = new WebSocketClient("wss://api.example.com/ws", options);
-        client.subscribe("room", () => {});
+        client.subscribe("room", () => undefined);
         socketAt(0).simulateOpen();
       }
       const socket = socketAt(0);

@@ -562,8 +562,8 @@ async def test_spanner_data_dictionary_dual_dialect_dispatch(
     async_graph_cap = (await async_dd.get_metadata_capabilities(async_drv, domains=("property_graphs",))).get(
         "property_graphs"
     )
-    assert sync_graph_cap is not None and sync_graph_cap.support == expected_graph_support
-    assert async_graph_cap is not None and async_graph_cap.support == expected_graph_support
+    assert sync_graph_cap.support == expected_graph_support
+    assert async_graph_cap.support == expected_graph_support
 
     tables = sync_dd.get_tables(sync_drv)
     cols = sync_dd.get_columns(sync_drv, table="accounts")

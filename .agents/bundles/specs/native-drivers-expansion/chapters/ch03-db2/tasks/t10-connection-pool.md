@@ -41,7 +41,7 @@ sources:
     resource: .agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md
     title: "Native cursor, single runner, and connection-scoped lease rules"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "PA-22 uniform mutex poison recovery policy"
 tags:
   - db2
@@ -121,4 +121,4 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-db2 --quiet -- -D war
 
 [^oracle-pool]: `src/rs/vertebra-oracle/src/pool.rs` — Reference pool accounting.
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Native cursor, single runner, and connection-scoped lease rules.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — PA-22 uniform mutex poison recovery policy.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — PA-22 uniform mutex poison recovery policy.

@@ -143,8 +143,8 @@ class SMTPEmailTransport:
             conn = self._pool.popleft()
             try:
                 await asyncio.to_thread(conn.quit)
-            except Exception:
-                with contextlib.suppress(Exception):
+            except (smtplib.SMTPException, OSError):
+                with contextlib.suppress(smtplib.SMTPException, OSError):
                     await asyncio.to_thread(conn.close)
 
     def _validate_header_injection(self, field_name: str, value: str) -> None:
@@ -212,9 +212,10 @@ class SMTPEmailTransport:
         """Perform NOOP health check on active connection."""
         try:
             status, _ = client.noop()
-            return status == 250
         except (smtplib.SMTPException, OSError):
             return False
+        else:
+            return status == 250
 
     def _send_sync(
         self,

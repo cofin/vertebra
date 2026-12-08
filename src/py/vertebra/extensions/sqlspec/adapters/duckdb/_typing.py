@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
@@ -44,6 +45,8 @@ __all__ = (
     "DuckDBSyncConnectionContext",
     "DuckDBSyncSessionContext",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class DuckDBConnectionParams(TypedDict, total=False):
@@ -180,6 +183,16 @@ class DuckDBSyncConnectionContext(_SyncConnectionBase):
                         raise
 
     @staticmethod
+    def _resolve_sync_secret_values(secret: DuckDBSecretConfig) -> Mapping[str, Any] | None:
+        if secret.value_provider is None:
+            return None
+        provided = secret.value_provider()
+        if inspect.isawaitable(provided):
+            msg = "Async secret value_provider cannot be invoked on a synchronous DuckDB connection"
+            raise TypeError(msg)
+        return provided
+
+    @staticmethod
     def _apply_duckdb_secrets_sync(conn: Any, config: Any) -> None:
         """Provision `driver_features['secrets']` and refresh native dynamic secrets synchronously."""
         secrets = config.driver_features.get("secrets")
@@ -188,14 +201,8 @@ class DuckDBSyncConnectionContext(_SyncConnectionBase):
                 secret = DuckDBSecretConfig.from_mapping(raw_secret)
                 if _secret_already_configured(conn, secret):
                     continue
-                dynamic_values: Mapping[str, Any] | None = None
                 try:
-                    if secret.value_provider is not None:
-                        provided = secret.value_provider()
-                        if inspect.isawaitable(provided):
-                            msg = "Async secret value_provider cannot be invoked on a synchronous DuckDB connection"
-                            raise TypeError(msg)
-                        dynamic_values = provided
+                    dynamic_values = DuckDBSyncConnectionContext._resolve_sync_secret_values(secret)
                     conn.execute(secret.to_create_secret_sql(dynamic_values))
                 except Exception:
                     if secret.required:
@@ -248,6 +255,7 @@ class DuckDBSyncConnectionContext(_SyncConnectionBase):
                         keyword = "MACRO TABLE" if row.get("function_type") == "table_macro" else "MACRO"
                         execute_fn(f"DROP {keyword} IF EXISTS temp.main.{quote_identifier(row['function_name'])}")
             except BaseException as exc:
+                _logger.debug("DuckDB temp macro cleanup failed", exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB temp macro cleanup failed")
             for query, key, keyword in (
                 ("SELECT view_name FROM duckdb_views() WHERE temporary AND NOT internal", "view_name", "VIEW"),
@@ -259,6 +267,7 @@ class DuckDBSyncConnectionContext(_SyncConnectionBase):
                         if isinstance(row, Mapping) and isinstance(row.get(key), str) and row[key]:
                             execute_fn(f"DROP {keyword} IF EXISTS temp.main.{quote_identifier(row[key])}")
                 except BaseException as exc:
+                    _logger.debug("DuckDB temp %s cleanup failed", keyword.lower(), exc_info=True)
                     primary_exc = _record_exit_exception(
                         primary_exc, exc, f"DuckDB temp {keyword.lower()} cleanup failed"
                     )
@@ -270,6 +279,7 @@ class DuckDBSyncConnectionContext(_SyncConnectionBase):
                     try:
                         execute_fn(f"USE {quote_identifier(default_db)}")
                     except BaseException as exc:
+                        _logger.debug("DuckDB default database restore failed", exc_info=True)
                         primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB default database restore failed")
                 try:
                     for row in conn.select("SELECT database_name FROM duckdb_databases() WHERE NOT internal"):
@@ -277,11 +287,13 @@ class DuckDBSyncConnectionContext(_SyncConnectionBase):
                         if isinstance(db_name, str) and db_name not in names and db_name not in _SYSTEM_DATABASES:
                             execute_fn(f"DETACH DATABASE {quote_identifier(db_name)}")
                 except BaseException as exc:
+                    _logger.debug("DuckDB database detach failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB database detach failed")
         for stmt in _baseline_reset_statements(config):
             try:
                 execute_fn(stmt)
             except BaseException as exc:
+                _logger.debug("DuckDB reset statement failed (%s)", stmt, exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, f"DuckDB reset statement failed ({stmt})")
         if primary_exc is not None:
             raise primary_exc
@@ -420,6 +432,7 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
                             if inspect.isawaitable(drop_res):
                                 await drop_res
             except BaseException as exc:
+                _logger.debug("DuckDB async temp macro cleanup failed", exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB async temp macro cleanup failed")
             for query, key, keyword in (
                 ("SELECT view_name FROM duckdb_views() WHERE temporary AND NOT internal", "view_name", "VIEW"),
@@ -439,6 +452,7 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
                                 if inspect.isawaitable(drop_res):
                                     await drop_res
                 except BaseException as exc:
+                    _logger.debug("DuckDB async temp %s cleanup failed", keyword.lower(), exc_info=True)
                     primary_exc = _record_exit_exception(
                         primary_exc, exc, f"DuckDB async temp {keyword.lower()} cleanup failed"
                     )
@@ -453,6 +467,7 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
                             if inspect.isawaitable(use_res):
                                 await use_res
                     except BaseException as exc:
+                        _logger.debug("DuckDB async default database restore failed", exc_info=True)
                         primary_exc = _record_exit_exception(
                             primary_exc, exc, "DuckDB async default database restore failed"
                         )
@@ -468,6 +483,7 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
                                 if inspect.isawaitable(detach_res):
                                     await detach_res
                 except BaseException as exc:
+                    _logger.debug("DuckDB async database detach failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB async database detach failed")
         for stmt in _baseline_reset_statements(config):
             try:
@@ -476,6 +492,7 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
                     if inspect.isawaitable(res):
                         await res
             except BaseException as exc:
+                _logger.debug("DuckDB async reset statement failed (%s)", stmt, exc_info=True)
                 primary_exc = _record_exit_exception(primary_exc, exc, f"DuckDB async reset statement failed ({stmt})")
         if primary_exc is not None:
             raise primary_exc

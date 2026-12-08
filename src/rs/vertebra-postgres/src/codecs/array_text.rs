@@ -631,7 +631,6 @@ fn needs_array_quoting(s: &str, delimiter: u8) -> bool {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_array_dimension(
     values: &[PgValue],
     dims: &[i32],

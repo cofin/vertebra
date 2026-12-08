@@ -431,7 +431,7 @@ def _decode_body_payload(
         if native_req is not None and len(body) > 0:
             try:
                 return native_req.decode_msgspec(body_type)
-            except Exception:
+            except (msgspec.DecodeError, msgspec.ValidationError, TypeError, ValueError, RuntimeError, AttributeError):
                 pass
         return decode_json(body, type=body_type)
 
@@ -439,7 +439,7 @@ def _decode_body_payload(
         if native_req is not None and len(body) > 0:
             try:
                 return native_req.decode_pydantic_json(body_type)
-            except Exception:
+            except (TypeError, ValueError, RuntimeError, AttributeError):
                 pass
         validator = getattr(body_type, "__pydantic_validator__", None)
         if validator is not None:
@@ -489,8 +489,8 @@ def _serialize_body_validation_error(exc: Exception) -> tuple[int, list[tuple[by
         except TypeError:
             raw_errors = errors_fn()
         return _build_422_response(_sanitize_pydantic_errors(raw_errors))
-    if isinstance(exc, (msgspec.ValidationError, msgspec.DecodeError)):
-        err_type = "json_invalid" if isinstance(exc, msgspec.DecodeError) else "value_error"
+    if isinstance(exc, msgspec.DecodeError):
+        err_type = "value_error" if isinstance(exc, msgspec.ValidationError) else "json_invalid"
         return _build_422_response([{"type": err_type, "loc": ["body"], "msg": str(exc)}])
     if isinstance(exc, ValueError):
         return _build_422_response([{"type": "value_error", "loc": ["body"], "msg": str(exc)}])
@@ -703,7 +703,7 @@ def _compile_routes_from_table(
             sig = None
         try:
             hints = get_type_hints(endpoint, include_extras=True)
-        except Exception:
+        except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
             hints = {}
 
         req_param: str | None = None
@@ -843,7 +843,7 @@ def _build_synthetic_dependant(sig: inspect.Signature, hints: dict[str, Any]) ->
                 sub_hints = get_type_hints(dep_call, include_extras=True)
                 sub_dep = _build_synthetic_dependant(sub_sig, sub_hints)
                 sub_children = sub_dep.dependencies
-            except Exception:
+            except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
                 sub_children = ()
             children.append(
                 SimpleNamespace(

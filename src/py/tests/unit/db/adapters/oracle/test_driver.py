@@ -96,10 +96,12 @@ def test_oracle_native_client_constructor_validation_and_immutability(
         user="hr",
         password="pw",
     )
-    assert sync_client.closed is False
+    is_closed = sync_client.closed
+    assert is_closed is False
     assert sync_client.in_transaction is False
     sync_client.close()
-    assert sync_client.closed is True
+    is_closed = sync_client.closed
+    assert is_closed is True
 
     attr_name = "_custom_attr"
     with pytest.raises(TypeError):
@@ -132,16 +134,21 @@ def test_sync_oracle_client_fail_loud_connect_local_state_and_post_close() -> No
     assert conn_exc.value.sqlstate == "08006"
     assert conn_exc.value.is_transient is True
 
-    assert client.in_transaction is False
+    in_tx = client.in_transaction
+    assert in_tx is False
     client.begin()
-    assert client.in_transaction is True
+    in_tx = client.in_transaction
+    assert in_tx is True
     client.commit()
-    assert client.in_transaction is False
+    in_tx = client.in_transaction
+    assert in_tx is False
 
     client.begin()
-    assert client.in_transaction is True
+    in_tx = client.in_transaction
+    assert in_tx is True
     client.rollback()
-    assert client.in_transaction is False
+    in_tx = client.in_transaction
+    assert in_tx is False
 
     with pytest.raises(ProgrammingError) as sp_exc:
         client.savepoint("sp;drop")
@@ -174,16 +181,19 @@ async def test_async_oracle_client_drainer_fail_loud_connect_and_lifecycle() -> 
         connect_timeout=0.5,
     )
     await client.begin()
-    assert client.in_transaction is True
+    in_tx = client.in_transaction
+    assert in_tx is True
 
     loop = asyncio.get_running_loop()
     assert hasattr(loop, "_vertebra_oracle_completion_drainer")
 
     await client.commit()
-    assert client.in_transaction is False
+    in_tx = client.in_transaction
+    assert in_tx is False
     await client.begin()
     await client.rollback()
-    assert client.in_transaction is False
+    in_tx = client.in_transaction
+    assert in_tx is False
     assert await client.execute_many("INSERT INTO items (id) VALUES (:1)", []) == 0
 
     with pytest.raises(ProgrammingError) as sp_exc:
@@ -397,7 +407,8 @@ def test_oracle_pool_zero_io_init_and_bounds_validation(bad_kwargs: dict[str, An
     assert pool.size == 0
     assert pool.idle_size == 0
     assert pool.borrowed_size == 0
-    assert pool.closed is False
+    pool_closed = pool.closed
+    assert pool_closed is False
     stats = pool.stats()
     assert stats == {
         "min_size": 1,
@@ -411,7 +422,8 @@ def test_oracle_pool_zero_io_init_and_bounds_validation(bad_kwargs: dict[str, An
         "closed": 0,
     }
     pool.close()
-    assert pool.closed is True
+    pool_closed = pool.closed
+    assert pool_closed is True
     assert pool.stats()["closed"] == 1
 
     with pytest.raises((InterfaceError, ValueError)):
@@ -472,7 +484,8 @@ async def test_oracle_pool_acquire_release_exhaustion_rollback_and_evict() -> No
     assert pool.borrowed_size == 1
     assert pool.idle_size == 0
     c1.begin()
-    assert c1.in_transaction is True
+    in_tx = c1.in_transaction
+    assert in_tx is True
 
     with pytest.raises(PoolExhaustedError) as exc_info:
         pool.acquire(timeout=0.03)
@@ -480,7 +493,8 @@ async def test_oracle_pool_acquire_release_exhaustion_rollback_and_evict() -> No
     assert getattr(exc_info.value, "is_transient", None) is True
 
     pool.release(c1)
-    assert c1.in_transaction is False
+    in_tx = c1.in_transaction
+    assert in_tx is False
     assert ("rollback", None) in cast("_StubSyncOracleClient", c1).calls
     assert pool.borrowed_size == 0
     assert pool.idle_size == 1
@@ -578,8 +592,10 @@ async def test_python_oracle_pool_lease_and_driver_piggyback() -> None:
     with SyncOraclePool(native_pool=sync_native) as pool:
         assert pool.min_size == 0
         assert pool.max_size == 2
-        assert pool.closed is False
-        assert pool.is_closed is False
+        pool_closed = pool.closed
+        assert pool_closed is False
+        pool_is_closed = pool.is_closed
+        assert pool_is_closed is False
         with pool.lease(client_identifier="t-0") as drv:
             assert pool.borrowed_size == 1
             cast("_StubSyncOracleClient", drv.client).queued_results.append(one_row)
@@ -590,8 +606,10 @@ async def test_python_oracle_pool_lease_and_driver_piggyback() -> None:
             assert frame.startswith(b"\x11\x6e\x02")
         assert pool.borrowed_size == 0
         assert pool.idle_size == 1
-    assert pool.closed is True
-    assert pool.is_closed is True
+    pool_closed = pool.closed
+    assert pool_closed is True
+    pool_is_closed = pool.is_closed
+    assert pool_is_closed is True
 
     async_native = _StubAsyncOraclePool(min_size=0, max_size=2)
     async with AsyncOraclePool(native_pool=async_native) as apool:
@@ -615,10 +633,12 @@ async def test_oracle_driver_transaction_pins_lease_and_guards_child_tasks() -> 
     async_native = _StubAsyncOraclePool(min_size=0, max_size=2)
     async with AsyncOraclePool(native_pool=async_native) as apool:
         driver = AsyncOracleDriver(pool=apool)
-        assert driver.in_transaction is False
+        in_tx = driver.in_transaction
+        assert in_tx is False
 
         async with driver.transaction():
-            assert driver.in_transaction is True
+            in_tx = driver.in_transaction
+            assert in_tx is True
             assert apool.borrowed_size == 1
             pinned_client = driver.client
             await driver.execute("INSERT INTO tx_guard (id, name) VALUES (1, 'parent')")
@@ -1279,25 +1299,33 @@ def test_sync_oracle_driver_typed_select_value_type_dml_and_out_binds_reset() ->
     out_var = _oracle.OracleOutBindVar("NUMBER")
     assert driver.execute("BEGIN :out := 99; END;", {"out": out_var}) == 1
     assert out_var.getvalue() == 99
-    assert driver.out_binds == {"out": 99}
+    out_binds = driver.out_binds
+    assert out_binds == {"out": 99}
 
     assert driver.select("SELECT 1 AS a FROM dual") == [{"a": 1}]
-    assert driver.out_binds is None
+    out_binds = driver.out_binds
+    assert out_binds is None
 
     assert driver.execute("BEGIN :out := 77; END;", {"out": out_var}) == 1
-    assert driver.out_binds == {"out": 77}
+    out_binds = driver.out_binds
+    assert out_binds == {"out": 77}
     assert driver.select_value("SELECT 7 AS a FROM dual") == 7
-    assert driver.out_binds is None
+    out_binds = driver.out_binds
+    assert out_binds is None
 
     assert driver.execute("BEGIN :out := 55; END;", {"out": out_var}) == 1
-    assert driver.out_binds == {"out": 55}
+    out_binds = driver.out_binds
+    assert out_binds == {"out": 55}
     assert driver.execute_tuples("SELECT 8 AS a FROM dual") == [(8,)]
-    assert driver.out_binds is None
+    out_binds = driver.out_binds
+    assert out_binds is None
 
     assert driver.execute("BEGIN :out := 33; END;", {"out": out_var}) == 1
-    assert driver.out_binds == {"out": 33}
+    out_binds = driver.out_binds
+    assert out_binds == {"out": 33}
     assert driver.execute_with_description("SELECT 9 AS a FROM dual") == ([(9,)], ("a",))
-    assert driver.out_binds is None
+    out_binds = driver.out_binds
+    assert out_binds is None
     driver.close()
 
 
@@ -1844,25 +1872,33 @@ def test_async_oracle_driver_typed_select_value_type_returning_and_out_binds_res
         out_var = _oracle.OracleOutBindVar("NUMBER")
         assert await driver.execute("BEGIN :out := 99; END;", {"out": out_var}) == 1
         assert out_var.getvalue() == 99
-        assert driver.out_binds == {"out": 99}
+        out_binds = driver.out_binds
+        assert out_binds == {"out": 99}
 
         assert await driver.select("SELECT 1 AS a FROM dual") == [{"a": 1}]
-        assert driver.out_binds is None
+        out_binds = driver.out_binds
+        assert out_binds is None
 
         assert await driver.execute("BEGIN :out := 77; END;", {"out": out_var}) == 1
-        assert driver.out_binds == {"out": 77}
+        out_binds = driver.out_binds
+        assert out_binds == {"out": 77}
         assert await driver.select_value("SELECT 7 AS a FROM dual") == 7
-        assert driver.out_binds is None
+        out_binds = driver.out_binds
+        assert out_binds is None
 
         assert await driver.execute("BEGIN :out := 55; END;", {"out": out_var}) == 1
-        assert driver.out_binds == {"out": 55}
+        out_binds = driver.out_binds
+        assert out_binds == {"out": 55}
         assert await driver.execute_tuples("SELECT 8 AS a FROM dual") == [(8,)]
-        assert driver.out_binds is None
+        out_binds = driver.out_binds
+        assert out_binds is None
 
         assert await driver.execute("BEGIN :out := 33; END;", {"out": out_var}) == 1
-        assert driver.out_binds == {"out": 33}
+        out_binds = driver.out_binds
+        assert out_binds == {"out": 33}
         assert await driver.execute_with_description("SELECT 9 AS a FROM dual") == ([(9,)], ("a",))
-        assert driver.out_binds is None
+        out_binds = driver.out_binds
+        assert out_binds is None
 
         returning_sql = (
             "INSERT INTO employees (first_name) VALUES (:first_name) "
@@ -2163,9 +2199,9 @@ async def test_oracle_session_callback_variants_and_sqlspec_hooks() -> None:
         driver_features={"on_connection_create": hook_calls.append},
     )
     with sync_cfg.provide_connection() as first_conn:
-        assert first_conn is cast("Any", sync_conn)
+        assert cast("object", first_conn) is cast("object", sync_conn)
     with sync_cfg.provide_connection() as second_conn:
-        assert second_conn is cast("Any", sync_conn)
+        assert cast("object", second_conn) is cast("object", sync_conn)
     assert len(hook_calls) == 1
     assert len(cb_calls) == 1
 
@@ -2179,9 +2215,9 @@ async def test_oracle_session_callback_variants_and_sqlspec_hooks() -> None:
         driver_features={"on_connection_create": async_hook_calls.append},
     )
     async with async_cfg.provide_connection() as first_aconn:
-        assert first_aconn is cast("Any", sync_conn)
+        assert cast("object", first_aconn) is cast("object", sync_conn)
     async with async_cfg.provide_connection() as second_aconn:
-        assert second_aconn is cast("Any", sync_conn)
+        assert cast("object", second_aconn) is cast("object", sync_conn)
     assert len(async_hook_calls) == 1
     assert len(async_cb_calls) == 1
 

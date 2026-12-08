@@ -53,9 +53,9 @@ def validate_broker_lease_source(broker: object) -> BrokerLeaseSource:
     if isinstance(broker, (SyncSHMBrokerTransport, AsyncSHMBrokerTransport)):
         return broker
     if (
-        isinstance(broker, (SyncBrokerLeaseSource, AsyncBrokerLeaseSource))
-        and callable(broker.acquire)
-        and callable(broker.quarantine)
+        callable(getattr(broker, "acquire", None))
+        and callable(getattr(broker, "quarantine", None))
+        and isinstance(broker, (SyncBrokerLeaseSource, AsyncBrokerLeaseSource))
     ):
         return broker
     msg = (
@@ -141,7 +141,7 @@ async def acquire_lease_async(
         return await cast("AsyncBrokerLeaseSource", broker).acquire(bind_key=pool_name, worker_id=pid)
     if isinstance(broker, SyncSHMBrokerTransport):
         return await SyncPool.default().submit_async(broker.acquire, bind_key=pool_name, worker_id=pid)
-    res = await SyncPool.default().submit_async(broker.acquire, bind_key=pool_name, worker_id=pid)
+    res: Any = await SyncPool.default().submit_async(broker.acquire, bind_key=pool_name, worker_id=pid)
     return await res if isinstance(res, Awaitable) else res
 
 

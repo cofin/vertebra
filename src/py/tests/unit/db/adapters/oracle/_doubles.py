@@ -140,7 +140,7 @@ def _stub_is_write_sql(sql: str) -> bool:
             break
         trimmed = trimmed[end + 2 :].lstrip()
     upper = trimmed.upper()
-    return not (upper.startswith("SELECT") or upper.startswith("WITH"))
+    return not upper.startswith(("SELECT", "WITH"))
 
 
 def _stub_is_var_placeholder(value: Any) -> bool:
@@ -193,7 +193,7 @@ def _stub_partition_bind_vars(
             else:
                 in_params[str(k)] = v
         return in_params, derived_out, out_vars
-    if isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes, bytearray)):
+    if not isinstance(parameters, (str, bytes, bytearray)):
         if not any(_stub_is_var_placeholder(v) for v in parameters):
             return parameters, out_binds, []
         in_seq: list[Any] = []

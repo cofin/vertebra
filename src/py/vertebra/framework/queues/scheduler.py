@@ -169,10 +169,7 @@ class CronScheduler:
 
     async def tick(self, *, now: float | datetime | None = None) -> int:
         """Attempt lease-based slot election and enqueue tasks matching the current minute tick."""
-        if now is None:
-            current_dt = datetime.now(UTC)
-            now_epoch = current_dt.timestamp()
-        elif isinstance(now, (int, float)):
+        if isinstance(now, (int, float)):
             now_epoch = float(now)
             current_dt = datetime.fromtimestamp(now_epoch, tz=UTC)
         elif isinstance(now, datetime):

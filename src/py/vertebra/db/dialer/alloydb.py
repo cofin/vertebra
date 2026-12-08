@@ -367,16 +367,20 @@ class SyncAlloyDBDialer(_BaseAlloyDBDialer):
         )
         ctx = self._resolve_ssl_context(ssl_context)
 
+        def _read_header(tls_sock: ssl.SSLSocket) -> bytes:
+            header = tls_sock.recv(4)
+            if len(header) < 4:
+                msg = "AlloyDB socket closed before metadata exchange response header"
+                raise ConnectionResetError(msg)
+            return header
+
         def _dial() -> ssl.SSLSocket:
             raw_sock = socket.create_connection((host, self.port), timeout=timeout)
             try:
                 tls_sock = ctx.wrap_socket(raw_sock)
                 req_frame = self.build_handshake_frame(resolved_token)
                 tls_sock.sendall(req_frame)
-                header = tls_sock.recv(4)
-                if len(header) < 4:
-                    msg = "AlloyDB socket closed before metadata exchange response header"
-                    raise ConnectionResetError(msg)
+                header = _read_header(tls_sock)
                 (body_len,) = struct.unpack(">I", header)
                 body = bytearray()
                 while len(body) < body_len:
@@ -385,10 +389,11 @@ class SyncAlloyDBDialer(_BaseAlloyDBDialer):
                         break
                     body.extend(chunk)
                 self.decode_metadata_exchange_response(header + bytes(body))
-                return tls_sock
             except BaseException:
                 raw_sock.close()
                 raise
+            else:
+                return tls_sock
 
         return self._run_with_retry_sync("connect", _dial)
 
@@ -460,12 +465,13 @@ class AsyncAlloyDBDialer(_BaseAlloyDBDialer):
                 (body_len,) = struct.unpack(">I", header)
                 body = await reader.readexactly(body_len)
                 self.decode_metadata_exchange_response(header + body)
-                return reader, writer
             except BaseException:
                 writer.close()
                 with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
                     await writer.wait_closed()
                 raise
+            else:
+                return reader, writer
 
         return await self._run_with_retry_async("connect", _dial)
 

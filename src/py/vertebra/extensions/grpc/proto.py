@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import msgspec
 import msgspec.inspect
@@ -66,7 +66,7 @@ class ProtobufSchemaGenerator:
 
     def _collect_struct_definitions(
         self,
-        struct_cls: type[Any],
+        struct_cls: object,
         seen: dict[str, str],
     ) -> None:
         """Recursively collect proto3 message definitions for struct_cls and any nested Struct fields."""

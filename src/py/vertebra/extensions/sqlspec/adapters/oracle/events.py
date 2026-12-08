@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import logging
 import threading
 import time
 import uuid
@@ -54,6 +55,8 @@ __all__ = (
     "OracleEventQueueStore",
     "OracleSyncEventsBackend",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class OracleEventQueueStore(BaseEventQueueStore["OracleSyncConfig | OracleAsyncConfig"]):
@@ -721,6 +724,7 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
                     self._raw_queues[ev_ch].append(raw_ev)
                     self._cond.notify_all()
         except BaseException as exc:
+            _logger.debug("Oracle sync event pump raised exception", exc_info=True)
             with self._cond:
                 self._pump_error = exc
                 self._cond.notify_all()
@@ -741,7 +745,7 @@ class OracleSyncEventsBackend(SyncEventBackendProtocol):
                 driver.rollback()
                 return None
             ev_id = str(oracle_row_value(row, "event_id", 0))
-            res = driver.execute(
+            res: object = driver.execute(
                 f"UPDATE {table_ref} SET status = 'leased', attempts = attempts + 1 "
                 "WHERE event_id = :event_id AND status = 'pending'",
                 {"event_id": ev_id},
@@ -956,6 +960,7 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
+            _logger.debug("Oracle async event pump raised exception", exc_info=True)
             self._pump_error = exc
 
     async def _claim_table_row_async(self, table_ref: str, norm_channel: str) -> tuple[Any, str] | None:
@@ -970,7 +975,7 @@ class OracleAsyncEventsBackend(AsyncEventBackendProtocol):
                 await driver.rollback()
                 return None
             ev_id = str(oracle_row_value(row, "event_id", 0))
-            res = await driver.execute(
+            res: object = await driver.execute(
                 f"UPDATE {table_ref} SET status = 'leased', attempts = attempts + 1 "
                 "WHERE event_id = :event_id AND status = 'pending'",
                 {"event_id": ev_id},
@@ -1007,8 +1012,7 @@ def _encode_aq_frame(event_id: str, payload: dict[str, Any], metadata: dict[str,
     try:
         return encode_notify_payload(event_id, payload, metadata)
     except (SQLSpecError, TypeError, ValueError):
-        raw = encode_json({"event_id": event_id, "payload": payload, "metadata": metadata})
-        return raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        return encode_json({"event_id": event_id, "payload": payload, "metadata": metadata})
 
 
 def _decode_aq_event(event_channel: str, raw_payload: Any) -> EventMessage:

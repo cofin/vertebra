@@ -775,10 +775,11 @@ class _HttpOpenTelemetry:
                 record_exception=False,
                 set_status_on_exception=False,
             )
-            return scope
         except TypeError:
             fallback: AbstractContextManager[Any] = self._trace.use_span(span, end_on_exit=False)
             return fallback
+        else:
+            return scope
 
     def finish_server_span(
         self,

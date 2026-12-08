@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import inspect
+import logging
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, cast
 
@@ -56,6 +57,8 @@ __all__ = (
     "SQLAlchemyAsyncDBAPI",
 )
 
+_logger = logging.getLogger(__name__)
+
 
 class AsyncAdapt_vertebra_cursor(AsyncAdapt_dbapi_cursor):
     """SQLAlchemy asyncio cursor adapting native async cursors with synchronous ``setinputsizes``."""
@@ -79,6 +82,7 @@ class AsyncAdapt_vertebra_cursor(AsyncAdapt_dbapi_cursor):
             else:
                 raw_cursor.setinputsizes(*inputsizes)
         except Exception as error:
+            _logger.debug("SQLAlchemy async cursor operation failed", exc_info=True)
             self._adapt_connection._handle_exception(error)
 
     def var(self, *args: Any, **kwargs: Any) -> Any:
@@ -90,6 +94,7 @@ class AsyncAdapt_vertebra_cursor(AsyncAdapt_dbapi_cursor):
         try:
             return var_fn(*args, **kwargs)
         except Exception as error:
+            _logger.debug("SQLAlchemy async cursor operation failed", exc_info=True)
             self._adapt_connection._handle_exception(error)
 
     def nextset(self) -> Any:
@@ -100,9 +105,11 @@ class AsyncAdapt_vertebra_cursor(AsyncAdapt_dbapi_cursor):
                 self._rows = collections.deque(await_(self._cursor.fetchall()))
             elif not has_next and not self.server_side:
                 self._rows.clear()
-            return has_next
         except Exception as error:
+            _logger.debug("SQLAlchemy async cursor operation failed", exc_info=True)
             self._adapt_connection._handle_exception(error)
+        else:
+            return has_next
 
     async def _execute_async(
         self,
@@ -115,7 +122,8 @@ class AsyncAdapt_vertebra_cursor(AsyncAdapt_dbapi_cursor):
             else:
                 result = await self._cursor.execute(operation, parameters)
             if not self.server_side:
-                if self._cursor.description is not None:
+                description: Any = self._cursor.description
+                if description is not None:
                     self._rows = collections.deque(await self._cursor.fetchall())
                 else:
                     self._rows.clear()
@@ -129,7 +137,8 @@ class AsyncAdapt_vertebra_cursor(AsyncAdapt_dbapi_cursor):
         async with self._adapt_connection._execute_mutex:
             result = await self._cursor.executemany(operation, seq_of_parameters)
             if not self.server_side:
-                if self._cursor.description is not None:
+                description: Any = self._cursor.description
+                if description is not None:
                     self._rows = collections.deque(await self._cursor.fetchall())
                 else:
                     self._rows.clear()
@@ -172,6 +181,7 @@ class AsyncAdapt_vertebra_connection(AsyncAdapt_terminate, AsyncAdapt_dbapi_conn
         try:
             self._connection.autocommit = value
         except Exception as error:
+            _logger.debug("SQLAlchemy async autocommit update failed", exc_info=True)
             self._handle_exception(error)
 
     async def _terminate_graceful_close(self) -> None:
@@ -253,7 +263,8 @@ class SQLAlchemyAsyncDBAPI(AsyncAdapt_dbapi_module):
                 created = creator_fn(*args, **kwargs)
                 async_conn = await_(created) if inspect.isawaitable(created) else created
             except Exception as error:
+                _logger.debug("SQLAlchemy async creator_fn failed", exc_info=True)
                 AsyncAdapt_vertebra_connection._handle_exception_no_connection(self, error)
-            return AsyncAdapt_vertebra_connection(self, cast("Any", async_conn))
+            return AsyncAdapt_vertebra_connection(self, async_conn)
         async_conn = self._module.connect(*args, **kwargs)
         return AsyncAdapt_vertebra_connection(self, cast("Any", async_conn))

@@ -12,6 +12,8 @@ from vertebra.cache._types import CacheStats
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = ("_MemoryState",)
+
 
 class _CappedLog:
     """Bounded append log of one ``memory://`` key."""

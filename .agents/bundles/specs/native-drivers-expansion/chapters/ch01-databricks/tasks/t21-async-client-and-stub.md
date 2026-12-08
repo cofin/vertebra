@@ -37,7 +37,7 @@ sources:
     resource: .agents/bundles/knowledge/decisions/adr-004-optional-driver-wheels-and-shm-ownership.md
     title: "ShmCapsule ArrowCursor handoff and extension rules"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "PA-22 mutex poison recovery and R5/R8 lint compliance"
 tags:
   - databricks
@@ -102,4 +102,4 @@ None yet.
 
 [^bigquery-pyi]: `src/py/vertebra/_bigquery.pyi` — Reference PEP 561 stub.
 [^adr-004]: `.agents/bundles/knowledge/decisions/adr-004-optional-driver-wheels-and-shm-ownership.md` — Cross-extension `ShmCapsule` rules.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — PA-22 mutex poison recovery and R5/R8 lint compliance.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — PA-22 mutex poison recovery and R5/R8 lint compliance.

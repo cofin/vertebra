@@ -247,7 +247,7 @@ def get_msgspec_rename_config(schema_type: Any) -> str | None:
                     return "camel"
     try:
         type_info = msgspec.inspect.type_info(target)
-    except Exception:
+    except (TypeError, ValueError, AttributeError):
         return None
     if isinstance(type_info, msgspec.inspect.StructType):
         for f in type_info.fields:

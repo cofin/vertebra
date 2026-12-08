@@ -1186,10 +1186,10 @@ async def test_write_batches_checksum_and_expected_digests(asynchronous: bool, f
 
     if asynchronous:
         res = await write_batches_async(
-            cast(AsyncObjectStore, store), key, table, file_format=file_format, checksum=True
+            cast("AsyncObjectStore", store), key, table, file_format=file_format, checksum=True
         )
     else:
-        res = write_batches_sync(cast(SyncObjectStore, store), key, table, file_format=file_format, checksum=True)
+        res = write_batches_sync(cast("SyncObjectStore", store), key, table, file_format=file_format, checksum=True)
 
     stored = bytes(await _resolve(store.get(key)))
     exp_sha, exp_md5 = _sha256_and_md5(stored)
@@ -1204,7 +1204,7 @@ async def test_write_batches_checksum_and_expected_digests(asynchronous: bool, f
     verified_key = f"arrow/verified-{file_format}.bin"
     if asynchronous:
         verified = await write_batches_async(
-            cast(AsyncObjectStore, store),
+            cast("AsyncObjectStore", store),
             verified_key,
             table,
             file_format=file_format,
@@ -1214,7 +1214,7 @@ async def test_write_batches_checksum_and_expected_digests(asynchronous: bool, f
         )
     else:
         verified = write_batches_sync(
-            cast(SyncObjectStore, store),
+            cast("SyncObjectStore", store),
             verified_key,
             table,
             file_format=file_format,
@@ -1249,9 +1249,11 @@ async def test_write_batches_expected_digest_mismatch_preserves_prior_object(
     bad_digest_kw: dict[str, Any] = dict(bad_digest)
     with pytest.raises(IntegrityError):
         if asynchronous:
-            await write_batches_async(cast(AsyncObjectStore, store), key, table, file_format="parquet", **bad_digest_kw)
+            await write_batches_async(
+                cast("AsyncObjectStore", store), key, table, file_format="parquet", **bad_digest_kw
+            )
         else:
-            write_batches_sync(cast(SyncObjectStore, store), key, table, file_format="parquet", **bad_digest_kw)
+            write_batches_sync(cast("SyncObjectStore", store), key, table, file_format="parquet", **bad_digest_kw)
 
     assert bytes(await _resolve(store.get(key))) == sentinel
 
@@ -1275,9 +1277,9 @@ async def test_write_batches_midstream_reader_failure_aborts_upload(asynchronous
     reader = pa.RecordBatchReader.from_batches(schema, failing_batches())
     with pytest.raises(RuntimeError, match="midstream reader failure"):
         if asynchronous:
-            await write_batches_async(cast(AsyncObjectStore, store), key, reader, file_format="parquet")
+            await write_batches_async(cast("AsyncObjectStore", store), key, reader, file_format="parquet")
         else:
-            write_batches_sync(cast(SyncObjectStore, store), key, reader, file_format="parquet")
+            write_batches_sync(cast("SyncObjectStore", store), key, reader, file_format="parquet")
 
     assert bytes(await _resolve(store.get(key))) == sentinel
 
@@ -1477,12 +1479,14 @@ def test_sqlspec_object_store_backend_signing_and_registry_alias() -> None:
         ),
     )
     assert signed_backend.supports_signing is True
-    single_url = signed_backend.sign_sync("exports/data.parquet", expires_in=300)
-    assert isinstance(single_url, str) and "X-Amz-Signature=" in single_url
-    batch_urls = asyncio.run(
+    single_url: object = signed_backend.sign_sync("exports/data.parquet", expires_in=300)
+    assert isinstance(single_url, str)
+    assert "X-Amz-Signature=" in single_url
+    batch_urls: object = asyncio.run(
         signed_backend.sign_async(["exports/a.parquet", "exports/b.parquet"], expires_in=300, for_upload=True)
     )
-    assert isinstance(batch_urls, list) and len(batch_urls) == 2
+    assert isinstance(batch_urls, list)
+    assert len(batch_urls) == 2
 
     registry = ObjectStoreRegistry()
     assert isinstance(registry, StorageRegistry)

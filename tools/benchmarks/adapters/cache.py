@@ -413,8 +413,7 @@ def _measure_vertebra_sync(
                     )
                 )
             finally:
-                with contextlib.suppress(Exception):
-                    driver.unsubscribe(spec.pubsub_channel)
+                driver.unsubscribe(spec.pubsub_channel)
 
         if spec.threads > 1:
             threaded_samples = sample_threaded(
@@ -554,8 +553,7 @@ async def _measure_vertebra_async_pubsub(
 
         return await sample_async(_valkey_pubsub_step, iterations=iterations, warmup=warmup)
     finally:
-        with contextlib.suppress(Exception):
-            await driver.unsubscribe(channel)
+        await driver.unsubscribe(channel)
 
 
 def _normalize_redis_py_url(url: str) -> str:
@@ -642,9 +640,9 @@ def _measure_redis_py_sync(
                     )
                 )
             finally:
-                with contextlib.suppress(Exception):
+                try:
                     pubsub.unsubscribe(spec.pubsub_channel)
-                with contextlib.suppress(Exception):
+                finally:
                     pubsub.close()
 
         if spec.threads > 1:
@@ -739,9 +737,9 @@ async def _measure_redis_py_async(
                     )
                 )
             finally:
-                with contextlib.suppress(Exception):
+                try:
                     await pubsub.unsubscribe(spec.pubsub_channel)
-                with contextlib.suppress(Exception):
+                finally:
                     await pubsub.aclose()
     finally:
         await client.aclose()

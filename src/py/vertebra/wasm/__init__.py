@@ -18,13 +18,13 @@ from vertebra.utils.serializers import (
 )
 
 __all__ = (
+    "WASM_MAGIC_HEADER",
     "WASMExecutionError",
     "WASMHttpEnvelope",
     "WASMHttpResponse",
     "WASMModuleConfig",
     "WASMPluginHost",
     "WASMSandboxPolicy",
-    "WASM_MAGIC_HEADER",
 )
 
 WASM_MAGIC_HEADER: bytes = b"\x00asm\x01\x00\x00\x00"
@@ -211,10 +211,7 @@ class WASMPluginHost:
                 instance = _wasmtime.Instance(store, module, [])
 
             exports_map = instance.exports(store)
-            if export_name not in exports_map:
-                msg = f"Export {export_name!r} not found in Wasm module {module_name!r}"
-                raise WASMExecutionError(msg)
-            export_fn = exports_map[export_name]
+            export_fn = self._resolve_export(exports_map, module_name, export_name)
             return export_fn(store, *args)
         except WASMExecutionError:
             raise
@@ -224,6 +221,13 @@ class WASMPluginHost:
         finally:
             if timer is not None:
                 timer.cancel()
+
+    @staticmethod
+    def _resolve_export(exports_map: Any, module_name: str, export_name: str) -> Any:
+        if export_name not in exports_map:
+            msg = f"Export {export_name!r} not found in Wasm module {module_name!r}"
+            raise WASMExecutionError(msg)
+        return exports_map[export_name]
 
     def call_json(
         self,
@@ -338,7 +342,7 @@ def _has_runtime_attr(target: Any, attr: str, *, instantiate_if_missing: bool = 
     if instantiate_if_missing and callable(target):
         try:
             return hasattr(target(), attr)
-        except Exception:
+        except (TypeError, ValueError, AttributeError, RuntimeError):
             return False
     return False
 

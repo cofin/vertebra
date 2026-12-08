@@ -35,6 +35,7 @@ __all__ = (
     "Route",
     "Router",
     "TypeEncodersInput",
+    "_compile_path_extractor",
     "_make_handler_id",
     "delete",
     "extract_path_params",
@@ -106,23 +107,28 @@ class Route(msgspec.Struct, frozen=True, gc=False):
             msgspec.structs.force_setattr(self, "path", norm_path)
         if not self.segments and norm_path != "/":
             msgspec.structs.force_setattr(self, "segments", _compile_path_template(norm_path))
-        if self.dependencies:
-            msgspec.structs.force_setattr(self, "dependencies", coerce_dependencies(self.dependencies))
-        elif not isinstance(self.dependencies, dict):
+        raw_deps: Any = self.dependencies
+        if raw_deps:
+            msgspec.structs.force_setattr(self, "dependencies", coerce_dependencies(raw_deps))
+        elif not isinstance(raw_deps, dict):
             msgspec.structs.force_setattr(self, "dependencies", {})
-        if self.exception_handlers:
-            msgspec.structs.force_setattr(self, "exception_handlers", dict(self.exception_handlers))
-        elif not isinstance(self.exception_handlers, dict):
+        raw_exc: Any = self.exception_handlers
+        if raw_exc:
+            msgspec.structs.force_setattr(self, "exception_handlers", dict(raw_exc))
+        elif not isinstance(raw_exc, dict):
             msgspec.structs.force_setattr(self, "exception_handlers", {})
-        if self.opt:
-            msgspec.structs.force_setattr(self, "opt", dict(self.opt))
-        elif not isinstance(self.opt, dict):
+        raw_opt: Any = self.opt
+        if raw_opt:
+            msgspec.structs.force_setattr(self, "opt", dict(raw_opt))
+        elif not isinstance(raw_opt, dict):
             msgspec.structs.force_setattr(self, "opt", {})
-        if not isinstance(self.parameters, LayerParameters):
-            msgspec.structs.force_setattr(self, "parameters", coerce_layer_parameters(self.parameters))
-        if self.type_encoders:
-            msgspec.structs.force_setattr(self, "type_encoders", dict(self.type_encoders))
-        elif not isinstance(self.type_encoders, dict):
+        raw_params: Any = self.parameters
+        if not isinstance(raw_params, LayerParameters):
+            msgspec.structs.force_setattr(self, "parameters", coerce_layer_parameters(raw_params))
+        raw_encoders: Any = self.type_encoders
+        if raw_encoders:
+            msgspec.structs.force_setattr(self, "type_encoders", dict(raw_encoders))
+        elif not isinstance(raw_encoders, dict):
             msgspec.structs.force_setattr(self, "type_encoders", {})
 
     def with_prefix(self, prefix: str) -> Route:
@@ -217,21 +223,21 @@ class Controller:
                 else:
                     ctrl_key = f"__controller_{cls.__qualname__}__"
                     bound_fn = cls._bind_controller_method(raw_val, cls, ctrl_key)
-                for route_def in route_defs:
-                    collected.append(
-                        route_def.with_context(
-                            prefix=cls.path,
-                            handler=bound_fn,
-                            dependencies=ctrl_deps,
-                            guards=cls.guards,
-                            tags=cls.tags,
-                            sync_to_thread=cls.sync_to_thread,
-                            exception_handlers=cls.exception_handlers,
-                            opt=cls.opt,
-                            parameters=ctrl_params,
-                            type_encoders=cls.type_encoders,
-                        )
+                collected.extend(
+                    route_def.with_context(
+                        prefix=cls.path,
+                        handler=bound_fn,
+                        dependencies=ctrl_deps,
+                        guards=cls.guards,
+                        tags=cls.tags,
+                        sync_to_thread=cls.sync_to_thread,
+                        exception_handlers=cls.exception_handlers,
+                        opt=cls.opt,
+                        parameters=ctrl_params,
+                        type_encoders=cls.type_encoders,
                     )
+                    for route_def in route_defs
+                )
         return tuple(collected)
 
     @classmethod
@@ -453,24 +459,24 @@ def route(
 
     def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
         routes_list: list[Route] = list(getattr(handler, "__vertebra_routes__", ()))
-        for method in methods:
-            routes_list.append(
-                Route(
-                    method=method,
-                    path=normalized_path,
-                    handler=handler,
-                    segments=segments,
-                    sync_to_thread=sync_to_thread,
-                    dependencies=dict(coerced_deps),
-                    guards=tuple(guards) if guards else (),
-                    tags=tuple(tags),
-                    status_code=status_code,
-                    exception_handlers=dict(coerced_exc),
-                    opt=dict(coerced_opt),
-                    parameters=coerced_params,
-                    type_encoders=dict(coerced_encoders),
-                )
+        routes_list.extend(
+            Route(
+                method=method,
+                path=normalized_path,
+                handler=handler,
+                segments=segments,
+                sync_to_thread=sync_to_thread,
+                dependencies=dict(coerced_deps),
+                guards=tuple(guards) if guards else (),
+                tags=tuple(tags),
+                status_code=status_code,
+                exception_handlers=dict(coerced_exc),
+                opt=dict(coerced_opt),
+                parameters=coerced_params,
+                type_encoders=dict(coerced_encoders),
             )
+            for method in methods
+        )
         target = cast("Any", handler)
         target.__vertebra_routes__ = routes_list
         if sync_to_thread:

@@ -167,9 +167,9 @@ class _IssuerFixture:
             if gate is not None:
                 await gate.wait()
             return _json_response(self.discovery_status, self.documents.get(host or "", self.discovery))
-        if path.endswith("/keys") or path.endswith("/certs"):
+        if path.endswith(("/keys", "/certs")):
             return _json_response(200, {"keys": [dict(_JWK, kid="trusted")]})
-        if path.endswith("/token") or path.endswith("/access_token"):
+        if path.endswith(("/token", "/access_token")):
             assert method == "POST" and not location.query
             assert headers["content-type"] == "application/x-www-form-urlencoded"
             form = {name: values[0] for name, values in parse_qs(body.decode()).items()}

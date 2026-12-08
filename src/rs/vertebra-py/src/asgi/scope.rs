@@ -441,7 +441,6 @@ impl AsgiScope {
 
     /// Construct a standalone `AsgiScope` directly from HTTP components for unit tests and direct dispatch.
     #[staticmethod]
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (*, method="GET", path="/", query_string="", headers=None, root_path="", http_version="1.1", scheme="http", body=None))]
     pub fn from_parts(
         py: Python<'_>,

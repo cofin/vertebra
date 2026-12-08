@@ -914,6 +914,7 @@ class Worker:
                 try:
                     coro = spec.invoker(req)
                 except Exception as exc:
+                    logger.debug("Worker async handler invocation raised exception", exc_info=True)
                     if raw_items:
                         submit_batch_raw(raw_items)
                         raw_items.clear()
@@ -980,6 +981,7 @@ class Worker:
                 else:
                     append_raw((req_id, status, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT))
             except Exception as exc:
+                logger.debug("Worker sync handler raised exception", exc_info=True)
                 if raw_items:
                     submit_batch_raw(raw_items)
                     raw_items.clear()

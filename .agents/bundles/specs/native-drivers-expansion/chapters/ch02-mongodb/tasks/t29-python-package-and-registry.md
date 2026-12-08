@@ -42,7 +42,7 @@ sources:
     resource: src/py/vertebra/db/registry.py::REGISTERED_CONFIG_TYPES
     title: "Config class tuple and AnyDatabaseConfig union"
   - id: contracts-move
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch10-tests-data/spec.md
+    resource: .agents/bundles/knowledge/testing/polyglot-test-matrix.md
     title: "Post-cleanup driver/test_contracts.py and test_registry.py locations"
 tags:
   - python
@@ -100,4 +100,4 @@ uv run --no-sync pyright src/py/vertebra/db/adapters/mongodb src/py/vertebra/db/
 
 [^redis-init]: `src/py/vertebra/db/adapters/redis/__init__.py` — Lazy export package convention.
 [^registry]: `src/py/vertebra/db/registry.py::REGISTERED_CONFIG_TYPES` — Config registry tuple.
-[^contracts-move]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch10-tests-data/spec.md` — Post-cleanup `driver/test_contracts.py` and `test_registry.py` locations.
+[^contracts-move]: `.agents/bundles/knowledge/testing/polyglot-test-matrix.md` — Post-cleanup `driver/test_contracts.py` and `test_registry.py` locations.

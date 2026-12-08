@@ -215,7 +215,7 @@ mod tests {
             let (a, b) = bytes.split_at(split);
             assert_eq!(decode(&[a, b], 1 << 20).unwrap(), whole, "split {split}");
         }
-        let bytes_two = [bytes.clone(), bytes.clone()].concat();
+        let bytes_two = [bytes.clone(), bytes].concat();
         for split in 0..=bytes_two.len() {
             let (a, b) = bytes_two.split_at(split);
             assert_eq!(decode(&[a, b], 1 << 20).unwrap().len(), 2);

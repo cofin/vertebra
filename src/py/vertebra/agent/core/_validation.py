@@ -74,7 +74,7 @@ def require_non_negative_finite(value: Any, name: str) -> float:
     return float(value)
 
 
-def validate_allowed_host_patterns(allowed_hosts: Sequence[str], name: str = "MCPConfig.allowed_hosts") -> None:
+def validate_allowed_host_patterns(allowed_hosts: Sequence[object], name: str = "MCPConfig.allowed_hosts") -> None:
     """Validate exact host, ``host:port``, and wildcard-port ``host:*`` entries.
 
     Raises:

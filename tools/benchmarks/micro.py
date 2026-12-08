@@ -520,7 +520,7 @@ def benchmark_host_fastpath_dispatch(iterations: int = 2000) -> MicroBenchSample
     loop = asyncio.new_event_loop()
     try:
         probe = loop.run_until_complete(fastpath.dispatch(req.asgi_scope(), noop_receive, noop_send))
-        if probe is None or len(probe) != 3 or probe[0] != 200:
+        if probe is None or probe[0] != 200:
             msg = f"Starlette FastPath.dispatch returned unexpected outcome: {probe!r}"
             raise RuntimeError(msg)
 

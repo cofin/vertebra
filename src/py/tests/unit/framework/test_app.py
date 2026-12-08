@@ -589,7 +589,9 @@ def test_welcome_page_renderer_snapshot_and_html_escaping(monkeypatch: pytest.Mo
     assert snapshot.schema_url == "/openapi.json"
     assert "fetch_status" in snapshot.procedures
     assert "/sub (asgi)" in snapshot.mounts
-    assert any(isinstance(r, vtb_framework.WelcomeRouteItem) and r.path == "/items" for r in snapshot.routes)
+    matching_routes: list[object] = [r for r in snapshot.routes if r.path == "/items"]
+    assert matching_routes
+    assert all(isinstance(r, vtb_framework.WelcomeRouteItem) for r in matching_routes)
 
     rendered = welcome_cls.render_html(app)
     assert "<script>alert(1)</script>" not in rendered

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from tools.benchmarks.apps._data_backend import (
@@ -248,7 +248,7 @@ def test_data_backend_offline_operations(db_backend: str, db_dsn: str) -> None:
 
 def test_sqlite_in_memory_isolation() -> None:
     """Verify two SQLite :memory: drivers keep independent state through the public WorldDriver API."""
-    from tools.benchmarks.apps._db_drivers import build_world_driver
+    from tools.benchmarks.apps.db.core import build_world_driver
 
     first = build_world_driver(DataBackendConfig(db_backend="sqlite", db_dsn=":memory:"), pool_size=4)
     second = build_world_driver(DataBackendConfig(db_backend="sqlite", db_dsn=":memory:"), pool_size=4)
@@ -346,3 +346,129 @@ def test_create_native_data_app_routes_and_handlers() -> None:
             backend.close()
 
     asyncio.run(_run())
+
+
+def test_build_world_driver_returns_renamed_driver_classes() -> None:
+    """Verify build_world_driver returns renamed driver classes and typed row coercion works."""
+    from tools.benchmarks.apps.db.core import (
+        _LoopInitLocks,
+        build_world_driver,
+        mapping_to_world_row,
+        tuple_to_world_row,
+    )
+    from tools.benchmarks.apps.db.postgres import PostgresWorldDriver, PsycopgWorldDriver
+    from tools.benchmarks.apps.db.sqlite import Sqlite3WorldDriver, SQLiteWorldDriver
+
+    cases: list[tuple[DataBackendConfig, type[Any]]] = [
+        (DataBackendConfig(db_backend="sqlite", db_adapter="native", db_dsn=":memory:"), SQLiteWorldDriver),
+        (DataBackendConfig(db_backend="sqlite", db_adapter="stdlib", db_dsn=":memory:"), Sqlite3WorldDriver),
+        (
+            DataBackendConfig(
+                db_backend="postgres",
+                db_adapter="native",
+                db_dsn="postgresql://postgres:bench@127.0.0.1:5432/bench",
+                broker_mode="per_worker",
+            ),
+            PostgresWorldDriver,
+        ),
+        (
+            DataBackendConfig(
+                db_backend="postgres",
+                db_adapter="stdlib",
+                db_dsn="postgresql://postgres:bench@127.0.0.1:5432/bench",
+                broker_mode="per_worker",
+            ),
+            PsycopgWorldDriver,
+        ),
+    ]
+    for cfg, expected_cls in cases:
+        driver = build_world_driver(cfg, pool_size=2)
+        try:
+            assert type(driver) is expected_cls
+        finally:
+            driver.close()
+
+    assert mapping_to_world_row({"id": 7, "randomnumber": 42}) == WorldRow(id=7, randomNumber=42)
+    assert tuple_to_world_row((9, 88), 9) == WorldRow(id=9, randomNumber=88)
+    assert tuple_to_world_row(None, 11) == WorldRow(id=11, randomNumber=1)
+
+    locks = _LoopInitLocks()
+
+    async def _check_lock_identity() -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        first = locks.for_loop(loop)
+        second = locks.for_loop(loop)
+        assert first is second
+        return first
+
+    lock_one = asyncio.run(_check_lock_identity())
+    lock_two = asyncio.run(_check_lock_identity())
+    assert lock_one is not lock_two
+
+
+def test_sqlite_world_driver_surfaces_close_and_aclose_errors() -> None:
+    """Verify SQLiteWorldDriver surfaces sync and async close failures instead of swallowing them."""
+    from tools.benchmarks.apps.db.sqlite import SQLiteWorldDriver
+
+    driver = SQLiteWorldDriver(DataBackendConfig(db_backend="sqlite", db_dsn=":memory:"), pool_size=2)
+    real_sync_driver = driver._sync_driver
+
+    class _FailingSyncDriver:
+        def close(self) -> None:
+            msg = "sync driver close failed"
+            raise RuntimeError(msg)
+
+    try:
+        driver._sync_driver = cast("Any", _FailingSyncDriver())
+        with pytest.raises(RuntimeError, match="sync driver close failed"):
+            driver.close()
+    finally:
+        driver._sync_driver = real_sync_driver
+        driver.close()
+
+    async def _run_aclose_check() -> None:
+        async_driver = SQLiteWorldDriver(DataBackendConfig(db_backend="sqlite", db_dsn=":memory:"), pool_size=2)
+        loop = asyncio.get_running_loop()
+
+        class _FailingAsyncDriver:
+            async def close(self) -> None:
+                msg = "async driver close failed"
+                raise RuntimeError(msg)
+
+        async_driver._async_drivers[loop] = cast("Any", _FailingAsyncDriver())
+        with pytest.raises(RuntimeError, match="async driver close failed"):
+            await async_driver.aclose()
+
+    asyncio.run(_run_aclose_check())
+
+
+def test_seed_pg_native_sync_rolls_back_and_preserves_primary_error() -> None:
+    """Verify _seed_pg_native_sync rolls back and re-raises the primary error even if rollback fails."""
+    from tools.benchmarks.apps.db.seed import _seed_pg_native_sync
+
+    from vertebra.db.driver import DatabaseError
+
+    events: list[str] = []
+
+    class _FailingSeedDriver:
+        def begin(self) -> None:
+            events.append("begin")
+
+        def execute(self, sql: str) -> None:
+            events.append(f"execute:{sql.split()[0]}")
+            if "INSERT" in sql:
+                msg = "seed insert failed"
+                raise ValueError(msg)
+
+        def commit(self) -> None:
+            events.append("commit")
+
+        def rollback(self) -> None:
+            events.append("rollback")
+            msg = "rollback connection lost"
+            raise DatabaseError(msg)
+
+    with pytest.raises(ValueError, match="seed insert failed"):
+        _seed_pg_native_sync(cast("Any", _FailingSeedDriver()))
+
+    assert events == ["begin", "execute:SELECT", "execute:CREATE", "execute:INSERT", "rollback"]

@@ -45,35 +45,42 @@ def test_sync_mssql_pipeline_commit_rollback_and_savepoint_nesting() -> None:
             pipe.select("SELECT_ITEMS")
             out = pipe.results()
         assert out == [1, [{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}]]
-        assert driver.in_transaction is False
+        in_tx = driver.in_transaction
+        assert in_tx is False
 
         with pytest.raises(IntegrityError), driver.pipeline() as pipe:
             pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (1, "alpha"))
             pipe.execute("RAISE_DUP")
             pipe.results()
-        assert driver.in_transaction is False
+        in_tx = driver.in_transaction
+        assert in_tx is False
 
         with pytest.raises(RuntimeError, match="abort after results"), driver.pipeline() as pipe:
             pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (2, "beta"))
             pipe.results()
             raise RuntimeError("abort after results")
-        assert driver.in_transaction is False
+        in_tx = driver.in_transaction
+        assert in_tx is False
 
         with driver.pipeline() as pipe:
             pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (3, "gamma"))
             pipe.results()
             pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (4, "tail_auto_flushed"))
-        assert driver.in_transaction is False
+        in_tx = driver.in_transaction
+        assert in_tx is False
         assert server.has_wire_text("tail_auto_flushed")
 
         with driver.transaction():
-            assert driver.in_transaction is True
+            in_tx = driver.in_transaction
+            assert in_tx is True
             with driver.pipeline() as nested_pipe:
                 nested_pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (5, "nested"))
                 nested_res = nested_pipe.results()
             assert nested_res == [1]
-            assert driver.in_transaction is True
-        assert driver.in_transaction is False
+            in_tx = driver.in_transaction
+            assert in_tx is True
+        in_tx = driver.in_transaction
+        assert in_tx is False
     finally:
         driver.close()
         server.close()
@@ -97,30 +104,36 @@ async def test_async_mssql_pipeline_commit_rollback_and_savepoint_nesting() -> N
             pipe.select("SELECT_ITEMS")
             out = await pipe.results()
         assert out == [1, [{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}]]
-        assert driver.in_transaction is False
+        in_tx = driver.in_transaction
+        assert in_tx is False
 
         with pytest.raises(IntegrityError):
             async with driver.pipeline() as pipe:
                 pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (1, "alpha"))
                 pipe.execute("RAISE_DUP")
                 await pipe.results()
-        assert driver.in_transaction is False
+        in_tx = driver.in_transaction
+        assert in_tx is False
 
         with pytest.raises(RuntimeError, match="abort async after results"):
             async with driver.pipeline() as pipe:
                 pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (2, "beta"))
                 await pipe.results()
                 raise RuntimeError("abort async after results")
-        assert driver.in_transaction is False
+        in_tx = driver.in_transaction
+        assert in_tx is False
 
         async with driver.transaction():
-            assert driver.in_transaction is True
+            in_tx = driver.in_transaction
+            assert in_tx is True
             async with driver.pipeline() as nested_pipe:
                 nested_pipe.execute("INSERT INTO items (id, label) VALUES (?, ?)", (5, "nested"))
                 nested_res = await nested_pipe.results()
             assert nested_res == [1]
-            assert driver.in_transaction is True
-        assert driver.in_transaction is False
+            in_tx = driver.in_transaction
+            assert in_tx is True
+        in_tx = driver.in_transaction
+        assert in_tx is False
     finally:
         await driver.close()
         server.close()

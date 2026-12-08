@@ -120,7 +120,7 @@ async def test_google_generate_content_replays_signed_calls_and_reports_terminal
                 location="us-central1",
                 base_url=server.url,
                 client=AsyncHttpClient(),
-                token_cache=cast(Any, _FixtureTokenCache()),
+                token_cache=cast("Any", _FixtureTokenCache()),
             )
         else:
             provider = GoogleGenAIProvider(api_key="fixture-key", base_url=server.url, client=AsyncHttpClient())
@@ -510,7 +510,7 @@ async def test_google_owned_vertex_auth_and_suppresses_incomplete_calls() -> Non
             project="fixture-project",
             location="us-central1",
             base_url=server.url,
-            token_cache=cast(Any, _FixtureTokenCache()),
+            token_cache=cast("Any", _FixtureTokenCache()),
         )
         observed: list[ModelDelta] = []
         try:
@@ -518,13 +518,13 @@ async def test_google_owned_vertex_auth_and_suppresses_incomplete_calls() -> Non
                 async for event in provider.stream_chat(
                     (AgentMessage(role="user", content="Find x."),), (Tool(find_item),), ""
                 ):
+                    assert event.event_type != "tool_call"
                     observed.append(event)
         finally:
             await provider.aclose()
 
     assert len(capture.wire) == 1
     assert "/projects/fixture-project/locations/us-central1/" in capture.wire[0].target
-    assert all(event.event_type != "tool_call" for event in observed)
     assert observed[-1].finish_reason == "MAX_TOKENS"
     assert observed[-1].usage == GenAiUsage(input_tokens=4, output_tokens=2)
 
@@ -540,7 +540,7 @@ async def test_google_unauthorized_invalidates_token_generation() -> None:
             location="global",
             base_url=server.url,
             client=AsyncHttpClient(),
-            token_cache=cast(Any, cache),
+            token_cache=cast("Any", cache),
         )
         with pytest.raises(ProviderHTTPError):
             async for _ in provider.stream_chat((AgentMessage(role="user", content="Hi"),), (), ""):

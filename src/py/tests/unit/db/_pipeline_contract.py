@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Literal, assert_never
 
 import msgspec
 import pytest
@@ -95,7 +95,8 @@ def run_sync_pipeline_exit(
         driver.execute(sql.insert, (1, "outer"))
         with driver.pipeline() as pipe:
             pipe.execute(sql.insert, (2, "inner"))
-        assert driver.in_transaction is True
+        in_tx = driver.in_transaction
+        assert in_tx is True
         if sql.select:
             assert driver.select(sql.select) == [
                 {"id": 1, "label": "outer"},
@@ -104,7 +105,8 @@ def run_sync_pipeline_exit(
             if observer is not None:
                 assert observer.select(sql.select) == []
         driver.rollback()
-        assert driver.in_transaction is False
+        in_tx = driver.in_transaction
+        assert in_tx is False
         if sql.select:
             assert reader.select(sql.select) == []
         return
@@ -128,15 +130,16 @@ def run_sync_pipeline_exit(
             assert pipe.results() == [1]
             pipe.execute(sql.insert, (3, "inner_discarded"))
             raise RuntimeError("abort_inner")
-        assert driver.in_transaction is True
+        in_tx = driver.in_transaction
+        assert in_tx is True
         driver.commit()
-        assert driver.in_transaction is False
+        in_tx = driver.in_transaction
+        assert in_tx is False
         if sql.select:
             assert reader.select(sql.select) == [{"id": 1, "label": "outer_kept"}]
         return
 
-    msg = f"Unknown pipeline exit scenario: {scenario!r}"
-    raise ValueError(msg)
+    assert_never(scenario)
 
 
 async def run_async_pipeline_exit(
@@ -188,7 +191,8 @@ async def run_async_pipeline_exit(
         await driver.execute(sql.insert, (1, "outer"))
         async with driver.pipeline() as pipe:
             pipe.execute(sql.insert, (2, "inner"))
-        assert driver.in_transaction is True
+        in_tx = driver.in_transaction
+        assert in_tx is True
         if sql.select:
             assert await driver.select(sql.select) == [
                 {"id": 1, "label": "outer"},
@@ -197,7 +201,8 @@ async def run_async_pipeline_exit(
             if observer is not None:
                 assert await observer.select(sql.select) == []
         await driver.rollback()
-        assert driver.in_transaction is False
+        in_tx = driver.in_transaction
+        assert in_tx is False
         if sql.select:
             assert await reader.select(sql.select) == []
         return
@@ -223,12 +228,13 @@ async def run_async_pipeline_exit(
                 assert await pipe.results() == [1]
                 pipe.execute(sql.insert, (3, "inner_discarded"))
                 raise RuntimeError("abort_inner")
-        assert driver.in_transaction is True
+        in_tx = driver.in_transaction
+        assert in_tx is True
         await driver.commit()
-        assert driver.in_transaction is False
+        in_tx = driver.in_transaction
+        assert in_tx is False
         if sql.select:
             assert await reader.select(sql.select) == [{"id": 1, "label": "outer_kept"}]
         return
 
-    msg = f"Unknown pipeline exit scenario: {scenario!r}"
-    raise ValueError(msg)
+    assert_never(scenario)

@@ -33,7 +33,7 @@ sources:
     resource: src/rs/vertebra-db/src/py_async.rs
     title: "Shared Tokio runtime exports"
   - id: cleanup-spec
-    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    resource: .agents/bundles/product/product-guidelines.md
     title: "PA-22 mutex poison recovery policy"
   - id: crate-mongodb
     resource: https://crates.io/crates/mongodb/3.10.2
@@ -115,6 +115,6 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-mongodb --all-targets
 Live cursor iteration is covered by `t34`.
 
 [^db-py-async]: `src/rs/vertebra-db/src/py_async.rs` — Shared Tokio runtime exports.
-[^cleanup-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — PA-22 mutex poison recovery policy.
+[^cleanup-spec]: `.agents/bundles/product/product-guidelines.md` — PA-22 mutex poison recovery policy.
 [^crate-mongodb]: https://crates.io/crates/mongodb/3.10.2
 [^crate-bson]: https://crates.io/crates/bson/3.1.0

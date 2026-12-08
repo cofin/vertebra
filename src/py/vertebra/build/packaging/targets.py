@@ -111,19 +111,6 @@ class BuildTarget(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
     def detect_host(cls, *, python_version: str = "3.12") -> BuildTarget:
         """Detect the running host OS and CPU architecture."""
         cls._validate_python_version(python_version)
-        if sys.platform.startswith("linux"):
-            os_name = "linux"
-            libc = "gnu"
-        elif sys.platform == "darwin":
-            os_name = "darwin"
-            libc = "apple"
-        elif sys.platform in {"win32", "cygwin"}:
-            os_name = "windows"
-            libc = "msvc"
-        else:
-            msg = f"Unsupported host platform: {sys.platform}"
-            raise RuntimeError(msg)
-
         machine = platform.machine().lower()
         if machine in {"x86_64", "amd64"}:
             arch = "x86_64"
@@ -133,12 +120,21 @@ class BuildTarget(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
             msg = f"Unsupported host architecture: {machine}"
             raise RuntimeError(msg)
 
-        if os_name == "linux":
-            triple = f"{arch}-unknown-linux-{libc}"
-        elif os_name == "darwin":
+        if sys.platform.startswith("linux"):
+            os_name = "linux"
+            libc = "gnu"
+            triple = f"{arch}-unknown-linux-gnu"
+        elif sys.platform == "darwin":
+            os_name = "darwin"
+            libc = "apple"
             triple = f"{arch}-apple-darwin"
-        else:
+        elif sys.platform in {"win32", "cygwin"}:
+            os_name = "windows"
+            libc = "msvc"
             triple = f"{arch}-pc-windows-msvc"
+        else:
+            msg = f"Unsupported host platform: {sys.platform}"
+            raise RuntimeError(msg)
 
         return cls(
             os_name=os_name,

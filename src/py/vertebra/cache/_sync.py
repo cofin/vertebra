@@ -16,7 +16,7 @@ from vertebra.cache._backends import (
     _SyncShmBackend,
 )
 from vertebra.cache._memory import _MemoryState
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -489,30 +489,39 @@ class SyncCacheStore(_BaseCacheStore):
             )
         if scheme in _keys._VALKEY_SCHEMES:
             ensure_module("vertebra._valkey", package="vertebra-core[valkey]", extra="valkey")
-            from vertebra.db.adapters.valkey import SyncValkeyDriver, ValkeyConfig
+            valkey_mod = import_optional("vertebra.db.adapters.valkey")
+            if valkey_mod is None:
+                msg = "Failed to import vertebra.db.adapters.valkey"
+                raise ImportError(msg)
 
             return _SyncRespBackend(
-                SyncValkeyDriver(ValkeyConfig(url=url)),
+                valkey_mod.SyncValkeyDriver(valkey_mod.ValkeyConfig(url=url)),
                 key_prefix=self._key_prefix,
                 default_ttl=self._default_ttl,
                 capacity=self._capacity,
             )
         if scheme in _keys._REDIS_SCHEMES:
             ensure_module("vertebra._redis", package="vertebra-core[redis]", extra="redis")
-            from vertebra.db.adapters.redis import RedisConfig, SyncRedisDriver
+            redis_mod = import_optional("vertebra.db.adapters.redis")
+            if redis_mod is None:
+                msg = "Failed to import vertebra.db.adapters.redis"
+                raise ImportError(msg)
 
             return _SyncRespBackend(
-                SyncRedisDriver(RedisConfig(url=url)),
+                redis_mod.SyncRedisDriver(redis_mod.RedisConfig(url=url)),
                 key_prefix=self._key_prefix,
                 default_ttl=self._default_ttl,
                 capacity=self._capacity,
             )
         if scheme in _keys._OBJECT_SCHEMES:
             ensure_module("vertebra._storage", package="vertebra-core[storage]", extra="storage")
-            from vertebra.storage import SyncObjectStore
+            storage_mod = import_optional("vertebra.storage")
+            if storage_mod is None:
+                msg = "Failed to import vertebra.storage"
+                raise ImportError(msg)
 
             return _SyncObjectBackend(
-                SyncObjectStore(url),
+                storage_mod.SyncObjectStore(url),
                 ns_dir=self._ns_dir,
                 default_ttl=self._default_ttl,
                 capacity=self._capacity,

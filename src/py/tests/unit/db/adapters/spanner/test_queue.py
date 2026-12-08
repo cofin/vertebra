@@ -256,7 +256,7 @@ class _QueueSyncCursor:
     def execute(
         self,
         sql: str,
-        params: str | Sequence[Any] | Mapping[str, Any] = (),
+        params: str | Sequence[Any] | Mapping[str, Any] | None = (),
     ) -> _QueueSyncCursor:
         self._description = None
         self._rows = []
@@ -352,7 +352,7 @@ class _QueueAsyncCursor:
     async def execute(
         self,
         sql: str,
-        params: str | Sequence[Any] | Mapping[str, Any] = (),
+        params: str | Sequence[Any] | Mapping[str, Any] | None = (),
     ) -> _QueueAsyncCursor:
         self._sync.execute(sql, params)
         return self

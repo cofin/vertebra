@@ -6,6 +6,7 @@ import importlib
 import importlib.util
 import inspect
 import io
+import logging
 import re
 import sys
 import textwrap
@@ -41,12 +42,13 @@ __all__ = (
     "test_examples_directory_inventory",
     "test_examples_do_not_reference_pytest_tmp_path",
     "test_live_example_streams_state",
-    "test_native_example_responses",
     "test_markdown_code_blocks_and_snippets_fit_viewport_width",
+    "test_native_example_responses",
     "test_standalone_example_executes",
     "test_wasm_example_serves_page_and_module",
 )
 
+_logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parents[5]
 EXAMPLES_DIR = REPO_ROOT / "docs" / "examples"
 DIRECTIVE_PREFIXES: tuple[str, ...] = (
@@ -505,6 +507,7 @@ def _validate_vertebra_imports(
                     try:
                         importlib.import_module(alias.name)
                     except Exception as exc:
+                        _logger.debug("Unresolvable import %r in docs example", alias.name, exc_info=True)
                         line_no = fence_start_line + getattr(node, "lineno", 1)
                         violations.append(f"{rel}:{line_no}: unresolvable import '{alias.name}': {exc}")
         elif (
@@ -515,6 +518,7 @@ def _validate_vertebra_imports(
             try:
                 mod = importlib.import_module(node.module)
             except Exception as exc:
+                _logger.debug("Unresolvable module %r in docs example", node.module, exc_info=True)
                 line_no = fence_start_line + getattr(node, "lineno", 1)
                 violations.append(f"{rel}:{line_no}: unresolvable module '{node.module}': {exc}")
                 continue
@@ -528,6 +532,7 @@ def _validate_vertebra_imports(
                         importlib.import_module(submod_name)
                         has_attr = True
                     except Exception:
+                        _logger.debug("Submodule %r not importable in docs example", submod_name, exc_info=True)
                         has_attr = False
                 if not has_attr:
                     line_no = fence_start_line + getattr(node, "lineno", 1)

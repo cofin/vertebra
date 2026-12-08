@@ -55,3 +55,6 @@ tempfile = "3"
 [[bench]]
 name = "ssr_render"
 harness = false
+
+[lints]
+workspace = true

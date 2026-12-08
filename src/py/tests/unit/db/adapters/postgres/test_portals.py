@@ -245,24 +245,24 @@ def test_sync_and_async_portal_batch_progression_to_exhaustion() -> None:
     try:
         portal = client.open_portal("SELECT generate_series(0, 4) AS n", batch_size=2)
         assert isinstance(portal, SyncPostgresPortal)
-        assert not portal.exhausted
-        assert not portal.closed
+        assert not bool(portal.exhausted)
+        assert not bool(portal.closed)
 
         b1 = portal.fetch(2)
         assert isinstance(b1, PostgresQueryResult)
         assert b1.rows == ((0,), (1,))
-        assert not portal.exhausted
-        assert not portal.closed
+        assert not bool(portal.exhausted)
+        assert not bool(portal.closed)
 
         b2 = portal.fetch(2)
         assert b2.rows == ((2,), (3,))
-        assert not portal.exhausted
-        assert not portal.closed
+        assert not bool(portal.exhausted)
+        assert not bool(portal.closed)
 
         b3 = portal.fetch(2)
         assert b3.rows == ((4,),)
-        assert portal.exhausted
-        assert portal.closed
+        assert bool(portal.exhausted)
+        assert bool(portal.closed)
 
         with pytest.raises(InterfaceError):
             portal.fetch(1)
@@ -289,21 +289,21 @@ def test_sync_and_async_portal_batch_progression_to_exhaustion() -> None:
         try:
             aportal = await aclient.open_portal("SELECT generate_series(0, 4) AS n", batch_size=2)
             assert isinstance(aportal, AsyncPostgresPortal)
-            assert not aportal.exhausted
-            assert not aportal.closed
+            assert not bool(aportal.exhausted)
+            assert not bool(aportal.closed)
 
             c1 = await aportal.fetch(2)
             assert c1.rows == ((0,), (1,))
-            assert not aportal.exhausted
+            assert not bool(aportal.exhausted)
 
             c2 = await aportal.fetch(2)
             assert c2.rows == ((2,), (3,))
-            assert not aportal.exhausted
+            assert not bool(aportal.exhausted)
 
             c3 = await aportal.fetch(2)
             assert c3.rows == ((4,),)
-            assert aportal.exhausted
-            assert aportal.closed
+            assert bool(aportal.exhausted)
+            assert bool(aportal.closed)
 
             with pytest.raises(InterfaceError):
                 await aportal.fetch(1)
@@ -354,7 +354,7 @@ def test_early_close_is_idempotent_rolls_back_and_blocks_competing_operations() 
         portal = client.open_portal("SELECT n FROM t", batch_size=2)
         first = portal.fetch(1)
         assert first.rows == ((0,),)
-        assert not portal.closed
+        assert not bool(portal.closed)
 
         with pytest.raises(InterfaceError):
             client.query("SELECT 1")
@@ -364,8 +364,8 @@ def test_early_close_is_idempotent_rolls_back_and_blocks_competing_operations() 
             pool.acquire()
 
         portal.close()
-        assert portal.closed
-        assert not portal.exhausted
+        assert bool(portal.closed)
+        assert not bool(portal.exhausted)
         portal.close()
 
         with pytest.raises(InterfaceError):

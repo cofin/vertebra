@@ -72,10 +72,15 @@ def _header_list_for(response: Response, name: str) -> list[str]:
 
 def _raise_runtime_error(message: str) -> RuntimeError:
     """Raise and capture a RuntimeError with an active traceback."""
-    try:
+
+    def _boom() -> None:
         raise RuntimeError(message)
+
+    try:
+        _boom()
     except RuntimeError as exc:
         return exc
+    raise AssertionError("unreachable")
 
 
 @pytest.mark.parametrize(

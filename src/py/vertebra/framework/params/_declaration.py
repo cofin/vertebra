@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "ParamDeclaration",
+    "_allows_none",
     "extract_param_declaration",
 )
 
@@ -99,94 +100,30 @@ def extract_param_declaration(
     """Inspect a parameter annotation and return its normalized ``ParamDeclaration``, or ``None``."""
     base_type, metadata = _unwrap_annotated(raw_annotation)
 
-    loc_marker: _Location | None = None
-    param_marker: ParameterKwarg | None = None
-    body_marker: BodyKwarg | None = None
-    skip_validation = False
-
-    for item in metadata:
-        if isinstance(item, Dependency):
-            return None
-        if isinstance(item, _SkipValidation):
-            skip_validation = True
-            continue
-        if isinstance(item, _Location):
-            if loc_marker is not None:
-                if loc_marker.location != item.location:
-                    msg = f"Parameter {name!r} declares conflicting locations {loc_marker.location!r} and {item.location!r}"
-                    raise ParamConflictError(msg)
-                if (
-                    loc_marker.media_type is not None
-                    and item.media_type is not None
-                    and loc_marker.media_type != item.media_type
-                ):
-                    msg = f"Parameter {name!r} declares conflicting media types {loc_marker.media_type!r} and {item.media_type!r}"
-                    raise ParamConflictError(msg)
-                loc_marker = _Location(loc_marker.location, loc_marker.media_type or item.media_type)
-            else:
-                loc_marker = item
-            continue
-        if isinstance(item, ParameterKwarg):
-            if param_marker is not None:
-                if (
-                    param_marker.param_type is not None
-                    and item.param_type is not None
-                    and param_marker.param_type != item.param_type
-                ):
-                    msg = (
-                        f"Parameter {name!r} declares conflicting locations "
-                        f"{param_marker.param_type!r} and {item.param_type!r}"
-                    )
-                    raise ParamConflictError(msg)
-                if _constraint_signature(param_marker) != _constraint_signature(item):
-                    msg = f"Parameter {name!r} declares conflicting ParameterKwarg constraint markers"
-                    raise ParamConflictError(msg)
-            else:
-                param_marker = item
-            continue
-        if isinstance(item, BodyKwarg):
-            if body_marker is not None and body_marker.media_type != item.media_type:
-                msg = f"Parameter {name!r} declares conflicting Body() media types {body_marker.media_type!r} and {item.media_type!r}"
-                raise ParamConflictError(msg)
-            body_marker = item
-            continue
+    extracted = _extract_annotation_markers(name, metadata)
+    if extracted is None:
+        return None
+    loc_marker, param_marker, body_marker, skip_validation = extracted
 
     is_raw_body = base_type is RawBody
     has_explicit_marker = loc_marker is not None or param_marker is not None or body_marker is not None or is_raw_body
     if require_explicit_marker and not has_explicit_marker:
         return None
 
-    param_marker_loc = param_marker.param_type if param_marker is not None else None
-    if loc_marker is not None and body_marker is not None and loc_marker.location != "body":
-        msg = f"Parameter {name!r} cannot combine location {loc_marker.location!r} with Body()"
-        raise ParamConflictError(msg)
-    if loc_marker is not None and param_marker_loc is not None and loc_marker.location != param_marker_loc:
-        msg = f"Parameter {name!r} declares conflicting locations {loc_marker.location!r} and {param_marker_loc!r}"
-        raise ParamConflictError(msg)
-    if body_marker is not None and param_marker is not None:
-        msg = f"Parameter {name!r} cannot combine Body() and ParameterKwarg markers"
-        raise ParamConflictError(msg)
-    if is_raw_body and (param_marker is not None or (loc_marker is not None and loc_marker.location != "body")):
-        msg = f"RawBody parameter {name!r} cannot declare a non-body parameter location"
-        raise ParamConflictError(msg)
-
-    effective_has_default = has_default
-    effective_default = default
-    if param_marker is not None:
-        if param_marker.default is not Empty:
-            if default_factory is not None:
-                msg = f"Parameter {name!r} cannot combine a default factory with ParameterKwarg default {param_marker.default!r}"
-                raise ParamConflictError(msg)
-            if effective_has_default and (
-                effective_default != param_marker.default or type(effective_default) is not type(param_marker.default)
-            ):
-                msg = f"Parameter {name!r} has conflicting signature default {effective_default!r} and ParameterKwarg default {param_marker.default!r}"
-                raise ParamConflictError(msg)
-            effective_has_default = True
-            effective_default = param_marker.default
-        elif param_marker.required is False and not effective_has_default:
-            effective_has_default = True
-            effective_default = None
+    param_marker_loc = _validate_marker_combinations(
+        name,
+        loc_marker=loc_marker,
+        param_marker=param_marker,
+        body_marker=body_marker,
+        is_raw_body=is_raw_body,
+    )
+    effective_has_default, effective_default = _resolve_effective_default(
+        name,
+        param_marker,
+        has_default=has_default,
+        default=default,
+        default_factory=default_factory,
+    )
 
     explicit_loc = loc_marker.location if loc_marker is not None else param_marker_loc
     explicit_name = param_marker.name if param_marker is not None and param_marker.name is not None else None
@@ -292,6 +229,117 @@ def _unwrap_annotated(raw_annotation: Any) -> tuple[Any, tuple[Any, ...]]:
                 continue
         break
     return cursor, tuple(metadata)
+
+
+def _extract_annotation_markers(
+    name: str,
+    metadata: tuple[Any, ...],
+) -> tuple[_Location | None, ParameterKwarg | None, BodyKwarg | None, bool] | None:
+    loc_marker: _Location | None = None
+    param_marker: ParameterKwarg | None = None
+    body_marker: BodyKwarg | None = None
+    skip_validation = False
+
+    for item in metadata:
+        if isinstance(item, Dependency):
+            return None
+        if isinstance(item, _SkipValidation):
+            skip_validation = True
+            continue
+        if isinstance(item, _Location):
+            if loc_marker is not None:
+                if loc_marker.location != item.location:
+                    msg = f"Parameter {name!r} declares conflicting locations {loc_marker.location!r} and {item.location!r}"
+                    raise ParamConflictError(msg)
+                if (
+                    loc_marker.media_type is not None
+                    and item.media_type is not None
+                    and loc_marker.media_type != item.media_type
+                ):
+                    msg = f"Parameter {name!r} declares conflicting media types {loc_marker.media_type!r} and {item.media_type!r}"
+                    raise ParamConflictError(msg)
+                loc_marker = _Location(loc_marker.location, loc_marker.media_type or item.media_type)
+            else:
+                loc_marker = item
+            continue
+        if isinstance(item, ParameterKwarg):
+            if param_marker is not None:
+                if (
+                    param_marker.param_type is not None
+                    and item.param_type is not None
+                    and param_marker.param_type != item.param_type
+                ):
+                    msg = (
+                        f"Parameter {name!r} declares conflicting locations "
+                        f"{param_marker.param_type!r} and {item.param_type!r}"
+                    )
+                    raise ParamConflictError(msg)
+                if _constraint_signature(param_marker) != _constraint_signature(item):
+                    msg = f"Parameter {name!r} declares conflicting ParameterKwarg constraint markers"
+                    raise ParamConflictError(msg)
+            else:
+                param_marker = item
+            continue
+        if isinstance(item, BodyKwarg):
+            if body_marker is not None and body_marker.media_type != item.media_type:
+                msg = f"Parameter {name!r} declares conflicting Body() media types {body_marker.media_type!r} and {item.media_type!r}"
+                raise ParamConflictError(msg)
+            body_marker = item
+            continue
+
+    return loc_marker, param_marker, body_marker, skip_validation
+
+
+def _validate_marker_combinations(
+    name: str,
+    *,
+    loc_marker: _Location | None,
+    param_marker: ParameterKwarg | None,
+    body_marker: BodyKwarg | None,
+    is_raw_body: bool,
+) -> ParameterLocation | None:
+    param_marker_loc = param_marker.param_type if param_marker is not None else None
+    if loc_marker is not None and body_marker is not None and loc_marker.location != "body":
+        msg = f"Parameter {name!r} cannot combine location {loc_marker.location!r} with Body()"
+        raise ParamConflictError(msg)
+    if loc_marker is not None and param_marker_loc is not None and loc_marker.location != param_marker_loc:
+        msg = f"Parameter {name!r} declares conflicting locations {loc_marker.location!r} and {param_marker_loc!r}"
+        raise ParamConflictError(msg)
+    if body_marker is not None and param_marker is not None:
+        msg = f"Parameter {name!r} cannot combine Body() and ParameterKwarg markers"
+        raise ParamConflictError(msg)
+    if is_raw_body and (param_marker is not None or (loc_marker is not None and loc_marker.location != "body")):
+        msg = f"RawBody parameter {name!r} cannot declare a non-body parameter location"
+        raise ParamConflictError(msg)
+    return param_marker_loc
+
+
+def _resolve_effective_default(
+    name: str,
+    param_marker: ParameterKwarg | None,
+    *,
+    has_default: bool,
+    default: Any,
+    default_factory: Callable[[], Any] | None,
+) -> tuple[bool, Any]:
+    effective_has_default = has_default
+    effective_default = default
+    if param_marker is not None:
+        if param_marker.default is not Empty:
+            if default_factory is not None:
+                msg = f"Parameter {name!r} cannot combine a default factory with ParameterKwarg default {param_marker.default!r}"
+                raise ParamConflictError(msg)
+            if effective_has_default and (
+                effective_default != param_marker.default or type(effective_default) is not type(param_marker.default)
+            ):
+                msg = f"Parameter {name!r} has conflicting signature default {effective_default!r} and ParameterKwarg default {param_marker.default!r}"
+                raise ParamConflictError(msg)
+            effective_has_default = True
+            effective_default = param_marker.default
+        elif param_marker.required is False and not effective_has_default:
+            effective_has_default = True
+            effective_default = None
+    return effective_has_default, effective_default
 
 
 def _substitute_type_params(annotation: Any, mapping: dict[Any, Any]) -> Any:

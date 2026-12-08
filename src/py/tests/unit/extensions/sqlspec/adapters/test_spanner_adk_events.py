@@ -787,18 +787,18 @@ class _ReconcileFakeSpannerClient(StoreFakeSpannerClient):
             for tname, cols in self._table_columns.items():
                 if table_filter and tname.lower() != table_filter.lower():
                     continue
-                for col in cols:
-                    rows_out.append(
-                        [
-                            col["table_name"],
-                            col["column_name"],
-                            col["ordinal_position"],
-                            col["is_nullable"],
-                            col["spanner_type"],
-                            col["is_generated"],
-                            col["generation_expression"],
-                        ]
-                    )
+                rows_out.extend(
+                    [
+                        col["table_name"],
+                        col["column_name"],
+                        col["ordinal_position"],
+                        col["is_nullable"],
+                        col["spanner_type"],
+                        col["is_generated"],
+                        col["generation_expression"],
+                    ]
+                    for col in cols
+                )
             return {
                 "columns": [
                     "table_name",

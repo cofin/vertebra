@@ -119,7 +119,7 @@ def test_vector_and_msgspec_json_types_across_dialects() -> None:
     pg_sql = str(
         select(tbl)
         .where(tbl.c.embedding.cosine_distance([1.0, 0.0]) < 0.5)
-        .compile(dialect=cast(Any, SyncPostgreSQLDialect)())
+        .compile(dialect=cast("Any", SyncPostgreSQLDialect)())
     )
     assert "items.embedding <=>" in pg_sql
     mysql_sql = str(
@@ -201,15 +201,15 @@ def test_vector_spangres_ddl_compilation(dialect_cls: type[Any]) -> None:
 def test_msgspec_json_dialect_impls_and_sqlite_jsonb_roundtrip() -> None:
     """Verify MsgspecJSON dialect impl mapping, str bind encoding, and live SQLite JSONB round-trips."""
     mjson = MsgspecJSON()
-    assert isinstance(mjson.load_dialect_impl(cast(Any, SyncPostgreSQLDialect)()), sa_postgresql.JSONB)
+    assert isinstance(mjson.load_dialect_impl(cast("Any", SyncPostgreSQLDialect)()), sa_postgresql.JSONB)
     assert isinstance(mjson.load_dialect_impl(SyncSQLiteDialect()), sa_sqlite.JSONB)
-    mssql_dialect = cast(Any, SyncMSSQLDialect)()
+    mssql_dialect = cast("Any", SyncMSSQLDialect)()
     mssql_impl = mjson.load_dialect_impl(mssql_dialect)
     assert mssql_impl.compile(dialect=mssql_dialect) == "NVARCHAR(max)"
     assert isinstance(mjson.load_dialect_impl(SyncOracleDialect()), sa_oracle.JSON)
     assert isinstance(mjson.load_dialect_impl(SyncMySQLDialect()), SAJSON)
     if _HAS_SQLALCHEMY_GCP:
-        assert isinstance(mjson.load_dialect_impl(cast(Any, SyncSpangresDialect)()), sa_postgresql.JSONB)
+        assert isinstance(mjson.load_dialect_impl(cast("Any", SyncSpangresDialect)()), sa_postgresql.JSONB)
         assert type(mjson.load_dialect_impl(SyncBigQueryDialect())) is SAJSON
         assert type(mjson.load_dialect_impl(SyncSpannerDialect())) is SAJSON
     if _HAS_DUCKDB_ENGINE:

@@ -56,7 +56,7 @@ async def request(
             ),
         )
     )
-    return cast(dict[str, Any], decode_json(response.body))
+    return cast("dict[str, Any]", decode_json(response.body))
 
 
 @pytest.mark.anyio

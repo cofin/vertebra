@@ -40,10 +40,10 @@ sources:
     resource: tools/scripts/build_ci_wheels.py
     title: "COMPANION_PACKAGES and verify_prebuilt_wheels dispatch"
   - id: wheel-verifier-plan
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md
+    resource: tools/scripts/verify_wheels.py
     title: "Consolidated verify_wheels.py tables and Makefile %-wheel-check pattern"
   - id: makefile-plan
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t16-makefile-compose-lint-and-build.md
+    resource: Makefile
     title: "Variable-driven Makefile EXTENSIONS and STUBTEST_MODULES"
   - id: makefile
     resource: Makefile
@@ -107,7 +107,7 @@ uv run --no-sync mypy tools/scripts/verify_wheels.py tools/scripts/build_ci_whee
 - [ ] `make -n` dry-runs and `test_db_conformance_missing_engine_exits_two` pass.
 
 [^wheel-builder]: `tools/scripts/build_ci_wheels.py` — CI wheel build and verification CLI.
-[^wheel-verifier-plan]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t12-tools-wheel-verifier-consolidation.md` — Consolidated `verify_wheels.py` tables and `%-wheel-check` pattern.
-[^makefile-plan]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t16-makefile-compose-lint-and-build.md` — Variable-driven `EXTENSIONS` and `STUBTEST_MODULES`.
+[^wheel-verifier-plan]: `tools/scripts/verify_wheels.py` — Consolidated `verify_wheels.py` tables and `%-wheel-check` pattern.
+[^makefile-plan]: `Makefile` — Variable-driven `EXTENSIONS` and `STUBTEST_MODULES`.
 [^makefile]: `Makefile` — Developer build and check targets.
 [^optional-wheel-tests]: `src/py/tests/unit/db/test_optional_driver_wheels.py` — Wheel verifier unit tests.

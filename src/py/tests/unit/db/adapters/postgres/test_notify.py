@@ -212,7 +212,8 @@ async def _exercise_active_listener(
                 assert ticks >= 2
             assert isinstance(listener, AsyncPostgresListener)
             assert "AsyncPostgresListener" in repr(listener)
-            assert listener.closed is False
+            closed_open = listener.closed
+            assert closed_open is False
 
             lsess = srv.session(-1)
             assert lsess.queries == ['LISTEN "orders"']
@@ -245,7 +246,8 @@ async def _exercise_active_listener(
                 await listener.unsubscribe(["bad;drop"])
             with pytest.raises(TypeError):
                 await bad_listener.unsubscribe(123)
-            assert listener.closed is False
+            closed_after_errors = listener.closed
+            assert closed_after_errors is False
 
             await listener.unsubscribe(["orders", "Order$Items", "never_seen"])
             assert 'UNLISTEN "orders"' in lsess.queries
@@ -619,20 +621,24 @@ def test_native_listener_closed_state() -> None:
                 listener_any.extra_attr = 1
 
             baseline_queries = list(srv.session(0).queries)
-            assert listener.closed is False
-            assert listener.closed is False
+            closed_first = listener.closed
+            assert closed_first is False
+            closed_second = listener.closed
+            assert closed_second is False
             assert srv.session(0).queries == baseline_queries
 
             srv.session(0).close_from_peer()
             assert await _wait_threading_event(entered_second_startup, timeout=3.0)
-            assert listener.closed is False
+            closed_reconnecting = listener.closed
+            assert closed_reconnecting is False
             allow_reconnect.set()
 
             reconnected = srv.session(1)
             assert await reconnected.wait_for_query_count_async(1, timeout=3.0)
             reconnected.push_notification(9101, "orders", b"recovered")
             assert await listener.next() == (9101, "orders", b"recovered", True)
-            assert listener.closed is False
+            closed_recovered = listener.closed
+            assert closed_recovered is False
 
             close_task = asyncio.create_task(_as_coro(listener.aclose()))
             close_task.cancel()
@@ -656,7 +662,8 @@ def test_native_listener_closed_state() -> None:
         with _running_pg_server() as srv:
             client = AsyncPostgresClient(**_pg_client_kwargs(srv.port))
             listener = await client.open_listener(["orders"], reconnect=False)
-            assert listener.closed is False
+            closed_before_eof = listener.closed
+            assert closed_before_eof is False
             srv.session(0).close_from_peer()
             with pytest.raises(ConnectionFailure):
                 await listener.next()
@@ -674,7 +681,8 @@ def test_native_listener_closed_state() -> None:
                 queue_capacity=2,
                 reconnect=True,
             )
-            assert listener.closed is False
+            closed_before_overflow = listener.closed
+            assert closed_before_overflow is False
             srv.session(0).send_raw(
                 _pg_notification(9201, "orders", b"one")
                 + _pg_notification(9202, "orders", b"two")
@@ -702,7 +710,8 @@ def test_native_listener_closed_state() -> None:
         with _running_pg_server(startup_hook=_reject_second_auth) as srv:
             client = AsyncPostgresClient(**_pg_client_kwargs(srv.port))
             listener = await client.open_listener(["orders"], reconnect=True)
-            assert listener.closed is False
+            closed_before_auth_fail = listener.closed
+            assert closed_before_auth_fail is False
             srv.session(0).close_from_peer()
             with pytest.raises(DatabaseError) as exc_info:
                 await listener.next()
@@ -823,7 +832,8 @@ def test_native_listener_reconnect_token_refresh_mid_subscribe_and_cancel_cleanu
                 cancel_srv.stop_accepting_and_drop_all()
                 assert await asyncio.to_thread(cancel_srv.wait_for_live_connections, 0, timeout=2.0)
                 await asyncio.sleep(0)
-                assert backoff_listener.closed is False
+                closed_before_cancel = backoff_listener.closed
+                assert closed_before_cancel is False
 
                 backoff_started = asyncio.Event()
                 backoff_wait = asyncio.create_task(_as_coro(backoff_listener.next(), backoff_started))
@@ -831,7 +841,8 @@ def test_native_listener_reconnect_token_refresh_mid_subscribe_and_cancel_cleanu
                 backoff_wait.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await backoff_wait
-                assert backoff_listener.closed is False
+                closed_after_cancel = backoff_listener.closed
+                assert closed_after_cancel is False
 
                 started = time.monotonic()
                 await backoff_listener.aclose()

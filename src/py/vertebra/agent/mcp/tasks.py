@@ -320,7 +320,7 @@ class MCPTaskStore:
         status_message: str | None = None,
     ) -> TaskRecord:
         """Publish a new input round with task-lifetime-unique request keys."""
-        if not input_requests or any(not isinstance(key, str) or not key for key in input_requests):
+        if not input_requests or any(not key for key in input_requests):
             raise TaskStateError("MCP task input requests require nonempty keys")
 
         def rule(current: TaskRecord) -> dict[str, Any]:

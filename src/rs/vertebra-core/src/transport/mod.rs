@@ -797,7 +797,6 @@ pub struct InProcessRequest {
 
 impl InProcessRequest {
     /// Construct a zero-copy in-process request directly from Hyper's `PathAndQuery`.
-    #[allow(clippy::too_many_arguments)]
     pub fn from_path_and_query(
         method_tag: u8,
         http_version_tag: u8,
@@ -839,7 +838,6 @@ impl InProcessRequest {
     }
 
     /// Construct a zero-copy in-process request entry from owned `Bytes` buffers.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         method_tag: u8,
         http_version_tag: u8,

@@ -72,8 +72,9 @@ def _extract_out_var_values(var: Any, *, rowcount: int) -> list[Any]:
             extracted: list[Any] = []
             for stmt_result in raw_values:
                 if isinstance(stmt_result, (list, tuple)):
-                    for val in stmt_result:
-                        extracted.append(outconverter(val) if callable(outconverter) and val is not None else val)
+                    extracted.extend(
+                        outconverter(val) if callable(outconverter) and val is not None else val for val in stmt_result
+                    )
                 elif stmt_result is not None or rowcount != 0:
                     extracted.append(
                         outconverter(stmt_result) if callable(outconverter) and stmt_result is not None else stmt_result

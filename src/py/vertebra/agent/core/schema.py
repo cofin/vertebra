@@ -287,7 +287,7 @@ class SchemaBuilder:
         globalns.setdefault("msgspec", msgspec)
         try:
             hints = dict(get_type_hints(target, globalns=globalns, include_extras=True))
-        except Exception:
+        except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
             hints = {}
             raw_annotations = getattr(target, "__annotations__", None) or {}
             for name, val in raw_annotations.items():
@@ -414,7 +414,7 @@ class SchemaBuilder:
                 (normalized,),
                 schema_hook=self._fallback_schema_hook,
             )
-        except Exception:
+        except (TypeError, ValueError, AttributeError, msgspec.EncodeError, RecursionError):
             return None
 
         schema_dict = dict(root_schema)
@@ -476,7 +476,7 @@ class SchemaBuilder:
         return _factory
 
     @staticmethod
-    def _fallback_schema_hook(tp: type) -> dict[str, Any]:
+    def _fallback_schema_hook(tp: Any) -> dict[str, Any]:
         if isinstance(tp, type) and issubclass(tp, (bytes, bytearray, memoryview)):
             return {"type": "string"}
         name = getattr(tp, "__name__", "Object")
@@ -580,9 +580,10 @@ class Tool:
         raw_exposure = exposure if exposure is not None else meta_dict.get("exposure")
         resolved_webmcp = bool(meta_dict.get("webmcp", False)) if webmcp is None else bool(webmcp)
         if raw_exposure is not None:
-            exposure_set: set[ToolExposure] = {
-                cast("ToolExposure", item) for item in raw_exposure if item in ("mcp", "webmcp", "a2a")
-            }
+            exposure_set: set[ToolExposure] = set()
+            for item in raw_exposure:
+                if item == "mcp" or item == "webmcp" or item == "a2a":
+                    exposure_set.add(item)
             if resolved_webmcp:
                 exposure_set.add("webmcp")
             resolved_exposure = frozenset(exposure_set)
@@ -798,7 +799,7 @@ class Tool:
         predicate: ConfirmationPredicate,
         arguments: dict[str, Any],
         context: Any,
-    ) -> bool | Awaitable[bool]:
+    ) -> Any:
         """Invoke a 1-arg ``(arguments)`` or 2-arg ``(arguments, context)`` confirmation predicate."""
         try:
             sig = inspect.signature(predicate)
@@ -977,14 +978,12 @@ def validate_tool_descriptions(
             description = entry.description
             input_schema = entry.input_schema
             output_schema = entry.output_schema
-        elif isinstance(entry, Mapping):
+        else:
             name = str(entry.get("name", ""))
             raw_desc = entry.get("description", "")
             description = raw_desc if isinstance(raw_desc, str) else ""
             input_schema = entry.get("inputSchema") if "inputSchema" in entry else entry.get("input_schema")
             output_schema = entry.get("outputSchema") if "outputSchema" in entry else entry.get("output_schema")
-        else:
-            continue
 
         if len(description) > max_tool_description:
             violations.append(

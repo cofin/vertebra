@@ -101,12 +101,21 @@ class MissingDependencyError(VertebraError, ImportError):
 
     def show(self, file: object = None) -> None:
         """Render the missing dependency warning and installation hint."""
-        _ = file
-        from vertebra.cli.theme import console
-
-        console.warning(str(self))
+        theme: Any = sys.modules.get("vertebra.cli.theme")
+        if theme is None:
+            loader: Any = sys.modules.get("vertebra.utils.module_loader")
+            if loader is not None:
+                theme = loader.import_optional("vertebra.cli.theme")
+        if theme is not None:
+            target = theme.Console(file=file) if file is not None else theme.console
+            target.warning(str(self))
+            if self.hint:
+                target.step(self.hint)
+            return
+        stream: Any = file if file is not None else sys.stderr
+        print(str(self), file=stream)
         if self.hint:
-            console.step(self.hint)
+            print(self.hint, file=stream)
 
 
 class ImproperConfigurationError(VertebraError, ValueError):

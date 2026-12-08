@@ -527,7 +527,6 @@ impl RespConfig {
     }
 
     /// Build a validated Valkey [`RespConfig`].
-    #[allow(clippy::too_many_arguments)]
     pub fn build(
         url: Option<String>,
         host: String,
@@ -827,7 +826,6 @@ impl RespConfig {
     }
 
     /// Build a validated Redis [`RespConfig`] from Redis client parameters.
-    #[allow(clippy::too_many_arguments)]
     pub fn build_redis(
         raw_url: &str,
         username: Option<String>,

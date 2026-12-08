@@ -636,7 +636,8 @@ async def test_telemetry_logging_handler_follows_started_applications(monkeypatc
     second_app = Vertebra(plugins=[telemetry_plugin])
     never_started = Vertebra(plugins=[telemetry_plugin])
     assert attached() == []
-    assert telemetry_plugin.log_handler is None
+    initial_handler = telemetry_plugin.log_handler
+    assert initial_handler is None
 
     await first_app.startup()
     await second_app.startup()

@@ -16,7 +16,10 @@ use super::{ExchangeState, PostgresConnection, SessionHandle, TransactionStatus}
 
 /// Physical connection backing a [`SessionHandle`] (either direct socket ownership or a pooled lease).
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "session state owns the active connection inline to avoid per-transition heap allocation"
+)]
 pub enum SessionBacking {
     /// Direct socket that terminates with `'X'` on `close()`.
     Direct(PostgresConnection),
@@ -88,7 +91,10 @@ pub(crate) enum SessionAccess {
 pub(crate) type CancelDialHook = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "session state owns the active connection inline to avoid per-transition heap allocation"
+)]
 pub(super) enum SessionState {
     Disconnected,
     Connecting { generation: u64 },
@@ -295,7 +301,10 @@ impl Drop for SessionShared {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "session state owns the active connection inline to avoid per-transition heap allocation"
+)]
 pub(crate) enum CloseAction {
     Immediate(Option<SessionBacking>),
     WaitInFlight(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),

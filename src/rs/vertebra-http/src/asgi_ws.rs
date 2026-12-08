@@ -194,7 +194,6 @@ fn plain_status(status: StatusCode, msg: &'static str) -> HttpResponse {
         })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn dispatch_ws_op(
     state: &Arc<ServerState>,
     path_and_query: &PathAndQuery,
@@ -701,7 +700,6 @@ pub async fn handle_asgi_websocket_upgrade(
     http_resp
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn send_chunked_client_msg(
     state: &Arc<ServerState>,
     path_and_query: &PathAndQuery,

@@ -261,7 +261,8 @@ def test_broker_transport_leasing_and_channel_message() -> None:
     async def _run_async_broker() -> None:
         shm_broker = AsyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
         async with await shm_broker.acquire() as async_lease:
-            assert not async_lease.is_released
+            released_in_ctx = async_lease.is_released
+            assert not released_in_ctx
         assert async_lease.is_released
         await shm_broker.publish("Invalidations", b"key:1")
         drained = await shm_broker.drain_channel("Invalidations")

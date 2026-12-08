@@ -124,16 +124,15 @@ class RouteCollector:
         return []
 
     def _collect_vertebra(self, app: Vertebra, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:
-        collected: list[RouteMetadata] = []
-        for route in app.routes:
-            collected.append(
-                self._from_route(
-                    route,
-                    di_registry=app.dependency_registry,
-                    di_plugins=app.plugins.di,
-                    allocator=allocator,
-                )
+        collected: list[RouteMetadata] = [
+            self._from_route(
+                route,
+                di_registry=app.dependency_registry,
+                di_plugins=app.plugins.di,
+                allocator=allocator,
             )
+            for route in app.routes
+        ]
         ws_routes = getattr(app, "ws_routes", None) or getattr(app, "_ws_routes", None) or ()
         for ws_route in ws_routes:
             handler = getattr(ws_route, "handler", ws_route)
@@ -227,8 +226,7 @@ class RouteCollector:
             if view_fn is None:
                 continue
             methods = sorted(m for m in (rule.methods or ()) if m not in ("HEAD", "OPTIONS"))
-            for m in methods:
-                collected.append(self._from_generic_http_handler(m, str(rule.rule), view_fn))
+            collected.extend(self._from_generic_http_handler(m, str(rule.rule), view_fn) for m in methods)
         return collected
 
     def _from_route(

@@ -146,7 +146,7 @@ fn arrow_ffi_input_streams_and_projects_columns() {
     let batch = build_12_column_batch(16);
     let schema = batch.schema();
     let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
-        vec![Ok(batch.clone())],
+        vec![Ok(batch)],
         Arc::clone(&schema),
     ));
     let mut ffi_stream = FFI_ArrowArrayStream::new(reader);

@@ -96,9 +96,7 @@ def test_core_adapter_data_dictionaries_have_no_sqlspec_adapters_imports(adapter
             if mod.startswith("sqlspec.adapters"):
                 forbidden_imports.append(mod)
         elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name.startswith("sqlspec.adapters"):
-                    forbidden_imports.append(alias.name)
+            forbidden_imports.extend(alias.name for alias in node.names if alias.name.startswith("sqlspec.adapters"))
 
     assert forbidden_imports == []
 
@@ -143,9 +141,11 @@ def test_sqlspec_package_uses_public_driver_and_result_seams(module_path: Path) 
                 )
             ):
                 violations.append(f"private import: from {mod}")
-            for alias in node.names:
-                if alias.name == "cache_hit_hooks_unchanged":
-                    violations.append("private helper import: cache_hit_hooks_unchanged")
+            violations.extend(
+                "private helper import: cache_hit_hooks_unchanged"
+                for alias in node.names
+                if alias.name == "cache_hit_hooks_unchanged"
+            )
         elif (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
@@ -200,8 +200,7 @@ def test_store_queue_backend_no_vendor_imports() -> None:
     imported_names: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                imported_names.append(alias.name)
+            imported_names.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported_names.append(node.module)
 

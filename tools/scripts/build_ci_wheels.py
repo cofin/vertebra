@@ -12,14 +12,8 @@ import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import msgspec
-
-from tools.scripts import verify_oracle_wheel, verify_postgres_wheel, verify_storage_wheel
-from tools.scripts._wheel_verify import (
-    NATIVE_SUFFIXES,
-    build_dist,
-    verify_standalone_extension_wheel,
-)
+from tools.scripts import verify_wheels
+from tools.scripts._wheel_verify import NATIVE_SUFFIXES, build_dist
 from tools.scripts.build_server_binary import ServerBinaryBuilder, ServerBinaryTarget
 
 if TYPE_CHECKING:
@@ -29,8 +23,6 @@ __all__ = (
     "ALL_PACKAGES",
     "COMPANION_PACKAGES",
     "SDIST_VERIFIED_PACKAGES",
-    "STANDALONE_CHECKS",
-    "StandaloneWheelCheck",
     "build_ci_distributions",
     "install_prebuilt_wheels",
     "main",
@@ -38,13 +30,6 @@ __all__ = (
     "stage_wheel_binaries",
     "verify_prebuilt_wheels",
 )
-
-
-class StandaloneWheelCheck(msgspec.Struct, frozen=True, gc=False):
-    """Archive isolation parameters for standalone optional driver wheel checks."""
-
-    package: str
-    forbid_python_files: bool = False
 
 
 COMPANION_PACKAGES: tuple[str, ...] = (
@@ -69,14 +54,6 @@ SDIST_VERIFIED_PACKAGES: tuple[str, ...] = (
     "postgres",
     "spanner",
     "storage",
-)
-STANDALONE_CHECKS: tuple[StandaloneWheelCheck, ...] = (
-    StandaloneWheelCheck(package="sqlite", forbid_python_files=False),
-    StandaloneWheelCheck(package="duckdb", forbid_python_files=False),
-    StandaloneWheelCheck(package="mysql", forbid_python_files=True),
-    StandaloneWheelCheck(package="mssql", forbid_python_files=True),
-    StandaloneWheelCheck(package="redis", forbid_python_files=True),
-    StandaloneWheelCheck(package="valkey", forbid_python_files=True),
 )
 
 
@@ -265,50 +242,25 @@ def verify_prebuilt_wheels(
     """Run archive, linkage, isolation, and ``vtb run`` smoke verification against prebuilt distributions."""
     resolved_root = repo_root.resolve()
     core_wheel = _find_single_archive(wheel_dir, "vertebra_core-*.whl")
-    postgres_wheel = _find_single_archive(wheel_dir, "vertebra_postgres-*.whl")
-    postgres_sdist = _find_single_archive(sdist_dir, "vertebra_postgres-*.tar.gz")
-    oracle_wheel = _find_single_archive(wheel_dir, "vertebra_oracle-*.whl")
-    oracle_sdist = _find_single_archive(sdist_dir, "vertebra_oracle-*.tar.gz")
-
-    verify_postgres_wheel.main(
-        [
-            "--core-wheel",
-            str(core_wheel),
-            "--postgres-wheel",
-            str(postgres_wheel),
-            "--postgres-sdist",
-            str(postgres_sdist),
-        ]
-    )
-    verify_oracle_wheel.main(
-        [
-            "--core-wheel",
-            str(core_wheel),
-            "--oracle-wheel",
-            str(oracle_wheel),
-            "--oracle-sdist",
-            str(oracle_sdist),
-        ]
-    )
-    verify_storage_wheel.main(
-        [
-            "--all",
-            "--core-wheel",
-            str(core_wheel),
-            "--wheel-dir",
-            str(wheel_dir),
-            "--sdist-dir",
-            str(sdist_dir),
-        ]
-    )
-    for check in STANDALONE_CHECKS:
-        verify_standalone_extension_wheel(
-            wheel_dir,
-            wheel_glob=f"vertebra_{check.package}-*.whl",
-            extension_prefix=f"vertebra/_{check.package}",
-            forbid_python_files=check.forbid_python_files,
+    for companion_pkg in verify_wheels.COMPANION_SPECS:
+        verify_wheels.verify_companion_package(
+            companion_pkg,
+            repo_root=resolved_root,
+            core_wheel=core_wheel,
+            wheel_dir=wheel_dir,
+            sdist_dir=sdist_dir,
         )
-        sys.stdout.write(f"Verified standalone vertebra-{check.package} wheel layout.\n")
+        sys.stdout.write(
+            f"Verified vertebra-core and vertebra-{companion_pkg} wheel isolation and fail-loud contract.\n"
+        )
+
+    for standalone_pkg in verify_wheels.STANDALONE_SPECS:
+        verify_wheels.verify_standalone_package(
+            standalone_pkg,
+            repo_root=resolved_root,
+            wheel_dir=wheel_dir,
+        )
+        sys.stdout.write(f"Verified standalone vertebra-{standalone_pkg} wheel layout.\n")
 
     if smoke_vtb:
         _run_vtb_smoke(resolved_root, core_wheel, wheel_dir)

@@ -70,7 +70,8 @@ def grpc_unary_route[RequestT](
             _end(stream, GrpcStatus.UNAVAILABLE, _SHUTDOWN)
             raise
         except Exception as error:
-            _end_unexpected(stream, path, error)
+            _logger.exception("gRPC handler for %s failed", path, exc_info=error)
+            _end(stream, GrpcStatus.UNKNOWN, type(error).__name__)
             return stream
         try:
             stream.reply(payload)
@@ -137,7 +138,8 @@ def grpc_stream_route[RequestT](
                 raise
             task.uncancel()
         except Exception as error:
-            _end_unexpected(stream, path, error)
+            _logger.exception("gRPC handler for %s failed", path, exc_info=error)
+            _end(stream, GrpcStatus.UNKNOWN, type(error).__name__)
         finally:
             watch.cancel()
         return stream
@@ -198,16 +200,12 @@ def _end_with_error(stream: GrpcResponseStream, error: GrpcError) -> None:
     _end(stream, error.status, error.details, error.status_details)
 
 
-def _end_unexpected(stream: GrpcResponseStream, path: str, error: Exception) -> None:
-    _logger.exception("gRPC handler for %s failed", path, exc_info=error)
-    _end(stream, GrpcStatus.UNKNOWN, type(error).__name__)
-
-
 def _decode[RequestT](request: Request, request_type: type[RequestT]) -> RequestT | None:
     """Decode exactly one Length-Prefixed protobuf message, or return ``None``."""
     try:
         messages = request.decode_grpc_frames(request_type, "proto")
     except Exception:
+        _logger.debug("Failed to decode gRPC request frame", exc_info=True)
         return None
     return messages[0] if len(messages) == 1 else None
 

@@ -52,7 +52,7 @@ updated_at: "2026-12-06T03:45:00Z"
 commit: null
 sources:
   - id: cleanup-packaging
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md
+    resource: src/py/tests/unit/build/packaging/test_extension_wheels.py
     title: "Post-cleanup packaging test location for test_extension_wheels.py"
   - id: optional-wheels-test
     resource: src/py/tests/unit/db/test_optional_driver_wheels.py
@@ -116,5 +116,5 @@ uv run --no-sync pytest src/py/tests/unit/build/packaging/test_extension_wheels.
 - Every sibling manifest excludes `_db2.pyi` in sorted position.
 - Both packaging tests pass in the same commit as the manifest edits.
 
-[^cleanup-packaging]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch11-tests-core/tasks/t17-split-packaging-tests.md` — Post-cleanup packaging test location for `test_extension_wheels.py`.
+[^cleanup-packaging]: `src/py/tests/unit/build/packaging/test_extension_wheels.py` — Post-cleanup packaging test location for `test_extension_wheels.py`.
 [^optional-wheels-test]: `src/py/tests/unit/db/test_optional_driver_wheels.py` — Sibling wheel manifest isolation tests.

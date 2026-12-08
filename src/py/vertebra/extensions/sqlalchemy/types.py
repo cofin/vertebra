@@ -7,6 +7,7 @@ import struct
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
+import msgspec
 from sqlalchemy import Float, literal
 from sqlalchemy.dialects import mssql, oracle, postgresql, sqlite
 from sqlalchemy.ext.compiler import compiles
@@ -742,7 +743,7 @@ def _decode_text_vector(value: str) -> list[float]:
         decoded = decode_json(f"[{trimmed}]")
         if isinstance(decoded, list):
             return [float(x) for x in decoded]
-    except Exception:
+    except (msgspec.DecodeError, ValueError, TypeError):
         pass
     return [float(item) for item in trimmed.split(",") if item.strip()]
 

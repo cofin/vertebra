@@ -43,8 +43,7 @@ class SseEvent(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_hash=T
         """Encode this event into an RFC 8895 / WHATWG EventSource UTF-8 byte frame."""
         parts: list[str] = []
         if self.comment is not None:
-            for line in _split_whatwg_lines(self.comment):
-                parts.append(f": {line}\r\n")
+            parts.extend(f": {line}\r\n" for line in _split_whatwg_lines(self.comment))
         if self.id is not None:
             clean_id = _sanitize_field(self.id)
             if clean_id:
@@ -55,8 +54,7 @@ class SseEvent(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_hash=T
                 parts.append(f"event: {clean_event}\r\n")
         if self.retry is not None and self.retry >= 0:
             parts.append(f"retry: {self.retry}\r\n")
-        for line in _split_whatwg_lines(self.data):
-            parts.append(f"data: {line}\r\n")
+        parts.extend(f"data: {line}\r\n" for line in _split_whatwg_lines(self.data))
         parts.append("\r\n")
         return "".join(parts).encode("utf-8")
 

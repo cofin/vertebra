@@ -396,7 +396,7 @@ def test_postgres_vtb_dialect_dbapi_and_compiler_features() -> None:
 
     vec = Vector(768)
     mjson = MsgspecJSON()
-    pg_dialect = cast(Any, SyncPostgreSQLDialect)()
+    pg_dialect = cast("Any", SyncPostgreSQLDialect)()
     assert pg_dialect.type_descriptor(vec) is vec
     assert pg_dialect.type_descriptor(mjson) is mjson
 
@@ -515,7 +515,7 @@ def test_sqlalchemy_dialects_spangres_numeric_dollar_compilation(spangres_cls: t
     """Spangres dialects compile positional numeric_dollar ($1..$N) placeholders."""
     meta = MetaData()
     tbl = Table("accounts", meta, Column("id", Integer), Column("email", String))
-    sp_dialect = cast(Any, spangres_cls)()
+    sp_dialect = cast("Any", spangres_cls)()
     assert sp_dialect.paramstyle == "numeric_dollar"
     assert sp_dialect.default_paramstyle == "numeric_dollar"
     assert sp_dialect.positional is True
@@ -1111,7 +1111,7 @@ def test_sqlite_get_pool_class_broker_routes_to_bound_broker_pool(
 @pytest.mark.anyio
 async def test_sqlite_do_ping_leaves_no_open_transaction() -> None:
     """Verify SQLite do_ping with pool_pre_ping=True executes SELECT 1 without leaving an open transaction."""
-    sync_dialect = cast(Any, SyncSQLiteDialect)()
+    sync_dialect = cast("Any", SyncSQLiteDialect)()
     sync_conn = SyncDBAPIConnection("sqlite+vtb:///:memory:", autocommit=False, share_pool=False)
     try:
         assert sync_conn.autocommit is False
@@ -1134,11 +1134,11 @@ async def test_sqlite_do_ping_leaves_no_open_transaction() -> None:
     finally:
         sync_engine.dispose()
 
-    async_dialect = cast(Any, AsyncSQLiteDialect)()
+    async_dialect = cast("Any", AsyncSQLiteDialect)()
     async_driver = AsyncSQLiteDriver()
     async_raw_conn = AsyncDBAPIConnection(driver=async_driver, autocommit=False, share_pool=False)
     async_dbapi = SQLAlchemyAsyncDBAPI(dialect="sqlite")
-    adapted = AsyncAdapt_vertebra_connection(async_dbapi, cast(Any, async_raw_conn))
+    adapted = AsyncAdapt_vertebra_connection(async_dbapi, cast("Any", async_raw_conn))
     try:
         assert await greenlet_spawn(async_dialect.do_ping, adapted) is True
         assert async_raw_conn.autocommit is False
@@ -1368,7 +1368,8 @@ def test_sqlite_vtb_engine_cursor_is_native_cursor() -> None:
         try:
             raw_cur = raw_conn.cursor()
             try:
-                assert isinstance(raw_cur, SyncSQLiteCursor)
+                cur_obj: object = raw_cur
+                assert isinstance(cur_obj, SyncSQLiteCursor)
             finally:
                 raw_cur.close()
         finally:
@@ -1559,7 +1560,7 @@ class _MockStatementCache:
         self.hits: int = 0
         self.misses: int = 0
 
-    def lookup(self, dialect_tag: int, raw_sql: bytes) -> _MockStatementEntry | None:
+    def lookup(self, dialect_tag: int, raw_sql: object) -> _MockStatementEntry | None:
         if not isinstance(raw_sql, bytes):
             msg = "raw_sql must be bytes"
             raise TypeError(msg)
@@ -1573,7 +1574,7 @@ class _MockStatementCache:
     def insert(
         self,
         dialect_tag: int,
-        raw_sql: bytes,
+        raw_sql: object,
         param_count: int,
         compiled_sql: bytes,
         param_plan: bytes,

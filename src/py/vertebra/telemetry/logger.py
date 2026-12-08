@@ -51,11 +51,12 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         if not isinstance(section, dict):
             return cls()
         raw_policy = str(section.get("overflow_policy", "drop_oldest"))
-        policy: LogOverflowPolicy = (
-            cast("LogOverflowPolicy", raw_policy)
-            if raw_policy in ("drop_oldest", "drop_newest", "block")
-            else "drop_oldest"
-        )
+        policy_map: dict[str, LogOverflowPolicy] = {
+            "drop_oldest": "drop_oldest",
+            "drop_newest": "drop_newest",
+            "block": "block",
+        }
+        policy: LogOverflowPolicy = policy_map.get(raw_policy, "drop_oldest")
         if "format" in section:
             log_format = str(section["format"])
         elif "json_format" in section:
@@ -164,9 +165,10 @@ class LogSink:
         """Enqueue pre-encoded UTF-8 JSON bytes without blocking."""
         try:
             self._native.emit(payload)
-            return True
         except RuntimeError:
             return False
+        else:
+            return True
 
     def drain(self) -> list[bytes]:
         """Drain all queued byte payloads."""

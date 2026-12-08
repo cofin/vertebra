@@ -46,10 +46,10 @@ sources:
     resource: .agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md
     title: "Native cursor, single runner, and connection-scoped lease rules"
   - id: cleanup-cursor
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t12-db-cursor-executing-guard.md
+    resource: src/rs/vertebra-db/src/py_cursor.rs
     title: "Shared lock_state, BufferedExecutingGuard, and AttachingExecutingGuard in vertebra-db"
   - id: cleanup-cursor-core
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t14-oracle-cursor-twin-core.md
+    resource: src/rs/vertebra-oracle/src/cursor/mod.rs
     title: "Shared non-I/O cursor core struct pattern"
 tags:
   - db2
@@ -139,5 +139,5 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-db2 --quiet -- -D war
 
 [^mssql-stub]: `src/py/vertebra/_mssql.pyi` — Reference PEP 249 cursor stub contract.
 [^adr-006]: `.agents/bundles/knowledge/decisions/adr-006-native-cursor-and-connection-scoped-leases.md` — Native cursor, single runner, and connection-scoped lease rules.
-[^cleanup-cursor]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t12-db-cursor-executing-guard.md` — Shared `lock_state`, `BufferedExecutingGuard`, and `AttachingExecutingGuard` in `vertebra-db`.
-[^cleanup-cursor-core]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t14-oracle-cursor-twin-core.md` — Shared non-I/O cursor core struct pattern.
+[^cleanup-cursor]: `src/rs/vertebra-db/src/py_cursor.rs` — Shared `lock_state`, `BufferedExecutingGuard`, and `AttachingExecutingGuard` in `vertebra-db`.
+[^cleanup-cursor-core]: `src/rs/vertebra-oracle/src/cursor/mod.rs` — Shared non-I/O cursor core struct pattern.

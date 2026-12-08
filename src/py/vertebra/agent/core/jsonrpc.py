@@ -15,7 +15,6 @@ import msgspec
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = [
-    "CallableShape",
     "FRAME_KIND_BATCH_REQUEST",
     "FRAME_KIND_NOTIFICATION",
     "FRAME_KIND_RESPONSE",
@@ -23,15 +22,16 @@ __all__ = [
     "INTERNAL_ERROR",
     "INVALID_PARAMS",
     "INVALID_REQUEST",
+    "MAX_REFLECTED_METHOD_LENGTH",
+    "METHOD_NOT_FOUND",
+    "PARSE_ERROR",
+    "UNKNOWN_CALL_SHAPE",
+    "CallableShape",
     "JSONRPCError",
     "JSONRPCException",
     "JSONRPCRequest",
     "JSONRPCResponse",
     "JSONRPCRouter",
-    "MAX_REFLECTED_METHOD_LENGTH",
-    "METHOD_NOT_FOUND",
-    "PARSE_ERROR",
-    "UNKNOWN_CALL_SHAPE",
     "callable_shape",
     "parse_request",
     "truncate_method_name",
@@ -254,9 +254,6 @@ class JSONRPCRouter:
 
         try:
             result = await self._invoke_handler(entry[0], entry[1], request.params, context)
-            if request.is_notification:
-                return None
-            return {"jsonrpc": "2.0", "id": request.id, "result": result}
         except JSONRPCException as exc:
             if request.is_notification:
                 return None
@@ -278,6 +275,10 @@ class JSONRPCRouter:
                     "data": {"error": type(exc).__name__},
                 },
             }
+        else:
+            if request.is_notification:
+                return None
+            return {"jsonrpc": "2.0", "id": request.id, "result": result}
 
     async def dispatch_payload(
         self,
@@ -295,7 +296,7 @@ class JSONRPCRouter:
 
         try:
             parsed = decode_json(raw_bytes)
-        except Exception:
+        except msgspec.DecodeError:
             error_resp = {
                 "jsonrpc": "2.0",
                 "id": None,

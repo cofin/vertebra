@@ -145,8 +145,8 @@ class ExceptionDispatchContext(msgspec.Struct, frozen=True, gc=False):
             if route_ctx.exception_handlers
             else self.exception_handlers
         )
-        merged_after = route_ctx.after_exception if route_ctx.after_exception else self.after_exception
-        merged_before = route_ctx.before_send if route_ctx.before_send else self.before_send
+        merged_after = route_ctx.after_exception or self.after_exception
+        merged_before = route_ctx.before_send or self.before_send
         merged_encoders: Mapping[Any, Callable[[Any], Any]] | None
         if route_ctx.type_encoders:
             merged_encoders = (
@@ -283,7 +283,15 @@ def handle_exception_sync(
             if raw_response is not None:
                 effective_matched = prepared.selected_handler
         except Exception as secondary_exc:
-            _log_secondary_handler_failure(secondary_exc, request, logger=logger)
+            method, path, request_id, trace_suffix = _extract_request_context(request)
+            logger.error(
+                "Exception handler failed in %s %s -> 500 [request_id=%s%s]",
+                method,
+                path,
+                request_id,
+                trace_suffix,
+                exc_info=(type(secondary_exc), secondary_exc, secondary_exc.__traceback__),
+            )
             raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug)
             already_logged = True
 
@@ -342,7 +350,15 @@ async def handle_exception_async(
             if raw_response is not None:
                 effective_matched = prepared.selected_handler
         except Exception as secondary_exc:
-            _log_secondary_handler_failure(secondary_exc, request, logger=logger)
+            method, path, request_id, trace_suffix = _extract_request_context(request)
+            logger.error(
+                "Exception handler failed in %s %s -> 500 [request_id=%s%s]",
+                method,
+                path,
+                request_id,
+                trace_suffix,
+                exc_info=(type(secondary_exc), secondary_exc, secondary_exc.__traceback__),
+            )
             raw_response = _build_fallback_500(request, secondary_exc, debug=resolved_ctx.debug)
             already_logged = True
 
@@ -572,24 +588,6 @@ def _build_fallback_500(
         body=body,
         headers=[("content-type", "application/json")],
         request_id=req_id,
-    )
-
-
-def _log_secondary_handler_failure(
-    secondary_exc: Exception,
-    request: Request | _AsyncErrorStub,
-    *,
-    logger: logging.Logger,
-) -> None:
-    """Log a secondary exception raised while executing an exception handler."""
-    method, path, request_id, trace_suffix = _extract_request_context(request)
-    logger.error(
-        "Exception handler failed in %s %s -> 500 [request_id=%s%s]",
-        method,
-        path,
-        request_id,
-        trace_suffix,
-        exc_info=(type(secondary_exc), secondary_exc, secondary_exc.__traceback__),
     )
 
 

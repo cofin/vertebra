@@ -40,16 +40,19 @@ class LayerParameters:
 
     def __init__(self, parameters: Sequence[ParameterKwarg] = ()) -> None:
         """Validate sequence-only parameter items, require explicit names, and reject duplicates."""
-        if isinstance(parameters, (Mapping, str, bytes, bytearray)):
+        raw_parameters: Any = parameters
+        if isinstance(raw_parameters, (Mapping, str, bytes, bytearray)):
             msg = "Layer parameters must be provided as a sequence of ParameterKwarg instances, not a mapping or string"
             raise TypeError(msg)
-        if not isinstance(parameters, Sequence):
-            msg = f"Layer parameters must be a sequence of ParameterKwarg instances, got {type(parameters).__name__}"
+        if not isinstance(raw_parameters, Sequence):
+            msg = (
+                f"Layer parameters must be a sequence of ParameterKwarg instances, got {type(raw_parameters).__name__}"
+            )
             raise TypeError(msg)
 
         by_key: dict[ParamKey, ParameterKwarg] = {}
         items: list[ParameterKwarg] = []
-        for item in parameters:
+        for item in raw_parameters:
             if not isinstance(item, ParameterKwarg):
                 msg = f"Layer parameter entries must be ParameterKwarg instances, got {item!r}"
                 raise TypeError(msg)
@@ -150,7 +153,12 @@ def coerce_layer_parameters(
         return _EMPTY_LAYER_PARAMETERS
     if isinstance(parameters, LayerParameters):
         return parameters
-    if not parameters and isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes, bytearray)):
+    raw_parameters: Any = parameters
+    if (
+        not raw_parameters
+        and isinstance(raw_parameters, Sequence)
+        and not isinstance(raw_parameters, (str, bytes, bytearray))
+    ):
         return _EMPTY_LAYER_PARAMETERS
     return LayerParameters(parameters)
 
@@ -164,7 +172,7 @@ def merge_parameter_kwargs(base: ParameterKwarg, override: ParameterKwarg) -> Pa
     resolved_default = override.default if override.default is not Empty else base.default
     resolved_required = override.required if override.required is not None else base.required
     resolved_include = override.include_in_schema if override.include_in_schema is False else base.include_in_schema
-    resolved_doc_only = override.documentation_only if override.documentation_only else base.documentation_only
+    resolved_doc_only = override.documentation_only or base.documentation_only
 
     kwargs: dict[str, Any] = {
         "name": resolved_name,

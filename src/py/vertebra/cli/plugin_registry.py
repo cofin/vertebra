@@ -21,7 +21,7 @@ from vertebra.framework._app import Vertebra
 from vertebra.framework._plugins import CLIPlugin, CLIPluginProtocol
 from vertebra.server._fastpath_core import _is_loaded_instance
 from vertebra.server._realtime import collect_realtime_mounts, ingress_eligible_mounts
-from vertebra.utils.module_loader import resolve_app
+from vertebra.utils.module_loader import import_optional, resolve_app
 from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.type_guards import is_coroutine_callable
 
@@ -281,6 +281,7 @@ def discover_entry_point_commands(
     try:
         eps = importlib.metadata.entry_points(group=group)
     except Exception:
+        logger.debug("Failed to query entry points for group %r", group, exc_info=True)
         return registered
 
     for ep in eps:
@@ -468,7 +469,7 @@ def _inject_cli_args(
     except (TypeError, ValueError):
         return func
 
-    click_param_names = {p.name for p in (command_params or ()) if p.name is not None}
+    click_param_names = {p.name for p in (command_params or ())}
     needs_app = "app" in sig.parameters and "app" not in click_param_names
     needs_env = "env" in sig.parameters and "env" not in click_param_names
     needs_ctx = "ctx" in sig.parameters and "ctx" not in click_param_names
@@ -564,43 +565,52 @@ def _collect_app_plugins(app: Any) -> list[Any]:
 
 
 def _ensure_litestar_integration(app: Any, *, native: bool) -> None:
-    from vertebra.extensions.litestar.plugin import VertebraPlugin
+    plugin_mod = import_optional("vertebra.extensions.litestar.plugin")
+    if plugin_mod is None:
+        return
+    plugin_cls = plugin_mod.VertebraPlugin
 
     state = getattr(app, "state", None)
     plugin = _get_state_attr(state, "vertebra_plugin")
-    if not isinstance(plugin, VertebraPlugin):
+    if not isinstance(plugin, plugin_cls):
         for candidate in _collect_app_plugins(app):
-            if isinstance(candidate, VertebraPlugin):
+            if isinstance(candidate, plugin_cls):
                 plugin = candidate
                 break
-    if not isinstance(plugin, VertebraPlugin) and native:
-        plugin = VertebraPlugin()
+    if not isinstance(plugin, plugin_cls) and native:
+        plugin = plugin_cls()
         if state is not None:
             _set_state_attr(state, "vertebra_config", plugin.config)
             _set_state_attr(state, "vertebra_plugin", plugin)
-    if isinstance(plugin, VertebraPlugin) and native:
+    if isinstance(plugin, plugin_cls) and native:
         plugin.ensure_finalized(app)
 
 
 def _ensure_fastapi_integration(app: Any, *, native: bool) -> None:
-    from vertebra.extensions.fastapi.plugin import VertebraPlugin
+    plugin_mod = import_optional("vertebra.extensions.fastapi.plugin")
+    if plugin_mod is None:
+        return
+    plugin_cls = plugin_mod.VertebraPlugin
 
     state = getattr(app, "state", None)
     plugin = _get_state_attr(state, "vertebra_plugin")
-    if not isinstance(plugin, VertebraPlugin) and native:
-        plugin = VertebraPlugin(app)
-    elif isinstance(plugin, VertebraPlugin) and native:
+    if not isinstance(plugin, plugin_cls) and native:
+        plugin = plugin_cls(app)
+    elif isinstance(plugin, plugin_cls) and native:
         plugin.ensure_finalized(app)
 
 
 def _ensure_starlette_integration(app: Any, *, native: bool) -> None:
-    from vertebra.extensions.starlette.plugin import VertebraPlugin
+    plugin_mod = import_optional("vertebra.extensions.starlette.plugin")
+    if plugin_mod is None:
+        return
+    plugin_cls = plugin_mod.VertebraPlugin
 
     state = getattr(app, "state", None)
     plugin = _get_state_attr(state, "vertebra_plugin")
-    if not isinstance(plugin, VertebraPlugin) and native:
-        plugin = VertebraPlugin(app)
-    elif isinstance(plugin, VertebraPlugin) and native:
+    if not isinstance(plugin, plugin_cls) and native:
+        plugin = plugin_cls(app)
+    elif isinstance(plugin, plugin_cls) and native:
         plugin.ensure_finalized(app)
 
 
@@ -632,54 +642,62 @@ def _is_django_app(app: Any, cls_name: str, mod_name: str) -> bool:
 
 def _ensure_django_integration(app: Any, *, native: bool) -> None:
     """Attach or reuse a Django ``VertebraPlugin`` so middleware offloads export for ``vtb run``."""
-    from vertebra.extensions.django.config import VertebraConfig
-    from vertebra.extensions.django.plugin import VertebraPlugin
+    config_mod = import_optional("vertebra.extensions.django.config")
+    plugin_mod = import_optional("vertebra.extensions.django.plugin")
+    if config_mod is None or plugin_mod is None:
+        return
+    config_cls = config_mod.VertebraConfig
+    plugin_cls = plugin_mod.VertebraPlugin
 
     plugin = getattr(app, "__vertebra_django_plugin__", None)
-    if not isinstance(plugin, VertebraPlugin):
+    if not isinstance(plugin, plugin_cls):
         django_apps_mod = sys.modules.get("django.apps")
         apps_registry = getattr(django_apps_mod, "apps", None) if django_apps_mod is not None else None
         if apps_registry is not None and getattr(apps_registry, "ready", False):
             with contextlib.suppress(LookupError, Exception):
                 app_cfg = apps_registry.get_app_config("vertebra_django")
                 candidate = getattr(app_cfg, "plugin", None)
-                if isinstance(candidate, VertebraPlugin):
+                if isinstance(candidate, plugin_cls):
                     plugin = candidate
 
     django_conf_mod = sys.modules.get("django.conf")
     django_settings = getattr(django_conf_mod, "settings", None) if django_conf_mod is not None else None
     settings_configured = django_settings is not None and bool(getattr(django_settings, "configured", False))
 
-    if not isinstance(plugin, VertebraPlugin) and settings_configured:
+    if not isinstance(plugin, plugin_cls) and settings_configured:
         candidate = getattr(django_settings, "_vertebra_plugin", None)
-        if isinstance(candidate, VertebraPlugin):
+        if isinstance(candidate, plugin_cls):
             plugin = candidate
 
-    if not isinstance(plugin, VertebraPlugin) and native and settings_configured:
+    if not isinstance(plugin, plugin_cls) and native and settings_configured:
         raw_cfg = getattr(django_settings, "VERTEBRA", None)
-        if isinstance(raw_cfg, VertebraConfig):
+        cfg: Any
+        if raw_cfg is not None and isinstance(raw_cfg, config_cls):
             cfg = raw_cfg
         elif raw_cfg is not None:
-            cfg = VertebraConfig(**dict(raw_cfg))
+            cfg = config_cls(**dict(raw_cfg))
         else:
-            cfg = VertebraConfig()
+            cfg = config_cls()
         root_urlconf = getattr(django_settings, "ROOT_URLCONF", None)
         if cfg.root_urlconf is None and isinstance(root_urlconf, str) and root_urlconf:
             cfg = msgspec.structs.replace(cfg, root_urlconf=root_urlconf)
-        plugin = VertebraPlugin(settings=django_settings, config=cfg)
+        plugin = plugin_cls(settings=django_settings, config=cfg)
 
-    if isinstance(plugin, VertebraPlugin):
+    if isinstance(plugin, plugin_cls):
         with contextlib.suppress(AttributeError, TypeError):
             app.__vertebra_django_plugin__ = plugin
 
 
 def _ensure_flask_integration(app: Any, *, native: bool) -> None:
-    from vertebra.extensions.flask.plugin import VertebraPlugin
+    plugin_mod = import_optional("vertebra.extensions.flask.plugin")
+    if plugin_mod is None:
+        return
+    plugin_cls = plugin_mod.VertebraPlugin
 
     extensions = getattr(app, "extensions", None)
     plugin = extensions.get("vertebra") if isinstance(extensions, dict) else getattr(app, "vertebra", None)
-    if not isinstance(plugin, VertebraPlugin) and native:
-        VertebraPlugin(app)
+    if not isinstance(plugin, plugin_cls) and native:
+        plugin_cls(app)
 
 
 def _enter_framework_lifespans(
@@ -699,19 +717,19 @@ def _enter_framework_lifespans(
     cls_name = type(app).__name__
     mod_name = getattr(type(app), "__module__", "") or ""
     if cls_name == "Litestar" or mod_name.startswith("litestar"):
-        from vertebra.extensions.litestar.plugin import enter_litestar_server_lifespan
-
-        stack.enter_context(enter_litestar_server_lifespan(app, app_path=app_path))
+        plugin_mod = import_optional("vertebra.extensions.litestar.plugin")
+        if plugin_mod is not None:
+            stack.enter_context(plugin_mod.enter_litestar_server_lifespan(app, app_path=app_path))
         return
     if cls_name == "FastAPI" or mod_name.startswith("fastapi"):
-        from vertebra.extensions.fastapi.plugin import enter_fastapi_server_lifespan
-
-        stack.enter_context(enter_fastapi_server_lifespan(app))
+        plugin_mod = import_optional("vertebra.extensions.fastapi.plugin")
+        if plugin_mod is not None:
+            stack.enter_context(plugin_mod.enter_fastapi_server_lifespan(app))
         return
     if cls_name == "Starlette" or mod_name.startswith("starlette"):
-        from vertebra.extensions.starlette.plugin import enter_starlette_server_lifespan
-
-        stack.enter_context(enter_starlette_server_lifespan(app))
+        plugin_mod = import_optional("vertebra.extensions.starlette.plugin")
+        if plugin_mod is not None:
+            stack.enter_context(plugin_mod.enter_starlette_server_lifespan(app))
         return
 
     lifespan_fn = getattr(app, "lifespan", None)

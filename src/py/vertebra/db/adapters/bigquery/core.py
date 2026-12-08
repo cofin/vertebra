@@ -111,7 +111,7 @@ class BigQueryCore:
                 return None
             encoded = [cls._encode_param_descriptor(val, name=str(key)) for key, val in parameters.items()]
             return encode_json(encoded)
-        if isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes, bytearray)):
+        if not isinstance(parameters, (str, bytes, bytearray)):
             if not parameters:
                 return None
             encoded_seq = [cls._encode_param_descriptor(item) for item in parameters]

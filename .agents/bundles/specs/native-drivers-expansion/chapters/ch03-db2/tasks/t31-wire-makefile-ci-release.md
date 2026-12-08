@@ -46,10 +46,10 @@ sources:
     resource: .github/workflows/release.yaml
     title: "Per-package PyPI OIDC trusted publisher matrix"
   - id: cleanup-makefile
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t16-makefile-compose-lint-and-build.md
+    resource: Makefile
     title: "Variable-driven Makefile EXTENSIONS, STUBTEST_MODULES, and WHEEL_PACKAGES composition"
   - id: cleanup-ci
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t18-ci-call-makefile-targets.md
+    resource: .github/workflows/ci.yml
     title: "Post-cleanup CI delegation to Makefile targets"
 tags:
   - db2
@@ -109,5 +109,5 @@ uv run --no-sync pytest src/py/tests/unit/tools/test_bench_infrastructure.py -k 
 
 [^makefile]: `Makefile` — Build, stubtest, engine-test, and wheel-check recipes.
 [^release-workflow]: `.github/workflows/release.yaml` — Per-package PyPI OIDC trusted publisher matrix.
-[^cleanup-makefile]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t16-makefile-compose-lint-and-build.md` — Variable-driven Makefile `EXTENSIONS`, `STUBTEST_MODULES`, and `WHEEL_PACKAGES` composition.
-[^cleanup-ci]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch12-tooling-enforcement/tasks/t18-ci-call-makefile-targets.md` — Post-cleanup CI delegation to Makefile targets.
+[^cleanup-makefile]: `Makefile` — Variable-driven Makefile `EXTENSIONS`, `STUBTEST_MODULES`, and `WHEEL_PACKAGES` composition.
+[^cleanup-ci]: `.github/workflows/ci.yml` — Post-cleanup CI delegation to Makefile targets.

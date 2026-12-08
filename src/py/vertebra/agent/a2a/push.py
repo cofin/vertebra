@@ -144,9 +144,7 @@ class PushNotificationDispatcher:
             msg = f"Webhook URL targets cloud metadata: {hostname}"
             raise ValueError(msg)
 
-        if not effective_allow_insecure and (
-            hostname == "localhost" or hostname.endswith(".local") or hostname.endswith(".internal")
-        ):
+        if not effective_allow_insecure and (hostname == "localhost" or hostname.endswith((".local", ".internal"))):
             msg = f"Webhook URL targets internal hostname: {hostname}"
             raise ValueError(msg)
 
@@ -173,8 +171,6 @@ class PushNotificationDispatcher:
         validated_ips: list[str] = []
         for info in addr_infos:
             sockaddr = info[4]
-            if not sockaddr:
-                continue
             raw_ip = str(sockaddr[0]).split("%", 1)[0]
             try:
                 ip = ipaddress.ip_address(raw_ip)

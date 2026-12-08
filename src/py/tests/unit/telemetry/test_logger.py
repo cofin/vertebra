@@ -60,10 +60,13 @@ def test_log_handler_emits_exception_traceback_and_stack_info(
     logger.setLevel(logging.INFO)
     logger.propagate = False
     logger.addHandler(handler)
+
+    def _raise_boom() -> None:
+        raise ValueError("boom")
+
     try:
         try:
-            msg = "boom"
-            raise ValueError(msg)
+            _raise_boom()
         except ValueError:
             logger.exception("request failed", stack_info=True)
         logger.info("request completed")

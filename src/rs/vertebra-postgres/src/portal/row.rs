@@ -61,7 +61,6 @@ impl std::fmt::Debug for Portal {
 }
 
 impl Portal {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         session: Arc<SessionHandle>,
         portal_name: String,
@@ -659,7 +658,6 @@ impl Drop for Portal {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_portal_batch_on_conn(
     conn: &mut PostgresConnection,
     portal_name: &str,

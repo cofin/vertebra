@@ -105,16 +105,17 @@ def to_value_type[T](value: Any, value_type: type[T]) -> T:
     """Coerce a raw scalar or mapping value into ``value_type``."""
     if value is None:
         return cast("T", value)
-    if value_type is Any or value_type is object:
+    runtime_type: Any = value_type
+    if runtime_type is Any or runtime_type is object:
         return cast("T", value)
 
     if is_typed_dict(value_type):
         return cast("T", dict(value) if isinstance(value, Mapping) else value)
 
-    if isinstance(value_type, type) and not is_typed_dict(value_type):
+    if isinstance(runtime_type, type):
         try:
-            if isinstance(value, value_type):
-                return value
+            if isinstance(value, runtime_type):
+                return cast("T", value)
         except TypeError:
             pass
 

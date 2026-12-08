@@ -9,7 +9,14 @@ if TYPE_CHECKING:
 
     from vertebra._vertebra import Request
 
-__all__ = ("MCPSurfaceMiddleware",)
+__all__ = (
+    "MCPSurfaceMiddleware",
+    "_decode_request_raw_path",
+    "_find_cookie",
+    "_forwarded_hop",
+    "_matches_excluded_path",
+    "_normalize_exclude_patterns",
+)
 
 
 class MCPSurfaceMiddleware:
@@ -138,7 +145,7 @@ def _normalize_request_path(path: str) -> str:
     """Collapse redundant slashes and resolve ``.`` and ``..`` segments, preserving a trailing slash."""
     if not path:
         return "/"
-    trailing_slash = path.endswith("/") or path.endswith("/.") or path.endswith("/..") or path in {".", ".."}
+    trailing_slash = path.endswith(("/", "/.", "/..")) or path in {".", ".."}
     parts: list[str] = []
     for segment in path.split("/"):
         if not segment or segment == ".":

@@ -56,17 +56,22 @@ async def test_sync_and_async_pipeline_delayed_commit_on_clean_exit() -> None:
         assert isinstance(driver, SyncPipelineCapable)
         with driver.pipeline() as pipe:
             assert isinstance(pipe, SyncOraclePipeline)
-            assert driver.in_transaction is True
+            in_tx = driver.in_transaction
+            assert in_tx is True
             with pytest.raises(InterfaceError, match="already active"):
                 driver.pipeline()
             pipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (1, "a"))
             pipe.select("SELECT id, label FROM items WHERE id = :1", (1,))
             res = pipe.results()
             assert res == [1, [{"id": 1, "label": "a"}]]
-            assert driver.in_transaction is True
-            assert driver.transaction_events == ("BEGIN",)
-        assert driver.in_transaction is False
-        assert driver.transaction_events == ("BEGIN", "COMMIT")
+            in_tx = driver.in_transaction
+            assert in_tx is True
+            events = driver.transaction_events
+            assert events == ("BEGIN",)
+        in_tx = driver.in_transaction
+        assert in_tx is False
+        events = driver.transaction_events
+        assert events == ("BEGIN", "COMMIT")
 
     async_stub = _StubAsyncOracleClient()
     async_stub.queued_pipeline.append(outcomes)
@@ -74,17 +79,22 @@ async def test_sync_and_async_pipeline_delayed_commit_on_clean_exit() -> None:
         assert isinstance(async_driver, AsyncPipelineCapable)
         async with async_driver.pipeline() as apipe:
             assert isinstance(apipe, AsyncOraclePipeline)
-            assert async_driver.in_transaction is True
+            async_in_tx = async_driver.in_transaction
+            assert async_in_tx is True
             with pytest.raises(InterfaceError, match="already active"):
                 async_driver.pipeline()
             apipe.execute("INSERT INTO items (id, label) VALUES (:1, :2)", (1, "a"))
             apipe.select("SELECT id, label FROM items WHERE id = :1", (1,))
             ares = await apipe.results()
             assert ares == [1, [{"id": 1, "label": "a"}]]
-            assert async_driver.in_transaction is True
-            assert async_driver.transaction_events == ("BEGIN",)
-        assert async_driver.in_transaction is False
-        assert async_driver.transaction_events == ("BEGIN", "COMMIT")
+            async_in_tx = async_driver.in_transaction
+            assert async_in_tx is True
+            async_events = async_driver.transaction_events
+            assert async_events == ("BEGIN",)
+        async_in_tx = async_driver.in_transaction
+        assert async_in_tx is False
+        async_events = async_driver.transaction_events
+        assert async_events == ("BEGIN", "COMMIT")
 
 
 @pytest.mark.anyio
@@ -140,21 +150,24 @@ async def test_pipeline_nested_inside_transaction_uses_oracle_savepoint_without_
             with driver.pipeline() as pipe1:
                 pipe1.execute("INSERT INTO items (id, label) VALUES (2, 'inner_ok')")
                 assert pipe1.results() == [1]
-            assert driver.in_transaction is True
+            in_tx = driver.in_transaction
+            assert in_tx is True
             assert list(driver.transaction_events) == ["BEGIN", "SAVEPOINT _vtb_pipe_1"]
 
             with pytest.raises(RuntimeError, match="inner abort"), driver.pipeline() as pipe2:
                 pipe2.execute("INSERT INTO items (id, label) VALUES (3, 'inner_bad')")
                 assert pipe2.results() == [1]
                 raise RuntimeError("inner abort")
-            assert driver.in_transaction is True
+            in_tx = driver.in_transaction
+            assert in_tx is True
             assert list(driver.transaction_events) == [
                 "BEGIN",
                 "SAVEPOINT _vtb_pipe_1",
                 "SAVEPOINT _vtb_pipe_2",
                 "ROLLBACK TO SAVEPOINT _vtb_pipe_2",
             ]
-        assert driver.in_transaction is False
+        in_tx = driver.in_transaction
+        assert in_tx is False
         assert list(driver.transaction_events) == [
             "BEGIN",
             "SAVEPOINT _vtb_pipe_1",

@@ -317,7 +317,6 @@ pub struct WebTransportSession {
 }
 
 impl WebTransportSession {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         session_id: u64,
         path: String,

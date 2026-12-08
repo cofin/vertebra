@@ -49,7 +49,6 @@ if TYPE_CHECKING:
     from vertebra.db.arrow import ArrowCursor
 
 __all__ = (
-    "OracleEmbeddingPushdown",
     "ORACLE_DIALECT_TAG",
     "ORACLE_VECTOR_FMT_BINARY",
     "ORACLE_VECTOR_FMT_F32",
@@ -68,6 +67,7 @@ __all__ = (
     "OracleConnectDescriptor",
     "OracleCore",
     "OracleDriverFeatures",
+    "OracleEmbeddingPushdown",
     "OracleEmbeddingPushdown",
     "OracleNotifyConfig",
     "OracleSessionAttrs",

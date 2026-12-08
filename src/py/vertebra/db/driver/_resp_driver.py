@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import logging
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
 from urllib.parse import urlparse
 
@@ -20,7 +21,13 @@ __all__ = (
     "_AsyncRESPDriverBase",
     "_RESPDriverBase",
     "_SyncRESPDriverBase",
+    "_build_valkey_client_config",
+    "_decode_pubsub_item",
+    "_reject_memory_url",
+    "_reject_valkey_url",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class _RESPClientShape(Protocol):
@@ -342,6 +349,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
                     resolved_master = parsed_master
                     break
             except Exception as exc:
+                _logger.debug("Sync Sentinel seed node query failed", exc_info=True)
                 last_exc = exc
             finally:
                 if sentinel_client is not None:
@@ -543,6 +551,7 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
                     resolved_master = parsed_master
                     break
             except Exception as exc:
+                _logger.debug("Async Sentinel seed node query failed", exc_info=True)
                 last_exc = exc
             finally:
                 if sentinel_client is not None:
@@ -659,3 +668,73 @@ class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientSha
         """Close an asynchronous native client handle."""
         msg = f"{cls.__name__} must implement _close_client()"
         raise NotImplementedError(msg)
+
+
+def _reject_memory_url(url: str) -> None:
+    """Validate that the given URL is a supported Redis scheme."""
+    if url.startswith("memory://"):
+        msg = "Redis driver does not support memory:// URLs"
+        raise ImproperConfigurationError(msg)
+    if url.startswith(("valkey://", "valkeys://")):
+        msg = "valkey:// URLs are not supported by the Redis driver; use vertebra.db.adapters.valkey instead."
+        raise ImproperConfigurationError(msg)
+
+
+def _reject_valkey_url(url: str) -> None:
+    """Validate that the given URL is a supported Valkey scheme.
+
+    Args:
+        url: URL string to inspect.
+
+    Raises:
+        ImproperConfigurationError: When the URL begins with an unsupported scheme.
+    """
+    lower = url.lower()
+    if lower.startswith("memory://"):
+        msg = "Valkey driver does not support memory:// URLs"
+        raise ImproperConfigurationError(msg)
+    if lower.startswith(("redis://", "rediss://")):
+        msg = "redis:// URLs are not supported by the Valkey driver; use vertebra.db.adapters.redis instead."
+        raise ImproperConfigurationError(msg)
+
+
+def _build_valkey_client_config(mod: Any, config: Any) -> Any:
+    """Construct a native ValkeyClientConfig from a ValkeyConfig instance."""
+    sentinel_nodes_list = [
+        f"{node[0]}:{node[1]}" if isinstance(node, (tuple, list)) else str(node) for node in config.sentinel_nodes
+    ]
+    cluster_nodes_list = [
+        f"{node[0]}:{node[1]}" if isinstance(node, (tuple, list)) else str(node) for node in config.cluster_nodes
+    ]
+    return mod.ValkeyClientConfig(
+        url=config.url,
+        username=config.username,
+        password=config.password,
+        client_name=config.client_name,
+        max_redirections=config.max_redirections,
+        client_tracking_enabled=(config.enable_client_side_caching or config.enable_client_tracking),
+        client_tracking_prefixes=list(config.client_tracking_prefixes),
+        client_tracking_capacity=config.effective_cache_capacity,
+        client_tracking_ttl_ms=int(config.client_cache_ttl_seconds * 1000) if config.client_cache_ttl_seconds else None,
+        enable_gcp_memorystore_iam=config.effective_iam_enabled,
+        token_provider=config.token_provider or config.iam_token_provider,
+        cluster_enabled=(config.topology == "cluster" or config.cluster_enabled),
+        cluster_nodes=cluster_nodes_list or None,
+        sentinel_service_name=config.effective_sentinel_master_name,
+        sentinel_nodes=sentinel_nodes_list or None,
+        pool_max_size=config.max_connections,
+        tls_profile=config.tls_profile,
+        protocol_resp3=(config.protocol == 3),
+        enable_capa_redirect=(config.topology == "cluster" or config.cluster_enabled),
+    )
+
+
+def _decode_pubsub_item(item: dict[str, Any]) -> PubSubMessage:
+    """Convert a native listener message dictionary into a PubSubMessage struct."""
+    kind = str(item.get("type", "message"))
+    ch = str(item.get("channel", ""))
+    raw_payload = item.get("data", b"")
+    payload = raw_payload if isinstance(raw_payload, bytes) else str(raw_payload).encode("utf-8")
+    pat = item.get("pattern")
+    pat_str = str(pat) if pat is not None else None
+    return PubSubMessage(kind=kind, channel=ch, payload=payload, pattern=pat_str)

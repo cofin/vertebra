@@ -430,17 +430,19 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
         assert cfg.driver_config.pool_max_size == 5
 
         stream = TrackingStream()
-        try:
-            with cfg.provide_session() as d1, cfg.provide_session() as d2:
-                assert d1 is not d2
-                assert isinstance(d1, SQLSpecOracleSyncDriver)
-                d1._open_streams.append(stream)
-                d1.begin()
-                assert conn.in_transaction is True
-                if raise_on_exit:
-                    raise RuntimeError("oracle session error")
-        except RuntimeError:
-            assert raise_on_exit is True
+        with (
+            pytest.raises(RuntimeError, match="oracle session error") if raise_on_exit else contextlib.nullcontext(),
+            cfg.provide_session() as d1,
+            cfg.provide_session() as d2,
+        ):
+            assert d1 is not d2
+            assert isinstance(d1, SQLSpecOracleSyncDriver)
+            d1._open_streams.append(stream)
+            d1.begin()
+            in_tx_before = conn.in_transaction
+            assert in_tx_before is True
+            if raise_on_exit:
+                raise RuntimeError("oracle session error")
 
         assert stream.closed_errors == [raise_on_exit]
         assert d1.connection is not conn
@@ -474,17 +476,16 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
     assert async_cfg.driver_config.pool_max_size == 5
 
     async_stream = TrackingStream()
-    try:
+    with pytest.raises(RuntimeError, match="async oracle session error") if raise_on_exit else contextlib.nullcontext():
         async with async_cfg.provide_session() as a1, async_cfg.provide_session() as a2:
             assert a1 is not a2
             assert isinstance(a1, SQLSpecOracleAsyncDriver)
             a1._open_streams.append(async_stream)
             await a1.begin()
-            assert async_conn.in_transaction is True
+            async_in_tx_before = async_conn.in_transaction
+            assert async_in_tx_before is True
             if raise_on_exit:
                 raise RuntimeError("async oracle session error")
-    except RuntimeError:
-        assert raise_on_exit is True
 
     assert async_stream.closed_errors == [raise_on_exit]
     assert a1.connection is not async_conn
@@ -611,7 +612,8 @@ async def test_oracle_26ai_sessionless_transaction_priority_and_unsupported_erro
 
         with driver.sessionless_transaction("tx-order-1", timeout=30) as txid:
             assert txid == b"tx-order-1"
-            assert driver.sessionless_transaction_id == b"tx-order-1"
+            active_txid = driver.sessionless_transaction_id
+            assert active_txid == b"tx-order-1"
             driver.execute("INSERT INTO orders VALUES (:id)", id=1)
         assert driver.sessionless_transaction_id is None
         assert [op for op, _ in conn.sessionless_calls] == ["begin", "suspend"]
@@ -652,7 +654,8 @@ async def test_oracle_26ai_sessionless_transaction_priority_and_unsupported_erro
 
     async with async_driver.sessionless_transaction("async-tx-1", timeout=30) as txid:
         assert txid == b"async-tx-1"
-        assert async_driver.sessionless_transaction_id == b"async-tx-1"
+        active_async_txid = async_driver.sessionless_transaction_id
+        assert active_async_txid == b"async-tx-1"
         await async_driver.execute("INSERT INTO orders VALUES (:id)", id=2)
     assert async_driver.sessionless_transaction_id is None
     assert [op for op, _ in async_conn.sessionless_calls] == ["begin", "suspend"]
@@ -1437,10 +1440,10 @@ class _InMemoryOracleADKState:
             existing["state"] = bound["state"]
             existing["update_time"] = now
             return ADKExecResult(1)
-        if query.startswith("INSERT INTO adk_app_state") or query.startswith("UPDATE adk_app_state"):
+        if query.startswith(("INSERT INTO adk_app_state", "UPDATE adk_app_state")):
             self.app_states[str(bound["app_name"])] = {"state": bound["state"]}
             return ADKExecResult(1)
-        if query.startswith("INSERT INTO adk_user_state") or query.startswith("UPDATE adk_user_state"):
+        if query.startswith(("INSERT INTO adk_user_state", "UPDATE adk_user_state")):
             self.user_states[(str(bound["app_name"]), str(bound["user_id"]))] = {"state": bound["state"]}
             return ADKExecResult(1)
         if query.startswith("INSERT INTO adk_event"):
@@ -1618,7 +1621,7 @@ async def test_oracle_adk_session_deltas_merged_state_and_missing_tables(is_asyn
     }
 
     if not is_async_mode:
-        sync_store = OracleSyncADKStore(cast(OracleSyncConfig, _InMemoryOracleADKSyncConfig(state, adk_cfg)))
+        sync_store = OracleSyncADKStore(cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(state, adk_cfg)))
         sync_store.create_tables()
         assert any("INMEMORY" in script for script in state.scripts)
         assert any("ROW STORE COMPRESS ADVANCED" in script for script in state.scripts)
@@ -1663,7 +1666,7 @@ async def test_oracle_adk_session_deltas_merged_state_and_missing_tables(is_asyn
         assert str(missing_exc.value) == "Session 'missing-sess' not found during append_event_and_update_state."
 
         missing_store = OracleSyncADKStore(
-            cast(OracleSyncConfig, _InMemoryOracleADKSyncConfig(_InMemoryOracleADKState(missing_table=True)))
+            cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(_InMemoryOracleADKState(missing_table=True)))
         )
         assert missing_store.get_session("app-1", "user-1", "sess-1") is None
         assert missing_store.list_sessions("app-1", "user-1") == []
@@ -1673,7 +1676,7 @@ async def test_oracle_adk_session_deltas_merged_state_and_missing_tables(is_asyn
         assert missing_store.get_metadata("k") is None
         return
 
-    async_store = OracleAsyncADKStore(cast(OracleAsyncConfig, _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
+    async_store = OracleAsyncADKStore(cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
     await async_store.create_tables()
     assert any("INMEMORY" in script for script in state.scripts)
     assert any("ROW STORE COMPRESS ADVANCED" in script for script in state.scripts)
@@ -1718,7 +1721,7 @@ async def test_oracle_adk_session_deltas_merged_state_and_missing_tables(is_asyn
     assert str(missing_async_exc.value) == "Session 'missing-sess' not found during append_event_and_update_state."
 
     missing_async = OracleAsyncADKStore(
-        cast(OracleAsyncConfig, _InMemoryOracleADKAsyncConfig(_InMemoryOracleADKState(missing_table=True)))
+        cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(_InMemoryOracleADKState(missing_table=True)))
     )
     assert await missing_async.get_session("app-1", "user-1", "sess-1") is None
     assert await missing_async.list_sessions("app-1", "user-1") == []
@@ -1769,7 +1772,7 @@ async def test_oracle_adk_memory_delete_by_session_owner_scoping_and_artifacts(i
     }
 
     if not is_async_mode:
-        sync_mem = OracleSyncADKMemoryStore(cast(OracleSyncConfig, _InMemoryOracleADKSyncConfig(state, adk_cfg)))
+        sync_mem = OracleSyncADKMemoryStore(cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(state, adk_cfg)))
         sync_mem.create_tables()
         assert "VECTOR(256, FLOAT32)" in state.scripts[-1]
         assert "CTXSYS.CONTEXT" in state.scripts[-1]
@@ -1780,7 +1783,7 @@ async def test_oracle_adk_memory_delete_by_session_owner_scoping_and_artifacts(i
         assert "WHERE session_id = :session_id AND app_name = :app_name AND user_id = :user_id" in del_query
         assert del_params == {"session_id": "s1", "app_name": "app-a", "user_id": "u1"}
 
-        sync_art = OracleSyncADKArtifactStore(cast(OracleSyncConfig, _InMemoryOracleADKSyncConfig(state, adk_cfg)))
+        sync_art = OracleSyncADKArtifactStore(cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(state, adk_cfg)))
         sync_art.insert_artifact(art_v0)
         sync_art.insert_artifact(art_v1)
         assert sync_art.list_artifact_keys("app-a", "u1", session_id="s1") == ["report.pdf", "user_pref.json"]
@@ -1793,16 +1796,16 @@ async def test_oracle_adk_memory_delete_by_session_owner_scoping_and_artifacts(i
         assert sync_art.list_artifact_keys("app-a", "u1", session_id="s1") == ["user_pref.json"]
 
         missing_state = _InMemoryOracleADKState(missing_table=True)
-        missing_mem = OracleSyncADKMemoryStore(cast(OracleSyncConfig, _InMemoryOracleADKSyncConfig(missing_state)))
+        missing_mem = OracleSyncADKMemoryStore(cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(missing_state)))
         assert missing_mem.search_entries("hello", "app-a", "u1") == []
         assert missing_mem.delete_entries_by_session("s1", "app-a", "u1") == 0
-        missing_art = OracleSyncADKArtifactStore(cast(OracleSyncConfig, _InMemoryOracleADKSyncConfig(missing_state)))
+        missing_art = OracleSyncADKArtifactStore(cast("OracleSyncConfig", _InMemoryOracleADKSyncConfig(missing_state)))
         assert missing_art.get_artifact("app-a", "u1", "f.txt") is None
         assert missing_art.list_artifact_keys("app-a", "u1") == []
         assert missing_art.list_artifact_versions("app-a", "u1", "f.txt") == []
         return
 
-    async_mem = OracleAsyncADKMemoryStore(cast(OracleAsyncConfig, _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
+    async_mem = OracleAsyncADKMemoryStore(cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
     await async_mem.create_tables()
     assert "VECTOR(256, FLOAT32)" in state.scripts[-1]
     assert "CTXSYS.CONTEXT" in state.scripts[-1]
@@ -1813,7 +1816,7 @@ async def test_oracle_adk_memory_delete_by_session_owner_scoping_and_artifacts(i
     assert "WHERE session_id = :session_id AND app_name = :app_name AND user_id = :user_id" in del_query
     assert del_params == {"session_id": "s1", "app_name": "app-a", "user_id": "u1"}
 
-    async_art = OracleAsyncADKArtifactStore(cast(OracleAsyncConfig, _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
+    async_art = OracleAsyncADKArtifactStore(cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(state, adk_cfg)))
     await async_art.insert_artifact(art_v0)
     await async_art.insert_artifact(art_v1)
     assert await async_art.list_artifact_keys("app-a", "u1", session_id="s1") == ["report.pdf", "user_pref.json"]
@@ -1826,11 +1829,13 @@ async def test_oracle_adk_memory_delete_by_session_owner_scoping_and_artifacts(i
     assert await async_art.list_artifact_keys("app-a", "u1", session_id="s1") == ["user_pref.json"]
 
     missing_state = _InMemoryOracleADKState(missing_table=True)
-    missing_async_mem = OracleAsyncADKMemoryStore(cast(OracleAsyncConfig, _InMemoryOracleADKAsyncConfig(missing_state)))
+    missing_async_mem = OracleAsyncADKMemoryStore(
+        cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(missing_state))
+    )
     assert await missing_async_mem.search_entries("hello", "app-a", "u1") == []
     assert await missing_async_mem.delete_entries_by_session("s1", "app-a", "u1") == 0
     missing_async_art = OracleAsyncADKArtifactStore(
-        cast(OracleAsyncConfig, _InMemoryOracleADKAsyncConfig(missing_state))
+        cast("OracleAsyncConfig", _InMemoryOracleADKAsyncConfig(missing_state))
     )
     assert await missing_async_art.get_artifact("app-a", "u1", "f.txt") is None
     assert await missing_async_art.list_artifact_keys("app-a", "u1") == []

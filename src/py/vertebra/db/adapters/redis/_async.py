@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from vertebra.db.adapters.redis.config import RedisConfig
 from vertebra.db.adapters.redis.core import (
-    _reject_memory_url,
     build_redis_client_kwargs,
     hash_slot,
 )
@@ -15,7 +14,7 @@ from vertebra.db.adapters.redis.notify import (
     RedisNotifyConfig,
 )
 from vertebra.db.driver import REDIS_DIALECT_TAG
-from vertebra.db.driver._resp_driver import _AsyncRESPDriverBase
+from vertebra.db.driver._resp_driver import _AsyncRESPDriverBase, _reject_memory_url
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -74,7 +73,7 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
                 listener(invalidations)
         return len(invalidations)
 
-    async def delete(self, key: str) -> bool:
+    async def delete(self, key: str | Sequence[str]) -> bool:
         """Delete key from Redis, returning True if key was removed."""
         keys_arg = [key] if isinstance(key, str) else list(key)
         return bool(await self._run_with_client(lambda client: client.delete(keys_arg)))
@@ -136,11 +135,12 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
             try:
                 await self._client.reconnect(password=token)
                 self._client_token = token
-                return
             except Exception as exc:
                 if attempt == 0 and self._is_auth_rejection(exc):
                     continue
                 raise
+            else:
+                return
 
     def notification_source(
         self,

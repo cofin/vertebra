@@ -41,7 +41,7 @@ sources:
     resource: src/rs/vertebra-mssql/src/arrow_export.rs
     title: "Reference VTBARROW SHM Arrow IPC materializer"
   - id: cleanup-utils
-    resource: .agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t11-db-small-utility-dedupe.md
+    resource: src/rs/vertebra-db/src/lib.rs
     title: "Direct vertebra_db::py_broker::next_shm_name reuse rule"
   - id: adr-004
     resource: .agents/bundles/knowledge/decisions/adr-004-optional-driver-wheels-and-shm-ownership.md
@@ -164,6 +164,6 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-db2 --quiet -- -D war
 - Calling `next_shm_batch` lazily from a bounded producer (`t13`) keeps `/dev/shm` usage proportional to a single chunk rather than the full query result set.
 
 [^mssql-arrow]: `src/rs/vertebra-mssql/src/arrow_export.rs` — Reference VTBARROW SHM Arrow IPC materializer.
-[^cleanup-utils]: `.agents/bundles/specs/release-debt-cleanup/chapters/ch09-rust-drivers/tasks/t11-db-small-utility-dedupe.md` — Direct `vertebra_db::py_broker::next_shm_name` reuse rule.
+[^cleanup-utils]: `src/rs/vertebra-db/src/lib.rs` — Direct `vertebra_db::py_broker::next_shm_name` reuse rule.
 [^adr-004]: `.agents/bundles/knowledge/decisions/adr-004-optional-driver-wheels-and-shm-ownership.md` — Producer-owned ShmCapsule ownership contract.
 [^crate-justybase-db2]: https://crates.io/crates/justybase-db2/0.1.0-alpha.3 — Pure-Rust DRDA client crate for IBM Db2 LUW.

@@ -311,7 +311,7 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         **kwargs: Any,
     ) -> ArrowCursor:
         """Execute a query asynchronously and materialize the result set as a zero-copy `VTBARROW` `ArrowCursor`."""
-        raw_cursor = await self._run_with_client(lambda client: client.select_to_arrow(sql, parameters))
+        raw_cursor: Any = await self._run_with_client(lambda client: client.select_to_arrow(sql, parameters))
         if isinstance(raw_cursor, ArrowCursor):
             return raw_cursor
         return ArrowCursor(raw_cursor)
@@ -326,7 +326,9 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
     ) -> AsyncIterator[ArrowCursor]:
         """Execute a query asynchronously and yield `VTBARROW` `ArrowCursor` chunks."""
         chunk = max(1, int(batch_size))
-        raw_batches = await self._run_with_client(lambda client: client.stream_arrow_batches(sql, parameters, chunk))
+        raw_batches: Any = await self._run_with_client(
+            lambda client: client.stream_arrow_batches(sql, parameters, chunk)
+        )
         for item in raw_batches:
             yield item if isinstance(item, ArrowCursor) else ArrowCursor(item)
 

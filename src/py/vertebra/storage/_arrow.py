@@ -450,7 +450,7 @@ class _StreamFile(io.RawIOBase):
         pieces: list[memoryview] = []
         needed = size
         while needed:
-            active = self._head if self._head else self._remaining
+            active = self._head or self._remaining
             if not active:
                 if not self._next_ready():
                     break

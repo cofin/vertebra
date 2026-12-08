@@ -43,7 +43,6 @@ macro_rules! impl_duckdb_client_pymethods {
                 extensions = None,
                 init_statements = None,
             ))]
-            #[allow(clippy::too_many_arguments)]
             pub fn new(
                 py: Python<'_>,
                 database: &str,

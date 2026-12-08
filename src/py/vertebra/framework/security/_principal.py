@@ -17,6 +17,7 @@ __all__ = (
     "PermissionDeniedError",
     "Principal",
     "SecurityContext",
+    "_principal_from_claims",
     "requires_capability",
     "requires_role",
     "requires_scope",

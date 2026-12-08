@@ -626,7 +626,8 @@ async def test_async_inertia_middleware_process() -> None:
     json_res = await mw.process(json_req, InertiaResponse(component="Pages/Home", props={"title": "Async"}))
     assert json_res.status == 200
     assert decode_json(json_res.body)["props"]["title"] == "Async"
-    assert client.last_page is None
+    page_before_html = client.last_page
+    assert page_before_html is None
 
     html_res = await mw.process(_make_request(), InertiaResponse(component="Pages/Home"))
     html_text = html_res.body.decode("utf-8")

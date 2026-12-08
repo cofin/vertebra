@@ -609,7 +609,7 @@ class AsyncOracleDriver(
             async with self._checkout_client() as active_client:
                 OracleCore.track_session_context_sql(self._session_context, sql, parameters)
                 effective_batch = int(batch_size) if batch_size is not None and batch_size > 0 else 8192
-                raw_cursor = await active_client.query_arrow(
+                raw_cursor: Any = await active_client.query_arrow(
                     sql,
                     coerced,
                     batch_size=effective_batch,

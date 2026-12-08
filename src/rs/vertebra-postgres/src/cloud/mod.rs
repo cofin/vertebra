@@ -50,8 +50,7 @@ pub async fn dial_cloudsql(
     let instance_raw = config.cloud_sql_instance.as_deref().ok_or_else(|| {
         PostgresError::Config("cloud_sql_instance is required for dial_cloudsql".to_string())
     })?;
-    let uri = CloudSqlInstanceUri::parse(instance_raw)
-        .map_err(|e| PostgresError::Config(e.to_string()))?;
+    let uri = CloudSqlInstanceUri::parse(instance_raw).map_err(PostgresError::Config)?;
     let ip_type = parse_ip_type(&config.cloud_sql_ip_type)?;
     let auth_type = if config.enable_iam_auth {
         AuthType::Iam
@@ -105,8 +104,7 @@ pub async fn dial_alloydb(
     let uri_raw = config.alloydb_instance_uri.as_deref().ok_or_else(|| {
         PostgresError::Config("alloydb_instance_uri is required for dial_alloydb".to_string())
     })?;
-    let uri =
-        AlloyDbClusterUri::parse(uri_raw).map_err(|e| PostgresError::Config(e.to_string()))?;
+    let uri = AlloyDbClusterUri::parse(uri_raw).map_err(PostgresError::Config)?;
     let ip_type = parse_ip_type(&config.alloydb_ip_type)?;
     let auth_type = if config.enable_iam_auth {
         AuthType::Iam

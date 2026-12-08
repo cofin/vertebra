@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -59,6 +60,8 @@ __all__ = (
     "MSSQLAsyncADKStore",
     "MSSQLSyncADKStore",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class _MSSQLADKSessionSQLMixin:
@@ -656,6 +659,7 @@ class MSSQLSyncADKStore(_MSSQLADKSessionSQLMixin, AdapterSyncADKStore):
             with self._config.provide_session() as driver:
                 self._json_column_type = detect_json_type_sync(driver, self._native_json)
         except Exception:
+            _logger.debug("Sync MSSQL ADK JSON column type detection failed", exc_info=True)
             return JSON_FALLBACK_TYPE
         return self._json_column_type
 
@@ -738,6 +742,7 @@ class MSSQLAsyncADKStore(_MSSQLADKSessionSQLMixin, AdapterAsyncADKStore):
             async with self._config.provide_session() as driver:
                 self._json_column_type = await detect_json_type_async(driver, self._native_json)
         except Exception:
+            _logger.debug("Async MSSQL ADK JSON column type detection failed", exc_info=True)
             return JSON_FALLBACK_TYPE
         return self._json_column_type
 
