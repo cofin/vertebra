@@ -331,23 +331,45 @@ class Route(msgspec.Struct, frozen=True, gc=False):
         raise NoRouteMatchFoundException(msg)
 
     @staticmethod
-    def _format_str_param(spec: ParamSpec, value: Any) -> str:
+    def _decode_segment_iteratively(raw: str) -> str:
+        """Repeatedly percent-decode a path segment until stable (capped at 4 passes)."""
+        current = raw
+        for _ in range(4):
+            decoded = urllib.parse.unquote(current)
+            if decoded == current:
+                return current
+            current = decoded
+        return current
+
+    @classmethod
+    def _format_str_param(cls, spec: ParamSpec, value: Any) -> str:
         """Validate and percent-encode a single-segment string path parameter."""
         raw = str(value)
-        decoded = urllib.parse.unquote(raw)
-        if not raw or raw in {".", ".."} or decoded in {".", ".."} or "/" in raw or "/" in decoded:
+        decoded = cls._decode_segment_iteratively(raw)
+        if (
+            not raw
+            or raw in {".", ".."}
+            or decoded in {".", ".."}
+            or any(ch in raw or ch in decoded for ch in ("/", "\\", "\x00"))
+        ):
             msg = f"Invalid string path parameter {spec.name!r}: {value!r}"
             raise NoRouteMatchFoundException(msg)
         return urllib.parse.quote(raw, safe="")
 
-    @staticmethod
-    def _format_path_param(spec: ParamSpec, value: Any) -> str:
+    @classmethod
+    def _format_path_param(cls, spec: ParamSpec, value: Any) -> str:
         """Validate and percent-encode a multi-segment catch-all path parameter."""
         raw = str(value)
         encoded_parts: list[str] = []
         for part in raw.split("/"):
-            decoded_part = urllib.parse.unquote(part)
-            if not part or part in {".", ".."} or decoded_part in {".", ".."} or "/" in decoded_part:
+            decoded_part = cls._decode_segment_iteratively(part)
+            if (
+                not part
+                or part in {".", ".."}
+                or decoded_part in {".", ".."}
+                or "/" in decoded_part
+                or any(ch in part or ch in decoded_part for ch in ("\\", "\x00"))
+            ):
                 msg = f"Invalid path parameter {spec.name!r}: {value!r}"
                 raise NoRouteMatchFoundException(msg)
             encoded_parts.append(urllib.parse.quote(part, safe=""))

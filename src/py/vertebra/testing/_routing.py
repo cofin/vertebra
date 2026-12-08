@@ -22,7 +22,7 @@ __all__ = (
 )
 
 
-class RouteMatch(msgspec.Struct, frozen=True, gc=False):
+class RouteMatch(msgspec.Struct, frozen=True):
     """Successful route resolution carrying the matched route, handler ID, and raw path parameters."""
 
     route: Route
