@@ -18,7 +18,12 @@ from click.testing import CliRunner
 from vertebra._vertebra import AsyncGcpIdTokenCache, GcpIdTokenSnapshot
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.schema import tool
-from vertebra.agent.mcp.bridge import (
+from vertebra.agent.mcp.client import mcp_request_headers
+from vertebra.agent.mcp.models import MCPConfig, ResourceEntry
+from vertebra.agent.mcp.service import MCPCore
+from vertebra.agent.mcp.skills import Skill, SkillCatalog
+from vertebra.agent.mcp.stdio import run_stdio_server
+from vertebra.agent.mcp.stdio_bridge import (
     BridgeResponse,
     BridgeTokenSource,
     BridgeTransport,
@@ -28,11 +33,6 @@ from vertebra.agent.mcp.bridge import (
     _run_bridge_async,
     run_stdio_http_bridge,
 )
-from vertebra.agent.mcp.client import mcp_request_headers
-from vertebra.agent.mcp.models import MCPConfig, ResourceEntry
-from vertebra.agent.mcp.service import MCPCore
-from vertebra.agent.mcp.skills import Skill, SkillCatalog
-from vertebra.agent.mcp.stdio import run_stdio_server
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.cli.ai import (
     extract_mcp_headers_from_jsonrpc,
@@ -811,7 +811,7 @@ async def test_bridge_decodes_each_input_line_once(monkeypatch: pytest.MonkeyPat
             sent.append((dict(headers), body))
             return BridgeResponse(status=200, headers={}, body=b'{"jsonrpc":"2.0","id":0,"result":{}}')
 
-    monkeypatch.setattr("vertebra.agent.mcp.bridge.decode_json", bridge_decode)
+    monkeypatch.setattr("vertebra.agent.mcp.stdio_bridge.decode_json", bridge_decode)
     monkeypatch.setattr("vertebra.agent.mcp.client.decode_json", header_decode)
     frames = await _drive_bridge(lines, transport=Recorder())
 

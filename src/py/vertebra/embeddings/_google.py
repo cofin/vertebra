@@ -35,7 +35,6 @@ __all__ = (
     "GeminiEmbedder",
     "GrpcTransportCallable",
     "VertexEmbedder",
-    "_GoogleEmbedder",
 )
 
 
@@ -55,25 +54,6 @@ GrpcTransportCallable = Callable[
     [str, dict[str, str], bytes],
     Awaitable[tuple[int, dict[str, str], bytes]],
 ]
-
-_VERTEX_TASK_MAP: dict[str, str] = {
-    "query": "RETRIEVAL_QUERY",
-    "search_query": "RETRIEVAL_QUERY",
-    "retrieval_query": "RETRIEVAL_QUERY",
-    "document": "RETRIEVAL_DOCUMENT",
-    "search_document": "RETRIEVAL_DOCUMENT",
-    "retrieval_document": "RETRIEVAL_DOCUMENT",
-    "qa": "QUESTION_ANSWERING",
-    "question_answering": "QUESTION_ANSWERING",
-    "fact": "FACT_VERIFICATION",
-    "fact_verification": "FACT_VERIFICATION",
-    "classification": "CLASSIFICATION",
-    "clustering": "CLUSTERING",
-    "semantic_similarity": "SEMANTIC_SIMILARITY",
-    "code_retrieval": "CODE_RETRIEVAL_QUERY",
-}
-
-_PREDICT_MAX_ESTIMATED_TOKENS = 20_000
 
 
 class _GoogleEmbedder(Embedder):
@@ -102,10 +82,9 @@ class _GoogleEmbedder(Embedder):
             return
         super().__init__(model=model, dimensions=dimensions, cache=cache)
         self._endpoint = endpoint.rstrip("/")
-        if isinstance(token_cache, SyncGcpTokenCache):
-            self._token_cache: Any = token_cache.to_async()
-        else:
-            self._token_cache = token_cache
+        self._token_cache: AsyncGcpTokenCache | GcpTokenCachePort | None = (
+            token_cache.to_async() if isinstance(token_cache, SyncGcpTokenCache) else token_cache
+        )
         self._target_service_account = target_service_account
         self._quota_project_id = quota_project_id
         self._max_batch_size = max(1, max_batch_size)
@@ -269,7 +248,7 @@ class _GoogleEmbedder(Embedder):
             if reschedule:
                 queue.flush_task = loop.create_task(self._drain_micro_batches(loop, queue))
 
-    def _ensure_token_cache(self) -> Any:
+    def _ensure_token_cache(self) -> AsyncGcpTokenCache | GcpTokenCachePort:
         """Lazily initialize the default AsyncGcpTokenCache using canonical ADC precedence."""
         if self._token_cache is None:
             opts: dict[str, str] = {}
@@ -311,7 +290,10 @@ class _GoogleEmbedder(Embedder):
             raise EmbeddingError(f"{self._provider_label} embedding gRPC status {grpc_status}: {msg}")
         return normalized_headers
 
-    async def _acquire_token_snapshot(self, cache: Any) -> Any:
+    async def _acquire_token_snapshot(
+        self,
+        cache: AsyncGcpTokenCache | GcpTokenCachePort,
+    ) -> GcpTokenSnapshot:
         """Fetch an OAuth token snapshot, translating credential resolution errors to `ImproperConfigurationError`."""
         try:
             raw_snap = cache.get_token()
@@ -532,7 +514,7 @@ class VertexEmbedder(_GoogleEmbedder):
         _, resp_body = await self._post_authorized(url, {"content-type": "application/json"}, body)
         try:
             decoded = decode_json(resp_body)
-        except Exception as exc:
+        except msgspec.DecodeError as exc:
             raise EmbeddingError(f"VertexEmbedder received invalid JSON response: {exc}") from exc
         if not isinstance(decoded, dict):
             raise EmbeddingError("VertexEmbedder response JSON must be an object")
@@ -812,3 +794,23 @@ class _LoopMicroBatchQueue(msgspec.Struct):
 
     pending: list[_PendingMicroBatchItem] = msgspec.field(default_factory=list)
     flush_task: asyncio.Task[None] | None = None
+
+
+_VERTEX_TASK_MAP: dict[str, str] = {
+    "query": "RETRIEVAL_QUERY",
+    "search_query": "RETRIEVAL_QUERY",
+    "retrieval_query": "RETRIEVAL_QUERY",
+    "document": "RETRIEVAL_DOCUMENT",
+    "search_document": "RETRIEVAL_DOCUMENT",
+    "retrieval_document": "RETRIEVAL_DOCUMENT",
+    "qa": "QUESTION_ANSWERING",
+    "question_answering": "QUESTION_ANSWERING",
+    "fact": "FACT_VERIFICATION",
+    "fact_verification": "FACT_VERIFICATION",
+    "classification": "CLASSIFICATION",
+    "clustering": "CLUSTERING",
+    "semantic_similarity": "SEMANTIC_SIMILARITY",
+    "code_retrieval": "CODE_RETRIEVAL_QUERY",
+}
+
+_PREDICT_MAX_ESTIMATED_TOKENS = 20_000

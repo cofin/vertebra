@@ -1,32 +1,29 @@
-"""Multi-turn AgentRuntime, ConfirmationGate, ModelProvider, and streaming frames.
+"""Multi-turn AgentRuntime, ModelProvider protocols, and turn streaming frames.
 
 This module provides the core execution harness for autonomous agents and agent groups,
 managing model generation, parallel tool execution, retry backoff, and human-in-the-loop gates.
 """
 
+from __future__ import annotations
+
 import asyncio
-import dataclasses
 import logging
 import math
-import os
 import random
 import secrets
-import threading
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import aclosing, suppress
+from contextlib import suppress
 from copy import deepcopy
-from datetime import UTC, datetime
 from functools import partial
 from typing import Any, Literal, Protocol, cast, runtime_checkable
 
 import anyio
 import msgspec
 
-from vertebra._vertebra import AsyncGcpTokenCache, AsyncHttpClient, GcpTokenSnapshot, ProviderStream
+from vertebra.agent import confirmation as _confirmation
 from vertebra.agent.agents import (
-    DEFAULT_AGENT_MODEL,
     TRANSFER_TOOL_NAME,
     Agent,
     AgentGroup,
@@ -35,35 +32,26 @@ from vertebra.agent.agents import (
 )
 from vertebra.agent.core._validation import (
     require_non_negative_finite,
-    require_positive_finite,
     require_positive_int,
 )
-from vertebra.agent.core.context import AgentContext
+from vertebra.agent.core.context import AgentContext, CancellationToken
 from vertebra.agent.core.guards import TurnBudget
 from vertebra.agent.core.schema import Tool, ToolCall, ToolResult, execute_tool_calls
 from vertebra.agent.core.sse import SseFrame
-from vertebra.agent.providers._http import ProviderHTTPError, ProviderTransport, stream_batches
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.telemetry.genai import GenAiUsage
-from vertebra.typing import VertebraError
-from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
+from vertebra.utils.serializers import encode_json
 
 __all__ = [
     "AgentRuntime",
     "AgentStreamFrame",
     "BatchedModelProvider",
-    "ConfirmationCapacityError",
-    "ConfirmationGate",
-    "ConfirmationTicket",
-    "GoogleGenAIProvider",
     "ModelDelta",
     "ModelProvider",
     "RetryPolicy",
     "TurnRequest",
     "TurnResponse",
 ]
-
-_LOGGER = logging.getLogger(__name__)
 
 
 class ModelDelta(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
@@ -125,289 +113,6 @@ class BatchedModelProvider(Protocol):
         ...
 
 
-class GoogleGenAIProvider:
-    """Stream Gemini responses from the Developer or Vertex AI REST API on the native provider stream."""
-
-    def __init__(
-        self,
-        model: str | None = None,
-        api_key: str | None = None,
-        client: AsyncHttpClient | None = None,
-        *,
-        vertexai: bool | None = None,
-        project: str | None = None,
-        location: str | None = None,
-        api_mode: Literal["generate_content", "interactions"] = "generate_content",
-        thinking: bool = False,
-        base_url: str | None = None,
-        token_cache: AsyncGcpTokenCache | None = None,
-        replay_scope: str | None = None,
-    ) -> None:
-        if api_mode not in ("generate_content", "interactions"):
-            raise ValueError("Unknown Gemini API mode")
-        self.model = model if model is not None else ("gemini-4-neon" if thinking else DEFAULT_AGENT_MODEL)
-        self._thinking_level = ("HIGH" if thinking else "LOW") if model is None else None
-        if vertexai is None:
-            env_vertex = os.getenv("GOOGLE_GENAI_USE_ENTERPRISE", os.getenv("GOOGLE_GENAI_USE_VERTEXAI", ""))
-            vertexai = bool(project or location or env_vertex.lower() in ("true", "1"))
-        if vertexai:
-            project = project or os.getenv("GOOGLE_CLOUD_PROJECT")
-            location = location or os.getenv("GOOGLE_CLOUD_LOCATION")
-            if (
-                api_mode == "interactions" or self.model in (DEFAULT_AGENT_MODEL, "gemini-4-neon")
-            ) and location not in ("global", "us", "eu"):
-                raise ValueError("Vertex AI requires a location of global, us, or eu for the selected API or model")
-            if api_key is not None and (project is not None or location is not None):
-                raise ValueError("Use Google Cloud credentials with a Vertex AI project or location")
-        elif project is not None or location is not None:
-            raise ValueError("A Google Cloud project or location requires Vertex AI")
-        self.api_key = api_key
-        self.vertexai = vertexai
-        self.project = project
-        self.location = location
-        self.api_mode = api_mode
-        self.base_url = base_url.rstrip("/") if base_url else None
-        self.provider_name = "gcp.vertex_ai" if vertexai else "gcp.gemini"
-        self.operation = "generate_content"
-        scope = replay_scope if replay_scope is not None else (secrets.token_hex(8) if client is not None else "")
-        self.replay_key = f"{self.provider_name}:{api_mode}:rest:{project or ''}:{location or ''}:{scope}"
-        self._token_cache = token_cache
-        self._transport = ProviderTransport(client)
-
-    async def stream_chat_batches(
-        self,
-        messages: Sequence[AgentMessage],
-        tools: Sequence[Tool],
-        system_instruction: str,
-        *,
-        context: AgentContext | None = None,
-    ) -> AsyncGenerator[Sequence[ModelDelta]]:
-        """Stream every ready delta per wake, complete tool calls, and measured usage with opaque replay."""
-        instruction = "\n\n".join(
-            part for part in (system_instruction, *(msg.content for msg in messages if msg.role == "system")) if part
-        )
-        interactions = self.api_mode == "interactions"
-        payload = (
-            self._interactions_payload(messages, tools, instruction)
-            if interactions
-            else self._generate_content_payload(messages, tools, instruction)
-        )
-        headers, snapshot = await self._auth_headers()
-        if interactions:
-            headers["Accept"] = "text/event-stream"
-        url = self._url()
-        dialect: Literal["gemini_interactions", "gemini_generate_content"] = (
-            "gemini_interactions" if interactions else "gemini_generate_content"
-        )
-        token_field = "continuation_token" if interactions else "continuationToken"
-
-        def next_hop(token: str) -> ProviderStream:
-            return self._transport.open(url, headers=headers, payload={**payload, token_field: token}, dialect=dialect)
-
-        stream = self._transport.open(url, headers=headers, payload=payload, dialect=dialect)
-        batches = stream_batches(
-            stream,
-            "Gemini Interactions did not complete successfully"
-            if interactions
-            else "Gemini GenerateContent did not complete successfully",
-            ModelDelta,
-            next_hop=next_hop,
-            merge_replay=self._merge_interactions_replay if interactions else self._merge_generate_content_replay,
-        )
-        try:
-            async with aclosing(batches):
-                async for batch in batches:
-                    yield batch
-        except ProviderHTTPError as error:
-            if error.status_code == 401 and snapshot is not None and self._token_cache is not None:
-                self._token_cache.invalidate(snapshot.generation)
-            raise
-
-    async def stream_chat(
-        self,
-        messages: Sequence[AgentMessage],
-        tools: Sequence[Tool],
-        system_instruction: str,
-        *,
-        context: AgentContext | None = None,
-    ) -> AsyncIterator[ModelDelta]:
-        """Stream text, complete tool calls, and measured usage with opaque replay."""
-        batches = self.stream_chat_batches(messages, tools, system_instruction, context=context)
-        async with aclosing(batches):
-            async for batch in batches:
-                for delta in batch:
-                    yield delta
-
-    async def aclose(self) -> None:
-        """Release the internally owned HTTP client."""
-        await self._transport.aclose()
-
-    def _url(self) -> str:
-        if not self.vertexai:
-            base = self.base_url or "https://generativelanguage.googleapis.com"
-            if self.api_mode == "interactions":
-                return f"{base}/v1beta/interactions"
-            return f"{base}/v1beta/models/{self.model}:streamGenerateContent?alt=sse"
-        location = self.location or "global"
-        if self.base_url:
-            base = self.base_url
-        elif location == "global":
-            base = "https://aiplatform.googleapis.com"
-        elif location in ("us", "eu"):
-            base = f"https://aiplatform.{location}.rep.googleapis.com"
-        else:
-            base = f"https://{location}-aiplatform.googleapis.com"
-        scope = f"/v1beta1/projects/{self.project}/locations/{location}" if self.project else "/v1beta1"
-        if self.api_mode == "interactions":
-            return f"{base}{scope}/interactions"
-        return f"{base}{scope}/publishers/google/models/{self.model}:streamGenerateContent?alt=sse"
-
-    async def _auth_headers(self) -> tuple[dict[str, str], GcpTokenSnapshot | None]:
-        api_key = self.api_key or (
-            None if self.vertexai else os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-        )
-        if api_key:
-            return {"x-goog-api-key": api_key}, None
-        if not self.vertexai:
-            raise ValueError("Gemini requires an API key")
-        if self._token_cache is None:
-            self._token_cache = AsyncGcpTokenCache()
-        snapshot = await self._token_cache.get_token()
-        headers = {"Authorization": f"Bearer {snapshot.access_token}"}
-        if snapshot.quota_project_id:
-            headers["x-goog-user-project"] = snapshot.quota_project_id
-        return headers, snapshot
-
-    def _generate_content_payload(
-        self, messages: Sequence[AgentMessage], tools: Sequence[Tool], instruction: str
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"contents": self._generate_content_history(messages)}
-        if instruction:
-            payload["systemInstruction"] = {"parts": [{"text": instruction}]}
-        if tools:
-            payload["tools"] = [
-                {
-                    "functionDeclarations": [
-                        {"name": tool.name, "description": tool.description, "parametersJsonSchema": tool.input_schema}
-                        for tool in tools
-                    ]
-                }
-            ]
-        config: dict[str, Any] = {}
-        if self._thinking_level is not None:
-            config["thinkingConfig"] = {"thinkingLevel": self._thinking_level}
-        payload["generationConfig"] = config
-        return payload
-
-    def _interactions_payload(
-        self, messages: Sequence[AgentMessage], tools: Sequence[Tool], instruction: str
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "input": self._interaction_history(messages),
-            "tools": [
-                {
-                    "type": "function",
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": tool.input_schema,
-                }
-                for tool in tools
-            ],
-            "store": False,
-            "stream": True,
-        }
-        if instruction:
-            payload["system_instruction"] = instruction
-        if self._thinking_level:
-            payload["generation_config"] = {"thinking_level": self._thinking_level.lower()}
-        return payload
-
-    @staticmethod
-    def _merge_generate_content_replay(replays: list[dict[str, Any]]) -> dict[str, Any]:
-        return {
-            "parts": [part for replay in replays for part in replay.get("parts", ())],
-            "call_ids": {key: value for replay in replays for key, value in replay.get("call_ids", {}).items()},
-        }
-
-    @staticmethod
-    def _merge_interactions_replay(replays: list[dict[str, Any]]) -> dict[str, Any]:
-        return {"steps": [step for replay in replays for step in replay.get("steps", ())]}
-
-    def _generate_content_history(self, messages: Sequence[AgentMessage]) -> list[dict[str, Any]]:
-        contents: list[dict[str, Any]] = []
-        call_ids: dict[str, str | None] = {}
-        previous_role = None
-        for message in messages:
-            if message.role == "system":
-                continue
-            replay = self._replay(message)
-            if replay is not None and message.role == "assistant":
-                contents.append({"role": "model", "parts": replay["parts"]})
-                call_ids.update(replay["call_ids"])
-            elif message.role == "tool":
-                name, call_id, value, is_error = self._tool_result(message)
-                response = {"name": name, "response": {"error" if is_error else "output": value}}
-                native_id = call_ids.get(call_id, call_id)
-                if native_id:
-                    response["id"] = native_id
-                part = {"functionResponse": response}
-                if previous_role == "tool":
-                    contents[-1]["parts"].append(part)
-                else:
-                    contents.append({"role": "user", "parts": [part]})
-            else:
-                parts: list[dict[str, Any]] = [{"text": message.content}] if message.content else []
-                parts.extend(
-                    {"functionCall": {"id": call.id, "name": call.name, "args": call.arguments}}
-                    for call in message.tool_calls
-                )
-                if parts:
-                    contents.append({"role": "model" if message.role == "assistant" else "user", "parts": parts})
-            previous_role = message.role
-        return contents
-
-    def _interaction_history(self, messages: Sequence[AgentMessage]) -> list[dict[str, Any]]:
-        steps: list[dict[str, Any]] = []
-        for message in messages:
-            replay = self._replay(message)
-            if replay is not None and message.role == "assistant":
-                steps.extend(replay["steps"])
-            elif message.role == "tool":
-                name, call_id, value, is_error = self._tool_result(message)
-                steps.append(
-                    {
-                        "type": "function_result",
-                        "call_id": call_id,
-                        "name": name,
-                        "is_error": is_error,
-                        "result": msgspec.to_builtins(value) if isinstance(value, (str, dict)) else encode_json(value),
-                    }
-                )
-            elif message.role in ("user", "assistant"):
-                if message.content:
-                    kind = "user_input" if message.role == "user" else "model_output"
-                    steps.append({"type": kind, "content": [{"type": "text", "text": message.content}]})
-                steps.extend(
-                    {"type": "function_call", "name": call.name, "id": call.id, "arguments": call.arguments}
-                    for call in message.tool_calls
-                )
-        return steps
-
-    def _replay(self, message: AgentMessage) -> dict[str, Any] | None:
-        replay = message.provider_replay
-        if replay is not None and replay.provider_key == self.replay_key and replay.model == self.model:
-            return replay.state
-        return None
-
-    @staticmethod
-    def _tool_result(message: AgentMessage) -> tuple[str, str, Any, bool]:
-        result = message.tool_result
-        if result is not None:
-            return result.name, result.call_id, result.error if result.is_error else result.output, result.is_error
-        return message.name or "", message.tool_call_id or "", message.content, False
-
-
 class AgentStreamFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
     """Wire frame streamed to subscribers during an active agent turn."""
 
@@ -444,371 +149,6 @@ class AgentStreamFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit
             event=self.event_type,
             data=encode_json(self),
         )
-
-
-class ConfirmationCapacityError(VertebraError, RuntimeError):
-    """Raised when ConfirmationGate reaches max_tickets without prunable entries."""
-
-
-class ConfirmationTicket(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Pending authorization ticket issued for a mutating tool call."""
-
-    token: str
-    """URL-safe cryptographic token identifying the confirmation request."""
-    tool_name: str
-    """Name of the mutating tool awaiting human approval."""
-    call_id: str
-    """Tool call correlation identifier within the paused turn."""
-    arguments: dict[str, Any]
-    """Validated arguments bound to the pending tool invocation."""
-    owner_id: str | None = None
-    """Caller ownership key restricting who may approve or reject the ticket."""
-    reason: str = ""
-    """Human-readable explanation for the confirmation prompt or decision."""
-    status: Literal["pending", "approved", "rejected", "consumed", "expired"] = "pending"
-    """Current authorization state of the ticket."""
-    created_at_iso: str = ""
-    """ISO-8601 UTC timestamp when the ticket was issued."""
-    expires_at_unix_ms: int = 0
-    """UTC epoch timestamp in milliseconds after which the ticket expires."""
-    agent_name: str | None = None
-    """Owning runtime agent when the ticket is scoped to a conversation."""
-    session_id: str | None = None
-    """Owning conversation when the ticket is issued by an agent runtime."""
-
-    def to_dict(self) -> dict[str, Any]:
-        """Convert ticket to standard dictionary."""
-        return cast(dict[str, Any], decode_json(encode_json_bytes(self)))
-
-
-class ConfirmationGate:
-    """Human-in-the-loop gate controlling execution of sensitive mutating operations."""
-
-    def __init__(
-        self,
-        ttl_seconds: float = 600.0,
-        max_tickets: int = 10_000,
-        clock: Callable[[], float] = time.time,
-    ) -> None:
-        self.ttl_seconds = require_positive_finite(ttl_seconds, "ttl_seconds")
-        self.max_tickets = require_positive_int(max_tickets, "max_tickets")
-        self._clock = clock
-        self._lock = threading.Lock()
-        self._tickets: dict[str, ConfirmationTicket] = {}
-        self._wildcard_payload_tokens: set[str] = set()
-
-    def request_confirmation(
-        self,
-        tool_name: str,
-        call_id: str,
-        arguments: dict[str, Any],
-        *,
-        owner_id: str | None = None,
-        reason: str = "",
-        agent_name: str | None = None,
-        session_id: str | None = None,
-    ) -> ConfirmationTicket:
-        """Issue a new confirmation ticket for a pending mutating tool invocation."""
-        bound_arguments = deepcopy(dict(arguments))
-        token = secrets.token_urlsafe(16)
-        with self._lock:
-            now_s = float(self._clock())
-            self._reserve_slot_locked(int(now_s * 1000))
-            ticket = ConfirmationTicket(
-                token=token,
-                tool_name=tool_name,
-                call_id=call_id,
-                arguments=bound_arguments,
-                owner_id=owner_id,
-                agent_name=agent_name,
-                session_id=session_id,
-                reason=reason,
-                status="pending",
-                created_at_iso=datetime.fromtimestamp(now_s, tz=UTC).isoformat(),
-                expires_at_unix_ms=int((now_s + self.ttl_seconds) * 1000),
-            )
-            self._tickets[token] = ticket
-            self._wildcard_payload_tokens.discard(token)
-            return ticket
-
-    def approve(
-        self,
-        token: str,
-        *,
-        owner_id: str | None = None,
-        target: str | None = None,
-        payload: Mapping[str, Any] | None = None,
-    ) -> bool:
-        """Approve a pending ticket or register a single-use target/payload approval ticket.
-
-        Returns:
-            True when approval succeeds; False on unknown, expired, non-pending, or wrong-owner tokens.
-        """
-        if target is not None:
-            bound_payload = deepcopy(dict(payload)) if payload is not None else {}
-            normalized_target = "*" if target == "*" else target.upper()
-            with self._lock:
-                now_s = float(self._clock())
-                if token not in self._tickets:
-                    self._reserve_slot_locked(int(now_s * 1000))
-                self._tickets[token] = ConfirmationTicket(
-                    token=token,
-                    tool_name=normalized_target,
-                    call_id="direct",
-                    arguments=bound_payload,
-                    owner_id=owner_id,
-                    status="approved",
-                    created_at_iso=datetime.fromtimestamp(now_s, tz=UTC).isoformat(),
-                    expires_at_unix_ms=int((now_s + self.ttl_seconds) * 1000),
-                )
-                if target == "*" and payload is None:
-                    self._wildcard_payload_tokens.add(token)
-                else:
-                    self._wildcard_payload_tokens.discard(token)
-                return True
-
-        with self._lock:
-            ticket = self._refresh_ticket(token)
-            if ticket is None or ticket.status != "pending":
-                return False
-            if not self._owner_matches(ticket, owner_id):
-                return False
-            self._tickets[token] = msgspec.structs.replace(ticket, status="approved")
-            return True
-
-    def reject(self, token: str, *, owner_id: str | None = None, reason: str = "") -> bool:
-        """Reject a pending, unexpired confirmation ticket.
-
-        Returns:
-            True when the ticket is pending, unexpired, and ``owner_id`` matches; False otherwise.
-        """
-        with self._lock:
-            ticket = self._refresh_ticket(token)
-            if ticket is None or ticket.status != "pending":
-                return False
-            if not self._owner_matches(ticket, owner_id):
-                return False
-            self._tickets[token] = msgspec.structs.replace(
-                ticket,
-                status="rejected",
-                reason=reason or ticket.reason,
-            )
-            return True
-
-    def is_approved(
-        self,
-        token: str | None,
-        *,
-        owner_id: str | None = None,
-        target: str | None = None,
-        payload: Mapping[str, Any] | None = None,
-    ) -> bool:
-        """Check whether a token is currently approved and unexpired under the specified owner, target, and payload."""
-        with self._lock:
-            return self._approved_locked(token, owner_id=owner_id, target=target, payload=payload)
-
-    def consume(
-        self,
-        token: str | None,
-        *,
-        target: str = "*",
-        payload: Mapping[str, Any] | None = None,
-        owner_id: str | None = None,
-    ) -> bool:
-        """Atomically verify and consume a single-use approved confirmation ticket."""
-        with self._lock:
-            if not self._approved_locked(token, owner_id=owner_id, target=target, payload=payload):
-                return False
-            assert token is not None
-            self._tickets[token] = msgspec.structs.replace(self._tickets[token], status="consumed")
-            self._wildcard_payload_tokens.discard(token)
-            return True
-
-    def can_consume_call_approval(
-        self,
-        token: str | None,
-        *,
-        tool_name: str,
-        arguments: Mapping[str, Any],
-        owner_id: str | None = None,
-        scope: tuple[str, str, str] | None = None,
-    ) -> bool:
-        """Check whether ``token`` is an unconsumed approved ticket matching ``tool_name``, ``arguments``, and ``owner_id``."""
-        with self._lock:
-            return self._call_approval_locked(token, tool_name, arguments, owner_id, scope)
-
-    def consume_call_approval(
-        self,
-        token: str | None,
-        *,
-        tool_name: str,
-        arguments: Mapping[str, Any],
-        owner_id: str | None = None,
-        scope: tuple[str, str, str] | None = None,
-    ) -> bool:
-        """Atomically verify and consume a single-use approved ticket for a specific tool call."""
-        with self._lock:
-            if not self._call_approval_locked(token, tool_name, arguments, owner_id, scope):
-                return False
-            assert token is not None
-            self._tickets[token] = msgspec.structs.replace(self._tickets[token], status="consumed")
-            return True
-
-    def consume_call_approvals(
-        self,
-        approvals: Sequence[tuple[str, str, Mapping[str, Any], tuple[str, str, str] | None]],
-        *,
-        owner_id: str | None = None,
-    ) -> bool:
-        """Atomically verify and consume a batch of single-use approved tickets, all or nothing.
-
-        Args:
-            approvals: One ``(token, tool_name, arguments, scope)`` tuple per tool call.
-            owner_id: Caller ownership key every ticket must match.
-
-        Returns:
-            True when every tuple passes the ``can_consume_call_approval`` rules and all tokens are
-            distinct, in which case every ticket is marked consumed. False otherwise, with no ticket
-            consumed. An empty batch returns True.
-        """
-        with self._lock:
-            if len({approval[0] for approval in approvals}) != len(approvals):
-                return False
-            for token, tool_name, arguments, scope in approvals:
-                if not self._call_approval_locked(token, tool_name, arguments, owner_id, scope):
-                    return False
-            for approval in approvals:
-                token = approval[0]
-                self._tickets[token] = msgspec.structs.replace(self._tickets[token], status="consumed")
-            return True
-
-    def get_ticket(self, token: str) -> ConfirmationTicket | None:
-        """Retrieve ticket details by token, transitioning expired tickets."""
-        with self._lock:
-            return self._refresh_ticket(token)
-
-    @staticmethod
-    def arguments_equal(left: Any, right: Any) -> bool:
-        """Compare approved values recursively without Python cross-type scalar coercion.
-
-        The gate calls this while holding its ticket lock, so a user-defined ``__eq__`` reached
-        through the compared values must not call back into the gate.
-        """
-        if type(left) is not type(right):
-            return False
-        if isinstance(left, Mapping):
-            if len(left) != len(right):
-                return False
-            right_keys = {key: key for key in right}
-            return all(
-                key in right_keys
-                and ConfirmationGate.arguments_equal(key, right_keys[key])
-                and ConfirmationGate.arguments_equal(value, right[right_keys[key]])
-                for key, value in left.items()
-            )
-        if isinstance(left, (list, tuple)):
-            return len(left) == len(right) and all(
-                ConfirmationGate.arguments_equal(a, b) for a, b in zip(left, right, strict=True)
-            )
-        if isinstance(left, (set, frozenset)):
-            right_items = {item: item for item in right}
-            return len(left) == len(right) and all(
-                item in right_items and ConfirmationGate.arguments_equal(item, right_items[item]) for item in left
-            )
-        if isinstance(left, msgspec.Struct):
-            return all(
-                ConfirmationGate.arguments_equal(getattr(left, field.name), getattr(right, field.name))
-                for field in msgspec.structs.fields(left)
-            )
-        if dataclasses.is_dataclass(left) and not isinstance(left, type):
-            return all(
-                ConfirmationGate.arguments_equal(getattr(left, field.name), getattr(right, field.name))
-                for field in dataclasses.fields(left)
-            )
-        return bool(left == right)
-
-    @staticmethod
-    def _owner_matches(ticket: ConfirmationTicket, owner_id: str | None) -> bool:
-        if ticket.owner_id is not None:
-            return ticket.owner_id == owner_id
-        return True
-
-    def _approved_locked(
-        self,
-        token: str | None,
-        *,
-        owner_id: str | None,
-        target: str | None,
-        payload: Mapping[str, Any] | None,
-    ) -> bool:
-        if not token or not isinstance(token, str):
-            return False
-        ticket = self._refresh_ticket(token)
-        if ticket is None or ticket.status != "approved":
-            return False
-        if not self._owner_matches(ticket, owner_id):
-            return False
-        if ticket.agent_name is not None and (target is not None or payload is not None):
-            return False
-        if token in self._wildcard_payload_tokens:
-            return True
-        if target is not None:
-            if ticket.tool_name != "*" and ticket.tool_name.upper() != target.upper():
-                return False
-            expected_payload = dict(payload) if payload is not None else {}
-            return self.arguments_equal(ticket.arguments, expected_payload)
-        if payload is not None:
-            return self.arguments_equal(ticket.arguments, dict(payload))
-        return True
-
-    def _call_approval_locked(
-        self,
-        token: str | None,
-        tool_name: str,
-        arguments: Mapping[str, Any],
-        owner_id: str | None,
-        scope: tuple[str, str, str] | None,
-    ) -> bool:
-        if not token or not isinstance(token, str):
-            return False
-        ticket = self._refresh_ticket(token)
-        if ticket is None or ticket.status != "approved":
-            return False
-        if not self._owner_matches(ticket, owner_id):
-            return False
-        if ticket.agent_name is not None and scope != (ticket.agent_name, ticket.session_id, ticket.call_id):
-            return False
-        return ticket.tool_name == tool_name and self.arguments_equal(ticket.arguments, dict(arguments))
-
-    def _reserve_slot_locked(self, now_ms: int) -> None:
-        if len(self._tickets) < self.max_tickets:
-            return
-        self._prune_inactive(now_ms)
-        if len(self._tickets) >= self.max_tickets:
-            msg = f"ConfirmationGate capacity of {self.max_tickets} active tickets exceeded"
-            raise ConfirmationCapacityError(msg)
-
-    def _refresh_ticket(self, token: str, *, now_ms: int | None = None) -> ConfirmationTicket | None:
-        ticket = self._tickets.get(token)
-        if ticket is None:
-            return None
-        current_ms = int(self._clock() * 1000) if now_ms is None else now_ms
-        if (
-            ticket.status in ("pending", "approved")
-            and ticket.expires_at_unix_ms > 0
-            and current_ms >= ticket.expires_at_unix_ms
-        ):
-            ticket = msgspec.structs.replace(ticket, status="expired")
-            self._tickets[token] = ticket
-            self._wildcard_payload_tokens.discard(token)
-        return ticket
-
-    def _prune_inactive(self, now_ms: int) -> None:
-        for tok in list(self._tickets.keys()):
-            refreshed = self._refresh_ticket(tok, now_ms=now_ms)
-            if refreshed is not None and refreshed.status in ("rejected", "consumed", "expired"):
-                del self._tickets[tok]
-                self._wildcard_payload_tokens.discard(tok)
 
 
 class RetryPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -897,7 +237,7 @@ class TurnResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """All tool invocations requested by the model during the turn."""
     tool_results: tuple[ToolResult, ...] = ()
     """All tool execution results recorded during the turn."""
-    confirmation_ticket: ConfirmationTicket | None = None
+    confirmation_ticket: _confirmation.ConfirmationTicket | None = None
     """Pending confirmation ticket when `status` is `"confirmation_required"`."""
     status: Literal["completed", "confirmation_required", "budget_exceeded", "cancelled", "error"] = "completed"
     """Terminal or paused outcome status of the turn."""
@@ -917,76 +257,6 @@ class TurnResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return self.confirmation_ticket.token if self.confirmation_ticket is not None else None
 
 
-class _TurnCancelled(Exception):
-    """An agent context explicitly cancelled its own turn."""
-
-
-class _TurnRelay:
-    """Frame queue between one turn producer and one stream consumer on one event loop."""
-
-    __slots__ = ("_closed", "_items", "_limit", "_reader", "_writer")
-
-    def __init__(self, limit: int = 64) -> None:
-        self._closed = False
-        self._items: deque[AgentStreamFrame] = deque()
-        self._limit = limit
-        self._reader: asyncio.Future[None] | None = None
-        self._writer: asyncio.Future[None] | None = None
-
-    def push(self, frame: AgentStreamFrame) -> None:
-        """Queue a frame and wake a parked consumer."""
-        self._items.append(frame)
-        reader = self._reader
-        if reader is not None:
-            self._reader = None
-            if not reader.done():
-                reader.set_result(None)
-
-    @property
-    def congested(self) -> bool:
-        """Whether the queue holds at least `limit` frames."""
-        return len(self._items) >= self._limit
-
-    async def wait_drained(self) -> None:
-        """Park the producer until the consumer takes the queue or the relay closes."""
-        while len(self._items) >= self._limit and not self._closed:
-            writer = self._writer = asyncio.get_running_loop().create_future()
-            try:
-                await writer
-            finally:
-                if self._writer is writer:
-                    self._writer = None
-
-    def close(self) -> None:
-        """Mark the end of the turn and wake both sides."""
-        self._closed = True
-        for waiter in (self._reader, self._writer):
-            if waiter is not None and not waiter.done():
-                waiter.set_result(None)
-        self._reader = self._writer = None
-
-    async def take(self) -> Sequence[AgentStreamFrame]:
-        """Return every queued frame, or an empty sequence once the relay is closed and empty."""
-        items = self._items
-        while not items:
-            if self._closed:
-                return ()
-            reader = self._reader = asyncio.get_running_loop().create_future()
-            try:
-                await reader
-            finally:
-                if self._reader is reader:
-                    self._reader = None
-        frames = tuple(items)
-        items.clear()
-        writer = self._writer
-        if writer is not None:
-            self._writer = None
-            if not writer.done():
-                writer.set_result(None)
-        return frames
-
-
 class AgentRuntime:
     """Multi-turn execution runtime with parallel tools, confirmation gates, and retry backoff."""
 
@@ -994,7 +264,7 @@ class AgentRuntime:
         self,
         agent: Agent | AgentGroup | None = None,
         model_provider: ModelProvider | BatchedModelProvider | None = None,
-        confirmation_gate: ConfirmationGate | None = None,
+        confirmation_gate: _confirmation.ConfirmationGate | None = None,
         retry_policy: RetryPolicy | None = None,
         default_budget: TurnBudget | None = None,
         telemetry: AgentTelemetryRecorder | None = None,
@@ -1008,7 +278,9 @@ class AgentRuntime:
         self.agent = target_agent
         self.model_provider = model_provider
         self.model_providers = dict(model_providers or {})
-        self.confirmation_gate = confirmation_gate if confirmation_gate is not None else ConfirmationGate()
+        self.confirmation_gate = (
+            confirmation_gate if confirmation_gate is not None else _confirmation.ConfirmationGate()
+        )
         self.retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
         self.default_budget = default_budget if default_budget is not None else TurnBudget()
         self.telemetry = telemetry if telemetry is not None else AgentTelemetryRecorder()
@@ -1062,8 +334,54 @@ class AgentRuntime:
         context: AgentContext | None,
         relay: _TurnRelay | None,
     ) -> TurnResponse:
-        context = context or AgentContext.current()
-        cancellation = context.cancellation_token if context is not None else None
+        state = self._start_turn(request, context, relay)
+        turn_outcome: dict[str, str] = {}
+        with self.telemetry.span_turn(state.active_agent.name, state.session_id, state.turn_id, outcome=turn_outcome):
+            for _ in range(state.budget.max_steps):
+                if state.cancellation is not None and state.cancellation.is_cancelled:
+                    state.status = "cancelled"
+                    break
+                if state.pending is not None and state.pending.pending_agent != state.active_agent.name:
+                    state.status = "error"
+                    break
+                if anyio.current_time() >= state.deadline:
+                    state.status = "budget_exceeded"
+                    break
+                tools = state.active_agent.list_tools()
+                if isinstance(self.agent, AgentGroup):
+                    tools.append(self.agent.transfer_tool)
+
+                if state.pending is not None:
+                    step_calls = list(state.pending.tool_calls)
+                else:
+                    step_calls = await self._model_step(state, tools)
+                    if state.status in ("error", "cancelled"):
+                        break
+
+                if self._budget_exceeded(state, step_calls):
+                    state.status = "budget_exceeded"
+                    if step_calls and state.pending is None:
+                        state.messages.extend(self._tool_message(self._unexecuted_call(call)) for call in step_calls)
+                    break
+
+                if not step_calls:
+                    break
+                if not await self._execute_step_calls(state, tools, step_calls):
+                    break
+            else:
+                state.status = "budget_exceeded"
+            turn_outcome["status"] = state.status
+
+        return self._finish_turn(state)
+
+    def _start_turn(
+        self,
+        request: TurnRequest,
+        context: AgentContext | None,
+        relay: _TurnRelay | None,
+    ) -> _TurnState:
+        resolved_context = context or AgentContext.current()
+        cancellation = resolved_context.cancellation_token if resolved_context is not None else None
         turn_id = request.turn_id or f"turn-{secrets.token_hex(6)}"
         session_id = request.session_id or f"sess-{secrets.token_hex(6)}"
         budget = request.budget or self.default_budget
@@ -1071,287 +389,279 @@ class AgentRuntime:
         active_agent = self._resolve_active_agent(request.agent_name)
         messages = list(request.effective_messages)
         prompt = request.effective_prompt
-        owner_id = context.identity.owner_key() if context and context.identity else None
+        owner_id = resolved_context.identity.owner_key() if resolved_context and resolved_context.identity else None
         pending = messages[-1] if messages and messages[-1].pending_agent else None
         resume_prompt = prompt if pending is not None else ""
         if pending is not None:
             active_agent = self._resolve_active_agent(pending.pending_agent)
         elif prompt:
             messages.append(AgentMessage(role="user", content=prompt))
-
-        text: list[str] = []
-        calls: list[ToolCall] = []
-        results: list[ToolResult] = []
-        seen_call_ids: set[str] = set()
-        usage: GenAiUsage | None = None
-        model_costs: list[float | None] = []
-        ticket: ConfirmationTicket | None = None
-        status: Literal["completed", "confirmation_required", "budget_exceeded", "cancelled", "error"] = "completed"
-        step_text: list[str] = []
-        replay: ProviderReplay | None = None
-        provider_key: Any = None
-        model = active_agent.model
-
-        def on_delta(delta: ModelDelta) -> None:
-            nonlocal replay
-            if delta.provider_metadata is not None and isinstance(provider_key, str):
-                replay = ProviderReplay(provider_key=provider_key, model=model, state=delta.provider_metadata)
-            event_type = delta.event_type
-            if (event_type == "delta" or event_type == "thought") and delta.text:
-                if event_type == "delta":
-                    step_text.append(delta.text)
-                if relay is not None:
-                    relay.push(
-                        AgentStreamFrame(
-                            turn_id=turn_id,
-                            event_type=event_type,
-                            agent_name=active_agent.name,
-                            text=delta.text,
-                        )
-                    )
-
-        turn_outcome: dict[str, str] = {}
-        with self.telemetry.span_turn(active_agent.name, session_id, turn_id, outcome=turn_outcome):
-            for _ in range(budget.max_steps):
-                if cancellation is not None and cancellation.is_cancelled:
-                    status = "cancelled"
-                    break
-                if pending is not None and pending.pending_agent != active_agent.name:
-                    status = "error"
-                    break
-                if anyio.current_time() >= deadline:
-                    status = "budget_exceeded"
-                    break
-                tools = active_agent.list_tools()
-                if isinstance(self.agent, AgentGroup):
-                    tools.append(self.agent.transfer_tool)
-
-                step_calls: list[ToolCall] = []
-                if pending is not None:
-                    step_calls.extend(pending.tool_calls)
-                else:
-                    if self.compaction_hook is not None:
-                        messages = list(self.compaction_hook(messages))
-                    provider = self.model_providers.get(active_agent.name, self.model_provider)
-                    step_text = []
-                    replay = None
-                    if provider is not None:
-                        model = getattr(provider, "model", active_agent.model)
-                        provider_key = getattr(provider, "replay_key", None)
-                        provider_messages = self._filter_provider_replay(messages, provider_key, model)
-                        observation: dict[str, Any] = {}
-                        try:
-                            with self.telemetry.span_model(
-                                model,
-                                agent_name=active_agent.name,
-                                system=getattr(provider, "provider_name", type(provider).__name__),
-                                operation=getattr(provider, "operation", "chat"),
-                                streaming=True,
-                            ) as observation:
-                                for delta in await self._consume_model(
-                                    provider,
-                                    provider_messages,
-                                    tools,
-                                    active_agent,
-                                    context,
-                                    deadline,
-                                    observation,
-                                    on_delta,
-                                    relay,
-                                ):
-                                    assert delta.call_id is not None and delta.tool_name is not None
-                                    step_calls.append(
-                                        ToolCall(
-                                            id=delta.call_id,
-                                            name=delta.tool_name,
-                                            arguments=delta.arguments or {},
-                                        )
-                                    )
-                        except _TurnCancelled:
-                            replay = None
-                            status = "cancelled"
-                        except Exception:
-                            _LOGGER.exception("Model provider step failed during turn %s", turn_id)
-                            replay = None
-                            status = "budget_exceeded" if anyio.current_time() >= deadline else "error"
-                        usage = self._add_usage(usage, observation.get("usage"))
-                        model_costs.append(observation.get("resolved_cost_usd"))
-                    if step_text or step_calls or replay is not None:
-                        text.extend(step_text)
-                        messages.append(
-                            AgentMessage(
-                                role="assistant",
-                                content="".join(step_text),
-                                tool_calls=tuple(step_calls),
-                                provider_replay=replay,
-                            )
-                        )
-                    if status in ("error", "cancelled"):
-                        break
-
-                if (
-                    len(calls) + len(step_calls) > budget.max_tool_calls
-                    or anyio.current_time() >= deadline
-                    or (
-                        usage is not None
-                        and (
-                            usage.input_tokens > budget.max_input_tokens
-                            or usage.output_tokens + usage.thought_tokens > budget.max_output_tokens
-                        )
-                    )
-                ):
-                    status = "budget_exceeded"
-                    if step_calls and pending is None:
-                        messages.extend(self._tool_message(self._unexecuted_call(call)) for call in step_calls)
-                    break
-
-                if not step_calls:
-                    break
-                if any(call.id in seen_call_ids for call in step_calls):
-                    status = "error"
-                    messages.extend(self._tool_message(self._unexecuted_call(call)) for call in step_calls)
-                    break
-                calls.extend(step_calls)
-                seen_call_ids.update(call.id for call in step_calls)
-                if relay is not None:
-                    for call in step_calls:
-                        relay.push(
-                            AgentStreamFrame(
-                                turn_id=turn_id,
-                                event_type="tool_call",
-                                agent_name=active_agent.name,
-                                tool_name=call.name,
-                                call_id=call.id,
-                                payload=deepcopy(call.arguments),
-                            )
-                        )
-                    if relay.congested:
-                        await relay.wait_drained()
-
-                if anyio.current_time() >= deadline:
-                    status = "budget_exceeded"
-                    if pending is None:
-                        messages.extend(self._tool_message(self._unexecuted_call(call)) for call in step_calls)
-                    break
-                if cancellation is not None and cancellation.is_cancelled:
-                    status = "cancelled"
-                    if pending is None:
-                        messages.extend(self._tool_message(self._unexecuted_call(call)) for call in step_calls)
-                    break
-                pending_ticket = self._pending_ticket(pending, owner_id, session_id)
-                stop_reason = None
-                if pending_ticket is not None and pending_ticket.status == "rejected":
-                    stop_reason = "Tool batch was rejected."
-                elif (
-                    pending is not None
-                    and pending.pending_confirmation is not None
-                    and (pending_ticket is None or pending_ticket.status in ("expired", "consumed"))
-                ):
-                    stop_reason = "The previous approval is no longer available."
-                if stop_reason is None:
-                    ticket, retained_approvals = await self._confirm_step_calls(
-                        active_agent,
-                        step_calls,
-                        confirmation_token=request.confirmation_token,
-                        retained_approvals=pending.pending_approvals if pending is not None else (),
-                        pending_ticket=pending_ticket,
-                        owner_id=owner_id,
-                        session_id=session_id,
-                        context=context,
-                    )
-                    if ticket is not None:
-                        messages[-1] = msgspec.structs.replace(
-                            messages[-1],
-                            pending_agent=active_agent.name,
-                            pending_confirmation=ticket.token,
-                            pending_approvals=retained_approvals,
-                        )
-                        status = "confirmation_required"
-                        break
-                if pending is not None:
-                    messages[-1] = self._clear_pending(pending)
-                    pending = None
-                try:
-                    if stop_reason is not None:
-                        step_results = [self._unexecuted_call(call, reason=stop_reason) for call in step_calls]
-                    else:
-                        dispatch = partial(
-                            execute_tool_calls,
-                            {tool.name: tool for tool in tools},
-                            step_calls,
-                            context=context,
-                            span_for_call=partial(self.telemetry.span_tool, agent_name=active_agent.name),
-                        )
-                        step_results = await self._await_operation(dispatch, deadline, context)
-                except (TimeoutError, _TurnCancelled) as exc:
-                    status = "cancelled" if isinstance(exc, _TurnCancelled) else "budget_exceeded"
-                    step_results = [
-                        self._unexecuted_call(call, reason="Tool execution stopped. Its outcome is unknown.")
-                        for call in step_calls
-                    ]
-                results.extend(step_results)
-                messages.extend(self._tool_message(result) for result in step_results)
-                if status in ("budget_exceeded", "cancelled"):
-                    break
-
-                if relay is not None:
-                    for result in step_results:
-                        relay.push(
-                            AgentStreamFrame(
-                                turn_id=turn_id,
-                                event_type="tool_result",
-                                agent_name=active_agent.name,
-                                tool_name=result.name,
-                                call_id=result.call_id,
-                                payload={"output": result.output, "error": result.error, "is_error": result.is_error},
-                            )
-                        )
-                    if relay.congested:
-                        await relay.wait_drained()
-                if isinstance(self.agent, AgentGroup) and active_agent.name == self.agent.default_agent:
-                    for result in step_results:
-                        if (
-                            result.name == TRANSFER_TOOL_NAME
-                            and not result.is_error
-                            and isinstance(result.output, dict)
-                            and result.output.get("transferred") is True
-                        ):
-                            target_name = result.output.get("target_agent")
-                            target = self.agent.get_agent(target_name) if isinstance(target_name, str) else None
-                            if target is not None:
-                                active_agent = target
-                                if relay is not None:
-                                    relay.push(
-                                        AgentStreamFrame(
-                                            turn_id=turn_id,
-                                            event_type="agent_transfer",
-                                            agent_name=active_agent.name,
-                                            text=f"Transferred to {active_agent.name}",
-                                        )
-                                    )
-                                break
-                if resume_prompt:
-                    messages.append(AgentMessage(role="user", content=resume_prompt))
-                    resume_prompt = ""
-            else:
-                status = "budget_exceeded"
-            turn_outcome["status"] = status
-
-        return TurnResponse(
+        return _TurnState(
             turn_id=turn_id,
             session_id=session_id,
-            agent_name=active_agent.name,
-            text="".join(text),
-            messages=tuple(messages),
-            tool_calls=tuple(calls),
-            tool_results=tuple(results),
-            confirmation_ticket=ticket,
-            status=status,
-            usage=usage,
-            cost_usd=sum(cost for cost in model_costs if cost is not None)
-            if model_costs and None not in model_costs
+            budget=budget,
+            deadline=deadline,
+            active_agent=active_agent,
+            messages=messages,
+            context=resolved_context,
+            cancellation=cancellation,
+            owner_id=owner_id,
+            pending=pending,
+            resume_prompt=resume_prompt,
+            confirmation_token=request.confirmation_token,
+            relay=relay,
+        )
+
+    async def _model_step(self, state: _TurnState, tools: list[Tool]) -> list[ToolCall]:
+        if self.compaction_hook is not None:
+            state.messages = list(self.compaction_hook(state.messages))
+        provider = self.model_providers.get(state.active_agent.name, self.model_provider)
+        state.step_text = []
+        state.replay = None
+        step_calls: list[ToolCall] = []
+        if provider is not None:
+            state.model = getattr(provider, "model", state.active_agent.model)
+            state.provider_key = getattr(provider, "replay_key", None)
+            provider_messages = self._filter_provider_replay(state.messages, state.provider_key, state.model)
+            observation: dict[str, Any] = {}
+            try:
+                with self.telemetry.span_model(
+                    state.model,
+                    agent_name=state.active_agent.name,
+                    system=getattr(provider, "provider_name", type(provider).__name__),
+                    operation=getattr(provider, "operation", "chat"),
+                    streaming=True,
+                ) as observation:
+                    for delta in await self._consume_model(
+                        provider,
+                        provider_messages,
+                        tools,
+                        state.active_agent,
+                        state.context,
+                        state.deadline,
+                        observation,
+                        state.on_delta,
+                        state.relay,
+                    ):
+                        assert delta.call_id is not None and delta.tool_name is not None
+                        step_calls.append(
+                            ToolCall(
+                                id=delta.call_id,
+                                name=delta.tool_name,
+                                arguments=delta.arguments or {},
+                            )
+                        )
+            except _TurnCancelled:
+                state.replay = None
+                state.status = "cancelled"
+            except Exception:
+                _LOGGER.exception("Model provider step failed during turn %s", state.turn_id)
+                state.replay = None
+                state.status = "budget_exceeded" if anyio.current_time() >= state.deadline else "error"
+            state.usage = self._add_usage(state.usage, observation.get("usage"))
+            state.model_costs.append(observation.get("resolved_cost_usd"))
+        if state.step_text or step_calls or state.replay is not None:
+            state.text.extend(state.step_text)
+            state.messages.append(
+                AgentMessage(
+                    role="assistant",
+                    content="".join(state.step_text),
+                    tool_calls=tuple(step_calls),
+                    provider_replay=state.replay,
+                )
+            )
+        return step_calls
+
+    async def _execute_step_calls(
+        self,
+        state: _TurnState,
+        tools: list[Tool],
+        step_calls: list[ToolCall],
+    ) -> bool:
+        if any(call.id in state.seen_call_ids for call in step_calls):
+            state.status = "error"
+            state.messages.extend(self._tool_message(self._unexecuted_call(call)) for call in step_calls)
+            return False
+        state.calls.extend(step_calls)
+        state.seen_call_ids.update(call.id for call in step_calls)
+        await self._emit_tool_calls(state, step_calls)
+
+        if anyio.current_time() >= state.deadline:
+            state.status = "budget_exceeded"
+            if state.pending is None:
+                state.messages.extend(self._tool_message(self._unexecuted_call(call)) for call in step_calls)
+            return False
+        if state.cancellation is not None and state.cancellation.is_cancelled:
+            state.status = "cancelled"
+            if state.pending is None:
+                state.messages.extend(self._tool_message(self._unexecuted_call(call)) for call in step_calls)
+            return False
+
+        stop_reason = await self._authorize_step_calls(state, step_calls)
+        if state.status == "confirmation_required":
+            return False
+        if state.pending is not None:
+            state.messages[-1] = self._clear_pending(state.pending)
+            state.pending = None
+
+        try:
+            if stop_reason is not None:
+                step_results = [self._unexecuted_call(call, reason=stop_reason) for call in step_calls]
+            else:
+                dispatch = partial(
+                    execute_tool_calls,
+                    {tool.name: tool for tool in tools},
+                    step_calls,
+                    context=state.context,
+                    span_for_call=partial(self.telemetry.span_tool, agent_name=state.active_agent.name),
+                )
+                step_results = await self._await_operation(dispatch, state.deadline, state.context)
+        except (TimeoutError, _TurnCancelled) as exc:
+            state.status = "cancelled" if isinstance(exc, _TurnCancelled) else "budget_exceeded"
+            step_results = [
+                self._unexecuted_call(call, reason="Tool execution stopped. Its outcome is unknown.")
+                for call in step_calls
+            ]
+        state.results.extend(step_results)
+        state.messages.extend(self._tool_message(result) for result in step_results)
+        if state.status in ("budget_exceeded", "cancelled"):
+            return False
+
+        await self._emit_tool_results(state, step_results)
+        self._apply_agent_transfer(state, step_results)
+        if state.resume_prompt:
+            state.messages.append(AgentMessage(role="user", content=state.resume_prompt))
+            state.resume_prompt = ""
+        return True
+
+    async def _authorize_step_calls(self, state: _TurnState, step_calls: list[ToolCall]) -> str | None:
+        pending = state.pending
+        pending_ticket = self._pending_ticket(pending, state.owner_id, state.session_id)
+        if pending_ticket is not None and pending_ticket.status == "rejected":
+            return "Tool batch was rejected."
+        if (
+            pending is not None
+            and pending.pending_confirmation is not None
+            and (pending_ticket is None or pending_ticket.status in ("expired", "consumed"))
+        ):
+            return "The previous approval is no longer available."
+        ticket, retained_approvals = await self._confirm_step_calls(
+            state.active_agent,
+            step_calls,
+            confirmation_token=state.confirmation_token,
+            retained_approvals=pending.pending_approvals if pending is not None else (),
+            pending_ticket=pending_ticket,
+            owner_id=state.owner_id,
+            session_id=state.session_id,
+            context=state.context,
+        )
+        if ticket is not None:
+            state.ticket = ticket
+            state.messages[-1] = msgspec.structs.replace(
+                state.messages[-1],
+                pending_agent=state.active_agent.name,
+                pending_confirmation=ticket.token,
+                pending_approvals=retained_approvals,
+            )
+            state.status = "confirmation_required"
+        return None
+
+    def _apply_agent_transfer(self, state: _TurnState, step_results: Sequence[ToolResult]) -> None:
+        if not (isinstance(self.agent, AgentGroup) and state.active_agent.name == self.agent.default_agent):
+            return
+        for result in step_results:
+            if (
+                result.name == TRANSFER_TOOL_NAME
+                and not result.is_error
+                and isinstance(result.output, dict)
+                and result.output.get("transferred") is True
+            ):
+                target_name = result.output.get("target_agent")
+                target = self.agent.get_agent(target_name) if isinstance(target_name, str) else None
+                if target is not None:
+                    state.active_agent = target
+                    if state.relay is not None:
+                        state.relay.push(
+                            AgentStreamFrame(
+                                turn_id=state.turn_id,
+                                event_type="agent_transfer",
+                                agent_name=state.active_agent.name,
+                                text=f"Transferred to {state.active_agent.name}",
+                            )
+                        )
+                    break
+
+    @staticmethod
+    def _finish_turn(state: _TurnState) -> TurnResponse:
+        return TurnResponse(
+            turn_id=state.turn_id,
+            session_id=state.session_id,
+            agent_name=state.active_agent.name,
+            text="".join(state.text),
+            messages=tuple(state.messages),
+            tool_calls=tuple(state.calls),
+            tool_results=tuple(state.results),
+            confirmation_ticket=state.ticket,
+            status=state.status,
+            usage=state.usage,
+            cost_usd=sum(cost for cost in state.model_costs if cost is not None)
+            if state.model_costs and None not in state.model_costs
             else None,
         )
+
+    @staticmethod
+    def _budget_exceeded(state: _TurnState, step_calls: Sequence[ToolCall]) -> bool:
+        budget = state.budget
+        usage = state.usage
+        return (
+            len(state.calls) + len(step_calls) > budget.max_tool_calls
+            or anyio.current_time() >= state.deadline
+            or (
+                usage is not None
+                and (
+                    usage.input_tokens > budget.max_input_tokens
+                    or usage.output_tokens + usage.thought_tokens > budget.max_output_tokens
+                )
+            )
+        )
+
+    @staticmethod
+    async def _emit_tool_calls(state: _TurnState, step_calls: Sequence[ToolCall]) -> None:
+        relay = state.relay
+        if relay is None:
+            return
+        for call in step_calls:
+            relay.push(
+                AgentStreamFrame(
+                    turn_id=state.turn_id,
+                    event_type="tool_call",
+                    agent_name=state.active_agent.name,
+                    tool_name=call.name,
+                    call_id=call.id,
+                    payload=deepcopy(call.arguments),
+                )
+            )
+        if relay.congested:
+            await relay.wait_drained()
+
+    @staticmethod
+    async def _emit_tool_results(state: _TurnState, step_results: Sequence[ToolResult]) -> None:
+        relay = state.relay
+        if relay is None:
+            return
+        for result in step_results:
+            relay.push(
+                AgentStreamFrame(
+                    turn_id=state.turn_id,
+                    event_type="tool_result",
+                    agent_name=state.active_agent.name,
+                    tool_name=result.name,
+                    call_id=result.call_id,
+                    payload={"output": result.output, "error": result.error, "is_error": result.is_error},
+                )
+            )
+        if relay.congested:
+            await relay.wait_drained()
 
     async def _consume_model(
         self,
@@ -1371,91 +681,118 @@ class AgentRuntime:
         )
         instruction = agent.system_instruction
         start = time.perf_counter()
-        progress = False
-        calls: dict[str, ModelDelta] = {}
-
-        def accept(delta: ModelDelta) -> None:
-            nonlocal progress
-            if delta.raw_started:
-                return
-            if delta.usage is not None:
-                observation["usage"] = self._add_usage(observation["usage"], delta.usage)
-            if delta.response_model is not None:
-                observation["response_model"] = delta.response_model
-            if delta.finish_reason is not None:
-                observation["finish_reason"] = delta.finish_reason
-            if delta.cost_usd is not None:
-                observation["cost_usd"] = delta.cost_usd
-            if not progress and (
-                delta.text
-                or delta.usage is not None
-                or delta.provider_metadata is not None
-                or delta.cost_usd is not None
-            ):
-                progress = True
-            if delta.event_type != "tool_call":
-                on_delta(delta)
-                return
-            if (
-                not isinstance(delta.call_id, str)
-                or not delta.call_id
-                or not isinstance(delta.tool_name, str)
-                or not delta.tool_name
-                or (delta.arguments is not None and not isinstance(delta.arguments, dict))
-                or delta.call_id in calls
-            ):
-                raise ValueError("Model produced an invalid or duplicate tool call")
-            calls[delta.call_id] = msgspec.structs.replace(delta, provider_metadata=None)
-            if delta.provider_metadata is not None:
-                on_delta(ModelDelta(event_type="usage", provider_metadata=delta.provider_metadata))
-
-        async def consume() -> None:
-            stream: AsyncIterator[Any] = (
-                cast(ModelProvider, provider).stream_chat(messages, tools, instruction, context=context)
-                if start_batches is None
-                else start_batches(messages, tools, instruction, context=context)
-            )
-            try:
-                if start_batches is None:
-                    async for delta in stream:
-                        if "time_to_first_chunk_seconds" not in observation:
-                            observation["time_to_first_chunk_seconds"] = time.perf_counter() - start
-                        accept(delta)
-                        if relay is not None and relay.congested:
-                            await relay.wait_drained()
-                else:
-                    async for batch in stream:
-                        if batch and "time_to_first_chunk_seconds" not in observation:
-                            observation["time_to_first_chunk_seconds"] = time.perf_counter() - start
-                        for delta in batch:
-                            accept(delta)
-                        if relay is not None and relay.congested:
-                            await relay.wait_drained()
-            finally:
-                close = getattr(stream, "aclose", None)
-                if close is not None:
-                    await close()
-
-        attempt = 0
+        attempt_index = 0
         while True:
-            observation["attempt"] = attempt + 1
-            progress = False
-            calls.clear()
+            observation["attempt"] = attempt_index + 1
+            attempt = _ModelAttempt()
+            consume = partial(
+                self._consume_model_stream,
+                provider,
+                start_batches,
+                messages,
+                tools,
+                instruction,
+                context,
+                start,
+                attempt,
+                observation,
+                on_delta,
+                relay,
+            )
             try:
                 await self._await_operation(consume, deadline, context)
             except Exception as exc:
-                delay = self.retry_policy.compute_delay(attempt)
+                delay = self.retry_policy.compute_delay(attempt_index)
                 if (
-                    progress
-                    or attempt + 1 >= self.retry_policy.max_attempts
+                    attempt.progress
+                    or attempt_index + 1 >= self.retry_policy.max_attempts
                     or anyio.current_time() + delay >= deadline
                     or not self._is_retryable(exc)
                 ):
                     raise
                 await self._await_operation(partial(anyio.sleep, delay), deadline, context)
-                attempt += 1
+                attempt_index += 1
             else:
-                return list(calls.values())
+                return list(attempt.calls.values())
+
+    async def _consume_model_stream(
+        self,
+        provider: ModelProvider | BatchedModelProvider,
+        start_batches: Callable[..., AsyncIterator[Sequence[ModelDelta]]] | None,
+        messages: Sequence[AgentMessage],
+        tools: list[Tool],
+        instruction: str,
+        context: AgentContext | None,
+        start: float,
+        attempt: _ModelAttempt,
+        observation: dict[str, Any],
+        on_delta: Callable[[ModelDelta], None],
+        relay: _TurnRelay | None,
+    ) -> None:
+        stream: AsyncIterator[Any] = (
+            cast(ModelProvider, provider).stream_chat(messages, tools, instruction, context=context)
+            if start_batches is None
+            else start_batches(messages, tools, instruction, context=context)
+        )
+        accept = self._accept_model_delta
+        try:
+            if start_batches is None:
+                async for delta in stream:
+                    if "time_to_first_chunk_seconds" not in observation:
+                        observation["time_to_first_chunk_seconds"] = time.perf_counter() - start
+                    accept(delta, attempt, observation, on_delta)
+                    if relay is not None and relay.congested:
+                        await relay.wait_drained()
+            else:
+                async for batch in stream:
+                    if batch and "time_to_first_chunk_seconds" not in observation:
+                        observation["time_to_first_chunk_seconds"] = time.perf_counter() - start
+                    for delta in batch:
+                        accept(delta, attempt, observation, on_delta)
+                    if relay is not None and relay.congested:
+                        await relay.wait_drained()
+        finally:
+            close = getattr(stream, "aclose", None)
+            if close is not None:
+                await close()
+
+    @classmethod
+    def _accept_model_delta(
+        cls,
+        delta: ModelDelta,
+        attempt: _ModelAttempt,
+        observation: dict[str, Any],
+        on_delta: Callable[[ModelDelta], None],
+    ) -> None:
+        if delta.raw_started:
+            return
+        if delta.usage is not None:
+            observation["usage"] = cls._add_usage(observation["usage"], delta.usage)
+        if delta.response_model is not None:
+            observation["response_model"] = delta.response_model
+        if delta.finish_reason is not None:
+            observation["finish_reason"] = delta.finish_reason
+        if delta.cost_usd is not None:
+            observation["cost_usd"] = delta.cost_usd
+        if not attempt.progress and (
+            delta.text or delta.usage is not None or delta.provider_metadata is not None or delta.cost_usd is not None
+        ):
+            attempt.progress = True
+        if delta.event_type != "tool_call":
+            on_delta(delta)
+            return
+        if (
+            not isinstance(delta.call_id, str)
+            or not delta.call_id
+            or not isinstance(delta.tool_name, str)
+            or not delta.tool_name
+            or (delta.arguments is not None and not isinstance(delta.arguments, dict))
+            or delta.call_id in attempt.calls
+        ):
+            raise ValueError("Model produced an invalid or duplicate tool call")
+        attempt.calls[delta.call_id] = msgspec.structs.replace(delta, provider_metadata=None)
+        if delta.provider_metadata is not None:
+            on_delta(ModelDelta(event_type="usage", provider_metadata=delta.provider_metadata))
 
     @staticmethod
     async def _await_operation[T](
@@ -1591,11 +928,11 @@ class AgentRuntime:
         *,
         confirmation_token: str | None,
         retained_approvals: tuple[str, ...],
-        pending_ticket: ConfirmationTicket | None,
+        pending_ticket: _confirmation.ConfirmationTicket | None,
         owner_id: str | None,
         session_id: str,
         context: AgentContext | None = None,
-    ) -> tuple[ConfirmationTicket | None, tuple[str, ...]]:
+    ) -> tuple[_confirmation.ConfirmationTicket | None, tuple[str, ...]]:
         candidates = dict.fromkeys(retained_approvals)
         if confirmation_token is not None:
             candidates[confirmation_token] = None
@@ -1650,7 +987,7 @@ class AgentRuntime:
 
     def _pending_ticket(
         self, pending: AgentMessage | None, owner_id: str | None, session_id: str
-    ) -> ConfirmationTicket | None:
+    ) -> _confirmation.ConfirmationTicket | None:
         if pending is None or pending.pending_confirmation is None:
             return None
         ticket = self.confirmation_gate.get_ticket(pending.pending_confirmation)
@@ -1665,3 +1002,186 @@ class AgentRuntime:
     @staticmethod
     def _clear_pending(message: AgentMessage) -> AgentMessage:
         return msgspec.structs.replace(message, pending_agent=None, pending_confirmation=None, pending_approvals=())
+
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class _TurnCancelled(Exception):
+    """An agent context explicitly cancelled its own turn."""
+
+
+class _TurnRelay:
+    """Frame queue between one turn producer and one stream consumer on one event loop."""
+
+    __slots__ = ("_closed", "_items", "_limit", "_reader", "_writer")
+
+    def __init__(self, limit: int = 64) -> None:
+        self._closed = False
+        self._items: deque[AgentStreamFrame] = deque()
+        self._limit = limit
+        self._reader: asyncio.Future[None] | None = None
+        self._writer: asyncio.Future[None] | None = None
+
+    @property
+    def congested(self) -> bool:
+        """Whether the queue holds at least `limit` frames."""
+        return len(self._items) >= self._limit
+
+    def push(self, frame: AgentStreamFrame) -> None:
+        """Queue a frame and wake a parked consumer."""
+        self._items.append(frame)
+        reader = self._reader
+        if reader is not None:
+            self._reader = None
+            if not reader.done():
+                reader.set_result(None)
+
+    async def wait_drained(self) -> None:
+        """Park the producer until the consumer takes the queue or the relay closes."""
+        while len(self._items) >= self._limit and not self._closed:
+            writer = self._writer = asyncio.get_running_loop().create_future()
+            try:
+                await writer
+            finally:
+                if self._writer is writer:
+                    self._writer = None
+
+    def close(self) -> None:
+        """Mark the end of the turn and wake both sides."""
+        self._closed = True
+        for waiter in (self._reader, self._writer):
+            if waiter is not None and not waiter.done():
+                waiter.set_result(None)
+        self._reader = self._writer = None
+
+    async def take(self) -> Sequence[AgentStreamFrame]:
+        """Return every queued frame, or an empty sequence once the relay is closed and empty."""
+        items = self._items
+        while not items:
+            if self._closed:
+                return ()
+            reader = self._reader = asyncio.get_running_loop().create_future()
+            try:
+                await reader
+            finally:
+                if self._reader is reader:
+                    self._reader = None
+        frames = tuple(items)
+        items.clear()
+        writer = self._writer
+        if writer is not None:
+            self._writer = None
+            if not writer.done():
+                writer.set_result(None)
+        return frames
+
+
+class _TurnState:
+    """Mutable per-turn state shared across AgentRuntime execution steps."""
+
+    __slots__ = (
+        "active_agent",
+        "budget",
+        "calls",
+        "cancellation",
+        "confirmation_token",
+        "context",
+        "deadline",
+        "messages",
+        "model",
+        "model_costs",
+        "owner_id",
+        "pending",
+        "provider_key",
+        "relay",
+        "replay",
+        "results",
+        "resume_prompt",
+        "seen_call_ids",
+        "session_id",
+        "status",
+        "step_text",
+        "text",
+        "ticket",
+        "turn_id",
+        "usage",
+    )
+
+    def __init__(
+        self,
+        *,
+        turn_id: str,
+        session_id: str,
+        budget: TurnBudget,
+        deadline: float,
+        active_agent: Agent,
+        messages: list[AgentMessage],
+        context: AgentContext | None,
+        cancellation: CancellationToken | None,
+        owner_id: str | None,
+        pending: AgentMessage | None,
+        resume_prompt: str,
+        confirmation_token: str | None,
+        relay: _TurnRelay | None,
+    ) -> None:
+        self.turn_id = turn_id
+        self.session_id = session_id
+        self.budget = budget
+        self.deadline = deadline
+        self.active_agent = active_agent
+        self.messages = messages
+        self.context = context
+        self.cancellation = cancellation
+        self.owner_id = owner_id
+        self.pending = pending
+        self.resume_prompt = resume_prompt
+        self.confirmation_token = confirmation_token
+        self.relay = relay
+        self.text: list[str] = []
+        self.calls: list[ToolCall] = []
+        self.results: list[ToolResult] = []
+        self.seen_call_ids: set[str] = set()
+        self.usage: GenAiUsage | None = None
+        self.model_costs: list[float | None] = []
+        self.ticket: _confirmation.ConfirmationTicket | None = None
+        self.status: Literal["completed", "confirmation_required", "budget_exceeded", "cancelled", "error"] = (
+            "completed"
+        )
+        self.step_text: list[str] = []
+        self.replay: ProviderReplay | None = None
+        self.provider_key: Any = None
+        self.model = active_agent.model
+
+    def on_delta(self, delta: ModelDelta) -> None:
+        """Record text, replay metadata, and stream frames for one model delta."""
+        if delta.provider_metadata is not None and isinstance(self.provider_key, str):
+            self.replay = ProviderReplay(
+                provider_key=self.provider_key,
+                model=self.model,
+                state=delta.provider_metadata,
+            )
+        event_type = delta.event_type
+        if (event_type == "delta" or event_type == "thought") and delta.text:
+            if event_type == "delta":
+                self.step_text.append(delta.text)
+            relay = self.relay
+            if relay is not None:
+                relay.push(
+                    AgentStreamFrame(
+                        turn_id=self.turn_id,
+                        event_type=event_type,
+                        agent_name=self.active_agent.name,
+                        text=delta.text,
+                    )
+                )
+
+
+class _ModelAttempt:
+    """Mutable per-attempt progress and validated tool calls for one model stream."""
+
+    __slots__ = ("calls", "progress")
+
+    def __init__(self) -> None:
+        self.calls: dict[str, ModelDelta] = {}
+        self.progress = False

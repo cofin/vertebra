@@ -8,6 +8,7 @@ import secrets
 from datetime import UTC, datetime
 from typing import Any
 
+from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import (
     AgentCard,
     AgentInterface,
@@ -18,7 +19,7 @@ from vertebra.agent.a2a.models import (
     TaskStatus,
     TextPart,
 )
-from vertebra.agent.a2a.service import A2AConfig, A2AService
+from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.mcp.service import MCPCore
 

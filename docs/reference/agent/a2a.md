@@ -15,7 +15,7 @@ and discovery signing. See [A2A, WebMCP & Workflows](../../usage/a2a-and-workflo
       heading_level: 4
       members: false
 
-::: vertebra.agent.a2a.service.A2AConfig
+::: vertebra.agent.a2a.config.A2AConfig
     options:
       heading_level: 4
       members: false
@@ -45,7 +45,7 @@ implements for event-driven streams, replay buffer cleanup, and indexed listing.
         - task_page
         - next_event_id
 
-::: vertebra.agent.a2a.service.PushNotificationDispatcher
+::: vertebra.agent.a2a.push.PushNotificationDispatcher
     options:
       heading_level: 4
       members:

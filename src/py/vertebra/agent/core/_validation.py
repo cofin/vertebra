@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vertebra.utils.validation import contains_control_or_whitespace
 
+if TYPE_CHECKING:
+    from vertebra.agent.mcp.models import MCPConfig
+
 __all__ = (
+    "cors_allow_origin",
     "match_allowed_host",
+    "origin_allowed",
     "require_non_negative_finite",
     "require_non_negative_int",
     "require_positive_finite",
@@ -130,3 +135,24 @@ def match_allowed_host(host: str | None, allowed_hosts: Sequence[str]) -> bool:
         elif normalized_host == normalized_pattern:
             return True
     return False
+
+
+def origin_allowed(origin: str | None, host: str | None, allowed_origins: Sequence[str]) -> bool:
+    """Return True when ``origin`` is absent, explicitly allowed, or same-origin with ``host``."""
+    if not origin:
+        return True
+    if not origin.isascii() or contains_control_or_whitespace(origin):
+        return False
+    if "*" in allowed_origins or origin in allowed_origins:
+        return True
+    return bool(host and (origin == f"http://{host}" or origin == f"https://{host}"))
+
+
+def cors_allow_origin(origin: str | None, host: str | None, config: MCPConfig) -> str:
+    """Return the ``Access-Control-Allow-Origin`` value for an allowed request."""
+    if not origin or not origin.isascii() or contains_control_or_whitespace(origin):
+        return "*"
+    allowed = config.allowed_origins
+    if origin in allowed or (host and origin in {f"http://{host}", f"https://{host}"}):
+        return origin
+    return "*"

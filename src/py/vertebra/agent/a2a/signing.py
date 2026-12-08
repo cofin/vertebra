@@ -10,6 +10,8 @@ import hmac
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+import msgspec
+
 from vertebra.agent.a2a.models import AgentCard, AgentCardSignature
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_sorted
@@ -66,18 +68,7 @@ class AgentCardSigner:
             signature=sig_b64,
         )
 
-        return AgentCard(
-            name=card.name,
-            description=card.description,
-            version=card.version,
-            supported_interfaces=card.supported_interfaces,
-            capabilities=card.capabilities,
-            default_input_modes=card.default_input_modes,
-            default_output_modes=card.default_output_modes,
-            skills=card.skills,
-            provider=card.provider,
-            signatures=(card_sig,),
-        )
+        return msgspec.structs.replace(card, signatures=(card_sig,))
 
     @classmethod
     def verify(cls, card: AgentCard, secret: bytes | str) -> bool:

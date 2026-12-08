@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 
+from vertebra.agent.confirmation import ConfirmationGate as RuntimeConfirmationGate
 from vertebra.agent.core import AgentContext, CallerIdentity, PermissionDeniedError, ToolSpec, tool
 from vertebra.agent.mcp import SkillController, ToolRegistry, mcp_tool
-from vertebra.agent.runtime import ConfirmationGate as RuntimeConfirmationGate
 from vertebra.db.adapters.bigquery.tools import BigQueryToolProvider
 from vertebra.db.adapters.spanner.tools import SpannerToolProvider
 from vertebra.extensions.apex import (

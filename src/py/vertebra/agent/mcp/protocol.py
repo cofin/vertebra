@@ -11,6 +11,24 @@ from urllib.parse import unquote
 
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 
+__all__ = (
+    "CLIENT_CAPABILITIES_META",
+    "CLIENT_INFO_META",
+    "LOG_LEVEL_META",
+    "MCP_HTTP_ACCEPT",
+    "MCP_NAME_FIELDS",
+    "PROTOCOL_VERSION_META",
+    "SERVER_INFO_META",
+    "SESSION_NAME_FIELDS",
+    "MCPParameterHeaders",
+    "compile_mcp_parameter_headers",
+    "decode_mcp_header_value",
+    "decode_session_header_value",
+    "encode_mcp_header_value",
+    "mcp_parameter_headers",
+    "stateless_request_meta",
+)
+
 PROTOCOL_VERSION_META = "io.modelcontextprotocol/protocolVersion"
 CLIENT_INFO_META = "io.modelcontextprotocol/clientInfo"
 CLIENT_CAPABILITIES_META = "io.modelcontextprotocol/clientCapabilities"
@@ -29,34 +47,6 @@ SESSION_NAME_FIELDS = {
 }
 MCP_HTTP_ACCEPT = "application/json, text/event-stream"
 
-_BASE64_PREFIX = "=?base64?"
-_BASE64_SUFFIX = "?="
-_MIN_BASE64_SENTINEL_LEN = len(_BASE64_PREFIX) + len(_BASE64_SUFFIX)
-_HEADER_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
-_PLAIN_HEADER_VALUE = re.compile(r"[\t -~]*")
-_MAX_SAFE_INTEGER = (1 << 53) - 1
-_MAX_SCHEMA_DEPTH = 64
-_MAX_SCHEMA_VISITS = 10_000
-_HEADER_TYPES = {"string": str, "integer": int, "boolean": bool}
-_UNREACHABLE_CHILDREN = (
-    "items",
-    "prefixItems",
-    "contains",
-    "additionalProperties",
-    "unevaluatedProperties",
-    "unevaluatedItems",
-    "propertyNames",
-    "patternProperties",
-    "dependentSchemas",
-    "allOf",
-    "anyOf",
-    "oneOf",
-    "not",
-    "if",
-    "then",
-    "else",
-)
-
 type MCPParameterHeaders = tuple[tuple[str, tuple[str, ...], type[str] | type[int] | type[bool]], ...]
 
 
@@ -74,10 +64,6 @@ def stateless_request_meta(
     if client_info is not None:
         result[CLIENT_INFO_META] = dict(client_info)
     return result
-
-
-def _is_plain_header_value(value: str) -> bool:
-    return value == value.strip(" \t") and _PLAIN_HEADER_VALUE.fullmatch(value) is not None
 
 
 def encode_mcp_header_value(value: str) -> str:
@@ -123,42 +109,6 @@ def decode_session_header_value(value: str) -> str:
         )
     except (ValueError, LookupError, HeaderParseError):
         return value
-
-
-def _resolve_header_value_type(raw_type: Any) -> type[str] | type[int] | type[bool] | None:
-    """Extract the scalar header type from a JSON Schema 2020-12 string or list-valued ``type``."""
-    if isinstance(raw_type, str):
-        return _HEADER_TYPES.get(raw_type)
-    if isinstance(raw_type, list) and raw_type and all(isinstance(item, str) for item in raw_type):
-        non_null = [item for item in raw_type if item != "null"]
-        if len(non_null) == 1:
-            return _HEADER_TYPES.get(non_null[0])
-    return None
-
-
-def _resolve_local_ref(root: Mapping[str, Any], ref: str) -> Mapping[str, Any] | None:
-    """Resolve an RFC 6901 local JSON Pointer fragment (with percent-decoding and ``~1``/``~0`` unescaping)."""
-    if ref == "#":
-        return root
-    if not ref.startswith("#/"):
-        return None
-    current: Any = root
-    for raw_token in ref[2:].split("/"):
-        token = unquote(raw_token).replace("~1", "/").replace("~0", "~")
-        if isinstance(current, Mapping):
-            if token not in current:
-                return None
-            current = current[token]
-        elif isinstance(current, list):
-            if not token.isascii() or not token.isdigit():
-                return None
-            idx = int(token)
-            if idx >= len(current):
-                return None
-            current = current[idx]
-        else:
-            return None
-    return current if isinstance(current, Mapping) else None
 
 
 def is_valid_mcp_header_name(name: Any) -> bool:
@@ -301,3 +251,72 @@ def mcp_parameter_headers(
         field = ("true" if value else "false") if expected_type is bool else str(value)
         headers[name] = encode_mcp_header_value(field)
     return headers
+
+
+_BASE64_PREFIX = "=?base64?"
+_BASE64_SUFFIX = "?="
+_MIN_BASE64_SENTINEL_LEN = len(_BASE64_PREFIX) + len(_BASE64_SUFFIX)
+_HEADER_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+_PLAIN_HEADER_VALUE = re.compile(r"[\t -~]*")
+_MAX_SAFE_INTEGER = (1 << 53) - 1
+_MAX_SCHEMA_DEPTH = 64
+_MAX_SCHEMA_VISITS = 10_000
+_HEADER_TYPES = {"string": str, "integer": int, "boolean": bool}
+_UNREACHABLE_CHILDREN = (
+    "items",
+    "prefixItems",
+    "contains",
+    "additionalProperties",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "propertyNames",
+    "patternProperties",
+    "dependentSchemas",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "if",
+    "then",
+    "else",
+)
+
+
+def _is_plain_header_value(value: str) -> bool:
+    return value == value.strip(" \t") and _PLAIN_HEADER_VALUE.fullmatch(value) is not None
+
+
+def _resolve_header_value_type(raw_type: Any) -> type[str] | type[int] | type[bool] | None:
+    """Extract the scalar header type from a JSON Schema 2020-12 string or list-valued ``type``."""
+    if isinstance(raw_type, str):
+        return _HEADER_TYPES.get(raw_type)
+    if isinstance(raw_type, list) and raw_type and all(isinstance(item, str) for item in raw_type):
+        non_null = [item for item in raw_type if item != "null"]
+        if len(non_null) == 1:
+            return _HEADER_TYPES.get(non_null[0])
+    return None
+
+
+def _resolve_local_ref(root: Mapping[str, Any], ref: str) -> Mapping[str, Any] | None:
+    """Resolve an RFC 6901 local JSON Pointer fragment (with percent-decoding and ``~1``/``~0`` unescaping)."""
+    if ref == "#":
+        return root
+    if not ref.startswith("#/"):
+        return None
+    current: Any = root
+    for raw_token in ref[2:].split("/"):
+        token = unquote(raw_token).replace("~1", "/").replace("~0", "~")
+        if isinstance(current, Mapping):
+            if token not in current:
+                return None
+            current = current[token]
+        elif isinstance(current, list):
+            if not token.isascii() or not token.isdigit():
+                return None
+            idx = int(token)
+            if idx >= len(current):
+                return None
+            current = current[idx]
+        else:
+            return None
+    return current if isinstance(current, Mapping) else None

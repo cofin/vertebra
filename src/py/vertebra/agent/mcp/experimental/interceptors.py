@@ -1,6 +1,5 @@
 """Tool request interception subset of the pinned C# provider protocol."""
 
-import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
@@ -9,10 +8,19 @@ from typing import Any, Literal, TypeGuard
 import anyio
 import msgspec
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding
+
+__all__ = [
+    "INTERCEPTORS_EXTENSION",
+    "INTERCEPTORS_REVISION",
+    "INTERCEPTORS_SOURCE",
+    "Interceptor",
+    "InterceptorsBinding",
+]
 
 INTERCEPTORS_EXTENSION = "io.modelcontextprotocol/interceptors"
 INTERCEPTORS_REVISION = "b488d14e34564dbe4e325632bd73d5f29b25af78"
@@ -20,9 +28,6 @@ INTERCEPTORS_SOURCE = (
     "https://github.com/modelcontextprotocol/experimental-ext-interceptors/blob/"
     f"{INTERCEPTORS_REVISION}/csharp/sdk/README.md"
 )
-_EVENT = "tools/call"
-_PHASE = "request"
-_KINDS = frozenset({"validation", "mutation", "sink"})
 logger = logging.getLogger(__name__)
 
 type InterceptorKind = Literal["validation", "mutation", "sink"]
@@ -139,8 +144,7 @@ class InterceptorsBinding:
         return await self._invoke(item, invocation, context, min(timeout, self._timeout_ms))
 
     async def _allowed(self, name: str, context: AgentContext) -> bool:
-        decision = self._authorize(name, context)
-        return await decision if inspect.isawaitable(decision) else decision
+        return await maybe_await(self._authorize(name, context))
 
     async def _process(self, tool: str, arguments: Mapping[str, Any], context: AgentContext) -> dict[str, Any]:
         payload: dict[str, Any] = {"name": tool, "arguments": dict(arguments)}
@@ -206,8 +210,7 @@ class InterceptorsBinding:
         target = envelope["payload"]["name"]
         try:
             with anyio.fail_after(timeout_ms / 1000):
-                output = item.invoke(envelope, context)
-                result = await output if inspect.isawaitable(output) else output
+                result = await maybe_await(item.invoke(envelope, context))
         except TimeoutError as exc:
             raise JSONRPCException(JSONRPCError(code=-32000, message="Interceptor timed out")) from exc
         except Exception as exc:
@@ -224,6 +227,11 @@ class InterceptorsBinding:
         if item.kind == "mutation" and result[flag] and (not _valid_payload(payload) or payload["name"] != target):
             raise JSONRPCException(JSONRPCError(code=INTERNAL_ERROR, message="Invalid interceptor mutation"))
         return {**result, "type": item.kind, "phase": _PHASE, "interceptor": item.name}
+
+
+_EVENT = "tools/call"
+_PHASE = "request"
+_KINDS = frozenset({"validation", "mutation", "sink"})
 
 
 def _valid_payload(payload: Any) -> TypeGuard[dict[str, Any]]:
@@ -251,12 +259,3 @@ def _blocks(result: dict[str, Any]) -> bool:
 
 def _invalid(message: str) -> JSONRPCException:
     return JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=message))
-
-
-__all__ = [
-    "INTERCEPTORS_EXTENSION",
-    "INTERCEPTORS_REVISION",
-    "INTERCEPTORS_SOURCE",
-    "Interceptor",
-    "InterceptorsBinding",
-]

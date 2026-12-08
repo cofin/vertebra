@@ -1,7 +1,8 @@
 """Project an on-server SkillCatalog onto the pinned MCP Skills beta protocol."""
 
+from __future__ import annotations
+
 import base64
-import inspect
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -9,6 +10,7 @@ from urllib.parse import quote, unquote
 
 import msgspec
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
@@ -29,42 +31,7 @@ from vertebra.agent.mcp.skills import (
 )
 from vertebra.utils.serializers import encode_json
 
-_REVISION = "ba23984ab9859c88663d1ce1d93fa81942cae5a2"
-_SOURCE = f"https://github.com/modelcontextprotocol/ext-skills/blob/{_REVISION}/specification/beta/skills.mdx"
-_META_PREFIX = "io.modelcontextprotocol.skills/"
-_SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-_MAX_RESOURCES = 512
-_MAX_BYTES = 16 * 1024 * 1024
-_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-
-type _Path = tuple[str, ...]
-
-
-class _Package(msgspec.Struct, frozen=True, gc=False):
-    skill: Skill
-    root: _Path
-    frontmatter: dict[str, Any]
-    files: dict[_Path, SkillFile]
-    directories: set[_Path]
-
-
-class _PackageIndex(msgspec.Struct, frozen=True, gc=False):
-    """Packages and derived maps built once per catalog generation."""
-
-    generation: int
-    packages: tuple[_Package, ...]
-    conflicted: frozenset[_Path]
-    files: dict[_Path, tuple[_Package, SkillFile]]
-    directories: frozenset[_Path]
-    entries: dict[_Path, dict[str, Any]]
-    resources: tuple[ResourceEntry, ...]
-
-
-class _Visible(msgspec.Struct, frozen=True, gc=False):
-    """Packages and file map visible to one caller."""
-
-    packages: tuple[_Package, ...]
-    files: dict[_Path, tuple[_Package, SkillFile]]
+__all__ = ("SkillsBinding",)
 
 
 class SkillsBinding:
@@ -248,8 +215,7 @@ class SkillsBinding:
     async def _allowed(self, context: AgentContext, path: _Path) -> bool:
         if self.authorize is None:
             return True
-        allowed = self.authorize(context, _uri(path))
-        return await allowed if inspect.isawaitable(allowed) else allowed
+        return await maybe_await(self.authorize(context, _uri(path)))
 
     def _clear_index(self) -> None:
         self._package_index = None
@@ -259,7 +225,7 @@ class SkillsBinding:
         index = self._package_index
         generation = self.catalog.generation
         if index is None or index.generation != generation:
-            index = _build_index(generation, self.catalog.list_wire_skills())
+            index = self._build_index(generation, self.catalog.list_wire_skills())
             self._package_index = index
         return index
 
@@ -276,98 +242,154 @@ class SkillsBinding:
                 visible.append(package)
         return _Visible(tuple(visible), _resource_files(visible))
 
-
-def _build_index(generation: int, skills: list[Skill]) -> _PackageIndex:
-    """Build packages, merge nested files, and derive every map for one catalog generation."""
-    packages = sorted(
-        (package for skill in skills if (package := _package(skill)) is not None),
-        key=lambda package: package.root,
-    )
-    conflicted = _include_nested_files(packages)
-    survivors = tuple(
-        package for package in packages if _valid_manifest(package) and package.files.keys().isdisjoint(conflicted)
-    )
-    files = _resource_files(survivors)
-    return _PackageIndex(
-        generation=generation,
-        packages=survivors,
-        conflicted=frozenset(conflicted),
-        files=files,
-        directories=frozenset(directory for package in survivors for directory in package.directories),
-        entries={(*package.root, SKILL_FILE_NAME): _entry(package) for package in survivors},
-        resources=tuple(_resource_entry(path, *files[path]) for path in sorted(files)),
-    )
-
-
-def _package(skill: Skill) -> _Package | None:
-    if not skill.manifest_complete or not (root := _segments(skill.resource_path or skill.name)):
-        return None
-    if len(skill.name) > 64 or not _SKILL_NAME.fullmatch(skill.name) or root[-1] != skill.name:
-        return None
-    frontmatter = dict(skill.frontmatter)
-    descriptors = dict(skill.files)
-    document = descriptors.get(SKILL_FILE_NAME)
-    if document is None:
-        frontmatter.setdefault("name", skill.name)
-        frontmatter.setdefault("description", skill.description)
-        if not is_json_skill_metadata(frontmatter):
-            return None
-        fields = "\n".join(f"{encode_json(key)}: {encode_json(value)}" for key, value in frontmatter.items())
-        descriptors[SKILL_FILE_NAME] = describe_skill_file(
-            SKILL_FILE_NAME, f"---\n{fields}\n---\n{skill.body}".encode()
+    @classmethod
+    def _build_index(cls, generation: int, skills: list[Skill]) -> _PackageIndex:
+        """Build packages, merge nested files, and derive every map for one catalog generation."""
+        packages = sorted(
+            (package for skill in skills if (package := cls._package(skill)) is not None),
+            key=lambda package: package.root,
         )
-    elif document.content_bytes is not None:
-        try:
-            frontmatter, _ = parse_skill_frontmatter(document.content_bytes.decode())
-        except UnicodeDecodeError:
-            return None
-    if (
-        frontmatter.get("name") != skill.name
-        or not isinstance(frontmatter.get("description"), str)
-        or not is_json_skill_metadata(frontmatter)
-    ):
-        return None
-    if not frontmatter["description"].strip():
-        return None
-    files: dict[_Path, SkillFile] = {}
-    dirs = {root[:length] for length in range(1, len(root) + 1)}
-    for relative, descriptor in descriptors.items():
-        segments = _segments(relative)
-        if segments is None or descriptor.size_bytes < 0 or not _DIGEST.fullmatch(descriptor.digest):
-            return None
-        path = (*root, *segments)
-        files[path] = descriptor
-        dirs.update(path[:length] for length in range(len(root) + 1, len(path)))
-    for directory in skill.directories:
-        if segments := _segments(directory):
-            dirs.add((*root, *segments))
-    return _Package(skill, root, frontmatter, files, dirs)
-
-
-def _include_nested_files(packages: list[_Package]) -> set[_Path]:
-    by_root = {package.root: package for package in packages}
-    conflicts: set[_Path] = set()
-    for package in reversed(packages):
-        for depth in range(len(package.root) - 1, 0, -1):
-            if (parent := by_root.get(package.root[:depth])) is None:
-                continue
-            parent.directories.update(package.directories)
-            for path, descriptor in package.files.items():
-                existing = parent.files.setdefault(path, descriptor)
-                if (existing.digest, existing.size_bytes) != (descriptor.digest, descriptor.size_bytes):
-                    conflicts.add(path)
-            break
-    return conflicts
-
-
-def _valid_manifest(package: _Package) -> bool:
-    return package.directories.isdisjoint(package.files) and (
-        package.skill.dynamic_resources
-        or (
-            len(package.files) <= _MAX_RESOURCES
-            and sum(descriptor.size_bytes for descriptor in package.files.values()) <= _MAX_BYTES
+        conflicted = cls._include_nested_files(packages)
+        survivors = tuple(
+            package
+            for package in packages
+            if cls._valid_manifest(package) and package.files.keys().isdisjoint(conflicted)
         )
-    )
+        files = _resource_files(survivors)
+        return _PackageIndex(
+            generation=generation,
+            packages=survivors,
+            conflicted=frozenset(conflicted),
+            files=files,
+            directories=frozenset(directory for package in survivors for directory in package.directories),
+            entries={(*package.root, SKILL_FILE_NAME): cls._entry(package) for package in survivors},
+            resources=tuple(_resource_entry(path, *files[path]) for path in sorted(files)),
+        )
+
+    @staticmethod
+    def _package(skill: Skill) -> _Package | None:
+        if not skill.manifest_complete or not (root := _segments(skill.resource_path or skill.name)):
+            return None
+        if len(skill.name) > 64 or not _SKILL_NAME.fullmatch(skill.name) or root[-1] != skill.name:
+            return None
+        frontmatter = dict(skill.frontmatter)
+        descriptors = dict(skill.files)
+        document = descriptors.get(SKILL_FILE_NAME)
+        if document is None:
+            frontmatter.setdefault("name", skill.name)
+            frontmatter.setdefault("description", skill.description)
+            if not is_json_skill_metadata(frontmatter):
+                return None
+            fields = "\n".join(f"{encode_json(key)}: {encode_json(value)}" for key, value in frontmatter.items())
+            descriptors[SKILL_FILE_NAME] = describe_skill_file(
+                SKILL_FILE_NAME, f"---\n{fields}\n---\n{skill.body}".encode()
+            )
+        elif document.content_bytes is not None:
+            try:
+                frontmatter, _ = parse_skill_frontmatter(document.content_bytes.decode())
+            except UnicodeDecodeError:
+                return None
+        if (
+            frontmatter.get("name") != skill.name
+            or not isinstance(frontmatter.get("description"), str)
+            or not is_json_skill_metadata(frontmatter)
+        ):
+            return None
+        if not frontmatter["description"].strip():
+            return None
+        files: dict[_Path, SkillFile] = {}
+        dirs = {root[:length] for length in range(1, len(root) + 1)}
+        for relative, descriptor in descriptors.items():
+            segments = _segments(relative)
+            if segments is None or descriptor.size_bytes < 0 or not _DIGEST.fullmatch(descriptor.digest):
+                return None
+            path = (*root, *segments)
+            files[path] = descriptor
+            dirs.update(path[:length] for length in range(len(root) + 1, len(path)))
+        for directory in skill.directories:
+            if segments := _segments(directory):
+                dirs.add((*root, *segments))
+        return _Package(skill, root, frontmatter, files, dirs)
+
+    @staticmethod
+    def _include_nested_files(packages: list[_Package]) -> set[_Path]:
+        by_root = {package.root: package for package in packages}
+        conflicts: set[_Path] = set()
+        for package in reversed(packages):
+            for depth in range(len(package.root) - 1, 0, -1):
+                if (parent := by_root.get(package.root[:depth])) is None:
+                    continue
+                parent.directories.update(package.directories)
+                for path, descriptor in package.files.items():
+                    existing = parent.files.setdefault(path, descriptor)
+                    if (existing.digest, existing.size_bytes) != (descriptor.digest, descriptor.size_bytes):
+                        conflicts.add(path)
+                break
+        return conflicts
+
+    @staticmethod
+    def _valid_manifest(package: _Package) -> bool:
+        return package.directories.isdisjoint(package.files) and (
+            package.skill.dynamic_resources
+            or (
+                len(package.files) <= _MAX_RESOURCES
+                and sum(descriptor.size_bytes for descriptor in package.files.values()) <= _MAX_BYTES
+            )
+        )
+
+    @staticmethod
+    def _entry(package: _Package) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "uri": _uri((*package.root, SKILL_FILE_NAME)),
+            "frontmatter": package.frontmatter,
+            "resources": "dynamic"
+            if package.skill.dynamic_resources
+            else [
+                {"uri": _uri(path), "digest": descriptor.digest, "size": descriptor.size_bytes}
+                for path, descriptor in sorted(package.files.items())
+            ],
+        }
+        if meta := _namespaced_meta(package.skill):
+            result["_meta"] = meta
+        return result
+
+
+_REVISION = "ba23984ab9859c88663d1ce1d93fa81942cae5a2"
+_SOURCE = f"https://github.com/modelcontextprotocol/ext-skills/blob/{_REVISION}/specification/beta/skills.mdx"
+_META_PREFIX = "io.modelcontextprotocol.skills/"
+_SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_MAX_RESOURCES = 512
+_MAX_BYTES = 16 * 1024 * 1024
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+
+type _Path = tuple[str, ...]
+
+
+class _Package(msgspec.Struct, frozen=True, gc=False):
+    skill: Skill
+    root: _Path
+    frontmatter: dict[str, Any]
+    files: dict[_Path, SkillFile]
+    directories: set[_Path]
+
+
+class _PackageIndex(msgspec.Struct, frozen=True, gc=False):
+    """Packages and derived maps built once per catalog generation."""
+
+    generation: int
+    packages: tuple[_Package, ...]
+    conflicted: frozenset[_Path]
+    files: dict[_Path, tuple[_Package, SkillFile]]
+    directories: frozenset[_Path]
+    entries: dict[_Path, dict[str, Any]]
+    resources: tuple[ResourceEntry, ...]
+
+
+class _Visible(msgspec.Struct, frozen=True, gc=False):
+    """Packages and file map visible to one caller."""
+
+    packages: tuple[_Package, ...]
+    files: dict[_Path, tuple[_Package, SkillFile]]
 
 
 def _resource_files(packages: Sequence[_Package]) -> dict[_Path, tuple[_Package, SkillFile]]:
@@ -386,22 +408,6 @@ def _resource_entry(path: _Path, package: _Package, descriptor: SkillFile) -> Re
             meta=_namespaced_meta(package.skill),
         )
     return ResourceEntry(uri=_uri(path), name=path[-1], mimeType=descriptor.mime_type)
-
-
-def _entry(package: _Package) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "uri": _uri((*package.root, SKILL_FILE_NAME)),
-        "frontmatter": package.frontmatter,
-        "resources": "dynamic"
-        if package.skill.dynamic_resources
-        else [
-            {"uri": _uri(path), "digest": descriptor.digest, "size": descriptor.size_bytes}
-            for path, descriptor in sorted(package.files.items())
-        ],
-    }
-    if meta := _namespaced_meta(package.skill):
-        result["_meta"] = meta
-    return result
 
 
 def _namespaced_meta(skill: Skill) -> dict[str, Any] | None:

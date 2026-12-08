@@ -3,7 +3,6 @@
 import base64
 import binascii
 import hmac
-import inspect
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
@@ -14,6 +13,7 @@ from typing import Any, Protocol
 
 import msgspec
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core._validation import require_positive_int
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.cursor import paginate_sequence
@@ -22,15 +22,24 @@ from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.protocol import MCPParameterHeaders, compile_mcp_parameter_headers
 from vertebra.utils.serializers import encode_json_sorted
 
+__all__ = [
+    "EVENTS_REVISION",
+    "EVENTS_SOURCE",
+    "MCP_EVENTS_EXTENSION",
+    "EventAuthorizer",
+    "EventOccurrence",
+    "EventPoll",
+    "EventSource",
+    "EventType",
+    "EventsBinding",
+    "MemoryEventSource",
+]
+
 MCP_EVENTS_EXTENSION = "io.modelcontextprotocol/events"
 EVENTS_REVISION = "c77b84395eff0ae32f53b0516c2214fe276ed050"
 EVENTS_SOURCE = (
     f"https://github.com/modelcontextprotocol/ext-events/blob/{EVENTS_REVISION}/specification/beta/events/events.mdx"
 )
-_INVALID_CURSOR = "Invalid event cursor for this subscription"
-_NOT_FOUND = -32023
-_FORBIDDEN = -32024
-_MAX_CURSOR_SIZE = 8192
 
 type EventAuthorizer = Callable[[str, Mapping[str, Any] | None, AgentContext], bool | Awaitable[bool]]
 type EventMatcher = Callable[[EventOccurrence, Mapping[str, Any], AgentContext], bool]
@@ -226,9 +235,6 @@ class EventsBinding:
             parameter_headers=self._parameter_headers,
         )
 
-    def _parameter_headers(self, method: str, name: str) -> MCPParameterHeaders:
-        return self._arguments_headers.get(name, ()) if method == "events/poll" else ()
-
     async def list_events(self, params: Mapping[str, Any], context: AgentContext) -> dict[str, Any]:
         """List the permitted pollable events."""
         cursor = _cursor_value(params.get("cursor"))
@@ -292,11 +298,13 @@ class EventsBinding:
             "nextPollMs": page.next_poll_ms,
         }
 
+    def _parameter_headers(self, method: str, name: str) -> MCPParameterHeaders:
+        return self._arguments_headers.get(name, ()) if method == "events/poll" else ()
+
     async def _authorized(self, name: str, arguments: Mapping[str, Any] | None, context: AgentContext) -> bool:
         if not context.identity.is_authenticated:
             return False
-        decision = self._authorize(name, arguments, context)
-        return await decision if inspect.isawaitable(decision) else decision
+        return await maybe_await(self._authorize(name, arguments, context))
 
     def _key(self, name: str, arguments: dict[str, Any], context: AgentContext) -> bytes:
         identity = context.identity
@@ -321,6 +329,12 @@ class EventsBinding:
         return position
 
 
+_INVALID_CURSOR = "Invalid event cursor for this subscription"
+_NOT_FOUND = -32023
+_FORBIDDEN = -32024
+_MAX_CURSOR_SIZE = 8192
+
+
 def _cursor_value(value: Any) -> str | None:
     if value is not None and (not isinstance(value, str) or not value or len(value) > _MAX_CURSOR_SIZE):
         raise _event_error(INVALID_PARAMS, "Invalid event cursor")
@@ -329,17 +343,3 @@ def _cursor_value(value: Any) -> str | None:
 
 def _event_error(code: int, message: str, data: dict[str, Any] | None = None) -> JSONRPCException:
     return JSONRPCException(JSONRPCError(code=code, message=message, data=data))
-
-
-__all__ = [
-    "EVENTS_REVISION",
-    "EVENTS_SOURCE",
-    "MCP_EVENTS_EXTENSION",
-    "EventAuthorizer",
-    "EventOccurrence",
-    "EventPoll",
-    "EventSource",
-    "EventType",
-    "EventsBinding",
-    "MemoryEventSource",
-]

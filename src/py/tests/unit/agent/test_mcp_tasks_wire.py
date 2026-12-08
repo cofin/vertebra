@@ -5,7 +5,7 @@ import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import pytest
@@ -280,7 +280,10 @@ async def test_task_queue_preserves_identity_key_and_protocol_error_distinction(
             await self.registered_tasks[name].fn(**kwargs)
 
     queue = Queue()
-    core = MCPCore(MCPConfig(task_promoter=lambda *_: True), task_store=MCPTaskStore(queue_service=queue))
+    core = MCPCore(
+        MCPConfig(task_promoter=lambda *_: True),
+        task_store=MCPTaskStore(queue_service=cast("Any", queue)),
+    )
     core.register_binding(TasksBinding(core.task_store, cancel_execution=core.cancel_task_execution).binding())
 
     @tool(name="queued")

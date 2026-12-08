@@ -29,9 +29,6 @@ __all__ = (
 )
 
 CONTINUATION_CONTEXT_KEY = "mcp.continuation"
-_METHODS = frozenset({"tools/call", "prompts/get", "resources/read"})
-_CAPABILITIES = {"elicitation/create": "elicitation", "roots/list": "roots", "sampling/createMessage": "sampling"}
-_TRANSPORT_FIELDS = frozenset({"_meta", "requestState", "inputResponses"})
 
 
 class MCPInputRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
@@ -78,6 +75,197 @@ class MCPContinuationStore(Protocol):
     def take(self, identifier: str, now: float) -> bool:
         """Remove a non-expired grant exactly once."""
         ...
+
+
+def check_request(request: MCPInputRequest, capabilities: Mapping[str, Any]) -> None:
+    """Validate an MCP server-to-client input request against declared client capabilities."""
+    capability = _CAPABILITIES.get(request.method)
+    if capability is None:
+        raise _invalid("Unsupported MCP input request")
+    support = capabilities.get(capability)
+    if not isinstance(support, Mapping):
+        raise _missing_capability(capability)
+    if request.method == "roots/list":
+        return
+
+    params = request.params or {}
+    if request.method == "sampling/createMessage":
+        if not isinstance(params.get("messages"), list) or not params["messages"]:
+            raise _invalid("MCP sampling requires a message sequence")
+        if type(params.get("maxTokens")) is not int or params["maxTokens"] < 1:
+            raise _invalid("MCP sampling requires a positive maxTokens")
+        if ("tools" in params or "toolChoice" in params) and "tools" not in support:
+            raise _missing_capability("sampling", {"tools": {}})
+        return
+
+    mode = params.get("mode", "form")
+    if mode not in ("form", "url") or not isinstance(params.get("message"), str):
+        raise _invalid("Invalid MCP elicitation request")
+    if mode not in support and (mode != "form" or support):
+        raise _missing_capability("elicitation", {mode: {}})
+    if mode == "url":
+        if not _valid_url(params.get("url")):
+            raise _invalid("MCP URL elicitation requires an absolute HTTP URL")
+        return
+    schema = params.get("requestedSchema")
+    if not isinstance(schema, dict) or schema.get("type") != "object" or not isinstance(schema.get("properties"), dict):
+        raise _invalid("MCP form elicitation requires an object schema")
+
+
+def check_response(request: MCPInputRequest, value: Any) -> dict[str, Any]:
+    """Validate and normalize a client response to an MCP input request."""
+    if not isinstance(value, dict):
+        raise _invalid("MCP input response must be an object")
+    params = request.params or {}
+    match request.method:
+        case "elicitation/create":
+            action = value.get("action")
+            if action not in ("accept", "decline", "cancel"):
+                raise _invalid("MCP invalid elicitation response")
+            if action != "accept" or params.get("mode", "form") == "url":
+                return {"action": action}
+            schema = params["requestedSchema"]
+            content = value.get("content", {})
+            if not isinstance(content, dict) or not all(key in content for key in schema.get("required", ())):
+                raise _invalid("MCP invalid elicitation response")
+            fields = schema["properties"]
+            accepted = {key: item for key, item in content.items() if key in fields}
+            if any(
+                not isinstance(fields[key], Mapping) or not _form_value(item, fields[key])
+                for key, item in accepted.items()
+            ):
+                raise _invalid("MCP invalid elicitation response")
+            return {"action": action, "content": accepted}
+        case "roots/list":
+            roots = value.get("roots")
+            if not isinstance(roots, list) or any(
+                not isinstance(root, dict) or not _valid_url(root.get("uri"), ("file",)) for root in roots
+            ):
+                raise _invalid("MCP invalid roots response")
+        case "sampling/createMessage":
+            blocks = value.get("content")
+            blocks = blocks if isinstance(blocks, list) else [blocks]
+            if (
+                value.get("role") not in ("user", "assistant")
+                or not isinstance(value.get("model"), str)
+                or not value["model"]
+                or not blocks
+                or any(not isinstance(block, dict) or not isinstance(block.get("type"), str) for block in blocks)
+            ):
+                raise _invalid("MCP invalid sampling response")
+    return value
+
+
+class MRTRManager:
+    """Issue signed opaque continuation references and consume valid retries once."""
+
+    def __init__(
+        self,
+        *,
+        signing_key: bytes | None = None,
+        store: MCPContinuationStore | None = None,
+        ttl_seconds: float = 300,
+        capacity: int = 4096,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        if ttl_seconds <= 0 or capacity < 1:
+            raise ValueError("MCP continuation TTL and capacity must be positive")
+        if signing_key is not None and len(signing_key) < 32:
+            raise ValueError("MCP continuation signing key must contain at least 32 bytes")
+        if store is not None and signing_key is None:
+            raise ValueError("A shared MCP continuation store requires a configured signing key")
+        self._key = signing_key if signing_key is not None else secrets.token_bytes(32)
+        self._store = store if store is not None else _MemoryStore(capacity)
+        self._clock = clock
+        self._ttl_seconds = ttl_seconds
+
+    def issue(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        context: AgentContext,
+        capabilities: Mapping[str, Any],
+        requested: MCPInputRequired,
+    ) -> dict[str, Any]:
+        """Issue a bounded grant for a permitted operation and its current inputs."""
+        if method not in _METHODS:
+            raise _invalid("This MCP method cannot request additional input")
+        if not requested.input_requests and requested.state is None:
+            raise _invalid("MCP input_required needs input requests or continuation state")
+        if not all(isinstance(name, str) and name for name in requested.input_requests):
+            raise _invalid("MCP input request names must be nonempty strings")
+        for request in requested.input_requests.values():
+            check_request(request, capabilities)
+        identifier = secrets.token_urlsafe(32)
+        now = self._clock()
+        record = MCPContinuationRecord(
+            digest=_request_digest(method, params, context),
+            expires_at=now + self._ttl_seconds,
+            input_required=deepcopy(requested),
+        )
+        if not self._store.save(identifier, record, now):
+            raise JSONRPCException(JSONRPCError(code=INTERNAL_ERROR, message="MCP continuation capacity exhausted"))
+        result: dict[str, Any] = {
+            "resultType": "input_required",
+            "requestState": f"{identifier}.{self._signature(identifier)}",
+        }
+        if requested.input_requests:
+            result["inputRequests"] = msgspec.to_builtins(requested.input_requests)
+        return result
+
+    def consume(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        context: AgentContext,
+        capabilities: Mapping[str, Any],
+    ) -> MCPStepContinuation | MCPInputRequired | None:
+        """Validate and redeem a retry, or ask for the remaining inputs."""
+        if "requestState" not in params:
+            if "inputResponses" in params:
+                raise _invalid("MCP inputResponses requires requestState")
+            return None
+        invalid_state = "MCP requestState is invalid, expired, or already used"
+        token = params["requestState"]
+        if method not in _METHODS or not isinstance(token, str) or len(token) != 87 or not token.isascii():
+            raise _invalid(invalid_state)
+        identifier, separator, signature = token.partition(".")
+        if not separator or len(identifier) != 43 or not hmac.compare_digest(signature, self._signature(identifier)):
+            raise _invalid(invalid_state)
+        record = self._store.get(identifier)
+        if (
+            record is None
+            or record.expires_at <= self._clock()
+            or not hmac.compare_digest(record.digest, _request_digest(method, params, context))
+        ):
+            raise _invalid(invalid_state)
+
+        incoming = params.get("inputResponses", {})
+        if not isinstance(incoming, dict):
+            raise _invalid("MCP inputResponses must be an object")
+        requested = record.input_required
+        received = dict(requested.received_responses)
+        missing: dict[str, MCPInputRequest] = {}
+        for name, request in requested.input_requests.items():
+            check_request(request, capabilities)
+            if name in incoming:
+                received[name] = check_response(request, incoming[name])
+            else:
+                missing[name] = request
+        if not self._store.take(identifier, self._clock()):
+            raise _invalid(invalid_state)
+        if missing:
+            return MCPInputRequired(input_requests=missing, state=requested.state, received_responses=received)
+        return MCPStepContinuation(state=requested.state, input_responses=received)
+
+    def _signature(self, identifier: str) -> str:
+        signature = hmac.digest(self._key, identifier.encode("ascii"), "sha256")
+        return base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
+
+
+_METHODS = frozenset({"tools/call", "prompts/get", "resources/read"})
+_CAPABILITIES = {"elicitation/create": "elicitation", "roots/list": "roots", "sampling/createMessage": "sampling"}
+_TRANSPORT_FIELDS = frozenset({"_meta", "requestState", "inputResponses"})
 
 
 class _MemoryStore:
@@ -152,40 +340,6 @@ def _valid_url(value: Any, allowed_schemes: tuple[str, ...] = ("http", "https"))
     return url.scheme in allowed_schemes and bool(url.netloc or (url.scheme == "file" and url.path.startswith("/")))
 
 
-def _check_request(request: MCPInputRequest, capabilities: Mapping[str, Any]) -> None:
-    capability = _CAPABILITIES.get(request.method)
-    if capability is None:
-        raise _invalid("Unsupported MCP input request")
-    support = capabilities.get(capability)
-    if not isinstance(support, Mapping):
-        raise _missing_capability(capability)
-    if request.method == "roots/list":
-        return
-
-    params = request.params or {}
-    if request.method == "sampling/createMessage":
-        if not isinstance(params.get("messages"), list) or not params["messages"]:
-            raise _invalid("MCP sampling requires a message sequence")
-        if type(params.get("maxTokens")) is not int or params["maxTokens"] < 1:
-            raise _invalid("MCP sampling requires a positive maxTokens")
-        if ("tools" in params or "toolChoice" in params) and "tools" not in support:
-            raise _missing_capability("sampling", {"tools": {}})
-        return
-
-    mode = params.get("mode", "form")
-    if mode not in ("form", "url") or not isinstance(params.get("message"), str):
-        raise _invalid("Invalid MCP elicitation request")
-    if mode not in support and (mode != "form" or support):
-        raise _missing_capability("elicitation", {mode: {}})
-    if mode == "url":
-        if not _valid_url(params.get("url")):
-            raise _invalid("MCP URL elicitation requires an absolute HTTP URL")
-        return
-    schema = params.get("requestedSchema")
-    if not isinstance(schema, dict) or schema.get("type") != "object" or not isinstance(schema.get("properties"), dict):
-        raise _invalid("MCP form elicitation requires an object schema")
-
-
 def _string_format(value: str, expected: str | None) -> bool:
     match expected:
         case "uri":
@@ -239,153 +393,3 @@ def _form_value(value: Any, schema: Mapping[str, Any]) -> bool:
             )
         case _:
             return choices is not None
-
-
-def _check_response(request: MCPInputRequest, value: Any) -> dict[str, Any]:
-    if not isinstance(value, dict):
-        raise _invalid("MCP input response must be an object")
-    params = request.params or {}
-    match request.method:
-        case "elicitation/create":
-            action = value.get("action")
-            if action not in ("accept", "decline", "cancel"):
-                raise _invalid("MCP invalid elicitation response")
-            if action != "accept" or params.get("mode", "form") == "url":
-                return {"action": action}
-            schema = params["requestedSchema"]
-            content = value.get("content", {})
-            if not isinstance(content, dict) or not all(key in content for key in schema.get("required", ())):
-                raise _invalid("MCP invalid elicitation response")
-            fields = schema["properties"]
-            accepted = {key: item for key, item in content.items() if key in fields}
-            if any(
-                not isinstance(fields[key], Mapping) or not _form_value(item, fields[key])
-                for key, item in accepted.items()
-            ):
-                raise _invalid("MCP invalid elicitation response")
-            return {"action": action, "content": accepted}
-        case "roots/list":
-            roots = value.get("roots")
-            if not isinstance(roots, list) or any(
-                not isinstance(root, dict) or not _valid_url(root.get("uri"), ("file",)) for root in roots
-            ):
-                raise _invalid("MCP invalid roots response")
-        case "sampling/createMessage":
-            blocks = value.get("content")
-            blocks = blocks if isinstance(blocks, list) else [blocks]
-            if (
-                value.get("role") not in ("user", "assistant")
-                or not isinstance(value.get("model"), str)
-                or not value["model"]
-                or not blocks
-                or any(not isinstance(block, dict) or not isinstance(block.get("type"), str) for block in blocks)
-            ):
-                raise _invalid("MCP invalid sampling response")
-    return value
-
-
-class MRTRManager:
-    """Issue signed opaque continuation references and consume valid retries once."""
-
-    def __init__(
-        self,
-        *,
-        signing_key: bytes | None = None,
-        store: MCPContinuationStore | None = None,
-        ttl_seconds: float = 300,
-        capacity: int = 4096,
-        clock: Callable[[], float] = time.time,
-    ) -> None:
-        if ttl_seconds <= 0 or capacity < 1:
-            raise ValueError("MCP continuation TTL and capacity must be positive")
-        if signing_key is not None and len(signing_key) < 32:
-            raise ValueError("MCP continuation signing key must contain at least 32 bytes")
-        if store is not None and signing_key is None:
-            raise ValueError("A shared MCP continuation store requires a configured signing key")
-        self._key = signing_key if signing_key is not None else secrets.token_bytes(32)
-        self._store = store if store is not None else _MemoryStore(capacity)
-        self._clock = clock
-        self._ttl_seconds = ttl_seconds
-
-    def _signature(self, identifier: str) -> str:
-        signature = hmac.digest(self._key, identifier.encode("ascii"), "sha256")
-        return base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
-
-    def issue(
-        self,
-        method: str,
-        params: Mapping[str, Any],
-        context: AgentContext,
-        capabilities: Mapping[str, Any],
-        requested: MCPInputRequired,
-    ) -> dict[str, Any]:
-        """Issue a bounded grant for a permitted operation and its current inputs."""
-        if method not in _METHODS:
-            raise _invalid("This MCP method cannot request additional input")
-        if not requested.input_requests and requested.state is None:
-            raise _invalid("MCP input_required needs input requests or continuation state")
-        if not all(isinstance(name, str) and name for name in requested.input_requests):
-            raise _invalid("MCP input request names must be nonempty strings")
-        for request in requested.input_requests.values():
-            _check_request(request, capabilities)
-        identifier = secrets.token_urlsafe(32)
-        now = self._clock()
-        record = MCPContinuationRecord(
-            digest=_request_digest(method, params, context),
-            expires_at=now + self._ttl_seconds,
-            input_required=deepcopy(requested),
-        )
-        if not self._store.save(identifier, record, now):
-            raise JSONRPCException(JSONRPCError(code=INTERNAL_ERROR, message="MCP continuation capacity exhausted"))
-        result: dict[str, Any] = {
-            "resultType": "input_required",
-            "requestState": f"{identifier}.{self._signature(identifier)}",
-        }
-        if requested.input_requests:
-            result["inputRequests"] = msgspec.to_builtins(requested.input_requests)
-        return result
-
-    def consume(
-        self,
-        method: str,
-        params: Mapping[str, Any],
-        context: AgentContext,
-        capabilities: Mapping[str, Any],
-    ) -> MCPStepContinuation | MCPInputRequired | None:
-        """Validate and redeem a retry, or ask for the remaining inputs."""
-        if "requestState" not in params:
-            if "inputResponses" in params:
-                raise _invalid("MCP inputResponses requires requestState")
-            return None
-        invalid_state = "MCP requestState is invalid, expired, or already used"
-        token = params["requestState"]
-        if method not in _METHODS or not isinstance(token, str) or len(token) != 87 or not token.isascii():
-            raise _invalid(invalid_state)
-        identifier, separator, signature = token.partition(".")
-        if not separator or len(identifier) != 43 or not hmac.compare_digest(signature, self._signature(identifier)):
-            raise _invalid(invalid_state)
-        record = self._store.get(identifier)
-        if (
-            record is None
-            or record.expires_at <= self._clock()
-            or not hmac.compare_digest(record.digest, _request_digest(method, params, context))
-        ):
-            raise _invalid(invalid_state)
-
-        incoming = params.get("inputResponses", {})
-        if not isinstance(incoming, dict):
-            raise _invalid("MCP inputResponses must be an object")
-        requested = record.input_required
-        received = dict(requested.received_responses)
-        missing: dict[str, MCPInputRequest] = {}
-        for name, request in requested.input_requests.items():
-            _check_request(request, capabilities)
-            if name in incoming:
-                received[name] = _check_response(request, incoming[name])
-            else:
-                missing[name] = request
-        if not self._store.take(identifier, self._clock()):
-            raise _invalid(invalid_state)
-        if missing:
-            return MCPInputRequired(input_requests=missing, state=requested.state, received_responses=received)
-        return MCPStepContinuation(state=requested.state, input_responses=received)

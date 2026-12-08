@@ -8,8 +8,8 @@ from copy import deepcopy
 from functools import wraps
 from typing import Any, get_type_hints
 
+from vertebra.agent.confirmation import ConfirmationGate
 from vertebra.agent.core import AgentContext, PermissionDeniedError, Tool, ToolExposure, ToolSpec
-from vertebra.agent.runtime import ConfirmationGate
 from vertebra.typing import ToolPolicyError, ToolProvider
 
 __all__ = ("build_tools",)

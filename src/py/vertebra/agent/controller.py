@@ -18,9 +18,11 @@ from urllib.parse import quote
 import msgspec
 
 from vertebra.agent.agents import AgentMessage
+from vertebra.agent.core._stream_host import StreamHostMixin
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import ToolCall
-from vertebra.agent.core.sse import CacheSseStreamBroker, SseFrame, SseStreamBroker
+from vertebra.agent.core.sse import SseFrame, SseStreamBroker
+from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, resolve_stream_broker
 from vertebra.agent.runtime import AgentRuntime, AgentStreamFrame, TurnRequest, TurnResponse
 from vertebra.agent.sessions import ANONYMOUS_OWNER, AgentSessionStore, MemorySessionStore
@@ -115,16 +117,13 @@ class SessionHistory(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     messages: tuple[AgentMessage, ...] = ()
 
 
-class _QueuedTurn(msgspec.Struct, gc=False, kw_only=True):
-    """Owner and lifecycle state for a process-local turn stream."""
+class AgentChatController(StreamHostMixin):
+    """Controller providing unified HTTP, SSE, and session operations for AgentRuntime.
 
-    owner: str
-    terminal: SseFrame | None = None
-    expires_at: float | None = None
-
-
-class AgentChatController:
-    """Controller providing unified HTTP, SSE, and session operations for AgentRuntime."""
+    Calling ``mark_native_mount()`` allows turn streams served through native Vertebra routes
+    to use the ingress hub; calling ``require_python_streams()`` keeps turn streams in Python
+    when a Python host also serves this controller.
+    """
 
     def __init__(
         self,
@@ -169,14 +168,6 @@ class AgentChatController:
     def _replay_ttl_seconds(self) -> float | None:
         broker = self.stream_broker
         return broker.ttl_seconds if isinstance(broker, CacheSseStreamBroker | HubStreamBroker) else 3600.0
-
-    def mark_native_mount(self) -> None:
-        """Record that native Vertebra routes serve this controller, so turn streams may use the ingress hub."""
-        self._native_mount = True
-
-    def require_python_streams(self) -> None:
-        """Record that a Python host also serves this controller; turn streams stay in Python."""
-        self._python_streams = True
 
     async def chat(
         self,
@@ -535,3 +526,11 @@ class AgentChatController:
             if owner:
                 return owner
         return ANONYMOUS_OWNER
+
+
+class _QueuedTurn(msgspec.Struct, gc=False, kw_only=True):
+    """Owner and lifecycle state for a process-local turn stream."""
+
+    owner: str
+    terminal: SseFrame | None = None
+    expires_at: float | None = None

@@ -16,6 +16,20 @@ from vertebra.agent.core.identity import IdentitySource
 __all__ = ("register_a2a_grpc",)
 
 
+def register_a2a_grpc(
+    server: grpc.aio.Server,
+    handler: A2ARequestHandler,
+    *,
+    identity_source: IdentitySource | None = None,
+    require_auth: bool = False,
+) -> None:
+    """Register A2A 1.0 on a caller-managed gRPC server before it starts."""
+    if require_auth and identity_source is None:
+        raise ValueError("Authenticated A2A gRPC requires an identity source")
+    register: Callable[[GrpcHandler, grpc.aio.Server], None] = add_A2AServiceServicer_to_server
+    register(GrpcHandler(handler, _ContextBuilder(identity_source, require_auth)), server)
+
+
 class _ContextBuilder(GrpcServerCallContextBuilder):
     """Resolve application credentials asynchronously before accessing an A2A task."""
 
@@ -36,17 +50,3 @@ class _ContextBuilder(GrpcServerCallContextBuilder):
             return AgentContext(identity=identity)
 
         return call_context(metadata, load_context)
-
-
-def register_a2a_grpc(
-    server: grpc.aio.Server,
-    handler: A2ARequestHandler,
-    *,
-    identity_source: IdentitySource | None = None,
-    require_auth: bool = False,
-) -> None:
-    """Register A2A 1.0 on a caller-managed gRPC server before it starts."""
-    if require_auth and identity_source is None:
-        raise ValueError("Authenticated A2A gRPC requires an identity source")
-    register: Callable[[GrpcHandler, grpc.aio.Server], None] = add_A2AServiceServicer_to_server
-    register(GrpcHandler(handler, _ContextBuilder(identity_source, require_auth)), server)

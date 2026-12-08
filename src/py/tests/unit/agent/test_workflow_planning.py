@@ -13,10 +13,11 @@ import pytest
 
 from vertebra.agent import workflow as workflow_module
 from vertebra.agent.agents import Agent
+from vertebra.agent.confirmation import ConfirmationGate
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.planning import PlanNode, PlanTree, WorkflowPlanner
-from vertebra.agent.runtime import AgentRuntime, ConfirmationGate, ModelDelta
+from vertebra.agent.runtime import AgentRuntime, ModelDelta
 from vertebra.agent.workflow import (
     WorkflowAction,
     WorkflowEngine,

@@ -5,18 +5,20 @@ A2A 1.0, AgentChatController, and .well-known discovery manifests on both native
 vertebra.framework.Vertebra and Litestar applications with automatic opt-attribute handler discovery.
 """
 
-import contextlib
 import re
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 from anyio import CancelScope
 
 from vertebra._vertebra import Request
+from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.routes import A2AHttpHandler
-from vertebra.agent.a2a.service import A2AConfig, A2AService
+from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.controller import AgentChatController
+from vertebra.agent.core._async import aclose_quietly
+from vertebra.agent.core._validation import match_allowed_host, origin_allowed
 from vertebra.agent.core.context import AgentContext, LoweredHeaders
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.mcp.controllers import PromptController, SkillController
@@ -466,9 +468,11 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     if (
                         request.method != "OPTIONS"
                         and "host" not in raw_headers.duplicates
-                        and srv._is_host_allowed(raw_headers.get("host"))
+                        and match_allowed_host(raw_headers.get("host"), srv.config.allowed_hosts)
                         and "origin" not in raw_headers.duplicates
-                        and srv._is_origin_allowed(raw_headers.get("origin"), raw_headers.get("host"))
+                        and origin_allowed(
+                            raw_headers.get("origin"), raw_headers.get("host"), srv.config.allowed_origins
+                        )
                     ):
                         context = await handler.request_context(
                             request.scope, headers, srv.config.identity_source or self.config.identity_source
@@ -498,10 +502,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                                     async for chunk in stream:
                                         yield chunk
                                 finally:
-                                    aclose = getattr(stream, "aclose", None)
-                                    if callable(aclose):
-                                        with contextlib.suppress(BaseException):
-                                            await cast("Awaitable[Any]", aclose())
+                                    await aclose_quietly(stream)
 
                             return stream_cls(
                                 _litestar_stream(),

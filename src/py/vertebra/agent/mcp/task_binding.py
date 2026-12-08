@@ -1,51 +1,21 @@
 """Opt-in binding for the published 2026-07-28 MCP Tasks schema."""
 
-import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 import msgspec
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
-from vertebra.agent.mcp.mrtr import MCPInputRequest, _check_request, _check_response
+from vertebra.agent.mcp.mrtr import MCPInputRequest, check_request, check_response
 from vertebra.agent.mcp.tasks import MCPTaskStore, TaskLookupError, TaskRecord
 
 __all__ = ["MCP_TASKS_EXTENSION", "TasksBinding"]
 
 MCP_TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
-
-_SOURCE = (
-    "https://github.com/modelcontextprotocol/ext-tasks/blob/"
-    "cc9aaac1047a9440b07486e38f37060bbebeef4c/schema/2026-07-28/schema.json"
-)
-
-
-def _task_id(params: Mapping[str, Any]) -> str:
-    task_id = params.get("taskId")
-    if not isinstance(task_id, str) or not task_id:
-        raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing or invalid taskId"))
-    return task_id
-
-
-def _task_fields(task: TaskRecord) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "taskId": task.task_id,
-        "status": task.status,
-        "createdAt": task.created_at_iso,
-        "lastUpdatedAt": task.last_updated_at_iso,
-        "ttlMs": task.ttl_ms,
-        "pollIntervalMs": task.poll_interval_ms,
-    }
-    if task.status_message is not None:
-        result["statusMessage"] = task.status_message
-    return result
-
-
-def _missing_task() -> JSONRPCException:
-    return JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Task not found"))
 
 
 class TasksBinding:
@@ -118,8 +88,8 @@ class TasksBinding:
                 raise JSONRPCException(
                     JSONRPCError(code=INTERNAL_ERROR, message="Invalid stored task input request")
                 ) from None
-            _check_request(request, capabilities)
-            return _check_response(request, value)
+            check_request(request, capabilities)
+            return check_response(request, value)
 
         try:
             await self.store.submit_input_responses(_task_id(params), context.identity.owner_key(), responses, validate)
@@ -135,7 +105,36 @@ class TasksBinding:
         except TaskLookupError:
             raise _missing_task() from None
         if changed and self._cancel_execution is not None:
-            cancelled = self._cancel_execution(task_id, None)
-            if inspect.isawaitable(cancelled):
-                await cancelled
+            await maybe_await(self._cancel_execution(task_id, None))
         return {"resultType": "complete"}
+
+
+_SOURCE = (
+    "https://github.com/modelcontextprotocol/ext-tasks/blob/"
+    "cc9aaac1047a9440b07486e38f37060bbebeef4c/schema/2026-07-28/schema.json"
+)
+
+
+def _task_id(params: Mapping[str, Any]) -> str:
+    task_id = params.get("taskId")
+    if not isinstance(task_id, str) or not task_id:
+        raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Missing or invalid taskId"))
+    return task_id
+
+
+def _task_fields(task: TaskRecord) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "taskId": task.task_id,
+        "status": task.status,
+        "createdAt": task.created_at_iso,
+        "lastUpdatedAt": task.last_updated_at_iso,
+        "ttlMs": task.ttl_ms,
+        "pollIntervalMs": task.poll_interval_ms,
+    }
+    if task.status_message is not None:
+        result["statusMessage"] = task.status_message
+    return result
+
+
+def _missing_task() -> JSONRPCException:
+    return JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Task not found"))

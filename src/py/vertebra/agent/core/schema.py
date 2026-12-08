@@ -30,10 +30,6 @@ from vertebra.agent.core.guards import authorize as authorize_guards
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import schema_components
 
-_LOGGER = logging.getLogger(__name__)
-_MAX_DESCRIPTION_SCHEMA_DEPTH: int = 64
-_MAX_DESCRIPTION_SCHEMA_VISITS: int = 10_000
-
 try:
     from vertebra import _vertebra
 
@@ -66,67 +62,6 @@ type ToolExposure = Literal["mcp", "webmcp", "a2a"]
 type ConfirmationPredicate = Callable[..., bool | Awaitable[bool]]
 
 DEFAULT_TOOL_EXPOSURE: frozenset[ToolExposure] = frozenset({"mcp", "a2a"})
-
-
-class _PySchemaDigestCache:
-    """Pure-Python SchemaDigestCache used when the native extension is unavailable.
-
-    The combined digest is the 64-bit wrapping sum of one FNV-1a contribution per
-    entry, so it is updated on `put` and matches the native cache for any insertion order.
-    """
-
-    FNV_OFFSET_BASIS: int = 0xCBF29CE484222325
-    FNV_PRIME: int = 0x100000001B3
-    MASK64: int = 0xFFFFFFFFFFFFFFFF
-
-    def __init__(self) -> None:
-        self._entries: dict[str, tuple[int, str, bytes]] = {}
-        self._combined: int = 0
-        self._etag: str = '"W/0000000000000000"'
-
-    @classmethod
-    def compute_schema_digest(cls, data: bytes) -> int:
-        h = cls.FNV_OFFSET_BASIS
-        for b in data:
-            h ^= b
-            h = (h * cls.FNV_PRIME) & cls.MASK64
-        return h
-
-    @classmethod
-    def _contribution(cls, key: str, digest: int) -> int:
-        return cls.compute_schema_digest(key.encode("utf-8") + digest.to_bytes(8, "little"))
-
-    def put(self, key: str, json_bytes: bytes) -> tuple[int, str]:
-        digest = self.compute_schema_digest(json_bytes)
-        etag = f'"{digest:016x}"'
-        previous = self._entries.get(key)
-        combined = self._combined + self._contribution(key, digest)
-        if previous is not None:
-            combined -= self._contribution(key, previous[0])
-        self._entries[key] = (digest, etag, json_bytes)
-        self._combined = combined & self.MASK64
-        self._etag = f'"W/{self._combined:016x}"'
-        return digest, etag
-
-    def get_etag(self, key: str) -> str | None:
-        entry = self._entries.get(key)
-        return entry[1] if entry is not None else None
-
-    def get_bytes(self, key: str) -> bytes | None:
-        entry = self._entries.get(key)
-        return entry[2] if entry is not None else None
-
-    def combined_etag(self) -> str:
-        return self._etag
-
-
-if TYPE_CHECKING:
-
-    class SchemaDigestCache(_PySchemaDigestCache):
-        """Type-checking stub for SchemaDigestCache."""
-else:
-    SchemaDigestCache = _NativeSchemaDigestCache if _NativeSchemaDigestCache is not None else _PySchemaDigestCache
-
 STRIP_TYPE_NAMES: frozenset[str] = frozenset(
     {
         "AgentContext",
@@ -151,14 +86,6 @@ class ToolAnnotations(FrozenBaseStruct, frozen=True, kw_only=True, cache_hash=Tr
     """Whether the tool interacts with external systems beyond the local runtime, or ``None`` when unspecified."""
     consequential: bool = False
     """Whether the tool carries high-impact side effects requiring user confirmation."""
-
-    @staticmethod
-    def _coerce_optional_bool(raw: Mapping[str, Any], *keys: str) -> bool | None:
-        for key in keys:
-            if key in raw:
-                val = raw[key]
-                return None if val is None else bool(val)
-        return None
 
     @classmethod
     def from_value(
@@ -208,6 +135,14 @@ class ToolAnnotations(FrozenBaseStruct, frozen=True, kw_only=True, cache_hash=Tr
         if requires_confirmation or self.consequential:
             out["consequentialHint"] = True
         return out
+
+    @staticmethod
+    def _coerce_optional_bool(raw: Mapping[str, Any], *keys: str) -> bool | None:
+        for key in keys:
+            if key in raw:
+                val = raw[key]
+                return None if val is None else bool(val)
+        return None
 
 
 class ToolSpec(FrozenBaseStruct, frozen=True, kw_only=True):
@@ -741,39 +676,6 @@ class Tool:
             raise TypeError(msg)
         return outcome
 
-    @staticmethod
-    def _invoke_confirmation_predicate(
-        predicate: ConfirmationPredicate,
-        arguments: dict[str, Any],
-        context: Any,
-    ) -> bool | Awaitable[bool]:
-        """Invoke a 1-arg ``(arguments)`` or 2-arg ``(arguments, context)`` confirmation predicate."""
-        try:
-            sig = inspect.signature(predicate)
-        except (TypeError, ValueError):
-            return predicate(arguments)
-        positional = [
-            param
-            for param in sig.parameters.values()
-            if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        has_varargs = any(param.kind is inspect.Parameter.VAR_POSITIONAL for param in sig.parameters.values())
-        kw_only = {
-            param.name: param for param in sig.parameters.values() if param.kind is inspect.Parameter.KEYWORD_ONLY
-        }
-        if has_varargs or len(positional) >= 2:
-            return predicate(arguments, context)
-        if len(positional) == 1:
-            if "context" in kw_only:
-                return predicate(arguments, context=context)
-            return predicate(arguments)
-        kw_args: dict[str, Any] = {}
-        if "arguments" in kw_only:
-            kw_args["arguments"] = arguments
-        if "context" in kw_only:
-            kw_args["context"] = context
-        return predicate(**kw_args)
-
     async def authorize(
         self,
         context: AgentContext | None = None,
@@ -891,6 +793,39 @@ class Tool:
         await self.authorize(context)
         return await self.call(arguments, context=context, resolved_dependencies=resolved_dependencies)
 
+    @staticmethod
+    def _invoke_confirmation_predicate(
+        predicate: ConfirmationPredicate,
+        arguments: dict[str, Any],
+        context: Any,
+    ) -> bool | Awaitable[bool]:
+        """Invoke a 1-arg ``(arguments)`` or 2-arg ``(arguments, context)`` confirmation predicate."""
+        try:
+            sig = inspect.signature(predicate)
+        except (TypeError, ValueError):
+            return predicate(arguments)
+        positional = [
+            param
+            for param in sig.parameters.values()
+            if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_varargs = any(param.kind is inspect.Parameter.VAR_POSITIONAL for param in sig.parameters.values())
+        kw_only = {
+            param.name: param for param in sig.parameters.values() if param.kind is inspect.Parameter.KEYWORD_ONLY
+        }
+        if has_varargs or len(positional) >= 2:
+            return predicate(arguments, context)
+        if len(positional) == 1:
+            if "context" in kw_only:
+                return predicate(arguments, context=context)
+            return predicate(arguments)
+        kw_args: dict[str, Any] = {}
+        if "arguments" in kw_only:
+            kw_args["arguments"] = arguments
+        if "context" in kw_only:
+            kw_args["context"] = context
+        return predicate(**kw_args)
+
     def _convert_argument(self, param_name: str, value: Any, annotation: Any) -> Any:
         """Convert and validate a single argument against its resolved parameter type hint."""
         if annotation is inspect.Parameter.empty or annotation is Any:
@@ -1001,6 +936,87 @@ async def execute_tool_calls(
     return [res for res in results if res is not None]
 
 
+def validate_tool_descriptions(
+    tools: Sequence[Tool | ToolSpec | Mapping[str, Any]],
+    *,
+    max_tool_description: int = 1000,
+    max_schema_description: int = 750,
+    max_property_description: int = 300,
+    strict: bool = False,
+) -> list[str]:
+    """Validate description character bounds across tool metadata and nested JSON Schemas.
+
+    Args:
+        tools: Sequence of ``Tool``, ``ToolSpec``, or serialized MCP tool mappings.
+        max_tool_description: Maximum length for top-level tool descriptions (default ``1000``).
+        max_schema_description: Maximum length for root, definition, and combinator schema
+            descriptions (default ``750``).
+        max_property_description: Maximum length for property, patternProperty, and item
+            schema descriptions (default ``300``).
+        strict: When True, raise ``ValueError`` if any violation is detected.
+
+    Returns:
+        List of human-readable violation strings (empty when all descriptions fit within bounds).
+
+    Raises:
+        ValueError: When any limit is non-positive, or when ``strict=True`` and violations exist.
+    """
+    require_positive_int(max_tool_description, "max_tool_description")
+    require_positive_int(max_schema_description, "max_schema_description")
+    require_positive_int(max_property_description, "max_property_description")
+
+    violations: list[str] = []
+    for entry in tools:
+        if isinstance(entry, Tool):
+            name = entry.name
+            description = entry.description
+            input_schema: Any = entry.input_schema
+            output_schema: Any = entry.output_schema
+        elif isinstance(entry, ToolSpec):
+            name = entry.name
+            description = entry.description
+            input_schema = entry.input_schema
+            output_schema = entry.output_schema
+        elif isinstance(entry, Mapping):
+            name = str(entry.get("name", ""))
+            raw_desc = entry.get("description", "")
+            description = raw_desc if isinstance(raw_desc, str) else ""
+            input_schema = entry.get("inputSchema") if "inputSchema" in entry else entry.get("input_schema")
+            output_schema = entry.get("outputSchema") if "outputSchema" in entry else entry.get("output_schema")
+        else:
+            continue
+
+        if len(description) > max_tool_description:
+            violations.append(
+                f"Tool {name!r}: description length {len(description)} exceeds limit {max_tool_description}"
+            )
+        if isinstance(input_schema, Mapping):
+            violations.extend(
+                _SchemaDescriptionWalker(
+                    name,
+                    input_schema,
+                    max_schema_description=max_schema_description,
+                    max_property_description=max_property_description,
+                ).walk("inputSchema")
+            )
+        if isinstance(output_schema, Mapping):
+            violations.extend(
+                _SchemaDescriptionWalker(
+                    name,
+                    output_schema,
+                    max_schema_description=max_schema_description,
+                    max_property_description=max_property_description,
+                ).walk("outputSchema")
+            )
+
+    if strict and violations:
+        raise ValueError("; ".join(violations))
+    return violations
+
+
+_LOGGER = logging.getLogger(__name__)
+_MAX_DESCRIPTION_SCHEMA_DEPTH: int = 64
+_MAX_DESCRIPTION_SCHEMA_VISITS: int = 10_000
 _SCHEMA_MAP_KEYWORDS: tuple[tuple[str, bool], ...] = (
     ("$defs", False),
     ("definitions", False),
@@ -1126,79 +1142,61 @@ def _escape_json_pointer(segment: str) -> str:
     return segment.replace("~", "~0").replace("/", "~1")
 
 
-def validate_tool_descriptions(
-    tools: Sequence[Tool | ToolSpec | Mapping[str, Any]],
-    *,
-    max_tool_description: int = 1000,
-    max_schema_description: int = 750,
-    max_property_description: int = 300,
-    strict: bool = False,
-) -> list[str]:
-    """Validate description character bounds across tool metadata and nested JSON Schemas.
+class _PySchemaDigestCache:
+    """Pure-Python SchemaDigestCache used when the native extension is unavailable.
 
-    Args:
-        tools: Sequence of ``Tool``, ``ToolSpec``, or serialized MCP tool mappings.
-        max_tool_description: Maximum length for top-level tool descriptions (default ``1000``).
-        max_schema_description: Maximum length for root, definition, and combinator schema
-            descriptions (default ``750``).
-        max_property_description: Maximum length for property, patternProperty, and item
-            schema descriptions (default ``300``).
-        strict: When True, raise ``ValueError`` if any violation is detected.
-
-    Returns:
-        List of human-readable violation strings (empty when all descriptions fit within bounds).
-
-    Raises:
-        ValueError: When any limit is non-positive, or when ``strict=True`` and violations exist.
+    The combined digest is the 64-bit wrapping sum of one FNV-1a contribution per
+    entry, so it is updated on `put` and matches the native cache for any insertion order.
     """
-    require_positive_int(max_tool_description, "max_tool_description")
-    require_positive_int(max_schema_description, "max_schema_description")
-    require_positive_int(max_property_description, "max_property_description")
 
-    violations: list[str] = []
-    for entry in tools:
-        if isinstance(entry, Tool):
-            name = entry.name
-            description = entry.description
-            input_schema: Any = entry.input_schema
-            output_schema: Any = entry.output_schema
-        elif isinstance(entry, ToolSpec):
-            name = entry.name
-            description = entry.description
-            input_schema = entry.input_schema
-            output_schema = entry.output_schema
-        elif isinstance(entry, Mapping):
-            name = str(entry.get("name", ""))
-            raw_desc = entry.get("description", "")
-            description = raw_desc if isinstance(raw_desc, str) else ""
-            input_schema = entry.get("inputSchema") if "inputSchema" in entry else entry.get("input_schema")
-            output_schema = entry.get("outputSchema") if "outputSchema" in entry else entry.get("output_schema")
-        else:
-            continue
+    FNV_OFFSET_BASIS: int = 0xCBF29CE484222325
+    FNV_PRIME: int = 0x100000001B3
+    MASK64: int = 0xFFFFFFFFFFFFFFFF
 
-        if len(description) > max_tool_description:
-            violations.append(
-                f"Tool {name!r}: description length {len(description)} exceeds limit {max_tool_description}"
-            )
-        if isinstance(input_schema, Mapping):
-            violations.extend(
-                _SchemaDescriptionWalker(
-                    name,
-                    input_schema,
-                    max_schema_description=max_schema_description,
-                    max_property_description=max_property_description,
-                ).walk("inputSchema")
-            )
-        if isinstance(output_schema, Mapping):
-            violations.extend(
-                _SchemaDescriptionWalker(
-                    name,
-                    output_schema,
-                    max_schema_description=max_schema_description,
-                    max_property_description=max_property_description,
-                ).walk("outputSchema")
-            )
+    def __init__(self) -> None:
+        self._entries: dict[str, tuple[int, str, bytes]] = {}
+        self._combined: int = 0
+        self._etag: str = '"W/0000000000000000"'
 
-    if strict and violations:
-        raise ValueError("; ".join(violations))
-    return violations
+    @classmethod
+    def compute_schema_digest(cls, data: bytes) -> int:
+        h = cls.FNV_OFFSET_BASIS
+        for b in data:
+            h ^= b
+            h = (h * cls.FNV_PRIME) & cls.MASK64
+        return h
+
+    def put(self, key: str, json_bytes: bytes) -> tuple[int, str]:
+        digest = self.compute_schema_digest(json_bytes)
+        etag = f'"{digest:016x}"'
+        previous = self._entries.get(key)
+        combined = self._combined + self._contribution(key, digest)
+        if previous is not None:
+            combined -= self._contribution(key, previous[0])
+        self._entries[key] = (digest, etag, json_bytes)
+        self._combined = combined & self.MASK64
+        self._etag = f'"W/{self._combined:016x}"'
+        return digest, etag
+
+    def get_etag(self, key: str) -> str | None:
+        entry = self._entries.get(key)
+        return entry[1] if entry is not None else None
+
+    def get_bytes(self, key: str) -> bytes | None:
+        entry = self._entries.get(key)
+        return entry[2] if entry is not None else None
+
+    def combined_etag(self) -> str:
+        return self._etag
+
+    @classmethod
+    def _contribution(cls, key: str, digest: int) -> int:
+        return cls.compute_schema_digest(key.encode("utf-8") + digest.to_bytes(8, "little"))
+
+
+if TYPE_CHECKING:
+
+    class SchemaDigestCache(_PySchemaDigestCache):
+        """Type-checking stub for SchemaDigestCache."""
+else:
+    SchemaDigestCache = _NativeSchemaDigestCache if _NativeSchemaDigestCache is not None else _PySchemaDigestCache

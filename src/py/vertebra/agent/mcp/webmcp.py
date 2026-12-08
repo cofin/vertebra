@@ -130,10 +130,11 @@ def _descriptor_from_spec(
     *,
     tool_obj: Tool | None = None,
 ) -> WebMCPToolDescriptor:
-    annotations = dict(spec.annotations.to_mcp_dict())
+    webmcp_annotations = spec.annotations.to_webmcp_dict(requires_confirmation=spec.requires_confirmation)
+    annotations: dict[str, Any] = dict(webmcp_annotations)
     if tool_obj is not None and tool_obj.annotations:
         annotations.update(tool_obj.annotations)
-    if spec.requires_confirmation or spec.annotations.consequential:
+    if webmcp_annotations.get("consequentialHint"):
         annotations["consequentialHint"] = True
     return WebMCPToolDescriptor(
         name=spec.name,

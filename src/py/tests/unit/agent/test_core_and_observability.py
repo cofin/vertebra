@@ -103,7 +103,6 @@ from vertebra.agent.core.schema import (
     validate_tool_descriptions,
 )
 from vertebra.agent.core.sse import (
-    CacheSseStreamBroker,
     SseByteStream,
     SseEventIdSequence,
     SseFrame,
@@ -114,6 +113,7 @@ from vertebra.agent.core.sse import (
     SseSubscription,
     StreamLimitExceededError,
 )
+from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.mcp.controllers import mcp_resource, mcp_tool, resource
 from vertebra.agent.mcp.models import MCPIcon
 from vertebra.agent.telemetry import (
@@ -1399,7 +1399,7 @@ def test_cache_sse_writer_recovers_after_store_error(caplog: pytest.LogCaptureFi
     assert broker.flush() is True
 
     store.failures = 3
-    with caplog.at_level(logging.ERROR, logger="vertebra.agent.core.sse"):
+    with caplog.at_level(logging.ERROR, logger="vertebra.agent.core.sse_cache"):
         for n in range(3):
             broker.publish("s", SseFrame(id=f"lost-{n}", data=b"x"))
         assert broker.flush() is True
@@ -1437,6 +1437,17 @@ def test_cache_sse_memory_store_writes_inline() -> None:
     assert broker.flush() is True
     assert _shared_ids(CacheSseStreamBroker(store), "s", "") == [str(n) for n in range(5)]
     broker.close()
+
+
+def test_cache_sse_broker_module_split() -> None:
+    """``CacheSseStreamBroker`` resolves only from ``sse_cache`` and is absent from ``sse``."""
+    import vertebra.agent.core.sse as sse_mod
+    import vertebra.agent.core.sse_cache as sse_cache_mod
+
+    assert sse_cache_mod.__all__ == ("CacheSseStreamBroker",)
+    assert sse_cache_mod.CacheSseStreamBroker is CacheSseStreamBroker
+    assert "CacheSseStreamBroker" not in sse_mod.__all__
+    assert not hasattr(sse_mod, "CacheSseStreamBroker")
 
 
 @pytest.mark.anyio

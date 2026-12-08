@@ -5,13 +5,14 @@ MemorySessionStore, CacheSessionStore, SQLSpecSessionStore, AlchemySessionStore,
 ObjectStoreSessionStore, serializing conversation history via vertebra.utils.serializers.
 """
 
-import inspect
+from __future__ import annotations
+
 import time
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from urllib.parse import quote
 
 import anyio
@@ -22,6 +23,21 @@ from vertebra.agent.core._validation import require_positive_finite, require_pos
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.text import validate_identifier
+
+if TYPE_CHECKING:
+    from sqlspec.driver import AsyncDriverAdapterBase
+
+    from vertebra.storage import AsyncObjectStore
+
+__all__ = [
+    "ANONYMOUS_OWNER",
+    "AgentSessionStore",
+    "AlchemySessionStore",
+    "CacheSessionStore",
+    "MemorySessionStore",
+    "ObjectStoreSessionStore",
+    "SQLSpecSessionStore",
+]
 
 ANONYMOUS_OWNER = "anonymous"
 
@@ -141,18 +157,22 @@ class CacheSessionStore:
 
 
 class SQLSpecSessionStore:
-    """Session store persisting conversation history via parameterized SQL statements or ADK store."""
+    """Session store persisting conversation history via an async SQLSpec driver."""
 
     def __init__(
         self,
-        driver: Any = None,
+        driver: AsyncDriverAdapterBase,
         *,
         table_name: str = "vertebra_agent_sessions",
-        adk_store: Any = None,
     ) -> None:
+        """Initialize a SQLSpec-backed session store.
+
+        Args:
+            driver: Async SQLSpec driver adapter implementing ``execute`` and ``select_one_or_none``.
+            table_name: Validated SQL table name storing session rows.
+        """
         self.driver = driver
         self.table_name = validate_identifier(table_name, "table_name")
-        self.adk_store = adk_store
         self._locks = _LockManager()
 
     def lock(self, owner: str, session_id: str) -> AbstractAsyncContextManager[None]:
@@ -160,52 +180,20 @@ class SQLSpecSessionStore:
         return self._locks.acquire(owner, session_id)
 
     async def load(self, owner: str, session_id: str) -> list[AgentMessage] | None:
-        """Load session messages from the database table or ADK store."""
-        if self.adk_store is not None:
-            fn = getattr(self.adk_store, "get_session", None) or getattr(self.adk_store, "load", None)
-            if callable(fn):
-                try:
-                    res = fn(session_id)
-                except TypeError:
-                    res = fn(owner, session_id)
-                if inspect.isawaitable(res):
-                    res = await res
-                if res is None:
-                    return None
-                if isinstance(res, list):
-                    return res
-                messages = getattr(res, "messages", None) or getattr(res, "events", None)
-                if messages is not None:
-                    return [
-                        msgspec.convert(item, AgentMessage) if not isinstance(item, AgentMessage) else item
-                        for item in messages
-                    ]
-                return None
-
+        """Load session messages from the configured SQL table."""
         query = f"SELECT messages FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id"
         params = {"owner": owner, "session_id": session_id}
-        row = await self._fetch_one(query, params)
+        row = await self.driver.select_one_or_none(query, params)
         if row is None:
             return None
-        data = row[0] if isinstance(row, (tuple, list)) else row.get("messages")
+        data = row.get("messages")
         if data is None:
             return None
         raw_list = decode_json(data)
         return [msgspec.convert(item, AgentMessage) for item in raw_list]
 
     async def save(self, owner: str, session_id: str, messages: Sequence[AgentMessage]) -> None:
-        """Upsert conversation history in the database table or ADK store."""
-        if self.adk_store is not None:
-            fn = getattr(self.adk_store, "save_session", None) or getattr(self.adk_store, "save", None)
-            if callable(fn):
-                try:
-                    res = fn(session_id, messages)
-                except TypeError:
-                    res = fn(owner, session_id, messages)
-                if inspect.isawaitable(res):
-                    await res
-                return
-
+        """Upsert conversation history in the configured SQL table."""
         serialized = encode_json_bytes(messages).decode("utf-8")
         now_iso = datetime.now(UTC).isoformat()
 
@@ -219,69 +207,22 @@ class SQLSpecSessionStore:
             "messages": serialized,
             "updated_at": now_iso,
         }
-        res = await self._execute(update_query, params)
-        rows_affected = getattr(res, "rowcount", None)
-
-        if rows_affected == 0 or rows_affected is None:
+        result = await self.driver.execute(update_query, params)
+        if result.rows_affected <= 0:
             insert_query = (
                 f"INSERT INTO {self.table_name} (owner, session_id, messages, updated_at) "
                 f"VALUES (:owner, :session_id, :messages, :updated_at)"
             )
             try:
-                await self._execute(insert_query, params)
+                await self.driver.execute(insert_query, params)
             except Exception:
-                await self._execute(update_query, params)
+                await self.driver.execute(update_query, params)
 
     async def delete(self, owner: str, session_id: str) -> None:
-        """Delete session row from the database table or ADK store."""
-        if self.adk_store is not None:
-            fn = getattr(self.adk_store, "delete_session", None) or getattr(self.adk_store, "delete", None)
-            if callable(fn):
-                try:
-                    res = fn(session_id)
-                except TypeError:
-                    res = fn(owner, session_id)
-                if inspect.isawaitable(res):
-                    await res
-                return
-
+        """Delete the session row from the configured SQL table."""
         query = f"DELETE FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id"
         params = {"owner": owner, "session_id": session_id}
-        await self._execute(query, params)
-
-    async def _execute(self, query: str, params: dict[str, Any] | tuple[Any, ...]) -> Any:
-        """Execute query across async or sync drivers."""
-        if self.driver is None:
-            return None
-        if hasattr(self.driver, "execute"):
-            fn = self.driver.execute
-            if inspect.iscoroutinefunction(fn):
-                return await fn(query, params)
-            outcome = fn(query, params)
-            if inspect.isawaitable(outcome):
-                return await outcome
-            return outcome
-        return await anyio.to_thread.run_sync(self.driver, query, params)
-
-    async def _fetch_one(self, query: str, params: dict[str, Any] | tuple[Any, ...]) -> Any:
-        """Fetch single result row across async or sync drivers."""
-        if self.driver is None:
-            return None
-        if hasattr(self.driver, "fetch_one"):
-            fn = self.driver.fetch_one
-            if inspect.iscoroutinefunction(fn):
-                return await fn(query, params)
-            outcome = fn(query, params)
-            if inspect.isawaitable(outcome):
-                return await outcome
-            return outcome
-        cursor = await self._execute(query, params)
-        if hasattr(cursor, "fetchone"):
-            fn = cursor.fetchone
-            if inspect.iscoroutinefunction(fn):
-                return await fn()
-            return fn()
-        return None
+        await self.driver.execute(query, params)
 
 
 class AlchemySessionStore:
@@ -357,14 +298,20 @@ class AlchemySessionStore:
 
 
 class ObjectStoreSessionStore:
-    """Session store persisting session objects in S3, GCS, or Vertebra storage."""
+    """Session store persisting session objects via an ``AsyncObjectStore``."""
 
     def __init__(
         self,
-        bucket_store: Any,
+        bucket_store: AsyncObjectStore,
         *,
         prefix: str = "agent-sessions/",
     ) -> None:
+        """Initialize an object-storage-backed session store.
+
+        Args:
+            bucket_store: Async object store implementing ``get``, ``put``, and ``delete``.
+            prefix: Object key prefix prepended to serialized session paths.
+        """
         self.bucket_store = bucket_store
         self.prefix = prefix
         self._locks = _LockManager()
@@ -374,50 +321,25 @@ class ObjectStoreSessionStore:
         return self._locks.acquire(owner, session_id)
 
     async def load(self, owner: str, session_id: str) -> list[AgentMessage] | None:
-        """Load session object from bucket store."""
+        """Load session messages from object storage, returning ``None`` when absent."""
         path = self._format_path(owner, session_id)
-        getter = getattr(self.bucket_store, "get", None) or getattr(self.bucket_store, "read", None)
-        if getter is None:
-            msg = "Bucket store must provide 'get' or 'read' method"
-            raise AttributeError(msg)
-
         try:
-            val = getter(path)
-            if inspect.isawaitable(val):
-                val = await val
-            if val is None:
-                return None
-            raw_list = decode_json(val)
-            return [msgspec.convert(item, AgentMessage) for item in raw_list]
-        except Exception:
+            val = await self.bucket_store.get(path)
+        except FileNotFoundError:
             return None
+        raw_list = decode_json(val)
+        return [msgspec.convert(item, AgentMessage) for item in raw_list]
 
     async def save(self, owner: str, session_id: str, messages: Sequence[AgentMessage]) -> None:
-        """Write session object to bucket store."""
+        """Write serialized session messages to object storage."""
         path = self._format_path(owner, session_id)
         data = encode_json_bytes(messages)
-        putter = (
-            getattr(self.bucket_store, "put", None)
-            or getattr(self.bucket_store, "set", None)
-            or getattr(self.bucket_store, "write", None)
-        )
-        if putter is None:
-            msg = "Bucket store must provide 'put', 'set', or 'write' method"
-            raise AttributeError(msg)
-
-        outcome = putter(path, data)
-        if inspect.isawaitable(outcome):
-            await outcome
+        await self.bucket_store.put(path, data)
 
     async def delete(self, owner: str, session_id: str) -> None:
-        """Delete session object from bucket store."""
+        """Delete the session object from object storage."""
         path = self._format_path(owner, session_id)
-        deleter = getattr(self.bucket_store, "delete", None) or getattr(self.bucket_store, "remove", None)
-        if deleter is None:
-            return
-        outcome = deleter(path)
-        if inspect.isawaitable(outcome):
-            await outcome
+        await self.bucket_store.delete(path)
 
     def _format_path(self, owner: str, session_id: str) -> str:
         return f"{self.prefix}{quote(owner, safe='')}/{quote(session_id, safe='')}.json"
@@ -467,14 +389,3 @@ def _sql_text(statement: str) -> Any:
     if sa is not None and hasattr(sa, "text"):
         return sa.text(statement)
     return statement
-
-
-__all__ = [
-    "ANONYMOUS_OWNER",
-    "AgentSessionStore",
-    "AlchemySessionStore",
-    "CacheSessionStore",
-    "MemorySessionStore",
-    "ObjectStoreSessionStore",
-    "SQLSpecSessionStore",
-]

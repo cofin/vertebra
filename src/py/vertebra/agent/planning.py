@@ -66,13 +66,6 @@ class PlanNode(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Custom planning metadata attached to the node."""
 
 
-class _PlanTreeCheckpoint(msgspec.Struct, frozen=True, gc=False, kw_only=True, rename={"root_id": "rootId"}):
-    """Wire document for a serialized PlanTree."""
-
-    root_id: str = "root"
-    nodes: tuple[PlanNode, ...] = ()
-
-
 class PlanTree:
     """Hierarchical task planner managing parent-child goals and checkpoint snapshots."""
 
@@ -88,20 +81,11 @@ class PlanTree:
         if node.parent_id and node.parent_id in self._nodes:
             parent = self._nodes[node.parent_id]
             if node.id not in parent.children:
-                updated_children = parent.children + (node.id,)
-                updated_parent = PlanNode(
-                    id=parent.id,
-                    title=parent.title,
-                    description=parent.description,
-                    parent_id=parent.parent_id,
-                    depends_on=parent.depends_on,
-                    assigned_agent=parent.assigned_agent,
+                self._nodes[parent.id] = msgspec.structs.replace(
+                    parent,
                     status="running" if parent.status == "pending" else parent.status,
-                    output=parent.output,
-                    children=updated_children,
-                    metadata=parent.metadata,
+                    children=parent.children + (node.id,),
                 )
-                self._nodes[parent.id] = updated_parent
         return node
 
     def add_step(
@@ -146,35 +130,15 @@ class PlanTree:
 
         new_children = list(parent.children)
         for sub in subtasks:
-            sub_with_parent = PlanNode(
-                id=sub.id,
-                title=sub.title,
-                description=sub.description,
-                parent_id=parent_id,
-                depends_on=sub.depends_on,
-                assigned_agent=sub.assigned_agent,
-                status=sub.status,
-                output=sub.output,
-                children=sub.children,
-                metadata=sub.metadata,
-            )
-            self._nodes[sub.id] = sub_with_parent
+            self._nodes[sub.id] = msgspec.structs.replace(sub, parent_id=parent_id)
             if sub.id not in new_children:
                 new_children.append(sub.id)
 
-        updated_parent = PlanNode(
-            id=parent.id,
-            title=parent.title,
-            description=parent.description,
-            parent_id=parent.parent_id,
-            depends_on=parent.depends_on,
-            assigned_agent=parent.assigned_agent,
+        self._nodes[parent_id] = msgspec.structs.replace(
+            parent,
             status="running" if parent.status == "pending" else parent.status,
-            output=parent.output,
             children=tuple(new_children),
-            metadata=parent.metadata,
         )
-        self._nodes[parent_id] = updated_parent
 
     def ready_nodes(self) -> list[PlanNode]:
         """Return all pending or ready leaf nodes whose dependencies are all completed."""
@@ -260,19 +224,11 @@ class PlanTree:
         node = self._nodes.get(node_id)
         if node is None:
             raise ValueError(f"Node '{node_id}' not found")
-        updated = PlanNode(
-            id=node.id,
-            title=node.title,
-            description=node.description,
-            parent_id=node.parent_id,
-            depends_on=node.depends_on,
-            assigned_agent=node.assigned_agent,
+        self._nodes[node_id] = msgspec.structs.replace(
+            node,
             status=status,
             output=output if output is not None else node.output,
-            children=node.children,
-            metadata=node.metadata,
         )
-        self._nodes[node_id] = updated
 
         if status == "completed" and node.parent_id:
             parent = self._nodes.get(node.parent_id)
@@ -350,3 +306,10 @@ class WorkflowPlanner:
         plan = WorkflowPlan(name=name, steps=msgspec.convert(payload["steps"], tuple[WorkflowPlanStep, ...]))
         plan.validate(visible, context)
         return plan
+
+
+class _PlanTreeCheckpoint(msgspec.Struct, frozen=True, gc=False, kw_only=True, rename={"root_id": "rootId"}):
+    """Wire document for a serialized PlanTree."""
+
+    root_id: str = "root"
+    nodes: tuple[PlanNode, ...] = ()

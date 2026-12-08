@@ -17,10 +17,10 @@ import click
 import msgspec
 
 from vertebra.agent.core.schema import validate_tool_descriptions
-from vertebra.agent.mcp.bridge import run_stdio_http_bridge
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.stdio import run_stdio_server
+from vertebra.agent.mcp.stdio_bridge import run_stdio_http_bridge
 from vertebra.cli.errors import CLIError
 from vertebra.cli.plugin_registry import VertebraEnv
 from vertebra.embeddings._models import ModelSpec, get_model_spec, list_model_specs

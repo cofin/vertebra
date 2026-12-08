@@ -1,7 +1,7 @@
 """Streaming Ollama adapter using the native NDJSON chat API."""
 
 import secrets
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
 from functools import partial
 from typing import Any, Literal
@@ -12,13 +12,14 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
-from vertebra.agent.providers.chat import _scoped_replay, _tool_result_content, _tool_schema
+from vertebra.agent.providers._stream import BatchStreamMixin
+from vertebra.agent.providers.chat import scoped_replay, tool_result_content, tool_schema
 from vertebra.agent.runtime import ModelDelta
 
 __all__ = ("OllamaProvider",)
 
 
-class OllamaProvider:
+class OllamaProvider(BatchStreamMixin):
     """Stream a local or remote Ollama endpoint and replay native tool state."""
 
     provider_name = "ollama"
@@ -52,7 +53,7 @@ class OllamaProvider:
         *,
         context: AgentContext | None = None,
     ) -> AsyncGenerator[Sequence[ModelDelta]]:
-        """Stream every ready delta per wake and release tool calls after the done frame."""
+        """Stream every ready delta per wake and hold tool calls until the native done frame arrives."""
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": self._history(messages, system_instruction),
@@ -61,27 +62,12 @@ class OllamaProvider:
         if self._think is not None:
             payload["think"] = self._think
         if tools:
-            payload["tools"] = [_tool_schema(tool) for tool in tools]
+            payload["tools"] = [tool_schema(tool) for tool in tools]
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         stream = self._transport.open(self.url, headers=headers, payload=payload, dialect="ollama_ndjson")
         async with aclosing(stream_batches(stream, "Ollama did not complete successfully", ModelDelta)) as batches:
             async for batch in batches:
                 yield batch
-
-    async def stream_chat(
-        self,
-        messages: Sequence[AgentMessage],
-        tools: Sequence[Tool],
-        system_instruction: str,
-        *,
-        context: AgentContext | None = None,
-    ) -> AsyncIterator[ModelDelta]:
-        """Stream text and hold tool calls until the native done frame arrives."""
-        batches = self.stream_chat_batches(messages, tools, system_instruction, context=context)
-        async with aclosing(batches):
-            async for batch in batches:
-                for delta in batch:
-                    yield delta
 
     async def aclose(self) -> None:
         """Release the internally owned HTTP client."""
@@ -112,7 +98,7 @@ class OllamaProvider:
     def _wire_message(self, message: AgentMessage, tool_name: str | None = None) -> dict[str, Any]:
         wire: dict[str, Any] = {"role": message.role, "content": message.content}
         if message.role == "assistant":
-            replay = _scoped_replay(message, self.replay_key, self.model)
+            replay = scoped_replay(message, self.replay_key, self.model)
             if isinstance(replay.get("thinking"), str):
                 wire["thinking"] = replay["thinking"]
             if isinstance(replay.get("tool_calls"), list):
@@ -123,5 +109,5 @@ class OllamaProvider:
                 ]
         elif message.role == "tool":
             wire["tool_name"] = tool_name
-            wire["content"] = _tool_result_content(message)
+            wire["content"] = tool_result_content(message)
         return wire

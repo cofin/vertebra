@@ -20,6 +20,7 @@ from a2a.utils.signing import InvalidSignaturesError, create_signature_verifier
 from google.protobuf.json_format import MessageToDict, ParseDict
 
 from vertebra.agent.a2a import sdk as sdk_module
+from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import (
     A2ASendOptions,
     AgentCapabilities,
@@ -39,7 +40,7 @@ from vertebra.agent.a2a.sdk import (
     build_agent_card,
     serialize_push_event,
 )
-from vertebra.agent.a2a.service import A2AConfig, A2AService
+from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.a2a.signing import create_a2a_card_signer
 from vertebra.agent.core.context import AgentContext
 from vertebra.utils.serializers import decode_json
@@ -316,4 +317,4 @@ def test_push_event_bytes_equal_the_protobuf_form(event: TaskStatusUpdateEvent |
     """Serialize push events to the same JSON value the protobuf path produces."""
     payload, media_type = serialize_push_event(event)
     assert media_type == "application/a2a+json"
-    assert decode_json(payload) == MessageToDict(to_stream_response(sdk_module._event_to_wire(event)))
+    assert decode_json(payload) == MessageToDict(to_stream_response(sdk_module.event_to_wire(event)))

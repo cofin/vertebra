@@ -30,17 +30,27 @@ from vertebra._vertebra import (
 )
 from vertebra.agent.core._validation import require_positive_finite
 from vertebra.agent.core.sse import (
-    CacheSseStreamBroker,
     ReplayMode,
     SseFrame,
     SseStreamBroker,
 )
+from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 
+__all__ = (
+    "SSE_TOPIC_MAX_BYTES",
+    "HubStreamBroker",
+    "StreamBody",
+    "hub_stream_broker",
+    "hub_transport_ready",
+    "resolve_stream_broker",
+    "scoped_topic",
+)
+
 SSE_TOPIC_MAX_BYTES: Final = 200
-_SHARED_SCHEMES: Final = frozenset({"redis", "rediss", "valkey", "valkeys"})
-_REAP_INTERVAL_SECONDS: Final = 1.0
-_U32_MAX: Final = 0xFFFF_FFFF
+
+type StreamBody = AsyncIterator[bytes] | TopicSubscription
+"""What a route returns as an SSE body: a byte iterator, or a ``TopicSubscription`` on the hub transport."""
 
 logger = logging.getLogger(__name__)
 
@@ -66,140 +76,6 @@ def scoped_topic(namespace: str, stream_id: str) -> str:
 def hub_transport_ready() -> bool:
     """Return whether this worker has a stream path to an ingress hub."""
     return sse_hub_ready()
-
-
-class _HubStream:
-    """Registration of one stream this worker opened on the hub."""
-
-    __slots__ = ("attached", "evict_on_detach", "on_detach", "owner_id", "topic")
-
-    def __init__(self, topic: str, owner_id: str | None) -> None:
-        self.topic = topic
-        self.owner_id = owner_id
-        self.attached = 0
-        self.on_detach: list[Callable[[str], None]] = []
-        self.evict_on_detach = False
-
-
-_routes: dict[str, weakref.ReferenceType["HubStreamBroker"]] = {}
-_routes_lock = threading.Lock()
-
-
-def _drain_detached() -> None:
-    """Drain this process's detach notices and route each to the broker owning its namespace."""
-    topics = sse_drain_detached()
-    if not topics:
-        return
-    with _routes_lock:
-        routes = {namespace: ref() for namespace, ref in _routes.items()}
-    for topic in topics:
-        namespace, _, stream_id = topic.partition(":")
-        broker = routes.get(namespace)
-        if broker is not None:
-            broker._detached(stream_id)
-
-
-_FLAG_TERMINAL: Final = 1
-_FLAG_PAUSE: Final = 2
-_FLAG_END: Final = 4
-_FLAG_CLOSE: Final = 8
-_FLAG_ASSIGN_ID: Final = 16
-_WRITER_BATCH: Final = 64
-_RELAY_BACKOFF_MIN: Final = 0.05
-_RELAY_BACKOFF_MAX: Final = 5.0
-
-
-class _LogEntry(NamedTuple):
-    """One event or control operation in a shared stream log."""
-
-    event_id: str
-    event: str
-    flags: int
-    data: bytes
-
-
-def _encode_entry(entry: _LogEntry) -> bytes:
-    event_id = entry.event_id.encode("utf-8")
-    event = entry.event.encode("utf-8")
-    return b"".join(
-        (
-            struct.pack("<H", len(event_id)),
-            event_id,
-            struct.pack("<H", len(event)),
-            event,
-            struct.pack("<B", entry.flags),
-            entry.data,
-        )
-    )
-
-
-def _decode_entry(raw: bytes) -> _LogEntry | None:
-    try:
-        (id_len,) = struct.unpack_from("<H", raw, 0)
-        event_id = raw[2 : 2 + id_len].decode("utf-8")
-        offset = 2 + id_len
-        (event_len,) = struct.unpack_from("<H", raw, offset)
-        event = raw[offset + 2 : offset + 2 + event_len].decode("utf-8")
-        offset += 2 + event_len
-        (flags,) = struct.unpack_from("<B", raw, offset)
-    except (struct.error, UnicodeDecodeError):
-        return None
-    return _LogEntry(event_id, event, flags, raw[offset + 1 :])
-
-
-def _apply_entry(topic: str, entry: _LogEntry, seq: int) -> None:
-    """Apply one log entry to the local hub, carrying the store sequence."""
-    if entry.flags & _FLAG_CLOSE:
-        sse_close_topic(topic)
-    elif entry.flags & _FLAG_END:
-        sse_end_topic(topic)
-    else:
-        sse_publish(
-            topic,
-            entry.event_id,
-            entry.event,
-            entry.data,
-            terminal=bool(entry.flags & _FLAG_TERMINAL),
-            pause=bool(entry.flags & _FLAG_PAUSE),
-            seq=seq,
-            assign_id=bool(entry.flags & _FLAG_ASSIGN_ID),
-        )
-
-
-class _Relay:
-    """Process-wide listener that applies events other ingress processes appended to shared logs."""
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.tasks: dict[str, asyncio.Task[None]] = {}
-
-    def ensure(self, store: AsyncCacheStore, key_prefix: str) -> None:
-        with self.lock:
-            task = self.tasks.get(key_prefix)
-            if task is not None and not task.done():
-                return
-            self.tasks[key_prefix] = asyncio.get_running_loop().create_task(self._run(store, key_prefix))
-
-    async def _run(self, store: AsyncCacheStore, key_prefix: str) -> None:
-        channel_prefix = f"{key_prefix}relay:"
-        backoff = _RELAY_BACKOFF_MIN
-        while True:
-            try:
-                async for channel, payload in store.relay_listener(f"{channel_prefix}*"):
-                    backoff = _RELAY_BACKOFF_MIN
-                    raw_seq, sep, raw_entry = payload.partition(b"\n")
-                    entry = _decode_entry(raw_entry) if sep and raw_seq.isdigit() else None
-                    if entry is not None and channel.startswith(channel_prefix):
-                        _apply_entry(channel[len(channel_prefix) :], entry, int(raw_seq))
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.warning("SSE relay listener failed; reconnecting in %.2f s", backoff, exc_info=True)
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, _RELAY_BACKOFF_MAX)
-
-
-_RELAY = _Relay()
 
 
 class HubStreamBroker(SseStreamBroker):
@@ -478,6 +354,66 @@ class HubStreamBroker(SseStreamBroker):
             await writer
         self._writer = None
 
+    def active_stream_ids(self) -> tuple[str, ...]:
+        """Return streams with at least one subscription this worker attached and has not seen detach."""
+        self.reap()
+        with self._lock:
+            return tuple(stream_id for stream_id, stream in self._streams.items() if stream.attached > 0)
+
+    def has_subscribers(self, stream_id: str) -> bool:
+        """Return whether this worker attached a subscription to ``stream_id`` that has not detached."""
+        with self._lock:
+            stream = self._streams.get(stream_id)
+            return stream is not None and stream.attached > 0
+
+    def owner_stream_count(self, owner_id: str | None = None) -> int:
+        """Return attached subscriptions for ``owner_id``; the hub enforces the limit, so this is advisory."""
+        with self._lock:
+            return sum(stream.attached for stream in self._streams.values() if stream.owner_id == owner_id)
+
+    def reap(self) -> tuple[str, ...]:
+        """Apply pending detach notices and return the streams of this broker whose last subscriber left."""
+        if not self._streams:
+            return ()
+        _drain_detached()
+        with self._lock:
+            reaped, self._reaped = self._reaped, []
+        return tuple(reaped)
+
+    def subscribe(self, session_id: str, last_event_id: str | None = None) -> NoReturn:
+        """Hub streams have no worker-side queue."""
+        self._pull_unsupported()
+
+    @contextlib.contextmanager
+    def replay_subscription(self, session_id: str, last_event_id: str = "") -> Generator[NoReturn]:
+        """Hub streams have no worker-side queue."""
+        self._pull_unsupported()
+        yield  # pragma: no cover
+
+    def replay_after(self, session_id: str, last_event_id: str) -> NoReturn:
+        """Hub replay runs in the ingress."""
+        self._pull_unsupported()
+
+    def replay_after_checked(self, session_id: str, last_event_id: str) -> NoReturn:
+        """Hub replay runs in the ingress."""
+        self._pull_unsupported()
+
+    async def areplay_after(self, session_id: str, last_event_id: str) -> NoReturn:
+        """Hub replay runs in the ingress."""
+        self._pull_unsupported()
+
+    async def areplay_after_checked(self, session_id: str, last_event_id: str) -> NoReturn:
+        """Hub replay runs in the ingress."""
+        self._pull_unsupported()
+
+    def follow(self, session_id: str, last_event_id: str | None = None) -> NoReturn:
+        """Hub streams are followed by the ingress."""
+        self._pull_unsupported()
+
+    def open_stream(self, session_id: str, **_: Any) -> NoReturn:
+        """Hub streams attach with ``attach``."""
+        self._pull_unsupported()
+
     def _log_key(self, topic: str) -> str:
         return f"{self.key_prefix}log:{topic}"
 
@@ -493,7 +429,7 @@ class HubStreamBroker(SseStreamBroker):
         sse_end_topic(self.topic_for(fresh))
         return subscription
 
-    def _enqueue(self, topic: str, entry: _LogEntry) -> bool:
+    def _enqueue(self, topic: str, entry: "_LogEntry") -> bool:
         """Queue one log entry in call order and wake the writer on its owning loop."""
         self._outbox.append((topic, entry))
         self._kick()
@@ -555,7 +491,7 @@ class HubStreamBroker(SseStreamBroker):
                 chains.setdefault(topic, []).append(entry)
             await asyncio.gather(*(self._write_chain(store, topic, chain) for topic, chain in chains.items()))
 
-    async def _write_chain(self, store: AsyncCacheStore, topic: str, chain: list[_LogEntry]) -> None:
+    async def _write_chain(self, store: AsyncCacheStore, topic: str, chain: list["_LogEntry"]) -> None:
         log_key = self._log_key(topic)
         for entry in chain:
             try:
@@ -574,32 +510,6 @@ class HubStreamBroker(SseStreamBroker):
                 )
                 seq = 0
             _apply_entry(topic, entry, seq)
-
-    def active_stream_ids(self) -> tuple[str, ...]:
-        """Return streams with at least one subscription this worker attached and has not seen detach."""
-        self.reap()
-        with self._lock:
-            return tuple(stream_id for stream_id, stream in self._streams.items() if stream.attached > 0)
-
-    def has_subscribers(self, stream_id: str) -> bool:
-        """Return whether this worker attached a subscription to ``stream_id`` that has not detached."""
-        with self._lock:
-            stream = self._streams.get(stream_id)
-            return stream is not None and stream.attached > 0
-
-    def owner_stream_count(self, owner_id: str | None = None) -> int:
-        """Return attached subscriptions for ``owner_id``; the hub enforces the limit, so this is advisory."""
-        with self._lock:
-            return sum(stream.attached for stream in self._streams.values() if stream.owner_id == owner_id)
-
-    def reap(self) -> tuple[str, ...]:
-        """Apply pending detach notices and return the streams of this broker whose last subscriber left."""
-        if not self._streams:
-            return ()
-        _drain_detached()
-        with self._lock:
-            reaped, self._reaped = self._reaped, []
-        return tuple(reaped)
 
     def _detached(self, stream_id: str) -> None:
         with self._lock:
@@ -639,52 +549,6 @@ class HubStreamBroker(SseStreamBroker):
 
     def _pull_unsupported(self) -> NoReturn:
         raise TypeError("hub streams attach in the ingress; frames are not readable in the worker")
-
-    def subscribe(self, session_id: str, last_event_id: str | None = None) -> NoReturn:
-        """Hub streams have no worker-side queue."""
-        self._pull_unsupported()
-
-    @contextlib.contextmanager
-    def replay_subscription(self, session_id: str, last_event_id: str = "") -> Generator[NoReturn]:
-        """Hub streams have no worker-side queue."""
-        self._pull_unsupported()
-        yield  # pragma: no cover
-
-    def replay_after(self, session_id: str, last_event_id: str) -> NoReturn:
-        """Hub replay runs in the ingress."""
-        self._pull_unsupported()
-
-    def replay_after_checked(self, session_id: str, last_event_id: str) -> NoReturn:
-        """Hub replay runs in the ingress."""
-        self._pull_unsupported()
-
-    async def areplay_after(self, session_id: str, last_event_id: str) -> NoReturn:
-        """Hub replay runs in the ingress."""
-        self._pull_unsupported()
-
-    async def areplay_after_checked(self, session_id: str, last_event_id: str) -> NoReturn:
-        """Hub replay runs in the ingress."""
-        self._pull_unsupported()
-
-    def follow(self, session_id: str, last_event_id: str | None = None) -> NoReturn:
-        """Hub streams are followed by the ingress."""
-        self._pull_unsupported()
-
-    def open_stream(self, session_id: str, **_: Any) -> NoReturn:
-        """Hub streams attach with ``attach``."""
-        self._pull_unsupported()
-
-
-def _entry_id(seq: int, entry: _LogEntry) -> str:
-    """Return the event id a log entry carries on the wire."""
-    return str(seq) if entry.flags & _FLAG_ASSIGN_ID and not entry.event_id else entry.event_id
-
-
-type StreamBody = AsyncIterator[bytes] | TopicSubscription
-"""What a route returns as an SSE body: a byte iterator, or a ``TopicSubscription`` on the hub transport."""
-
-
-_process_local_warned = False
 
 
 def hub_stream_broker(
@@ -756,12 +620,144 @@ def resolve_stream_broker(
     return SseStreamBroker(replay_capacity=replay_capacity)
 
 
-__all__ = (
-    "SSE_TOPIC_MAX_BYTES",
-    "HubStreamBroker",
-    "StreamBody",
-    "hub_stream_broker",
-    "hub_transport_ready",
-    "resolve_stream_broker",
-    "scoped_topic",
-)
+_SHARED_SCHEMES: Final = frozenset({"redis", "rediss", "valkey", "valkeys"})
+_REAP_INTERVAL_SECONDS: Final = 1.0
+_U32_MAX: Final = 0xFFFF_FFFF
+_FLAG_TERMINAL: Final = 1
+_FLAG_PAUSE: Final = 2
+_FLAG_END: Final = 4
+_FLAG_CLOSE: Final = 8
+_FLAG_ASSIGN_ID: Final = 16
+_WRITER_BATCH: Final = 64
+_RELAY_BACKOFF_MIN: Final = 0.05
+_RELAY_BACKOFF_MAX: Final = 5.0
+_process_local_warned = False
+
+
+class _HubStream:
+    """Registration of one stream this worker opened on the hub."""
+
+    __slots__ = ("attached", "evict_on_detach", "on_detach", "owner_id", "topic")
+
+    def __init__(self, topic: str, owner_id: str | None) -> None:
+        self.topic = topic
+        self.owner_id = owner_id
+        self.attached = 0
+        self.on_detach: list[Callable[[str], None]] = []
+        self.evict_on_detach = False
+
+
+_routes: dict[str, weakref.ReferenceType[HubStreamBroker]] = {}
+_routes_lock = threading.Lock()
+
+
+def _drain_detached() -> None:
+    """Drain this process's detach notices and route each to the broker owning its namespace."""
+    topics = sse_drain_detached()
+    if not topics:
+        return
+    with _routes_lock:
+        routes = {namespace: ref() for namespace, ref in _routes.items()}
+    for topic in topics:
+        namespace, _, stream_id = topic.partition(":")
+        broker = routes.get(namespace)
+        if broker is not None:
+            broker._detached(stream_id)
+
+
+class _LogEntry(NamedTuple):
+    """One event or control operation in a shared stream log."""
+
+    event_id: str
+    event: str
+    flags: int
+    data: bytes
+
+
+def _encode_entry(entry: _LogEntry) -> bytes:
+    event_id = entry.event_id.encode("utf-8")
+    event = entry.event.encode("utf-8")
+    return b"".join(
+        (
+            struct.pack("<H", len(event_id)),
+            event_id,
+            struct.pack("<H", len(event)),
+            event,
+            struct.pack("<B", entry.flags),
+            entry.data,
+        )
+    )
+
+
+def _decode_entry(raw: bytes) -> _LogEntry | None:
+    try:
+        (id_len,) = struct.unpack_from("<H", raw, 0)
+        event_id = raw[2 : 2 + id_len].decode("utf-8")
+        offset = 2 + id_len
+        (event_len,) = struct.unpack_from("<H", raw, offset)
+        event = raw[offset + 2 : offset + 2 + event_len].decode("utf-8")
+        offset += 2 + event_len
+        (flags,) = struct.unpack_from("<B", raw, offset)
+    except (struct.error, UnicodeDecodeError):
+        return None
+    return _LogEntry(event_id, event, flags, raw[offset + 1 :])
+
+
+def _apply_entry(topic: str, entry: _LogEntry, seq: int) -> None:
+    """Apply one log entry to the local hub, carrying the store sequence."""
+    if entry.flags & _FLAG_CLOSE:
+        sse_close_topic(topic)
+    elif entry.flags & _FLAG_END:
+        sse_end_topic(topic)
+    else:
+        sse_publish(
+            topic,
+            entry.event_id,
+            entry.event,
+            entry.data,
+            terminal=bool(entry.flags & _FLAG_TERMINAL),
+            pause=bool(entry.flags & _FLAG_PAUSE),
+            seq=seq,
+            assign_id=bool(entry.flags & _FLAG_ASSIGN_ID),
+        )
+
+
+def _entry_id(seq: int, entry: _LogEntry) -> str:
+    """Return the event id a log entry carries on the wire."""
+    return str(seq) if entry.flags & _FLAG_ASSIGN_ID and not entry.event_id else entry.event_id
+
+
+class _Relay:
+    """Process-wide listener that applies events other ingress processes appended to shared logs."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.tasks: dict[str, asyncio.Task[None]] = {}
+
+    def ensure(self, store: AsyncCacheStore, key_prefix: str) -> None:
+        with self.lock:
+            task = self.tasks.get(key_prefix)
+            if task is not None and not task.done():
+                return
+            self.tasks[key_prefix] = asyncio.get_running_loop().create_task(self._run(store, key_prefix))
+
+    async def _run(self, store: AsyncCacheStore, key_prefix: str) -> None:
+        channel_prefix = f"{key_prefix}relay:"
+        backoff = _RELAY_BACKOFF_MIN
+        while True:
+            try:
+                async for channel, payload in store.relay_listener(f"{channel_prefix}*"):
+                    backoff = _RELAY_BACKOFF_MIN
+                    raw_seq, sep, raw_entry = payload.partition(b"\n")
+                    entry = _decode_entry(raw_entry) if sep and raw_seq.isdigit() else None
+                    if entry is not None and channel.startswith(channel_prefix):
+                        _apply_entry(channel[len(channel_prefix) :], entry, int(raw_seq))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("SSE relay listener failed; reconnecting in %.2f s", backoff, exc_info=True)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, _RELAY_BACKOFF_MAX)
+
+
+_RELAY = _Relay()

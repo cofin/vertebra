@@ -8,7 +8,7 @@ import inspect
 import io
 from collections.abc import AsyncIterator, Mapping
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import msgspec
@@ -19,8 +19,10 @@ from starlette.requests import Request as StarletteRequest
 
 from tests.unit.agent._sse import python_stream
 from vertebra._vertebra import Request as NativeRequest
-from vertebra.agent.a2a.service import A2AConfig, A2AService
+from vertebra.agent.a2a.config import A2AConfig
+from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.agents import Agent
+from vertebra.agent.confirmation import ConfirmationGate
 from vertebra.agent.controller import ConfirmationDecisionRequest
 from vertebra.agent.core.context import (
     AgentContext,
@@ -88,7 +90,7 @@ from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.routes import AsgiMCPApp, WsgiMCPApp
 from vertebra.agent.mcp.stdio import run_stdio_server
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
-from vertebra.agent.runtime import AgentRuntime, ConfirmationGate, ModelDelta, TurnRequest
+from vertebra.agent.runtime import AgentRuntime, ModelDelta, TurnRequest
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp
@@ -238,7 +240,7 @@ async def test_mcp_service_tools_list_and_call() -> None:
     service.registry.register_tool(media)
     service.registry.register_tool(profile)
 
-    tools_res = await service._handle_tools_list()
+    tools_res = await service._handle_tools_list(None, AgentContext())
     assert len(tools_res["tools"]) == 3
     tool_names = [t["name"] for t in tools_res["tools"]]
     assert "calc_add" in tool_names
@@ -287,17 +289,18 @@ async def test_mcp_service_resources_and_templates() -> None:
     service.registry.register_resource(res)
     service.registry.register_resource_template(tmpl)
 
-    list_res = await service._handle_resources_list()
+    ctx = AgentContext()
+    list_res = await service._handle_resources_list(None, ctx)
     assert len(list_res["resources"]) == 1
     assert list_res["resources"][0]["uri"] == "file:///config.json"
 
-    read_res = await service._handle_resources_read({"uri": "file:///config.json"})
+    read_res = await service._handle_resources_read({"uri": "file:///config.json"}, ctx)
     assert read_res["contents"][0]["text"] == '{"mode": "test"}'
 
-    tmpl_list = await service._handle_resources_templates_list()
+    tmpl_list = await service._handle_resources_templates_list(None, ctx)
     assert len(tmpl_list["resourceTemplates"]) == 1
 
-    tmpl_read = await service._handle_resources_read({"uri": "file:///logs/2026-10-22"})
+    tmpl_read = await service._handle_resources_read({"uri": "file:///logs/2026-10-22"}, ctx)
     assert tmpl_read["contents"][0]["text"] == "Logs for 2026-10-22"
     assert tmpl_read["_meta"]["resultType"] == "resources/read"
 
@@ -314,11 +317,12 @@ async def test_mcp_service_prompts_list_and_get() -> None:
     )
     service.registry.register_prompt(entry)
 
-    p_list = await service._handle_prompts_list()
+    ctx = AgentContext()
+    p_list = await service._handle_prompts_list(None, ctx)
     assert len(p_list["prompts"]) == 1
     assert p_list["prompts"][0]["name"] == "sql_review"
 
-    p_get = await service._handle_prompts_get({"name": "sql_review", "arguments": {"query": "SELECT 1"}})
+    p_get = await service._handle_prompts_get({"name": "sql_review", "arguments": {"query": "SELECT 1"}}, ctx)
     assert len(p_get["messages"]) == 1
     assert "SELECT 1" in p_get["messages"][0]["content"]["text"]
 
@@ -455,18 +459,19 @@ async def test_mcp_skills_catalog_and_integrity_error() -> None:
     catalog = SkillCatalog(skills=[skill])
     service = MCPCore(skill_catalog=catalog)
 
-    skills_list = await service._handle_skills_list()
+    ctx = AgentContext()
+    skills_list = await service._handle_skills_list(None, ctx)
     assert len(skills_list["skills"]) == 1
     assert skills_list["skills"][0]["name"] == "oracle-expert"
 
-    skill_get = await service._handle_skills_get({"name": "oracle-expert"})
+    skill_get = await service._handle_skills_get({"name": "oracle-expert"}, ctx)
     assert skill_get["skill"]["name"] == "oracle-expert"
     assert "references/cheatsheet.txt" in skill_get["skill"]["files"]
 
-    dir_read = await service._handle_resources_directory_read({"uri": "skill://oracle-expert"})
+    dir_read = await service._handle_resources_directory_read({"uri": "skill://oracle-expert"}, ctx)
     assert "SKILL.md" in dir_read["files"]
 
-    file_read = await service._handle_resources_read({"uri": "skill://oracle-expert/references/cheatsheet.txt"})
+    file_read = await service._handle_resources_read({"uri": "skill://oracle-expert/references/cheatsheet.txt"}, ctx)
     assert file_read["contents"][0]["text"] == "SQL*Plus commands"
 
     tampered_file = skill.files["references/cheatsheet.txt"]
@@ -2957,13 +2962,14 @@ async def test_mcp_skills_read_file_and_client_methods() -> None:
         resp = await core.handle(MCPHttpRequest(method="POST", path="/mcp", headers=headers, body=body))
         return resp.status, resp.headers, resp.body
 
-    res_by_name = await core._handle_skills_read_file({"name": "deploy", "path": "notes/check.txt"})
+    ctx = AgentContext()
+    res_by_name = await core._handle_skills_read_file({"name": "deploy", "path": "notes/check.txt"}, ctx)
     assert res_by_name["contents"][0]["text"] == "all good"
-    res_by_uri = await core._handle_skills_read_file({"uri": "skill://deploy/SKILL.md"})
+    res_by_uri = await core._handle_skills_read_file({"uri": "skill://deploy/SKILL.md"}, ctx)
     assert "Run checks." in res_by_uri["contents"][0]["text"]
 
     with pytest.raises(JSONRPCException) as trav_exc:
-        await core._handle_skills_read_file({"name": "deploy", "path": "../secret.txt"})
+        await core._handle_skills_read_file({"name": "deploy", "path": "../secret.txt"}, ctx)
     assert trav_exc.value.error.code == INVALID_PARAMS
 
     client = MCPStreamableHttpClient("https://mcp.example.com/mcp", mode="session", transport=in_memory_transport)
@@ -2975,3 +2981,83 @@ async def test_mcp_skills_read_file_and_client_methods() -> None:
         await client.set_logging_level("verbose")
 
     await core.aclose()
+
+
+@pytest.mark.anyio
+async def test_mcp_param_value_matches_malformed_json_and_failing_comparison() -> None:
+    """_mcp_param_value_matches rejects malformed JSON via DecodeError and fails closed on raising __eq__."""
+    with pytest.raises(msgspec.DecodeError):
+        decode_json(b"{not-json")
+
+    assert MCPCore._mcp_param_value_matches({"limit": 1}, "{not-json") is False
+    assert MCPCore._mcp_param_value_matches([1, 2], "not-json") is False
+
+    class _ExplodingValue:
+        def __eq__(self, other: object) -> bool:
+            _ = other
+            raise RuntimeError("boom")
+
+    assert MCPCore._mcp_param_value_matches({"k": _ExplodingValue()}, '{"k": 1}') is False
+    assert MCPCore._mcp_param_value_matches([_ExplodingValue()], "[1]") is False
+
+    core = MCPCore()
+
+    @tool(name="accept_payload")
+    def accept_payload(payload: dict[str, Any]) -> str:
+        return str(len(payload))
+
+    core.registry.register_tool(accept_payload)
+    body = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "accept_payload", "arguments": {"payload": {"limit": 1}}},
+        }
+    )
+    resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            headers={
+                "MCP-Protocol-Version": "2025-11-25",
+                "Mcp-Param-payload": "{not-json",
+            },
+            body=body,
+        )
+    )
+    assert resp.status == 400
+    assert decode_json(resp.body)["error"]["code"] == HEADER_MISMATCH
+    await core.aclose()
+
+
+@pytest.mark.anyio
+async def test_mcp_core_aclose_closes_owned_cache_stores_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MCPCore.aclose closes owned CacheMCPSessionStore and CacheSseStreamBroker once even on repeated close."""
+    core = MCPCore(config=MCPConfig(cache_url="memory://"))
+    broker = core.stream_broker
+    session_store = core.session_store
+
+    session_closes = 0
+    broker_closes = 0
+    orig_session_aclose = cast("Any", session_store).aclose
+    orig_broker_close = cast("Any", broker).close
+
+    async def _tracked_session_aclose() -> None:
+        nonlocal session_closes
+        session_closes += 1
+        await orig_session_aclose()
+
+    def _tracked_broker_close(timeout: float = 5.0) -> None:
+        nonlocal broker_closes
+        broker_closes += 1
+        orig_broker_close(timeout=timeout)
+
+    monkeypatch.setattr(session_store, "aclose", _tracked_session_aclose)
+    monkeypatch.setattr(broker, "close", _tracked_broker_close)
+
+    await core.aclose()
+    await core.aclose()
+
+    assert session_closes == 1
+    assert broker_closes == 1

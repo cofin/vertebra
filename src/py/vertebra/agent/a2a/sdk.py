@@ -7,7 +7,7 @@ import contextvars
 import re
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 from a2a.server.context import ServerCallContext
@@ -28,6 +28,7 @@ from vertebra.agent.a2a.service import (
     UNSUPPORTED_OPERATION,
     A2AService,
 )
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.utils.serializers import encode_json_bytes
@@ -35,64 +36,21 @@ from vertebra.utils.serializers import encode_json_bytes
 if TYPE_CHECKING:
     from vertebra.telemetry.otel import TraceContext
 
+__all__ = (
+    "AGENT_CONTEXT_LOADER",
+    "TRANSPORT",
+    "A2ABindingsConfig",
+    "A2ACall",
+    "A2AEventStream",
+    "A2ARequestHandler",
+    "WireEvent",
+    "build_agent_card",
+    "serialize_push_event",
+)
+
 AGENT_CONTEXT = "vertebra.agent_context"
 AGENT_CONTEXT_LOADER = "vertebra.agent_context_loader"
 TRANSPORT = "vertebra.a2a_transport"
-_ANONYMOUS = CallerIdentity()
-_ACCEPTED_VERSIONS = frozenset(("1.0", "1.0.0", "1.0.1"))
-_VERSION = re.compile(r"1\.0(?:\.[0-9]+)?")
-_MAX_REFLECTED_VERSION_LENGTH = 64
-
-
-def _validate_a2a_version_headers(headers: Mapping[str, str]) -> None:
-    """Validate every ``A2A-Version`` header token and truncate reflected unsupported values."""
-    if isinstance(headers, LoweredHeaders) and "a2a-version" in headers.duplicates:
-        raw_dup = headers.get("a2a-version", "")
-        snippet = raw_dup[:_MAX_REFLECTED_VERSION_LENGTH]
-        raise errors.VersionNotSupportedError(
-            f"Unsupported or duplicate A2A-Version header ({snippet!r}); this interface supports A2A version 1.0"
-        )
-    matching = [value for key, value in headers.items() if key.lower() == "a2a-version"]
-    if len(matching) > 1:
-        snippet = str(matching[0])[:_MAX_REFLECTED_VERSION_LENGTH]
-        raise errors.VersionNotSupportedError(
-            f"Unsupported or duplicate A2A-Version header ({snippet!r}); this interface supports A2A version 1.0"
-        )
-    raw = matching[0] if matching else "0.3"
-    if not isinstance(raw, str):
-        raise errors.VersionNotSupportedError("This interface supports A2A version 1.0")
-    if raw in _ACCEPTED_VERSIONS:
-        return
-    tokens = [part.strip() for part in raw.split(",")]
-    if not tokens or any(not token or _VERSION.fullmatch(token) is None for token in tokens):
-        bad = next((token for token in tokens if not token or _VERSION.fullmatch(token) is None), raw)
-        snippet = bad[:_MAX_REFLECTED_VERSION_LENGTH]
-        raise errors.VersionNotSupportedError(
-            f"Unsupported A2A version {snippet!r}; this interface supports A2A version 1.0"
-        )
-
-
-_STATES: dict[models.TaskState, proto.TaskState] = {
-    "submitted": proto.TASK_STATE_SUBMITTED,
-    "working": proto.TASK_STATE_WORKING,
-    "input-required": proto.TASK_STATE_INPUT_REQUIRED,
-    "auth-required": proto.TASK_STATE_AUTH_REQUIRED,
-    "completed": proto.TASK_STATE_COMPLETED,
-    "failed": proto.TASK_STATE_FAILED,
-    "canceled": proto.TASK_STATE_CANCELED,
-    "rejected": proto.TASK_STATE_REJECTED,
-}
-_STATE_NAMES: dict[proto.TaskState, models.TaskState] = {value: key for key, value in _STATES.items()}
-_V03_MEDIA_TYPES = {"text": "text/plain", "data": "application/json"}
-_ERRORS: dict[int, type[errors.A2AError]] = {
-    INVALID_PARAMS: errors.InvalidParamsError,
-    TASK_NOT_FOUND: errors.TaskNotFoundError,
-    TASK_NOT_CANCELABLE: errors.TaskNotCancelableError,
-    PUSH_NOTIFICATION_NOT_SUPPORTED: errors.PushNotificationNotSupportedError,
-    UNSUPPORTED_OPERATION: errors.UnsupportedOperationError,
-    CONTENT_TYPE_NOT_SUPPORTED: errors.ContentTypeNotSupportedError,
-    EXTENDED_CARD_NOT_CONFIGURED: errors.ExtendedAgentCardNotConfiguredError,
-}
 
 type TaskEvent = models.Task | models.TaskStatusUpdateEvent | models.TaskArtifactUpdateEvent
 type WireEvent = proto.Message | proto.Task | proto.TaskStatusUpdateEvent | proto.TaskArtifactUpdateEvent
@@ -117,276 +75,6 @@ class A2ABindingsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     authorize_tenant: TenantAuthorizer | None = None
 
 
-def _struct(value: Struct, present: bool) -> dict[str, Any] | None:
-    return MessageToDict(value) if present else None
-
-
-def _part_from_wire(part: proto.Part) -> models.Part:
-    metadata = _struct(part.metadata, part.HasField("metadata"))
-    filename = part.filename or None
-    media_type = part.media_type or None
-    match part.WhichOneof("content"):
-        case "text":
-            return models.TextPart(text=part.text, metadata=metadata, filename=filename, media_type=media_type)
-        case "data":
-            return models.DataPart(
-                data=MessageToDict(part.data), metadata=metadata, filename=filename, media_type=media_type
-            )
-        case "raw" | "url":
-            file = models.FileContent(
-                data=base64.b64encode(part.raw).decode("ascii") if part.HasField("raw") else None,
-                uri=part.url if part.HasField("url") else None,
-                mime_type=media_type,
-                filename=filename,
-            )
-            return models.FilePart(file=file, metadata=metadata, filename=filename, media_type=media_type)
-        case _:
-            raise errors.InvalidParamsError("A2A parts require text, data, raw bytes, or a URL")
-
-
-def _part_to_wire(part: models.Part) -> proto.Part:
-    result = proto.Part(filename=part.filename or "", media_type=part.media_type or "")
-    if part.metadata is not None:
-        result.metadata.CopyFrom(ParseDict(part.metadata, Struct()))
-    if isinstance(part, models.TextPart):
-        result.text = part.text
-    elif isinstance(part, models.DataPart):
-        result.data.CopyFrom(ParseDict(part.data, Value()))
-    else:
-        result.filename = part.filename or part.file.filename or ""
-        result.media_type = part.media_type or part.file.mime_type or ""
-        if part.file.data is not None:
-            try:
-                result.raw = base64.b64decode(part.file.data, validate=True)
-            except binascii.Error:
-                raise errors.InvalidAgentResponseError("A2A task contains invalid binary data") from None
-        elif part.file.uri is not None:
-            result.url = part.file.uri
-        else:
-            raise errors.InvalidAgentResponseError("A2A file needs bytes or a URL")
-    return result
-
-
-def _message_from_wire(message: proto.Message) -> models.Message:
-    if message.role != proto.ROLE_USER or not message.parts:
-        raise errors.InvalidParamsError("A2A send requires a user message with at least one part")
-    return models.Message(
-        message_id=message.message_id,
-        role="user",
-        parts=tuple(_part_from_wire(part) for part in message.parts),
-        task_id=message.task_id or None,
-        context_id=message.context_id or None,
-        metadata=_struct(message.metadata, message.HasField("metadata")),
-        extensions=tuple(message.extensions),
-        reference_task_ids=tuple(message.reference_task_ids),
-    )
-
-
-def _message_to_wire(message: models.Message) -> proto.Message:
-    result = proto.Message(
-        message_id=message.message_id,
-        role=proto.ROLE_USER if message.role == "user" else proto.ROLE_AGENT,
-        parts=[_part_to_wire(part) for part in message.parts],
-        task_id=message.task_id or "",
-        context_id=message.context_id or "",
-        extensions=message.extensions,
-        reference_task_ids=message.reference_task_ids,
-    )
-    if message.metadata is not None:
-        result.metadata.CopyFrom(ParseDict(message.metadata, Struct()))
-    return result
-
-
-def _artifact_to_wire(artifact: models.Artifact) -> proto.Artifact:
-    result = proto.Artifact(
-        artifact_id=artifact.artifact_id,
-        name=artifact.name or "",
-        description=artifact.description or "",
-        parts=[_part_to_wire(part) for part in artifact.parts],
-        extensions=artifact.extensions,
-    )
-    if artifact.metadata is not None:
-        result.metadata.CopyFrom(ParseDict(artifact.metadata, Struct()))
-    return result
-
-
-def _status_to_wire(status: models.TaskStatus) -> proto.TaskStatus:
-    result = proto.TaskStatus(state=_STATES[status.state])
-    if status.message is not None:
-        result.message.CopyFrom(_message_to_wire(status.message))
-    if status.timestamp is not None:
-        result.timestamp.FromJsonString(status.timestamp)
-    return result
-
-
-def _event_to_wire(event: TaskEvent) -> WireEvent:
-    context_id = event.context_id or ""
-    match event:
-        case models.Task():
-            result: WireEvent = proto.Task(
-                id=event.task_id,
-                context_id=context_id,
-                status=_status_to_wire(event.status),
-                artifacts=[_artifact_to_wire(artifact) for artifact in event.artifacts],
-                history=[_message_to_wire(message) for message in event.history],
-            )
-        case models.TaskStatusUpdateEvent():
-            result = proto.TaskStatusUpdateEvent(
-                task_id=event.task_id,
-                context_id=context_id,
-                status=_status_to_wire(event.status),
-            )
-        case _:
-            result = proto.TaskArtifactUpdateEvent(
-                task_id=event.task_id,
-                context_id=context_id,
-                artifact=_artifact_to_wire(event.artifact),
-                append=event.append,
-                last_chunk=event.last_chunk,
-            )
-    if event.metadata is not None:
-        result.metadata.CopyFrom(ParseDict(event.metadata, Struct()))
-    return result
-
-
-def _push_from_wire(config: proto.TaskPushNotificationConfig) -> models.PushNotificationConfig:
-    auth = config.authentication
-    return models.PushNotificationConfig(
-        id=config.id or None,
-        url=config.url,
-        token=config.token or None,
-        authentication=models.PushNotificationAuthenticationInfo(
-            schemes=(auth.scheme,), credentials=auth.credentials or None
-        )
-        if config.HasField("authentication")
-        else None,
-    )
-
-
-def _push_to_wire(config: models.TaskPushNotificationConfig, tenant: str) -> proto.TaskPushNotificationConfig:
-    native = config.config
-    result = proto.TaskPushNotificationConfig(
-        id=native.id or "",
-        task_id=config.task_id,
-        tenant=tenant,
-        url=native.url,
-        token=native.token or "",
-    )
-    auth = native.authentication
-    if auth is not None and auth.schemes:
-        result.authentication.scheme = auth.schemes[0]
-        if auth.credentials:
-            result.authentication.credentials = auth.credentials
-    return result
-
-
-def _send_options(request: proto.SendMessageRequest) -> models.A2ASendOptions:
-    config = request.configuration
-    return models.A2ASendOptions(
-        return_immediately=config.return_immediately,
-        history_length=config.history_length if config.HasField("history_length") else None,
-        accepted_output_modes=tuple(config.accepted_output_modes),
-        push_notification_config=(
-            _push_from_wire(config.task_push_notification_config)
-            if config.HasField("task_push_notification_config")
-            else None
-        ),
-        metadata=_struct(request.metadata, request.HasField("metadata")),
-    )
-
-
-@contextmanager
-def _service_errors() -> Generator[None]:
-    try:
-        yield
-    except JSONRPCException as exc:
-        error_type = _ERRORS.get(exc.error.code, errors.InternalError)
-        message = exc.error.message if exc.error.code != -32000 and error_type is not errors.InternalError else None
-        raise error_type(message) from None
-
-
-def _media_types(modes: Sequence[str]) -> tuple[str, ...]:
-    return tuple(_V03_MEDIA_TYPES.get(mode, mode) for mode in modes)
-
-
-def _effective_capabilities(service: A2AService, options: A2ABindingsConfig) -> proto.AgentCapabilities:
-    capabilities = proto.AgentCapabilities()
-    if options.card_template is not None:
-        capabilities.CopyFrom(options.card_template.capabilities)
-    local_card = service.config.agent_card
-    defaults = local_card.capabilities if local_card is not None else models.AgentCapabilities()
-    capabilities.streaming = (
-        service.config.enable_streaming
-        and defaults.streaming
-        and (not capabilities.HasField("streaming") or capabilities.streaming)
-    )
-    capabilities.push_notifications = (
-        service.config.enable_push_notifications
-        and defaults.push_notifications
-        and (not capabilities.HasField("push_notifications") or capabilities.push_notifications)
-    )
-    capabilities.extended_agent_card = (
-        service.config.extended_card is not None
-        and defaults.extended_card
-        and (not capabilities.HasField("extended_agent_card") or capabilities.extended_agent_card)
-    )
-    return capabilities
-
-
-def build_agent_card(
-    service: A2AService,
-    options: A2ABindingsConfig,
-    *,
-    interfaces: Sequence[proto.AgentInterface],
-    headers: Mapping[str, str] | None = None,
-    extended: models.AgentCard | None = None,
-) -> proto.AgentCard | None:
-    """Publish capabilities and interfaces only after mounting the matching transports."""
-    local_card = extended or service.resolve_agent_card(headers=headers)
-    template = options.card_template
-    if local_card is None and template is None:
-        return None
-
-    result = proto.AgentCard()
-    if local_card is not None:
-        data = local_card.to_dict()
-        for field in ("supportedInterfaces", "capabilities", "signatures"):
-            data.pop(field, None)
-        ParseDict(data, result)
-        result.version = local_card.version
-        result.default_input_modes[:] = _media_types(local_card.default_input_modes)
-        result.default_output_modes[:] = _media_types(local_card.default_output_modes)
-    if template is not None:
-        settings = proto.AgentCard()
-        settings.CopyFrom(template)
-        for field in ("supported_interfaces", "signatures", "skills"):
-            settings.ClearField(field)
-        if settings.default_input_modes:
-            result.ClearField("default_input_modes")
-        if settings.default_output_modes:
-            result.ClearField("default_output_modes")
-        result.MergeFrom(settings)
-        known = {skill.id for skill in template.skills}
-        projected = [skill for skill in result.skills if skill.id not in known]
-        result.ClearField("skills")
-        result.skills.extend((*template.skills, *projected))
-    result.supported_interfaces.extend(interfaces)
-    if not result.version:
-        result.version = "1.0"
-    result.capabilities.CopyFrom(_effective_capabilities(service, options))
-    if options.card_signer is not None:
-        result = options.card_signer(result)
-    return result
-
-
-def serialize_push_event(event: models.TaskStatusUpdateEvent | models.TaskArtifactUpdateEvent) -> tuple[bytes, str]:
-    """Deliver the same A2A event envelope used by the streaming bindings."""
-    try:
-        return wire.encode_stream_event(event), "application/a2a+json"
-    except wire.WireShapeError:
-        return encode_json_bytes(MessageToDict(to_stream_response(_event_to_wire(event)))), "application/a2a+json"
-
-
 class A2ACall(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Transport-neutral facts of one A2A request that the model operations authorize against."""
 
@@ -396,29 +84,6 @@ class A2ACall(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     load_context: Callable[[], Awaitable[AgentContext]] | None = None
     tenant: str = ""
     requested_extensions: frozenset[str] = frozenset()
-
-
-def _call_from_server_context(context: ServerCallContext) -> A2ACall:
-    state = context.state
-    identity = state.get(AGENT_CONTEXT)
-    return A2ACall(
-        headers=state.get("headers", {}),
-        transport=str(state.get(TRANSPORT, "")),
-        context=identity if isinstance(identity, AgentContext) else None,
-        load_context=state.get(AGENT_CONTEXT_LOADER),
-        tenant=context.tenant or "",
-        requested_extensions=frozenset(context.requested_extensions),
-    )
-
-
-def _event_or_message_to_wire(event: models.Message | models.A2ATaskEvent) -> WireEvent:
-    return _message_to_wire(event) if isinstance(event, models.Message) else _event_to_wire(event)
-
-
-type _StreamSetup = Callable[
-    [],
-    Awaitable[tuple[models.Message | models.A2ATaskEvent, AsyncGenerator[models.A2ATaskEvent] | None]],
-]
 
 
 class A2AEventStream(AsyncIterator[models.Message | models.A2ATaskEvent]):
@@ -446,13 +111,13 @@ class A2AEventStream(AsyncIterator[models.Message | models.A2ATaskEvent]):
         self._finished = False
         self._failure: BaseException | None = None
 
-    def __aiter__(self) -> "A2AEventStream":
-        return self
-
     @property
     def first_event(self) -> models.Message | models.A2ATaskEvent | None:
         """The buffered first event, or ``None`` once it was read."""
         return self._first
+
+    def __aiter__(self) -> "A2AEventStream":
+        return self
 
     async def __anext__(self) -> models.Message | models.A2ATaskEvent:
         """Return the buffered first event once, then the service's next event."""
@@ -527,80 +192,6 @@ class A2ARequestHandler(RequestHandler):
         """Return the official public or authorized extended card for configured interfaces."""
         interfaces = self._resolve_interfaces(headers) if self._resolve_interfaces is not None else ()
         return build_agent_card(self.service, self.options, interfaces=interfaces, headers=headers, extended=extended)
-
-    def _observe_rpc(self, operation: str, call: A2ACall) -> AbstractContextManager["TraceContext"]:
-        return self.service.telemetry.span_rpc("a2a", operation, headers=call.headers)
-
-    async def _authorize(self, call: A2ACall, field_tenant: str) -> tuple[AgentContext | None, str]:
-        """Check version, extensions, and tenant; return the caller context, or None for an anonymous call."""
-        _validate_a2a_version_headers(call.headers)
-        missing = self._required_extensions - call.requested_extensions if self._required_extensions else None
-        if missing:
-            raise errors.ExtensionSupportRequiredError(data={"requiredExtensions": sorted(missing)})
-        caller = call.context
-        if caller is None and call.load_context is not None:
-            caller = await call.load_context()
-        if call.tenant and field_tenant and call.tenant != field_tenant:
-            raise errors.InvalidParamsError("Conflicting tenant selectors")
-        tenant = call.tenant or field_tenant
-        identity = caller.identity if caller is not None else _ANONYMOUS
-        if tenant and (not identity.is_authenticated or tenant != identity.tenant_id):
-            authorizer = self.options.authorize_tenant
-            if authorizer is None or caller is None or not identity.is_authenticated:
-                raise errors.InvalidParamsError("Tenant is unavailable to this caller")
-            allowed = authorizer(caller, tenant)
-            if not (allowed if isinstance(allowed, bool) else await allowed):
-                raise errors.InvalidParamsError("Tenant is unavailable to this caller")
-        return caller, tenant
-
-    @staticmethod
-    def _media_type(value: str) -> str:
-        return value.partition(";")[0].strip().lower()
-
-    def _require_push(self) -> None:
-        if not self._capabilities.push_notifications:
-            raise errors.PushNotificationNotSupportedError
-
-    def _require_streaming(self) -> None:
-        if not self._capabilities.streaming:
-            raise errors.UnsupportedOperationError("A2A streaming is disabled")
-
-    def _accept(self, message: models.Message, options: models.A2ASendOptions) -> None:
-        if message.role != "user" or not message.parts:
-            raise errors.InvalidParamsError("A2A send requires a user message with at least one part")
-        if self._input_modes:
-            for part in message.parts:
-                kind = self._media_type(part.media_type or "")
-                general = kind.partition("/")[0] + "/*"
-                if kind and not self._input_modes.intersection((kind, general, "*/*")):
-                    raise errors.ContentTypeNotSupportedError
-        if options.push_notification_config is not None:
-            self._require_push()
-
-    async def _open_stream(self, operation: str, call: A2ACall, setup: _StreamSetup) -> A2AEventStream:
-        context = contextvars.copy_context()
-        span = self._observe_rpc(operation, call)
-
-        async def enter() -> tuple[models.Message | models.A2ATaskEvent, AsyncGenerator[models.A2ATaskEvent] | None]:
-            span.__enter__()
-            try:
-                return await setup()
-            except BaseException as exc:
-                span.__exit__(type(exc), exc, exc.__traceback__)
-                raise
-
-        first, source = await asyncio.get_running_loop().create_task(enter(), context=context)
-        return A2AEventStream(context, span, first, source)
-
-    @staticmethod
-    async def _first_event(
-        source: AsyncGenerator[models.A2ATaskEvent],
-    ) -> tuple[models.A2ATaskEvent, AsyncGenerator[models.A2ATaskEvent]]:
-        try:
-            return await anext(source), source
-        except BaseException:
-            await source.aclose()
-            raise
 
     async def send(
         self,
@@ -769,10 +360,8 @@ class A2ARequestHandler(RequestHandler):
         message, options = _message_from_wire(params.message), _send_options(params)
         result = await self.send(_call_from_server_context(context), message, options, field_tenant=params.tenant)
         if isinstance(result, models.Message):
-            return _message_to_wire(result)
-        wire_task = _event_to_wire(result)
-        assert isinstance(wire_task, proto.Task)
-        return wire_task
+            return message_to_wire(result)
+        return _task_to_wire(result)
 
     async def on_message_send_stream(
         self,
@@ -787,7 +376,7 @@ class A2ARequestHandler(RequestHandler):
         )
         try:
             async for event in stream:
-                yield _event_or_message_to_wire(event)
+                yield event_or_message_to_wire(event)
         finally:
             await stream.aclose()
 
@@ -800,9 +389,7 @@ class A2ARequestHandler(RequestHandler):
             history_length=params.history_length if params.HasField("history_length") else None,
             field_tenant=params.tenant,
         )
-        wire_task = _event_to_wire(task)
-        assert isinstance(wire_task, proto.Task)
-        return wire_task
+        return _task_to_wire(task)
 
     async def on_list_tasks(
         self, params: proto.ListTasksRequest, context: ServerCallContext
@@ -826,7 +413,7 @@ class A2ARequestHandler(RequestHandler):
             field_tenant=params.tenant,
         )
         return proto.ListTasksResponse(
-            tasks=[cast("proto.Task", _event_to_wire(task)) for task in page.tasks],
+            tasks=[_task_to_wire(task) for task in page.tasks],
             page_size=page.page_size,
             next_page_token=page.next_page_token or "",
             total_size=page.total_size,
@@ -836,9 +423,7 @@ class A2ARequestHandler(RequestHandler):
         """Cancel a caller-owned task and return its persisted terminal state."""
         validate_proto_required_fields(params)
         task = await self.cancel(_call_from_server_context(context), params.id, field_tenant=params.tenant)
-        wire_task = _event_to_wire(task)
-        assert isinstance(wire_task, proto.Task)
-        return wire_task
+        return _task_to_wire(task)
 
     async def on_subscribe_to_task(
         self,
@@ -850,7 +435,7 @@ class A2ARequestHandler(RequestHandler):
         stream = await self.open_task_stream(_call_from_server_context(context), params.id, field_tenant=params.tenant)
         try:
             async for event in stream:
-                yield _event_or_message_to_wire(event)
+                yield event_or_message_to_wire(event)
         finally:
             await stream.aclose()
 
@@ -865,7 +450,7 @@ class A2ARequestHandler(RequestHandler):
         config = await self.create_push_config(
             call, params.task_id, _push_from_wire(params), config_id=params.id or None, field_tenant=params.tenant
         )
-        return _push_to_wire(config, call.tenant or params.tenant)
+        return push_to_wire(config, call.tenant or params.tenant)
 
     async def on_get_task_push_notification_config(
         self,
@@ -876,7 +461,7 @@ class A2ARequestHandler(RequestHandler):
         validate_proto_required_fields(params)
         call = _call_from_server_context(context)
         config = await self.push_config(call, params.task_id, params.id, field_tenant=params.tenant)
-        return _push_to_wire(config, call.tenant or params.tenant)
+        return push_to_wire(config, call.tenant or params.tenant)
 
     async def on_list_task_push_notification_configs(
         self,
@@ -895,7 +480,7 @@ class A2ARequestHandler(RequestHandler):
         )
         tenant = call.tenant or params.tenant
         return proto.ListTaskPushNotificationConfigsResponse(
-            configs=[_push_to_wire(config, tenant) for config in page.configs],
+            configs=[push_to_wire(config, tenant) for config in page.configs],
             next_page_token=page.next_page_token or "",
         )
 
@@ -918,3 +503,434 @@ class A2ARequestHandler(RequestHandler):
         """Return a signed extended card only after the service authorizes the caller."""
         validate_proto_required_fields(params)
         return await self.extended_card(_call_from_server_context(context), field_tenant=params.tenant)
+
+    def _observe_rpc(self, operation: str, call: A2ACall) -> AbstractContextManager["TraceContext"]:
+        return self.service.telemetry.span_rpc("a2a", operation, headers=call.headers)
+
+    async def _authorize(self, call: A2ACall, field_tenant: str) -> tuple[AgentContext | None, str]:
+        """Check version, extensions, and tenant; return the caller context, or None for an anonymous call."""
+        _validate_a2a_version_headers(call.headers)
+        missing = self._required_extensions - call.requested_extensions if self._required_extensions else None
+        if missing:
+            raise errors.ExtensionSupportRequiredError(data={"requiredExtensions": sorted(missing)})
+        caller = call.context
+        if caller is None and call.load_context is not None:
+            caller = await call.load_context()
+        if call.tenant and field_tenant and call.tenant != field_tenant:
+            raise errors.InvalidParamsError("Conflicting tenant selectors")
+        tenant = call.tenant or field_tenant
+        identity = caller.identity if caller is not None else _ANONYMOUS
+        if tenant and (not identity.is_authenticated or tenant != identity.tenant_id):
+            authorizer = self.options.authorize_tenant
+            if authorizer is None or caller is None or not identity.is_authenticated:
+                raise errors.InvalidParamsError("Tenant is unavailable to this caller")
+            if not await maybe_await(authorizer(caller, tenant)):
+                raise errors.InvalidParamsError("Tenant is unavailable to this caller")
+        return caller, tenant
+
+    @staticmethod
+    def _media_type(value: str) -> str:
+        return value.partition(";")[0].strip().lower()
+
+    def _require_push(self) -> None:
+        if not self._capabilities.push_notifications:
+            raise errors.PushNotificationNotSupportedError
+
+    def _require_streaming(self) -> None:
+        if not self._capabilities.streaming:
+            raise errors.UnsupportedOperationError("A2A streaming is disabled")
+
+    def _accept(self, message: models.Message, options: models.A2ASendOptions) -> None:
+        if message.role != "user" or not message.parts:
+            raise errors.InvalidParamsError("A2A send requires a user message with at least one part")
+        if self._input_modes:
+            for part in message.parts:
+                kind = self._media_type(part.media_type or "")
+                general = kind.partition("/")[0] + "/*"
+                if kind and not self._input_modes.intersection((kind, general, "*/*")):
+                    raise errors.ContentTypeNotSupportedError
+        if options.push_notification_config is not None:
+            self._require_push()
+
+    async def _open_stream(self, operation: str, call: A2ACall, setup: "_StreamSetup") -> A2AEventStream:
+        context = contextvars.copy_context()
+        span = self._observe_rpc(operation, call)
+
+        async def enter() -> tuple[models.Message | models.A2ATaskEvent, AsyncGenerator[models.A2ATaskEvent] | None]:
+            span.__enter__()
+            try:
+                return await setup()
+            except BaseException as exc:
+                span.__exit__(type(exc), exc, exc.__traceback__)
+                raise
+
+        first, source = await asyncio.get_running_loop().create_task(enter(), context=context)
+        return A2AEventStream(context, span, first, source)
+
+    @staticmethod
+    async def _first_event(
+        source: AsyncGenerator[models.A2ATaskEvent],
+    ) -> tuple[models.A2ATaskEvent, AsyncGenerator[models.A2ATaskEvent]]:
+        try:
+            return await anext(source), source
+        except BaseException:
+            await source.aclose()
+            raise
+
+
+def build_agent_card(
+    service: A2AService,
+    options: A2ABindingsConfig,
+    *,
+    interfaces: Sequence[proto.AgentInterface],
+    headers: Mapping[str, str] | None = None,
+    extended: models.AgentCard | None = None,
+) -> proto.AgentCard | None:
+    """Publish capabilities and interfaces only after mounting the matching transports."""
+    local_card = extended or service.resolve_agent_card(headers=headers)
+    template = options.card_template
+    if local_card is None and template is None:
+        return None
+
+    result = proto.AgentCard()
+    if local_card is not None:
+        data = local_card.to_dict()
+        for field in ("supportedInterfaces", "capabilities", "signatures"):
+            data.pop(field, None)
+        ParseDict(data, result)
+        result.version = local_card.version
+        result.default_input_modes[:] = _media_types(local_card.default_input_modes)
+        result.default_output_modes[:] = _media_types(local_card.default_output_modes)
+    if template is not None:
+        settings = proto.AgentCard()
+        settings.CopyFrom(template)
+        for field in ("supported_interfaces", "signatures", "skills"):
+            settings.ClearField(field)
+        if settings.default_input_modes:
+            result.ClearField("default_input_modes")
+        if settings.default_output_modes:
+            result.ClearField("default_output_modes")
+        result.MergeFrom(settings)
+        known = {skill.id for skill in template.skills}
+        projected = [skill for skill in result.skills if skill.id not in known]
+        result.ClearField("skills")
+        result.skills.extend((*template.skills, *projected))
+    result.supported_interfaces.extend(interfaces)
+    if not result.version:
+        result.version = "1.0"
+    result.capabilities.CopyFrom(_effective_capabilities(service, options))
+    if options.card_signer is not None:
+        result = options.card_signer(result)
+    return result
+
+
+def serialize_push_event(event: models.TaskStatusUpdateEvent | models.TaskArtifactUpdateEvent) -> tuple[bytes, str]:
+    """Deliver the same A2A event envelope used by the streaming bindings."""
+    try:
+        return wire.encode_stream_event(event), "application/a2a+json"
+    except wire.WireShapeError:
+        return encode_json_bytes(MessageToDict(to_stream_response(event_to_wire(event)))), "application/a2a+json"
+
+
+def message_to_wire(message: models.Message) -> proto.Message:
+    """Convert a Vertebra A2A message into its protobuf wire representation."""
+    result = proto.Message(
+        message_id=message.message_id,
+        role=proto.ROLE_USER if message.role == "user" else proto.ROLE_AGENT,
+        parts=[_part_to_wire(part) for part in message.parts],
+        task_id=message.task_id or "",
+        context_id=message.context_id or "",
+        extensions=message.extensions,
+        reference_task_ids=message.reference_task_ids,
+    )
+    if message.metadata is not None:
+        result.metadata.CopyFrom(ParseDict(message.metadata, Struct()))
+    return result
+
+
+def event_to_wire(event: TaskEvent) -> WireEvent:
+    """Convert a Vertebra A2A task or task update event into its protobuf wire form."""
+    if isinstance(event, models.Task):
+        return _task_to_wire(event)
+    context_id = event.context_id or ""
+    result: WireEvent
+    if isinstance(event, models.TaskStatusUpdateEvent):
+        result = proto.TaskStatusUpdateEvent(
+            task_id=event.task_id,
+            context_id=context_id,
+            status=_status_to_wire(event.status),
+        )
+    else:
+        result = proto.TaskArtifactUpdateEvent(
+            task_id=event.task_id,
+            context_id=context_id,
+            artifact=_artifact_to_wire(event.artifact),
+            append=event.append,
+            last_chunk=event.last_chunk,
+        )
+    if event.metadata is not None:
+        result.metadata.CopyFrom(ParseDict(event.metadata, Struct()))
+    return result
+
+
+def push_to_wire(config: models.TaskPushNotificationConfig, tenant: str) -> proto.TaskPushNotificationConfig:
+    """Convert a Vertebra push notification config into its protobuf wire representation."""
+    native = config.config
+    result = proto.TaskPushNotificationConfig(
+        id=native.id or "",
+        task_id=config.task_id,
+        tenant=tenant,
+        url=native.url,
+        token=native.token or "",
+    )
+    auth = native.authentication
+    if auth is not None and auth.schemes:
+        result.authentication.scheme = auth.schemes[0]
+        if auth.credentials:
+            result.authentication.credentials = auth.credentials
+    return result
+
+
+def event_or_message_to_wire(event: models.Message | models.A2ATaskEvent) -> WireEvent:
+    """Convert a Vertebra A2A message or task event into its protobuf wire form."""
+    return message_to_wire(event) if isinstance(event, models.Message) else event_to_wire(event)
+
+
+_ANONYMOUS = CallerIdentity()
+_ACCEPTED_VERSIONS = frozenset(("1.0", "1.0.0", "1.0.1"))
+_VERSION = re.compile(r"1\.0(?:\.[0-9]+)?")
+_MAX_REFLECTED_VERSION_LENGTH = 64
+_STATES: dict[models.TaskState, proto.TaskState] = {
+    "submitted": proto.TASK_STATE_SUBMITTED,
+    "working": proto.TASK_STATE_WORKING,
+    "input-required": proto.TASK_STATE_INPUT_REQUIRED,
+    "auth-required": proto.TASK_STATE_AUTH_REQUIRED,
+    "completed": proto.TASK_STATE_COMPLETED,
+    "failed": proto.TASK_STATE_FAILED,
+    "canceled": proto.TASK_STATE_CANCELED,
+    "rejected": proto.TASK_STATE_REJECTED,
+}
+_STATE_NAMES: dict[proto.TaskState, models.TaskState] = {value: key for key, value in _STATES.items()}
+_V03_MEDIA_TYPES = {"text": "text/plain", "data": "application/json"}
+_ERRORS: dict[int, type[errors.A2AError]] = {
+    INVALID_PARAMS: errors.InvalidParamsError,
+    TASK_NOT_FOUND: errors.TaskNotFoundError,
+    TASK_NOT_CANCELABLE: errors.TaskNotCancelableError,
+    PUSH_NOTIFICATION_NOT_SUPPORTED: errors.PushNotificationNotSupportedError,
+    UNSUPPORTED_OPERATION: errors.UnsupportedOperationError,
+    CONTENT_TYPE_NOT_SUPPORTED: errors.ContentTypeNotSupportedError,
+    EXTENDED_CARD_NOT_CONFIGURED: errors.ExtendedAgentCardNotConfiguredError,
+}
+
+type _StreamSetup = Callable[
+    [],
+    Awaitable[tuple[models.Message | models.A2ATaskEvent, AsyncGenerator[models.A2ATaskEvent] | None]],
+]
+
+
+def _validate_a2a_version_headers(headers: Mapping[str, str]) -> None:
+    """Validate every ``A2A-Version`` header token and truncate reflected unsupported values."""
+    if isinstance(headers, LoweredHeaders) and "a2a-version" in headers.duplicates:
+        raw_dup = headers.get("a2a-version", "")
+        snippet = raw_dup[:_MAX_REFLECTED_VERSION_LENGTH]
+        raise errors.VersionNotSupportedError(
+            f"Unsupported or duplicate A2A-Version header ({snippet!r}); this interface supports A2A version 1.0"
+        )
+    matching = [value for key, value in headers.items() if key.lower() == "a2a-version"]
+    if len(matching) > 1:
+        snippet = str(matching[0])[:_MAX_REFLECTED_VERSION_LENGTH]
+        raise errors.VersionNotSupportedError(
+            f"Unsupported or duplicate A2A-Version header ({snippet!r}); this interface supports A2A version 1.0"
+        )
+    raw = matching[0] if matching else "0.3"
+    if not isinstance(raw, str):
+        raise errors.VersionNotSupportedError("This interface supports A2A version 1.0")
+    if raw in _ACCEPTED_VERSIONS:
+        return
+    tokens = [part.strip() for part in raw.split(",")]
+    if not tokens or any(not token or _VERSION.fullmatch(token) is None for token in tokens):
+        bad = next((token for token in tokens if not token or _VERSION.fullmatch(token) is None), raw)
+        snippet = bad[:_MAX_REFLECTED_VERSION_LENGTH]
+        raise errors.VersionNotSupportedError(
+            f"Unsupported A2A version {snippet!r}; this interface supports A2A version 1.0"
+        )
+
+
+def _struct(value: Struct, present: bool) -> dict[str, Any] | None:
+    return MessageToDict(value) if present else None
+
+
+def _part_from_wire(part: proto.Part) -> models.Part:
+    metadata = _struct(part.metadata, part.HasField("metadata"))
+    filename = part.filename or None
+    media_type = part.media_type or None
+    match part.WhichOneof("content"):
+        case "text":
+            return models.TextPart(text=part.text, metadata=metadata, filename=filename, media_type=media_type)
+        case "data":
+            return models.DataPart(
+                data=MessageToDict(part.data), metadata=metadata, filename=filename, media_type=media_type
+            )
+        case "raw" | "url":
+            file = models.FileContent(
+                data=base64.b64encode(part.raw).decode("ascii") if part.HasField("raw") else None,
+                uri=part.url if part.HasField("url") else None,
+                mime_type=media_type,
+                filename=filename,
+            )
+            return models.FilePart(file=file, metadata=metadata, filename=filename, media_type=media_type)
+        case _:
+            raise errors.InvalidParamsError("A2A parts require text, data, raw bytes, or a URL")
+
+
+def _part_to_wire(part: models.Part) -> proto.Part:
+    result = proto.Part(filename=part.filename or "", media_type=part.media_type or "")
+    if part.metadata is not None:
+        result.metadata.CopyFrom(ParseDict(part.metadata, Struct()))
+    if isinstance(part, models.TextPart):
+        result.text = part.text
+    elif isinstance(part, models.DataPart):
+        result.data.CopyFrom(ParseDict(part.data, Value()))
+    else:
+        result.filename = part.filename or part.file.filename or ""
+        result.media_type = part.media_type or part.file.mime_type or ""
+        if part.file.data is not None:
+            try:
+                result.raw = base64.b64decode(part.file.data, validate=True)
+            except binascii.Error:
+                raise errors.InvalidAgentResponseError("A2A task contains invalid binary data") from None
+        elif part.file.uri is not None:
+            result.url = part.file.uri
+        else:
+            raise errors.InvalidAgentResponseError("A2A file needs bytes or a URL")
+    return result
+
+
+def _message_from_wire(message: proto.Message) -> models.Message:
+    if message.role != proto.ROLE_USER or not message.parts:
+        raise errors.InvalidParamsError("A2A send requires a user message with at least one part")
+    return models.Message(
+        message_id=message.message_id,
+        role="user",
+        parts=tuple(_part_from_wire(part) for part in message.parts),
+        task_id=message.task_id or None,
+        context_id=message.context_id or None,
+        metadata=_struct(message.metadata, message.HasField("metadata")),
+        extensions=tuple(message.extensions),
+        reference_task_ids=tuple(message.reference_task_ids),
+    )
+
+
+def _artifact_to_wire(artifact: models.Artifact) -> proto.Artifact:
+    result = proto.Artifact(
+        artifact_id=artifact.artifact_id,
+        name=artifact.name or "",
+        description=artifact.description or "",
+        parts=[_part_to_wire(part) for part in artifact.parts],
+        extensions=artifact.extensions,
+    )
+    if artifact.metadata is not None:
+        result.metadata.CopyFrom(ParseDict(artifact.metadata, Struct()))
+    return result
+
+
+def _status_to_wire(status: models.TaskStatus) -> proto.TaskStatus:
+    result = proto.TaskStatus(state=_STATES[status.state])
+    if status.message is not None:
+        result.message.CopyFrom(message_to_wire(status.message))
+    if status.timestamp is not None:
+        result.timestamp.FromJsonString(status.timestamp)
+    return result
+
+
+def _task_to_wire(task: models.Task) -> proto.Task:
+    result = proto.Task(
+        id=task.task_id,
+        context_id=task.context_id or "",
+        status=_status_to_wire(task.status),
+        artifacts=[_artifact_to_wire(artifact) for artifact in task.artifacts],
+        history=[message_to_wire(message) for message in task.history],
+    )
+    if task.metadata is not None:
+        result.metadata.CopyFrom(ParseDict(task.metadata, Struct()))
+    return result
+
+
+def _push_from_wire(config: proto.TaskPushNotificationConfig) -> models.PushNotificationConfig:
+    auth = config.authentication
+    return models.PushNotificationConfig(
+        id=config.id or None,
+        url=config.url,
+        token=config.token or None,
+        authentication=models.PushNotificationAuthenticationInfo(
+            schemes=(auth.scheme,), credentials=auth.credentials or None
+        )
+        if config.HasField("authentication")
+        else None,
+    )
+
+
+def _send_options(request: proto.SendMessageRequest) -> models.A2ASendOptions:
+    config = request.configuration
+    return models.A2ASendOptions(
+        return_immediately=config.return_immediately,
+        history_length=config.history_length if config.HasField("history_length") else None,
+        accepted_output_modes=tuple(config.accepted_output_modes),
+        push_notification_config=(
+            _push_from_wire(config.task_push_notification_config)
+            if config.HasField("task_push_notification_config")
+            else None
+        ),
+        metadata=_struct(request.metadata, request.HasField("metadata")),
+    )
+
+
+@contextmanager
+def _service_errors() -> Generator[None]:
+    try:
+        yield
+    except JSONRPCException as exc:
+        error_type = _ERRORS.get(exc.error.code, errors.InternalError)
+        message = exc.error.message if exc.error.code != -32000 and error_type is not errors.InternalError else None
+        raise error_type(message) from None
+
+
+def _media_types(modes: Sequence[str]) -> tuple[str, ...]:
+    return tuple(_V03_MEDIA_TYPES.get(mode, mode) for mode in modes)
+
+
+def _effective_capabilities(service: A2AService, options: A2ABindingsConfig) -> proto.AgentCapabilities:
+    capabilities = proto.AgentCapabilities()
+    if options.card_template is not None:
+        capabilities.CopyFrom(options.card_template.capabilities)
+    local_card = service.config.agent_card
+    defaults = local_card.capabilities if local_card is not None else models.AgentCapabilities()
+    capabilities.streaming = (
+        service.config.enable_streaming
+        and defaults.streaming
+        and (not capabilities.HasField("streaming") or capabilities.streaming)
+    )
+    capabilities.push_notifications = (
+        service.config.enable_push_notifications
+        and defaults.push_notifications
+        and (not capabilities.HasField("push_notifications") or capabilities.push_notifications)
+    )
+    capabilities.extended_agent_card = (
+        service.config.extended_card is not None
+        and defaults.extended_card
+        and (not capabilities.HasField("extended_agent_card") or capabilities.extended_agent_card)
+    )
+    return capabilities
+
+
+def _call_from_server_context(context: ServerCallContext) -> A2ACall:
+    state = context.state
+    identity = state.get(AGENT_CONTEXT)
+    return A2ACall(
+        headers=state.get("headers", {}),
+        transport=str(state.get(TRANSPORT, "")),
+        context=identity if isinstance(identity, AgentContext) else None,
+        load_context=state.get(AGENT_CONTEXT_LOADER),
+        tenant=context.tenant or "",
+        requested_extensions=frozenset(context.requested_extensions),
+    )

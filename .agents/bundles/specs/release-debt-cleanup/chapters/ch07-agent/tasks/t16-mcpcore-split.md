@@ -6,7 +6,7 @@ title: "Split MCPCore private handlers into mixin modules"
 description: "Move MCPCore private handler groups from the 4,337-line mcp/service.py into private mixin modules while MCPCore and its public methods stay in service.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -39,19 +39,19 @@ tests:
 estimated_loc: 4400
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-07T00:25:00Z"
+last_verified_commit: f112e766
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "ruff/mypy/pyright + 410 MCP tests; service.py 686L, max _core 752L"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-07T00:25:00Z"
+commit: 466285ac
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

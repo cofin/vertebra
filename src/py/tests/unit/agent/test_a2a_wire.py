@@ -156,7 +156,7 @@ def _protobuf_response(case: dict[str, Any]) -> Any:
     kind, model = case["type"], case["model"]
     if kind == "task_page":
         return proto.ListTasksResponse(
-            tasks=[sdk._event_to_wire(msgspec.convert(task, models.Task)) for task in model["tasks"]],
+            tasks=[sdk.event_to_wire(msgspec.convert(task, models.Task)) for task in model["tasks"]],
             page_size=model["pageSize"],
             next_page_token=model.get("nextPageToken") or "",
             total_size=model["totalSize"],
@@ -164,17 +164,17 @@ def _protobuf_response(case: dict[str, Any]) -> Any:
     if kind == "push_page":
         return proto.ListTaskPushNotificationConfigsResponse(
             configs=[
-                sdk._push_to_wire(msgspec.convert(config, models.TaskPushNotificationConfig), case["tenant"])
+                sdk.push_to_wire(msgspec.convert(config, models.TaskPushNotificationConfig), case["tenant"])
                 for config in model["configs"]
             ],
             next_page_token=model.get("nextPageToken") or "",
         )
     value = msgspec.convert(model, _MODEL_TYPES[kind])
     if kind == "push_config":
-        return sdk._push_to_wire(value, case["tenant"])
+        return sdk.push_to_wire(value, case["tenant"])
     if kind == "message":
-        return proto_utils.to_stream_response(sdk._message_to_wire(value))
-    return proto_utils.to_stream_response(sdk._event_to_wire(value))
+        return proto_utils.to_stream_response(sdk.message_to_wire(value))
+    return proto_utils.to_stream_response(sdk.event_to_wire(value))
 
 
 @pytest.mark.parametrize("case", _cases("requests"))

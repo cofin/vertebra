@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import msgspec
 
@@ -80,7 +79,7 @@ class RemoteEmbedder(Embedder):
         super().__init__(model=model, dimensions=dimensions, cache=cache)
         self._endpoint = endpoint.rstrip("/")
         self._bearer_token = bearer_token
-        self._id_token_cache: Any = (
+        self._id_token_cache: AsyncGcpIdTokenCache | None = (
             id_token_cache.to_async() if isinstance(id_token_cache, SyncGcpIdTokenCache) else id_token_cache
         )
         self._audience: str | None = None
@@ -98,11 +97,6 @@ class RemoteEmbedder(Embedder):
                     )
                 self._audience = f"{parsed.scheme}://{parsed.netloc}"
         self._transport = transport or self._default_http_transport
-
-    async def _fetch_id_token(self, audience: str, *, force_refresh: bool = False) -> Any:
-        """Fetch an OIDC ID token snapshot from the normalized async token cache."""
-        raw = self._id_token_cache.get_token(audience, force_refresh=force_refresh)
-        return await raw if inspect.isawaitable(raw) else raw
 
     async def _embed_batch_impl(
         self,
@@ -128,12 +122,12 @@ class RemoteEmbedder(Embedder):
 
         if self._id_token_cache is not None and self._audience is not None:
             audience = self._audience
-            snap = await self._fetch_id_token(audience, force_refresh=False)
+            snap = await self._id_token_cache.get_token(audience, force_refresh=False)
             req_headers = {**headers, "authorization": f"Bearer {snap.id_token}"}
             status, resp_headers, resp_body = await self._transport(url, req_headers, wire_body)
             if status == 401:
                 self._id_token_cache.invalidate(audience, snap.generation)
-                snap2 = await self._fetch_id_token(audience, force_refresh=False)
+                snap2 = await self._id_token_cache.get_token(audience, force_refresh=False)
                 req_headers2 = {**headers, "authorization": f"Bearer {snap2.id_token}"}
                 status, resp_headers, resp_body = await self._transport(url, req_headers2, wire_body)
         else:

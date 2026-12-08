@@ -15,14 +15,16 @@ from starlette.testclient import TestClient as StarletteTestClient
 from tests.unit.agent._sse import python_stream
 from vertebra._vertebra import Request as NativeRequest
 from vertebra.agent.a2a.models import PushNotificationConfig, Task, TaskStatus
-from vertebra.agent.a2a.service import CacheA2ATaskStore, PushNotificationDispatcher
+from vertebra.agent.a2a.push import PushNotificationDispatcher
+from vertebra.agent.a2a.task_cache import CacheA2ATaskStore
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import (
     INVALID_PARAMS,
     METHOD_NOT_FOUND,
 )
 from vertebra.agent.core.schema import tool
-from vertebra.agent.core.sse import CacheSseStreamBroker, SseFrame
+from vertebra.agent.core.sse import SseFrame
+from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.mcp import (
     PERMISSION_DENIED,
     SESSION_CAPACITY_EXHAUSTED,
@@ -616,22 +618,23 @@ async def test_mcp_skills_extension_pagination_blobs_prompts_and_notifications(t
     assert [s["name"] for s in filtered_skills] == ["vision-skill"]
     assert filtered_skills[0]["title"] == "Vision Helper"
 
-    res_list = await core._handle_resources_list({"cursor": page2["skills"][-1].get("unused")})
+    ctx = AgentContext()
+    res_list = await core._handle_resources_list({"cursor": page2["skills"][-1].get("unused")}, ctx)
     res_uris = [r["uri"] for r in res_list["resources"]]
     assert any(u.startswith("skill://") for u in res_uris)
-    tmpl_list = await core._handle_resources_templates_list()
+    tmpl_list = await core._handle_resources_templates_list(None, ctx)
     assert any(t["uriTemplate"] == "skill://{name}/{path}" for t in tmpl_list["resourceTemplates"])
 
-    png_read = await core._handle_resources_read({"uri": "skill://vision-skill/assets/logo.png"})
+    png_read = await core._handle_resources_read({"uri": "skill://vision-skill/assets/logo.png"}, ctx)
     png_content = png_read["contents"][0]
     assert png_content["mimeType"] == "image/png"
     assert "text" not in png_content
     assert base64.b64decode(png_content["blob"]) == png_bytes
 
-    skill_prompt_get = await core._handle_prompts_get({"name": "extra-001"})
+    skill_prompt_get = await core._handle_prompts_get({"name": "extra-001"}, ctx)
     assert skill_prompt_get["messages"][0]["content"]["text"] == "Body 1"
 
-    override_prompt_get = await core._handle_prompts_get({"name": "vision-skill"})
+    override_prompt_get = await core._handle_prompts_get({"name": "vision-skill"}, ctx)
     assert override_prompt_get["messages"][0]["content"]["text"] == "Explicit prompt wins"
 
     sid = await _init_session(core)
@@ -665,7 +668,7 @@ async def test_mcp_skills_extension_pagination_blobs_prompts_and_notifications(t
     restricted_core = MCPCore(
         skill_catalog=MCPSkillsConfig(paths=(tmp_path,), directory_read=False),
     )
-    restricted_caps = (await restricted_core._handle_discover())["capabilities"]
+    restricted_caps = (await restricted_core._handle_discover(None, ctx))["capabilities"]
     assert "directoryRead" not in restricted_caps["extensions"][SKILLS_EXTENSION]
     with pytest.raises(SkillAccessError):
         assert restricted_core.skill_catalog is not None
@@ -848,26 +851,27 @@ async def test_mcp_apps_projection_app_only_filtering_etag_and_webmcp() -> None:
         "refresh_dashboard",
     ]
 
+    ctx = AgentContext()
     show_all_core = MCPCore(config=MCPConfig(hide_app_only_tools=False, ui_mime_types=()))
     show_all_core.registry.register_controller(DashboardController())
-    show_all_disc = await show_all_core._handle_discover()
+    show_all_disc = await show_all_core._handle_discover(None, ctx)
     assert UI_EXTENSION not in show_all_disc["capabilities"].get("extensions", {})
-    assert [t["name"] for t in (await show_all_core._handle_tools_list())["tools"]] == [
+    assert [t["name"] for t in (await show_all_core._handle_tools_list(None, ctx))["tools"]] == [
         "open_dashboard",
         "refresh_dashboard",
     ]
 
-    res_list = await core._handle_resources_list()
+    res_list = await core._handle_resources_list(None, ctx)
     assert res_list["resources"][0]["title"] == "Live Dashboard"
     assert res_list["resources"][0]["icons"] == [
         {"src": "https://cdn.example/dash.png", "mimeType": "image/png", "sizes": ["64x64"]}
     ]
     assert res_list["resources"][0]["_meta"] == {"ui": {"prefersBorder": True}}
 
-    res_read = await core._handle_resources_read({"uri": "ui://app/dashboard.html"})
+    res_read = await core._handle_resources_read({"uri": "ui://app/dashboard.html"}, ctx)
     assert res_read["contents"][0]["_meta"] == {"ui": {"prefersBorder": True}}
 
-    tmpl_list = await core._handle_resources_templates_list()
+    tmpl_list = await core._handle_resources_templates_list(None, ctx)
     assert tmpl_list["resourceTemplates"][0]["title"] == "Item View"
     assert tmpl_list["resourceTemplates"][0]["_meta"] == {"ui": {"csp": {"frameDomains": []}}}
 
@@ -919,7 +923,7 @@ async def test_agent_plugin_native_and_litestar_skills_and_ui_validation(tmp_pat
     native_plugin.mcp_registry.register_tool(ping_native)
     native_plugin.mount_native(native_app)
     assert native_plugin.mcp_service is not None
-    native_skills = await native_plugin.mcp_service._handle_skills_list()
+    native_skills = await native_plugin.mcp_service._handle_skills_list(None, AgentContext())
     assert [s["name"] for s in native_skills["skills"]] == ["triage"]
 
     broken_native_app = Vertebra()

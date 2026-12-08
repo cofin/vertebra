@@ -4,11 +4,12 @@ This module provides TaskRecord and MCPTaskStore implementing io.modelcontextpro
 with owner isolation, TTL expiry, and background queue lane integration.
 """
 
+from __future__ import annotations
+
 import asyncio
 import contextlib
 import hashlib
 import heapq
-import inspect
 import math
 import secrets
 import threading
@@ -16,11 +17,12 @@ import time
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
-from typing import Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import anyio
 import msgspec
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core._validation import require_positive_finite, require_positive_int
 from vertebra.agent.core.cursor import decode_cursor, encode_cursor, paginate_sequence
 from vertebra.agent.core.sse import SseFrame, SseStreamBroker
@@ -37,14 +39,21 @@ from vertebra.cache._prefix import resolve_relative_key_prefix
 from vertebra.framework.queues.base import TaskDef, TaskLane
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
+if TYPE_CHECKING:
+    from vertebra.framework.queues.service import QueueService
+
+__all__ = [
+    "CacheMCPTaskStore",
+    "MCPTaskConfig",
+    "MCPTaskStatus",
+    "MCPTaskStore",
+    "TaskLookupError",
+    "TaskRecord",
+    "TaskStateError",
+]
+
 MCPTaskStatus = Literal["working", "input_required", "completed", "failed", "cancelled"]
 _UNSCOPED_OWNER: Any = object()
-_TRANSITION_ATTEMPTS = 3
-_FIRST_POLL_S = 0.02
-_OBJECT_STORE_SCHEMES = frozenset({"s3", "gs", "az", "r2", "oci", "file"})
-_SLOT_BITS = 32
-
-type _TransitionRule = Callable[[TaskRecord], dict[str, Any] | None]
 
 
 class TaskLookupError(Exception):
@@ -130,7 +139,7 @@ class MCPTaskStore:
     def __init__(
         self,
         config: MCPTaskConfig | None = None,
-        queue_service: Any | None = None,
+        queue_service: QueueService | None = None,
         telemetry: AgentTelemetryRecorder | None = None,
         stream_broker: SseStreamBroker | None = None,
         _clock: Callable[[], float] | None = None,
@@ -187,22 +196,22 @@ class MCPTaskStore:
         """Schedule async task execution through the configured QueueService."""
         if self.queue_service is None:
             return None
+        resolved_lane = cast("TaskLane", lane)
         if (
             callable(getattr(self.queue_service, "register", None))
             and isinstance(getattr(self.queue_service, "registered_tasks", None), dict)
             and task_name not in self.queue_service.registered_tasks
         ):
-            self.queue_service.register(TaskDef(name=task_name, fn=runner, lane=cast("TaskLane", lane)))
-        outcome = self.queue_service.enqueue(
-            task_name,
-            task_id=task_id,
-            lane=lane,
-            idempotency_key=task_id,
-            **kwargs,
+            self.queue_service.register(TaskDef(name=task_name, fn=runner, lane=resolved_lane))
+        return await maybe_await(
+            self.queue_service.enqueue(
+                task_name,
+                task_id=task_id,
+                lane=resolved_lane,
+                idempotency_key=task_id,
+                **kwargs,
+            )
         )
-        if inspect.isawaitable(outcome):
-            return await outcome
-        return outcome
 
     async def create(
         self,
@@ -443,6 +452,14 @@ class MCPTaskStore:
             ),
         )
 
+    def bind_stream_broker(self, source: Callable[[], SseStreamBroker]) -> None:
+        """Read the status-notification broker from ``source`` when no broker was given.
+
+        ``MCPCore`` binds its lazily resolved broker here, so status frames reach the
+        transport the core selects on first use.
+        """
+        self._broker_source = source
+
     async def _transition(self, task_id: str, owner_id: Any, rule: _TransitionRule) -> TaskRecord:
         """Apply ``rule`` to the stored record and commit the change against the record read.
 
@@ -600,14 +617,6 @@ class MCPTaskStore:
     def _now_iso(self) -> str:
         return datetime.fromtimestamp(self._clock(), tz=UTC).isoformat()
 
-    def bind_stream_broker(self, source: Callable[[], SseStreamBroker]) -> None:
-        """Read the status-notification broker from ``source`` when no broker was given.
-
-        ``MCPCore`` binds its lazily resolved broker here, so status frames reach the
-        transport the core selects on first use.
-        """
-        self._broker_source = source
-
     def _emit_status(self, task: TaskRecord) -> None:
         if task.notification_session is None:
             return
@@ -630,13 +639,6 @@ class MCPTaskStore:
             broker.publish(task.notification_session, SseFrame(event="notifications/tasks/status", data=payload))
 
 
-class _StoredTask(msgspec.Struct, frozen=True, gc=False):
-    """Cache value of one task: the record and its creation time in milliseconds."""
-
-    task: TaskRecord
-    created_at_ms: int
-
-
 class CacheMCPTaskStore(MCPTaskStore):
     """Distributed owner-scoped MCP task store backed by AsyncCacheStore.
 
@@ -655,7 +657,7 @@ class CacheMCPTaskStore(MCPTaskStore):
         cache_url: str = "memory://",
         key_prefix: str = "vtb:mcp:task:",
         config: MCPTaskConfig | None = None,
-        queue_service: Any | None = None,
+        queue_service: QueueService | None = None,
         telemetry: AgentTelemetryRecorder | None = None,
         stream_broker: SseStreamBroker | None = None,
         _clock: Callable[[], float] | None = None,
@@ -793,6 +795,21 @@ class CacheMCPTaskStore(MCPTaskStore):
         )
 
 
+_TRANSITION_ATTEMPTS = 3
+_FIRST_POLL_S = 0.02
+_OBJECT_STORE_SCHEMES = frozenset({"s3", "gs", "az", "r2", "oci", "file"})
+_SLOT_BITS = 32
+
+type _TransitionRule = Callable[[TaskRecord], dict[str, Any] | None]
+
+
+class _StoredTask(msgspec.Struct, frozen=True, gc=False):
+    """Cache value of one task: the record and its creation time in milliseconds."""
+
+    task: TaskRecord
+    created_at_ms: int
+
+
 def _decode_stored(raw: bytes) -> _StoredTask:
     stored: _StoredTask = decode_json(raw, type=_StoredTask)
     return stored
@@ -805,14 +822,3 @@ def _encode_position(position: SlotPosition) -> str:
 def _decode_position(cursor: str) -> SlotPosition:
     value = decode_cursor(cursor)
     return SlotPosition(value >> _SLOT_BITS, value & ((1 << _SLOT_BITS) - 1))
-
-
-__all__ = [
-    "CacheMCPTaskStore",
-    "MCPTaskConfig",
-    "MCPTaskStatus",
-    "MCPTaskStore",
-    "TaskLookupError",
-    "TaskRecord",
-    "TaskStateError",
-]

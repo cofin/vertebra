@@ -14,6 +14,29 @@ import msgspec
 
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
+__all__ = [
+    "CallableShape",
+    "FRAME_KIND_BATCH_REQUEST",
+    "FRAME_KIND_NOTIFICATION",
+    "FRAME_KIND_RESPONSE",
+    "FRAME_KIND_SINGLE_REQUEST",
+    "INTERNAL_ERROR",
+    "INVALID_PARAMS",
+    "INVALID_REQUEST",
+    "JSONRPCError",
+    "JSONRPCException",
+    "JSONRPCRequest",
+    "JSONRPCResponse",
+    "JSONRPCRouter",
+    "MAX_REFLECTED_METHOD_LENGTH",
+    "METHOD_NOT_FOUND",
+    "PARSE_ERROR",
+    "UNKNOWN_CALL_SHAPE",
+    "callable_shape",
+    "parse_request",
+    "truncate_method_name",
+]
+
 logger = logging.getLogger(__name__)
 
 PARSE_ERROR: int = -32700
@@ -168,7 +191,6 @@ class CallableShape(msgspec.Struct, frozen=True, gc=False):
 
 UNKNOWN_CALL_SHAPE = CallableShape()
 """Shape ``callable_shape`` returns when the signature is unavailable; compare with ``is``."""
-_POSITIONAL_KINDS = frozenset({inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD})
 
 
 def callable_shape(fn: Callable[..., Any]) -> CallableShape:
@@ -371,25 +393,4 @@ class JSONRPCRouter:
         return result
 
 
-__all__ = [
-    "CallableShape",
-    "FRAME_KIND_BATCH_REQUEST",
-    "FRAME_KIND_NOTIFICATION",
-    "FRAME_KIND_RESPONSE",
-    "FRAME_KIND_SINGLE_REQUEST",
-    "INTERNAL_ERROR",
-    "INVALID_PARAMS",
-    "INVALID_REQUEST",
-    "JSONRPCError",
-    "JSONRPCException",
-    "JSONRPCRequest",
-    "JSONRPCResponse",
-    "JSONRPCRouter",
-    "MAX_REFLECTED_METHOD_LENGTH",
-    "METHOD_NOT_FOUND",
-    "PARSE_ERROR",
-    "UNKNOWN_CALL_SHAPE",
-    "callable_shape",
-    "parse_request",
-    "truncate_method_name",
-]
+_POSITIONAL_KINDS = frozenset({inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD})

@@ -2,7 +2,7 @@
 
 import os
 import secrets
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from inspect import isawaitable
 from typing import Any, Literal, TypedDict
@@ -14,6 +14,7 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import ProviderTransport, stream_batches
+from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.runtime import ModelDelta
 from vertebra.utils.serializers import encode_json
 
@@ -31,7 +32,7 @@ class OpenAIReasoning(TypedDict, total=False):
     """Level of detail for the reasoning summary."""
 
 
-class OpenAIProvider:
+class OpenAIProvider(BatchStreamMixin):
     """Stream Responses API calls and retain their stateless replay items."""
 
     provider_name = "openai"
@@ -97,21 +98,6 @@ class OpenAIProvider:
         async with aclosing(stream_batches(stream, "Responses did not complete successfully", ModelDelta)) as batches:
             async for batch in batches:
                 yield batch
-
-    async def stream_chat(
-        self,
-        messages: Sequence[AgentMessage],
-        tools: Sequence[Tool],
-        system_instruction: str,
-        *,
-        context: AgentContext | None = None,
-    ) -> AsyncIterator[ModelDelta]:
-        """Stream text and completed tool calls from one Responses request."""
-        batches = self.stream_chat_batches(messages, tools, system_instruction, context=context)
-        async with aclosing(batches):
-            async for batch in batches:
-                for delta in batch:
-                    yield delta
 
     async def aclose(self) -> None:
         """Release the internally owned HTTP client."""

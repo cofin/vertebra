@@ -13,30 +13,52 @@ from msgspec import UNSET, UnsetType
 from vertebra.agent.a2a import models
 from vertebra.utils.serializers import encode_json_bytes
 
-_REQUEST_DEPTH = 49
-_PART_DEPTH = 48
-_MAX_JSON_INTEGER = 2**1023
-_TIMESTAMP = re.compile(
-    r"(\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,9}))?"
-    r"(Z|[+-]\d\d:\d\d)",
-    re.ASCII,
+__all__ = (
+    "ArtifactJson",
+    "ArtifactUpdateJson",
+    "AuthenticationJson",
+    "CancelTaskParams",
+    "ExtendedCardParams",
+    "GetTaskParams",
+    "Int32",
+    "ListPushConfigsParams",
+    "ListPushConfigsResponseJson",
+    "ListTasksParams",
+    "ListTasksResponseJson",
+    "MessageJson",
+    "NonEmpty",
+    "PartJson",
+    "PushConfigJson",
+    "PushConfigSelector",
+    "RoleName",
+    "RpcEnvelope",
+    "SendConfigurationJson",
+    "SendMessageParams",
+    "SendMessageResponseJson",
+    "StateName",
+    "StatusUpdateJson",
+    "StreamResponseJson",
+    "SubscribeToTaskParams",
+    "TaskJson",
+    "TaskStatusJson",
+    "WireShapeError",
+    "encode_stream_event",
+    "event_to_wire",
+    "message_from_wire",
+    "message_to_wire",
+    "push_config_from_wire",
+    "push_config_to_wire",
+    "push_page_to_wire",
+    "send_options_from_wire",
+    "state_from_wire",
+    "task_page_to_wire",
+    "task_to_wire",
+    "wire_timestamp",
 )
 
 
 class WireShapeError(ValueError):
     """Value is outside the direct ProtoJSON path; the caller uses the protobuf path."""
-
-
-class _Wire(
-    msgspec.Struct,
-    frozen=True,
-    gc=False,
-    kw_only=True,
-    omit_defaults=True,
-    rename="camel",
-    forbid_unknown_fields=True,
-):
-    """Base of every ProtoJSON message: camelCase keys, defaults omitted, unknown keys refused."""
 
 
 type NonEmpty = Annotated[str, msgspec.Meta(min_length=1)]
@@ -54,6 +76,18 @@ type StateName = Literal[
 ]
 type Metadata = dict[str, Any] | None
 type Parts = Annotated[tuple[PartJson, ...], msgspec.Meta(min_length=1)]
+
+
+class _Wire(
+    msgspec.Struct,
+    frozen=True,
+    gc=False,
+    kw_only=True,
+    omit_defaults=True,
+    rename="camel",
+    forbid_unknown_fields=True,
+):
+    """Base of every ProtoJSON message: camelCase keys, defaults omitted, unknown keys refused."""
 
 
 class PartJson(_Wire, frozen=True, kw_only=True):
@@ -275,152 +309,6 @@ class RpcEnvelope(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     params: msgspec.Raw = msgspec.Raw(b"{}")
 
 
-_STATE_NAMES: dict[models.TaskState, StateName] = {
-    "submitted": "TASK_STATE_SUBMITTED",
-    "working": "TASK_STATE_WORKING",
-    "input-required": "TASK_STATE_INPUT_REQUIRED",
-    "auth-required": "TASK_STATE_AUTH_REQUIRED",
-    "completed": "TASK_STATE_COMPLETED",
-    "failed": "TASK_STATE_FAILED",
-    "canceled": "TASK_STATE_CANCELED",
-    "rejected": "TASK_STATE_REJECTED",
-}
-_STATES: dict[str, models.TaskState | None] = {
-    "TASK_STATE_UNSPECIFIED": None,
-    **{name: state for state, name in _STATE_NAMES.items()},
-}
-
-
-def _json_value(value: Any, depth: int = _PART_DEPTH) -> Any:
-    """Return a value protobuf `Value` carries, or refuse it.
-
-    Protobuf `ParseDict` spends two of its 100 recursion levels per JSON container. Request and message
-    metadata nest 49 containers, part metadata and part data 48. Protobuf also refuses non-finite
-    numbers, integers beyond the double range, keys that are not strings, and non-JSON types.
-
-    Args:
-        value: Decoded JSON value or model value.
-        depth: Containers the value may still nest.
-
-    Raises:
-        WireShapeError: If the value holds a form protobuf refuses.
-    """
-    kind = type(value)
-    if value is None or kind is str or kind is bool:
-        return value
-    if kind is int:
-        if -_MAX_JSON_INTEGER < value < _MAX_JSON_INTEGER:
-            return value
-    elif kind is float:
-        if math.isfinite(value):
-            return value
-    elif depth:
-        if kind is dict:
-            for key, item in value.items():
-                if type(key) is not str:
-                    raise WireShapeError("A2A JSON object keys are strings")
-                _json_value(item, depth - 1)
-            return value
-        if kind is list or kind is tuple:
-            for item in value:
-                _json_value(item, depth - 1)
-            return value
-    raise WireShapeError("A2A JSON value is outside the direct ProtoJSON form")
-
-
-def _metadata(value: Metadata, depth: int = _PART_DEPTH) -> Metadata:
-    if value is None:
-        return None
-    if type(value) is not dict:
-        raise WireShapeError("A2A metadata is a JSON object")
-    _json_value(value, depth)
-    return value
-
-
-def _standard_base64(value: str) -> str:
-    try:
-        return base64.b64encode(base64.b64decode(value, validate=True)).decode("ascii")
-    except (binascii.Error, ValueError):
-        raise WireShapeError("A2A raw bytes are standard padded base64") from None
-
-
-def _part_from_wire(part: PartJson) -> models.Part:
-    text, raw, url, data = part.text, part.raw, part.url, part.data
-    if (text is not UNSET) + (raw is not UNSET) + (url is not UNSET) + (data is not UNSET) != 1:
-        raise WireShapeError("A2A parts hold exactly one of text, raw, url, or data")
-    metadata = _metadata(part.metadata)
-    filename = part.filename or None
-    media_type = part.media_type or None
-    if isinstance(text, str):
-        return models.TextPart(text=text, metadata=metadata, filename=filename, media_type=media_type)
-    if data is not UNSET:
-        return models.DataPart(data=_json_value(data), metadata=metadata, filename=filename, media_type=media_type)
-    file = models.FileContent(
-        data=_standard_base64(raw) if isinstance(raw, str) else None,
-        uri=url if isinstance(url, str) else None,
-        mime_type=media_type,
-        filename=filename,
-    )
-    return models.FilePart(file=file, metadata=metadata, filename=filename, media_type=media_type)
-
-
-def _part_to_wire(part: models.Part) -> PartJson:
-    metadata = _metadata(part.metadata)
-    if isinstance(part, models.TextPart):
-        return PartJson(
-            text=part.text, metadata=metadata, filename=part.filename or "", media_type=part.media_type or ""
-        )
-    if isinstance(part, models.DataPart):
-        return PartJson(
-            data=_json_value(part.data),
-            metadata=metadata,
-            filename=part.filename or "",
-            media_type=part.media_type or "",
-        )
-    file = part.file
-    filename = part.filename or file.filename or ""
-    media_type = part.media_type or file.mime_type or ""
-    if file.data is not None:
-        return PartJson(raw=_standard_base64(file.data), metadata=metadata, filename=filename, media_type=media_type)
-    if file.uri is not None:
-        return PartJson(url=file.uri, metadata=metadata, filename=filename, media_type=media_type)
-    raise WireShapeError("A2A file needs bytes or a URL")
-
-
-def _parts_to_wire(parts: tuple[models.Part, ...]) -> tuple[PartJson, ...]:
-    if not parts:
-        raise WireShapeError("A2A messages and artifacts hold at least one part")
-    return tuple(_part_to_wire(part) for part in parts)
-
-
-def _required(value: str) -> str:
-    if not value:
-        raise WireShapeError("A2A required string is empty")
-    return value
-
-
-def _artifact_to_wire(artifact: models.Artifact) -> ArtifactJson:
-    return ArtifactJson(
-        artifact_id=_required(artifact.artifact_id),
-        parts=_parts_to_wire(artifact.parts),
-        name=artifact.name or "",
-        description=artifact.description or "",
-        metadata=_metadata(artifact.metadata),
-        extensions=artifact.extensions,
-    )
-
-
-def _status_to_wire(status: models.TaskStatus) -> TaskStatusJson:
-    state = _STATE_NAMES.get(status.state)
-    if state is None:
-        raise WireShapeError("Unknown A2A task state")
-    return TaskStatusJson(
-        state=state,
-        message=None if status.message is None else message_to_wire(status.message),
-        timestamp="" if status.timestamp is None else wire_timestamp(status.timestamp),
-    )
-
-
 def message_from_wire(value: MessageJson) -> models.Message:
     """Convert a decoded ProtoJSON message into the service model.
 
@@ -640,45 +528,155 @@ def encode_stream_event(event: models.Message | models.A2ATaskEvent) -> bytes:
     return encode_json_bytes(event_to_wire(event))
 
 
-__all__ = [
-    "ArtifactJson",
-    "ArtifactUpdateJson",
-    "AuthenticationJson",
-    "CancelTaskParams",
-    "ExtendedCardParams",
-    "GetTaskParams",
-    "Int32",
-    "ListPushConfigsParams",
-    "ListPushConfigsResponseJson",
-    "ListTasksParams",
-    "ListTasksResponseJson",
-    "MessageJson",
-    "NonEmpty",
-    "PartJson",
-    "PushConfigJson",
-    "PushConfigSelector",
-    "RoleName",
-    "RpcEnvelope",
-    "SendConfigurationJson",
-    "SendMessageParams",
-    "SendMessageResponseJson",
-    "StateName",
-    "StatusUpdateJson",
-    "StreamResponseJson",
-    "SubscribeToTaskParams",
-    "TaskJson",
-    "TaskStatusJson",
-    "WireShapeError",
-    "encode_stream_event",
-    "event_to_wire",
-    "message_from_wire",
-    "message_to_wire",
-    "push_config_from_wire",
-    "push_config_to_wire",
-    "push_page_to_wire",
-    "send_options_from_wire",
-    "state_from_wire",
-    "task_page_to_wire",
-    "task_to_wire",
-    "wire_timestamp",
-]
+_REQUEST_DEPTH = 49
+_PART_DEPTH = 48
+_MAX_JSON_INTEGER = 2**1023
+_TIMESTAMP = re.compile(
+    r"(\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,9}))?"
+    r"(Z|[+-]\d\d:\d\d)",
+    re.ASCII,
+)
+_STATE_NAMES: dict[models.TaskState, StateName] = {
+    "submitted": "TASK_STATE_SUBMITTED",
+    "working": "TASK_STATE_WORKING",
+    "input-required": "TASK_STATE_INPUT_REQUIRED",
+    "auth-required": "TASK_STATE_AUTH_REQUIRED",
+    "completed": "TASK_STATE_COMPLETED",
+    "failed": "TASK_STATE_FAILED",
+    "canceled": "TASK_STATE_CANCELED",
+    "rejected": "TASK_STATE_REJECTED",
+}
+_STATES: dict[str, models.TaskState | None] = {
+    "TASK_STATE_UNSPECIFIED": None,
+    **{name: state for state, name in _STATE_NAMES.items()},
+}
+
+
+def _json_value(value: Any, depth: int = _PART_DEPTH) -> Any:
+    """Return a value protobuf `Value` carries, or refuse it.
+
+    Protobuf `ParseDict` spends two of its 100 recursion levels per JSON container. Request and message
+    metadata nest 49 containers, part metadata and part data 48. Protobuf also refuses non-finite
+    numbers, integers beyond the double range, keys that are not strings, and non-JSON types.
+
+    Args:
+        value: Decoded JSON value or model value.
+        depth: Containers the value may still nest.
+
+    Raises:
+        WireShapeError: If the value holds a form protobuf refuses.
+    """
+    kind = type(value)
+    if value is None or kind is str or kind is bool:
+        return value
+    if kind is int:
+        if -_MAX_JSON_INTEGER < value < _MAX_JSON_INTEGER:
+            return value
+    elif kind is float:
+        if math.isfinite(value):
+            return value
+    elif depth:
+        if kind is dict:
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise WireShapeError("A2A JSON object keys are strings")
+                _json_value(item, depth - 1)
+            return value
+        if kind is list or kind is tuple:
+            for item in value:
+                _json_value(item, depth - 1)
+            return value
+    raise WireShapeError("A2A JSON value is outside the direct ProtoJSON form")
+
+
+def _metadata(value: Metadata, depth: int = _PART_DEPTH) -> Metadata:
+    if value is None:
+        return None
+    if type(value) is not dict:
+        raise WireShapeError("A2A metadata is a JSON object")
+    _json_value(value, depth)
+    return value
+
+
+def _standard_base64(value: str) -> str:
+    try:
+        return base64.b64encode(base64.b64decode(value, validate=True)).decode("ascii")
+    except (binascii.Error, ValueError):
+        raise WireShapeError("A2A raw bytes are standard padded base64") from None
+
+
+def _part_from_wire(part: PartJson) -> models.Part:
+    text, raw, url, data = part.text, part.raw, part.url, part.data
+    if (text is not UNSET) + (raw is not UNSET) + (url is not UNSET) + (data is not UNSET) != 1:
+        raise WireShapeError("A2A parts hold exactly one of text, raw, url, or data")
+    metadata = _metadata(part.metadata)
+    filename = part.filename or None
+    media_type = part.media_type or None
+    if isinstance(text, str):
+        return models.TextPart(text=text, metadata=metadata, filename=filename, media_type=media_type)
+    if data is not UNSET:
+        return models.DataPart(data=_json_value(data), metadata=metadata, filename=filename, media_type=media_type)
+    file = models.FileContent(
+        data=_standard_base64(raw) if isinstance(raw, str) else None,
+        uri=url if isinstance(url, str) else None,
+        mime_type=media_type,
+        filename=filename,
+    )
+    return models.FilePart(file=file, metadata=metadata, filename=filename, media_type=media_type)
+
+
+def _part_to_wire(part: models.Part) -> PartJson:
+    metadata = _metadata(part.metadata)
+    if isinstance(part, models.TextPart):
+        return PartJson(
+            text=part.text, metadata=metadata, filename=part.filename or "", media_type=part.media_type or ""
+        )
+    if isinstance(part, models.DataPart):
+        return PartJson(
+            data=_json_value(part.data),
+            metadata=metadata,
+            filename=part.filename or "",
+            media_type=part.media_type or "",
+        )
+    file = part.file
+    filename = part.filename or file.filename or ""
+    media_type = part.media_type or file.mime_type or ""
+    if file.data is not None:
+        return PartJson(raw=_standard_base64(file.data), metadata=metadata, filename=filename, media_type=media_type)
+    if file.uri is not None:
+        return PartJson(url=file.uri, metadata=metadata, filename=filename, media_type=media_type)
+    raise WireShapeError("A2A file needs bytes or a URL")
+
+
+def _parts_to_wire(parts: tuple[models.Part, ...]) -> tuple[PartJson, ...]:
+    if not parts:
+        raise WireShapeError("A2A messages and artifacts hold at least one part")
+    return tuple(_part_to_wire(part) for part in parts)
+
+
+def _required(value: str) -> str:
+    if not value:
+        raise WireShapeError("A2A required string is empty")
+    return value
+
+
+def _artifact_to_wire(artifact: models.Artifact) -> ArtifactJson:
+    return ArtifactJson(
+        artifact_id=_required(artifact.artifact_id),
+        parts=_parts_to_wire(artifact.parts),
+        name=artifact.name or "",
+        description=artifact.description or "",
+        metadata=_metadata(artifact.metadata),
+        extensions=artifact.extensions,
+    )
+
+
+def _status_to_wire(status: models.TaskStatus) -> TaskStatusJson:
+    state = _STATE_NAMES.get(status.state)
+    if state is None:
+        raise WireShapeError("Unknown A2A task state")
+    return TaskStatusJson(
+        state=state,
+        message=None if status.message is None else message_to_wire(status.message),
+        timestamp="" if status.timestamp is None else wire_timestamp(status.timestamp),
+    )

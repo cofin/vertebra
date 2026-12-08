@@ -4,9 +4,11 @@ This package provides native registries, handlers, Streamable HTTP/stdio transpo
 progressive skills catalog, durable tasks, and controllers.
 """
 
-from typing import TYPE_CHECKING, Any
+from __future__ import annotations
 
-from vertebra.agent.mcp.bridge import run_stdio_http_bridge
+from typing import TYPE_CHECKING
+
+from vertebra.agent._lazy import agent_lazy_exports
 from vertebra.agent.mcp.client import (
     MCPStreamableHttpClient,
     decode_mcp_header_value,
@@ -89,6 +91,7 @@ from vertebra.agent.mcp.skills import (
     parse_skill_frontmatter,
 )
 from vertebra.agent.mcp.stdio import run_stdio_server
+from vertebra.agent.mcp.stdio_bridge import run_stdio_http_bridge
 from vertebra.agent.mcp.tasks import (
     MCPTaskConfig,
     MCPTaskStatus,
@@ -104,7 +107,6 @@ from vertebra.agent.mcp.webmcp import (
     build_webmcp_manifest,
     render_webmcp_manifest_json,
 )
-from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
     from vertebra.agent.mcp.mrtr import MCPInputRequest, MCPInputRequired, MCPStepContinuation, MRTRManager
@@ -201,14 +203,11 @@ __all__ = [
     "run_stdio_server",
 ]
 
-_MRTR_EXPORTS = frozenset({"MCPInputRequest", "MCPInputRequired", "MCPStepContinuation", "MRTRManager"})
+_EXPORT_MAP: dict[str, tuple[str, str]] = {
+    "MCPInputRequest": ("vertebra.agent.mcp.mrtr", "MCPInputRequest"),
+    "MCPInputRequired": ("vertebra.agent.mcp.mrtr", "MCPInputRequired"),
+    "MCPStepContinuation": ("vertebra.agent.mcp.mrtr", "MCPStepContinuation"),
+    "MRTRManager": ("vertebra.agent.mcp.mrtr", "MRTRManager"),
+}
 
-
-def __getattr__(name: str) -> Any:
-    """Load authenticated multi-round-trip support only when requested."""
-    if name in _MRTR_EXPORTS:
-        value = getattr(ensure_module("vertebra.agent.mcp.mrtr"), name)
-        globals()[name] = value
-        return value
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
+__getattr__, __dir__ = agent_lazy_exports(__name__, __all__, _EXPORT_MAP)

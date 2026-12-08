@@ -2,7 +2,6 @@
 
 import base64
 import binascii
-import inspect
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
@@ -13,9 +12,21 @@ from urllib.parse import urlsplit
 
 import msgspec
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding
+
+__all__ = [
+    "RESOURCE_OPERATIONS_EXTENSION",
+    "RESOURCE_OPERATIONS_REVISION",
+    "RESOURCE_OPERATIONS_SOURCE",
+    "MemoryResourceOperations",
+    "ResourceOperationAuthorizer",
+    "ResourceOperationsBinding",
+    "ResourceOperationsStore",
+    "ResourceRevision",
+]
 
 RESOURCE_OPERATIONS_EXTENSION = "io.modelcontextprotocol/resource-operations"
 RESOURCE_OPERATIONS_REVISION = "80238acb936513e74cb82359585215fe6299dd59"
@@ -23,9 +34,6 @@ RESOURCE_OPERATIONS_SOURCE = (
     "https://github.com/modelcontextprotocol/experimental-ext-filesystems/blob/"
     f"{RESOURCE_OPERATIONS_REVISION}/docs/proposals/resource-operations.md"
 )
-
-_SEGMENT = re.compile(r"[A-Za-z0-9_.~-]+")
-_METHODS = ("stat", "create", "update", "delete")
 
 type ResourceOperation = Literal["stat", "create", "update", "delete"]
 type ResourceScope = tuple[str, str]
@@ -196,8 +204,7 @@ class ResourceOperationsBinding:
         principal = identity.user_id or identity.email or identity.client_cert_subject
         if principal is None:
             raise _resource_error(INVALID_PARAMS, "notFound", uri)
-        decision = self._authorize(operation, uri, context)
-        if not (await decision if inspect.isawaitable(decision) else decision):
+        if not await maybe_await(self._authorize(operation, uri, context)):
             raise _resource_error(INVALID_PARAMS, "notFound", uri)
         return (identity.tenant_id, principal), uri
 
@@ -227,6 +234,10 @@ class ResourceOperationsBinding:
         return ResourceRevision(
             revision=token_urlsafe(18), mime_type=mime_type, data=data, last_modified=datetime.now(UTC)
         )
+
+
+_SEGMENT = re.compile(r"[A-Za-z0-9_.~-]+")
+_METHODS = ("stat", "create", "update", "delete")
 
 
 def _canonical_resource_uri(uri: str) -> bool:
@@ -259,15 +270,3 @@ def _resource_error(code: int, reason: str, uri: str, revision: str | None = Non
     if revision is not None:
         data["currentRevision"] = revision
     return JSONRPCException(JSONRPCError(code=code, message="Resource operation failed", data=data))
-
-
-__all__ = [
-    "RESOURCE_OPERATIONS_EXTENSION",
-    "RESOURCE_OPERATIONS_REVISION",
-    "RESOURCE_OPERATIONS_SOURCE",
-    "MemoryResourceOperations",
-    "ResourceOperationAuthorizer",
-    "ResourceOperationsBinding",
-    "ResourceOperationsStore",
-    "ResourceRevision",
-]

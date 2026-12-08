@@ -9,6 +9,7 @@ import inspect
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core._validation import require_positive_finite
 from vertebra.agent.core.guards import GuardChain, GuardProtocol
 from vertebra.agent.core.schema import ConfirmationPredicate, Tool
@@ -222,9 +223,7 @@ class PromptController:
                 async def wrapped_getter(
                     *call_args: Any, _fn: Callable[..., Any] = val, **call_kwargs: Any
                 ) -> list[PromptMessage]:
-                    res = _fn(*call_args, **call_kwargs)
-                    if inspect.isawaitable(res):
-                        res = await res
+                    res = await maybe_await(_fn(*call_args, **call_kwargs))
                     messages: list[PromptMessage] = list(res)
                     if self.instructions:
                         if messages and messages[0].role == "user":

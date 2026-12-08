@@ -9,6 +9,7 @@ import anyio
 import grpc
 
 from vertebra._vertebra import HttpResponse
+from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.grpc import register_a2a_grpc
 from vertebra.agent.a2a.models import (
     AgentCard,
@@ -21,9 +22,10 @@ from vertebra.agent.a2a.models import (
     TaskStatus,
     TextPart,
 )
+from vertebra.agent.a2a.push import PushNotificationDispatcher
 from vertebra.agent.a2a.routes import A2AHttpHandler
 from vertebra.agent.a2a.sdk import A2ABindingsConfig
-from vertebra.agent.a2a.service import A2AConfig, A2AService, PushNotificationDispatcher
+from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.core.context import AgentContext
 from vertebra.framework import Vertebra
 

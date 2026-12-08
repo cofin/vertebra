@@ -5,13 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import inspect
 import math
 import re
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import quote_plus, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -19,6 +18,7 @@ import anyio
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient
+from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.identity import caller_identity_from_principal, extract_bearer_token
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPHttpResponse
@@ -46,116 +46,9 @@ __all__ = [
 OAUTH_CLIENT_CREDENTIALS: Final = "io.modelcontextprotocol/oauth-client-credentials"
 ENTERPRISE_MANAGED_AUTHORIZATION: Final = "io.modelcontextprotocol/enterprise-managed-authorization"
 
-_CLIENT_CREDENTIALS = "client_credentials"
-_CLIENT_ASSERTION = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
-_JWT_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
-_TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
-_ID_TOKEN = "urn:ietf:params:oauth:token-type:id_token"
-_ID_JAG = "urn:ietf:params:oauth:token-type:id-jag"
-_ID_JAG_PROFILE = "urn:ietf:params:oauth:grant-profile:id-jag"
-_METADATA_RESOURCE = "/.well-known/oauth-protected-resource"
-_METADATA_SERVER = "/.well-known/oauth-authorization-server"
-_METADATA_OIDC = "/.well-known/openid-configuration"
-_AUTH_REVISION = "2026-07-28"
-_AUTH_SOURCES = (
-    "https://github.com/modelcontextprotocol/ext-auth/blob/15ca394e00a66434520b9ade26294999295a43ae/"
-    "specification/stable/"
-)
-_SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
-_BEARER_TOKEN = re.compile(r"[a-zA-Z0-9._~+/-]+=*")
-_AUTH_METHODS = frozenset({"private_key_jwt", "client_secret_basic", "client_secret_post", "none"})
-_VERIFICATION_CACHE_CAPACITY = 1024
-_VERIFICATION_CACHE_MAX_SECONDS = 300
-
-
-type _VerifyToken = Callable[[str], AuthenticatedPrincipal | Awaitable[AuthenticatedPrincipal]]
-type _Credential = Callable[[], str | Awaitable[str]]
-type _SignAssertion = Callable[[Mapping[str, Any]], str | Awaitable[str]]
-type _AuthMethod = Literal["private_key_jwt", "client_secret_basic", "client_secret_post", "none"]
-
 
 class MCPAuthError(ValueError):
     """An OAuth profile, token verification, or exchange failed."""
-
-
-def _https_url(value: str) -> None:
-    try:
-        validate_https_url(value, label="OAuth URL")
-    except ValueError:
-        raise MCPAuthError("Invalid OAuth HTTPS identifier or endpoint") from None
-
-
-def _is_safe_cors_origin(origin: str) -> bool:
-    if not origin or not origin.isascii() or contains_control_or_whitespace(origin):
-        return False
-    try:
-        parsed = urlsplit(origin)
-        port = parsed.port
-    except ValueError:
-        return False
-    return (
-        parsed.scheme in {"http", "https"}
-        and bool(parsed.hostname)
-        and parsed.username is None
-        and parsed.password is None
-        and port != 0
-        and parsed.path == ""
-        and "?" not in origin
-        and "#" not in origin
-    )
-
-
-def _well_known(uri: str, basename: str) -> str:
-    parts = urlsplit(uri)
-    return urlunsplit((parts.scheme, parts.netloc, basename + parts.path.rstrip("/"), "", ""))
-
-
-def _scopes(scopes: tuple[str, ...]) -> tuple[str, ...]:
-    if any(not _SCOPE_TOKEN.fullmatch(scope) for scope in scopes):
-        raise MCPAuthError("Invalid OAuth scope")
-    return tuple(dict.fromkeys(scopes))
-
-
-async def _await_value[T](value: T | Awaitable[T]) -> T:
-    return cast("T", await value if inspect.isawaitable(value) else value)
-
-
-def _expiry(principal: AuthenticatedPrincipal) -> float:
-    stamp = principal.claims.get("exp")
-    if isinstance(stamp, bool) or not isinstance(stamp, (float, int)):
-        return 0.0
-    try:
-        return float(stamp) if math.isfinite(stamp) else 0.0
-    except OverflowError:
-        return 0.0
-
-
-def _jwt_header(token: str) -> Mapping[str, Any]:
-    encoded, claims, signature = token.split(".")
-    header = decode_json(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
-    if not claims or not signature or not isinstance(header, Mapping):
-        raise ValueError("Invalid OAuth JWT envelope")
-    return header
-
-
-async def _verified(
-    verify: _VerifyToken, token: str, *, issuer: str, audience: str, clock: Callable[[], float]
-) -> AuthenticatedPrincipal:
-    try:
-        principal = await _await_value(verify(token))
-    except Exception:
-        raise MCPAuthError("OAuth token verification failed") from None
-    if not isinstance(principal, AuthenticatedPrincipal):
-        raise MCPAuthError("OAuth token verification failed")
-    claims = principal.claims
-    if (
-        claims.get("iss") != issuer
-        or claims.get("aud") not in (audience, [audience], (audience,))
-        or _expiry(principal) <= clock()
-        or not principal.sub.strip()
-    ):
-        raise MCPAuthError("OAuth token issuer, audience, expiry, or subject is invalid")
-    return principal
 
 
 class OAuthServerMetadata(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -417,7 +310,7 @@ class MCPAuthPolicy:
                     "Access-Control-Expose-Headers": "WWW-Authenticate",
                 }
             )
-        elif origin and _is_safe_cors_origin(origin):
+        elif origin:
             headers.update(
                 {
                     "Access-Control-Allow-Origin": origin,
@@ -466,7 +359,7 @@ class OAuthClientRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
             return
         try:
             if self.auth_method == "private_key_jwt" and self.sign_assertion is not None:
-                assertion = await _await_value(
+                assertion = await maybe_await(
                     self.sign_assertion(
                         {
                             "iss": self.client_id,
@@ -484,7 +377,7 @@ class OAuthClientRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=Tru
                 return
             if self.secret_provider is None:
                 raise ValueError
-            secret = await _await_value(self.secret_provider())
+            secret = await maybe_await(self.secret_provider())
             if not isinstance(secret, str) or not secret:
                 raise ValueError
             if self.auth_method == "client_secret_basic":
@@ -512,32 +405,6 @@ class MCPAuthPreview(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     scopes: tuple[str, ...]
     issuer: str
     extension: str
-
-
-def _requester(client: AsyncHttpRequester | None) -> AsyncHttpRequester:
-    """Return ``client`` or a new native client, refusing one that follows redirects."""
-    if client is None:
-        return AsyncHttpClient(follow_redirects=False)
-    if isinstance(client, AsyncHttpClient) and client.follow_redirects:
-        raise MCPAuthError("OAuth requests require an HTTP client that does not follow redirects")
-    return client
-
-
-async def _get_metadata(client: AsyncHttpRequester, *urls: str) -> Mapping[str, Any]:
-    for url in dict.fromkeys(urls):
-        try:
-            response = await client.request("GET", url, headers={"Accept": "application/json"})
-            if response.status in (404, 410):
-                continue
-            if response.status != 200:
-                raise ValueError
-            document = decode_json(response.content)
-            if not isinstance(document, Mapping):
-                raise ValueError
-            return document
-        except Exception:
-            raise MCPAuthError("OAuth metadata endpoint returned an invalid response") from None
-    raise MCPAuthError("OAuth metadata endpoint was not found")
 
 
 async def discover_mcp_oauth_metadata(
@@ -632,6 +499,28 @@ class MCPTokenProvider:
         self._generation += 1
         self._cache = None
 
+    async def __call__(self) -> str:
+        """Return a verified access token for the configured profile and current principal."""
+        enterprise = self._enterprise
+        assertion = ""
+        key: bytes | None = None
+        if enterprise is not None:
+            try:
+                assertion = await maybe_await(enterprise.identity_assertion())
+            except Exception:
+                raise MCPAuthError("Enterprise identity assertion is unavailable") from None
+            if not isinstance(assertion, str) or not assertion:
+                raise MCPAuthError("Enterprise identity assertion is unavailable")
+            key = hashlib.sha256(assertion.encode()).digest()
+        token = self._cached_token(key)
+        if token is not None:
+            return token
+        async with self._loop_lock():
+            token = self._cached_token(key)
+            if token is not None:
+                return token
+            return await self._issue(enterprise, assertion, key)
+
     def _loop_lock(self) -> anyio.Lock:
         loop = asyncio.get_running_loop()
         lock = self._locks.get(loop)
@@ -646,28 +535,6 @@ class MCPTokenProvider:
         if cached is not None and (key is None or cached[0] == key) and cached[2] > self._clock():
             return cached[1]
         return None
-
-    async def __call__(self) -> str:
-        """Return a verified access token for the configured profile and current principal."""
-        enterprise = self._enterprise
-        assertion = ""
-        key: bytes | None = None
-        if enterprise is not None:
-            try:
-                assertion = await _await_value(enterprise.identity_assertion())
-            except Exception:
-                raise MCPAuthError("Enterprise identity assertion is unavailable") from None
-            if not isinstance(assertion, str) or not assertion:
-                raise MCPAuthError("Enterprise identity assertion is unavailable")
-            key = hashlib.sha256(assertion.encode()).digest()
-        token = self._cached_token(key)
-        if token is not None:
-            return token
-        async with self._loop_lock():
-            token = self._cached_token(key)
-            if token is not None:
-                return token
-            return await self._issue(enterprise, assertion, key)
 
     async def _issue(self, enterprise: EnterpriseIdentity | None, assertion: str, key: bytes | None) -> str:
         generation = self._generation
@@ -791,3 +658,132 @@ class MCPTokenProvider:
         except Exception:
             raise MCPAuthError("OAuth token endpoint returned an invalid response") from None
         return document
+
+
+_CLIENT_CREDENTIALS = "client_credentials"
+_CLIENT_ASSERTION = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+_JWT_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+_TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
+_ID_TOKEN = "urn:ietf:params:oauth:token-type:id_token"
+_ID_JAG = "urn:ietf:params:oauth:token-type:id-jag"
+_ID_JAG_PROFILE = "urn:ietf:params:oauth:grant-profile:id-jag"
+_METADATA_RESOURCE = "/.well-known/oauth-protected-resource"
+_METADATA_SERVER = "/.well-known/oauth-authorization-server"
+_METADATA_OIDC = "/.well-known/openid-configuration"
+_AUTH_REVISION = "2026-07-28"
+_AUTH_SOURCES = (
+    "https://github.com/modelcontextprotocol/ext-auth/blob/15ca394e00a66434520b9ade26294999295a43ae/"
+    "specification/stable/"
+)
+_SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
+_BEARER_TOKEN = re.compile(r"[a-zA-Z0-9._~+/-]+=*")
+_AUTH_METHODS = frozenset({"private_key_jwt", "client_secret_basic", "client_secret_post", "none"})
+_VERIFICATION_CACHE_CAPACITY = 1024
+_VERIFICATION_CACHE_MAX_SECONDS = 300
+
+type _VerifyToken = Callable[[str], AuthenticatedPrincipal | Awaitable[AuthenticatedPrincipal]]
+type _Credential = Callable[[], str | Awaitable[str]]
+type _SignAssertion = Callable[[Mapping[str, Any]], str | Awaitable[str]]
+type _AuthMethod = Literal["private_key_jwt", "client_secret_basic", "client_secret_post", "none"]
+
+
+def _https_url(value: str) -> None:
+    try:
+        validate_https_url(value, label="OAuth URL")
+    except ValueError:
+        raise MCPAuthError("Invalid OAuth HTTPS identifier or endpoint") from None
+
+
+def _is_safe_cors_origin(origin: str) -> bool:
+    if not origin or not origin.isascii() or contains_control_or_whitespace(origin):
+        return False
+    try:
+        parsed = urlsplit(origin)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme in {"http", "https"}
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+        and port != 0
+        and parsed.path == ""
+        and "?" not in origin
+        and "#" not in origin
+    )
+
+
+def _well_known(uri: str, basename: str) -> str:
+    parts = urlsplit(uri)
+    return urlunsplit((parts.scheme, parts.netloc, basename + parts.path.rstrip("/"), "", ""))
+
+
+def _scopes(scopes: tuple[str, ...]) -> tuple[str, ...]:
+    if any(not _SCOPE_TOKEN.fullmatch(scope) for scope in scopes):
+        raise MCPAuthError("Invalid OAuth scope")
+    return tuple(dict.fromkeys(scopes))
+
+
+def _expiry(principal: AuthenticatedPrincipal) -> float:
+    stamp = principal.claims.get("exp")
+    if isinstance(stamp, bool) or not isinstance(stamp, (float, int)):
+        return 0.0
+    try:
+        return float(stamp) if math.isfinite(stamp) else 0.0
+    except OverflowError:
+        return 0.0
+
+
+def _jwt_header(token: str) -> Mapping[str, Any]:
+    encoded, claims, signature = token.split(".")
+    header = decode_json(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+    if not claims or not signature or not isinstance(header, Mapping):
+        raise ValueError("Invalid OAuth JWT envelope")
+    return header
+
+
+async def _verified(
+    verify: _VerifyToken, token: str, *, issuer: str, audience: str, clock: Callable[[], float]
+) -> AuthenticatedPrincipal:
+    try:
+        principal = await maybe_await(verify(token))
+    except Exception:
+        raise MCPAuthError("OAuth token verification failed") from None
+    if not isinstance(principal, AuthenticatedPrincipal):
+        raise MCPAuthError("OAuth token verification failed")
+    claims = principal.claims
+    if (
+        claims.get("iss") != issuer
+        or claims.get("aud") not in (audience, [audience], (audience,))
+        or _expiry(principal) <= clock()
+        or not principal.sub.strip()
+    ):
+        raise MCPAuthError("OAuth token issuer, audience, expiry, or subject is invalid")
+    return principal
+
+
+def _requester(client: AsyncHttpRequester | None) -> AsyncHttpRequester:
+    """Return ``client`` or a new native client, refusing one that follows redirects."""
+    if client is None:
+        return AsyncHttpClient(follow_redirects=False)
+    if isinstance(client, AsyncHttpClient) and client.follow_redirects:
+        raise MCPAuthError("OAuth requests require an HTTP client that does not follow redirects")
+    return client
+
+
+async def _get_metadata(client: AsyncHttpRequester, *urls: str) -> Mapping[str, Any]:
+    for url in dict.fromkeys(urls):
+        try:
+            response = await client.request("GET", url, headers={"Accept": "application/json"})
+            if response.status in (404, 410):
+                continue
+            if response.status != 200:
+                raise ValueError
+            document = decode_json(response.content)
+            if not isinstance(document, Mapping):
+                raise ValueError
+            return document
+        except Exception:
+            raise MCPAuthError("OAuth metadata endpoint returned an invalid response") from None
+    raise MCPAuthError("OAuth metadata endpoint was not found")

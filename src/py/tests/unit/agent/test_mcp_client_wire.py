@@ -9,8 +9,8 @@ import anyio
 import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
-from vertebra.agent.mcp.bridge import PooledBridgeTransport
 from vertebra.agent.mcp.client import MCPClientError, MCPStreamableHttpClient
+from vertebra.agent.mcp.stdio_bridge import PooledBridgeTransport
 from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
