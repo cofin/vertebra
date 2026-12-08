@@ -248,7 +248,7 @@ def verify_proxy_reachable(container: Any, gateway_ip: str, proxy_port: int) -> 
     probe = (
         f"if command -v nc >/dev/null 2>&1; then nc -z -w 3 {shlex.quote(gateway_ip)} {proxy_port}; "
         f"elif command -v python3 >/dev/null 2>&1; then "
-        f"python3 -c \"import socket; s=socket.create_connection(({gateway_ip!r}, {proxy_port}), 3); s.close()\"; "
+        f'python3 -c "import socket; s=socket.create_connection(({gateway_ip!r}, {proxy_port}), 3); s.close()"; '
         f"else exec 3<>/dev/tcp/{gateway_ip}/{proxy_port} && exec 3<&-; fi"
     )
     res = container.exec_run(["bash", "-c", probe])
@@ -276,9 +276,7 @@ def run_isql_via_proxy(
     batch = f"{sql.strip()}\ngo\n"
     alias = "CAPTURE_PROXY"
     interfaces_content = (
-        f"{alias}\n"
-        f"\tmaster tcp ether {gateway_ip} {proxy_port}\n"
-        f"\tquery tcp ether {gateway_ip} {proxy_port}\n"
+        f"{alias}\n\tmaster tcp ether {gateway_ip} {proxy_port}\n\tquery tcp ether {gateway_ip} {proxy_port}\n"
     )
     encrypt_flag = " -X" if encrypt_password else ""
     isql_args = (
