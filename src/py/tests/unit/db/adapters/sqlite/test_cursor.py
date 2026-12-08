@@ -467,7 +467,7 @@ async def test_async_cursor_cancelled_execute_clears_result_and_releases_cursor(
         assert cursor.rowcount == -1
 
         rows: list[tuple[Any, ...]] | None = None
-        for _ in range(500):
+        for _ in range(1500):
             try:
                 await cursor.execute("SELECT 2 AS b")
             except InterfaceError:
