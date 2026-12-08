@@ -20,11 +20,12 @@ from tools.scripts._wheel_verify import (
     verify_standalone_extension_wheel,
 )
 
-CompanionPackage = Literal["storage", "bigquery", "spanner", "bundler", "oracle", "postgres"]
+CompanionPackage = Literal["storage", "bigquery", "databricks", "spanner", "bundler", "oracle", "postgres"]
 StandalonePackage = Literal["sqlite", "duckdb", "mysql", "mssql", "redis", "valkey"]
 WheelPackage = Literal[
     "storage",
     "bigquery",
+    "databricks",
     "spanner",
     "bundler",
     "oracle",
@@ -148,6 +149,45 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
             "    raise AssertionError('SyncBigQueryDriver did not raise MissingDependencyError')\n"
         ),
         postinstall_probe="assert hasattr(mod, 'SyncBigQueryClient') and hasattr(mod, 'AsyncBigQueryClient')\n",
+    ),
+    "databricks": CompanionWheelSpec(
+        package="databricks",
+        crate_dir="src/rs/vertebra-databricks",
+        module_name="vertebra._databricks",
+        stub_entry="vertebra/_databricks.pyi",
+        binary_prefix="vertebra/_databricks",
+        core_sentinel="vertebra/db/adapters/databricks/driver.py",
+        install_target="vertebra-core[databricks]",
+        exports=(
+            "SyncDatabricksClient",
+            "AsyncDatabricksClient",
+            "SyncDatabricksCursor",
+            "AsyncDatabricksCursor",
+            "FREE_THREADED",
+            "GIL_USED",
+        ),
+        leaked_core_attr="SyncDatabricksClient",
+        preinstall_probe=(
+            "from vertebra.db.adapters.databricks import DatabricksConfig, SyncDatabricksDriver\n"
+            "driver = SyncDatabricksDriver(\n"
+            "    DatabricksConfig(\n"
+            "        host='example.cloud.databricks.com',\n"
+            "        http_path='/sql/1.0/warehouses/wh1',\n"
+            "        token='test-token-placeholder',\n"
+            "    )\n"
+            ")\n"
+            "try:\n"
+            "    driver.execute('SELECT 1')\n"
+            "except MissingDependencyError as exc:\n"
+            "    assert exc.install_package == 'vertebra-core[databricks]', exc.install_package\n"
+            "    assert 'vertebra-core[databricks]' in str(exc), str(exc)\n"
+            "else:\n"
+            "    raise AssertionError('SyncDatabricksDriver did not raise MissingDependencyError')\n"
+        ),
+        postinstall_probe=(
+            "assert hasattr(mod, 'SyncDatabricksClient') and hasattr(mod, 'AsyncDatabricksClient')\n"
+            "assert mod.GIL_USED is False\n"
+        ),
     ),
     "spanner": CompanionWheelSpec(
         package="spanner",

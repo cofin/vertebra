@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "BIGQUERY_DIALECT_TAG",
+    "DATABRICKS_DIALECT_TAG",
     "DATAFUSION_DIALECT_TAG",
     "DUCKDB_DIALECT_TAG",
     "MSSQL_DIALECT_TAG",
@@ -58,6 +59,7 @@ SPANGRES_DIALECT_TAG: Final[int] = 9
 REDIS_DIALECT_TAG: Final[int] = 10
 VALKEY_DIALECT_TAG: Final[int] = 11
 DATAFUSION_DIALECT_TAG: Final[int] = 12
+DATABRICKS_DIALECT_TAG: Final[int] = 13
 
 
 class BaseDatabaseConfig(FrozenBaseStruct, frozen=True, gc=False):

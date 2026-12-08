@@ -27,6 +27,7 @@ from vertebra.db import (
     provide_driver,
 )
 from vertebra.db.adapters.bigquery import BigQueryConfig
+from vertebra.db.adapters.databricks import DatabricksConfig
 from vertebra.db.adapters.datafusion import DataFusionConfig, DataFusionEngine
 from vertebra.db.adapters.duckdb import DuckDBConfig
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
@@ -39,7 +40,7 @@ from vertebra.db.adapters.spanner import (
 )
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver, ValkeyConfig
-from vertebra.db.registry import BROKER_NAME_ENV, DatabaseRegistry
+from vertebra.db.registry import BROKER_NAME_ENV, SCHEME_REGISTRY, DatabaseRegistry
 from vertebra.typing import reset_dependency_cache
 
 
@@ -59,6 +60,8 @@ from vertebra.typing import reset_dependency_cache
         ("bigquery://proj/ds", BigQueryConfig),
         ("bq://proj/ds", BigQueryConfig),
         ("bigquery+vtb://proj/ds", BigQueryConfig),
+        ("databricks://tok@adb-1.azuredatabricks.net/main/default?http_path=/sql/1.0/warehouses/wh1", DatabricksConfig),
+        ("databricks+vtb://tok@adb-1.azuredatabricks.net?warehouse_id=wh1", DatabricksConfig),
         ("spanner://projects/p/instances/i/databases/d", SpannerConfig),
         ("spangres://projects/p/instances/i/databases/d", SpannerConfig),
         ("spanner+googlesql://projects/p/instances/i/databases/d", SpannerConfig),
@@ -97,6 +100,7 @@ def test_registry_parse_url_executes_zero_eager_driver_imports() -> None:
         "mssql://sa:secret@localhost:1433/master",
         "duckdb:///tmp.duckdb",
         "bigquery://proj/ds",
+        "databricks://tok@adb-1.azuredatabricks.net?http_path=/sql/1.0/warehouses/wh1",
         "spanner://projects/p/instances/i/databases/d",
         "redis://localhost:6379/0",
         "valkey://localhost:6379/0",
@@ -130,6 +134,7 @@ def test_registry_parse_url_executes_zero_eager_driver_imports() -> None:
         assert "vertebra.db.adapters.sqlite.driver" in sys.modules
         assert "vertebra.db.adapters.postgres.driver" not in sys.modules
         assert "vertebra.db.adapters.bigquery.driver" not in sys.modules
+        assert "vertebra.db.adapters.databricks.driver" not in sys.modules
     finally:
         for name in list(sys.modules):
             if name == "vertebra.db" or name.startswith("vertebra.db."):
@@ -310,6 +315,7 @@ _ADAPTER_ENGINES: tuple[str, ...] = (
     "mssql",
     "duckdb",
     "bigquery",
+    "databricks",
     "spanner",
     "redis",
     "valkey",
@@ -514,3 +520,41 @@ def _child_takes_a_lease(results: mp.Queue[tuple[str | None, int, bool]]) -> Non
     broker = DatabaseRegistry._resolve_default_broker(4, 0)
     grant = broker.try_acquire(os.getpid())
     results.put((os.environ.get(BROKER_NAME_ENV), os.getpid(), grant is not None))
+
+
+def test_databricks_adapter_lazy_exports_and_registry_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Databricks adapter exports and registry driver builders resolve lazily without importing ``vertebra._databricks``."""
+    monkeypatch.setitem(sys.modules, "vertebra._databricks", None)
+    reset_dependency_cache("vertebra._databricks")
+    try:
+        adapter_mod = importlib.import_module("vertebra.db.adapters.databricks")
+        assert adapter_mod.__all__ == (
+            "DATABRICKS_DIALECT_TAG",
+            "AsyncDatabricksDriver",
+            "DatabricksConfig",
+            "DatabricksCore",
+            "DatabricksTokenProvider",
+            "SyncDatabricksDriver",
+        )
+        assert SCHEME_REGISTRY["databricks"] is DatabricksConfig
+
+        url = "databricks://dapi-tok@adb-42.azuredatabricks.net/main/analytics?http_path=/sql/1.0/warehouses/wh42"
+        parsed = DatabaseRegistry.parse_url(url)
+        assert isinstance(parsed, DatabricksConfig)
+        assert parsed.host == "https://adb-42.azuredatabricks.net"
+        assert parsed.http_path == "/sql/1.0/warehouses/wh42"
+
+        sync_cls, async_cls = parsed.resolve_driver_classes()
+        assert sync_cls.__name__ == "SyncDatabricksDriver"
+        assert async_cls.__name__ == "AsyncDatabricksDriver"
+
+        reg = DatabaseRegistry()
+        reg.register("dbx", url)
+        sync_drv = reg.get_sync_driver("dbx")
+        async_drv = reg.get_driver("dbx")
+        assert isinstance(sync_drv, sync_cls)
+        assert isinstance(async_drv, async_cls)
+    finally:
+        reset_dependency_cache("vertebra._databricks")

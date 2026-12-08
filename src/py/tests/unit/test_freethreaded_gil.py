@@ -21,6 +21,7 @@ _GIL_EXEMPT_MODULES: tuple[str, ...] = (
     "vertebra._storage",
     "vertebra._mysql",
     "vertebra._bigquery",
+    "vertebra._databricks",
     "vertebra._mssql",
     "vertebra._oracle",
     "vertebra._postgres",
@@ -102,6 +103,15 @@ _IMMUTABLE_PYCLASSES: tuple[tuple[str, str], ...] = (
     ),
     *(("vertebra._mysql", cls_name) for cls_name in ("SyncMySQLClient", "AsyncMySQLClient", "MySQLWireTestServer")),
     *(("vertebra._bigquery", cls_name) for cls_name in ("SyncBigQueryClient", "AsyncBigQueryClient")),
+    *(
+        ("vertebra._databricks", cls_name)
+        for cls_name in (
+            "SyncDatabricksClient",
+            "AsyncDatabricksClient",
+            "SyncDatabricksCursor",
+            "AsyncDatabricksCursor",
+        )
+    ),
     *(("vertebra._mssql", cls_name) for cls_name in ("SyncMSSQLClient", "AsyncMSSQLClient")),
     *(("vertebra._oracle", cls_name) for cls_name in _ORACLE_CLASSES),
     *(("vertebra._postgres", cls_name) for cls_name in _POSTGRES_CLASSES),

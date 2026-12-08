@@ -38,6 +38,11 @@ from vertebra.db.adapters.bigquery import (
     BigQueryCore,
     SyncBigQueryDriver,
 )
+from vertebra.db.adapters.databricks import (
+    AsyncDatabricksDriver,
+    DatabricksConfig,
+    SyncDatabricksDriver,
+)
 from vertebra.db.adapters.datafusion import (
     DataFusionConfig,
     DataFusionEngine,
@@ -195,6 +200,22 @@ _BIGQUERY_TYPES_DDL = (
     ")"
 )
 
+_DATABRICKS_ITEMS_DDL = "CREATE TABLE vtb_conformance_items (id BIGINT, label STRING NOT NULL, amount BIGINT)"
+
+_DATABRICKS_TYPES_DDL = (
+    "CREATE TABLE vtb_conformance_types ("
+    "id BIGINT, "
+    "val_int BIGINT, "
+    "val_float DOUBLE, "
+    "val_decimal DECIMAL(18, 4), "
+    "val_bool BOOLEAN, "
+    "val_text STRING, "
+    "val_bytes BINARY, "
+    "val_ts TIMESTAMP, "
+    "val_json STRING"
+    ")"
+)
+
 _SPANNER_ITEMS_DDL = (
     "CREATE TABLE vtb_conformance_items (id INT64 NOT NULL, label STRING(MAX) NOT NULL, amount INT64) PRIMARY KEY (id)"
 )
@@ -254,7 +275,7 @@ class EngineConformanceSpec(FrozenBaseStruct, frozen=True, gc=False):
     """Declarative specification for a synchronous/asynchronous SQL or analytical adapter pair."""
 
     engine: str
-    """Canonical adapter identifier (`sqlite`, `postgres`, `oracle`, `mysql`, `mssql`, `duckdb`, `bigquery`, `spanner`)."""
+    """Canonical adapter identifier (`sqlite`, `postgres`, `oracle`, `mysql`, `mssql`, `duckdb`, `bigquery`, `databricks`, `spanner`)."""
     config_cls: type[BaseDatabaseConfig]
     """Adapter configuration struct subclassing `BaseDatabaseConfig`."""
     sync_driver_cls: type[SyncDatabaseDriver[Any]]
@@ -524,6 +545,20 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         env_dsn_vars=("VERTEBRA_CONFORMANCE_BIGQUERY_DSN",),
     ),
     EngineConformanceSpec(
+        engine="databricks",
+        config_cls=DatabricksConfig,
+        sync_driver_cls=SyncDatabricksDriver,
+        async_driver_cls=AsyncDatabricksDriver,
+        sample_url="databricks://example.cloud.databricks.com/main/default?http_path=/sql/1.0/endpoints/abc123",
+        placeholder_style="qmark",
+        items_ddl=_DATABRICKS_ITEMS_DDL,
+        types_ddl=_DATABRICKS_TYPES_DDL,
+        constraint_error_types=(IntegrityError, DatabaseError),
+        invalid_sql_error_types=(ProgrammingError, OperationalError),
+        native_extension_module="vertebra._databricks",
+        env_dsn_vars=("VERTEBRA_CONFORMANCE_DATABRICKS_DSN",),
+    ),
+    EngineConformanceSpec(
         engine="spanner",
         config_cls=SpannerConfig,
         sync_driver_cls=SyncSpannerDriver,
@@ -744,6 +779,11 @@ def _resolve_live_config(
         if not dsn:
             pytest.skip("BigQuery conformance requires VERTEBRA_CONFORMANCE_BIGQUERY_DSN")
         return BigQueryConfig.from_url(dsn)
+    if spec.engine == "databricks":
+        dsn = os.environ.get("VERTEBRA_CONFORMANCE_DATABRICKS_DSN", "").strip()
+        if not dsn:
+            pytest.skip("Databricks conformance requires VERTEBRA_CONFORMANCE_DATABRICKS_DSN")
+        return DatabricksConfig.from_url(dsn)
     if spec.engine == "spanner":
         dsn = os.environ.get("VERTEBRA_CONFORMANCE_SPANNER_DSN", "").strip()
         emulator = os.environ.get("SPANNER_EMULATOR_HOST", "").strip()

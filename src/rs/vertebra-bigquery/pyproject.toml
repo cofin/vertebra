@@ -46,6 +46,7 @@ exclude = [
     "**/py/vertebra/**/*.so",
     "**/py/vertebra/py.typed",
     "**/py/vertebra/_bundler.pyi",
+    "**/py/vertebra/_databricks.pyi",
     "**/py/vertebra/_duckdb.pyi",
     "**/py/vertebra/_mssql.pyi",
     "**/py/vertebra/_mysql.pyi",

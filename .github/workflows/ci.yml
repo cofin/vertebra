@@ -78,6 +78,7 @@ jobs:
               - 'src/rs/vertebra-resp/**'
               - 'src/rs/vertebra-valkey/**'
               - 'src/rs/vertebra-bigquery/**'
+              - 'src/rs/vertebra-databricks/**'
               - 'src/rs/vertebra-spanner/**'
               - 'uv.lock'
             rust:
@@ -540,7 +541,7 @@ jobs:
           path: dist/sdist
       - name: Install runtime verification tools without compiling Rust
         run: uv sync --frozen --no-install-local --group build
-      - name: Verify all 13 prebuilt wheels, sdists, linkage, isolation, and vtb smoke
+      - name: Verify all 14 prebuilt wheels, sdists, linkage, isolation, and vtb smoke
         run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py verify --wheel-dir dist/wheels --sdist-dir dist/sdist
 
   test-rust:

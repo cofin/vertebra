@@ -28,6 +28,7 @@ from tools.scripts.verify_wheels import (
 )
 
 from vertebra import _vertebra
+from vertebra.db.adapters.databricks import AsyncDatabricksDriver, DatabricksConfig, SyncDatabricksDriver
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
 from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
@@ -50,6 +51,7 @@ SIBLING_WHEEL_MANIFESTS: tuple[tuple[str, str, str], ...] = (
     ("vertebra-postgres", "src/rs/vertebra-postgres/pyproject.toml", "_postgres.pyi"),
     ("vertebra-sqlite", "src/rs/vertebra-sqlite/pyproject.toml", "_sqlite.pyi"),
     ("vertebra-bigquery", "src/rs/vertebra-bigquery/pyproject.toml", "_bigquery.pyi"),
+    ("vertebra-databricks", "src/rs/vertebra-databricks/pyproject.toml", "_databricks.pyi"),
     ("vertebra-spanner", "src/rs/vertebra-spanner/pyproject.toml", "_spanner.pyi"),
     ("vertebra-storage", "src/rs/vertebra-storage/pyproject.toml", "_storage.pyi"),
     ("vertebra-bundler", "src/rs/vertebra-bundler/pyproject.toml", "_bundler.pyi"),
@@ -190,6 +192,7 @@ def test_optional_wheel_pyproject_isolation_and_exclusions(
     assert "**/py/vertebra/**/*.so" in excludes
     assert "**/py/vertebra/_vertebra.pyi" in excludes
     sibling_stubs = {
+        "_databricks.pyi",
         "_duckdb.pyi",
         "_mssql.pyi",
         "_mysql.pyi",
@@ -217,6 +220,49 @@ def test_vertebra_mysql_runtime_module_surface() -> None:
     assert hasattr(mysql_mod, "MySQLWireTestServer")
 
 
+@pytest.mark.parametrize(
+    ("driver_cls", "is_async"),
+    [
+        (SyncDatabricksDriver, False),
+        (AsyncDatabricksDriver, True),
+    ],
+    ids=["sync_driver", "async_driver"],
+)
+def test_databricks_drivers_raise_missing_dependency_error_when_wheel_absent(
+    driver_cls: type[Any],
+    is_async: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`SyncDatabricksDriver` and `AsyncDatabricksDriver` raise `MissingDependencyError` naming `vertebra-core[databricks]`."""
+    monkeypatch.setitem(sys.modules, "vertebra._databricks", None)
+    reset_dependency_cache("vertebra._databricks")
+    cfg = DatabricksConfig(
+        host="example.cloud.databricks.com",
+        http_path="/sql/1.0/warehouses/wh1",
+        token="test-token-placeholder",
+    )
+    try:
+        driver = driver_cls(cfg)
+        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[databricks\]") as exc_info:
+            if is_async:
+                asyncio.run(driver.connect())
+            else:
+                driver.connect()
+        assert exc_info.value.install_package == "vertebra-core[databricks]"
+    finally:
+        reset_dependency_cache("vertebra._databricks")
+
+
+def test_vertebra_databricks_runtime_module_surface() -> None:
+    """`vertebra._databricks` exposes sync/async clients and cursors with `GIL_USED=False`."""
+    databricks_mod = pytest.importorskip("vertebra._databricks")
+    assert getattr(databricks_mod, "GIL_USED", None) is False
+    assert hasattr(databricks_mod, "SyncDatabricksClient")
+    assert hasattr(databricks_mod, "AsyncDatabricksClient")
+    assert hasattr(databricks_mod, "SyncDatabricksCursor")
+    assert hasattr(databricks_mod, "AsyncDatabricksCursor")
+
+
 def _write_wheel_archive(path: Path, entries: dict[str, bytes]) -> Path:
     with zipfile.ZipFile(path, "w") as zf:
         for name, data in entries.items():
@@ -233,7 +279,7 @@ def _write_sdist_archive(path: Path, prefix: str, entries: dict[str, bytes]) -> 
     return path
 
 
-@pytest.mark.parametrize("package", ["storage", "bigquery", "spanner", "bundler", "oracle", "postgres"])
+@pytest.mark.parametrize("package", ["storage", "bigquery", "databricks", "spanner", "bundler", "oracle", "postgres"])
 def test_companion_wheel_and_sdist_isolation_verifier(tmp_path: Path, package: CompanionPackage) -> None:
     """verify_wheels accepts clean companion/core archives and rejects leaks or missing stubs."""
     spec = COMPANION_SPECS[package]
@@ -375,6 +421,7 @@ def test_standalone_wheel_verifier_checks_isolation_and_cli(
     [
         "storage",
         "bigquery",
+        "databricks",
         "spanner",
         "bundler",
         "oracle",
