@@ -15,6 +15,7 @@ from vertebra.db.adapters.mongodb._async import AsyncMongoDBDriver
 from vertebra.db.adapters.mongodb._base import _MongoDBDriverBase
 from vertebra.db.adapters.mongodb._sync import SyncMongoDBDriver
 from vertebra.db.adapters.mongodb.config import MongoDBConfig
+from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError, reset_dependency_cache
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -317,6 +318,35 @@ async def test_driver_arrow_bad_schema_raises(mode: Literal["sync", "async"]) ->
         await _call_driver(mode, driver.find_arrow("c", schema=bad_schema))
     with pytest.raises(ImproperConfigurationError):
         await _call_driver(mode, driver.aggregate_arrow("c", [], schema=bad_schema))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_driver_arrow_wraps_native_cursor(mode: Literal["sync", "async"]) -> None:
+    """find_arrow and aggregate_arrow wrap native cursors into vertebra.db.arrow.ArrowCursor."""
+    sentinel = object()
+
+    class _FakeArrowClient:
+        def find_arrow(self, *_args: Any, **_kwargs: Any) -> Any:
+            return sentinel
+
+        def aggregate_arrow(self, *_args: Any, **_kwargs: Any) -> Any:
+            return sentinel
+
+    class _FakeAsyncArrowClient:
+        async def find_arrow(self, *_args: Any, **_kwargs: Any) -> Any:
+            return sentinel
+
+        async def aggregate_arrow(self, *_args: Any, **_kwargs: Any) -> Any:
+            return sentinel
+
+    driver = _make_driver(mode, MongoDBConfig())
+    driver._client = _FakeArrowClient() if mode == "sync" else _FakeAsyncArrowClient()
+
+    find_cur = await _call_driver(mode, driver.find_arrow("items"))
+    agg_cur = await _call_driver(mode, driver.aggregate_arrow("items", []))
+    assert isinstance(find_cur, ArrowCursor)
+    assert isinstance(agg_cur, ArrowCursor)
 
 
 async def _assert_cursor_overload_narrowing(

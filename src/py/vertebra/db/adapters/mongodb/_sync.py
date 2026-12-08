@@ -10,12 +10,12 @@ from vertebra.db.adapters.mongodb.core import (
     load_native_mongodb,
     normalize_arrow_schema,
 )
+from vertebra.db.arrow import ArrowCursor
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from vertebra._mongodb import SyncMongoDBClient, SyncMongoDBCursor, SyncMongoDBRawCursor
-    from vertebra._vertebra import ArrowCursor
     from vertebra.db.adapters.mongodb.config import MongoDBConfig
     from vertebra.db.driver._common import DriverBroker
 
@@ -260,17 +260,19 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
         self._validate_collection(collection)
         normalized_schema = normalize_arrow_schema(schema)
         client = self._ensure_client()
-        return client.find_arrow(
-            collection,
-            filter=filter,
-            database=database,
-            projection=projection,
-            schema=normalized_schema,
-            sort=sort,
-            limit=limit,
-            skip=skip,
-            max_time_ms=max_time_ms,
-            batch_size=batch_size,
+        return ArrowCursor(
+            client.find_arrow(
+                collection,
+                filter=filter,
+                database=database,
+                projection=projection,
+                schema=normalized_schema,
+                sort=sort,
+                limit=limit,
+                skip=skip,
+                max_time_ms=max_time_ms,
+                batch_size=batch_size,
+            )
         )
 
     def aggregate_arrow(
@@ -290,14 +292,16 @@ class SyncMongoDBDriver(_MongoDBDriverBase):
             self._validate_collection(collection)
         normalized_schema = normalize_arrow_schema(schema)
         client = self._ensure_client()
-        return client.aggregate_arrow(
-            collection,
-            pipeline,
-            database=database,
-            schema=normalized_schema,
-            max_time_ms=max_time_ms,
-            allow_disk_use=allow_disk_use,
-            batch_size=batch_size,
+        return ArrowCursor(
+            client.aggregate_arrow(
+                collection,
+                pipeline,
+                database=database,
+                schema=normalized_schema,
+                max_time_ms=max_time_ms,
+                allow_disk_use=allow_disk_use,
+                batch_size=batch_size,
+            )
         )
 
     def list_databases(
