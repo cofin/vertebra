@@ -6,7 +6,7 @@ title: "Split the agent core catch-all test file"
 description: "Move test_core_and_observability.py into unit/agent/core/ files that mirror agent/core modules, and merge telemetry tests into unit/agent/test_telemetry.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -36,19 +36,19 @@ tests:
 estimated_loc: 3900
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 3
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-07T08:15:41Z"
+last_verified_commit: 295f4f31
+last_reviewed_commit: 5883c08c
+verification_evidence: "Fast Chapter Gate green (ruff, strict mypy 442/442 files, 15,999 collected, 374 passed, review_setup validate)"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T08:29:44Z"
+commit: 295f4f31
 sources:
   - id: scout-tests-other
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-tests-other.md

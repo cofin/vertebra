@@ -6,7 +6,7 @@ title: "Split server runner tests and redistribute ffi tests"
 description: "Move test_runner.py into test_dispatch.py and test_worker.py, and move worker and handler-id tests out of ffi/test_ffi.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -35,19 +35,19 @@ tests:
 estimated_loc: 2800
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 3
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-07T08:15:41Z"
+last_verified_commit: b9a82a5f
+last_reviewed_commit: 5883c08c
+verification_evidence: "Fast Chapter Gate green (ruff, strict mypy 442/442 files, 15,999 collected, 374 passed, review_setup validate)"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T08:29:44Z"
+commit: b9a82a5f
 sources:
   - id: scout-tests-other
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-tests-other.md

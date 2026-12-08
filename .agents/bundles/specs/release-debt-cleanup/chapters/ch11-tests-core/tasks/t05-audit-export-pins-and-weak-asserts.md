@@ -6,7 +6,7 @@ title: "Cut enumerated export pins, weak asserts, and embedder pins"
 description: "Delete 19 whole low-signal tests and 12 embedded export-pin or weak-assert blocks across 24 concrete test files, including the three Google embedder pin cuts."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -78,19 +78,19 @@ tests:
 estimated_loc: 280
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 3
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-07T08:15:41Z"
+last_verified_commit: e43efc78
+last_reviewed_commit: 5883c08c
+verification_evidence: "Fast Chapter Gate green (ruff, strict mypy 442/442 files, 15,999 collected, 374 passed, review_setup validate)"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T08:29:44Z"
+commit: e43efc78
 sources:
   - id: scout-tests-other
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-tests-other.md

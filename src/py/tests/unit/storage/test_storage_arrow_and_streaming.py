@@ -17,7 +17,6 @@ from typing import Any
 
 import pytest
 
-import vertebra.storage as storage
 from vertebra.db.arrow import ArrowCursor
 from vertebra.storage import (
     AsyncObjectStore,
@@ -30,9 +29,6 @@ from vertebra.storage import (
     SyncWritableFile,
     _arrow,
 )
-from vertebra.storage import (
-    IntegrityError as StorageIntegrityError,
-)
 from vertebra.storage._arrow import (
     iter_batches_async,
     read_table_async,
@@ -41,9 +37,7 @@ from vertebra.storage._arrow import (
     write_batches_sync,
 )
 from vertebra.typing import (
-    IntegrityError,
     MissingDependencyError,
-    PreconditionError,
     reset_dependency_cache,
 )
 
@@ -1545,18 +1539,6 @@ async def test_async_writer_collected_after_finish_is_silent(finish: str) -> Non
         del wf
         gc.collect()
     assert not [item for item in caught if issubclass(item.category, ResourceWarning)]
-
-
-def test_storage_exports_writers_and_precondition_error() -> None:
-    """vertebra.storage re-exports the streaming writers, IntegrityError, and PreconditionError in a sorted __all__."""
-    assert storage.IntegrityError is IntegrityError
-    assert StorageIntegrityError is IntegrityError
-    assert storage.PreconditionError is PreconditionError
-    assert storage.SyncWritableFile is SyncWritableFile
-    assert storage.AsyncWritableFile is AsyncWritableFile
-    assert {"AsyncWritableFile", "IntegrityError", "PreconditionError", "SyncWritableFile"} <= set(storage.__all__)
-    assert list(storage.__all__) == sorted(storage.__all__)
-    assert issubclass(SyncWritableFile, io.RawIOBase)
 
 
 def _make_concurrent_store(backend: str, tmp_path: Path) -> SyncObjectStore:

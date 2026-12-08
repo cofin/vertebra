@@ -1,0 +1,631 @@
+"""Unit tests for AgentPlugin dual-host mounting, WebMCP manifest, and skill catalogs."""
+
+import asyncio
+from collections.abc import Mapping
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from tests.unit.agent.mcp._doubles import (
+    _stateless_request,
+)
+from vertebra._vertebra import Request as NativeRequest
+from vertebra.agent import (
+    A2AConfig,
+    AgentCard,
+    AgentPlugin,
+    AgentPluginConfig,
+    Tool,
+)
+from vertebra.agent.a2a.service import A2AService
+from vertebra.agent.controller import ConfirmationDecisionRequest
+from vertebra.agent.core.context import (
+    AgentContext,
+    CallerIdentity,
+)
+from vertebra.agent.core.guards import (
+    GuardProtocol,
+    PermissionDeniedError,
+)
+from vertebra.agent.core.identity import CallableIdentitySource
+from vertebra.agent.core.jsonrpc import (
+    JSONRPCException,
+)
+from vertebra.agent.core.schema import ToolAnnotations, ToolSpec, tool
+from vertebra.agent.mcp import (
+    CONFIRMATION_TOKEN_META_KEY,
+    MCPConfig,
+    MCPCore,
+    PromptMessage,
+    Skill,
+    SkillCatalog,
+    SkillController,
+    TextContent,
+    ToolRegistry,
+    WebMCPConfig,
+    build_webmcp_manifest,
+    mcp_tool,
+    prompt,
+    render_webmcp_manifest_json,
+    resource,
+)
+from vertebra.agent.mcp.skills import MCPSkillsConfig
+from vertebra.agent.runtime import AgentRuntime
+from vertebra.agent.telemetry import AgentTelemetryRecorder
+from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
+from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp
+from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
+from vertebra.framework import Vertebra, get
+from vertebra.framework._app import _make_handler_id
+from vertebra.framework._plugins import InitPlugin, ReceiveRoutePlugin
+from vertebra.framework.di import DIContext, Provider, TypeDependency
+from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+
+@pytest.mark.anyio
+async def test_agent_plugin_dual_host_mounting() -> None:
+    """Verify AgentPlugin mounting on native Vertebra and Litestar route discovery."""
+    plugin = AgentPlugin(
+        AgentPluginConfig(
+            mcp=MCPConfig(server_name="test_plugin_mcp"),
+            a2a=A2AConfig(agent_card=AgentCard(name="PluginAgent")),
+            agent_base_path="/agent",
+        )
+    )
+
+    native_app = Vertebra()
+    plugin.mount_native(native_app)
+
+    routes = [r.path for r in native_app.routes]
+    assert "/.well-known/mcp.json" in routes
+    assert "/mcp" in routes
+    assert "/.well-known/agent-card.json" in routes
+    assert "/a2a" in routes
+    assert "/agent/chat" in routes
+    assert "/agent/turns" in routes
+
+    class DummyLitestarAppConfig:
+        def __init__(self) -> None:
+            self.state: dict[str, Any] = {}
+            self.dependencies: dict[str, Any] = {}
+            self.route_handlers: list[Any] = []
+
+    class SampleSkill(SkillController):
+        """Discovered SkillController registering domain skills."""
+
+        def get_tools(self) -> list[Tool]:
+            return [Tool(name="skill_action", description="Action tool", fn=lambda: "done")]
+
+    dummy_config = DummyLitestarAppConfig()
+    dummy_config.route_handlers.append(SampleSkill)
+
+    plugin.on_app_init(dummy_config)
+
+    assert dummy_config.state["mcp_service"] is not None
+    assert dummy_config.state["a2a_service"] is not None
+    assert dummy_config.state["agent_runtime"] is not None
+    assert plugin.mcp_registry.get_tool("skill_action") is not None
+
+
+def test_webmcp_manifest_uses_to_webmcp_dict_and_preserves_consequential_precedence() -> None:
+    """build_webmcp_manifest delegates to ToolAnnotations.to_webmcp_dict and preserves consequentialHint precedence."""
+
+    def dangerous_action(target: str) -> str:
+        return target
+
+    confirm_tool = Tool(
+        dangerous_action,
+        name="confirm_action",
+        webmcp=True,
+        requires_confirmation=True,
+        annotations={"readOnlyHint": False, "consequentialHint": False, "customHint": "kept"},
+    )
+    consequential_spec = ToolSpec(
+        name="consequential_action",
+        description="High-impact action",
+        annotations=ToolAnnotations(destructive=True, consequential=True),
+        exposure=frozenset({"webmcp"}),
+        requires_confirmation=False,
+    )
+    consequential_tool = Tool(
+        dangerous_action,
+        spec=consequential_spec,
+        annotations={"consequentialHint": False, "customHint": "extra"},
+    )
+    plain_spec = ToolSpec(
+        name="plain_action",
+        description="Read-only action",
+        annotations=ToolAnnotations(read_only=True, idempotent=True),
+        exposure=frozenset({"webmcp"}),
+        requires_confirmation=False,
+    )
+
+    manifest = build_webmcp_manifest([confirm_tool, consequential_tool, plain_spec])
+    by_name = {desc.name: desc for desc in manifest.tools}
+
+    assert by_name["confirm_action"].annotations["consequentialHint"] is True
+    assert by_name["confirm_action"].annotations["customHint"] == "kept"
+    assert by_name["consequential_action"].annotations["consequentialHint"] is True
+    assert by_name["consequential_action"].annotations["customHint"] == "extra"
+    assert by_name["plain_action"].annotations == plain_spec.annotations.to_webmcp_dict(
+        requires_confirmation=plain_spec.requires_confirmation
+    )
+
+
+def test_skill_catalog_from_config_uses_resolved_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SkillCatalog.from_config resolves skill search paths through MCPSkillsConfig.resolved_paths."""
+    skill_dir = tmp_path / "custom-skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: demo\ndescription: Demo skill\n---\nBody\n", encoding="utf-8")
+    monkeypatch.setenv("VERTEBRA_APP_ROOT", str(tmp_path))
+
+    config = MCPSkillsConfig(paths=("custom-skills",))
+    assert config.resolved_paths() == (tmp_path / "custom-skills",)
+
+    calls: list[tuple[Path, ...]] = []
+    original = MCPSkillsConfig.resolved_paths
+
+    def tracked(self: MCPSkillsConfig) -> tuple[Path, ...]:
+        result = original(self)
+        calls.append(result)
+        return result
+
+    monkeypatch.setattr(MCPSkillsConfig, "resolved_paths", tracked)
+    catalog = SkillCatalog.from_config(config)
+
+    assert calls == [(tmp_path / "custom-skills",)]
+    loaded = catalog.get_skill("demo")
+    assert loaded is not None
+    assert loaded.description == "Demo skill"
+
+
+@pytest.mark.anyio
+async def test_agent_plugin_mcp_confirmation_uses_runtime_gate() -> None:
+    """AgentPlugin approvals through the chat controller unlock MCP confirmation tickets."""
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="confirm-mcp")))
+    assert plugin.mcp_service is not None
+
+    @tool(name="purge_cache", description="Purge the cache", requires_confirmation=True)
+    def purge_cache() -> str:
+        return "purged"
+
+    plugin.mcp_service.registry.register_tool(purge_cache)
+    with pytest.raises(JSONRPCException) as exc_info:
+        await plugin.mcp_service.handle_tool_call({"name": "purge_cache", "arguments": {}})
+    token = exc_info.value.error.data["confirmationToken"]
+
+    decision = await plugin.chat_controller.decide_confirmation(token, ConfirmationDecisionRequest(decision="approve"))
+    assert decision == {"status": "ok", "decision": "approve", "token": token}
+
+    result = await plugin.mcp_service.handle_tool_call(
+        {"name": "purge_cache", "arguments": {}, "_meta": {CONFIRMATION_TOKEN_META_KEY: token}}
+    )
+    assert result["content"][0]["text"] == "purged"
+
+
+@pytest.mark.anyio
+async def test_guarded_skill_controller_and_agent_plugin_preserve_webmcp_and_guards() -> None:
+    """SkillController guards wrap @mcp_tool methods while preserving webmcp, and AgentPlugin route opt['mcp_tool'] preserves schema and webmcp."""
+
+    class RequireAuthGuard(GuardProtocol):
+        async def __call__(self, ctx: AgentContext) -> None:
+            await self.check(ctx)
+
+        async def check(self, context: Any) -> None:
+            if context is None or not getattr(getattr(context, "identity", None), "user_id", None):
+                raise PermissionDeniedError("Authentication required")
+
+    class GuardedOps(SkillController):
+        guards = (RequireAuthGuard(),)
+
+        @mcp_tool(
+            name="guarded_web_ping",
+            description="Guarded browser ping",
+            webmcp=True,
+            requires_confirmation=True,
+            annotations={"readOnlyHint": True},
+        )
+        def guarded_web_ping(self, target: str) -> str:
+            return f"pong:{target}"
+
+    class _OptRoute:
+        opt = {"mcp_tool": "opt_route_echo", "webmcp": True, "mcp_requires_confirmation": True}
+
+        @staticmethod
+        def fn(text: str, count: int = 1) -> str:
+            """Repeat text count times."""
+            return text * count
+
+    class _FakeAppConfig:
+        route_handlers = [_OptRoute()]
+
+    plugin = AgentPlugin(AgentPluginConfig())
+    plugin.mcp_registry.register_controller(GuardedOps())
+    plugin.on_app_init(_FakeAppConfig())
+
+    manifest = build_webmcp_manifest(plugin.mcp_registry, WebMCPConfig())
+    assert [t.name for t in manifest.tools] == ["guarded_web_ping", "opt_route_echo"]
+
+    echo_tool = plugin.mcp_registry.get_tool("opt_route_echo")
+    assert echo_tool is not None
+    assert echo_tool.webmcp is True
+    assert echo_tool.requires_confirmation is True
+    assert "text" in echo_tool.input_schema.get("properties", {})
+
+    ping_tool = plugin.mcp_registry.get_tool("guarded_web_ping")
+    assert ping_tool is not None
+    assert ping_tool.webmcp is True
+    assert ping_tool.requires_confirmation is True
+    assert ping_tool.annotations == {"readOnlyHint": True}
+
+    with pytest.raises(PermissionDeniedError, match="Authentication required"):
+        await ping_tool.invoke({"target": "edge"})
+
+    authed_ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    assert await ping_tool.invoke({"target": "edge"}, context=authed_ctx) == "pong:edge"
+
+
+@pytest.mark.anyio
+async def test_native_app_agent_plugin_routes_through_mcp_core_and_unifies_well_known() -> None:
+    """Native Vertebra + AgentPlugin enforces MCPCore 2026-07-28 HTTP semantics and shares canonical /.well-known/mcp.json across all mounts."""
+    plugin = AgentPlugin(
+        AgentPluginConfig(
+            mcp=MCPConfig(server_name="native-mcp", server_version="2.1.0"),
+        )
+    )
+    assert plugin.mcp_service is not None
+
+    @tool(name="echo_val", description="Echo value")
+    def echo_val(val: str) -> str:
+        return val
+
+    plugin.mcp_registry.register_tool(echo_val)
+
+    app = Vertebra()
+    plugin.mount_native(app)
+    route_map = {(r.method.upper(), r.path): r.handler for r in app.routes}
+
+    get_wk = route_map[("GET", "/.well-known/mcp.json")]
+
+    async def request(method: str, *, body: bytes = b"", headers: dict[str, str]) -> Any:
+        request = NativeRequest.from_parts(method, "/mcp", body, headers=list(headers.items()))
+        return await compile_handler_spec(route_map[(method, "/mcp")]).invoker(request)
+
+    discovery_headers, discovery_body = _stateless_request("server/discover")
+    status_disc, headers_disc, body_disc = await request("POST", body=discovery_body, headers=discovery_headers)
+    assert status_disc == 200
+    assert "ETag" in headers_disc
+    assert "2026-07-28" in decode_json(body_disc)["result"]["supportedVersions"]
+
+    status_origin, _, _ = await request(
+        "POST",
+        body=b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}',
+        headers={"Origin": "https://evil.example.com", "Host": "api.example.com"},
+    )
+    assert status_origin == 403
+
+    status_get, headers_get, _ = await request("GET", headers={})
+    assert status_get == 405
+    assert "POST" in headers_get.get("Allow", "")
+
+    notification_headers, notification_body = _stateless_request("notifications/cancelled", request_id=None)
+    status_notif, _, body_notif = await request("POST", body=notification_body, headers=notification_headers)
+    assert status_notif == 202
+    assert body_notif == b""
+
+    _, _, native_wk_body = get_wk(NativeRequest.from_parts("GET", "/.well-known/mcp.json"))
+    native_wk = decode_json(native_wk_body)
+    expected_keys = {"protocolVersion", "mcp_version", "server", "serverInfo", "endpoint", "tools", "skills"}
+    assert set(native_wk.keys()) == expected_keys
+    assert native_wk["protocolVersion"] == "2026-07-28"
+    assert native_wk["tools"] == ["echo_val"]
+
+    st_app = SimpleNamespace(routes=[], state=SimpleNamespace())
+    mount_starlette_mcp(
+        st_app,
+        registry=plugin.mcp_registry,
+        config=MCPConfig(server_name="st-mcp", server_version="1.0.0"),
+    )
+    st_wk_route = next(r for r in st_app.routes if r.path == "/.well-known/mcp.json")
+    st_wk_resp = await st_wk_route.endpoint(SimpleNamespace())
+    st_wk_doc = decode_json(st_wk_resp.body if hasattr(st_wk_resp, "body") else st_wk_resp)
+    assert set(st_wk_doc.keys()) == expected_keys
+    assert st_wk_doc["protocolVersion"] == "2026-07-28"
+
+    flask_views: dict[str, Any] = {}
+
+    class _DummyFlask:
+        view_functions = flask_views
+        extensions: dict[str, Any] = {}
+
+        def add_url_rule(self, _rule: str, endpoint: str, view_func: Any, methods: list[str] | None = None) -> None:
+            flask_views[endpoint] = view_func
+
+    attach_flask_mcp(_DummyFlask(), config=MCPConfig(server_name="fl-mcp"))
+    fl_wk_bytes, fl_wk_status, _ = flask_views["vertebra_mcp_well_known"]()
+    assert fl_wk_status == 200
+    fl_wk_doc = decode_json(fl_wk_bytes)
+    assert set(fl_wk_doc.keys()) == expected_keys
+    assert fl_wk_doc["protocolVersion"] == "2026-07-28"
+
+    _, dj_static = attach_django_mcp([], config=MCPConfig(server_name="dj-mcp"))
+    dj_wk_doc = decode_json(bytes(dj_static["/.well-known/mcp.json"].body))
+    assert set(dj_wk_doc.keys()) == expected_keys
+    assert dj_wk_doc["protocolVersion"] == "2026-07-28"
+
+
+@pytest.mark.anyio
+async def test_webmcp_manifest_projects_strictly_from_toolspec_exposure() -> None:
+    """WebMCP manifest projects strictly from ToolSpec exposure ('webmcp'), emitting title, outputSchema, and consequentialHint."""
+
+    class _DbToolProvider:
+        def operations(self) -> Mapping[str, Any]:
+            return {"run_sql": self.run_sql}
+
+        def confirmation_reason(self, operation_name: str, arguments: Mapping[str, Any]) -> str | None:
+            return None
+
+        async def run_sql(self, sql: str) -> list[dict[str, Any]]:
+            return [{"sql": sql}]
+
+    reg = ToolRegistry()
+    reg.register_provider(_DbToolProvider())
+
+    @tool(name="server_only_tool", description="Server-only tool")
+    def server_only_tool(x: int) -> int:
+        return x
+
+    @tool(
+        name="browser_delete_item",
+        title="Delete Item",
+        description="Delete an item from the browser context",
+        webmcp=True,
+        requires_confirmation=True,
+        annotations={"readOnlyHint": False},
+    )
+    def browser_delete_item(item_id: str) -> dict[str, bool]:
+        return {"deleted": True}
+
+    reg.register_tool(server_only_tool)
+    reg.register_tool(browser_delete_item)
+
+    manifest = build_webmcp_manifest(reg, WebMCPConfig())
+    assert [t.name for t in manifest.tools] == ["browser_delete_item"]
+    descriptor = manifest.tools[0]
+    assert descriptor.title == "Delete Item"
+    assert descriptor.output_schema is not None
+    assert descriptor.output_schema.get("type") == "object"
+    assert descriptor.requires_confirmation is True
+    assert descriptor.annotations.get("consequentialHint") is True
+
+    raw_json = decode_json(render_webmcp_manifest_json(reg, WebMCPConfig()))
+    tool_json = raw_json["tools"][0]
+    assert tool_json["title"] == "Delete Item"
+    assert tool_json["outputSchema"]["type"] == "object"
+    assert tool_json["annotations"]["consequentialHint"] is True
+
+    plugin = AgentPlugin(
+        AgentPluginConfig(
+            mcp=MCPConfig(server_name="webmcp-host", webmcp=WebMCPConfig(enabled=True)),
+        )
+    )
+    plugin.mcp_registry.register_tool(server_only_tool)
+    plugin.mcp_registry.register_tool(browser_delete_item)
+    app = Vertebra()
+    plugin.mount_native(app)
+    route_map = {(r.method.upper(), r.path): r.handler for r in app.routes}
+    assert ("GET", "/.well-known/webmcp.json") in route_map
+    _, _, webmcp_body = route_map[("GET", "/.well-known/webmcp.json")](
+        NativeRequest.from_parts("GET", "/.well-known/webmcp.json")
+    )
+    webmcp_doc = decode_json(webmcp_body)
+    assert [t["name"] for t in webmcp_doc["tools"]] == ["browser_delete_item"]
+    assert webmcp_doc["tools"][0]["title"] == "Delete Item"
+    assert webmcp_doc["tools"][0]["annotations"]["consequentialHint"] is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("trusted", [False, True])
+async def test_native_plugin_context_and_delete_route(trusted: bool) -> None:
+    """Native plugin endpoints honor explicit identity policies and register DELETE."""
+    source = CallableIdentitySource(resolver=lambda request: CallerIdentity(email=request.headers.get("x-test-email")))
+    config = MCPConfig(trust_proxy_identity=trusted, identity_source=source if trusted else None)
+    plugin = AgentPlugin(AgentPluginConfig(mcp=config))
+
+    @tool(name="whoami")
+    def whoami(context: AgentContext) -> str:
+        return str(context.identity.email)
+
+    plugin.mcp_registry.register_tool(whoami)
+    app = Vertebra()
+    plugin.mount_native(app)
+    routes = {(route.method.upper(), route.path): route.handler for route in app.routes}
+    assert ("DELETE", "/mcp") in routes
+    headers = {
+        "x-test-email": "ana@example.com",
+        "x-goog-authenticated-user-email": "ana@example.com",
+        "MCP-Protocol-Version": "2025-11-25",
+    }
+    body = encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "whoami"}})
+    status, _, raw = await compile_handler_spec(routes[("POST", "/mcp")]).invoker(
+        NativeRequest.from_parts("POST", "/mcp", body, headers=list(headers.items()))
+    )
+    assert status == 200
+    assert decode_json(raw)["result"]["content"][0]["text"] == ("ana@example.com" if trusted else "None")
+    delete = compile_handler_spec(routes[("DELETE", "/mcp")]).invoker
+    delete_status, _, _ = await delete(NativeRequest.from_parts("DELETE", "/mcp"))
+    assert delete_status == 405
+    delete_missing_status, _, _ = await delete(
+        NativeRequest.from_parts("DELETE", "/mcp", headers=[("Mcp-Session-Id", "missing")])
+    )
+    assert delete_missing_status == 404
+
+
+@pytest.mark.parametrize("mode", ["plugins_arg", "imperative_register"])
+def test_agent_plugin_native_vertebra_init_and_receive_route_discovery(mode: str) -> None:
+    """AgentPlugin integrates with Vertebra AppConfig, ReceiveRoutePlugin, and on_app_ready."""
+
+    @get("/ping")
+    @mcp_tool(name="ping_tool", description="Ping service")
+    def ping_handler() -> str:
+        return "pong"
+
+    @get("/doc")
+    @resource(uri="docs://intro", name="intro", description="Intro doc")
+    def doc_handler() -> str:
+        return "hello"
+
+    @get("/prompt")
+    @prompt(name="greet_prompt", description="Greet user")
+    def prompt_handler() -> list[PromptMessage]:
+        return [PromptMessage(role="user", content=TextContent(text="hi"))]
+
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="native-plugin-mcp")))
+    assert isinstance(plugin, InitPlugin)
+    assert isinstance(plugin, ReceiveRoutePlugin)
+
+    if mode == "plugins_arg":
+        app = Vertebra(route_handlers=[ping_handler, doc_handler, prompt_handler], plugins=[plugin])
+    else:
+        app = Vertebra(route_handlers=[ping_handler, doc_handler, prompt_handler])
+        app.register(plugin)
+
+    assert app.plugins.get(AgentPlugin) is plugin
+    assert plugin.mcp_registry.get_tool("ping_tool") is not None
+    assert [entry.uri for entry in plugin.mcp_registry.list_resources()] == ["docs://intro"]
+    assert [entry.name for entry in plugin.mcp_registry.list_prompts()] == ["greet_prompt"]
+
+    assert app.state["mcp_registry"] is plugin.mcp_registry
+    assert app.state["mcp_service"] is plugin.mcp_service
+    assert app.state["skill_catalog"] is plugin.skill_catalog
+    assert app.state["a2a_service"] is plugin.a2a_service
+    assert app.state["agent_runtime"] is plugin.runtime
+    assert app.state["agent_observability"] is plugin.observability
+    assert app.state["agent_chat_controller"] is plugin.chat_controller
+
+    assert "mcp_registry" in app.dependencies
+    assert "agent_runtime" in app.dependencies
+    assert "mcp_registry" in app.dependency_registry.providers
+    assert "agent_runtime" in app.dependency_registry.providers
+    assert isinstance(app.dependency_registry.providers["mcp_registry"], Provider)
+    assert app.dependency_registry.providers["mcp_registry"].scope == "app"
+    assert isinstance(app.dependency_registry.providers["agent_runtime"], Provider)
+    assert app.dependency_registry.providers["agent_runtime"].scope == "app"
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync("mcp_registry") is plugin.mcp_registry
+    assert app.dependency_context.solve_sync("agent_runtime") is plugin.runtime
+
+    indexed = {(info.method, info.path) for info in app.handler_index.values()}
+    assert ("POST", "/mcp") in indexed
+    assert ("POST", "/agent/chat") in indexed
+    assert ("POST", "/agent/turns") in indexed
+    assert ("POST", "/agent/turns/async") in indexed
+    assert ("GET", "/agent/turns/{turn_id}/stream") in indexed
+    assert ("POST", "/agent/confirmations/{token}") in indexed
+    assert ("GET", "/agent/sessions/{session_id}") in indexed
+    assert ("DELETE", "/agent/sessions/{session_id}") in indexed
+
+    published = {document.path: document for document in app.discovery_documents}
+    assert "/.well-known/mcp.json" in published
+    manifest = decode_json(published["/.well-known/mcp.json"].body)
+    assert manifest["tools"] == ["ping_tool"]
+    assert plugin.mcp_http_handler is not None
+    assert plugin.mcp_http_handler._app is app
+
+
+def test_agent_plugin_preserves_existing_dependencies_and_direct_vertebra_init() -> None:
+    """AppConfig dependency registration uses setdefault and on_app_init(Vertebra) mounts directly."""
+    custom_registry = ToolRegistry()
+
+    def custom_provider() -> ToolRegistry:
+        return custom_registry
+
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="override-mcp")))
+    app = Vertebra(dependencies={"mcp_registry": custom_provider}, plugins=[plugin])
+    assert app.dependencies["mcp_registry"].fn is custom_provider
+    assert app.dependency_registry.providers["mcp_registry"].fn is custom_provider
+    with DIContext(app.dependency_registry, "handler", parent=app.dependency_context) as ctx:
+        assert ctx.solve_sync("mcp_registry") is custom_registry
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync("agent_runtime") is plugin.runtime
+
+    direct_app = Vertebra()
+    direct_plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="direct-mcp")))
+    assert direct_plugin.on_app_init(direct_app) is direct_app
+    indexed = {(info.method, info.path) for info in direct_app.handler_index.values()}
+    assert ("POST", "/mcp") in indexed
+    assert ("POST", "/agent/chat") in indexed
+
+
+def test_agent_plugin_declarative_tools_and_type_dependency_keys() -> None:
+    """AgentPlugin(tools=[...]) registers declarative MCP callables and exposes TypeDependency providers."""
+
+    @tool(name="sum_pair", description="Add two numbers")
+    def sum_pair(a: int, b: int) -> int:
+        return a + b
+
+    plugin = AgentPlugin(
+        AgentPluginConfig(
+            mcp=MCPConfig(server_name="typed-mcp"),
+            a2a=A2AConfig(base_url="https://agents.example.test"),
+            skills=SkillCatalog((Skill.build("helper", "Helps", body="Skill body"),)),
+        ),
+        tools=[sum_pair],
+    )
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/agent-types")
+    def agent_types(
+        reg: TypeDependency[ToolRegistry],
+        rt: TypeDependency[AgentRuntime],
+        cat: TypeDependency[SkillCatalog],
+        obs: TypeDependency[AgentTelemetryRecorder],
+        mcp_svc: TypeDependency[MCPCore],
+        a2a_svc: TypeDependency[A2AService],
+    ) -> list[str]:
+        assert reg is plugin.mcp_registry
+        assert rt is plugin.runtime
+        assert cat is plugin.skill_catalog
+        assert obs is plugin.observability
+        assert mcp_svc is plugin.mcp_service
+        assert a2a_svc is plugin.a2a_service
+        return [spec.name for spec in reg.list_tools()]
+
+    registered_tool = plugin.mcp_registry.get_tool("sum_pair")
+    assert registered_tool is not None
+    assert asyncio.run(registered_tool.invoke({"a": 1, "b": 2})) == 3
+    assert isinstance(plugin.skill_catalog, SkillCatalog)
+    types_spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/agent-types")])
+    assert types_spec.invoker(NativeRequest.from_parts("GET", "/agent-types", b"")) == ["sum_pair"]
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync(ToolRegistry) is plugin.mcp_registry
+    assert app.dependency_context.solve_sync(AgentRuntime) is plugin.runtime
+    assert app.dependency_context.solve_sync(SkillCatalog) is plugin.skill_catalog
+    assert app.dependency_context.solve_sync(AgentTelemetryRecorder) is plugin.observability
+    assert app.dependency_context.solve_sync(MCPCore) is plugin.mcp_service
+    assert app.dependency_context.solve_sync(A2AService) is plugin.a2a_service
+
+
+def test_mcp_service_alias_removed_and_plugin_uses_mcp_core() -> None:
+    """AgentPlugin instantiates MCPCore and ToolRegistry."""
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="canonical-core")))
+    assert type(plugin.mcp_service) is MCPCore
+    assert type(plugin.mcp_registry) is ToolRegistry
+
+
+@pytest.mark.parametrize("opt_val", [False, None, "", "   "])
+def test_register_route_handler_opts_out_false_none_and_blank_mcp_tool(opt_val: Any) -> None:
+    """Passing mcp_tool=False, None, or blank strings opts routes out cleanly without registering literals."""
+
+    def handler() -> str:
+        return "ok"
+
+    registry = ToolRegistry()
+    registry.register_route_handler(handler, opt={"mcp_tool": opt_val})
+    assert registry.list_tools() == []

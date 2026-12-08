@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from vertebra.utils import humanize as humanize_mod
-from vertebra.utils import text as text_mod
 from vertebra.utils.humanize import (
     humanize,
     humanize_bytes,
@@ -35,16 +33,6 @@ from vertebra.utils.text import (
     truncate_utf8_bytes,
     validate_identifier,
 )
-
-
-def test_text_and_humanize_modules_omit_pure_python_fallback_tables() -> None:
-    """Verify text and humanize bind directly to vertebra._vertebra without pure-Python fallback tables."""
-    assert not hasattr(text_mod, "_LATIN_FOLD_MAP")
-    assert not hasattr(text_mod, "_py_snake_case")
-    assert not hasattr(text_mod, "_get_native_fn")
-    assert not hasattr(humanize_mod, "_IRREGULAR_NOUNS")
-    assert not hasattr(humanize_mod, "_UNCOUNTABLE_NOUNS")
-    assert not hasattr(humanize_mod, "_py_humanize")
 
 
 @pytest.mark.parametrize(

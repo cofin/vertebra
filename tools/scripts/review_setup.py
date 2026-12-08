@@ -1809,7 +1809,7 @@ class ReviewSetupValidator:
 
         allowed_private_typing = {
             "src/py/vertebra/typing.py",
-            "src/py/tests/unit/framework/test_typing.py",
+            "src/py/tests/unit/test_typing.py",
         }
         allowed_import_module = {
             "src/py/vertebra/utils/module_loader.py",

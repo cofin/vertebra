@@ -93,11 +93,6 @@ def test_sidecar_ssr_client_base_url_custom_port() -> None:
     assert client._base_url == "http://127.0.0.1:9999"
 
 
-def test_sidecar_ssr_client_stop_no_process() -> None:
-    client = _make_sidecar_client()
-    client.stop()
-
-
 def test_sidecar_ssr_client_stop_already_exited() -> None:
     client = _make_sidecar_client()
     mock_proc = MagicMock()
@@ -105,11 +100,6 @@ def test_sidecar_ssr_client_stop_already_exited() -> None:
     client._process = mock_proc
     client.stop()
     mock_proc.terminate.assert_not_called()
-
-
-def test_sidecar_ssr_client_invalidate_is_noop() -> None:
-    client = _make_sidecar_client()
-    client.invalidate(["file.ts"])
 
 
 def test_sidecar_ssr_client_start_no_runtime_raises() -> None:

@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import contextlib
-import inspect
 import logging
 import sys
 import time
@@ -23,7 +21,7 @@ import vertebra.framework.queues._resp as resp_queue_mod
 import vertebra.framework.queues._sql as sql_queue_mod
 import vertebra.framework.queues.redis as redis_queue_mod
 import vertebra.framework.queues.valkey as valkey_queue_mod
-from tests.unit.framework.queue_test_doubles import (
+from tests.unit.framework._queue_doubles import (
     FakeRedisStreamClient,
     InMemoryAsyncNotificationSource,
     InMemoryAsyncRESPQueueStoreDriver,
@@ -252,11 +250,6 @@ def test_valkey_queue_backend_isolation(monkeypatch: pytest.MonkeyPatch) -> None
     assert BackendsValkeyQueueBackend is DirectValkeyQueueBackend
     assert AsyncRESPStreamClient is DirectValkeyStreamClient
 
-    source = inspect.getsource(valkey_queue_mod)
-    assert "vertebra.framework.queues.redis" not in source
-    assert "from .redis" not in source
-    assert "redis.asyncio" not in source
-
     fake = FakeRedisStreamClient()
     assert isinstance(fake, DirectValkeyStreamClient)
 
@@ -275,12 +268,12 @@ def test_valkey_queue_backend_isolation(monkeypatch: pytest.MonkeyPatch) -> None
     ],
     ids=["redis", "valkey"],
 )
-async def test_redis_and_valkey_lua_promote_array_like_envelope_and_nack(
+async def test_redis_and_valkey_lua_promote_array_like_envelope(
     backend_cls: type[Any],
     backend_url: str,
     lua_src: str,
 ) -> None:
-    """Redis and Valkey promotion Lua scripts extract array_like TaskEnvelope fields and nack has no dead tail."""
+    """Redis and Valkey promotion Lua scripts extract array_like TaskEnvelope fields and promote scheduled retries."""
     env = TaskEnvelope(
         task_id="arr-1",
         task_name="dispatch_webhook",
@@ -297,13 +290,6 @@ async def test_redis_and_valkey_lua_promote_array_like_envelope_and_nack(
     assert "data.lane or data[3]" in lua_src
     assert "data.task_name or data[2]" in lua_src
     assert "if ok and data and lane then" in lua_src
-
-    nack_src = inspect.getsource(backend_cls.nack)
-    tree = ast.parse(inspect.cleandoc(nack_src))
-    func_node = tree.body[0]
-    assert isinstance(func_node, ast.AsyncFunctionDef)
-    assert isinstance(func_node.body[-1], ast.Return)
-    assert sum(1 for stmt in func_node.body if isinstance(stmt, ast.Return)) == 1
 
     client = FakeRedisStreamClient()
     backend = backend_cls(QueueConfig(backend_url=backend_url), client=client)

@@ -13,7 +13,6 @@ from typing import Annotated, Any
 import msgspec
 import pytest
 
-import vertebra.framework.di as di_pkg
 from vertebra.framework._plugins import MsgspecDIPlugin
 from vertebra.framework.di import (
     Dependency,
@@ -77,62 +76,6 @@ class AppSeed:
     def __init__(self, env: str) -> None:
         """Store environment name."""
         self.env = env
-
-
-def test_di_package_exports_v3_surface_without_legacy_symbols() -> None:
-    """Verify vertebra.framework.di.__all__ exposes the full v3 surface and omits legacy symbols."""
-    expected_exports = {
-        "CaptiveDependencyError",
-        "CircularDependencyError",
-        "DEFAULT_SCOPES",
-        "DIContext",
-        "DIContextClosedError",
-        "DIException",
-        "DIGraphError",
-        "DIRegistrationError",
-        "DIRegistry",
-        "DIResolutionError",
-        "DIScopeError",
-        "Dependency",
-        "DependencyBinding",
-        "DependencyKey",
-        "DependencyKind",
-        "DivergenceError",
-        "DivergenceWarning",
-        "InjectionParameter",
-        "InjectionTarget",
-        "MissingProviderError",
-        "MissingSeedError",
-        "NamedDependency",
-        "PreparedDIContext",
-        "Provider",
-        "ProviderKind",
-        "ProviderPlan",
-        "RequestParameter",
-        "Scope",
-        "ScopeMismatchError",
-        "TypeDependency",
-        "ValueGraphDivergence",
-        "check_divergence",
-        "coerce_dependencies",
-        "extract_dependency_marker",
-        "inspect_callable_bindings",
-        "provide",
-    }
-    assert set(di_pkg.__all__) == expected_exports
-    assert not any(
-        hasattr(di_pkg, name)
-        for name in (
-            "Container",
-            "DependencyGraph",
-            "DIError",
-            "DIDivergenceError",
-            "Inject",
-            "Provide",
-            "RequestScope",
-        )
-    )
-    assert hasattr(DIContext, "inject")
 
 
 def test_three_scope_hierarchy_sync_lifecycle_and_properties() -> None:

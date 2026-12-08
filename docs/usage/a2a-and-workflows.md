@@ -310,7 +310,7 @@ Run the live smoke test with a model identifier and the endpoint's usual credent
 `VERTEBRA_LIVE_OPENAI_MODEL`, then run:
 
 ```bash
-uv run --no-sync pytest src/py/tests/unit/agent/test_provider_live.py -k openai
+uv run --no-sync pytest src/py/tests/unit/agent/providers/test_live.py -k openai
 ```
 
 Each case makes one model turn when its `VERTEBRA_LIVE_<ENDPOINT>_MODEL` variable is present.

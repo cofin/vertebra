@@ -1,0 +1,663 @@
+"""Tests for vertebra.server._handler_spec compilation, argument resolution, DI, and guards."""
+
+from collections.abc import AsyncIterator, Callable, Iterator
+from typing import Annotated, Any
+
+import msgspec
+import pytest
+
+from tests.unit.server._server_doubles import _dispatch_collect, _make_request
+from vertebra._vertebra import Request
+from vertebra.framework._app import Vertebra
+from vertebra.framework._router import Controller, Router, get, handler_id, post
+from vertebra.framework.di import (
+    Dependency,
+    DIRegistrationError,
+    MissingProviderError,
+    Provider,
+    TypeDependency,
+)
+from vertebra.framework.params import (
+    FromCookie,
+    FromHeader,
+    FromQuery,
+    HeaderParameter,
+    JSONBody,
+    MsgPackBody,
+    ParamConflictError,
+    QueryParameter,
+    RequestBody,
+)
+from vertebra.framework.security import Principal, SecurityContext, requires_role
+from vertebra.server._dispatch import partition_batch
+from vertebra.server._handler_spec import compile_handler_spec, compile_handler_table
+from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
+
+
+def test_handler_spec_arg_resolver_no_params() -> None:
+    def h() -> None:
+        pass
+
+    spec = compile_handler_spec(h)
+    assert spec.arg_resolver is not None
+    assert spec.arg_resolver(_make_request()) == ()
+
+
+def test_handler_spec_arg_resolver_request_param() -> None:
+    def h(request: Request) -> None:
+        pass
+
+    req = _make_request()
+    spec = compile_handler_spec(h)
+    assert spec.invoker is h
+    assert spec.arg_resolver is not None
+    assert spec.arg_resolver(req) == (req,)
+
+
+def test_handler_spec_arg_resolver_body_and_request_params() -> None:
+    def h(req: Request, body: RequestBody[bytes]) -> None:
+        pass
+
+    req = _make_request(method="POST", body=b"payload")
+    spec = compile_handler_spec(h)
+    assert spec.arg_resolver is not None
+    assert spec.arg_resolver(req) == (req, b"payload")
+
+
+@pytest.mark.parametrize(
+    "bad_handler",
+    [
+        pytest.param(lambda body: body, id="unannotated_body"),
+        pytest.param(lambda req: req, id="unannotated_req"),
+    ],
+)
+def test_compile_handler_spec_rejects_unannotated_and_any(bad_handler: Callable[..., Any]) -> None:
+    with pytest.raises(DIRegistrationError):
+        compile_handler_spec(bad_handler)
+
+    def bare_any(ctx: Any) -> None:
+        pass
+
+    with pytest.raises(DIRegistrationError):
+        compile_handler_spec(bare_any)
+
+
+def test_compile_handler_spec_identifies_params_and_async() -> None:
+    def sync_no_args() -> None:
+        pass
+
+    def sync_with_args(request: Request) -> None:
+        pass
+
+    async def async_no_args() -> None:
+        pass
+
+    async def async_with_args(request: Request, body: RequestBody[bytes]) -> None:
+        pass
+
+    assert (compile_handler_spec(sync_no_args).has_params, compile_handler_spec(sync_no_args).is_async) == (
+        False,
+        False,
+    )
+    assert (compile_handler_spec(sync_with_args).has_params, compile_handler_spec(sync_with_args).is_async) == (
+        True,
+        False,
+    )
+    assert (compile_handler_spec(async_no_args).has_params, compile_handler_spec(async_no_args).is_async) == (
+        False,
+        True,
+    )
+    assert (compile_handler_spec(async_with_args).has_params, compile_handler_spec(async_with_args).is_async) == (
+        True,
+        True,
+    )
+
+
+class _OrderInput(msgspec.Struct, frozen=True, gc=False):
+    """Typed request payload for native dispatch tests."""
+
+    sku: str
+    qty: int
+
+
+class _OrderOutput(msgspec.Struct, frozen=True, gc=False):
+    """Typed response payload for native dispatch tests."""
+
+    order_id: int
+    sku: str
+    qty: int
+    tenant: str
+    source: str
+
+
+class _TenantService:
+    """Service resolved via hierarchical DI."""
+
+    def __init__(self, prefix: str = "acme") -> None:
+        self.prefix = prefix
+
+    def format_tenant(self, raw_tenant: str) -> str:
+        return f"{self.prefix}:{raw_tenant}"
+
+
+def test_shared_root_handler_uses_each_apps_dependencies() -> None:
+    """Compile all apps after registration so cross-app mutation affects observable dispatch."""
+
+    @get("/")
+    def home(service: Annotated[str, Dependency("service")] = "default") -> dict[str, str]:
+        return {"service": service}
+
+    apps = (
+        Vertebra(route_handlers=[home], dependencies={"service": Provider.value("one", key="service")}),
+        Vertebra(route_handlers=[home], dependencies={"service": Provider.value("two", key="service")}),
+        Vertebra(route_handlers=[home]),
+    )
+    batch = [_make_request(handler_id=handler_id("GET", "/"), path="/")]
+    for app, expected in zip(apps, ("one", "two", "default"), strict=True):
+        compiled = compile_handler_table(app._handlers)
+        replies = _dispatch_collect(partition_batch(batch, compiled, []))
+        assert replies[0].status == 200
+        assert decode_json(replies[0].body) == {"service": expected}
+
+
+def test_route_dependency_does_not_mutate_root_app_registry() -> None:
+    """A route-local DI provider does not leak into the root app DIRegistry and defaults fall back safely."""
+
+    @get("/", dependencies={_TenantService: Provider.value(_TenantService())})
+    def home(service: TypeDependency[_TenantService]) -> dict[str, str]:
+        return {"prefix": service.prefix}
+
+    @get("/other")
+    def other(service: TypeDependency[_TenantService | None] = None) -> dict[str, str | None]:
+        return {"prefix": service.prefix if service else None}
+
+    @get("/missing")
+    def missing(service: TypeDependency[_TenantService]) -> dict[str, str]:
+        return {"prefix": service.prefix}
+
+    app = Vertebra(route_handlers=[home, other])
+    compiled = compile_handler_table(app._handlers)
+    batch = [_make_request(handler_id=handler_id("GET", path), path=path) for path in ("/", "/other")]
+    replies = _dispatch_collect(partition_batch(batch, compiled, []))
+    assert [decode_json(reply.body) for reply in replies] == [{"prefix": "acme"}, {"prefix": None}]
+    assert _TenantService not in app.dependency_registry.providers
+
+    app_missing = Vertebra(route_handlers=[missing])
+    with pytest.raises(MissingProviderError):
+        compile_handler_table(app_missing._handlers)
+
+
+def test_router_and_controller_bindings_preserve_guard_order_and_dispatch() -> None:
+    """Ensure nested guards short-circuit and the effective controller callable keeps its signature."""
+    guard_calls: list[str] = []
+
+    def record_guard(layer: str) -> Callable[[Request], bool]:
+        def guard(request: Request) -> bool:
+            guard_calls.append(layer)
+            return request.headers.get("x-deny") != layer
+
+        return guard
+
+    @get("/{item_id:int}", status_code=202)
+    def item(item_id: int, service: Annotated[str, Dependency("service")]) -> dict[str, str | int]:
+        return {"id": item_id, "service": service}
+
+    class ItemController(Controller):
+        path = "/items"
+        guards = (record_guard("controller"),)
+
+        def __init__(self, service: TypeDependency[_TenantService]) -> None:
+            self.service = service
+
+        @get("/{item_id:int}", guards=(record_guard("route"),))
+        def details(self, item_id: int) -> dict[str, str | int]:
+            guard_calls.append("handler")
+            return {"id": item_id, "service": self.service.prefix}
+
+    app = Vertebra(
+        guards=(record_guard("app"),),
+        route_handlers=[
+            Router(
+                "/outer",
+                guards=(record_guard("outer"),),
+                dependencies={_TenantService: Provider.value(_TenantService("outer"))},
+                route_handlers=[
+                    Router("/inner", guards=(record_guard("inner"),), route_handlers=[ItemController]),
+                ],
+            ),
+            Router(
+                "/first",
+                dependencies={"service": Provider.value("first", key="service", scope="request")},
+                route_handlers=[item],
+            ),
+            Router(
+                "/second",
+                dependencies={"service": Provider.value("second", key="service", scope="request")},
+                route_handlers=[item],
+            ),
+        ],
+    )
+    compiled = compile_handler_table(app._handlers)
+    template = "/outer/inner/items/{item_id:int}"
+    request = _make_request(handler_id=handler_id("GET", template), path="/outer/inner/items/42")
+    replies = _dispatch_collect(partition_batch([request], compiled, []))
+    assert decode_json(replies[0].body) == {"id": 42, "service": "outer"}
+    assert guard_calls == ["app", "outer", "inner", "controller", "route", "handler"]
+
+    guard_calls.clear()
+    denied_request = _make_request(
+        handler_id=handler_id("GET", template),
+        path="/outer/inner/items/42",
+        headers={"x-deny": "inner"},
+    )
+    replies = _dispatch_collect(partition_batch([denied_request], compiled, []))
+    assert replies[0].status == 403
+    assert guard_calls == ["app", "outer", "inner"]
+
+    batch = [
+        _make_request(handler_id=handler_id("GET", f"/{prefix}/{{item_id:int}}"), path=f"/{prefix}/7")
+        for prefix in ("first", "second")
+    ]
+    replies = _dispatch_collect(partition_batch(batch, compiled, []))
+    assert [(reply.status, decode_json(reply.body)) for reply in replies] == [
+        (202, {"id": 7, "service": "first"}),
+        (202, {"id": 7, "service": "second"}),
+    ]
+
+
+def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teardown() -> None:
+    """Verify native dispatch with typed path/query/header/cookie, Struct bodies, DI, generators, and guards."""
+    cleanup_log: list[str] = []
+
+    def provide_sync_tx() -> Iterator[str]:
+        cleanup_log.append("tx_open")
+        try:
+            yield "sync-tx"
+        finally:
+            cleanup_log.append("tx_close")
+
+    async def provide_async_audit(request: Request) -> AsyncIterator[str]:
+        cleanup_log.append(f"audit_open:{request.path}")
+        try:
+            yield "async-audit"
+        finally:
+            cleanup_log.append(f"audit_close:{request.path}")
+
+    def provide_principal(request: Request) -> Principal:
+        role = request.headers.get("x-role") or "guest"
+        return Principal(subject="u-1", roles=frozenset({role}))
+
+    class OrderController(Controller):
+        path = "/orders"
+        dependencies = {_TenantService: Provider.value(_TenantService("ctrl"))}
+
+        @post("/{order_id:int}", status_code=201)
+        def create_order(
+            self,
+            order_id: int,
+            payload: _OrderInput,
+            tenant_svc: TypeDependency[_TenantService],
+            tx: Annotated[str, Dependency("sync_tx")],
+            source: FromQuery[str] = "web",
+            x_tenant: Annotated[str, HeaderParameter("x-tenant")] = "default",
+            session_id: FromCookie[str] = "anon",
+        ) -> _OrderOutput:
+            return _OrderOutput(
+                order_id=order_id,
+                sku=payload.sku,
+                qty=payload.qty,
+                tenant=f"{tenant_svc.format_tenant(x_tenant)}:{session_id}",
+                source=f"{source}:{tx}",
+            )
+
+        @post("/msgpack/{order_id:int}")
+        def create_order_msgpack(
+            self,
+            order_id: int,
+            payload: MsgPackBody[_OrderInput],
+            x_trace: FromHeader[str] = "none",
+        ) -> dict[str, Any]:
+            return {"id": order_id, "sku": payload.sku, "qty": payload.qty, "trace": x_trace}
+
+        @get("/async-promoted/{order_id:int}")
+        def sync_handler_with_async_dep(
+            self,
+            order_id: int,
+            audit: Annotated[str, Dependency("async_audit")],
+        ) -> dict[str, Any]:
+            return {"id": order_id, "audit": audit}
+
+        @get("/admin", guards=(requires_role("admin"),))
+        def admin_only(self) -> dict[str, bool]:
+            return {"admin": True}
+
+    app = Vertebra(
+        route_handlers=[OrderController],
+        dependencies={
+            "sync_tx": Provider(provide_sync_tx, scope="request"),
+            "async_audit": Provider(provide_async_audit, scope="request"),
+            "principal": Provider(provide_principal, scope="request"),
+        },
+    )
+    compiled = compile_handler_table(app._handlers)
+
+    create_hid = next(hid for hid, info in app.handler_index.items() if info.path == "/orders/{order_id:int}")
+    msgpack_hid = next(hid for hid, info in app.handler_index.items() if info.path == "/orders/msgpack/{order_id:int}")
+    promoted_hid = next(
+        hid for hid, info in app.handler_index.items() if info.path == "/orders/async-promoted/{order_id:int}"
+    )
+    admin_hid = next(hid for hid, info in app.handler_index.items() if info.path == "/orders/admin")
+
+    assert compiled[create_hid].is_async is False
+    assert compiled[create_hid].status_code == 201
+    assert compiled[promoted_hid].is_async is True
+
+    batch = [
+        _make_request(
+            handler_id=create_hid,
+            request_id=1,
+            method="POST",
+            path="/orders/42",
+            query="source=mobile",
+            headers={"x-tenant": "eu", "Cookie": "session_id=s-99; theme=dark"},
+            body=encode_json_bytes(_OrderInput(sku="SKU-7", qty=3)),
+        ),
+        _make_request(
+            handler_id=msgpack_hid,
+            request_id=2,
+            method="POST",
+            path="/orders/msgpack/77",
+            headers={"x-trace": "tr-1"},
+            body=encode_msgpack_bytes(_OrderInput(sku="MP-1", qty=5)),
+        ),
+        _make_request(
+            handler_id=promoted_hid,
+            request_id=3,
+            method="GET",
+            path="/orders/async-promoted/15",
+        ),
+        _make_request(
+            handler_id=admin_hid,
+            request_id=4,
+            method="GET",
+            path="/orders/admin",
+            headers={"x-role": "guest"},
+        ),
+        _make_request(
+            handler_id=admin_hid,
+            request_id=5,
+            method="GET",
+            path="/orders/admin",
+            headers={"x-role": "admin"},
+        ),
+    ]
+
+    plan = partition_batch(batch, compiled, [])
+    assert len(plan.sync_native) == 4
+    assert len(plan.async_native) == 1
+    results = _dispatch_collect(plan)
+    by_id = {r.request_id: r for r in results}
+    assert by_id[1].status == 201
+    assert decode_json(by_id[1].body, type=_OrderOutput) == _OrderOutput(
+        order_id=42,
+        sku="SKU-7",
+        qty=3,
+        tenant="ctrl:eu:s-99",
+        source="mobile:sync-tx",
+    )
+    assert by_id[2].status == 200
+    assert decode_json(by_id[2].body) == {"id": 77, "sku": "MP-1", "qty": 5, "trace": "tr-1"}
+    assert by_id[3].status == 200
+    assert decode_json(by_id[3].body) == {"id": 15, "audit": "async-audit"}
+    assert by_id[4].status == 403
+    assert by_id[5].status == 200
+    assert decode_json(by_id[5].body) == {"admin": True}
+    assert cleanup_log == [
+        "tx_open",
+        "tx_close",
+        "audit_open:/orders/async-promoted/15",
+        "audit_close:/orders/async-promoted/15",
+    ]
+
+
+def test_dispatch_scalar_query_default_never_uses_implicit_di() -> None:
+    """Bare scalar parameters bind as query parameters even when a DI provider has the same name."""
+
+    @get("/search")
+    def search(service: str) -> dict[str, str]:
+        return {"service": service}
+
+    app = Vertebra(
+        route_handlers=[search],
+        dependencies={"service": Provider.value("injected-secret", key="service")},
+    )
+    compiled = compile_handler_table(app._handlers)
+    hid = handler_id("GET", "/search")
+    batch = [
+        _make_request(handler_id=hid, request_id=1, path="/search", query="service=from-query"),
+        _make_request(handler_id=hid, request_id=2, path="/search"),
+    ]
+    replies = _dispatch_collect(partition_batch(batch, compiled, []))
+    assert replies[0].status == 200
+    assert decode_json(replies[0].body) == {"service": "from-query"}
+    assert replies[1].status == 400
+
+
+def test_dispatch_shared_provider_and_handler_request_param_and_conflict() -> None:
+    """Provider and handler share one validated RequestParams header value; conflicting types fail at compile time."""
+
+    def provide_tenant_label(x_tenant: FromHeader[str]) -> str:
+        return f"prov:{x_tenant}"
+
+    @get("/tenant")
+    def tenant_route(
+        label: Annotated[str, Dependency("tenant_label")],
+        tenant: Annotated[str, HeaderParameter("X-Tenant")],
+    ) -> dict[str, str]:
+        return {"label": label, "tenant": tenant}
+
+    app = Vertebra(
+        route_handlers=[tenant_route],
+        dependencies={"tenant_label": Provider(provide_tenant_label, scope="request")},
+    )
+    compiled = compile_handler_table(app._handlers)
+    hid = handler_id("GET", "/tenant")
+    req = _make_request(handler_id=hid, request_id=1, path="/tenant", headers={"X-Tenant": "acme"})
+    replies = _dispatch_collect(partition_batch([req], compiled, []))
+    assert replies[0].status == 200
+    assert decode_json(replies[0].body) == {"label": "prov:acme", "tenant": "acme"}
+
+    @get("/tenant-conflict")
+    def conflicting_route(
+        label: Annotated[str, Dependency("tenant_label")],
+        tenant: Annotated[int, HeaderParameter("X-Tenant")],
+    ) -> dict[str, Any]:
+        return {"label": label, "tenant": tenant}
+
+    conflict_app = Vertebra(
+        route_handlers=[conflicting_route],
+        dependencies={"tenant_label": Provider(provide_tenant_label, scope="request")},
+    )
+    with pytest.raises(ParamConflictError):
+        compile_handler_table(conflict_app._handlers)
+
+
+def test_dispatch_guard_generator_teardown_on_deny_and_unauthenticated_seed() -> None:
+    """Denying guard tears down request-scoped generator Principal; unauthenticated seed avoids DIScopeError."""
+    teardown_events: list[str] = []
+
+    def provide_principal_gen(request: Request) -> Iterator[Principal]:
+        teardown_events.append("enter")
+        try:
+            role = request.headers.get("x-role") or "guest"
+            yield Principal(subject="u-gen", roles=frozenset({role}))
+        finally:
+            teardown_events.append("exit")
+
+    @get("/guarded", guards=(requires_role("admin"),))
+    def guarded() -> dict[str, bool]:
+        return {"ok": True}
+
+    app = Vertebra(
+        route_handlers=[guarded],
+        dependencies={Principal: Provider(provide_principal_gen, scope="request")},
+    )
+    compiled = compile_handler_table(app._handlers)
+    hid = handler_id("GET", "/guarded")
+    denied_req = _make_request(handler_id=hid, request_id=1, path="/guarded", headers={"x-role": "guest"})
+    replies = _dispatch_collect(partition_batch([denied_req], compiled, []))
+    assert replies[0].status == 403
+    assert teardown_events == ["enter", "exit"]
+
+    observed_contexts: list[SecurityContext] = []
+
+    def capture_security_context(sec_ctx: SecurityContext) -> bool:
+        observed_contexts.append(sec_ctx)
+        return True
+
+    @get("/guarded-unauth", guards=(capture_security_context, requires_role("admin")))
+    def guarded_unauth(tag: Annotated[str, Dependency("tag")]) -> dict[str, str]:
+        return {"tag": tag}
+
+    unauth_app = Vertebra(
+        route_handlers=[guarded, guarded_unauth],
+        dependencies={"tag": Provider.value("ok", key="tag", scope="request")},
+    )
+    unauth_compiled = compile_handler_table(unauth_app._handlers)
+    unauth_di_req = _make_request(
+        handler_id=handler_id("GET", "/guarded-unauth"),
+        request_id=2,
+        path="/guarded-unauth",
+    )
+    unauth_req = _make_request(handler_id=hid, request_id=3, path="/guarded")
+    unauth_replies = _dispatch_collect(partition_batch([unauth_di_req, unauth_req], unauth_compiled, []))
+    assert observed_contexts == [SecurityContext(principal=None)]
+    assert [reply.status for reply in unauth_replies] == [403, 403]
+
+
+def test_dispatch_one_shot_struct_validation_and_400_on_constraint_failure() -> None:
+    """One-shot RequestParams validates path, constrained query, header, cookie, and JSON body together."""
+
+    @post("/items/{item_id:int}")
+    def update_item(
+        item_id: int,
+        payload: JSONBody[_OrderInput],
+        limit: Annotated[int, QueryParameter("limit", ge=1, le=50)] = 10,
+        x_trace: FromHeader[str] = "none",
+        session: FromCookie[str] = "anon",
+    ) -> dict[str, Any]:
+        return {
+            "id": item_id,
+            "sku": payload.sku,
+            "qty": payload.qty,
+            "limit": limit,
+            "trace": x_trace,
+            "session": session,
+        }
+
+    app = Vertebra(route_handlers=[update_item])
+    compiled = compile_handler_table(app._handlers)
+    hid = handler_id("POST", "/items/{item_id:int}")
+    body = encode_json_bytes(_OrderInput(sku="K1", qty=2))
+    batch = [
+        _make_request(
+            handler_id=hid,
+            request_id=1,
+            method="POST",
+            path="/items/9",
+            query="limit=25",
+            headers={"x-trace": "t-1", "Cookie": "session=s-7"},
+            body=body,
+        ),
+        _make_request(
+            handler_id=hid,
+            request_id=2,
+            method="POST",
+            path="/items/9",
+            query="limit=99",
+            headers={"x-trace": "t-1", "Cookie": "session=s-7"},
+            body=body,
+        ),
+    ]
+    replies = _dispatch_collect(partition_batch(batch, compiled, []))
+    assert replies[0].status == 200
+    assert decode_json(replies[0].body) == {
+        "id": 9,
+        "sku": "K1",
+        "qty": 2,
+        "limit": 25,
+        "trace": "t-1",
+        "session": "s-7",
+    }
+    assert replies[1].status == 400
+
+
+def test_dispatch_sync_fast_path_vs_provider_async_and_sync_to_thread_promotion() -> None:
+    """Pure sync DI stays synchronous; async DI and sync_to_thread providers promote to async DI."""
+
+    def provide_sync() -> str:
+        return "sync-val"
+
+    def provide_threaded() -> str:
+        return "threaded-val"
+
+    async def provide_async() -> str:
+        return "async-val"
+
+    @get("/sync-inline")
+    def sync_inline_route(val: Annotated[str, Dependency("sync_dep")]) -> dict[str, str]:
+        return {"val": val}
+
+    @get("/sync", sync_to_thread=True)
+    def sync_route(val: Annotated[str, Dependency("sync_dep")]) -> dict[str, str]:
+        return {"val": val}
+
+    @get("/threaded", sync_to_thread=True)
+    def threaded_route(val: Annotated[str, Dependency("threaded_dep")]) -> dict[str, str]:
+        return {"val": val}
+
+    @get("/async", sync_to_thread=True)
+    def async_route(val: Annotated[str, Dependency("async_dep")]) -> dict[str, str]:
+        return {"val": val}
+
+    app = Vertebra(
+        route_handlers=[sync_inline_route, sync_route, threaded_route, async_route],
+        dependencies={
+            "sync_dep": Provider(provide_sync, scope="request"),
+            "threaded_dep": Provider(provide_threaded, scope="request", sync_to_thread=True),
+            "async_dep": Provider(provide_async, scope="request"),
+        },
+    )
+    compiled = compile_handler_table(app._handlers)
+    sync_inline_hid = handler_id("GET", "/sync-inline")
+    sync_hid = handler_id("GET", "/sync")
+    threaded_hid = handler_id("GET", "/threaded")
+    async_hid = handler_id("GET", "/async")
+
+    assert compiled[sync_inline_hid].is_async is False
+    assert compiled[sync_inline_hid].sync_to_thread is False
+    assert compiled[sync_hid].is_async is False
+    assert compiled[sync_hid].sync_to_thread is True
+    assert compiled[threaded_hid].is_async is True
+    assert compiled[threaded_hid].sync_to_thread is False
+    assert compiled[async_hid].is_async is True
+    assert compiled[async_hid].sync_to_thread is False
+
+    batch = [
+        _make_request(handler_id=sync_inline_hid, request_id=1, path="/sync-inline"),
+        _make_request(handler_id=sync_hid, request_id=2, path="/sync"),
+        _make_request(handler_id=threaded_hid, request_id=3, path="/threaded"),
+        _make_request(handler_id=async_hid, request_id=4, path="/async"),
+    ]
+    plan = partition_batch(batch, compiled, [])
+    assert len(plan.sync_native) == 1
+    assert len(plan.sync_thread) == 1
+    assert len(plan.async_native) == 2
+    replies = _dispatch_collect(plan)
+    by_id = {r.request_id: r for r in replies}
+    assert [decode_json(by_id[req_id].body) for req_id in (1, 2, 3, 4)] == [
+        {"val": "sync-val"},
+        {"val": "sync-val"},
+        {"val": "threaded-val"},
+        {"val": "async-val"},
+    ]

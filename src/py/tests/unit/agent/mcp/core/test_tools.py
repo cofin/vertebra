@@ -1,0 +1,955 @@
+"""Unit tests for MCPCore tool dispatch, guards, confirmation gates, MRTR, and output formatting."""
+
+import dataclasses
+import datetime
+from collections.abc import Mapping
+from typing import Any
+
+import anyio
+import msgspec
+import pytest
+
+from tests.unit.agent.mcp._doubles import (
+    _post_mcp,
+    _rpc_payload,
+    _stateless_request,
+)
+from vertebra.agent.agents import Agent
+from vertebra.agent.confirmation import ConfirmationGate
+from vertebra.agent.core.context import (
+    AgentContext,
+    CallerIdentity,
+    current_agent_context,
+)
+from vertebra.agent.core.guards import (
+    BudgetExceededError,
+    RateLimitExceededError,
+    RequireRoles,
+    TokenBucketGuard,
+)
+from vertebra.agent.core.jsonrpc import (
+    INVALID_PARAMS,
+    JSONRPCException,
+)
+from vertebra.agent.core.schema import Tool, tool
+from vertebra.agent.mcp import (
+    CONFIRMATION_CONTEXT_KEY,
+    CONFIRMATION_REQUIRED,
+    CONFIRMATION_TOKEN_META_KEY,
+    PERMISSION_DENIED,
+    RATE_LIMITED,
+    BlobContent,
+    MCPConfig,
+    MCPCore,
+    MCPHttpRequest,
+    PromptArgument,
+    PromptMessage,
+    SkillController,
+    TextContent,
+    ToolCallOutput,
+    ToolRegistry,
+    mcp_tool,
+)
+from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
+from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
+from vertebra.agent.runtime import AgentRuntime, ModelDelta, TurnRequest
+from vertebra.typing import FrozenBaseStruct
+from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+
+@pytest.mark.anyio
+async def test_mcp_service_tools_list_and_call() -> None:
+    """Verify tool registration, tools/list pagination, and tools/call invocation with structured output."""
+    service = MCPCore()
+
+    @tool(name="calc_add", description="Add two integers")
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    @tool(name="get_media", description="Return binary media")
+    def media() -> BlobContent:
+        return BlobContent(type="blob", data="YmluYXJ5", mimeType="application/octet-stream")
+
+    @dataclasses.dataclass
+    class UserProfile:
+        name: str
+        role: str
+
+    @tool(name="get_profile", description="Return user profile struct")
+    def profile() -> UserProfile:
+        return UserProfile(name="Alice", role="Admin")
+
+    service.registry.register_tool(add)
+    service.registry.register_tool(media)
+    service.registry.register_tool(profile)
+
+    tools_res = (await _rpc_payload(service, "tools/list", context=AgentContext()))["result"]
+    assert len(tools_res["tools"]) == 3
+    tool_names = [t["name"] for t in tools_res["tools"]]
+    assert "calc_add" in tool_names
+    assert "get_media" in tool_names
+    assert "get_profile" in tool_names
+
+    add_res = (await _rpc_payload(service, "tools/call", {"name": "calc_add", "arguments": {"a": 10, "b": 25}}))[
+        "result"
+    ]
+    assert add_res["isError"] is False
+    assert add_res["content"][0]["text"] == "35"
+
+    media_res = (await _rpc_payload(service, "tools/call", {"name": "get_media", "arguments": {}}))["result"]
+    assert media_res["content"][0]["type"] == "blob"
+    assert media_res["content"][0]["data"] == "YmluYXJ5"
+
+    prof_res = (await _rpc_payload(service, "tools/call", {"name": "get_profile", "arguments": {}}))["result"]
+    assert prof_res["structuredContent"] == {"name": "Alice", "role": "Admin"}
+
+    txt = TextContent(text="hello")
+    blob = BlobContent(data="YmluYXJ5")
+    arg = PromptArgument(name="topic")
+    msg = PromptMessage(role="user", content=txt)
+    assert isinstance(txt, FrozenBaseStruct) and isinstance(hash(txt), int)
+    assert isinstance(blob, FrozenBaseStruct) and isinstance(hash(blob), int)
+    assert isinstance(arg, FrozenBaseStruct) and isinstance(hash(arg), int)
+    assert isinstance(msg, FrozenBaseStruct) and isinstance(hash(msg), int)
+
+
+@pytest.mark.anyio
+async def test_mcp_tool_call_requires_approved_confirmation_token() -> None:
+    """A confirmation-gated tool runs only with an approved ticket issued for that tool."""
+    gate = ConfirmationGate()
+    service = MCPCore(confirmation_gate=gate)
+    calls: list[str] = []
+
+    @tool(name="drop_workspace", description="Drop a workspace", requires_confirmation=True)
+    def drop_workspace(workspace_id: str) -> str:
+        calls.append(workspace_id)
+        return f"dropped:{workspace_id}"
+
+    @tool(name="archive_workspace", description="Archive a workspace", requires_confirmation=True)
+    def archive_workspace(workspace_id: str) -> str:
+        calls.append(f"archive:{workspace_id}")
+        return f"archived:{workspace_id}"
+
+    service.registry.register_tool(drop_workspace)
+    service.registry.register_tool(archive_workspace)
+
+    with pytest.raises(JSONRPCException) as first:
+        await service.handle_tool_call({"name": "drop_workspace", "arguments": {"workspace_id": "w1"}})
+    assert first.value.error.code == CONFIRMATION_REQUIRED
+    assert first.value.error.data["tool"] == "drop_workspace"
+    token = first.value.error.data["confirmationToken"]
+    assert calls == []
+
+    with pytest.raises(JSONRPCException) as unapproved:
+        await service.handle_tool_call(
+            {
+                "name": "drop_workspace",
+                "arguments": {"workspace_id": "w1"},
+                "_meta": {CONFIRMATION_TOKEN_META_KEY: token},
+            }
+        )
+    assert unapproved.value.error.code == CONFIRMATION_REQUIRED
+    assert calls == []
+
+    assert gate.approve(token) is True
+    with pytest.raises(JSONRPCException) as wrong_tool:
+        await service.handle_tool_call(
+            {
+                "name": "archive_workspace",
+                "arguments": {"workspace_id": "w1"},
+                "_meta": {CONFIRMATION_TOKEN_META_KEY: token},
+            }
+        )
+    assert wrong_tool.value.error.code == CONFIRMATION_REQUIRED
+    assert calls == []
+
+    with pytest.raises(JSONRPCException) as wrong_arguments:
+        await service.handle_tool_call(
+            {
+                "name": "drop_workspace",
+                "arguments": {"workspace_id": "w2"},
+                "_meta": {CONFIRMATION_TOKEN_META_KEY: token},
+            }
+        )
+    assert wrong_arguments.value.error.code == CONFIRMATION_REQUIRED
+    assert calls == []
+
+    result = await service.handle_tool_call(
+        {"name": "drop_workspace", "arguments": {"workspace_id": "w1"}, "_meta": {CONFIRMATION_TOKEN_META_KEY: token}}
+    )
+    assert result["content"][0]["text"] == "dropped:w1"
+    assert calls == ["w1"]
+
+    consumed = gate.get_ticket(token)
+    assert consumed is not None
+    assert consumed.status == "consumed"
+
+    with pytest.raises(JSONRPCException) as replayed:
+        await service.handle_tool_call(
+            {
+                "name": "drop_workspace",
+                "arguments": {"workspace_id": "w1"},
+                "_meta": {CONFIRMATION_TOKEN_META_KEY: token},
+            }
+        )
+    assert replayed.value.error.code == CONFIRMATION_REQUIRED
+    assert replayed.value.error.data["confirmationToken"] != token
+    assert calls == ["w1"]
+
+
+@pytest.mark.anyio
+async def test_mcp_confirmation_rejects_approval_by_another_owner() -> None:
+    """A failed approval by another owner changes no gate state and leaves the call blocked."""
+    gate = ConfirmationGate()
+    service = MCPCore(confirmation_gate=gate)
+    calls: list[str] = []
+
+    @tool(name="drop_workspace", description="Drop a workspace", requires_confirmation=True)
+    def drop_workspace(workspace_id: str) -> str:
+        calls.append(workspace_id)
+        return f"dropped:{workspace_id}"
+
+    service.registry.register_tool(drop_workspace)
+    alice = AgentContext(identity=CallerIdentity(user_id="alice"))
+    call = {"name": "drop_workspace", "arguments": {"workspace_id": "w1"}}
+
+    with pytest.raises(JSONRPCException) as first:
+        await service.handle_tool_call(call, context=alice)
+    token = first.value.error.data["confirmationToken"]
+    ticket = gate.get_ticket(token)
+    assert ticket is not None
+    assert ticket.owner_id == "default:alice"
+
+    assert gate.approve(token) is False
+    assert gate.reject(token) is False
+    assert gate.approve(token, owner_id="default:mallory") is False
+    ticket_after = gate.get_ticket(token)
+    assert ticket_after is not None
+    assert ticket_after.status == "pending"
+    assert gate.is_approved(token, owner_id="default:alice") is False
+
+    with pytest.raises(JSONRPCException) as blocked:
+        await service.handle_tool_call({**call, "_meta": {CONFIRMATION_TOKEN_META_KEY: token}}, context=alice)
+    assert blocked.value.error.code == CONFIRMATION_REQUIRED
+    assert calls == []
+
+
+def test_confirmation_gate_rejects_unknown_tokens() -> None:
+    """Approving or rejecting an unknown token fails without recording the token."""
+    gate = ConfirmationGate()
+    assert gate.approve("unknown-token") is False
+    assert gate.is_approved("unknown-token") is False
+    assert gate.reject("unknown-token") is False
+    assert gate.get_ticket("unknown-token") is None
+
+
+class _Inner(msgspec.Struct):
+    when: datetime.datetime
+    label: str
+
+
+class _Report(msgspec.Struct):
+    count: int
+    inner: _Inner
+
+
+@pytest.mark.anyio
+async def test_struct_tool_output_encodes_once_and_text_matches_structured() -> None:
+    """A Struct result yields structured content equal to its builtins and text equal to its JSON."""
+    result = _Report(count=2, inner=_Inner(when=datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.UTC), label="x"))
+    core = MCPCore()
+
+    @tool(name="get_report")
+    def get_report() -> _Report:
+        return result
+
+    core.registry.register_tool(get_report)
+    output = (await _rpc_payload(core, "tools/call", {"name": "get_report", "arguments": {}}))["result"]
+    assert output["structuredContent"] == decode_json(encode_json_bytes(result))
+    assert decode_json(output["content"][0]["text"].encode()) == output["structuredContent"]
+
+
+def _sync_pred_one_arg(arguments: dict[str, Any]) -> bool:
+    return not bool(arguments.get("dry_run", False))
+
+
+def _sync_pred_two_args(arguments: dict[str, Any], context: AgentContext | None) -> bool:
+    is_admin = context is not None and "admin" in context.identity.roles
+    return not bool(arguments.get("dry_run", False)) and not is_admin
+
+
+async def _async_pred_one_arg(arguments: dict[str, Any]) -> bool:
+    await anyio.sleep(0)
+    return not bool(arguments.get("dry_run", False))
+
+
+async def _async_pred_two_args(arguments: dict[str, Any], context: AgentContext | None) -> bool:
+    await anyio.sleep(0)
+    is_admin = context is not None and "admin" in context.identity.roles
+    return not bool(arguments.get("dry_run", False)) and not is_admin
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("predicate", "arguments", "roles", "expected"),
+    [
+        pytest.param(_sync_pred_one_arg, {"dry_run": True}, (), False, id="sync-1arg-dry-run"),
+        pytest.param(_sync_pred_one_arg, {"dry_run": False}, (), True, id="sync-1arg-mutating"),
+        pytest.param(_sync_pred_two_args, {"dry_run": False}, ("admin",), False, id="sync-2arg-admin-bypass"),
+        pytest.param(_sync_pred_two_args, {"dry_run": False}, ("viewer",), True, id="sync-2arg-viewer-confirm"),
+        pytest.param(_async_pred_one_arg, {"dry_run": True}, (), False, id="async-1arg-dry-run"),
+        pytest.param(_async_pred_one_arg, {"dry_run": False}, (), True, id="async-1arg-mutating"),
+        pytest.param(_async_pred_two_args, {"dry_run": False}, ("admin",), False, id="async-2arg-admin-bypass"),
+        pytest.param(_async_pred_two_args, {"dry_run": False}, ("viewer",), True, id="async-2arg-viewer-confirm"),
+    ],
+)
+async def test_conditional_requires_confirmation_predicates_and_serialization(
+    predicate: Any,
+    arguments: dict[str, Any],
+    roles: tuple[str, ...],
+    expected: bool,
+) -> None:
+    """Verify sync/async 1-arg and 2-arg confirmation predicates across Tool, decorators, controllers, routes, and runtime."""
+    ctx = AgentContext(CallerIdentity(user_id="alice", tenant_id="t1", roles=roles, auth_scheme="jwt"))
+
+    @tool(name="purge_records", description="Purge records", requires_confirmation=predicate)
+    def purge_records(dry_run: bool = False) -> str:
+        return f"purged:{dry_run}"
+
+    assert purge_records.spec.requires_confirmation is True
+    assert type(purge_records.spec.requires_confirmation) is bool
+    assert b'"requires_confirmation":true' in encode_json_bytes(purge_records.spec)
+    assert await purge_records.should_confirm(arguments, ctx) is expected
+
+    class OpsController(SkillController):
+        @mcp_tool(name="ctrl_purge", description="Controller purge", requires_confirmation=predicate)
+        def ctrl_purge(self, dry_run: bool = False) -> str:
+            return f"ctrl:{dry_run}"
+
+    ctrl_tool = OpsController().get_tools()[0]
+    assert ctrl_tool.spec.requires_confirmation is True
+    assert await ctrl_tool.should_confirm(arguments, ctx) is expected
+
+    reg = ToolRegistry()
+    reg.register_tool(purge_records)
+    reg.register_route_handler(
+        lambda dry_run=False: f"route:{dry_run}",
+        opt={
+            "mcp_tool": "route_purge",
+            "mcp_description": "Route purge",
+            "mcp_requires_confirmation": predicate,
+        },
+    )
+    route_tool = reg.get_tool("route_purge")
+    assert isinstance(route_tool, Tool)
+    assert route_tool.spec.requires_confirmation is True
+    assert await route_tool.should_confirm(arguments, ctx) is expected
+
+    class _SingleCallModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def stream_chat(
+            self,
+            messages: Any,
+            tools: Any,
+            instruction: str,
+            *,
+            context: Any = None,
+        ) -> Any:
+            _ = (messages, tools, instruction, context)
+            self.calls += 1
+            if self.calls == 1:
+                yield ModelDelta(
+                    event_type="tool_call",
+                    call_id="c1",
+                    tool_name="purge_records",
+                    arguments=dict(arguments),
+                )
+            else:
+                yield ModelDelta(event_type="delta", text="done")
+
+    gate = ConfirmationGate()
+    runtime = AgentRuntime(
+        agent=Agent(name="ops", tools=(purge_records,)),
+        model_provider=_SingleCallModel(),
+        confirmation_gate=gate,
+    )
+    run_result = await runtime.run_turn(TurnRequest(prompt="purge"), context=ctx)
+    if expected:
+        assert run_result.status == "confirmation_required"
+        assert run_result.confirmation_ticket is not None
+    else:
+        assert run_result.status == "completed"
+        assert run_result.text == "done"
+
+
+class _ArgumentApprovalGate(ConfirmationGate):
+    """Confirmation gate that also accepts a pre-shared approval value carried in the tool arguments."""
+
+    def consume_call_approval(
+        self,
+        token: str | None,
+        *,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        owner_id: str | None = None,
+        scope: tuple[str, str, str] | None = None,
+    ) -> bool:
+        if arguments.get("approval") == "pre-approved":
+            return True
+        return super().consume_call_approval(
+            token, tool_name=tool_name, arguments=arguments, owner_id=owner_id, scope=scope
+        )
+
+
+@pytest.mark.anyio
+async def test_mcp_gate_approval_precedes_elicitation_and_marks_the_execution_context() -> None:
+    """A gate approval runs the tool without an elicitation round, and every confirmed call carries the context marker."""
+    markers: dict[str, Any] = {}
+
+    def _record(label: str) -> str:
+        ctx = current_agent_context()
+        markers[label] = None if ctx is None else ctx.metadata.get(CONFIRMATION_CONTEXT_KEY)
+        return label
+
+    @tool(name="deploy_release", description="Deploy a release", requires_confirmation=True)
+    def deploy_release(version: str, approval: str = "") -> str:
+        _ = approval
+        return _record(version)
+
+    @tool(name="list_releases", description="List releases")
+    def list_releases() -> str:
+        return _record("list")
+
+    registry = ToolRegistry()
+    registry.register_tool(deploy_release)
+    registry.register_tool(list_releases)
+    core = MCPCore(registry=registry, config=MCPConfig(continuation=None), confirmation_gate=_ArgumentApprovalGate())
+    alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="t1", auth_scheme="jwt"))
+    elicit_meta = stateless_request_meta(capabilities={"elicitation": {"form": {}}})
+
+    async def _call(request_id: int, name: str, arguments: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        response = await _post_mcp(
+            core,
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments, "_meta": elicit_meta, **extra},
+            },
+            headers={
+                "Accept": MCP_HTTP_ACCEPT,
+                "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+                "Mcp-Method": "tools/call",
+                "Mcp-Name": name,
+            },
+            context=alice,
+        )
+        result: dict[str, Any] = decode_json(response.body)["result"]
+        return result
+
+    pre_approved = await _call(1, "deploy_release", {"version": "1.0", "approval": "pre-approved"})
+    challenge = await _call(2, "deploy_release", {"version": "2.0"})
+    accepted = await _call(
+        3,
+        "deploy_release",
+        {"version": "2.0"},
+        requestState=challenge["requestState"],
+        inputResponses={"confirm": {"action": "accept", "content": {"confirm": True}}},
+    )
+    unconfirmed = await _call(4, "list_releases", {})
+
+    assert challenge["resultType"] == "input_required"
+    assert [result["content"][0]["text"] for result in (pre_approved, accepted, unconfirmed)] == ["1.0", "2.0", "list"]
+    assert markers == {"1.0": True, "2.0": True, "list": None}
+    assert CONFIRMATION_CONTEXT_KEY not in alice.metadata
+
+
+@pytest.mark.anyio
+async def test_mcp_stateless_single_round_trip_mrtr_confirmation_and_dry_run_bypass() -> None:
+    """Verify dry-runs skip confirmation and stateless elicitation executes on accept in one round trip."""
+    executed: list[dict[str, Any]] = []
+
+    @tool(
+        name="deploy_release",
+        description="Deploy a release",
+        requires_confirmation=lambda args: not bool(args.get("dry_run", False)),
+    )
+    def deploy_release(version: str, dry_run: bool = False) -> dict[str, Any]:
+        payload = {"version": version, "dry_run": dry_run}
+        executed.append(payload)
+        return payload
+
+    registry = ToolRegistry()
+    registry.register_tool(deploy_release)
+    core = MCPCore(registry=registry, config=MCPConfig(continuation=None))
+    alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="t1", auth_scheme="jwt"))
+    bob = AgentContext(CallerIdentity(user_id="bob", tenant_id="t1", auth_scheme="jwt"))
+
+    dry_headers, dry_body = _stateless_request(
+        "tools/call",
+        params={"name": "deploy_release", "arguments": {"version": "1.0", "dry_run": True}},
+        request_id=1,
+    )
+    dry_resp = await _post_mcp(core, dry_body, headers=dry_headers, context=alice)
+    assert dry_resp.status == 200
+    assert decode_json(dry_resp.body)["result"]["structuredContent"] == {"version": "1.0", "dry_run": True}
+    assert len(executed) == 1
+
+    no_elicit_headers, no_elicit_body = _stateless_request(
+        "tools/call",
+        params={"name": "deploy_release", "arguments": {"version": "2.0", "dry_run": False}},
+        request_id=2,
+    )
+    no_elicit_resp = await _post_mcp(core, no_elicit_body, headers=no_elicit_headers, context=alice)
+    assert no_elicit_resp.status == 200
+    no_elicit_payload = decode_json(no_elicit_resp.body)
+    assert no_elicit_payload["error"]["code"] == CONFIRMATION_REQUIRED
+    assert len(executed) == 1
+
+    elicit_meta = stateless_request_meta(capabilities={"elicitation": {"form": {}}})
+    call_params = {
+        "name": "deploy_release",
+        "arguments": {"version": "2.0", "dry_run": False},
+        "_meta": elicit_meta,
+    }
+    elicit_headers = {
+        "Accept": MCP_HTTP_ACCEPT,
+        "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "deploy_release",
+    }
+    challenge_resp = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": call_params},
+        headers=elicit_headers,
+        context=alice,
+    )
+    assert challenge_resp.status == 200
+    challenge_result = decode_json(challenge_resp.body)["result"]
+    assert challenge_result["resultType"] == "input_required"
+    assert challenge_result["inputRequests"]["confirm"]["method"] == "elicitation/create"
+    request_state = challenge_result["requestState"]
+    assert len(executed) == 1
+
+    tampered_resp = await _post_mcp(
+        core,
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                **call_params,
+                "arguments": {"version": "9.9", "dry_run": False},
+                "requestState": request_state,
+                "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": True}}},
+            },
+        },
+        headers=elicit_headers,
+        context=alice,
+    )
+    assert decode_json(tampered_resp.body)["error"]["code"] == INVALID_PARAMS
+
+    wrong_owner_resp = await _post_mcp(
+        core,
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                **call_params,
+                "requestState": request_state,
+                "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": True}}},
+            },
+        },
+        headers=elicit_headers,
+        context=bob,
+    )
+    assert decode_json(wrong_owner_resp.body)["error"]["code"] == INVALID_PARAMS
+    assert len(executed) == 1
+
+    accept_resp = await _post_mcp(
+        core,
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                **call_params,
+                "requestState": request_state,
+                "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": True}}},
+            },
+        },
+        headers=elicit_headers,
+        context=alice,
+    )
+    assert accept_resp.status == 200
+    assert decode_json(accept_resp.body)["result"]["structuredContent"] == {"version": "2.0", "dry_run": False}
+    assert len(executed) == 2
+
+    decline_challenge = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call_params},
+        headers=elicit_headers,
+        context=alice,
+    )
+    decline_state = decode_json(decline_challenge.body)["result"]["requestState"]
+    decline_resp = await _post_mcp(
+        core,
+        {
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                **call_params,
+                "requestState": decline_state,
+                "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": False}}},
+            },
+        },
+        headers=elicit_headers,
+        context=alice,
+    )
+    assert decode_json(decline_resp.body)["error"]["code"] == CONFIRMATION_REQUIRED
+    assert len(executed) == 2
+
+    cancel_challenge = await _post_mcp(
+        core,
+        {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": call_params},
+        headers=elicit_headers,
+        context=alice,
+    )
+    cancel_state = decode_json(cancel_challenge.body)["result"]["requestState"]
+    cancel_resp = await _post_mcp(
+        core,
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                **call_params,
+                "requestState": cancel_state,
+                "inputResponses": {"confirm": {"action": "cancel"}},
+            },
+        },
+        headers=elicit_headers,
+        context=alice,
+    )
+    assert decode_json(cancel_resp.body)["error"]["code"] == CONFIRMATION_REQUIRED
+    assert len(executed) == 2
+
+
+@pytest.mark.anyio
+async def test_mcp_confirmation_predicate_requires_bool_and_accept_requires_confirm_true(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify non-bool confirmation predicates raise TypeError, accept without confirm=True fails, and sessionless posts fall back."""
+    ran: list[str] = []
+
+    def _buggy_predicate(args: dict[str, Any]) -> Any:
+        if args.get("path", "").startswith("/prod"):
+            return True
+        return None
+
+    @tool(name="delete_path", description="Delete path", requires_confirmation=_buggy_predicate)
+    async def delete_path(path: str) -> str:
+        ran.append(path)
+        return path
+
+    @tool(name="strict_delete", description="Strict confirm", requires_confirmation=True)
+    async def strict_delete(target: str) -> str:
+        ran.append(target)
+        return target
+
+    core = MCPCore(config=MCPConfig(server_name="confirm-strict", confirmation_timeout_seconds=15.0))
+    core.registry.register_tool(delete_path)
+    core.registry.register_tool(strict_delete)
+
+    with pytest.raises(TypeError, match="must return bool"):
+        await delete_path.should_confirm({"path": "/tmp/x"})
+    assert ran == []
+
+    elicit_caps: dict[str, Any] = {"elicitation": {"form": {}}}
+    caller = AgentContext(
+        session_id="sess-no-sse",
+        metadata={
+            "mcp_session_id": "sess-no-sse",
+            "mcp_client_capabilities": elicit_caps,
+            "mcp_stateless_mode": False,
+        },
+    )
+    with caplog.at_level("WARNING", logger="vertebra.agent.mcp.service"):
+        challenge_raw = await core.handle_payload(
+            encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {"name": "strict_delete", "arguments": {"target": "row-1"}},
+                }
+            ),
+            caller,
+        )
+    assert challenge_raw is not None
+    challenge = decode_json(challenge_raw)
+    assert "requestState" in challenge["result"]
+    assert challenge["result"]["inputRequests"]["confirm"]["params"]["requestedSchema"]["required"] == ["confirm"]
+    assert any("ephemeral MCP continuation manager" in rec.message for rec in caplog.records)
+
+    missing_confirm_raw = await core.handle_payload(
+        encode_json_bytes(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "strict_delete",
+                    "arguments": {"target": "row-1"},
+                    "requestState": challenge["result"]["requestState"],
+                    "inputResponses": {"confirm": {"action": "accept", "content": {}}},
+                },
+            }
+        ),
+        caller,
+    )
+    assert missing_confirm_raw is not None
+    missing_confirm = decode_json(missing_confirm_raw)
+    assert "error" in missing_confirm
+    assert ran == []
+    await core.aclose()
+
+
+@pytest.mark.anyio
+async def test_mcp_tool_exception_is_redacted_and_output_schema_checked() -> None:
+    """Unexpected tool exceptions return generic text, and object outputSchema validates dict output."""
+    core = MCPCore()
+
+    @tool(name="explode")
+    def explode() -> str:
+        raise RuntimeError("sensitive internal database dsn")
+
+    def bad_object_tool() -> Any:
+        return "not-an-object"
+
+    core.registry.register_tool(explode)
+    core.registry.register_tool(
+        Tool(
+            bad_object_tool, name="bad_obj", output_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}}
+        )
+    )
+
+    err_res = (await _rpc_payload(core, "tools/call", {"name": "explode", "arguments": {}}))["result"]
+    assert err_res["isError"] is True
+    assert err_res["content"] == [{"type": "text", "text": "Tool execution failed"}]
+    assert "sensitive" not in err_res["content"][0]["text"]
+
+    mismatch_res = (await _rpc_payload(core, "tools/call", {"name": "bad_obj", "arguments": {}}))["result"]
+    assert mismatch_res["isError"] is True
+    assert "structuredContent" not in mismatch_res
+    await core.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("block_type", ["text", "image", "audio", "resource", "resource_link"])
+async def test_format_tool_output_skips_structured_content_for_raw_blocks_and_errors(block_type: str) -> None:
+    """tools/call omits structuredContent for error results and raw MCP content-block dicts."""
+    core = MCPCore()
+
+    @tool(name="raw_block")
+    def raw_block() -> dict[str, str]:
+        return {"type": block_type, "text": "hello"}
+
+    @tool(name="err_result")
+    def err_result() -> ToolCallOutput:
+        return ToolCallOutput(
+            content=(TextContent(text='{"status":"bad"}'),),
+            structuredContent={"status": "bad"},
+            isError=True,
+        )
+
+    @tool(name="ok_result")
+    def ok_result() -> dict[str, str]:
+        return {"status": "ok"}
+
+    core.registry.register_tool(raw_block)
+    core.registry.register_tool(err_result)
+    core.registry.register_tool(ok_result)
+
+    block_output = (await _rpc_payload(core, "tools/call", {"name": "raw_block", "arguments": {}}))["result"]
+    assert "structuredContent" not in block_output
+
+    error_output = (await _rpc_payload(core, "tools/call", {"name": "err_result", "arguments": {}}))["result"]
+    assert error_output["isError"] is True
+    assert "structuredContent" not in error_output
+
+    ok_output = (await _rpc_payload(core, "tools/call", {"name": "ok_result", "arguments": {}}))["result"]
+    assert ok_output["structuredContent"] == {"status": "ok"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("promoted", [False, True], ids=["sync", "promoted-task"])
+async def test_mcp_tool_guards_execute_once_with_token_bucket(promoted: bool) -> None:
+    """A capacity-1 TokenBucketGuard is evaluated once per tools/call and rejects the second call with -32005."""
+    core = MCPCore()
+    bucket = TokenBucketGuard(rate_per_second=0.0, capacity=1.0)
+    invocations: list[str] = []
+
+    @tool(name="limited_op", guards=(bucket,))
+    async def limited_op(item: str) -> str:
+        invocations.append(item)
+        return f"done:{item}"
+
+    core.registry.register_tool(limited_op)
+    ctx = AgentContext(identity=CallerIdentity(user_id="ana", tenant_id="t1"))
+    meta: dict[str, Any] = {"io.modelcontextprotocol/task": True} if promoted else {}
+
+    first_raw = await core.handle_payload(
+        encode_json_bytes(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "limited_op", "arguments": {"item": "alpha"}, "_meta": meta},
+            }
+        ),
+        context=ctx,
+    )
+    assert first_raw is not None
+    first_parsed = decode_json(first_raw)
+    assert "result" in first_parsed
+    if promoted:
+        task_id = first_parsed["result"]["task"]["taskId"]
+        completed = await core.task_store.wait_for_result(task_id, owner_id="t1:ana", timeout_s=2)
+        assert completed.result is not None
+        assert completed.result["content"][0]["text"] == "done:alpha"
+    else:
+        assert first_parsed["result"]["content"][0]["text"] == "done:alpha"
+    assert invocations == ["alpha"]
+
+    second_raw = await core.handle_payload(
+        encode_json_bytes(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "limited_op", "arguments": {"item": "beta"}, "_meta": meta},
+            }
+        ),
+        context=ctx,
+    )
+    assert second_raw is not None
+    second_parsed = decode_json(second_raw)
+    assert second_parsed["error"]["code"] == RATE_LIMITED
+    assert second_parsed["error"]["data"]["tool"] == "limited_op"
+    assert "Rate limit exceeded" in second_parsed["error"]["data"]["reason"]
+    assert invocations == ["alpha"]
+    tasks_for_owner, _ = await core.task_store.list_for_owner("t1:ana")
+    assert len(tasks_for_owner) == (1 if promoted else 0)
+
+
+def _litestar_style_guard(connection: Any, route_handler: Any) -> None:
+    _ = (connection, route_handler)
+
+
+async def _budget_guard(ctx: AgentContext) -> None:
+    _ = ctx
+    msg = "Turn budget exhausted"
+    raise BudgetExceededError(msg)
+
+
+async def _rate_guard(ctx: AgentContext) -> None:
+    _ = ctx
+    msg = "Burst quota exceeded"
+    raise RateLimitExceededError(msg)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("promoted", [False, True], ids=["sync", "promoted-task"])
+@pytest.mark.parametrize(
+    ("guard_factory", "expected_code", "expected_reason"),
+    [
+        (lambda: RequireRoles("admin"), PERMISSION_DENIED, "Caller lacks any required role"),
+        (lambda: _litestar_style_guard, PERMISSION_DENIED, "Guard requires an HTTP connection"),
+        (lambda: _rate_guard, RATE_LIMITED, "Burst quota exceeded"),
+        (lambda: _budget_guard, RATE_LIMITED, "Turn budget exhausted"),
+    ],
+    ids=["role-denied", "two-arg-no-conn", "rate-limit", "budget-exceeded"],
+)
+async def test_mcp_tool_guard_errors_map_to_typed_codes_before_confirmation_and_promotion(
+    promoted: bool,
+    guard_factory: Any,
+    expected_code: int,
+    expected_reason: str,
+) -> None:
+    """Guard failures return -32004 or -32005 before issuing confirmation tickets or creating tasks."""
+    gate = ConfirmationGate()
+    core = MCPCore(confirmation_gate=gate)
+    executed: list[str] = []
+
+    @tool(name="guarded_mutator", requires_confirmation=True, guards=(guard_factory(),))
+    def guarded_mutator() -> str:
+        executed.append("ran")
+        return "ok"
+
+    core.registry.register_tool(guarded_mutator)
+    viewer = AgentContext(identity=CallerIdentity(user_id="bob", tenant_id="t1", roles=("viewer",)))
+    meta: dict[str, Any] = {"io.modelcontextprotocol/task": True} if promoted else {}
+
+    resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            headers={"MCP-Protocol-Version": "2025-11-25"},
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {"name": "guarded_mutator", "arguments": {}, "_meta": meta},
+                }
+            ),
+            context=viewer,
+        )
+    )
+    assert resp.status == 200
+    parsed = decode_json(resp.body)
+    assert parsed["error"]["code"] == expected_code
+    assert parsed["error"]["data"]["tool"] == "guarded_mutator"
+    assert expected_reason in parsed["error"]["data"]["reason"]
+    assert executed == []
+    tasks_for_viewer, _ = await core.task_store.list_for_owner("t1:bob")
+    assert tasks_for_viewer == []
+
+
+@pytest.mark.anyio
+async def test_mcp_blob_precheck_rejects_oversized_base64() -> None:
+    """Binary media payloads exceeding max_blob_bytes fail before base64 decoding."""
+    core = MCPCore(config=MCPConfig(max_blob_bytes=4))
+
+    def big_image() -> BlobContent:
+        return BlobContent(type="image", data="QUJDREVGRw==", mimeType="image/png")
+
+    core.registry.register_tool(Tool(big_image, name="big_image", description="Returns oversized blob"))
+    resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            headers={
+                "MCP-Protocol-Version": "2026-07-28",
+                "Mcp-Method": "tools/call",
+                "Mcp-Name": "big_image",
+                "Accept": MCP_HTTP_ACCEPT,
+            },
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "big_image", "arguments": {}, "_meta": stateless_request_meta()},
+                }
+            ),
+        )
+    )
+    assert resp.status == 200
+    assert b"max_blob_bytes" in resp.body
+    await core.aclose()

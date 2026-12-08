@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import io
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from typing import Any
 
 import pytest
 
@@ -22,7 +23,6 @@ from vertebra.cli.theme import (
     SYM_WARNING,
     WARNING,
     Console,
-    console,
     get_shutdown_blocks,
     get_startup_blocks,
     register_shutdown_block,
@@ -81,22 +81,24 @@ def test_symbol_vocabulary_constants(symbol: str, expected: str) -> None:
     assert symbol == expected
 
 
-def test_console_success_contains_checkmark() -> None:
-    """Verify ``success()`` outputs a checkmark and message."""
+@pytest.mark.parametrize(
+    ("method_name", "message", "expected_glyph"),
+    [
+        ("success", "build complete", "✓"),
+        ("error", "something failed", "✗"),
+        ("warning", "careful here", "⚠"),
+        ("info", "starting server", "▸"),
+        ("step", "loading config", "·"),
+    ],
+    ids=["success", "error", "warning", "info", "step"],
+)
+def test_console_level_contains_glyph(method_name: str, message: str, expected_glyph: str) -> None:
+    """Verify semantic console output methods emit their expected glyph and message."""
     vc, buf = _make_console()
-    vc.success("build complete")
+    getattr(vc, method_name)(message)
     output = buf.getvalue()
-    assert "✓" in output
-    assert "build complete" in output
-
-
-def test_console_error_contains_cross() -> None:
-    """Verify ``error()`` outputs a cross and message."""
-    vc, buf = _make_console()
-    vc.error("something failed")
-    output = buf.getvalue()
-    assert "✗" in output
-    assert "something failed" in output
+    assert expected_glyph in output
+    assert message in output
 
 
 def test_console_error_with_hint() -> None:
@@ -107,33 +109,6 @@ def test_console_error_with_hint() -> None:
     assert "✗" in output
     assert "something failed" in output
     assert "try this instead" in output
-
-
-def test_console_warning_contains_symbol() -> None:
-    """Verify ``warning()`` outputs a warning symbol and message."""
-    vc, buf = _make_console()
-    vc.warning("careful here")
-    output = buf.getvalue()
-    assert "⚠" in output
-    assert "careful here" in output
-
-
-def test_console_info_contains_arrow() -> None:
-    """Verify ``info()`` outputs an arrow symbol and message."""
-    vc, buf = _make_console()
-    vc.info("starting server")
-    output = buf.getvalue()
-    assert "▸" in output
-    assert "starting server" in output
-
-
-def test_console_step_contains_bullet() -> None:
-    """Verify ``step()`` outputs a bullet and message."""
-    vc, buf = _make_console()
-    vc.step("loading config")
-    output = buf.getvalue()
-    assert "·" in output
-    assert "loading config" in output
 
 
 def test_console_blank_outputs_empty_line() -> None:
@@ -150,11 +125,6 @@ def test_console_raw_passes_through() -> None:
     vc.raw("hello world")
     output = buf.getvalue()
     assert "hello world" in output
-
-
-def test_module_console_singleton_exists() -> None:
-    """Verify the module-level ``console`` singleton is a ``Console``."""
-    assert isinstance(console, Console)
 
 
 def test_no_color_suppresses_ansi(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -184,22 +154,26 @@ def test_color_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     assert vc.no_color is False
 
 
-def test_register_startup_block() -> None:
-    """Verify registering and retrieving a startup block."""
-    register_startup_block("test-plugin", lambda: "hello")
-    blocks = get_startup_blocks()
+@pytest.mark.parametrize(
+    ("register", "getter", "name", "content"),
+    [
+        (register_startup_block, get_startup_blocks, "test-plugin", "hello"),
+        (register_shutdown_block, get_shutdown_blocks, "cleanup", "done"),
+    ],
+    ids=["startup", "shutdown"],
+)
+def test_register_block(
+    register: Callable[[str, Callable[[], Any]], None],
+    getter: Callable[[], list[tuple[str, Callable[[], Any]]]],
+    name: str,
+    content: str,
+) -> None:
+    """Verify registering and retrieving startup and shutdown blocks."""
+    register(name, lambda: content)
+    blocks = getter()
     assert len(blocks) == 1
-    assert blocks[0][0] == "test-plugin"
-    assert blocks[0][1]() == "hello"
-
-
-def test_register_shutdown_block() -> None:
-    """Verify registering and retrieving a shutdown block."""
-    register_shutdown_block("cleanup", lambda: "done")
-    blocks = get_shutdown_blocks()
-    assert len(blocks) == 1
-    assert blocks[0][0] == "cleanup"
-    assert blocks[0][1]() == "done"
+    assert blocks[0][0] == name
+    assert blocks[0][1]() == content
 
 
 def test_multiple_blocks_preserve_order() -> None:
@@ -219,24 +193,27 @@ def test_get_returns_copy() -> None:
     assert blocks1 is not blocks2
 
 
-def test_render_startup_blocks() -> None:
-    """Verify rendering startup blocks outputs provider content."""
-    register_startup_block("db", lambda: "PostgreSQL connected")
+@pytest.mark.parametrize(
+    ("register", "renderer", "name", "content"),
+    [
+        (register_startup_block, render_startup_blocks, "db", "PostgreSQL connected"),
+        (register_shutdown_block, render_shutdown_blocks, "cache", "flushed"),
+    ],
+    ids=["startup", "shutdown"],
+)
+def test_render_blocks(
+    register: Callable[[str, Callable[[], Any]], None],
+    renderer: Callable[[Console | None], None],
+    name: str,
+    content: str,
+) -> None:
+    """Verify rendering startup and shutdown blocks outputs provider content."""
+    register(name, lambda: content)
     vc, buf = _make_console()
-    render_startup_blocks(vc)
+    renderer(vc)
     output = buf.getvalue()
-    assert "db" in output
-    assert "PostgreSQL connected" in output
-
-
-def test_render_shutdown_blocks() -> None:
-    """Verify rendering shutdown blocks outputs provider content."""
-    register_shutdown_block("cache", lambda: "flushed")
-    vc, buf = _make_console()
-    render_shutdown_blocks(vc)
-    output = buf.getvalue()
-    assert "cache" in output
-    assert "flushed" in output
+    assert name in output
+    assert content in output
 
 
 def test_render_handles_exception_gracefully() -> None:
@@ -261,13 +238,6 @@ def test_render_skips_empty_content() -> None:
     render_startup_blocks(vc)
     output = buf.getvalue()
     assert "▸" not in output
-
-
-def test_status_context_manager_exists() -> None:
-    """Verify ``status()`` can be used as a context manager."""
-    vc, _ = _make_console()
-    with vc.status("working…"):
-        pass
 
 
 def test_status_non_tty_prints_message() -> None:

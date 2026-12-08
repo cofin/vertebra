@@ -15,6 +15,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 import vertebra
+import vertebra.framework as framework_pkg
 import vertebra.framework as vtb_framework
 from tests.unit._wire import StubRequester, SyncStubRequester, WireResponse, WireServer
 from vertebra import (
@@ -35,17 +36,13 @@ from vertebra.framework._app import HandlerInfo, State, _make_handler_id
 from vertebra.framework._router import Controller, Route, Router, get, handler_id, post
 from vertebra.framework.autowire import AutowireConfig, AutowireLoader
 from vertebra.framework.di import (
-    Dependency,
-    DIContext,
-    DIRegistry,
     NamedDependency,
     Provider,
     TypeDependency,
-    provide,
 )
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
 from vertebra.framework.params import Body, FromHeader, FromQuery, JSONBody, RequestBody
-from vertebra.framework.procedures import Procedure, ProcedureRouter, mutation, query
+from vertebra.framework.procedures import mutation, query
 from vertebra.framework.security import (
     AuthenticatedPrincipal,
     JWKSConfig,
@@ -62,24 +59,29 @@ from vertebra.server._handler_spec import compile_handler_table
 from vertebra.utils.serializers import decode_grpc_frame, encode_grpc_frame_into, encode_json_bytes
 
 
-def test_handler_id_stability_same_method_path_same_id() -> None:
-    assert _make_handler_id("GET", "/ping") == _make_handler_id("GET", "/ping")
+@pytest.mark.parametrize(
+    ("lhs", "rhs"),
+    [
+        (("GET", "/ping"), ("GET", "/ping")),
+        (("get", "/ping"), ("GET", "/ping")),
+    ],
+    ids=["same-method-and-path", "method-normalized-to-upper"],
+)
+def test_handler_id_stability_equal(lhs: tuple[str, str], rhs: tuple[str, str]) -> None:
+    assert _make_handler_id(*lhs) == _make_handler_id(*rhs)
 
 
-def test_handler_id_stability_different_method_different_id() -> None:
-    assert _make_handler_id("GET", "/ping") != _make_handler_id("POST", "/ping")
-
-
-def test_handler_id_stability_different_path_different_id() -> None:
-    assert _make_handler_id("GET", "/ping") != _make_handler_id("GET", "/pong")
-
-
-def test_handler_id_stability_case_sensitive_path() -> None:
-    assert _make_handler_id("GET", "/Ping") != _make_handler_id("GET", "/ping")
-
-
-def test_handler_id_stability_method_normalized_to_upper() -> None:
-    assert _make_handler_id("get", "/ping") == _make_handler_id("GET", "/ping")
+@pytest.mark.parametrize(
+    ("lhs", "rhs"),
+    [
+        (("GET", "/ping"), ("POST", "/ping")),
+        (("GET", "/ping"), ("GET", "/pong")),
+        (("GET", "/Ping"), ("GET", "/ping")),
+    ],
+    ids=["different-method", "different-path", "case-sensitive-path"],
+)
+def test_handler_id_stability_distinct(lhs: tuple[str, str], rhs: tuple[str, str]) -> None:
+    assert _make_handler_id(*lhs) != _make_handler_id(*rhs)
 
 
 def test_handler_id_stability_path_normalized_via_app_route() -> None:
@@ -275,33 +277,6 @@ class _ConstructorInjectedController(Controller):
     @query()
     def inspect_inherited_widget(self, widget_id: int) -> _WidgetDTO:
         return self.repo.fetch(widget_id)
-
-
-def test_clean_break_domain_exports_and_absence_of_legacy_defs() -> None:
-    """Verify Route, Controller, Procedure, and DI v3 symbols are exported and legacy names are absent."""
-    assert vertebra.Route is Route
-    assert vertebra.Controller is Controller
-    assert vertebra.Procedure is Procedure
-    assert vertebra.ProcedureRouter is ProcedureRouter
-    assert vertebra.Provider is Provider
-    assert vertebra.provide is provide
-    assert vertebra.Dependency is Dependency
-    assert vertebra.NamedDependency is NamedDependency
-    assert vertebra.TypeDependency is TypeDependency
-    assert vertebra.DIRegistry is DIRegistry
-    assert vertebra.DIContext is DIContext
-    assert vtb_framework.Route is Route
-    assert vtb_framework.Controller is Controller
-    assert vtb_framework.Procedure is Procedure
-    assert not hasattr(vertebra, "Provide")
-    assert not hasattr(vertebra, "Inject")
-    assert not hasattr(vertebra, "Container")
-    assert not hasattr(vertebra, "RouteDef")
-    assert not hasattr(vtb_framework, "RouteDef")
-    assert not hasattr(vtb_framework.procedures, "ProcedureDef")
-    assert not hasattr(vtb_framework.procedures, "procedure_query")
-    assert not hasattr(vtb_framework.procedures, "procedure_mutation")
-    assert not hasattr(vtb_framework.procedures, "procedure_subscription")
 
 
 @pytest.mark.anyio
@@ -952,18 +927,6 @@ async def test_jwks_verifier_fetch_failures_and_guards() -> None:
         guard.verify_header("Bearer test-token-placeholder")
 
 
-@pytest.mark.parametrize("module_name", ["vertebra", "vertebra.framework", "vertebra.framework._app"])
-def test_clean_rename_and_zero_app_alias(module_name: str) -> None:
-    """Verify App alias is removed from every public and internal namespace while Vertebra is exported."""
-    mod = importlib.import_module(module_name)
-    assert hasattr(mod, "App") is False
-    assert "App" not in getattr(mod, "__all__", ())
-    assert mod.Vertebra is Vertebra
-
-    with pytest.raises(ImportError):
-        exec(f"from {module_name} import App", {})
-
-
 @pytest.mark.parametrize(
     ("symbol_name", "expected_obj"),
     [
@@ -1401,3 +1364,11 @@ async def test_mounted_rpc_http_handler_supports_json_and_grpc_native_requests()
     assert decode_grpc_frame(grpc_resp.body, target_type=EchoOutput, format="application/grpc+json") == EchoOutput(
         reply="echo:hello"
     )
+
+
+@pytest.mark.parametrize("submodule_name", ["auth", "database", "realtime_auth", "storage", "vite"])
+def test_framework_package_lazy_submodule_exports(submodule_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """vertebra.framework resolves each lazy submodule name to that submodule through its module __getattr__."""
+    monkeypatch.delitem(vars(framework_pkg), submodule_name, raising=False)
+    assert submodule_name in framework_pkg.__all__
+    assert getattr(framework_pkg, submodule_name) is importlib.import_module(f"vertebra.framework.{submodule_name}")

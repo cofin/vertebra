@@ -7,7 +7,6 @@ Covers:
 - SQLSpec package public driver/result seams gate
 - Spanner SQLSpec adapter forbidden imports gate
 - Litestar `StoreQueueBackend` zero-vendor-import gate
-- Litestar queues `config.py` zero-function-scoped-import gate
 - SQLSpec `provider/` zero-`sqlite3`-import gate
 - BigQuery SQLSpec adapter zero-top-level-`pyarrow` gate
 """
@@ -209,19 +208,6 @@ def test_store_queue_backend_no_vendor_imports() -> None:
     for imp in imported_names:
         for prefix in forbidden_prefixes:
             assert not imp.startswith(prefix), f"Forbidden vendor import {imp} found in backend.py"
-
-
-def test_queues_config_has_no_function_scoped_imports() -> None:
-    """Verify src/py/vertebra/extensions/litestar/queues/config.py has zero function-scoped imports."""
-    config_path = _SRC_PY_ROOT / "vertebra" / "extensions" / "litestar" / "queues" / "config.py"
-    tree = ast.parse(config_path.read_text(encoding="utf-8"), filename=str(config_path))
-    nested_imports: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for child in ast.walk(node):
-                if isinstance(child, (ast.Import, ast.ImportFrom)):
-                    nested_imports.append(ast.dump(child))
-    assert nested_imports == []
 
 
 def test_provider_has_no_sqlite3_imports() -> None:

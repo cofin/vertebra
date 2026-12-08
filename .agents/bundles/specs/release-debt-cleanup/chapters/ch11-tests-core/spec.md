@@ -6,7 +6,7 @@ parent_flow: release-debt-cleanup
 title: "Core, Agent, and Integration Tests"
 description: "Cut low-signal tests, consolidate source scanners for chapter 12, and reorganize every Python test directory outside unit/db and unit/extensions to mirror the source layout."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -19,12 +19,12 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
-current_task: ch11-tests-core:t01
-last_verified_checkpoint: null
-last_reviewed_commit: null
+state_revision: 3
+current_task: null
+last_verified_checkpoint: 5883c08c
+last_reviewed_commit: 5883c08c
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
+updated_at: "2026-12-07T08:30:00Z"
 generated: { by: flow/0.36.0, at: "2026-12-06T03:50:00Z" }
 verified: []
 tags:
@@ -181,7 +181,7 @@ Path references outside tests that a move must update:
 
 ## 3. Documentation & OKF Knowledge Plan
 
-`[0/13 files documented]`
+`[13/13 files documented]`
 
 | Target | Task | Change |
 | --- | --- | --- |
@@ -218,37 +218,37 @@ Path references outside tests that a move must update:
 
 ### Low-Signal Cuts and Scanner Hand-Off
 
-- [ ] t01 — Consolidate import-boundary and source scanners into one file (tasks/t01-consolidate-source-scanners.md)
-- [ ] t02 — Delete framework and utils tombstone and export-pin tests (tasks/t02-delete-framework-tombstones.md)
-- [ ] t03 — Delete runtime existence, stubtest-covered, and duplicate-lint tests (tasks/t03-delete-runtime-existence-tests.md)
-- [ ] t04 — Delete the unused integration storage fixture package (tasks/t04-delete-dead-storage-fixtures.md)
-- [ ] t05 — Cut enumerated export pins, weak asserts, and embedder pins (tasks/t05-audit-export-pins-and-weak-asserts.md)
-- [ ] t06 — Parametrize sibling tests and fix environment hygiene (tasks/t06-parametrize-twins-and-env-hygiene.md)
+- [x] [68875c20] t01 — Consolidate import-boundary and source scanners into one file (tasks/t01-consolidate-source-scanners.md)
+- [x] [cc9d237a] t02 — Delete framework and utils tombstone and export-pin tests (tasks/t02-delete-framework-tombstones.md)
+- [x] [38f17337] t03 — Delete runtime existence, stubtest-covered, and duplicate-lint tests (tasks/t03-delete-runtime-existence-tests.md)
+- [x] [33a34fa1] t04 — Delete the unused integration storage fixture package (tasks/t04-delete-dead-storage-fixtures.md)
+- [x] [e43efc78] t05 — Cut enumerated export pins, weak asserts, and embedder pins (tasks/t05-audit-export-pins-and-weak-asserts.md)
+- [x] [adc0eead] t06 — Parametrize sibling tests and fix environment hygiene (tasks/t06-parametrize-twins-and-env-hygiene.md)
 
 ### Public Entry Points in Tests
 
-- [ ] t08 — Rewrite MCP and A2A tests through public entry points (tasks/t08-decouple-agent-tests-from-privates.md)
-- [ ] t09 — Rewrite server dispatch tests through public entry points (tasks/t09-decouple-server-tests-from-privates.md)
+- [x] [dfe6b8a7] t08 — Rewrite MCP and A2A tests through public entry points (tasks/t08-decouple-agent-tests-from-privates.md)
+- [x] [49d14084] t09 — Rewrite server dispatch tests through public entry points (tasks/t09-decouple-server-tests-from-privates.md)
 
 ### Catch-All Splits and Relocations
 
-- [ ] t10 — Split the agent core catch-all test file (tasks/t10-split-agent-core-tests.md)
-- [ ] t11 — Split agent runtime tests and move provider tests (tasks/t11-split-agent-runtime-and-providers.md)
-- [ ] t12 — Split the two MCP catch-all test files (tasks/t12-split-mcp-catch-all-tests.md)
-- [ ] t13 — Move remaining MCP and A2A tests into mirrored packages (tasks/t13-move-mcp-and-a2a-test-files.md)
-- [ ] t14 — Split the telemetry and platform catch-all test file (tasks/t14-split-telemetry-tests.md)
-- [ ] t15 — Split the framework subdomains catch-all test file (tasks/t15-split-framework-subdomain-tests.md)
-- [ ] t16 — Split server runner tests and redistribute ffi tests (tasks/t16-split-runner-and-ffi-tests.md)
-- [ ] t17 — Split the packaging and PGO catch-all test file (tasks/t17-split-packaging-tests.md)
-- [ ] t18 — Move DuckDB and embedder tests out of GCS token tests (tasks/t18-split-gcs-token-tests.md)
-- [ ] t19 — Relocate misplaced framework, codegen, and typing tests (tasks/t19-relocate-framework-misplaced-tests.md)
-- [ ] t20 — Relocate top-level unit test files into package directories (tasks/t20-relocate-top-level-unit-tests.md)
-- [ ] t21 — Move Litestar fast-path tests out of unit/server (tasks/t21-relocate-litestar-server-tests.md)
+- [x] [295f4f31] t10 — Split the agent core catch-all test file (tasks/t10-split-agent-core-tests.md)
+- [x] [b93a97f6] t11 — Split agent runtime tests and move provider tests (tasks/t11-split-agent-runtime-and-providers.md)
+- [x] [82b80d42] t12 — Split the two MCP catch-all test files (tasks/t12-split-mcp-catch-all-tests.md)
+- [x] [d31521a2] t13 — Move remaining MCP and A2A tests into mirrored packages (tasks/t13-move-mcp-and-a2a-test-files.md)
+- [x] [e465c561] t14 — Split the telemetry and platform catch-all test file (tasks/t14-split-telemetry-tests.md)
+- [x] [8118424e] t15 — Split the framework subdomains catch-all test file (tasks/t15-split-framework-subdomain-tests.md)
+- [x] [b9a82a5f] t16 — Split server runner tests and redistribute ffi tests (tasks/t16-split-runner-and-ffi-tests.md)
+- [x] [47101101] t17 — Split the packaging and PGO catch-all test file (tasks/t17-split-packaging-tests.md)
+- [x] [e46aba4d] t18 — Move DuckDB and embedder tests out of GCS token tests (tasks/t18-split-gcs-token-tests.md)
+- [x] [c100c36c] t19 — Relocate misplaced framework, codegen, and typing tests (tasks/t19-relocate-framework-misplaced-tests.md)
+- [x] [5390be06] t20 — Relocate top-level unit test files into package directories (tasks/t20-relocate-top-level-unit-tests.md)
+- [x] [292bf21c] t21 — Move Litestar fast-path tests out of unit/server (tasks/t21-relocate-litestar-server-tests.md)
 
 ### Owner-Approved Deletions and Docs
 
-- [ ] t22 — Delete config text pins and style source scanners (tasks/t22-delete-config-pins-and-style-scanners.md)
-- [ ] t23 — Sync the test matrix chapter and changelog (tasks/t23-sync-test-docs-and-changelog.md)
+- [x] [6e490652] t22 — Delete config text pins and style source scanners (tasks/t22-delete-config-pins-and-style-scanners.md)
+- [x] [d8bd7d6e] t23 — Sync the test matrix chapter and changelog (tasks/t23-sync-test-docs-and-changelog.md)
 
 ### Task Order
 
@@ -272,7 +272,7 @@ Full `make py-test` and `make check` run only at `/flow:finish`. CI also runs My
 
 ## 6. Current State & Remaining Plan Snapshot
 
-All 22 tasks are planned (`0` blocked, `0` deferred) and none has started. PA-26 is approved and `t22` is pending. Execution starts with `t01` to `t04` once chapters 1, 2, 7, 8, and 10 are complete. Pytest settings come from `pyproject.toml` [^pyproject].
+All 22 tasks are completed and dual-reviewed at `5883c08c` (`22` completed, `0` pending, `0` blocked, `0` deferred) with Fast Chapter Gate passing (`ruff` clean, strict `mypy src/py/tests/unit` 0 errors across 442 files, `807 passed` across remediated suites, and `review_setup validate` passing). Pytest settings come from `pyproject.toml` [^pyproject].
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root cleanup spec, R7, and Owner Approval Register.
 [^scout-tests-other]: `.agents/bundles/specs/release-debt-cleanup/research/scout-tests-other.md` — Scout audit: Core, Agent, and Integration Tests.

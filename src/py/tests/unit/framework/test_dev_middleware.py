@@ -25,11 +25,6 @@ def middleware(type_bridge: TypeBridge) -> DevMiddleware:
     return DevMiddleware(app, type_bridge)
 
 
-def test_broadcast_hmr_event_to_empty_clients() -> None:
-    _ws_clients.clear()
-    broadcast_hmr_event({"type": "test"})
-
-
 def test_broadcast_hmr_event_delivers_to_queue() -> None:
     _ws_clients.clear()
     q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()

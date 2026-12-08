@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, cast, get_type_hints
 import pytest
 
 import vertebra
-import vertebra.framework
 from vertebra._vertebra import Request
 from vertebra.framework._app import Vertebra
 from vertebra.framework._plugins import InitPlugin
@@ -65,73 +64,6 @@ class _PluginService:
 
     def __init__(self, tag: str) -> None:
         self.tag = tag
-
-
-_EXPECTED_NEW_EXPORTS: tuple[str, ...] = (
-    "Body",
-    "BodyKwarg",
-    "CookieParameter",
-    "DIContext",
-    "DIRegistry",
-    "Dependency",
-    "FromCookie",
-    "FromHeader",
-    "FromPath",
-    "FromQuery",
-    "HeaderParameter",
-    "JSONBody",
-    "KwargDefinition",
-    "LayerParameters",
-    "MsgPackBody",
-    "NamedDependency",
-    "ParameterKwarg",
-    "PathParameter",
-    "PreparedDIContext",
-    "Provider",
-    "ProviderKind",
-    "ProviderPlan",
-    "QueryParameter",
-    "RawBody",
-    "RequestBody",
-    "SkipValidation",
-    "State",
-    "TypeDependency",
-    "head",
-    "options",
-    "provide",
-    "route",
-)
-
-_REMOVED_LEGACY_EXPORTS: tuple[str, ...] = (
-    "Container",
-    "DependencyGraph",
-    "FromBody",
-    "Inject",
-    "Parameter",
-    "Provide",
-)
-
-
-@pytest.mark.parametrize("target_module", [vertebra, vertebra.framework])
-@pytest.mark.parametrize("symbol", _EXPECTED_NEW_EXPORTS)
-def test_clean_break_exports_present(target_module: Any, symbol: str) -> None:
-    """Top-level vertebra and vertebra.framework lazily export DI v3, State, and unified params."""
-    assert symbol in target_module.__all__
-    value = getattr(target_module, symbol)
-    assert value is not None
-
-
-@pytest.mark.parametrize("target_module", [vertebra, vertebra.framework])
-@pytest.mark.parametrize("legacy_symbol", _REMOVED_LEGACY_EXPORTS)
-def test_clean_break_legacy_di_exports_removed(target_module: Any, legacy_symbol: str) -> None:
-    """Legacy DI v2 symbols are removed from vertebra and vertebra.framework."""
-    assert legacy_symbol not in target_module.__all__
-    assert not hasattr(target_module, legacy_symbol)
-
-
-def test_framework_lazy_modules_includes_params() -> None:
-    """vertebra.framework.__lazy_modules__ includes vertebra.framework.params."""
-    assert "vertebra.framework.params" in vertebra.framework.__lazy_modules__
 
 
 def test_state_subclass_contract_and_app_seed() -> None:

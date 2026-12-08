@@ -10,11 +10,11 @@ import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, ClassVar, cast
 
 import pytest
 
-import vertebra
 from vertebra._vertebra import (
     ArrowCursor,
     AsyncGcpIdTokenCache,
@@ -31,6 +31,7 @@ from vertebra._vertebra import (
     encode_oracle_vector_f32,
     encode_pgvector_f32,
 )
+from vertebra._vertebra import AsyncGcpTokenCache as CoreAsyncGcpTokenCache
 from vertebra.db.adapters.bigquery import BigQueryEmbeddingPushdown
 from vertebra.db.adapters.oracle import OracleEmbeddingPushdown
 from vertebra.db.adapters.postgres import PostgresEmbeddingPushdown
@@ -78,21 +79,12 @@ class _FakeTokenCache:
 
 
 def test_clean_domain_naming_and_default_factory() -> None:
-    """Verify Embedder() returns VertexEmbedder('gemini-embedding-001', dimensions=768) and exports clean names."""
+    """Verify Embedder() returns VertexEmbedder('gemini-embedding-001', dimensions=768)."""
     emb = Embedder()
     assert isinstance(emb, VertexEmbedder)
     assert isinstance(emb, Embedder)
     assert emb.model == "gemini-embedding-001"
     assert emb.dimensions == 768
-
-    assert vertebra.Embedder is Embedder
-    assert vertebra.VectorView is VectorView
-    assert vertebra.VectorBatchView is VectorBatchView
-    assert "vertebra.embeddings" in vertebra.__lazy_modules__
-    assert all(
-        not exported_name.endswith("Bridge") and "GrpcBridge" not in exported_name
-        for exported_name in vertebra.embeddings.__all__
-    )
 
 
 @pytest.mark.anyio
@@ -412,10 +404,6 @@ def test_postgres_sql_expression_model_binding_and_clean_break() -> None:
         pushdown.sql_expr("content); DROP TABLE docs")
     with pytest.raises(ValueError):
         PostgresEmbeddingPushdown(_SelectPort([]), model="")
-    assert all(
-        not hasattr(vertebra.embeddings, name)
-        for name in ("BigQueryEmbedder", "SpannerEmbedder", "AlloyDbEmbedder", "OracleEmbedder")
-    )
     result = subprocess.run(
         [
             sys.executable,
@@ -717,9 +705,6 @@ async def test_gemini_embedder_multimodal_preserves_full_inline_data_and_rust_ht
     assert raw_media in recorded_bodies[0]
     assert b"architecture-diagram" in recorded_bodies[0]
     assert expected_b64 not in recorded_bodies[0]
-
-    assert hasattr(vertebra._vertebra, "gcp_http2_post_async")
-    assert hasattr(vertebra._vertebra, "gcp_http2_post_sync")
 
     called_native: list[tuple[str, dict[str, str], bytes]] = []
 
@@ -1361,3 +1346,27 @@ def test_vertex_embedder_microbatch_drain_starts_outside_queue_lock_under_eager_
     vectors = asyncio.run(run())
     assert [vector.dimensions for vector in vectors] == [4] * 6
     assert _LockProbingVertexEmbedder.lock_probes == [True, True]
+
+
+def test_google_embedder_uses_vertebra_gcp_token_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify VertexEmbedder resolves and caches CoreAsyncGcpTokenCache."""
+    adc_path = tmp_path / "embedder_adc.json"
+    adc_path.write_text(
+        json.dumps(
+            {
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(adc_path))
+    embedder = VertexEmbedder("gemini-embedding-001", project="test-proj")
+    resolved_cache = embedder._ensure_token_cache()
+    assert isinstance(resolved_cache, CoreAsyncGcpTokenCache)
+    assert embedder._ensure_token_cache() is resolved_cache

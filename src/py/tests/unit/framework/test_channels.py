@@ -27,7 +27,9 @@ from vertebra.db.adapters.spanner.change_stream import AsyncSpannerChangeStreamS
 from vertebra.db.driver.capabilities import (
     NotificationEvent,
 )
-from vertebra.framework.channels import ChannelBus
+from vertebra.framework._app import Vertebra
+from vertebra.framework.channels import ChannelBus, ChannelsBackend, ChannelsPlugin
+from vertebra.framework.di import Provider
 from vertebra.server._channels import ChannelBus as ServerChannelBus
 from vertebra.utils.serializers import (
     decode_json,
@@ -359,3 +361,64 @@ async def test_channel_bus_pumps_propagate_failure_and_cancellation() -> None:
         await ChannelBus(change_feed=feed).pump_notifications(remote)
     await bus.pump_notifications()
     await bus.pump_change_source()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("state_key", "dependency_key"),
+    [
+        ("channels", "channels"),
+        ("event_bus", "event_bus"),
+    ],
+)
+async def test_channels_plugin_setup_and_shutdown(state_key: str, dependency_key: str) -> None:
+    """Verify ChannelsPlugin wires ChannelsBackend into state, DI, plugin registry, and shutdown hooks."""
+    plugin = ChannelsPlugin(
+        backend="memory",
+        history=10,
+        state_key=state_key,
+        dependency_key=dependency_key,
+    )
+    app = Vertebra(plugins=[plugin])
+
+    assert plugin in app.plugins.init
+    assert app.plugins.get(ChannelsPlugin) is plugin
+    assert isinstance(app.state[state_key], ChannelsBackend)
+    assert app.state[state_key] is plugin.backend
+    assert dependency_key in app.dependencies
+    assert app.dependencies[dependency_key].scope == "app"
+    assert app.dependency_context is not None
+    assert await app.dependency_context.solve(dependency_key) is plugin.backend
+
+    await plugin.backend.on_startup()
+    await plugin.backend.publish(b"hello", ["orders"])
+    assert await plugin.backend.get_history("orders") == [b"hello"]
+
+    await app.shutdown()
+    assert plugin.backend._running is False
+
+
+@pytest.mark.anyio
+async def test_channels_plugin_preserves_existing_dependency() -> None:
+    """Verify ChannelsPlugin preserves an existing user-defined channels dependency via setdefault."""
+    custom_bus = ChannelBus(history=2)
+    plugin = ChannelsPlugin(backend="memory", history=5)
+    app = Vertebra(
+        dependencies={"channels": Provider.value(custom_bus, key="channels", scope="app")},
+        plugins=[plugin],
+    )
+
+    assert app.dependency_context is not None
+    assert await app.dependency_context.solve("channels") is custom_bus
+    assert app.state["channels"] is plugin.backend
+    await app.shutdown()
+
+
+@pytest.mark.anyio
+async def test_channels_plugin_registers_typed_backend_and_bus() -> None:
+    """ChannelsPlugin exposes its backend and bus by type."""
+    app = Vertebra(plugins=[ChannelsPlugin(backend="memory", history=4)])
+    assert app.dependency_context is not None
+    assert isinstance(app.dependency_context.solve_sync(ChannelsBackend), ChannelsBackend)
+    assert isinstance(app.dependency_context.solve_sync(ChannelBus), ChannelBus)
+    await app.shutdown()
