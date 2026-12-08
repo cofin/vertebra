@@ -38,6 +38,7 @@ COMPANION_PACKAGES: tuple[str, ...] = (
     "mysql",
     "bigquery",
     "databricks",
+    "db2",
     "mssql",
     "spanner",
     "duckdb",
@@ -53,6 +54,7 @@ SDIST_VERIFIED_PACKAGES: tuple[str, ...] = (
     "bigquery",
     "bundler",
     "databricks",
+    "db2",
     "oracle",
     "postgres",
     "spanner",
@@ -424,7 +426,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     install_parser.add_argument("--python", type=Path, default=None)
     install_parser.add_argument("--no-stage-editable", action="store_true")
 
-    verify_parser = subparsers.add_parser("verify", help="Verify all 15 prebuilt wheels and isolation contracts.")
+    verify_parser = subparsers.add_parser("verify", help="Verify all 16 prebuilt wheels and isolation contracts.")
     verify_parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     verify_parser.add_argument("--wheel-dir", type=Path, required=True)
     verify_parser.add_argument("--sdist-dir", type=Path, required=True)

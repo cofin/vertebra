@@ -1,0 +1,43 @@
+[package]
+name = "vertebra-db2"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.98.1"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native pure-Rust IBM Db2 LUW (DRDA) client extension for Vertebra"
+
+[lib]
+name = "_db2"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
+chrono = { workspace = true }
+justybase-db2 = "=0.1.0-alpha.3"
+pyo3 = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+vertebra-core = { path = "../vertebra-core", default-features = false }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "pyo3", "rustls-provider"] }
+
+[build-dependencies]
+pyo3-build-config = { workspace = true }
+
+[dev-dependencies]
+pyo3 = { workspace = true, features = ["auto-initialize"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

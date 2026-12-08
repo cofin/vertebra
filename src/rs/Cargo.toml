@@ -12,6 +12,7 @@ members = [
     "vertebra-mssql",
     "vertebra-spanner",
     "vertebra-databricks",
+    "vertebra-db2",
     "vertebra-duckdb",
     "vertebra-mongodb",
     "vertebra-oracle",

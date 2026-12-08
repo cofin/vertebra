@@ -22,6 +22,7 @@ _GIL_EXEMPT_MODULES: tuple[str, ...] = (
     "vertebra._mysql",
     "vertebra._bigquery",
     "vertebra._databricks",
+    "vertebra._db2",
     "vertebra._mongodb",
     "vertebra._mssql",
     "vertebra._oracle",
@@ -98,6 +99,18 @@ _ORACLE_CLASSES: tuple[str, ...] = (
     "SyncOracleListener",
     "AsyncOracleListener",
 )
+_DB2_CLASSES: tuple[str, ...] = (
+    "SyncDb2Client",
+    "AsyncDb2Client",
+    "SyncDb2Pool",
+    "AsyncDb2Pool",
+    "SyncDb2Cursor",
+    "AsyncDb2Cursor",
+    "SyncDb2LobReader",
+    "AsyncDb2LobReader",
+    "SyncDb2ArrowStream",
+    "AsyncDb2ArrowStream",
+)
 _IMMUTABLE_PYCLASSES: tuple[tuple[str, str], ...] = (
     *(
         ("vertebra._vertebra", cls_name)
@@ -133,6 +146,7 @@ _IMMUTABLE_PYCLASSES: tuple[tuple[str, str], ...] = (
             "AsyncDatabricksCursor",
         )
     ),
+    *(("vertebra._db2", cls_name) for cls_name in _DB2_CLASSES),
     *(("vertebra._mssql", cls_name) for cls_name in ("SyncMSSQLClient", "AsyncMSSQLClient")),
     *(("vertebra._mongodb", cls_name) for cls_name in _MONGODB_CLASSES),
     *(("vertebra._oracle", cls_name) for cls_name in _ORACLE_CLASSES),

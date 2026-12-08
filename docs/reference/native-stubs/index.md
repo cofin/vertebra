@@ -7,7 +7,7 @@ Low-level Rust classes and functions declared in PEP 561 `.pyi` stub files acros
 | **[Core Runtime & Protocol Views](core.md)** | `vertebra._vertebra` request and response views, protocol scopes, and the shared-memory cache. |
 | **[Outbound HTTP & Provider Streams](http.md)** | `vertebra._vertebra` pooled HTTP clients, SigV4 signing, model provider streams, and the HTTP client exceptions. |
 | **[Bundler & QuickJS SSR](bundler.md)** | `vertebra._bundler` asset bundling, the QuickJS SSR pool, and declaration generation. |
-| **[Storage & Database Drivers](data.md)** | `vertebra._storage`, BigQuery, Spanner, Databricks, DuckDB, MongoDB, SQL, Redis, and Valkey clients. |
+| **[Storage & Database Drivers](data.md)** | `vertebra._storage`, BigQuery, Spanner, Databricks, Db2, DuckDB, MongoDB, SQL, Redis, and Valkey clients. |
 
 | Native Module | Backing Crate | Scope |
 | --- | --- | --- |
@@ -16,6 +16,7 @@ Low-level Rust classes and functions declared in PEP 561 `.pyi` stub files acros
 | **`vertebra._storage`** | `vertebra-storage` | Sync and async object storage backed by Rust `object_store` and Tokio. |
 | **`vertebra._bigquery`** | `vertebra-bigquery` | BigQuery REST v2 queries and Storage Read/Write gRPC streams. |
 | **`vertebra._databricks`** | `vertebra-databricks` | Databricks SQL Statement Execution REST v2.0 and HiveServer2 Thrift over HTTP client with Arrow SHM output. |
+| **`vertebra._db2`** | `vertebra-db2` | Pure-Rust IBM Db2 LUW DRDA client, connection pools, native cursors, progressive LOB streams, and shared-memory Arrow export. |
 | **`vertebra._duckdb`** | `vertebra-duckdb` | Bundled DuckDB 2.0 client with shared-memory Arrow output. |
 | **`vertebra._mongodb`** | `vertebra-mongodb` | Pure-Rust MongoDB document and command client with typed BSON, raw batch cursors, and shared-memory Arrow export. |
 | **`vertebra._mssql`** | `vertebra-mssql` | SQL Server TDS 7.4 client with bulk load and Arrow output. |

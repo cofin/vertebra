@@ -156,6 +156,10 @@ jobs:
             path: src/rs/vertebra-databricks
             module: vertebra._databricks
             exports: SyncDatabricksClient AsyncDatabricksClient SyncDatabricksCursor AsyncDatabricksCursor
+          - name: db2
+            path: src/rs/vertebra-db2
+            module: vertebra._db2
+            exports: SyncDb2Client AsyncDb2Client SyncDb2Pool AsyncDb2Pool
           - name: duckdb
             path: src/rs/vertebra-duckdb
             module: vertebra._duckdb
@@ -331,7 +335,7 @@ jobs:
       - name: Build source distributions
         run: |
           uv build --sdist --out-dir dist
-          for package in bigquery bundler databricks duckdb mongodb mssql mysql oracle postgres redis spanner sqlite storage valkey; do
+          for package in bigquery bundler databricks db2 duckdb mongodb mssql mysql oracle postgres redis spanner sqlite storage valkey; do
             uv build "src/rs/vertebra-$package" --sdist --out-dir dist
           done
       - uses: actions/upload-artifact@v7
@@ -372,8 +376,8 @@ jobs:
           version=$(uv run --no-project --python 3.12 python -c "from pathlib import Path; print(next(Path('dist').glob('vertebra_core-*.whl')).name.split('-')[1])")
           uv venv --managed-python --python 3.12 "$RUNNER_TEMP/wheel-smoke"
           py_bin="$RUNNER_TEMP/wheel-smoke/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}"
-          uv pip install --python "$py_bin" --no-index --no-deps --find-links "$GITHUB_WORKSPACE/dist" vertebra-core vertebra-bigquery vertebra-bundler vertebra-databricks vertebra-duckdb vertebra-mongodb vertebra-mssql vertebra-mysql vertebra-oracle vertebra-postgres vertebra-redis vertebra-spanner vertebra-sqlite vertebra-storage vertebra-valkey
-          uv pip install --python "$py_bin" --only-binary :all: --find-links "$GITHUB_WORKSPACE/dist" "vertebra-core[bigquery,bundler,databricks,duckdb,mongodb,mssql,mysql,oracle,postgres,redis,spanner,sqlite,storage,valkey]==$version"
+          uv pip install --python "$py_bin" --no-index --no-deps --find-links "$GITHUB_WORKSPACE/dist" vertebra-core vertebra-bigquery vertebra-bundler vertebra-databricks vertebra-db2 vertebra-duckdb vertebra-mongodb vertebra-mssql vertebra-mysql vertebra-oracle vertebra-postgres vertebra-redis vertebra-spanner vertebra-sqlite vertebra-storage vertebra-valkey
+          uv pip install --python "$py_bin" --only-binary :all: --find-links "$GITHUB_WORKSPACE/dist" "vertebra-core[bigquery,bundler,databricks,db2,duckdb,mongodb,mssql,mysql,oracle,postgres,redis,spanner,sqlite,storage,valkey]==$version"
       - name: Smoke test wheel-installed vtb run
         shell: bash
         run: |
@@ -402,6 +406,7 @@ jobs:
                   "SyncDatabricksCursor",
                   "AsyncDatabricksCursor",
               ),
+              "db2": ("SyncDb2Client", "AsyncDb2Client", "SyncDb2Pool", "AsyncDb2Pool"),
               "duckdb": ("SyncDuckDBClient", "AsyncDuckDBClient"),
               "mongodb": (
                   "SyncMongoDBClient",
@@ -488,6 +493,7 @@ jobs:
           assert not hasattr(_vertebra, "Bundler")
           assert not hasattr(_vertebra, "SyncBigQueryClient")
           assert not hasattr(_vertebra, "SyncDatabricksClient")
+          assert not hasattr(_vertebra, "SyncDb2Client")
           assert not hasattr(_vertebra, "SyncDuckDBClient")
           assert not hasattr(_vertebra, "SyncMongoDBClient")
           assert not hasattr(_vertebra, "SyncMSSQLClient")
@@ -603,6 +609,7 @@ jobs:
           - bigquery
           - bundler
           - databricks
+          - db2
           - duckdb
           - mongodb
           - mssql

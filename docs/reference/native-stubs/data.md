@@ -97,6 +97,52 @@ these through [`vertebra.storage`](../storage.md) and [`vertebra.db`](../db.md).
       summary: false
       show_signature: false
 
+## IBM Db2 LUW
+
+`vertebra._db2` exposes synchronous and asynchronous IBM Db2 LUW DRDA clients, connection pools, native cursors, progressive LOB readers, and shared-memory Arrow batch streams.
+
+::: vertebra._db2.SyncDb2Client
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
+::: vertebra._db2.AsyncDb2Client
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
+::: vertebra._db2.SyncDb2Pool
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
+::: vertebra._db2.AsyncDb2Pool
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
+::: vertebra._db2.SyncDb2Cursor
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
+::: vertebra._db2.AsyncDb2Cursor
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
 ## DuckDB
 
 ::: vertebra._duckdb.SyncDuckDBClient

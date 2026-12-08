@@ -78,6 +78,11 @@ def _make_report(
             frozenset({"mysql", "mariadb", "mssql", "oracle", "sqlite"}),
         ),
         (
+            {"VERTEBRA_CONFORMANCE_ENGINES": "db2"},
+            True,
+            frozenset({"db2"}),
+        ),
+        (
             {"VERTEBRA_CONFORMANCE_ENGINES": "mongodb"},
             True,
             frozenset({"mongodb"}),
@@ -134,7 +139,7 @@ def test_conformance_gate_from_environ_valid_inputs(
         ),
         (
             {"VERTEBRA_CONFORMANCE_ENGINES": "mysql, informix"},
-            r"Allowed engines: duckdb, mariadb, mongodb, mssql, mysql, oracle, redis, sqlite, valkey",
+            r"Allowed engines: db2, duckdb, mariadb, mongodb, mssql, mysql, oracle, redis, sqlite, valkey",
         ),
     ],
 )
@@ -225,6 +230,8 @@ def test_conformance_gate_record_and_failures_detect_skips_xfails_and_zero_runs(
         ("oracle", {}, "oracle_26ai_service"),
         ("oracle", {"VERTEBRA_CONFORMANCE_ORACLE_VERSION": "23ai"}, "oracle_26ai_service"),
         ("oracle", {"VERTEBRA_CONFORMANCE_ORACLE_VERSION": "26ai"}, "oracle_26ai_service"),
+        ("db2", {}, "db2_service"),
+        ("db2", {"VERTEBRA_CONFORMANCE_DB2_VERSION": "12.1"}, "db2_service"),
     ],
 )
 def test_service_version_matrix_resolves_fixture_names(
@@ -260,6 +267,11 @@ def test_service_version_matrix_resolves_fixture_names(
             {"VERTEBRA_CONFORMANCE_ORACLE_VERSION": "19c"},
             r"Allowed versions: 23ai, 26ai",
         ),
+        (
+            "db2",
+            {"VERTEBRA_CONFORMANCE_DB2_VERSION": "9.7"},
+            r"Allowed versions: 12\.1",
+        ),
     ],
 )
 def test_service_version_matrix_rejects_unknown_family_or_version(
@@ -279,6 +291,7 @@ def test_service_version_matrix_rejects_unknown_family_or_version(
         ("db/test_mysql_native.py", ("mysql", "mariadb")),
         ("db/test_mssql_native.py", ("mssql",)),
         ("db/test_oracle_native.py", ("oracle",)),
+        ("db/test_db2_native.py", ("db2",)),
     ],
 )
 def test_native_integration_suites_declare_driver_engine_markers_and_no_for_loops_in_tests(
