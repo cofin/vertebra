@@ -29,6 +29,7 @@ from vertebra.db import (
 from vertebra.db.adapters.bigquery import BigQueryConfig
 from vertebra.db.adapters.databricks import DatabricksConfig
 from vertebra.db.adapters.datafusion import DataFusionConfig, DataFusionEngine
+from vertebra.db.adapters.db2 import Db2Config
 from vertebra.db.adapters.duckdb import DuckDBConfig
 from vertebra.db.adapters.mongodb import MongoDBConfig
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
@@ -65,6 +66,8 @@ from vertebra.typing import reset_dependency_cache
         ("databricks+vtb://tok@adb-1.azuredatabricks.net?warehouse_id=wh1", DatabricksConfig),
         ("mongodb://localhost:27017/appdb", MongoDBConfig),
         ("mongodb+srv://cluster0.example.mongodb.net/appdb", MongoDBConfig),
+        ("db2://db2inst1:secret@localhost:50000/testdb", Db2Config),
+        ("db2s://db2inst1:secret@localhost:50001/testdb", Db2Config),
         ("spanner://projects/p/instances/i/databases/d", SpannerConfig),
         ("spangres://projects/p/instances/i/databases/d", SpannerConfig),
         ("spanner+googlesql://projects/p/instances/i/databases/d", SpannerConfig),
@@ -105,6 +108,7 @@ def test_registry_parse_url_executes_zero_eager_driver_imports() -> None:
         "bigquery://proj/ds",
         "databricks://tok@adb-1.azuredatabricks.net?http_path=/sql/1.0/warehouses/wh1",
         "mongodb://localhost:27017/appdb",
+        "db2://db2inst1:secret@localhost:50000/testdb",
         "spanner://projects/p/instances/i/databases/d",
         "redis://localhost:6379/0",
         "valkey://localhost:6379/0",
@@ -140,6 +144,7 @@ def test_registry_parse_url_executes_zero_eager_driver_imports() -> None:
         assert "vertebra.db.adapters.bigquery.driver" not in sys.modules
         assert "vertebra.db.adapters.databricks.driver" not in sys.modules
         assert "vertebra.db.adapters.mongodb.driver" not in sys.modules
+        assert "vertebra.db.adapters.db2.driver" not in sys.modules
     finally:
         for name in list(sys.modules):
             if name == "vertebra.db" or name.startswith("vertebra.db."):
@@ -322,6 +327,7 @@ _ADAPTER_ENGINES: tuple[str, ...] = (
     "bigquery",
     "databricks",
     "mongodb",
+    "db2",
     "spanner",
     "redis",
     "valkey",
@@ -615,3 +621,57 @@ def test_mongodb_registry_url_dispatch(
         assert isinstance(async_drv, async_cls)
     finally:
         reset_dependency_cache("vertebra._mongodb")
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_tls", "expected_port"),
+    [
+        ("db2://db2inst1:secret@localhost:50000/testdb", False, 50_000),
+        ("db2s://db2inst1:secret@localhost:50001/testdb", True, 50_001),
+        ("db2://db2inst1:secret@localhost/testdb?security=SSL", True, 50_001),
+    ],
+    ids=["db2-plain", "db2s-tls", "db2-security-ssl"],
+)
+def test_db2_registry_url_dispatch(
+    url: str,
+    expected_tls: bool,
+    expected_port: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Db2 adapter exports and registry dispatch resolve both schemes lazily without importing vertebra._db2."""
+    monkeypatch.setitem(sys.modules, "vertebra._db2", None)
+    reset_dependency_cache("vertebra._db2")
+    try:
+        adapter_mod = importlib.import_module("vertebra.db.adapters.db2")
+        assert adapter_mod.__all__ == (
+            "DB2_DIALECT_TAG",
+            "ArrowCursor",
+            "AsyncDb2Driver",
+            "AsyncDb2Pool",
+            "Db2Config",
+            "Db2Core",
+            "SyncDb2Driver",
+            "SyncDb2Pool",
+        )
+        assert SCHEME_REGISTRY["db2"] is Db2Config
+        assert SCHEME_REGISTRY["db2s"] is Db2Config
+
+        parsed = DatabaseRegistry.parse_url(url)
+        assert isinstance(parsed, Db2Config)
+        assert parsed.dialect_tag == 15
+        assert parsed.database == "testdb"
+        assert parsed.effective_tls_enabled is expected_tls
+        assert parsed.effective_port == expected_port
+
+        sync_cls, async_cls = parsed.resolve_driver_classes()
+        assert sync_cls.__name__ == "SyncDb2Driver"
+        assert async_cls.__name__ == "AsyncDb2Driver"
+
+        reg = DatabaseRegistry()
+        reg.register("db2", url)
+        sync_drv = reg.get_sync_driver("db2")
+        async_drv = reg.get_driver("db2")
+        assert isinstance(sync_drv, sync_cls)
+        assert isinstance(async_drv, async_cls)
+    finally:
+        reset_dependency_cache("vertebra._db2")

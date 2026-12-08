@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import os
+import platform
 import socket
 import struct
 from collections.abc import Generator, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 import pytest
 
 from tests.integration.conformance_gate import ConformanceGate, ServiceVersionMatrix
+from vertebra.db.adapters.db2 import Db2Config
 from vertebra.db.adapters.mongodb import MongoDBConfig, SyncMongoDBDriver
 from vertebra.db.adapters.mssql import MSSQLConfig
 from vertebra.db.adapters.mysql import MySQLConfig, SyncMySQLDriver
@@ -26,6 +29,7 @@ from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from pytest_databases._service import DockerService
+    from pytest_databases.docker.db2 import Db2Service
     from pytest_databases.docker.mariadb import MariaDBService
     from pytest_databases.docker.mongodb import MongoDBService
     from pytest_databases.docker.mssql import MSSQLService
@@ -455,6 +459,28 @@ def vtb_mssql_config(request: pytest.FixtureRequest) -> MSSQLConfig:
         password=mssql_service.password,
         database=mssql_service.database,
         trust_server_certificate=True,
+    )
+
+
+@pytest.fixture
+def vtb_db2_config(request: pytest.FixtureRequest) -> Db2Config:
+    """Return a Db2Config wired to the version-selected pytest-databases Db2 container."""
+    machine = platform.machine().lower()
+    if machine not in {"x86_64", "amd64"}:
+        pytest.skip(f"IBM Db2 container image requires linux/amd64 (host architecture: {machine})")
+    fixture_name = ServiceVersionMatrix.fixture_name("db2", os.environ)
+    db2_service: Db2Service = request.getfixturevalue(fixture_name)
+    quoted_user = quote(db2_service.username, safe="")
+    quoted_password = quote(db2_service.password, safe="")
+    quoted_database = quote(db2_service.db_name, safe="")
+    dsn = f"db2://{quoted_user}:{quoted_password}@{db2_service.host}:{db2_service.port}/{quoted_database}"
+    return Db2Config(
+        dsn=dsn,
+        host=db2_service.host,
+        port=db2_service.port,
+        database=db2_service.db_name,
+        user=db2_service.username,
+        password=db2_service.password,
     )
 
 

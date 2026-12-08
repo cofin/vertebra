@@ -132,6 +132,9 @@ bundler = [
 databricks = [
     "vertebra-databricks==0.10.0",
 ]
+db2 = [
+    "vertebra-db2==0.10.0",
+]
 duckdb = [
     "vertebra-duckdb==0.10.0",
 ]
@@ -287,6 +290,7 @@ bench-comparators = [
 vertebra-bigquery = { path = "src/rs/vertebra-bigquery", editable = true }
 vertebra-bundler = { path = "src/rs/vertebra-bundler", editable = true }
 vertebra-databricks = { path = "src/rs/vertebra-databricks", editable = true }
+vertebra-db2 = { path = "src/rs/vertebra-db2", editable = true }
 vertebra-duckdb = { path = "src/rs/vertebra-duckdb", editable = true }
 vertebra-mongodb = { path = "src/rs/vertebra-mongodb", editable = true }
 vertebra-mssql = { path = "src/rs/vertebra-mssql", editable = true }
@@ -320,6 +324,7 @@ exclude = [
     { path = "src/py/vertebra/_bigquery.pyi", format = "wheel" },
     { path = "src/py/vertebra/_bundler.pyi", format = "wheel" },
     { path = "src/py/vertebra/_databricks.pyi", format = "wheel" },
+    { path = "src/py/vertebra/_db2.pyi", format = "wheel" },
     { path = "src/py/vertebra/_duckdb.pyi", format = "wheel" },
     { path = "src/py/vertebra/_mongodb.pyi", format = "wheel" },
     { path = "src/py/vertebra/_mssql.pyi", format = "wheel" },
@@ -547,6 +552,11 @@ replace = 'vertebra-databricks=={new_version}'
 
 [[tool.bumpversion.files]]
 filename = "pyproject.toml"
+search = 'vertebra-db2=={current_version}'
+replace = 'vertebra-db2=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "pyproject.toml"
 search = 'vertebra-duckdb=={current_version}'
 replace = 'vertebra-duckdb=={new_version}'
 
@@ -626,6 +636,11 @@ search = 'version = "{current_version}"'
 replace = 'version = "{new_version}"'
 
 [[tool.bumpversion.files]]
+filename = "src/rs/vertebra-db2/pyproject.toml"
+search = 'version = "{current_version}"'
+replace = 'version = "{new_version}"'
+
+[[tool.bumpversion.files]]
 filename = "src/rs/vertebra-duckdb/pyproject.toml"
 search = 'version = "{current_version}"'
 replace = 'version = "{new_version}"'
@@ -697,6 +712,11 @@ replace = 'vertebra-core=={new_version}'
 
 [[tool.bumpversion.files]]
 filename = "src/rs/vertebra-databricks/pyproject.toml"
+search = 'vertebra-core=={current_version}'
+replace = 'vertebra-core=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-db2/pyproject.toml"
 search = 'vertebra-core=={current_version}'
 replace = 'vertebra-core=={new_version}'
 

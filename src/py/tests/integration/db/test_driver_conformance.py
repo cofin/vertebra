@@ -52,6 +52,11 @@ from vertebra.db.adapters.datafusion import (
     DataFusionEngine,
     TableRegistration,
 )
+from vertebra.db.adapters.db2 import (
+    AsyncDb2Driver,
+    Db2Config,
+    SyncDb2Driver,
+)
 from vertebra.db.adapters.duckdb import (
     AsyncDuckDBDriver,
     DuckDBConfig,
@@ -281,12 +286,30 @@ _ORACLE_TYPES_DDL = (
     ")"
 )
 
+_DB2_ITEMS_DDL = (
+    "CREATE TABLE vtb_conformance_items (id BIGINT NOT NULL PRIMARY KEY, label VARCHAR(255) NOT NULL, amount BIGINT)"
+)
+
+_DB2_TYPES_DDL = (
+    "CREATE TABLE vtb_conformance_types ("
+    "id BIGINT NOT NULL PRIMARY KEY, "
+    "val_int BIGINT, "
+    "val_float DOUBLE, "
+    "val_decimal DECIMAL(18, 4), "
+    "val_bool BOOLEAN, "
+    "val_text VARCHAR(255), "
+    "val_bytes VARBINARY(2048), "
+    "val_ts TIMESTAMP, "
+    "val_json VARCHAR(4000)"
+    ")"
+)
+
 
 class EngineConformanceSpec(FrozenBaseStruct, frozen=True, gc=False):
     """Declarative specification for a synchronous/asynchronous SQL or analytical adapter pair."""
 
     engine: str
-    """Canonical adapter identifier (`sqlite`, `postgres`, `oracle`, `mysql`, `mssql`, `duckdb`, `bigquery`, `databricks`, `spanner`)."""
+    """Canonical adapter identifier (`sqlite`, `postgres`, `oracle`, `mysql`, `mssql`, `db2`, `duckdb`, `bigquery`, `databricks`, `spanner`)."""
     config_cls: type[BaseDatabaseConfig]
     """Adapter configuration struct subclassing `BaseDatabaseConfig`."""
     sync_driver_cls: type[SyncDatabaseDriver[Any]]
@@ -547,6 +570,21 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         native_extension_module="vertebra._mssql",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_MSSQL_DSN",),
         container_fixture="vtb_mssql_config",
+    ),
+    EngineConformanceSpec(
+        engine="db2",
+        config_cls=Db2Config,
+        sync_driver_cls=SyncDb2Driver,
+        async_driver_cls=AsyncDb2Driver,
+        sample_url="db2://db2inst1:secret@127.0.0.1:50000/testdb",
+        probe_sql="SELECT 1 FROM SYSIBM.SYSDUMMY1",
+        placeholder_style="qmark",
+        items_ddl=_DB2_ITEMS_DDL,
+        types_ddl=_DB2_TYPES_DDL,
+        supports_pipeline=False,
+        native_extension_module="vertebra._db2",
+        env_dsn_vars=("VERTEBRA_CONFORMANCE_DB2_DSN",),
+        container_fixture="vtb_db2_config",
     ),
     EngineConformanceSpec(
         engine="duckdb",
@@ -863,6 +901,8 @@ def _resolve_live_config(
         pytest.skip("MSSQL conformance requires VERTEBRA_CONFORMANCE_MSSQL_DSN or VERTEBRA_CONFORMANCE_DOCKER=1")
     if spec.engine == "oracle":
         pytest.skip("Oracle conformance requires VERTEBRA_CONFORMANCE_ORACLE_DSN or VERTEBRA_CONFORMANCE_DOCKER=1")
+    if spec.engine == "db2":
+        pytest.skip("Db2 conformance requires VERTEBRA_CONFORMANCE_DB2_DSN or VERTEBRA_CONFORMANCE_DOCKER=1")
     if spec.engine == "postgres":
         pytest.skip(f"PostgreSQL conformance requires {' or '.join(spec.env_dsn_vars)} or {_CONFORMANCE_DOCKER_ENV}=1")
     return spec.config_cls.from_url(spec.sample_url)

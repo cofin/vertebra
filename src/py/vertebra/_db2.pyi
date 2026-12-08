@@ -1,0 +1,582 @@
+"""Type stubs for the optional ``vertebra._db2`` Rust extension."""
+
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from types import TracebackType
+from typing import Any, final
+
+from vertebra._vertebra import ArrowCursor
+
+__version__: str
+FREE_THREADED: bool
+GIL_USED: bool
+
+__all__ = [
+    "FREE_THREADED",
+    "GIL_USED",
+    "AsyncDb2ArrowStream",
+    "AsyncDb2Client",
+    "AsyncDb2Cursor",
+    "AsyncDb2LobReader",
+    "AsyncDb2Pool",
+    "SyncDb2ArrowStream",
+    "SyncDb2Client",
+    "SyncDb2Cursor",
+    "SyncDb2LobReader",
+    "SyncDb2Pool",
+    "__version__",
+    "broker_engine_capsule",
+]
+
+def broker_engine_capsule() -> object: ...
+
+@final
+class SyncDb2LobReader:
+    @property
+    def is_binary(self) -> bool: ...
+    @property
+    def total_length(self) -> int | None: ...
+    @property
+    def closed(self) -> bool: ...
+    def read(self, size: int | None = None) -> bytes: ...
+    def close(self) -> None: ...
+    def __iter__(self) -> SyncDb2LobReader: ...
+    def __next__(self) -> bytes: ...
+    def __enter__(self) -> SyncDb2LobReader: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> bool: ...
+
+@final
+class AsyncDb2LobReader:
+    @property
+    def is_binary(self) -> bool: ...
+    @property
+    def total_length(self) -> int | None: ...
+    @property
+    def closed(self) -> bool: ...
+    def read(self, size: int | None = None) -> Awaitable[bytes]: ...
+    def close(self) -> Awaitable[None]: ...
+    def __aiter__(self) -> AsyncDb2LobReader: ...
+    def __anext__(self) -> Awaitable[bytes]: ...
+    def __aenter__(self) -> Awaitable[AsyncDb2LobReader]: ...
+    def __aexit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> Awaitable[bool]: ...
+
+@final
+class SyncDb2ArrowStream:
+    @property
+    def closed(self) -> bool: ...
+    def close(self) -> None: ...
+    def __iter__(self) -> SyncDb2ArrowStream: ...
+    def __next__(self) -> ArrowCursor: ...
+    def __enter__(self) -> SyncDb2ArrowStream: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> bool: ...
+
+@final
+class AsyncDb2ArrowStream:
+    @property
+    def closed(self) -> bool: ...
+    def close(self) -> Awaitable[None]: ...
+    def __aiter__(self) -> AsyncDb2ArrowStream: ...
+    def __anext__(self) -> Awaitable[ArrowCursor]: ...
+    def __aenter__(self) -> Awaitable[AsyncDb2ArrowStream]: ...
+    def __aexit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> Awaitable[bool]: ...
+
+@final
+class SyncDb2Cursor:
+    arraysize: int
+    @property
+    def description(
+        self,
+    ) -> tuple[tuple[str, str | None, int | None, None, int | None, int | None, bool], ...] | None: ...
+    @property
+    def rowcount(self) -> int: ...
+    @property
+    def lastrowid(self) -> Any: ...
+    @property
+    def closed(self) -> bool: ...
+    def execute(self, sql: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> SyncDb2Cursor: ...
+    def executemany(
+        self,
+        sql: str,
+        seq_of_params: Sequence[Sequence[Any] | Mapping[str, Any]],
+    ) -> SyncDb2Cursor: ...
+    def fetchone(self) -> tuple[Any, ...] | None: ...
+    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]: ...
+    def fetchall(self) -> list[tuple[Any, ...]]: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> SyncDb2Cursor: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> bool: ...
+    def __iter__(self) -> SyncDb2Cursor: ...
+    def __next__(self) -> tuple[Any, ...]: ...
+
+@final
+class AsyncDb2Cursor:
+    arraysize: int
+    @property
+    def description(
+        self,
+    ) -> tuple[tuple[str, str | None, int | None, None, int | None, int | None, bool], ...] | None: ...
+    @property
+    def rowcount(self) -> int: ...
+    @property
+    def lastrowid(self) -> Any: ...
+    @property
+    def closed(self) -> bool: ...
+    def execute(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Awaitable[AsyncDb2Cursor]: ...
+    def executemany(
+        self,
+        sql: str,
+        seq_of_params: Sequence[Sequence[Any] | Mapping[str, Any]],
+    ) -> Awaitable[AsyncDb2Cursor]: ...
+    def fetchone(self) -> Awaitable[tuple[Any, ...] | None]: ...
+    def fetchmany(self, size: int | None = None) -> Awaitable[list[tuple[Any, ...]]]: ...
+    def fetchall(self) -> Awaitable[list[tuple[Any, ...]]]: ...
+    def close(self) -> Awaitable[None]: ...
+    def __aenter__(self) -> Awaitable[AsyncDb2Cursor]: ...
+    def __aexit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> Awaitable[bool]: ...
+
+@final
+class SyncDb2Client:
+    def __new__(
+        cls,
+        dsn: str | None = None,
+        *,
+        host: str | None = None,
+        port: int | None = None,
+        database: str | None = None,
+        user: str | None = None,
+        password: str | None = None,
+        application_name: str | None = None,
+        current_schema: str | None = None,
+        security: str | None = None,
+        secmec: str | None = None,
+        tls_enabled: bool | None = None,
+        tls_profile: str | None = None,
+        trust_server_certificate: bool | None = None,
+        ca_pem: bytes | bytearray | None = None,
+        server_name: str | None = None,
+        krb_token: bytes | bytearray | None = None,
+        krb_principal: str | None = None,
+        token_provider: Callable[[], bytes] | None = None,
+        connect_timeout_ms: int | None = None,
+        query_timeout_ms: int | None = None,
+        pool_min_size: int | None = None,
+        pool_max_size: int | None = None,
+        statement_cache_capacity: int | None = None,
+        fetch_batch_size: int | None = None,
+        lob_chunk_size: int | None = None,
+    ) -> SyncDb2Client: ...
+    @property
+    def dsn(self) -> str: ...
+    @property
+    def host(self) -> str: ...
+    @property
+    def port(self) -> int: ...
+    @property
+    def database(self) -> str: ...
+    @property
+    def application_name(self) -> str: ...
+    @property
+    def security(self) -> str: ...
+    @property
+    def tls_enabled(self) -> bool: ...
+    @property
+    def tls_profile(self) -> str: ...
+    @property
+    def in_transaction(self) -> bool: ...
+    @property
+    def closed(self) -> bool: ...
+    @property
+    def cancel_supported(self) -> bool: ...
+    def __repr__(self) -> str: ...
+    def connect(self) -> None: ...
+    def ping(self) -> bool: ...
+    def close(self) -> None: ...
+    def attach_lease(self, release: Callable[[], None]) -> None: ...
+    def release_lease(self) -> None: ...
+    def cancel(self) -> None: ...
+    def cursor(self, *, lazy_begin: bool = False) -> SyncDb2Cursor: ...
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    def fetch_dicts(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]: ...
+    def fetch_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Any: ...
+    def execute_dml(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> tuple[int, Any]: ...
+    def execute(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None) -> int: ...
+    def execute_many(
+        self,
+        sql: str,
+        parameter_sets: Sequence[Sequence[Any] | Mapping[str, Any]],
+    ) -> int: ...
+    def begin(self, isolation_level: str | None = None) -> None: ...
+    def commit(self) -> None: ...
+    def rollback(self) -> None: ...
+    def savepoint(self, name: str) -> None: ...
+    def rollback_to_savepoint(self, name: str) -> None: ...
+    def release_savepoint(self, name: str) -> None: ...
+    def select_to_arrow(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> ArrowCursor: ...
+    def stream_arrow_batches(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        batch_size: int = 1024,
+    ) -> SyncDb2ArrowStream: ...
+    def stream_lob(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        column_index: int = 0,
+    ) -> SyncDb2LobReader: ...
+    def lease_stats(self) -> dict[str, int]: ...
+    def statement_cache_stats(self) -> dict[str, int] | None: ...
+    def __enter__(self) -> SyncDb2Client: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> bool: ...
+
+@final
+class AsyncDb2Client:
+    def __new__(
+        cls,
+        dsn: str | None = None,
+        *,
+        host: str | None = None,
+        port: int | None = None,
+        database: str | None = None,
+        user: str | None = None,
+        password: str | None = None,
+        application_name: str | None = None,
+        current_schema: str | None = None,
+        security: str | None = None,
+        secmec: str | None = None,
+        tls_enabled: bool | None = None,
+        tls_profile: str | None = None,
+        trust_server_certificate: bool | None = None,
+        ca_pem: bytes | bytearray | None = None,
+        server_name: str | None = None,
+        krb_token: bytes | bytearray | None = None,
+        krb_principal: str | None = None,
+        token_provider: Callable[[], bytes] | None = None,
+        connect_timeout_ms: int | None = None,
+        query_timeout_ms: int | None = None,
+        pool_min_size: int | None = None,
+        pool_max_size: int | None = None,
+        statement_cache_capacity: int | None = None,
+        fetch_batch_size: int | None = None,
+        lob_chunk_size: int | None = None,
+    ) -> AsyncDb2Client: ...
+    @property
+    def dsn(self) -> str: ...
+    @property
+    def host(self) -> str: ...
+    @property
+    def port(self) -> int: ...
+    @property
+    def database(self) -> str: ...
+    @property
+    def application_name(self) -> str: ...
+    @property
+    def security(self) -> str: ...
+    @property
+    def tls_enabled(self) -> bool: ...
+    @property
+    def tls_profile(self) -> str: ...
+    @property
+    def in_transaction(self) -> bool: ...
+    @property
+    def closed(self) -> bool: ...
+    @property
+    def cancel_supported(self) -> bool: ...
+    def __repr__(self) -> str: ...
+    def connect(self) -> Awaitable[None]: ...
+    def ping(self) -> Awaitable[bool]: ...
+    def close(self) -> Awaitable[None]: ...
+    def attach_lease(self, release: Callable[[], None]) -> None: ...
+    def release_lease(self) -> None: ...
+    def cancel(self) -> None: ...
+    def cursor(self, *, lazy_begin: bool = False) -> AsyncDb2Cursor: ...
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    def fetch_dicts(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Awaitable[list[dict[str, Any]]]: ...
+    def fetch_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Awaitable[Any]: ...
+    def execute_dml(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Awaitable[tuple[int, Any]]: ...
+    def execute(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Awaitable[int]: ...
+    def execute_many(
+        self,
+        sql: str,
+        parameter_sets: Sequence[Sequence[Any] | Mapping[str, Any]],
+    ) -> Awaitable[int]: ...
+    def begin(self, isolation_level: str | None = None) -> Awaitable[None]: ...
+    def commit(self) -> Awaitable[None]: ...
+    def rollback(self) -> Awaitable[None]: ...
+    def savepoint(self, name: str) -> Awaitable[None]: ...
+    def rollback_to_savepoint(self, name: str) -> Awaitable[None]: ...
+    def release_savepoint(self, name: str) -> Awaitable[None]: ...
+    def select_to_arrow(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Awaitable[ArrowCursor]: ...
+    def stream_arrow_batches(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        batch_size: int = 1024,
+    ) -> Awaitable[AsyncDb2ArrowStream]: ...
+    def stream_lob(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        column_index: int = 0,
+    ) -> Awaitable[AsyncDb2LobReader]: ...
+    def lease_stats(self) -> dict[str, int]: ...
+    def statement_cache_stats(self) -> dict[str, int] | None: ...
+    def __aenter__(self) -> Awaitable[AsyncDb2Client]: ...
+    def __aexit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> Awaitable[bool]: ...
+
+@final
+class SyncDb2Pool:
+    def __new__(
+        cls,
+        dsn: str | None = None,
+        *,
+        host: str | None = None,
+        port: int | None = None,
+        database: str | None = None,
+        user: str | None = None,
+        password: str | None = None,
+        application_name: str | None = None,
+        current_schema: str | None = None,
+        security: str | None = None,
+        secmec: str | None = None,
+        tls_enabled: bool | None = None,
+        tls_profile: str | None = None,
+        trust_server_certificate: bool | None = None,
+        ca_pem: bytes | bytearray | None = None,
+        server_name: str | None = None,
+        krb_token: bytes | bytearray | None = None,
+        krb_principal: str | None = None,
+        token_provider: Callable[[], bytes] | None = None,
+        connect_timeout_ms: int | None = None,
+        query_timeout_ms: int | None = None,
+        pool_min_size: int | None = None,
+        pool_max_size: int | None = None,
+        statement_cache_capacity: int | None = None,
+        fetch_batch_size: int | None = None,
+        lob_chunk_size: int | None = None,
+    ) -> SyncDb2Pool: ...
+    @property
+    def min_size(self) -> int: ...
+    @property
+    def max_size(self) -> int: ...
+    @property
+    def size(self) -> int: ...
+    @property
+    def idle_size(self) -> int: ...
+    @property
+    def borrowed_size(self) -> int: ...
+    @property
+    def closed(self) -> bool: ...
+    def acquire(self) -> SyncDb2Client: ...
+    def release(self, client: SyncDb2Client) -> None: ...
+    def close(self) -> None: ...
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    def fetch_dicts(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]: ...
+    def fetch_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Any: ...
+    def execute_dml(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> tuple[int, Any]: ...
+    def select_to_arrow(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> ArrowCursor: ...
+    def stream_arrow_batches(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        batch_size: int = 1024,
+    ) -> SyncDb2ArrowStream: ...
+    def __enter__(self) -> SyncDb2Pool: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> bool: ...
+
+@final
+class AsyncDb2Pool:
+    def __new__(
+        cls,
+        dsn: str | None = None,
+        *,
+        host: str | None = None,
+        port: int | None = None,
+        database: str | None = None,
+        user: str | None = None,
+        password: str | None = None,
+        application_name: str | None = None,
+        current_schema: str | None = None,
+        security: str | None = None,
+        secmec: str | None = None,
+        tls_enabled: bool | None = None,
+        tls_profile: str | None = None,
+        trust_server_certificate: bool | None = None,
+        ca_pem: bytes | bytearray | None = None,
+        server_name: str | None = None,
+        krb_token: bytes | bytearray | None = None,
+        krb_principal: str | None = None,
+        token_provider: Callable[[], bytes] | None = None,
+        connect_timeout_ms: int | None = None,
+        query_timeout_ms: int | None = None,
+        pool_min_size: int | None = None,
+        pool_max_size: int | None = None,
+        statement_cache_capacity: int | None = None,
+        fetch_batch_size: int | None = None,
+        lob_chunk_size: int | None = None,
+    ) -> AsyncDb2Pool: ...
+    @property
+    def min_size(self) -> int: ...
+    @property
+    def max_size(self) -> int: ...
+    @property
+    def size(self) -> int: ...
+    @property
+    def idle_size(self) -> int: ...
+    @property
+    def borrowed_size(self) -> int: ...
+    @property
+    def closed(self) -> bool: ...
+    def acquire(self) -> Awaitable[AsyncDb2Client]: ...
+    def release(self, client: AsyncDb2Client) -> Awaitable[None]: ...
+    def close(self) -> Awaitable[None]: ...
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    def fetch_dicts(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Awaitable[list[dict[str, Any]]]: ...
+    def fetch_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Awaitable[Any]: ...
+    def execute_dml(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Awaitable[tuple[int, Any]]: ...
+    def select_to_arrow(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Awaitable[ArrowCursor]: ...
+    def stream_arrow_batches(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        batch_size: int = 1024,
+    ) -> Awaitable[AsyncDb2ArrowStream]: ...
+    def __aenter__(self) -> Awaitable[AsyncDb2Pool]: ...
+    def __aexit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> Awaitable[bool]: ...

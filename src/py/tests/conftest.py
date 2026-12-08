@@ -23,6 +23,7 @@ _CANDIDATE_DB_PLUGINS = (
     "pytest_databases.docker.mariadb",
     "pytest_databases.docker.oracle",
     "pytest_databases.docker.mssql",
+    "pytest_databases.docker.db2",
     "pytest_databases.docker.mongodb",
     "pytest_databases.docker.redis",
     "pytest_databases.docker.valkey",

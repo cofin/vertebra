@@ -27,7 +27,7 @@ class ConformanceGate:
     ENGINE_MARKER: ClassVar[str] = "driver_engine"
     LEGACY_MARKER: ClassVar[str] = "conformance"
     SUPPORTED_ENGINES: ClassVar[frozenset[str]] = frozenset(
-        {"duckdb", "mariadb", "mongodb", "mssql", "mysql", "oracle", "redis", "sqlite", "valkey"}
+        {"db2", "duckdb", "mariadb", "mongodb", "mssql", "mysql", "oracle", "redis", "sqlite", "valkey"}
     )
 
     def __init__(self, engines: frozenset[str] = frozenset()) -> None:
@@ -172,6 +172,9 @@ class ServiceVersionMatrix:
             "23ai": "oracle_26ai_service",
             "26ai": "oracle_26ai_service",
         },
+        "db2": {
+            "12.1": "db2_service",
+        },
     }
 
     DEFAULTS: ClassVar[dict[str, str]] = {
@@ -179,6 +182,7 @@ class ServiceVersionMatrix:
         "mariadb": "11.4",
         "mssql": "2022",
         "oracle": "23ai",
+        "db2": "12.1",
     }
 
     @classmethod

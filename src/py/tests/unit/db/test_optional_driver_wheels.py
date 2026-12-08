@@ -29,6 +29,7 @@ from tools.scripts.verify_wheels import (
 
 from vertebra import _vertebra
 from vertebra.db.adapters.databricks import AsyncDatabricksDriver, DatabricksConfig, SyncDatabricksDriver
+from vertebra.db.adapters.db2 import AsyncDb2Driver, Db2Config, SyncDb2Driver
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
 from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
@@ -53,6 +54,7 @@ SIBLING_WHEEL_MANIFESTS: tuple[tuple[str, str, str], ...] = (
     ("vertebra-sqlite", "src/rs/vertebra-sqlite/pyproject.toml", "_sqlite.pyi"),
     ("vertebra-bigquery", "src/rs/vertebra-bigquery/pyproject.toml", "_bigquery.pyi"),
     ("vertebra-databricks", "src/rs/vertebra-databricks/pyproject.toml", "_databricks.pyi"),
+    ("vertebra-db2", "src/rs/vertebra-db2/pyproject.toml", "_db2.pyi"),
     ("vertebra-spanner", "src/rs/vertebra-spanner/pyproject.toml", "_spanner.pyi"),
     ("vertebra-storage", "src/rs/vertebra-storage/pyproject.toml", "_storage.pyi"),
     ("vertebra-bundler", "src/rs/vertebra-bundler/pyproject.toml", "_bundler.pyi"),
@@ -194,6 +196,7 @@ def test_optional_wheel_pyproject_isolation_and_exclusions(
     assert "**/py/vertebra/_vertebra.pyi" in excludes
     sibling_stubs = {
         "_databricks.pyi",
+        "_db2.pyi",
         "_duckdb.pyi",
         "_mongodb.pyi",
         "_mssql.pyi",
@@ -265,6 +268,35 @@ def test_vertebra_databricks_runtime_module_surface() -> None:
     assert hasattr(databricks_mod, "AsyncDatabricksCursor")
 
 
+@pytest.mark.parametrize(
+    ("driver_cls", "is_async"),
+    [
+        (SyncDb2Driver, False),
+        (AsyncDb2Driver, True),
+    ],
+    ids=["sync_driver", "async_driver"],
+)
+def test_db2_drivers_raise_missing_dependency_error_when_wheel_absent(
+    driver_cls: type[Any],
+    is_async: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`SyncDb2Driver` and `AsyncDb2Driver` raise `MissingDependencyError` naming `vertebra-core[db2]`."""
+    monkeypatch.setitem(sys.modules, "vertebra._db2", None)
+    reset_dependency_cache("vertebra._db2")
+    cfg = Db2Config(host="127.0.0.1", port=50000, database="testdb", user="db2inst1")
+    try:
+        driver = driver_cls(cfg)
+        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[db2\]") as exc_info:
+            if is_async:
+                asyncio.run(driver.connect())
+            else:
+                driver.connect()
+        assert exc_info.value.install_package == "vertebra-core[db2]"
+    finally:
+        reset_dependency_cache("vertebra._db2")
+
+
 def _write_wheel_archive(path: Path, entries: dict[str, bytes]) -> Path:
     with zipfile.ZipFile(path, "w") as zf:
         for name, data in entries.items():
@@ -281,7 +313,10 @@ def _write_sdist_archive(path: Path, prefix: str, entries: dict[str, bytes]) -> 
     return path
 
 
-@pytest.mark.parametrize("package", ["storage", "bigquery", "databricks", "spanner", "bundler", "oracle", "postgres"])
+@pytest.mark.parametrize(
+    "package",
+    ["storage", "bigquery", "databricks", "db2", "spanner", "bundler", "oracle", "postgres"],
+)
 def test_companion_wheel_and_sdist_isolation_verifier(tmp_path: Path, package: CompanionPackage) -> None:
     """verify_wheels accepts clean companion/core archives and rejects leaks or missing stubs."""
     spec = COMPANION_SPECS[package]
@@ -362,6 +397,10 @@ def test_companion_wheel_and_sdist_isolation_verifier(tmp_path: Path, package: C
 @pytest.mark.parametrize(
     ("package", "forbidden_lib"),
     [
+        ("db2", "libdb2"),
+        ("db2", "libdb2o"),
+        ("db2", "libdb2clixml4c"),
+        ("db2", "libibm_db"),
         ("oracle", "libclntsh"),
         ("postgres", "libpq"),
     ],
@@ -371,7 +410,7 @@ def test_companion_wheel_verifier_rejects_forbidden_native_libs(
     package: CompanionPackage,
     forbidden_lib: str,
 ) -> None:
-    """verify_companion_wheel_contents rejects forbidden external C libraries in oracle and postgres wheels."""
+    """verify_companion_wheel_contents rejects forbidden external C libraries in db2, oracle, and postgres wheels."""
     spec = COMPANION_SPECS[package]
     binary_entry = f"{spec.binary_prefix}.cpython-312-x86_64-linux-gnu.so"
     bad_wheel = _write_wheel_archive(
@@ -424,6 +463,7 @@ def test_standalone_wheel_verifier_checks_isolation_and_cli(
         "storage",
         "bigquery",
         "databricks",
+        "db2",
         "spanner",
         "bundler",
         "oracle",

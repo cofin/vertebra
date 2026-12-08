@@ -1,0 +1,424 @@
+"""Asynchronous pure-Rust IBM Db2 LUW (DRDA) driver and connection pool."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Self
+
+from anyio import CancelScope
+
+from vertebra._vertebra import InterfaceError
+from vertebra.db.adapters.db2._base import _Db2DriverBase
+from vertebra.db.adapters.db2.config import Db2Config, resolve_driver_config
+from vertebra.db.adapters.db2.core import Db2Core
+from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
+from vertebra.db.driver._async import AsyncDatabaseDriver
+from vertebra.utils.schema import to_value_type
+from vertebra.utils.text import validate_identifier
+
+if TYPE_CHECKING:
+    from vertebra._db2 import (
+        AsyncDb2Client,
+        AsyncDb2Cursor,
+        AsyncDb2LobReader,
+    )
+    from vertebra._db2 import (
+        AsyncDb2Pool as NativeAsyncDb2Pool,
+    )
+    from vertebra.db.driver._common import DriverBroker
+
+__all__ = (
+    "AsyncDb2Driver",
+    "AsyncDb2Pool",
+)
+
+
+class AsyncDb2Pool:
+    """Asynchronous physical IBM Db2 connection pool backed by ``vertebra._db2.AsyncDb2Pool``."""
+
+    __slots__ = ("_config", "_pool")
+
+    _config: Db2Config
+    _pool: NativeAsyncDb2Pool
+
+    def __init__(
+        self,
+        config: Db2Config | str | None = None,
+        *,
+        native_pool: NativeAsyncDb2Pool | None = None,
+        **overrides: Any,
+    ) -> None:
+        """Create an asynchronous Db2 connection pool from ``config`` or an injected native pool."""
+        resolved = resolve_driver_config(config, overrides)
+        self._config = resolved
+        self._pool = native_pool if native_pool is not None else Db2Core.create_async_rust_pool(resolved)
+
+    @property
+    def config(self) -> Db2Config:
+        """Return the ``Db2Config`` governing this pool."""
+        return self._config
+
+    @property
+    def native_pool(self) -> NativeAsyncDb2Pool:
+        """Return the underlying native ``AsyncDb2Pool`` instance."""
+        return self._pool
+
+    @property
+    def min_size(self) -> int:
+        """Return the configured minimum pool size."""
+        return int(self._pool.min_size)
+
+    @property
+    def max_size(self) -> int:
+        """Return the configured maximum pool size."""
+        return int(self._pool.max_size)
+
+    @property
+    def size(self) -> int:
+        """Return the current total number of open connections in the pool."""
+        return int(self._pool.size)
+
+    @property
+    def idle_size(self) -> int:
+        """Return the current number of idle pooled connections."""
+        return int(self._pool.idle_size)
+
+    @property
+    def borrowed_size(self) -> int:
+        """Return the current number of checked-out pooled connections."""
+        return int(self._pool.borrowed_size)
+
+    @property
+    def closed(self) -> bool:
+        """Return ``True`` when the pool has been closed."""
+        return bool(self._pool.closed)
+
+    async def __aenter__(self) -> Self:
+        """Enter the asynchronous pool context."""
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Close the pool upon exiting the asynchronous context."""
+        await self.close()
+
+    async def acquire(self, *, broker: DriverBroker | None = None) -> AsyncDb2Driver:
+        """Borrow a pooled connection and return an ``AsyncDb2Driver`` bound to this pool."""
+        if self._pool.closed:
+            msg = "AsyncDb2Pool is closed"
+            raise InterfaceError(msg)
+        resolved_broker = broker if broker is not None else self._config.broker
+        client = await self._pool.acquire()
+        driver = AsyncDb2Driver(self._config, broker=resolved_broker, client=client, pool=self)
+        if driver.broker is not None:
+            try:
+                await driver._attach_checkout_lease_async(client)
+            except BaseException:
+                with CancelScope(shield=True):
+                    await self._pool.release(client)
+                raise
+        return driver
+
+    async def release(self, driver: AsyncDb2Driver) -> None:
+        """Return a borrowed ``AsyncDb2Driver`` connection back to the pool."""
+        await driver.close()
+
+    async def close(self) -> None:
+        """Close the underlying native Db2 pool idempotently inside a shielded scope."""
+        with CancelScope(shield=True):
+            await self._pool.close()
+
+    async def _release_client(self, client: AsyncDb2Client) -> None:
+        """Return a native client back to the underlying pool."""
+        await self._pool.release(client)
+
+
+class AsyncDb2Driver(_Db2DriverBase["AsyncDb2Client"], AsyncDatabaseDriver[Db2Config]):
+    """Asynchronous IBM Db2 LUW DRDA driver backed by ``vertebra._db2.AsyncDb2Client``."""
+
+    __slots__ = (
+        "_client",
+        "_in_transaction",
+        "_owns_pool",
+        "_pool",
+    )
+
+    _client: AsyncDb2Client | None
+    _in_transaction: bool
+    _owns_pool: bool
+    _pool: AsyncDb2Pool | None
+
+    def __init__(
+        self,
+        config: Db2Config | str | None = None,
+        *,
+        broker: DriverBroker | None = None,
+        client: AsyncDb2Client | None = None,
+        pool: AsyncDb2Pool | None = None,
+        **overrides: Any,
+    ) -> None:
+        """Initialize an asynchronous Db2 driver without performing network I/O."""
+        resolved = resolve_driver_config(config, overrides)
+        super().__init__(resolved, broker=broker, client=client, pool=pool, owns_pool=False)
+
+    async def connect(self) -> Self:
+        """Ensure the native ``AsyncDb2Client`` is connected and attach any configured broker lease."""
+        self._check_not_closed()
+        existing = self._client
+        if existing is None or existing.closed:
+            created = True
+            client = Db2Core.create_async_rust_client(self.config)
+            self._client = client
+        else:
+            created = False
+            client = existing
+        lease_attached = False
+        try:
+            if self._broker is not None:
+                lease_attached = await self._attach_checkout_lease_async(client)
+            await client.connect()
+        except BaseException:
+            with CancelScope(shield=True):
+                if lease_attached:
+                    client.release_lease()
+                if created:
+                    await client.close()
+                    self._client = None
+            raise
+        self._closed = False
+        return self
+
+    async def ping(self) -> bool:
+        """Verify server reachability asynchronously against the active Db2 session."""
+        client = await self._ensure_client()
+        return bool(await client.ping())
+
+    async def close(self) -> None:
+        """Close the driver idempotently inside a shielded scope, releasing any lease once."""
+        if self._closed:
+            return
+        self._closed = True
+        self._in_transaction = False
+        client = self._client
+        self._client = None
+        if client is None:
+            return
+        with CancelScope(shield=True):
+            if self._broker is not None:
+                client.release_lease()
+            if self._pool is not None:
+                await self._pool._release_client(client)
+            else:
+                await client.close()
+
+    def cursor(self, *, lazy_begin: bool = False) -> AsyncDb2Cursor:
+        """Return a native PEP 249 ``AsyncDb2Cursor`` bound to this driver's client."""
+        return self._ensure_client_sync().cursor(lazy_begin=lazy_begin)
+
+    async def execute(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> int:
+        """Execute a DML or DDL statement asynchronously and return the affected row count."""
+        client = await self._ensure_client()
+        affected = await client.execute(sql, parameters)
+        return max(int(affected), 0)
+
+    async def execute_dml(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[int, Any]:
+        """Run a DML statement via the native async single-call path and return ``(rowcount, lastrowid)``."""
+        client = await self._ensure_client()
+        rowcount, lastrowid = await client.execute_dml(sql, parameters)
+        return max(int(rowcount), 0), lastrowid
+
+    async def execute_many(
+        self,
+        sql: str,
+        parameter_sets: Sequence[Sequence[Any] | Mapping[str, Any]],
+        **kwargs: Any,
+    ) -> int:
+        """Execute a statement across multiple parameter sets asynchronously."""
+        client = await self._ensure_client()
+        if not parameter_sets:
+            return 0
+        affected = await client.execute_many(sql, list(parameter_sets))
+        return max(int(affected), 0)
+
+    async def execute_with_description(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        """Execute SQL asynchronously via ``fetch_rows`` and return ``(rows, column_names)``."""
+        client = await self._ensure_client()
+        rows, columns = await client.fetch_rows(sql, parameters)
+        return rows, columns
+
+    async def select(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        schema_type: type[Any] | None = None,
+        **kwargs: Any,
+    ) -> list[Any]:
+        """Execute a query asynchronously returning dicts or hydrated ``schema_type`` instances."""
+        client = await self._ensure_client()
+        if schema_type is None:
+            return await client.fetch_dicts(sql, parameters)
+        rows, columns = await client.fetch_rows(sql, parameters)
+        return self.hydrate_rows(rows, columns, schema_type)
+
+    async def select_value(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        value_type: type[Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Execute a query asynchronously via ``fetch_value`` and return the first scalar column."""
+        client = await self._ensure_client()
+        val = await client.fetch_value(sql, parameters)
+        if value_type is not None and val is not None:
+            return to_value_type(val, value_type)
+        return val
+
+    async def begin(self, isolation_level: str | None = None) -> None:
+        """Begin an explicit Db2 transaction asynchronously with an optional isolation level."""
+        client = await self._ensure_client()
+        if isolation_level is not None:
+            await client.begin(isolation_level)
+        else:
+            await client.begin()
+        self._in_transaction = True
+
+    async def commit(self) -> None:
+        """Commit the active Db2 transaction asynchronously."""
+        client = await self._ensure_client()
+        try:
+            await client.commit()
+        finally:
+            self._in_transaction = False
+
+    async def rollback(self) -> None:
+        """Roll back the active Db2 transaction asynchronously."""
+        client = await self._ensure_client()
+        try:
+            await client.rollback()
+        finally:
+            self._in_transaction = False
+
+    async def savepoint(self, name: str) -> None:
+        """Create a Db2 transaction savepoint asynchronously."""
+        validate_identifier(name, "savepoint")
+        client = await self._ensure_client()
+        await client.savepoint(name)
+
+    async def rollback_to_savepoint(self, name: str) -> None:
+        """Roll back the active Db2 transaction to ``name`` asynchronously."""
+        validate_identifier(name, "savepoint")
+        client = await self._ensure_client()
+        await client.rollback_to_savepoint(name)
+
+    async def release_savepoint(self, name: str) -> None:
+        """Release a Db2 transaction savepoint asynchronously."""
+        validate_identifier(name, "savepoint")
+        client = await self._ensure_client()
+        await client.release_savepoint(name)
+
+    async def select_to_arrow(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        threshold_rows: int = ARROW_SHM_THRESHOLD_ROWS,
+        **kwargs: Any,
+    ) -> ArrowCursor:
+        """Execute a query asynchronously and return a zero-copy ``ArrowCursor``."""
+        client = await self._ensure_client()
+        raw_cursor: object = await client.select_to_arrow(sql, parameters)
+        return _wrap_arrow_cursor(raw_cursor)
+
+    async def stream_arrow_batches(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        batch_size: int = 1_024,
+        **kwargs: Any,
+    ) -> AsyncGenerator[ArrowCursor]:
+        """Execute a query asynchronously and yield zero-copy ``ArrowCursor`` batches lazily."""
+        chunk = max(1, int(batch_size))
+        client = await self._ensure_client()
+        stream = await client.stream_arrow_batches(sql, parameters, chunk)
+        try:
+            async for batch in stream:
+                yield _wrap_arrow_cursor(batch)
+        finally:
+            with CancelScope(shield=True):
+                await stream.close()
+
+    async def stream_lob(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        column_index: int = 0,
+    ) -> AsyncDb2LobReader:
+        """Open an asynchronous progressive ``AsyncDb2LobReader`` for ``column_index``."""
+        client = await self._ensure_client()
+        return await client.stream_lob(sql, parameters, column_index)
+
+    async def cancel(self) -> None:
+        """Trigger a non-blocking DRDA interrupt on the active Db2 client."""
+        self._check_not_closed()
+        if self._client is not None:
+            self._client.cancel()
+
+    async def _ensure_client(self) -> AsyncDb2Client:
+        """Return an open native client, creating it lazily and attaching any broker lease."""
+        self._check_not_closed()
+        client = self._client
+        if client is None:
+            client = Db2Core.create_async_rust_client(self.config)
+            self._client = client
+            if self._broker is not None:
+                try:
+                    await self._attach_checkout_lease_async(client)
+                except BaseException:
+                    with CancelScope(shield=True):
+                        await client.close()
+                        self._client = None
+                    raise
+            return client
+        if client.closed:
+            msg = f"{type(self).__name__} is closed"
+            raise InterfaceError(msg)
+        return client
+
+    def _ensure_client_sync(self) -> AsyncDb2Client:
+        """Return an open native client for synchronous handle creation (``cursor()``)."""
+        self._check_not_closed()
+        client = self._client
+        if client is None:
+            client = Db2Core.create_async_rust_client(self.config)
+            self._client = client
+            return client
+        if client.closed:
+            msg = f"{type(self).__name__} is closed"
+            raise InterfaceError(msg)
+        return client
+
+
+def _wrap_arrow_cursor(raw_cursor: object) -> ArrowCursor:
+    """Wrap a native ``vertebra._vertebra.ArrowCursor`` into ``vertebra.db.arrow.ArrowCursor``."""
+    if isinstance(raw_cursor, ArrowCursor):
+        return raw_cursor
+    return ArrowCursor(raw_cursor)

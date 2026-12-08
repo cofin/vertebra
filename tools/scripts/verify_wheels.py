@@ -20,12 +20,13 @@ from tools.scripts._wheel_verify import (
     verify_standalone_extension_wheel,
 )
 
-CompanionPackage = Literal["storage", "bigquery", "databricks", "spanner", "bundler", "oracle", "postgres"]
+CompanionPackage = Literal["storage", "bigquery", "databricks", "db2", "spanner", "bundler", "oracle", "postgres"]
 StandalonePackage = Literal["sqlite", "duckdb", "mysql", "mssql", "redis", "valkey", "mongodb"]
 WheelPackage = Literal[
     "storage",
     "bigquery",
     "databricks",
+    "db2",
     "spanner",
     "bundler",
     "oracle",
@@ -188,6 +189,68 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         postinstall_probe=(
             "assert hasattr(mod, 'SyncDatabricksClient') and hasattr(mod, 'AsyncDatabricksClient')\n"
             "assert mod.GIL_USED is False\n"
+        ),
+    ),
+    "db2": CompanionWheelSpec(
+        package="db2",
+        crate_dir="src/rs/vertebra-db2",
+        module_name="vertebra._db2",
+        stub_entry="vertebra/_db2.pyi",
+        binary_prefix="vertebra/_db2",
+        core_sentinel="vertebra/db/adapters/db2/driver.py",
+        install_target="vertebra-core[db2]",
+        exports=(
+            "SyncDb2Client",
+            "AsyncDb2Client",
+            "SyncDb2Pool",
+            "AsyncDb2Pool",
+            "SyncDb2Cursor",
+            "AsyncDb2Cursor",
+            "SyncDb2LobReader",
+            "AsyncDb2LobReader",
+            "SyncDb2ArrowStream",
+            "AsyncDb2ArrowStream",
+            "FREE_THREADED",
+            "GIL_USED",
+        ),
+        leaked_core_attr="SyncDb2Client",
+        forbidden_native_libs=("libdb2", "libdb2o", "libdb2clixml4c", "libibm_db"),
+        preinstall_probe=(
+            "import asyncio\n"
+            "import vertebra.db.adapters.db2 as db2_pkg\n"
+            "from vertebra.db.adapters.db2 import AsyncDb2Driver, Db2Config, SyncDb2Driver\n"
+            "assert pathlib.Path(db2_pkg.__file__).resolve().is_relative_to(venv_root), db2_pkg.__file__\n"
+            "cfg = Db2Config(host='127.0.0.1', port=50000, database='testdb', user='db2inst1')\n"
+            "def _expect_missing(label, probe):\n"
+            "    try:\n"
+            "        probe()\n"
+            "    except MissingDependencyError as exc:\n"
+            "        assert exc.package == 'vertebra-core[db2]', exc.package\n"
+            "        assert exc.install_package == 'vertebra-core[db2]', exc.install_package\n"
+            "        assert 'vertebra-core[db2]' in exc.hint, exc.hint\n"
+            "        assert 'vertebra-core[db2]' in str(exc), str(exc)\n"
+            "    else:\n"
+            "        raise AssertionError(f'{label} did not raise MissingDependencyError')\n"
+            "_expect_missing('SyncDb2Driver.connect', lambda: SyncDb2Driver(cfg).connect())\n"
+            "_expect_missing('AsyncDb2Driver.connect', lambda: asyncio.run(AsyncDb2Driver(cfg).connect()))\n"
+        ),
+        postinstall_probe=(
+            "assert isinstance(mod.__version__, str) and mod.__version__\n"
+            "assert mod.GIL_USED is False\n"
+            "sync_client = mod.SyncDb2Client(host='127.0.0.1', port=50000, database='testdb', user='db2inst1')\n"
+            "async_client = mod.AsyncDb2Client(host='127.0.0.1', port=50000, database='testdb', user='db2inst1')\n"
+            "sync_pool = mod.SyncDb2Pool(\n"
+            "    host='127.0.0.1', port=50000, database='testdb', user='db2inst1', pool_min_size=0, pool_max_size=2\n"
+            ")\n"
+            "async_pool = mod.AsyncDb2Pool(\n"
+            "    host='127.0.0.1', port=50000, database='testdb', user='db2inst1', pool_min_size=0, pool_max_size=2\n"
+            ")\n"
+            "assert sync_pool.max_size == 2\n"
+            "assert async_pool.max_size == 2\n"
+            "sync_client.close()\n"
+            "sync_pool.close()\n"
+            "assert sync_client.closed is True\n"
+            "assert sync_pool.closed is True\n"
         ),
     ),
     "spanner": CompanionWheelSpec(
