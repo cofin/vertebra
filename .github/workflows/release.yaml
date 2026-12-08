@@ -160,6 +160,10 @@ jobs:
             path: src/rs/vertebra-duckdb
             module: vertebra._duckdb
             exports: SyncDuckDBClient AsyncDuckDBClient
+          - name: mongodb
+            path: src/rs/vertebra-mongodb
+            module: vertebra._mongodb
+            exports: SyncMongoDBClient AsyncMongoDBClient SyncMongoDBCursor AsyncMongoDBCursor
           - name: mssql
             path: src/rs/vertebra-mssql
             module: vertebra._mssql
@@ -327,7 +331,7 @@ jobs:
       - name: Build source distributions
         run: |
           uv build --sdist --out-dir dist
-          for package in bigquery bundler databricks duckdb mssql mysql oracle postgres redis spanner sqlite storage valkey; do
+          for package in bigquery bundler databricks duckdb mongodb mssql mysql oracle postgres redis spanner sqlite storage valkey; do
             uv build "src/rs/vertebra-$package" --sdist --out-dir dist
           done
       - uses: actions/upload-artifact@v7
@@ -368,8 +372,8 @@ jobs:
           version=$(uv run --no-project --python 3.12 python -c "from pathlib import Path; print(next(Path('dist').glob('vertebra_core-*.whl')).name.split('-')[1])")
           uv venv --managed-python --python 3.12 "$RUNNER_TEMP/wheel-smoke"
           py_bin="$RUNNER_TEMP/wheel-smoke/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}"
-          uv pip install --python "$py_bin" --no-index --no-deps --find-links "$GITHUB_WORKSPACE/dist" vertebra-core vertebra-bigquery vertebra-bundler vertebra-databricks vertebra-duckdb vertebra-mssql vertebra-mysql vertebra-oracle vertebra-postgres vertebra-redis vertebra-spanner vertebra-sqlite vertebra-storage vertebra-valkey
-          uv pip install --python "$py_bin" --only-binary :all: --find-links "$GITHUB_WORKSPACE/dist" "vertebra-core[bigquery,bundler,databricks,duckdb,mssql,mysql,oracle,postgres,redis,spanner,sqlite,storage,valkey]==$version"
+          uv pip install --python "$py_bin" --no-index --no-deps --find-links "$GITHUB_WORKSPACE/dist" vertebra-core vertebra-bigquery vertebra-bundler vertebra-databricks vertebra-duckdb vertebra-mongodb vertebra-mssql vertebra-mysql vertebra-oracle vertebra-postgres vertebra-redis vertebra-spanner vertebra-sqlite vertebra-storage vertebra-valkey
+          uv pip install --python "$py_bin" --only-binary :all: --find-links "$GITHUB_WORKSPACE/dist" "vertebra-core[bigquery,bundler,databricks,duckdb,mongodb,mssql,mysql,oracle,postgres,redis,spanner,sqlite,storage,valkey]==$version"
       - name: Smoke test wheel-installed vtb run
         shell: bash
         run: |
@@ -399,6 +403,23 @@ jobs:
                   "AsyncDatabricksCursor",
               ),
               "duckdb": ("SyncDuckDBClient", "AsyncDuckDBClient"),
+              "mongodb": (
+                  "SyncMongoDBClient",
+                  "AsyncMongoDBClient",
+                  "SyncMongoDBCursor",
+                  "AsyncMongoDBCursor",
+                  "SyncMongoDBRawCursor",
+                  "AsyncMongoDBRawCursor",
+                  "ObjectId",
+                  "Decimal128",
+                  "Int64",
+                  "Int32",
+                  "BsonBinary",
+                  "BsonTimestamp",
+                  "BsonRegex",
+                  "MinKey",
+                  "MaxKey",
+              ),
               "mssql": ("SyncMSSQLClient", "AsyncMSSQLClient"),
               "mysql": ("SyncMySQLClient", "AsyncMySQLClient"),
               "oracle": ("SyncOracleClient", "AsyncOracleClient", "SyncOraclePool", "AsyncOraclePool"),
@@ -468,6 +489,7 @@ jobs:
           assert not hasattr(_vertebra, "SyncBigQueryClient")
           assert not hasattr(_vertebra, "SyncDatabricksClient")
           assert not hasattr(_vertebra, "SyncDuckDBClient")
+          assert not hasattr(_vertebra, "SyncMongoDBClient")
           assert not hasattr(_vertebra, "SyncMSSQLClient")
           assert not hasattr(_vertebra, "SyncMySQLClient")
           assert not hasattr(_vertebra, "SyncObjectStore")
@@ -500,10 +522,11 @@ jobs:
         run: uvx --from twine twine check --strict dist/*
 
   upload_release:
-    name: Upload wheels and sdist to GitHub Release
+    name: Upload distribution bundles to GitHub Release
     needs: [verify_dists]
     if: github.event_name == 'release'
     runs-on: ubuntu-slim
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -513,12 +536,55 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Attach distributions to GitHub Release
+      - name: Bundle wheels and sdists by platform
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          tag="${RELEASE_TAG#v}"
+          shopt -s nullglob
+
+          (cd dist && sha256sum *.whl *.tar.gz | LC_ALL=C sort) > "release-assets/vertebra-${tag}-SHA256SUMS.txt"
+
+          bundle() {
+            local archive="$1"
+            shift
+            if [ "$#" -gt 0 ]; then
+              tar -C dist -czf "release-assets/${archive}" -- "$@"
+            fi
+          }
+
+          (
+            cd dist
+            linux_x86_64=(*-manylinux*_x86_64.whl *-musllinux*_x86_64.whl)
+            linux_aarch64=(*-manylinux*_aarch64.whl *-musllinux*_aarch64.whl)
+            macos=(*-macosx_*.whl)
+            windows=(*-win_*.whl)
+            sdists=(*.tar.gz)
+
+            cd ..
+            bundle "vertebra-${tag}-wheels-linux-x86_64.tar.gz" "${linux_x86_64[@]}"
+            bundle "vertebra-${tag}-wheels-linux-aarch64.tar.gz" "${linux_aarch64[@]}"
+            bundle "vertebra-${tag}-wheels-macos.tar.gz" "${macos[@]}"
+            bundle "vertebra-${tag}-wheels-windows.tar.gz" "${windows[@]}"
+            bundle "vertebra-${tag}-sdists.tar.gz" "${sdists[@]}"
+
+            bundled=$(( ${#linux_x86_64[@]} + ${#linux_aarch64[@]} + ${#macos[@]} + ${#windows[@]} + ${#sdists[@]} ))
+            total=$(find dist -maxdepth 1 -type f \( -name '*.whl' -o -name '*.tar.gz' \) | wc -l)
+            if [ "$bundled" -ne "$total" ]; then
+              echo "Unclassified distribution files: bundled=$bundled total=$total" >&2
+              exit 1
+            fi
+          )
+          ls -lh release-assets/
+
+      - name: Attach distribution bundles to GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           files: |
-            dist/*.whl
-            dist/*.tar.gz
+            release-assets/*.tar.gz
+            release-assets/*-SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -538,6 +604,7 @@ jobs:
           - bundler
           - databricks
           - duckdb
+          - mongodb
           - mssql
           - mysql
           - oracle

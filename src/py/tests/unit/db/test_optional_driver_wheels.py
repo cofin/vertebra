@@ -45,6 +45,7 @@ _NON_DUCKDB_DEPENDENCY_GROUPS = tuple(
 
 SIBLING_WHEEL_MANIFESTS: tuple[tuple[str, str, str], ...] = (
     ("vertebra-duckdb", "src/rs/vertebra-duckdb/pyproject.toml", "_duckdb.pyi"),
+    ("vertebra-mongodb", "src/rs/vertebra-mongodb/pyproject.toml", "_mongodb.pyi"),
     ("vertebra-mssql", "src/rs/vertebra-mssql/pyproject.toml", "_mssql.pyi"),
     ("vertebra-mysql", "src/rs/vertebra-mysql/pyproject.toml", "_mysql.pyi"),
     ("vertebra-oracle", "src/rs/vertebra-oracle/pyproject.toml", "_oracle.pyi"),
@@ -194,6 +195,7 @@ def test_optional_wheel_pyproject_isolation_and_exclusions(
     sibling_stubs = {
         "_databricks.pyi",
         "_duckdb.pyi",
+        "_mongodb.pyi",
         "_mssql.pyi",
         "_mysql.pyi",
         "_oracle.pyi",
@@ -383,7 +385,7 @@ def test_companion_wheel_verifier_rejects_forbidden_native_libs(
         verify_companion_wheel_contents(bad_wheel, package=package)
 
 
-@pytest.mark.parametrize("package", ["sqlite", "duckdb", "mysql", "mssql", "redis", "valkey"])
+@pytest.mark.parametrize("package", ["sqlite", "duckdb", "mysql", "mssql", "redis", "valkey", "mongodb"])
 def test_standalone_wheel_verifier_checks_isolation_and_cli(
     tmp_path: Path,
     package: StandalonePackage,
@@ -432,6 +434,7 @@ def test_standalone_wheel_verifier_checks_isolation_and_cli(
         "mssql",
         "redis",
         "valkey",
+        "mongodb",
     ],
 )
 def test_companion_isolation_runtime_and_makefile_targets(package: str) -> None:

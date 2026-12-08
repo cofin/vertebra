@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from tests.integration.conformance_gate import ConformanceGate, ServiceVersionMatrix
+from vertebra.db.adapters.mongodb import MongoDBConfig, SyncMongoDBDriver
 from vertebra.db.adapters.mssql import MSSQLConfig
 from vertebra.db.adapters.mysql import MySQLConfig, SyncMySQLDriver
 from vertebra.db.adapters.oracle import OracleConfig
@@ -26,6 +27,7 @@ from vertebra.utils.text import validate_identifier
 if TYPE_CHECKING:
     from pytest_databases._service import DockerService
     from pytest_databases.docker.mariadb import MariaDBService
+    from pytest_databases.docker.mongodb import MongoDBService
     from pytest_databases.docker.mssql import MSSQLService
     from pytest_databases.docker.mysql import MySQLService
     from pytest_databases.docker.oracle import OracleService
@@ -478,6 +480,18 @@ def vtb_valkey_config(valkey_service: ValkeyService) -> ValkeyConfig:
 def vtb_valkey_driver(vtb_valkey_config: ValkeyConfig) -> SyncValkeyDriver:
     """Return a native RESP3 SyncValkeyDriver wired to the pytest-databases ValkeyService container."""
     return SyncValkeyDriver(vtb_valkey_config)
+
+
+@pytest.fixture
+def vtb_mongodb_config(mongodb_service: MongoDBService) -> MongoDBConfig:
+    """Return a MongoDBConfig wired to the pytest-databases MongoDBService container."""
+    return MongoDBConfig.from_url(mongodb_service.uri, database=mongodb_service.database)
+
+
+@pytest.fixture
+def vtb_mongodb_driver(vtb_mongodb_config: MongoDBConfig) -> SyncMongoDBDriver:
+    """Return a SyncMongoDBDriver wired to the pytest-databases MongoDBService container."""
+    return SyncMongoDBDriver(vtb_mongodb_config)
 
 
 @pytest.fixture

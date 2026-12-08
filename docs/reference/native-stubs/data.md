@@ -113,6 +113,38 @@ these through [`vertebra.storage`](../storage.md) and [`vertebra.db`](../db.md).
       summary: false
       show_signature: false
 
+## MongoDB
+
+`vertebra._mongodb` exposes synchronous and asynchronous MongoDB document and command clients, typed and raw cursors, BSON codecs, and shared-memory Arrow export.
+
+::: vertebra._mongodb.SyncMongoDBClient
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
+::: vertebra._mongodb.AsyncMongoDBClient
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
+::: vertebra._mongodb.SyncMongoDBCursor
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
+::: vertebra._mongodb.AsyncMongoDBCursor
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
 ## SQL Database Drivers
 
 Each SQL database extension exports `GIL_USED = False` and `FREE_THREADED` alongside its sync and async clients, connection pools, listeners, and replication types.

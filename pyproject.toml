@@ -135,6 +135,9 @@ databricks = [
 duckdb = [
     "vertebra-duckdb==0.10.0",
 ]
+mongodb = [
+    "vertebra-mongodb==0.10.0",
+]
 mssql = [
     "vertebra-mssql==0.10.0",
 ]
@@ -285,6 +288,7 @@ vertebra-bigquery = { path = "src/rs/vertebra-bigquery", editable = true }
 vertebra-bundler = { path = "src/rs/vertebra-bundler", editable = true }
 vertebra-databricks = { path = "src/rs/vertebra-databricks", editable = true }
 vertebra-duckdb = { path = "src/rs/vertebra-duckdb", editable = true }
+vertebra-mongodb = { path = "src/rs/vertebra-mongodb", editable = true }
 vertebra-mssql = { path = "src/rs/vertebra-mssql", editable = true }
 vertebra-mysql = { path = "src/rs/vertebra-mysql", editable = true }
 vertebra-oracle = { path = "src/rs/vertebra-oracle", editable = true }
@@ -317,6 +321,7 @@ exclude = [
     { path = "src/py/vertebra/_bundler.pyi", format = "wheel" },
     { path = "src/py/vertebra/_databricks.pyi", format = "wheel" },
     { path = "src/py/vertebra/_duckdb.pyi", format = "wheel" },
+    { path = "src/py/vertebra/_mongodb.pyi", format = "wheel" },
     { path = "src/py/vertebra/_mssql.pyi", format = "wheel" },
     { path = "src/py/vertebra/_mysql.pyi", format = "wheel" },
     { path = "src/py/vertebra/_oracle.pyi", format = "wheel" },
@@ -547,6 +552,11 @@ replace = 'vertebra-duckdb=={new_version}'
 
 [[tool.bumpversion.files]]
 filename = "pyproject.toml"
+search = 'vertebra-mongodb=={current_version}'
+replace = 'vertebra-mongodb=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "pyproject.toml"
 search = 'vertebra-mssql=={current_version}'
 replace = 'vertebra-mssql=={new_version}'
 
@@ -621,6 +631,11 @@ search = 'version = "{current_version}"'
 replace = 'version = "{new_version}"'
 
 [[tool.bumpversion.files]]
+filename = "src/rs/vertebra-mongodb/pyproject.toml"
+search = 'version = "{current_version}"'
+replace = 'version = "{new_version}"'
+
+[[tool.bumpversion.files]]
 filename = "src/rs/vertebra-mssql/pyproject.toml"
 search = 'version = "{current_version}"'
 replace = 'version = "{new_version}"'
@@ -687,6 +702,11 @@ replace = 'vertebra-core=={new_version}'
 
 [[tool.bumpversion.files]]
 filename = "src/rs/vertebra-duckdb/pyproject.toml"
+search = 'vertebra-core=={current_version}'
+replace = 'vertebra-core=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-mongodb/pyproject.toml"
 search = 'vertebra-core=={current_version}'
 replace = 'vertebra-core=={new_version}'
 

@@ -14,6 +14,7 @@
 //! - SQL Server single-pass `@P1` placeholder rewriter (`mssql`).
 //! - DuckDB 2.0-safe `SET` bootstrap statements and `ShmRegion` Arrow IPC frame re-exports (`duckdb`).
 //! - Shared credential and TLS wiring for the official Google Cloud Rust clients (`gcp`).
+//! - Restricted-permission zeroizing temporary secret files (`temp_secret`).
 
 #[cfg(feature = "arrow-ffi")]
 pub mod arrow_ffi;
@@ -49,6 +50,7 @@ pub mod py_cursor;
 #[cfg(feature = "pyo3")]
 pub mod py_errors;
 pub mod sql_text;
+pub mod temp_secret;
 
 /// Install `rustls`' `aws-lc-rs` `CryptoProvider` as the process default if none is installed yet.
 #[cfg(feature = "rustls-provider")]
@@ -117,3 +119,4 @@ pub use postgres::{
     PGCOPY_SIGNATURE, PoolerMode, compute_worker_pool_budget, decode_pgcopy_binary_rows,
     encode_pg_jsonb, encode_pgcopy_binary_rows, strip_pg_jsonb_header,
 };
+pub use temp_secret::TempSecretFile;
