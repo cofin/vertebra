@@ -262,6 +262,7 @@ if TYPE_CHECKING:
         ObjectStoreBackend,
         register_storage_alias,
     )
+    from vertebra.extensions.sqlspec.store import SQLSpecStore
 
 __all__ = (
     "SQLSPEC_PLUGIN_PRIORITY",
@@ -432,6 +433,7 @@ __all__ = (
     "ProxySyncSessionContext",
     "SQLSpecAsyncProvider",
     "SQLSpecPlugin",
+    "SQLSpecStore",
     "SQLSpecSyncProvider",
     "SQLiteADKConfig",
     "SQLiteAsyncADKArtifactStore",
@@ -514,6 +516,7 @@ _ROOT_EXPORT_MAP: Final[dict[str, str]] = {
     "SQLSPEC_STATE_KEY": "vertebra.extensions.sqlspec.plugin",
     "SQLSpecAsyncProvider": "vertebra.extensions.sqlspec.provider",
     "SQLSpecPlugin": "vertebra.extensions.sqlspec.plugin",
+    "SQLSpecStore": "vertebra.extensions.sqlspec.store",
     "SQLSpecSyncProvider": "vertebra.extensions.sqlspec.provider",
     "SyncDriverAdapterBase": "vertebra.extensions.sqlspec.plugin",
     "create_sqlspec_plugin": "vertebra.extensions.sqlspec.plugin",

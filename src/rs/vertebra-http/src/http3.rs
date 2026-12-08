@@ -6,6 +6,8 @@ use std::convert::Infallible;
 #[cfg(feature = "http3")]
 use std::future::Future;
 #[cfg(feature = "http3")]
+use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(feature = "http3")]
 use std::sync::Arc;
 #[cfg(feature = "http3")]
 use std::sync::atomic::Ordering;
@@ -310,12 +312,16 @@ where
     Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
     B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
 {
+    let wrapped_handler = Arc::new(move |mut req: Request<Bytes>, peer: SocketAddr| {
+        req.extensions_mut().insert(peer);
+        handler(req)
+    });
     serve_http3_inner(
         endpoint,
         alt_svc_port,
         cfg,
         max_body_size,
-        handler,
+        wrapped_handler,
         None::<WebTransportDispatch<fn(WebTransportSession)>>,
         shutdown_rx,
     )
@@ -336,7 +342,7 @@ pub async fn serve_http3_with_bridge<F, Fut, B>(
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Http3Error>
 where
-    F: Fn(Request<Bytes>) -> Fut + Send + Sync + 'static,
+    F: Fn(Request<Bytes>, SocketAddr) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
     B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
 {
@@ -384,12 +390,16 @@ where
         is_ready: Arc::new(|| true),
         on_session,
     });
+    let wrapped_handler = Arc::new(move |mut req: Request<Bytes>, peer: SocketAddr| {
+        req.extensions_mut().insert(peer);
+        handler(req)
+    });
     serve_http3_inner(
         endpoint,
         alt_svc_port,
         cfg,
         max_body_size,
-        handler,
+        wrapped_handler,
         wt_dispatch,
         shutdown_rx,
     )
@@ -407,7 +417,7 @@ async fn serve_http3_inner<F, Fut, B, W>(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Http3Error>
 where
-    F: Fn(Request<Bytes>) -> Fut + Send + Sync + 'static,
+    F: Fn(Request<Bytes>, SocketAddr) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
     B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
     W: Fn(WebTransportSession) + Send + Sync + 'static,
@@ -491,11 +501,12 @@ async fn serve_h3_connection<F, Fut, B, W>(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Http3Error>
 where
-    F: Fn(Request<Bytes>) -> Fut + Send + Sync + 'static,
+    F: Fn(Request<Bytes>, SocketAddr) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
     B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
     W: Fn(WebTransportSession) + Send + Sync + 'static,
 {
+    let peer_addr = quic_conn.remote_address();
     let raw_quic_conn = quic_conn.clone();
     let mut h3_builder = h3::server::builder();
     h3_builder
@@ -591,9 +602,10 @@ where
                                             {
                                                 warn!(error = %e, "failed handling WebTransport CONNECT stream");
                                             }
-                                        } else if let Err(e) = handle_h3_request(
+                                        } else if let Err(e) = handle_h3_request_with_peer(
                                             req,
                                             stream,
+                                            peer_addr,
                                             alt_svc_port,
                                             alt_svc_max_age,
                                             max_body_size,
@@ -829,7 +841,7 @@ async fn send_payload_too_large(
 #[cfg(feature = "http3")]
 pub async fn handle_h3_request<F, Fut, B>(
     req: Request<()>,
-    mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     alt_svc_port: u16,
     alt_svc_max_age: u64,
     max_body_size: usize,
@@ -837,6 +849,34 @@ pub async fn handle_h3_request<F, Fut, B>(
 ) -> Result<(), Http3Error>
 where
     F: Fn(Request<Bytes>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
+    B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
+{
+    let wrapped = Arc::new(move |r: Request<Bytes>, _peer: SocketAddr| handler(r));
+    handle_h3_request_with_peer(
+        req,
+        stream,
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        alt_svc_port,
+        alt_svc_max_age,
+        max_body_size,
+        wrapped,
+    )
+    .await
+}
+
+#[cfg(feature = "http3")]
+async fn handle_h3_request_with_peer<F, Fut, B>(
+    req: Request<()>,
+    mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    peer_addr: SocketAddr,
+    alt_svc_port: u16,
+    alt_svc_max_age: u64,
+    max_body_size: usize,
+    handler: Arc<F>,
+) -> Result<(), Http3Error>
+where
+    F: Fn(Request<Bytes>, SocketAddr) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
     B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
 {
@@ -865,7 +905,7 @@ where
     }
 
     let full_req = Request::from_parts(parts, body_buf.freeze());
-    let resp = handler(full_req).await;
+    let resp = handler(full_req, peer_addr).await;
     let (mut resp_parts, resp_body) = resp.into_parts();
     strip_hop_by_hop_headers(&mut resp_parts.headers);
     inject_alt_svc_header(&mut resp_parts.headers, alt_svc_port, alt_svc_max_age);

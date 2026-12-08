@@ -17,7 +17,7 @@ from vertebra._vertebra import Request
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.framework._plugins import InitPlugin, RouteLabels
 from vertebra.framework.di import Provider, TypeDependency
-from vertebra.telemetry.logger import LoggingConfig, LogHandler
+from vertebra.telemetry.logger import LoggingConfig, LogHandler, RequestLoggingConfig
 from vertebra.telemetry.otel import (
     DbPoolRecorder,
     GenAiRecorder,
@@ -69,6 +69,8 @@ class TelemetryConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Whether to attach a structured ``LogHandler`` to the root logger on startup."""
     logging_config: LoggingConfig | None = None
     """Optional structured logging configuration used when logging is enabled."""
+    request_logging_config: RequestLoggingConfig | None = None
+    """Optional structured HTTP request/response logging configuration."""
     emit_otel: bool = False
     """Whether to emit OpenTelemetry HTTP server spans and metrics through the OTel API."""
     exclude_paths: tuple[str, ...] = ()
@@ -223,6 +225,9 @@ class TelemetryPlugin(InitPlugin):
             started_app = object()
             app_config.on_startup.append(functools.partial(self._install_log_handler, started_app))
             app_config.on_shutdown.append(functools.partial(self._remove_log_handler, started_app))
+
+        if self._config.request_logging_config is not None and app_config.request_logging_config is None:
+            app_config.request_logging_config = self._config.request_logging_config
 
         return app_config
 

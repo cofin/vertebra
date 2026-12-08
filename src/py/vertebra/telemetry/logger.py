@@ -1,5 +1,7 @@
 """Non-blocking GIL-releasing structured logger and Litestar LoggingConfig bridge."""
 
+from __future__ import annotations
+
 import logging
 import time
 import tomllib
@@ -11,6 +13,7 @@ from typing import Any, Literal, cast
 import msgspec
 
 from vertebra._vertebra import LogSink as _CoreLogSink
+from vertebra.server._offload import RequestLoggingOffloadSpec
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -19,6 +22,7 @@ __all__ = (
     "LogOverflowPolicy",
     "LogSink",
     "LoggingConfig",
+    "RequestLoggingConfig",
 )
 
 type LogOverflowPolicy = Literal["drop_oldest", "drop_newest", "block"]
@@ -36,7 +40,7 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     log_format: str = "auto"
 
     @classmethod
-    def from_pyproject(cls, pyproject_path: str | Path = "pyproject.toml") -> "LoggingConfig":
+    def from_pyproject(cls, pyproject_path: str | Path = "pyproject.toml") -> LoggingConfig:
         """Load [tool.vertebra.logging] settings from pyproject.toml.
 
         ``log_format`` comes from the ``format`` key when present. Otherwise an
@@ -92,7 +96,7 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 return _CallableLogFormatter(fmt=str(fmt), datefmt=datefmt)
         return _CallableLogFormatter("%(levelname)s - %(asctime)s - %(name)s - %(message)s")
 
-    def configure_stdlib(self, root_logger_name: str = "") -> "LogHandler":
+    def configure_stdlib(self, root_logger_name: str = "") -> LogHandler:
         """Configure standard library logging to emit through LogSink off-GIL."""
         sink = LogSink(
             capacity=self.queue_capacity,
@@ -128,6 +132,90 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 },
             },
         }
+
+
+class RequestLoggingConfig(msgspec.Struct, frozen=True, kw_only=True):
+    """Configuration for structured HTTP request and response logging."""
+
+    enabled: bool = True
+    request_fields: tuple[str, ...] = (
+        "method",
+        "path",
+        "client_ip",
+        "request_id",
+        "trace_id",
+        "span_id",
+    )
+    response_fields: tuple[str, ...] = ("status", "body_size", "duration_ms")
+    obfuscate_headers: tuple[str, ...] = (
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "proxy-authorization",
+    )
+    obfuscate_cookies: tuple[str, ...] = (
+        "session",
+        "__host-session",
+        "csrf_token",
+        "vtb_csrf",
+        "__host-vtb-session-binding",
+        "inertia_flash",
+    )
+    obfuscate_body_fields: tuple[str, ...] = (
+        "password",
+        "secret",
+        "token",
+        "access_token",
+        "refresh_token",
+        "api_key",
+    )
+    redacted_value: str = "***"
+    exclude_paths: tuple[str, ...] = ()
+    logger_name: str = "vertebra.access"
+    log_level: int = logging.INFO
+    sink: Callable[[dict[str, Any]], None] | None = None
+    format: Literal["json", "text"] = "json"
+
+    def __post_init__(self) -> None:
+        """Normalize sequence fields to immutable tuples and validate log format."""
+        if self.format not in ("json", "text"):
+            msg = f"Unsupported RequestLoggingConfig format {self.format!r}"
+            raise ValueError(msg)
+        for field_name in (
+            "request_fields",
+            "response_fields",
+            "obfuscate_headers",
+            "obfuscate_cookies",
+            "obfuscate_body_fields",
+            "exclude_paths",
+        ):
+            raw = getattr(self, field_name)
+            if not isinstance(raw, tuple):
+                msgspec.structs.force_setattr(self, field_name, tuple(raw))
+
+    @property
+    def can_offload_to_rust(self) -> bool:
+        """Return True when this logging policy can execute natively in Rust without Python fallback."""
+        if not self.enabled or self.sink is not None:
+            return False
+        body_fields = {"body", "request_body", "response_body"}
+        if any(field.strip().lower() in body_fields for field in self.request_fields):
+            return False
+        return not any(field.strip().lower() in body_fields for field in self.response_fields)
+
+    def to_offload_spec(self) -> RequestLoggingOffloadSpec:
+        """Convert this configuration into a framework-neutral Rust offload specification."""
+        return RequestLoggingOffloadSpec(
+            enabled=self.enabled,
+            request_fields=self.request_fields,
+            response_fields=self.response_fields,
+            obfuscate_headers=self.obfuscate_headers,
+            obfuscate_cookies=self.obfuscate_cookies,
+            redacted_value=self.redacted_value,
+            exclude_paths=self.exclude_paths,
+            format=self.format,
+        )
 
 
 class LogSink:

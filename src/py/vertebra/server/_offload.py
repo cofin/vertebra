@@ -12,10 +12,13 @@ import msgspec
 from vertebra.utils.serializers import encode_json
 
 __all__ = (
+    "AllowedHostsOffloadSpec",
     "CompressionOffloadSpec",
     "CorsOffloadSpec",
     "OffloadPlan",
     "OpenApiOffloadSpec",
+    "ProxyHeadersOffloadSpec",
+    "RequestLoggingOffloadSpec",
     "StaticMountOffloadSpec",
     "evaluate_cors_preflight",
     "evaluate_cors_response_headers",
@@ -38,6 +41,7 @@ class CompressionOffloadSpec(msgspec.Struct, frozen=True, gc=False):
     exclude_patterns: tuple[str, ...]
     exclude_opt_key: str | None
     excluded_paths: tuple[str, ...]
+    exclude_content_types: tuple[str, ...] = ()
 
 
 class CorsOffloadSpec(msgspec.Struct, frozen=True, gc=False):
@@ -52,7 +56,7 @@ class CorsOffloadSpec(msgspec.Struct, frozen=True, gc=False):
     allow_origin_regex: str | None = None
 
 
-class StaticMountOffloadSpec(msgspec.Struct, frozen=True, gc=False):
+class StaticMountOffloadSpec(msgspec.Struct, frozen=True):
     """Framework-neutral static file mount specification for Rust asset serving."""
 
     path_prefix: str
@@ -72,13 +76,46 @@ class OpenApiOffloadSpec(msgspec.Struct, frozen=True, gc=False):
     content_type: str = "application/vnd.oai.openapi+json"
 
 
+class ProxyHeadersOffloadSpec(msgspec.Struct, frozen=True, gc=False):
+    """Framework-neutral reverse-proxy header forwarding specification for Rust vertebra-http."""
+
+    trusted_hosts: tuple[str, ...] = ()
+    trusted_proxy_hops: int | None = None
+    strip_untrusted: bool = True
+
+
+class AllowedHostsOffloadSpec(msgspec.Struct, frozen=True, gc=False):
+    """Framework-neutral allowed Host header validation specification for Rust vertebra-http."""
+
+    allowed_hosts: tuple[str, ...] = ()
+    exclude_paths: tuple[str, ...] = ()
+    www_redirect: bool = True
+    redirect_domains: tuple[str, ...] = ()
+
+
+class RequestLoggingOffloadSpec(msgspec.Struct, frozen=True, gc=False):
+    """Framework-neutral structured request/response logging specification for Rust vertebra-http."""
+
+    enabled: bool = True
+    request_fields: tuple[str, ...] = ()
+    response_fields: tuple[str, ...] = ()
+    obfuscate_headers: tuple[str, ...] = ()
+    obfuscate_cookies: tuple[str, ...] = ()
+    redacted_value: str = "***"
+    exclude_paths: tuple[str, ...] = ()
+    format: str | None = None
+
+
 class OffloadPlan(msgspec.Struct, frozen=True, gc=False):
     """Complete startup offload plan extracted from a host web application."""
 
-    compression: CompressionOffloadSpec | None
-    cors: CorsOffloadSpec | None
-    static_mounts: tuple[StaticMountOffloadSpec, ...]
-    openapi: OpenApiOffloadSpec | None
+    compression: CompressionOffloadSpec | None = None
+    cors: CorsOffloadSpec | None = None
+    static_mounts: tuple[StaticMountOffloadSpec, ...] = ()
+    openapi: OpenApiOffloadSpec | None = None
+    proxy_headers: ProxyHeadersOffloadSpec | None = None
+    allowed_hosts: AllowedHostsOffloadSpec | None = None
+    request_logging: RequestLoggingOffloadSpec | None = None
 
     def to_server_config(self) -> dict[str, Any]:
         """Serialize this offload plan into the dictionary schema consumed by vertebra-http ServerConfig."""
@@ -92,6 +129,7 @@ class OffloadPlan(msgspec.Struct, frozen=True, gc=False):
                 "zstd_level": self.compression.zstd_level,
                 "exclude_patterns": list(self.compression.exclude_patterns),
                 "excluded_paths": list(self.compression.excluded_paths),
+                "exclude_content_types": list(self.compression.exclude_content_types),
             }
 
         cors_payload: dict[str, Any] | None = None
@@ -104,6 +142,36 @@ class OffloadPlan(msgspec.Struct, frozen=True, gc=False):
                 "expose_headers": list(self.cors.expose_headers),
                 "max_age": max(0, self.cors.max_age),
                 "allow_origin_regex": self.cors.allow_origin_regex,
+            }
+
+        proxy_headers_payload: dict[str, Any] | None = None
+        if self.proxy_headers is not None:
+            proxy_headers_payload = {
+                "trusted_hosts": list(self.proxy_headers.trusted_hosts),
+                "trusted_proxy_hops": self.proxy_headers.trusted_proxy_hops,
+                "strip_untrusted": self.proxy_headers.strip_untrusted,
+            }
+
+        allowed_hosts_payload: dict[str, Any] | None = None
+        if self.allowed_hosts is not None:
+            allowed_hosts_payload = {
+                "allowed_hosts": list(self.allowed_hosts.allowed_hosts),
+                "exclude_paths": list(self.allowed_hosts.exclude_paths),
+                "www_redirect": self.allowed_hosts.www_redirect,
+                "redirect_domains": list(self.allowed_hosts.redirect_domains),
+            }
+
+        request_logging_payload: dict[str, Any] | None = None
+        if self.request_logging is not None:
+            request_logging_payload = {
+                "enabled": self.request_logging.enabled,
+                "request_fields": list(self.request_logging.request_fields),
+                "response_fields": list(self.request_logging.response_fields),
+                "obfuscate_headers": list(self.request_logging.obfuscate_headers),
+                "obfuscate_cookies": list(self.request_logging.obfuscate_cookies),
+                "redacted_value": self.request_logging.redacted_value,
+                "exclude_paths": list(self.request_logging.exclude_paths),
+                "format": self.request_logging.format,
             }
 
         mounts_payload: list[dict[str, Any]] = [
@@ -130,6 +198,9 @@ class OffloadPlan(msgspec.Struct, frozen=True, gc=False):
         return {
             "compression": compression_payload,
             "cors": cors_payload,
+            "proxy_headers": proxy_headers_payload,
+            "allowed_hosts": allowed_hosts_payload,
+            "request_logging": request_logging_payload,
             "static_mounts": mounts_payload,
             "openapi": openapi_payload,
         }

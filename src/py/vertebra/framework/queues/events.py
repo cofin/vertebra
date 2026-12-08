@@ -1,0 +1,651 @@
+"""Task execution context, structured lifecycle events, bounded event log, and SSE formatting."""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import contextlib
+import contextvars
+import inspect
+import logging
+import time
+import uuid
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Final
+
+import msgspec
+
+from vertebra.framework.queues.base import JobCancelledError, TaskLane
+from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable, Iterator
+
+__all__ = (
+    "QueueEvent",
+    "QueueEventLog",
+    "TaskExecutionContext",
+    "beat",
+    "bind_task_context",
+    "format_sse_event",
+    "get_current_task_context",
+    "publish_task_event",
+    "publish_task_log",
+    "publish_task_progress",
+    "require_current_task_context",
+)
+
+logger = logging.getLogger(__name__)
+
+_TERMINAL_EVENT_TYPES: Final[frozenset[str]] = frozenset(
+    {"completed", "failed", "dead_lettered", "cancelled", "expired"}
+)
+
+_CURRENT_TASK_CONTEXT: contextvars.ContextVar[TaskExecutionContext | None] = contextvars.ContextVar(
+    "vertebra_task_execution_context",
+    default=None,
+)
+
+
+class QueueEvent(msgspec.Struct, frozen=True, kw_only=True):
+    """Structured task lifecycle, progress, log, or custom event."""
+
+    event_id: str
+    task_id: str
+    event_type: str
+    sequence: int = 0
+    task_name: str = ""
+    queue: str | None = None
+    lane: str | None = None
+    worker_id: str | None = None
+    attempt: int = 1
+    payload: dict[str, Any] = msgspec.field(default_factory=dict)
+    created_at: float = 0.0
+
+
+class TaskExecutionContext:
+    """Execution-scoped context bound while a worker or service executes a task envelope."""
+
+    __slots__ = (
+        "_attempt",
+        "_beat_detail",
+        "_cancel_reason",
+        "_cancelled",
+        "_event_log",
+        "_lane",
+        "_last_beat_at",
+        "_max_retries",
+        "_on_beat",
+        "_queue",
+        "_task_id",
+        "_task_name",
+        "_worker_id",
+    )
+
+    def __init__(
+        self,
+        *,
+        task_id: str,
+        task_name: str,
+        lane: TaskLane = "io",
+        queue: str | None = None,
+        worker_id: str = "worker-0",
+        attempt: int = 1,
+        max_retries: int = 3,
+        event_log: QueueEventLog | None = None,
+        on_beat: Callable[[str | None], None] | None = None,
+    ) -> None:
+        self._task_id = task_id
+        self._task_name = task_name
+        self._lane: TaskLane = lane
+        self._queue = queue
+        self._worker_id = worker_id
+        self._attempt = attempt
+        self._max_retries = max_retries
+        self._event_log = event_log
+        self._on_beat = on_beat
+        self._cancelled = asyncio.Event()
+        self._cancel_reason: str | None = None
+        self._last_beat_at = time.monotonic()
+        self._beat_detail: str | None = None
+
+    @property
+    def task_id(self) -> str:
+        """Unique identifier of the executing task."""
+        return self._task_id
+
+    @property
+    def task_name(self) -> str:
+        """Registered task name."""
+        return self._task_name
+
+    @property
+    def queue(self) -> str | None:
+        """Optional logical queue name."""
+        return self._queue
+
+    @property
+    def lane(self) -> TaskLane:
+        """Active execution lane."""
+        return self._lane
+
+    @property
+    def worker_id(self) -> str:
+        """Identifier of the worker executing this attempt."""
+        return self._worker_id
+
+    @property
+    def attempt(self) -> int:
+        """Current 1-based attempt number."""
+        return self._attempt
+
+    @property
+    def max_retries(self) -> int:
+        """Maximum configured attempts for this task."""
+        return self._max_retries
+
+    @property
+    def is_cancelled(self) -> bool:
+        """Return True once cancellation has been signalled on this execution context."""
+        return self._cancelled.is_set()
+
+    @property
+    def cancel_reason(self) -> str | None:
+        """Optional human-readable cancellation reason."""
+        return self._cancel_reason
+
+    @property
+    def last_beat_at(self) -> float:
+        """Monotonic timestamp of the most recent handler liveness beat."""
+        return self._last_beat_at
+
+    @property
+    def beat_detail(self) -> str | None:
+        """Optional detail string attached to the most recent liveness beat."""
+        return self._beat_detail
+
+    async def wait_cancelled(self) -> None:
+        """Await until cancellation is signalled on this execution context."""
+        await self._cancelled.wait()
+
+    def raise_if_cancelled(self, message: str | None = None) -> None:
+        """Raise ``JobCancelledError`` if cancellation has been signalled."""
+        if self._cancelled.is_set():
+            detail = message or self._cancel_reason or f"Task {self._task_id!r} was cancelled"
+            raise JobCancelledError(detail, task_id=self._task_id)
+
+    def mark_cancelled(self, reason: str | None = None) -> None:
+        """Signal cooperative cancellation on this execution context."""
+        if reason is not None and self._cancel_reason is None:
+            self._cancel_reason = reason
+        self._cancelled.set()
+
+    def beat(self, detail: str | None = None) -> None:
+        """Record a handler liveness beat with optional progress detail."""
+        self._last_beat_at = time.monotonic()
+        self._beat_detail = detail
+        if self._on_beat is not None:
+            self._on_beat(detail)
+
+    async def progress(
+        self,
+        current: float,
+        total: float | None = None,
+        *,
+        message: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> QueueEvent:
+        """Emit a structured ``progress`` event for this task."""
+        payload: dict[str, Any] = {"current": current}
+        if total is not None:
+            payload["total"] = total
+            if total > 0:
+                payload["percent"] = round((float(current) / float(total)) * 100.0, 2)
+        if message is not None:
+            payload["message"] = message
+        if metadata:
+            payload["metadata"] = dict(metadata)
+        return await self.event("progress", payload)
+
+    async def log(
+        self,
+        message: str,
+        *,
+        level: str = "info",
+        metadata: Mapping[str, Any] | None = None,
+    ) -> QueueEvent:
+        """Emit a structured ``log`` event for this task."""
+        payload: dict[str, Any] = {"message": message, "level": level}
+        if metadata:
+            payload["metadata"] = dict(metadata)
+        return await self.event("log", payload)
+
+    async def event(
+        self,
+        event_type: str,
+        payload: Mapping[str, Any] | None = None,
+    ) -> QueueEvent:
+        """Emit a custom lifecycle event bound to this task's identity and attempt metadata."""
+        if self._event_log is not None:
+            return await self._event_log.emit(
+                self._task_id,
+                event_type,
+                payload,
+                task_name=self._task_name,
+                queue=self._queue,
+                lane=self._lane,
+                worker_id=self._worker_id,
+                attempt=self._attempt,
+            )
+        return QueueEvent(
+            event_id=uuid.uuid4().hex,
+            task_id=self._task_id,
+            event_type=event_type,
+            sequence=0,
+            task_name=self._task_name,
+            queue=self._queue,
+            lane=self._lane,
+            worker_id=self._worker_id,
+            attempt=self._attempt,
+            payload=dict(payload or {}),
+            created_at=time.time(),
+        )
+
+
+class QueueEventLog:
+    """Bounded in-memory event ring with optional backend persistence and live subscriber fan-out."""
+
+    __slots__ = (
+        "_backend",
+        "_events",
+        "_max_events",
+        "_sequence",
+        "_subscribers",
+    )
+
+    def __init__(self, *, backend: Any = None, max_events: int = 2048) -> None:
+        self._backend = backend
+        self._max_events = max(1, max_events)
+        self._events: collections.deque[QueueEvent] = collections.deque(maxlen=self._max_events)
+        self._sequence = 0
+        self._subscribers: set[tuple[asyncio.Queue[QueueEvent | None], str | None, str | None]] = set()
+
+    @property
+    def max_events(self) -> int:
+        """Maximum number of events retained in the in-memory ring buffer."""
+        return self._max_events
+
+    async def emit(
+        self,
+        task_id: str,
+        event_type: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        task_name: str = "",
+        queue: str | None = None,
+        lane: str | None = None,
+        worker_id: str | None = None,
+        attempt: int = 1,
+    ) -> QueueEvent:
+        """Append an event to the ring, persist to capable backends, and fan out to subscribers."""
+        self._sequence += 1
+        seq = self._sequence
+        event_id = uuid.uuid4().hex
+        now = time.time()
+        payload_dict = dict(payload or {})
+
+        append_fn: Callable[..., Any] | None = getattr(self._backend, "append_event", None)
+        if callable(append_fn):
+            persisted_payload = {
+                "task_name": task_name,
+                "queue": queue,
+                "lane": lane,
+                "worker_id": worker_id,
+                "attempt": attempt,
+                "data": payload_dict,
+            }
+            try:
+                persisted = await append_fn(
+                    task_id,
+                    event_type,
+                    persisted_payload,
+                    event_id=event_id,
+                    sequence=None,
+                    created_at_ms=int(now * 1000),
+                )
+                if isinstance(persisted, Mapping) and persisted.get("sequence") is not None:
+                    seq = int(persisted["sequence"])
+                    self._sequence = max(self._sequence, seq)
+            except Exception:
+                logger.exception(
+                    "Failed to persist queue event %r for task %r",
+                    event_type,
+                    task_id,
+                )
+
+        event = QueueEvent(
+            event_id=event_id,
+            task_id=task_id,
+            event_type=event_type,
+            sequence=seq,
+            task_name=task_name,
+            queue=queue,
+            lane=lane,
+            worker_id=worker_id,
+            attempt=attempt,
+            payload=payload_dict,
+            created_at=now,
+        )
+        self._events.append(event)
+        self._fanout(event)
+        return event
+
+    def emit_sync(
+        self,
+        task_id: str,
+        event_type: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        task_name: str = "",
+        queue: str | None = None,
+        lane: str | None = None,
+        worker_id: str | None = None,
+        attempt: int = 1,
+    ) -> QueueEvent:
+        """Synchronously append an event to the ring, persist to sync-capable backends, and fan out."""
+        self._sequence += 1
+        seq = self._sequence
+        event_id = uuid.uuid4().hex
+        now = time.time()
+        payload_dict = dict(payload or {})
+
+        append_sync_fn: Callable[..., Any] | None = getattr(self._backend, "append_event_sync", None)
+        if not callable(append_sync_fn):
+            sync_store = getattr(self._backend, "sync_store", None)
+            candidate = getattr(sync_store, "append_event", None) if sync_store is not None else None
+            if callable(candidate) and not inspect.iscoroutinefunction(candidate):
+                append_sync_fn = candidate
+        if callable(append_sync_fn):
+            persisted_payload = {
+                "task_name": task_name,
+                "queue": queue,
+                "lane": lane,
+                "worker_id": worker_id,
+                "attempt": attempt,
+                "data": payload_dict,
+            }
+            try:
+                persisted = append_sync_fn(
+                    task_id,
+                    event_type,
+                    persisted_payload,
+                    event_id=event_id,
+                    sequence=None,
+                    created_at_ms=int(now * 1000),
+                )
+                if isinstance(persisted, Mapping) and persisted.get("sequence") is not None:
+                    seq = int(persisted["sequence"])
+                    self._sequence = max(self._sequence, seq)
+            except Exception:
+                logger.exception(
+                    "Failed to synchronously persist queue event %r for task %r",
+                    event_type,
+                    task_id,
+                )
+
+        event = QueueEvent(
+            event_id=event_id,
+            task_id=task_id,
+            event_type=event_type,
+            sequence=seq,
+            task_name=task_name,
+            queue=queue,
+            lane=lane,
+            worker_id=worker_id,
+            attempt=attempt,
+            payload=payload_dict,
+            created_at=now,
+        )
+        self._events.append(event)
+        self._fanout(event)
+        return event
+
+    async def list_events(
+        self,
+        task_id: str | None = None,
+        *,
+        event_type: str | None = None,
+        after_sequence: int | None = None,
+        limit: int = 100,
+    ) -> list[QueueEvent]:
+        """List matching events ordered by ascending sequence."""
+        backend_list_fn: Callable[..., Any] | None = getattr(self._backend, "list_events", None)
+        if callable(backend_list_fn):
+            raw_rows = await backend_list_fn(
+                task_id,
+                event_type=event_type,
+                after_sequence=after_sequence,
+                limit=limit,
+            )
+            if raw_rows:
+                return [_coerce_queue_event(row) for row in raw_rows][:limit]
+
+        matched: list[QueueEvent] = []
+        for evt in self._events:
+            if task_id is not None and evt.task_id != task_id:
+                continue
+            if event_type is not None and evt.event_type != event_type:
+                continue
+            if after_sequence is not None and evt.sequence <= after_sequence:
+                continue
+            matched.append(evt)
+            if len(matched) >= limit:
+                break
+        return matched
+
+    async def stream_events(
+        self,
+        task_id: str | None = None,
+        *,
+        event_type: str | None = None,
+        after_sequence: int | None = None,
+        replay: bool = True,
+        stop_on_terminal: bool = False,
+        max_events: int | None = None,
+    ) -> AsyncIterator[QueueEvent]:
+        """Yield matching historical and live ``QueueEvent`` objects as an async stream."""
+        subscriber_queue: asyncio.Queue[QueueEvent | None] = asyncio.Queue(maxsize=256)
+        entry = (subscriber_queue, task_id, event_type)
+        self._subscribers.add(entry)
+        emitted = 0
+        last_seq = after_sequence if after_sequence is not None else -1
+
+        try:
+            if replay:
+                historical = await self.list_events(
+                    task_id,
+                    event_type=event_type,
+                    after_sequence=after_sequence,
+                    limit=max_events if max_events is not None else self._max_events,
+                )
+                for evt in historical:
+                    last_seq = max(last_seq, evt.sequence)
+                    emitted += 1
+                    yield evt
+                    if max_events is not None and emitted >= max_events:
+                        return
+                    if stop_on_terminal and evt.event_type in _TERMINAL_EVENT_TYPES:
+                        return
+
+            while True:
+                live_evt = await subscriber_queue.get()
+                if live_evt is None:
+                    return
+                if live_evt.sequence <= last_seq:
+                    continue
+                last_seq = live_evt.sequence
+                emitted += 1
+                yield live_evt
+                if max_events is not None and emitted >= max_events:
+                    return
+                if stop_on_terminal and live_evt.event_type in _TERMINAL_EVENT_TYPES:
+                    return
+        finally:
+            self._subscribers.discard(entry)
+
+    def close(self) -> None:
+        """Signal all active event stream subscribers to terminate cleanly."""
+        for sub_queue, _, _ in tuple(self._subscribers):
+            _enqueue_subscriber_item(sub_queue, None)
+        self._subscribers.clear()
+
+    def _fanout(self, event: QueueEvent) -> None:
+        for sub_queue, filter_task_id, filter_event_type in tuple(self._subscribers):
+            if filter_task_id is not None and event.task_id != filter_task_id:
+                continue
+            if filter_event_type is not None and event.event_type != filter_event_type:
+                continue
+            _enqueue_subscriber_item(sub_queue, event)
+
+
+def get_current_task_context() -> TaskExecutionContext | None:
+    """Return the active ``TaskExecutionContext`` for the current async/thread task, or ``None``."""
+    return _CURRENT_TASK_CONTEXT.get()
+
+
+def require_current_task_context() -> TaskExecutionContext:
+    """Return the active ``TaskExecutionContext`` or raise ``RuntimeError`` if none is bound."""
+    ctx = _CURRENT_TASK_CONTEXT.get()
+    if ctx is None:
+        msg = "No active TaskExecutionContext in current execution scope"
+        raise RuntimeError(msg)
+    return ctx
+
+
+@contextlib.contextmanager
+def bind_task_context(context: TaskExecutionContext) -> Iterator[TaskExecutionContext]:
+    """Bind ``context`` as the active ``TaskExecutionContext`` for the duration of the block."""
+    token = _CURRENT_TASK_CONTEXT.set(context)
+    try:
+        yield context
+    finally:
+        _CURRENT_TASK_CONTEXT.reset(token)
+
+
+async def publish_task_progress(
+    current: float,
+    total: float | None = None,
+    *,
+    message: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    strict: bool = False,
+) -> QueueEvent | None:
+    """Emit a progress event on the active task context, or no-op when ``strict=False``."""
+    ctx = require_current_task_context() if strict else get_current_task_context()
+    if ctx is None:
+        return None
+    return await ctx.progress(current, total, message=message, metadata=metadata)
+
+
+async def publish_task_log(
+    message: str,
+    *,
+    level: str = "info",
+    metadata: Mapping[str, Any] | None = None,
+    strict: bool = False,
+) -> QueueEvent | None:
+    """Emit a log event on the active task context, or no-op when ``strict=False``."""
+    ctx = require_current_task_context() if strict else get_current_task_context()
+    if ctx is None:
+        return None
+    return await ctx.log(message, level=level, metadata=metadata)
+
+
+async def publish_task_event(
+    event_type: str,
+    payload: Mapping[str, Any] | None = None,
+    *,
+    strict: bool = False,
+) -> QueueEvent | None:
+    """Emit a custom event on the active task context, or no-op when ``strict=False``."""
+    ctx = require_current_task_context() if strict else get_current_task_context()
+    if ctx is None:
+        return None
+    return await ctx.event(event_type, payload)
+
+
+def beat(detail: str | None = None, *, strict: bool = False) -> None:
+    """Record a liveness beat on the active task context, or no-op when ``strict=False``."""
+    ctx = require_current_task_context() if strict else get_current_task_context()
+    if ctx is not None:
+        ctx.beat(detail)
+
+
+def format_sse_event(event: QueueEvent) -> bytes:
+    """Serialize a ``QueueEvent`` as a UTF-8 Server-Sent Events frame."""
+    event_id = str(event.sequence) if event.sequence > 0 else event.event_id
+    data_bytes = encode_json_bytes(event)
+    return f"id: {event_id}\nevent: {event.event_type}\ndata: ".encode() + data_bytes + b"\n\n"
+
+
+def _enqueue_subscriber_item(
+    sub_queue: asyncio.Queue[QueueEvent | None],
+    item: QueueEvent | None,
+) -> None:
+    try:
+        sub_queue.put_nowait(item)
+    except asyncio.QueueFull:
+        with contextlib.suppress(asyncio.QueueEmpty):
+            sub_queue.get_nowait()
+        with contextlib.suppress(asyncio.QueueFull):
+            sub_queue.put_nowait(item)
+
+
+def _coerce_queue_event(raw: Any) -> QueueEvent:
+    if isinstance(raw, QueueEvent):
+        return raw
+    raw_payload = raw.get("payload")
+    decoded: Any = None
+    if isinstance(raw_payload, (bytes, bytearray)):
+        if raw_payload:
+            with contextlib.suppress(msgspec.DecodeError):
+                decoded = decode_json(bytes(raw_payload))
+    elif isinstance(raw_payload, str):
+        if raw_payload:
+            with contextlib.suppress(msgspec.DecodeError):
+                decoded = decode_json(raw_payload.encode("utf-8"))
+    elif isinstance(raw_payload, Mapping):
+        decoded = dict(raw_payload)
+
+    task_name = ""
+    queue: str | None = None
+    lane: str | None = None
+    worker_id: str | None = None
+    attempt = 1
+    payload_dict: dict[str, Any] = {}
+    if isinstance(decoded, Mapping):
+        if "data" in decoded and isinstance(decoded["data"], Mapping):
+            task_name = str(decoded.get("task_name") or "")
+            queue = str(decoded["queue"]) if decoded.get("queue") is not None else None
+            lane = str(decoded["lane"]) if decoded.get("lane") is not None else None
+            worker_id = str(decoded["worker_id"]) if decoded.get("worker_id") is not None else None
+            attempt = int(decoded.get("attempt") or 1)
+            payload_dict = dict(decoded["data"])
+        else:
+            payload_dict = dict(decoded)
+
+    created_at_ms = raw.get("created_at_ms")
+    created_at = float(created_at_ms) / 1000.0 if created_at_ms is not None else float(raw.get("created_at") or 0.0)
+    return QueueEvent(
+        event_id=str(raw.get("event_id") or uuid.uuid4().hex),
+        task_id=str(raw.get("task_id") or ""),
+        event_type=str(raw.get("event_type") or ""),
+        sequence=int(raw.get("sequence") or 0),
+        task_name=str(raw.get("task_name") or task_name),
+        queue=raw.get("queue", queue),
+        lane=raw.get("lane", lane),
+        worker_id=raw.get("worker_id", worker_id),
+        attempt=int(raw.get("attempt") or attempt),
+        payload=payload_dict,
+        created_at=created_at,
+    )

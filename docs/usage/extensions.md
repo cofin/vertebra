@@ -127,17 +127,22 @@ app = Litestar(
 - **Pipelining**: `execute_stack` batches supported execute stacks through native pipelining and returns results in order. Other stacks run sequentially within a transaction.
 - **Change feeds and events**: Event backends persist durable checkpoints and spill payloads over 8,000 bytes to object storage or an event queue, using LISTEN/NOTIFY on PostgreSQL and TxEventQ/AQ on Oracle.
 - **Object storage**: `ObjectStoreBackend` integrates with SQLSpec's storage registry for streaming Arrow/Parquet I/O, copies, moves, and presigned URLs.
+- **Standalone key-value store**: `SQLSpecStore(config, table_name="vertebra_kv_store")` implements `KeyValueStoreProtocol` and `ExpirableStoreProtocol` over any sync or async SQLSpec config with dialect-aware DDL and upserts and zero `litestar` import. Wire it directly into `StoresPlugin` or `SessionPlugin`.
 
 ```python
 from vertebra.extensions.sqlspec import (
     PostgresAsyncConfig,
+    SQLSpecStore,
     SQLiteSyncConfig,
     create_sqlspec_plugin,
 )
 
 sqlite_cfg = SQLiteSyncConfig(path=":memory:")
-pg_cfg = PostgresAsyncConfig(dsn="postgresql://app_user:secret@localhost:5432/app")
+pg_cfg = PostgresAsyncConfig(
+    dsn="postgresql://app_user:secret@localhost:5432/app",
+)
 sqlspec_plugin = create_sqlspec_plugin(sqlite_cfg, pg_cfg)
+kv_store = SQLSpecStore(sqlite_cfg, table_name="app_kv_store")
 ```
 
 ## SQLAlchemy and Advanced Alchemy
@@ -198,6 +203,92 @@ alchemy_plugin = create_alchemy_plugin(alchemy_config)
 
 store = SyncObjectStore("memory://")
 backend = ObjectStoreBackend(store=store, prefix="uploads")
+```
+
+### Native `AlchemyPlugin`, DI Providers & RFC 9457 Errors
+
+For native `Vertebra` applications (with zero `litestar` import), register `AlchemyPlugin` directly on `Vertebra(plugins=[...])` with one or more `AlchemyAsyncConfig` or `AlchemySyncConfig` instances (or upstream `SQLAlchemyAsyncConfig` / `SQLAlchemySyncConfig` configs). `AlchemyPlugin` implements `InitPlugin`, `CLIPlugin`, and `OpenAPISchemaPlugin`:
+
+- **Dual session lifecycle**: HTTP requests create a request-scoped session and finalize it via `before_send` and `after_exception` hooks (honoring `commit_mode` such as `"autocommit"` or `"manual"`). Non-HTTP callers (queue tasks and procedures) resolve sessions through generator-backed DI scopes.
+- **Service and filter providers**: Use `create_service_provider`, `create_service_dependencies`, and `create_filter_dependencies(FilterConfig(...))` (or a `FilterSet` subclass) to wire Advanced Alchemy services, repositories, and typed query/pagination/search filters into Vertebra's DI container. `OpenAPISpecBuilder` emits transitive DI query parameters and parameterized generic pagination schemas (`OffsetPagination[T]`, `CursorPagination[T]`).
+- **RFC 9457 error responses**: When `set_default_exception_handler=True` (the default), `AlchemyPlugin` maps Advanced Alchemy `RepositoryError` subclasses to `application/problem+json` responses (`NotFoundError` -> 404, `InvalidCursorError` -> 400, `DuplicateKeyError` and `IntegrityError` -> 409, `ForeignKeyError` -> configurable `foreign_key_error_status_code`).
+
+```python
+from collections.abc import Sequence
+from typing import Any
+
+from advanced_alchemy.filters import FilterTypes
+from advanced_alchemy.service import SQLAlchemyAsyncRepositoryService
+from vertebra import NamedDependency, Vertebra, get
+from vertebra.extensions.alchemy import (
+    AlchemyAsyncConfig,
+    AlchemyPlugin,
+    FilterConfig,
+    create_filter_dependencies,
+    create_service_dependencies,
+    create_service_provider,
+)
+
+
+class ItemService(SQLAlchemyAsyncRepositoryService[Any]):
+    pass
+
+
+item_provider = create_service_provider(ItemService)
+item_deps = create_service_dependencies(
+    ItemService,
+    filters=FilterConfig(pagination_type="limit_offset", search="name"),
+)
+filter_deps = create_filter_dependencies(
+    FilterConfig(pagination_type="limit_offset", sort_field="id"),
+)
+
+
+@get("/items", dependencies=item_deps)
+async def list_items(
+    filters: NamedDependency[Sequence[FilterTypes]],
+) -> dict[str, int]:
+    return {"filter_count": len(filters)}
+
+
+app = Vertebra(
+    route_handlers=[list_items],
+    plugins=[
+        AlchemyPlugin(
+            AlchemyAsyncConfig(
+                connection_string="sqlite+vtb_async:///:memory:",
+                create_all=True,
+            )
+        ),
+    ],
+)
+```
+
+### `vtb db` CLI & `SQLAlchemyStore`
+
+`AlchemyPlugin` registers the `vtb db` Click command group (also discoverable via the `vertebra.cli` entry-point group), exposing all 19 Advanced Alchemy database commands (`branches`, `check`, `downgrade`, `drop-all`, `dump-data`, `edit`, `ensure-version`, `heads`, `history`, `init`, `list-templates`, `make-migrations`, `merge`, `shell`, `show`, `show-config`, `show-current-revision`, `stamp`, and `upgrade`) against the app's configured `AlchemyPlugin` or `--config` / `ALCHEMY_CONFIG`:
+
+```bash
+vtb --app app:app db upgrade
+vtb --app app:app db make-migrations -m "add orders"
+vtb --app app:app db shell
+```
+
+`SQLAlchemyStore` (from `vertebra.extensions.sqlalchemy` or `vertebra.framework.stores`) provides a standalone `KeyValueStoreProtocol` and `ExpirableStoreProtocol` store over any sync or async SQLAlchemy engine or sessionmaker with Alembic `MetaData` integration and zero `advanced_alchemy` or `litestar` import:
+
+```python
+from sqlalchemy import create_engine
+from vertebra import Vertebra
+from vertebra.extensions.sqlalchemy import SQLAlchemyStore
+from vertebra.framework.stores import StoresPlugin
+
+engine = create_engine("sqlite+vtb:///:memory:")
+kv_store = SQLAlchemyStore(
+    engine,
+    table_name="vertebra_kv_store",
+    create_table_if_not_exists=True,
+)
+app = Vertebra(plugins=[StoresPlugin({"default": kv_store})])
 ```
 
 ## Django Integration

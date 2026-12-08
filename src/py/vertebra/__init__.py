@@ -84,6 +84,16 @@ if TYPE_CHECKING:
         TypeDependency,
         provide,
     )
+    from vertebra.framework.middleware import (
+        AllowedHostsConfig,
+        CompressionConfig,
+        CORSConfig,
+        MiddlewareCallable,
+        MiddlewareProtocol,
+        NextHandler,
+        ProxyHeadersConfig,
+        compile_middleware_chain,
+    )
     from vertebra.framework.params import (
         Body,
         BodyKwarg,
@@ -116,15 +126,24 @@ if TYPE_CHECKING:
         query,
         subscription,
     )
+    from vertebra.framework.sessions import (
+        ServerSideSessionConfig,
+        Session,
+        SessionPlugin,
+    )
+    from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = (
+    "AllowedHostsConfig",
     "AppConfig",
     "BadGatewayException",
     "BadRequestException",
     "Body",
     "BodyKwarg",
     "CLIPlugin",
+    "CORSConfig",
     "ClientException",
+    "CompressionConfig",
     "ConflictException",
     "Controller",
     "CookieParameter",
@@ -150,8 +169,11 @@ __all__ = (
     "LayerParameters",
     "LengthRequiredException",
     "MethodNotAllowedException",
+    "MiddlewareCallable",
+    "MiddlewareProtocol",
     "MsgPackBody",
     "NamedDependency",
+    "NextHandler",
     "NoRouteMatchFoundException",
     "NotAcceptableException",
     "NotAuthorizedException",
@@ -173,16 +195,21 @@ __all__ = (
     "Provider",
     "ProviderKind",
     "ProviderPlan",
+    "ProxyHeadersConfig",
     "QueryParameter",
     "RawBody",
     "ReceiveRoutePlugin",
     "RequestBody",
+    "RequestLoggingConfig",
     "Route",
     "RouteNameCollisionError",
     "Router",
     "SerializationPlugin",
     "ServerException",
+    "ServerSideSessionConfig",
     "ServiceUnavailableException",
+    "Session",
+    "SessionPlugin",
     "SkipValidation",
     "State",
     "TooManyRequestsException",
@@ -197,6 +224,7 @@ __all__ = (
     "WebSocketException",
     "__version__",
     "_make_handler_id",
+    "compile_middleware_chain",
     "delete",
     "extract_path_params",
     "get",
@@ -345,6 +373,20 @@ _PROCEDURE_EXPORTS = frozenset(
         "subscription",
     }
 )
+_MIDDLEWARE_EXPORTS = frozenset(
+    {
+        "AllowedHostsConfig",
+        "CORSConfig",
+        "CompressionConfig",
+        "MiddlewareCallable",
+        "MiddlewareProtocol",
+        "NextHandler",
+        "ProxyHeadersConfig",
+        "compile_middleware_chain",
+    }
+)
+_SESSION_EXPORTS = frozenset({"ServerSideSessionConfig", "Session", "SessionPlugin"})
+_TELEMETRY_EXPORTS = frozenset({"RequestLoggingConfig"})
 _EMBEDDING_EXPORTS = frozenset({"Embedder", "VectorBatchView", "VectorView"})
 
 
@@ -402,6 +444,24 @@ def __getattr__(name: str) -> Any:
         from vertebra.framework import procedures
 
         value = getattr(procedures, name)
+        globals()[name] = value
+        return value
+    if name in _MIDDLEWARE_EXPORTS:
+        from vertebra.framework import middleware
+
+        value = getattr(middleware, name)
+        globals()[name] = value
+        return value
+    if name in _SESSION_EXPORTS:
+        from vertebra.framework import sessions
+
+        value = getattr(sessions, name)
+        globals()[name] = value
+        return value
+    if name in _TELEMETRY_EXPORTS:
+        from vertebra.telemetry import logger as telemetry_logger
+
+        value = getattr(telemetry_logger, name)
         globals()[name] = value
         return value
     if name in _EMBEDDING_EXPORTS:

@@ -41,6 +41,7 @@ from vertebra._vertebra import (
 from vertebra.extensions.litestar.plugin import enter_litestar_server_lifespan
 from vertebra.framework._app import Vertebra
 from vertebra.framework._exceptions import NotFoundException
+from vertebra.framework.middleware._builtin import build_builtin_middlewares
 from vertebra.server._asgi._runner import AsgiLifespan, AsgiRunner
 from vertebra.server._asgi._ws_bridge import (
     AsgiWebSocketRegistry,
@@ -51,6 +52,8 @@ from vertebra.server._dispatch import (
     _REALTIME_HANDLER_ID,
     _WEBSOCKET_HANDLER_ID,
     _ZPAGES_HANDLER_ID,
+    _compile_worker_middleware_pipeline,
+    _run_worker_middleware_request,
     dispatch_batch,
     partition_batch,
     shutdown_worker_executor,
@@ -109,6 +112,7 @@ from vertebra.utils.module_loader import ensure_module, import_app, import_optio
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
+    from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
     from vertebra.framework.queues.service import QueueService
 
 __all__ = (
@@ -304,6 +308,8 @@ class Worker:
                     loop_pool=runtime.loop_pool,
                     executor=runtime.executor,
                     contexts_premerged=True,
+                    app_middlewares=runtime.app_middlewares,
+                    app_middleware_pipeline=runtime.app_middleware_pipeline,
                 )
             else:
                 self._run_batch_loop(runtime)
@@ -358,12 +364,13 @@ class Worker:
         has_async_handlers = any(spec.is_async for spec in compiled_handlers.values())
         has_sync_thread = any(spec.sync_to_thread for spec in compiled_handlers.values())
         has_async_mounts = any(proto in {"asgi", "rsgi"} for proto in resolved_mount_protocols)
+        app_middlewares = _resolve_app_middlewares(self._app_obj)
         has_colocated_workers = os.environ.get("VERTEBRA_WITH_WORKERS", "0").strip().lower() in {
             "1",
             "true",
             "yes",
         }
-        needs_event_loop = has_async_handlers or has_async_mounts or has_colocated_workers
+        needs_event_loop = has_async_handlers or has_async_mounts or has_colocated_workers or bool(app_middlewares)
         notify_fd = get_request_notify_fd()
 
         use_inline_event_loop = notify_fd >= 0 and shard_count == 1 and needs_event_loop
@@ -390,6 +397,16 @@ class Worker:
         except BaseException:
             loop_pool.stop()
             raise
+        app_middleware_pipeline: NextHandler | None = (
+            _compile_worker_middleware_pipeline(
+                app_middlewares,
+                compiled_handlers,
+                self._exception_context,
+                executor,
+            )
+            if app_middlewares
+            else None
+        )
         return _WorkerRuntime(
             worker_idx=worker_idx,
             compiled_handlers=compiled_handlers,
@@ -402,6 +419,8 @@ class Worker:
             use_inline_event_loop=use_inline_event_loop,
             loop_pool=loop_pool,
             executor=executor,
+            app_middlewares=app_middlewares,
+            app_middleware_pipeline=app_middleware_pipeline,
         )
 
     def _start_runtime_mounts(self, runtime: _WorkerRuntime) -> None:
@@ -461,10 +480,16 @@ class Worker:
         runtime.mount_lookup = {prefix: (adapter, proto) for prefix, adapter, proto in mount_runners}
         self._ws_bridge = self._build_asgi_websocket_registry(mount_runners)
         has_mounts = bool(mount_runners)
-        runtime.all_sync_native = not has_mounts and not runtime.has_async_handlers and not runtime.has_sync_thread
+        has_app_middleware = runtime.app_middleware_pipeline is not None
+        runtime.all_sync_native = (
+            not has_mounts and not runtime.has_async_handlers and not runtime.has_sync_thread and not has_app_middleware
+        )
         runtime.native_only = not has_mounts and not runtime.has_sync_thread
         runtime.can_use_drive_native = (
-            not runtime.all_sync_native and not self._exception_context.has_custom_pipeline and loop_pool.size == 1
+            not runtime.all_sync_native
+            and not has_app_middleware
+            and not self._exception_context.has_custom_pipeline
+            and loop_pool.size == 1
         )
 
         if not runtime.compiled_handlers and len(mount_runners) == 1 and mount_runners[0][0] == "":
@@ -496,6 +521,8 @@ class Worker:
         single_root_wsgi = runtime.single_root_wsgi
         loop_pool = runtime.loop_pool
         executor = runtime.executor
+        app_middlewares = runtime.app_middlewares
+        app_middleware_pipeline = runtime.app_middleware_pipeline
         batches_processed = 0
         while not self._should_stop(batches_processed):
             batch = get_batch(self._batch_timeout_ms)
@@ -516,6 +543,8 @@ class Worker:
                 loop_pool=loop_pool,
                 executor=executor,
                 contexts_premerged=True,
+                app_middlewares=app_middlewares,
+                app_middleware_pipeline=app_middleware_pipeline,
             )
             batch = None
             batches_processed += 1
@@ -695,6 +724,8 @@ class Worker:
         loop_pool: EventLoopPool,
         executor: ThreadPoolExecutor | None,
         contexts_premerged: bool = False,
+        app_middlewares: tuple[MiddlewareCallable, ...] = (),
+        app_middleware_pipeline: NextHandler | None = None,
     ) -> None:
         loop = loop_pool.primary_loop
         asyncio.set_event_loop(loop)
@@ -755,6 +786,8 @@ class Worker:
                     loop_pool=loop_pool,
                     executor=executor,
                     contexts_premerged=contexts_premerged,
+                    app_middlewares=app_middlewares,
+                    app_middleware_pipeline=app_middleware_pipeline,
                 )
                 batches_processed += 1
                 drained += 1
@@ -783,6 +816,8 @@ class Worker:
                     loop_pool=loop_pool,
                     executor=executor,
                     contexts_premerged=contexts_premerged,
+                    app_middlewares=app_middlewares,
+                    app_middleware_pipeline=app_middleware_pipeline,
                 )
                 batches_processed += 1
                 _schedule_drain()
@@ -817,6 +852,8 @@ class Worker:
         single_root_rsgi: RsgiAdapter | None = None,
         single_root_wsgi: WsgiAdapter | None = None,
         contexts_premerged: bool = False,
+        app_middlewares: tuple[MiddlewareCallable, ...] = (),
+        app_middleware_pipeline: NextHandler | None = None,
     ) -> None:
         batch_len = len(batch)
         self._lame_duck.acquire_request(batch_len)
@@ -831,6 +868,7 @@ class Worker:
                     can_use_drive_native,
                     loop_pool,
                     contexts_premerged,
+                    app_middleware_pipeline=app_middleware_pipeline,
                 )
                 return
 
@@ -879,6 +917,7 @@ class Worker:
                 executor=executor,
                 exception_context=self._exception_context,
                 contexts_premerged=contexts_premerged,
+                app_middleware=app_middlewares or None,
             )
         finally:
             self._lame_duck.release_request(batch_len)
@@ -891,8 +930,27 @@ class Worker:
         can_use_drive_native: bool | None,
         loop_pool: EventLoopPool,
         contexts_premerged: bool,
+        *,
+        app_middleware_pipeline: NextHandler | None = None,
     ) -> None:
         """Dispatch a native-only batch with inline sync-native handling and batched async scheduling."""
+        if app_middleware_pipeline is not None:
+            mw_coros: list[Coroutine[Any, Any, None]] = []
+            for req in batch:
+                if req.handler_id in _RESERVED_HANDLER_IDS:
+                    self._handle_reserved_request(req, loop_pool)
+                    continue
+                mw_coros.append(
+                    _run_worker_middleware_request(
+                        app_middleware_pipeline,
+                        req,
+                        self._exception_context,
+                        submit_response,
+                    )
+                )
+            if mw_coros:
+                _schedule_coros(loop_pool, mw_coros)
+            return
         raw_items: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]] = []
         append_raw = raw_items.append
         get_spec = compiled_handlers.get
@@ -1274,6 +1332,8 @@ class _WorkerRuntime:
 
     __slots__ = (
         "all_sync_native",
+        "app_middleware_pipeline",
+        "app_middlewares",
         "can_use_drive_native",
         "colocated_drain_s",
         "colocated_future",
@@ -1313,6 +1373,8 @@ class _WorkerRuntime:
         use_inline_event_loop: bool,
         loop_pool: EventLoopPool,
         executor: ThreadPoolExecutor | None,
+        app_middlewares: tuple[MiddlewareCallable, ...] = (),
+        app_middleware_pipeline: NextHandler | None = None,
     ) -> None:
         self.worker_idx = worker_idx
         self.compiled_handlers = compiled_handlers
@@ -1325,6 +1387,8 @@ class _WorkerRuntime:
         self.use_inline_event_loop = use_inline_event_loop
         self.loop_pool = loop_pool
         self.executor = executor
+        self.app_middlewares = app_middlewares
+        self.app_middleware_pipeline = app_middleware_pipeline
         self.lifespan_stack = ExitStack()
         self.mount_runners: list[tuple[str, Any, str]] = []
         self.mount_lookup: dict[str, tuple[Any, str]] = {}
@@ -1380,3 +1444,20 @@ def _log_ws_future_error(future: concurrent.futures.Future[Any]) -> None:
     exc = future.exception()
     if exc is not None:
         logger.error("ASGI WebSocket operation failed", exc_info=exc)
+
+
+def _resolve_app_middlewares(app_obj: Any) -> tuple[MiddlewareCallable, ...]:
+    """Assemble active built-in fallback middlewares and user app middleware for a Vertebra app."""
+    if not isinstance(app_obj, Vertebra):
+        return ()
+    builtin = build_builtin_middlewares(
+        proxy_headers_config=app_obj.proxy_headers_config,
+        allowed_hosts_config=app_obj.allowed_hosts_config,
+        cors_config=app_obj.cors_config,
+        compression_config=app_obj.compression_config,
+        request_logging_config=app_obj.request_logging_config,
+        app=app_obj,
+    )
+    if not builtin and not app_obj.middleware:
+        return ()
+    return (*builtin, *app_obj.middleware)

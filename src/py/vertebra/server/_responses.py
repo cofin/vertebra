@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import functools
 import inspect
 import logging
+import sys
 import threading
 from collections.abc import AsyncIterable, Callable, Coroutine, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 import msgspec
 
@@ -42,10 +44,12 @@ from vertebra.server._exception_policy import (
 from vertebra.server._fastpath import serialize_fastpath_special_result
 from vertebra.server._loops import spawn_loop_task
 from vertebra.storage._streaming import StreamingStorageResponse
+from vertebra.typing import UnsupportedBackendError
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra.framework._router import Route
+    from vertebra.framework.queues.background import BackgroundResponse, QueuedBackgroundTask
     from vertebra.server._loops import EventLoopPool
 
 __all__ = (
@@ -194,9 +198,12 @@ async def _submit_before_send_async(
     request: Request | _AsyncErrorStub,
     ctx: ExceptionDispatchContext,
     submit: Callable[[Any], None],
+    background_tasks: tuple[Any, ...] = (),
 ) -> None:
-    """Await before_send hooks and submit the resulting response."""
+    """Await before_send hooks, submit the resulting response, and execute any deferred background tasks."""
     submit(await _run_before_send_async(response, request, ctx))
+    if background_tasks:
+        await _run_background_tasks_async(background_tasks)
 
 
 def _submit_with_before_send(
@@ -209,11 +216,18 @@ def _submit_with_before_send(
     scheduler: EventLoopPool | None,
 ) -> None:
     """Materialize a successful response, run before_send inline or on the scheduler, and submit it."""
-    response = _materialize_response(raw, request_id, status_code)
+    if _is_background_response(raw):
+        bg_tasks = raw.iter_tasks()
+        response = _materialize_background_response(raw, request_id, status_code)
+    else:
+        bg_tasks = ()
+        response = _materialize_response(raw, request_id, status_code)
     if ctx.has_async_before_send and scheduler is not None:
-        _schedule_coros(scheduler, [_submit_before_send_async(response, request, ctx, submit)])
+        _schedule_coros(scheduler, [_submit_before_send_async(response, request, ctx, submit, bg_tasks)])
         return
     submit(_run_before_send_sync(response, request, ctx))
+    if bg_tasks:
+        _run_background_tasks_sync(bg_tasks, scheduler=scheduler)
 
 
 async def _submit_exception_async(
@@ -258,6 +272,8 @@ def _coerce_response(raw: Any, request_id: int, *, status_code: int = 200) -> Re
         if raw.request_id == 0:
             raw.request_id = request_id
         return raw
+    if _is_background_response(raw):
+        return _materialize_background_response(raw, request_id, status_code)
     if isinstance(raw, bytes):
         body = raw
     elif isinstance(raw, bytearray | memoryview):
@@ -300,7 +316,11 @@ def _coerce_response(raw: Any, request_id: int, *, status_code: int = 200) -> Re
 
 
 def _direct_submit_status(raw: Any, default_status: int) -> int:
-    """Resolve the HTTP status code for a streaming, Arrow, storage, or tuple direct-submit response."""
+    """Resolve the HTTP status code for a streaming, Arrow, storage, background, or tuple direct-submit response."""
+    if _is_background_response(raw):
+        if raw.status_code is not None:
+            return raw.status_code
+        return _direct_submit_status(raw.content, default_status)
     if isinstance(raw, tuple) and len(raw) >= 2 and isinstance(raw[0], int):
         return raw[0]
     for attr in ("status_code", "status"):
@@ -310,21 +330,369 @@ def _direct_submit_status(raw: Any, default_status: int) -> int:
     return default_status
 
 
-def _notify_direct_submit(ctx: ExceptionDispatchContext, request: Request | _AsyncErrorStub, status_code: int) -> None:
-    """Notify before_send hooks that opt into direct-submit completion cleanup."""
+def _is_background_response(raw: Any) -> TypeGuard[BackgroundResponse]:
+    """Return True when ``raw`` is a ``BackgroundResponse`` without eagerly importing queues."""
+    if not isinstance(raw, msgspec.Struct):
+        return False
+    bg_mod = sys.modules.get("vertebra.framework.queues.background")
+    if bg_mod is None:
+        return False
+    bg_cls = getattr(bg_mod, "BackgroundResponse", None)
+    return isinstance(bg_cls, type) and isinstance(raw, bg_cls)
+
+
+def _is_queued_background_task(task: Any) -> TypeGuard[QueuedBackgroundTask]:
+    """Return True when ``task`` is a ``QueuedBackgroundTask`` without eagerly importing queues."""
+    bg_mod = sys.modules.get("vertebra.framework.queues.background")
+    if bg_mod is None:
+        return False
+    task_cls = getattr(bg_mod, "QueuedBackgroundTask", None)
+    return isinstance(task_cls, type) and isinstance(task, task_cls)
+
+
+def _apply_background_overrides(
+    response: Response,
+    *,
+    status_code: int | None,
+    headers: Mapping[str, str] | None,
+    request_id: int,
+) -> Response:
+    """Apply optional ``BackgroundResponse`` status code and header overrides onto a materialized ``Response``."""
+    if response.request_id == 0 and request_id:
+        response.request_id = request_id
+    if status_code is None and not headers:
+        return response
+    effective_status = status_code if status_code is not None else response.status
+    existing = _to_str_header_pairs(response.headers)
+    if headers:
+        override_keys = {k.lower() for k in headers}
+        merged = [(k, v) for k, v in existing if k.lower() not in override_keys]
+        merged.extend((str(k), str(v)) for k, v in headers.items())
+    else:
+        if effective_status == response.status:
+            return response
+        merged = existing
+    return Response(
+        status=effective_status,
+        body=response.body,
+        headers=merged or None,
+        request_id=response.request_id or request_id,
+    )
+
+
+def _materialize_background_response(
+    raw: BackgroundResponse,
+    request_id: int,
+    status_code: int,
+) -> Response:
+    """Materialize a ``BackgroundResponse`` inner payload with its status code and header overrides."""
+    effective_status = raw.status_code if raw.status_code is not None else status_code
+    response = _materialize_response(raw.content, request_id, effective_status)
+    return _apply_background_overrides(
+        response,
+        status_code=raw.status_code,
+        headers=raw.headers,
+        request_id=request_id,
+    )
+
+
+def _run_or_schedule_coro(coro: Coroutine[Any, Any, Any]) -> None:
+    """Run ``coro`` inline via ``asyncio.run`` or schedule it onto the active running event loop."""
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(coro)
+        return
+    spawn_loop_task(running_loop, coro)
+
+
+async def _await_coro_discard(awaitable: Any) -> None:
+    """Await a generic awaitable and discard its return value."""
+    await awaitable
+
+
+async def _run_background_tasks_async(tasks: Sequence[Any]) -> None:
+    """Execute deferred background callables sequentially after response submission, logging failures."""
+    for task in tasks:
+        try:
+            result = task()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            log.exception("Background task %r failed after response submission", task)
+
+
+async def _run_background_tail_async(
+    first_awaitable: Any,
+    first_task: Any,
+    remaining_tasks: Sequence[Any],
+) -> None:
+    """Await an in-flight async background task and continue executing remaining deferred tasks sequentially."""
+    try:
+        await first_awaitable
+    except Exception:
+        log.exception("Background task %r failed after response submission", first_task)
+    if remaining_tasks:
+        await _run_background_tasks_async(remaining_tasks)
+
+
+def _run_background_tasks_sync(
+    tasks: Sequence[Any],
+    *,
+    scheduler: EventLoopPool | None = None,
+    coro_runner: Callable[[Coroutine[Any, Any, Any]], Any] | None = None,
+) -> None:
+    """Execute deferred background callables after response submission in synchronous dispatch."""
+    for idx, task in enumerate(tasks):
+        try:
+            if _is_queued_background_task(task):
+                try:
+                    task.run_sync()
+                except UnsupportedBackendError:
+                    result: Any = task()
+                else:
+                    continue
+            else:
+                result = task()
+            if inspect.isawaitable(result):
+                coro = _run_background_tail_async(result, task, tasks[idx + 1 :])
+                if coro_runner is not None:
+                    coro_runner(coro)
+                elif scheduler is not None:
+                    _schedule_coros(scheduler, [coro])
+                else:
+                    _run_or_schedule_coro(coro)
+                return
+        except Exception:
+            log.exception("Background task %r failed after response submission", task)
+
+
+async def _notify_direct_submit_tail_async(
+    first_awaitable: Any,
+    first_hook: Any,
+    remaining_hooks: Sequence[Any],
+    request: Request | _AsyncErrorStub,
+    status_code: int,
+) -> None:
+    """Await an in-flight async ``on_direct_submit`` hook and continue notifying remaining hooks."""
+    try:
+        await first_awaitable
+    except Exception:
+        log.exception("on_direct_submit hook %r failed for request %s", first_hook, request.request_id)
+    for hook in remaining_hooks:
+        on_direct = getattr(hook, "on_direct_submit", None)
+        if on_direct is None:
+            continue
+        try:
+            result = on_direct(request, status_code)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            log.exception("on_direct_submit hook %r failed for request %s", hook, request.request_id)
+
+
+async def _notify_direct_submit_async(
+    ctx: ExceptionDispatchContext,
+    request: Request | _AsyncErrorStub,
+    status_code: int,
+) -> None:
+    """Notify ``before_send`` hooks on direct-submit completion, awaiting async hooks cleanly."""
     for hook in ctx.before_send:
         on_direct = getattr(hook, "on_direct_submit", None)
-        if on_direct is not None:
-            with contextlib.suppress(Exception):
-                on_direct(request, status_code)
+        if on_direct is None:
+            continue
+        try:
+            result = on_direct(request, status_code)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            log.exception("on_direct_submit hook %r failed for request %s", hook, request.request_id)
 
 
-async def _await_with_completion(coro: Coroutine[Any, Any, Any], on_complete: Callable[[], None]) -> None:
+def _notify_direct_submit(
+    ctx: ExceptionDispatchContext,
+    request: Request | _AsyncErrorStub,
+    status_code: int,
+    *,
+    scheduler: EventLoopPool | None = None,
+    coro_runner: Callable[[Coroutine[Any, Any, Any]], Any] | None = None,
+) -> None:
+    """Notify ``before_send`` hooks that opt into direct-submit completion cleanup."""
+    for idx, hook in enumerate(ctx.before_send):
+        on_direct = getattr(hook, "on_direct_submit", None)
+        if on_direct is None:
+            continue
+        try:
+            result = on_direct(request, status_code)
+            if inspect.isawaitable(result):
+                coro = _notify_direct_submit_tail_async(
+                    result,
+                    hook,
+                    ctx.before_send[idx + 1 :],
+                    request,
+                    status_code,
+                )
+                if coro_runner is not None:
+                    coro_runner(coro)
+                elif scheduler is not None:
+                    _schedule_coros(scheduler, [coro])
+                else:
+                    _run_or_schedule_coro(coro)
+                return
+        except Exception:
+            log.exception("on_direct_submit hook %r failed for request %s", hook, request.request_id)
+
+
+def _invoke_on_complete(
+    on_complete: Callable[[], Any] | None,
+    *,
+    scheduler: EventLoopPool | None = None,
+) -> None:
+    """Invoke an optional completion callback, forwarding ``scheduler`` to ``_notify_direct_submit`` partials."""
+    if on_complete is None:
+        return
+    if (
+        scheduler is not None
+        and isinstance(on_complete, functools.partial)
+        and on_complete.func is _notify_direct_submit
+        and "scheduler" not in on_complete.keywords
+    ):
+        on_complete(scheduler=scheduler)
+        return
+    res = on_complete()
+    if inspect.isawaitable(res):
+        coro = _await_coro_discard(res)
+        if scheduler is not None:
+            _schedule_coros(scheduler, [coro])
+        else:
+            _run_or_schedule_coro(coro)
+
+
+async def _invoke_on_complete_async(on_complete: Callable[[], Any]) -> None:
+    """Invoke a completion callback asynchronously, awaiting ``_notify_direct_submit`` partials directly."""
+    if isinstance(on_complete, functools.partial) and on_complete.func is _notify_direct_submit:
+        args = on_complete.args
+        kwargs = on_complete.keywords
+        ctx: ExceptionDispatchContext = args[0] if len(args) > 0 else kwargs["ctx"]
+        req: Request | _AsyncErrorStub = args[1] if len(args) > 1 else kwargs["request"]
+        st: int = args[2] if len(args) > 2 else kwargs["status_code"]
+        await _notify_direct_submit_async(ctx, req, st)
+        return
+    res = on_complete()
+    if inspect.isawaitable(res):
+        await res
+
+
+async def _await_with_completion(coro: Coroutine[Any, Any, Any], on_complete: Callable[[], Any]) -> None:
     """Await a streaming response coroutine and invoke ``on_complete`` when it finishes."""
     try:
         await coro
     finally:
-        on_complete()
+        await _invoke_on_complete_async(on_complete)
+
+
+async def _await_stream_then_background(
+    coro: Coroutine[Any, Any, Any],
+    on_complete: Callable[[], Any] | None,
+    background_tasks: tuple[Any, ...],
+) -> None:
+    """Await a streaming inner response, invoke completion hooks, then execute deferred background tasks."""
+    try:
+        await coro
+    finally:
+        if on_complete is not None:
+            await _invoke_on_complete_async(on_complete)
+        if background_tasks:
+            await _run_background_tasks_async(background_tasks)
+
+
+def _submit_background_response_sync(
+    raw: BackgroundResponse,
+    *,
+    request_id: int,
+    submit: Callable[[Any], None],
+    status_code: int = 200,
+    scheduler: EventLoopPool | None = None,
+    stream_submitter: Callable[..., None] | None = None,
+    on_complete: Callable[[], Any] | None = None,
+) -> None:
+    """Submit a ``BackgroundResponse`` inner payload first, then execute its deferred background tasks."""
+    bg_tasks = raw.iter_tasks()
+    effective_status = raw.status_code if raw.status_code is not None else status_code
+    if raw.headers is None and not isinstance(raw.content, Response) and _is_potential_special_return(raw.content):
+        special_outcome = _dispatch_special_return(
+            raw.content,
+            request_id,
+            submit,
+            status_code=effective_status,
+            stream_submitter=stream_submitter,
+        )
+        if special_outcome is True:
+            _invoke_on_complete(on_complete, scheduler=scheduler)
+            _run_background_tasks_sync(bg_tasks, scheduler=scheduler)
+            return
+        if inspect.iscoroutine(special_outcome):
+            target_coro = _await_stream_then_background(special_outcome, on_complete, bg_tasks)
+            if scheduler is not None:
+                _schedule_coros(scheduler, [target_coro])
+                return
+            _run_or_schedule_coro(target_coro)
+            return
+    response = _materialize_background_response(raw, request_id, status_code)
+    submit(response)
+    _invoke_on_complete(on_complete, scheduler=scheduler)
+    _run_background_tasks_sync(bg_tasks, scheduler=scheduler)
+
+
+async def _submit_background_response_async(
+    raw: BackgroundResponse,
+    *,
+    request_id: int,
+    err_target: Request | _AsyncErrorStub,
+    ctx: ExceptionDispatchContext,
+    active_submit: Callable[[Any], None],
+    status_code: int = 200,
+    stream_submitter: Callable[..., None] | None = None,
+) -> None:
+    """Submit a ``BackgroundResponse`` inner response asynchronously, then await its deferred background tasks."""
+    bg_tasks = raw.iter_tasks()
+    effective_status = raw.status_code if raw.status_code is not None else status_code
+    if ctx.before_send and _runs_before_send(raw.content):
+        response = _materialize_background_response(raw, request_id, status_code)
+        active_submit(await _run_before_send_async(response, err_target, ctx))
+    elif raw.headers is None and not isinstance(raw.content, Response) and _is_potential_special_return(raw.content):
+        special_outcome = _dispatch_special_return(
+            raw.content,
+            request_id,
+            active_submit,
+            status_code=effective_status,
+            stream_submitter=stream_submitter,
+        )
+        if special_outcome is True:
+            if ctx.before_send:
+                await _notify_direct_submit_async(ctx, err_target, _direct_submit_status(raw.content, effective_status))
+        elif inspect.iscoroutine(special_outcome):
+            try:
+                await special_outcome
+            finally:
+                if ctx.before_send:
+                    await _notify_direct_submit_async(
+                        ctx,
+                        err_target,
+                        _direct_submit_status(raw.content, effective_status),
+                    )
+        else:
+            response = _materialize_background_response(raw, request_id, status_code)
+            active_submit(response)
+            if ctx.before_send:
+                await _notify_direct_submit_async(ctx, err_target, response.status)
+    else:
+        response = _materialize_background_response(raw, request_id, status_code)
+        active_submit(response)
+        if ctx.before_send:
+            await _notify_direct_submit_async(ctx, err_target, response.status)
+    if bg_tasks:
+        await _run_background_tasks_async(bg_tasks)
 
 
 def _submit_coerced(
@@ -342,20 +710,28 @@ def _submit_coerced(
     if submit_raw is not None:
         if isinstance(raw, _RAW_BUFFER_TYPES):
             submit_raw(request_id, status_code, raw)
-            if on_complete is not None:
-                on_complete()
+            _invoke_on_complete(on_complete, scheduler=scheduler)
             return
         if isinstance(raw, str):
             submit_raw(request_id, status_code, raw.encode("utf-8"))
-            if on_complete is not None:
-                on_complete()
+            _invoke_on_complete(on_complete, scheduler=scheduler)
             return
     if isinstance(raw, Response):
         if raw.request_id == 0:
             raw.request_id = request_id
         submit(raw)
-        if on_complete is not None:
-            on_complete()
+        _invoke_on_complete(on_complete, scheduler=scheduler)
+        return
+    if _is_background_response(raw):
+        _submit_background_response_sync(
+            raw,
+            request_id=request_id,
+            submit=submit,
+            status_code=status_code,
+            scheduler=scheduler,
+            stream_submitter=stream_submitter,
+            on_complete=on_complete,
+        )
         return
 
     special_outcome = _dispatch_special_return(
@@ -366,8 +742,7 @@ def _submit_coerced(
         stream_submitter=stream_submitter,
     )
     if special_outcome is True:
-        if on_complete is not None:
-            on_complete()
+        _invoke_on_complete(on_complete, scheduler=scheduler)
         return
     if inspect.iscoroutine(special_outcome):
         target_coro = (
@@ -376,23 +751,16 @@ def _submit_coerced(
         if scheduler is not None:
             _schedule_coros(scheduler, [target_coro])
             return
-        try:
-            running_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            asyncio.run(target_coro)
-            return
-        spawn_loop_task(running_loop, target_coro)
+        _run_or_schedule_coro(target_coro)
         return
 
     if submit_raw is not None:
         submit_raw(request_id, status_code, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT)
-        if on_complete is not None:
-            on_complete()
+        _invoke_on_complete(on_complete, scheduler=scheduler)
         return
 
     submit(_coerce_response(raw, request_id, status_code=status_code))
-    if on_complete is not None:
-        on_complete()
+    _invoke_on_complete(on_complete, scheduler=scheduler)
 
 
 async def _await_async_item(
@@ -409,6 +777,17 @@ async def _await_async_item(
     ctx = exception_context if exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
     try:
         raw = await coro
+        if _is_background_response(raw):
+            await _submit_background_response_async(
+                raw,
+                request_id=request_id,
+                err_target=err_target,
+                ctx=ctx,
+                active_submit=active_submit,
+                status_code=status_code,
+                stream_submitter=stream_submitter,
+            )
+            return
         if ctx.before_send and _runs_before_send(raw):
             response = _materialize_response(raw, request_id, status_code)
             active_submit(await _run_before_send_async(response, err_target, ctx))
@@ -434,35 +813,35 @@ async def _await_async_item(
         )
         if special_outcome is True:
             if ctx.before_send:
-                _notify_direct_submit(ctx, err_target, _direct_submit_status(raw, status_code))
+                await _notify_direct_submit_async(ctx, err_target, _direct_submit_status(raw, status_code))
             return
         if inspect.iscoroutine(special_outcome):
             try:
                 await special_outcome
             finally:
                 if ctx.before_send:
-                    _notify_direct_submit(ctx, err_target, _direct_submit_status(raw, status_code))
+                    await _notify_direct_submit_async(ctx, err_target, _direct_submit_status(raw, status_code))
             return
         if active_submit_raw is not None:
             active_submit_raw(request_id, status_code, encode_json_bytes(raw), _JSON_CONTENT_TYPE_COMPACT)
             if ctx.before_send:
-                _notify_direct_submit(ctx, err_target, status_code)
+                await _notify_direct_submit_async(ctx, err_target, status_code)
             return
         active_submit(_coerce_response(raw, request_id, status_code=status_code))
         if ctx.before_send:
-            _notify_direct_submit(ctx, err_target, _direct_submit_status(raw, status_code))
+            await _notify_direct_submit_async(ctx, err_target, _direct_submit_status(raw, status_code))
     except Exception as exc:
         active_submit(await handle_exception_async(exc, err_target, ctx, coerce_response=_coerce_response))
 
 
 def _is_potential_special_return(raw: Any) -> bool:
-    """Return True when a handler result may be a streaming, Arrow, storage, buffered struct, or tuple response."""
+    """Return True when a handler result may be a streaming, Arrow, storage, buffered struct, background, or tuple response."""
     if raw is None or isinstance(raw, _PLAIN_RETURN_TYPES):
         return False
     if isinstance(raw, _DIRECT_SUBMIT_TYPES):
         return True
     if isinstance(raw, msgspec.Struct):
-        return getattr(type(raw), "to_fastpath_tuple", None) is not None
+        return _is_background_response(raw) or getattr(type(raw), "to_fastpath_tuple", None) is not None
     if dataclasses.is_dataclass(raw):
         return False
     return isinstance(raw, tuple | AsyncIterable) or hasattr(raw, "status_code") or hasattr(raw, "status")
@@ -471,10 +850,12 @@ def _is_potential_special_return(raw: Any) -> bool:
 def _runs_before_send(raw: Any) -> bool:
     """Return True when before_send hooks apply to a successful handler result.
 
-    Hooks run on every fully buffered result: a native response, a JSON or byte payload, and a buffered
-    response struct such as an HTMX fragment or Inertia page. Streaming, Arrow, storage, and tuple results
-    keep their direct submission path.
+    Hooks run on every fully buffered result: a native response, a JSON or byte payload, a buffered
+    response struct such as an HTMX fragment or Inertia page, and a ``BackgroundResponse`` wrapping a
+    buffered payload. Streaming, Arrow, storage, and tuple results keep their direct submission path.
     """
+    if _is_background_response(raw):
+        return _runs_before_send(raw.content)
     if isinstance(raw, Response) or not _is_potential_special_return(raw):
         return True
     return isinstance(raw, msgspec.Struct) and not isinstance(raw, StreamingStorageResponse)
@@ -802,6 +1183,66 @@ async def _submit_async_storage_response(
     _submit_fastpath_tuple(sp_status, sp_headers, sp_body, request_id, submit)
 
 
+async def _run_after_special_dispatch(
+    coro: Coroutine[Any, Any, None],
+    bg_tasks: Sequence[Any],
+) -> None:
+    """Await a special response coroutine and execute trailing background tasks."""
+    await coro
+    if bg_tasks:
+        await _run_background_tasks_async(bg_tasks)
+
+
+def _merge_special_response_headers(
+    raw: Any,
+    *,
+    status_code: int,
+    extra_headers: list[tuple[bytes, bytes]],
+) -> Any:
+    """Attach status and header overrides onto a streaming or topic special return."""
+    if type(raw) is GrpcResponseStream:
+        return raw
+    if type(raw) is TopicSubscription:
+        return (status_code, extra_headers, raw) if extra_headers else raw
+    if type(raw) is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription:
+        _, orig_hdrs, subscription = raw
+        merged = extra_headers or _normalize_header_pairs(orig_hdrs)
+        return (status_code, merged, subscription)
+    stream_match = _extract_streaming_response(raw, default_status=status_code)
+    if stream_match is not None:
+        _, orig_stream_hdrs, stream_body = stream_match
+        merged_stream = extra_headers or orig_stream_hdrs
+        return (status_code, merged_stream, stream_body)
+    return raw
+
+
+def _make_special_middleware_sentinel(
+    raw: Any,
+    request_id: int,
+    *,
+    status_code: int = 200,
+) -> Response | None:
+    """Return a lightweight Response placeholder when raw is a non-buffered special return."""
+    if type(raw) is GrpcResponseStream or type(raw) is TopicSubscription:
+        return Response(status=status_code, body=b"", request_id=request_id)
+    if type(raw) is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription:
+        hub_status, hub_headers, _ = raw
+        if (
+            isinstance(hub_status, int)
+            and not isinstance(hub_status, bool)
+            and 100 <= hub_status <= 599
+            and _is_valid_response_headers(hub_headers)
+        ):
+            hdrs = _to_str_header_pairs(_normalize_header_pairs(hub_headers))
+            return Response(status=hub_status, body=b"", headers=hdrs or None, request_id=request_id)
+    stream_match = _extract_streaming_response(raw, default_status=status_code)
+    if stream_match is not None:
+        st_status, st_headers, _ = stream_match
+        stream_hdrs = _to_str_header_pairs(st_headers) if st_headers else None
+        return Response(status=st_status, body=b"", headers=stream_hdrs, request_id=request_id)
+    return None
+
+
 def _dispatch_special_return(
     raw: Any,
     request_id: int,
@@ -810,7 +1251,40 @@ def _dispatch_special_return(
     status_code: int = 200,
     stream_submitter: Callable[..., None] | None = None,
 ) -> bool | Coroutine[Any, Any, None]:
-    """Handle gRPC streams, Arrow, StreamingStorageResponse, unary tuples, or sync/async streaming returns."""
+    """Handle gRPC streams, Arrow, StreamingStorageResponse, BackgroundResponse, unary tuples, or sync/async streaming returns."""
+    if _is_background_response(raw):
+        bg_tasks = raw.iter_tasks()
+        inner = raw.content
+        eff_status = raw.status_code if raw.status_code is not None else status_code
+        inner_sentinel = _make_special_middleware_sentinel(inner, request_id, status_code=eff_status)
+        if inner_sentinel is not None or _is_async_storage_response(inner):
+            if inner_sentinel is not None and raw.headers:
+                base_hdrs = list(inner_sentinel.headers)
+                base_hdrs.extend(_normalize_header_pairs(raw.headers))
+                inner = _merge_special_response_headers(inner, status_code=eff_status, extra_headers=base_hdrs)
+            dispatched = _dispatch_special_return(
+                inner,
+                request_id,
+                submit,
+                status_code=eff_status,
+                stream_submitter=stream_submitter,
+            )
+            if inspect.iscoroutine(dispatched):
+                return _run_after_special_dispatch(dispatched, bg_tasks)
+        else:
+            response = _materialize_background_response(raw, request_id, status_code)
+            submit(response)
+        if not bg_tasks:
+            return True
+        if any(
+            _is_queued_background_task(task)
+            or inspect.iscoroutinefunction(task)
+            or (not inspect.isclass(task) and inspect.iscoroutinefunction(type(task).__call__))
+            for task in bg_tasks
+        ):
+            return _run_background_tasks_async(bg_tasks)
+        _run_background_tasks_sync(bg_tasks)
+        return True
     if type(raw) is GrpcResponseStream:
         if not raw.finished:
             raw.finish(13, "handler returned an unfinished stream")

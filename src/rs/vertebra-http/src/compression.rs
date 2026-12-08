@@ -209,6 +209,8 @@ pub struct CompressionOffloadConfig {
     pub zstd_level: i32,
     pub exclude_patterns: Vec<String>,
     pub excluded_paths: Vec<String>,
+    #[serde(default)]
+    pub exclude_content_types: Vec<String>,
 }
 
 impl Default for CompressionOffloadConfig {
@@ -221,6 +223,7 @@ impl Default for CompressionOffloadConfig {
             zstd_level: 3,
             exclude_patterns: Vec::new(),
             excluded_paths: Vec::new(),
+            exclude_content_types: Vec::new(),
         }
     }
 }
@@ -233,6 +236,20 @@ impl CompressionOffloadConfig {
         self.exclude_patterns
             .iter()
             .any(|pattern| path == pattern || path.starts_with(pattern.as_str()))
+    }
+
+    pub fn is_content_type_excluded(&self, content_type: &str) -> bool {
+        if self.exclude_content_types.is_empty() {
+            return false;
+        }
+        let media = content_type.split(';').next().unwrap_or("").trim();
+        if media.is_empty() {
+            return false;
+        }
+        self.exclude_content_types.iter().any(|excluded| {
+            let excluded_media = excluded.split(';').next().unwrap_or("").trim();
+            !excluded_media.is_empty() && excluded_media.eq_ignore_ascii_case(media)
+        })
     }
 
     pub fn compress_if_eligible(
@@ -254,7 +271,7 @@ impl CompressionOffloadConfig {
         else {
             return body;
         };
-        if !is_compressible_content_type(ct) {
+        if self.is_content_type_excluded(ct) || !is_compressible_content_type(ct) {
             return body;
         }
         crate::cors::append_vary_token(headers, "Accept-Encoding");
@@ -419,5 +436,25 @@ mod tests {
             upper_hdrs.get(header::ETAG).and_then(|v| v.to_str().ok()),
             Some("W/\"already\"")
         );
+
+        let excluded_ct_cfg = CompressionOffloadConfig {
+            backend: CompressionBackend::Gzip,
+            minimum_size: 128,
+            exclude_content_types: vec!["application/json".to_string()],
+            ..CompressionOffloadConfig::default()
+        };
+        let mut json_hdrs = HeaderMap::new();
+        json_hdrs.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("APPLICATION/JSON; charset=utf-8"),
+        );
+        let unchanged = excluded_ct_cfg.compress_if_eligible(
+            "/items",
+            Some("gzip"),
+            &mut json_hdrs,
+            raw.clone(),
+        );
+        assert_eq!(unchanged, raw);
+        assert!(json_hdrs.get(header::CONTENT_ENCODING).is_none());
     }
 }

@@ -1,4 +1,4 @@
-"""In-memory reference queue backend supporting visibility timeout, scheduling, leases, and DLQ."""
+"""In-memory reference queue backend supporting visibility timeout, scheduling, leases, introspection, and DLQ."""
 
 from __future__ import annotations
 
@@ -7,11 +7,16 @@ import time
 import uuid
 from typing import TYPE_CHECKING
 
+import msgspec
+
 from vertebra.framework.queues.base import (
+    TERMINAL_STATUSES,
     CronLease,
     DeadLetterEntry,
     QueueConfig,
     TaskEnvelope,
+    TaskRecord,
+    TaskResultRecord,
 )
 
 if TYPE_CHECKING:
@@ -23,15 +28,19 @@ __all__ = ("MemoryQueueBackend",)
 
 
 class MemoryQueueBackend:
-    """In-memory reference QueueBackend implementation supporting visibility timeout and DLQ."""
+    """In-memory reference QueueBackend implementation supporting visibility timeout, introspection, and DLQ."""
 
     __slots__ = (
         "_config",
         "_dlq",
+        "_idempotency_envelopes",
         "_idempotency_keys",
+        "_identities",
         "_in_flight",
         "_lanes",
         "_leases",
+        "_records",
+        "_results",
         "_scheduled",
     )
 
@@ -45,24 +54,45 @@ class MemoryQueueBackend:
         self._in_flight: dict[str, tuple[TaskEnvelope, float]] = {}
         self._scheduled: list[TaskEnvelope] = []
         self._idempotency_keys: set[str] = set()
+        self._idempotency_envelopes: dict[str, TaskEnvelope] = {}
+        self._identities: dict[str, tuple[str, float | None]] = {}
         self._dlq: dict[str, DeadLetterEntry] = {}
         self._leases: dict[str, CronLease] = {}
+        self._records: dict[str, TaskRecord] = {}
+        self._results: dict[str, TaskResultRecord] = {}
 
     def enqueue_sync(self, envelope: TaskEnvelope) -> TaskEnvelope:
         """Synchronously enqueue an envelope into scheduled storage or active lane deque."""
         if envelope.idempotency_key:
             if envelope.idempotency_key in self._idempotency_keys:
-                return envelope
+                return self._idempotency_envelopes.get(envelope.idempotency_key, envelope)
             self._idempotency_keys.add(envelope.idempotency_key)
+            self._idempotency_envelopes[envelope.idempotency_key] = envelope
 
         now = time.time()
-        if envelope.scheduled_at is not None and envelope.scheduled_at > now:
+        is_scheduled = envelope.scheduled_at is not None and envelope.scheduled_at > now
+        if is_scheduled:
             self._scheduled.append(envelope)
             self._scheduled.sort(key=lambda env: env.scheduled_at or 0.0)
-            return envelope
+        else:
+            lane = envelope.lane if envelope.lane in self._lanes else self._config.default_lane
+            self._insert_lane_envelope(lane, envelope)
 
-        lane = envelope.lane if envelope.lane in self._lanes else self._config.default_lane
-        self._lanes[lane].append(envelope)
+        self._records[envelope.task_id] = TaskRecord(
+            task_id=envelope.task_id,
+            task_name=envelope.task_name,
+            status="scheduled" if is_scheduled else "ready",
+            lane=envelope.lane,
+            queue=envelope.queue,
+            priority=envelope.priority,
+            attempt=envelope.attempt,
+            max_retries=envelope.max_retries,
+            enqueued_at=envelope.enqueued_at or now,
+            scheduled_at=envelope.scheduled_at,
+            expires_at=envelope.expires_at,
+            idempotency_key=envelope.idempotency_key,
+            envelope=envelope,
+        )
         return envelope
 
     async def enqueue(self, envelope: TaskEnvelope) -> TaskEnvelope:
@@ -77,8 +107,10 @@ class MemoryQueueBackend:
         timeout_seconds: float = 0.0,
     ) -> list[TaskEnvelope]:
         """Claim ready tasks across lanes, reclaiming visibility-timed-out unacked tasks first."""
+        del timeout_seconds
         await self.promote_scheduled()
         now = time.time()
+        self._expire_overdue_sync(now)
         claimed: list[TaskEnvelope] = []
 
         target_lanes = set(lanes) if lanes else set(self._lanes.keys())
@@ -93,23 +125,21 @@ class MemoryQueueBackend:
                 break
             env, _ = self._in_flight.pop(handle)
             new_handle = uuid.uuid4().hex
-            reclaimed_env = TaskEnvelope(
-                task_id=env.task_id,
-                task_name=env.task_name,
-                lane=env.lane,
-                args=env.args,
-                kwargs=env.kwargs,
+            reclaimed_env = msgspec.structs.replace(
+                env,
                 attempt=env.attempt + 1,
-                max_retries=env.max_retries,
-                enqueued_at=env.enqueued_at,
-                scheduled_at=env.scheduled_at,
-                idempotency_key=env.idempotency_key,
-                traceparent=env.traceparent,
                 receipt_handle=new_handle,
             )
             self._in_flight[new_handle] = (
                 reclaimed_env,
                 now + self._config.visibility_timeout_seconds,
+            )
+            self._update_record(
+                reclaimed_env.task_id,
+                status="running",
+                attempt=reclaimed_env.attempt,
+                worker_id=self._config.consumer_name,
+                envelope=reclaimed_env,
             )
             claimed.append(reclaimed_env)
 
@@ -121,24 +151,21 @@ class MemoryQueueBackend:
                 continue
             while queue and len(claimed) < batch_size:
                 raw_env = queue.popleft()
+                if raw_env.expires_at is not None and raw_env.expires_at <= now:
+                    self._update_record(raw_env.task_id, status="expired", completed_at=now)
+                    continue
                 handle = uuid.uuid4().hex
-                active_env = TaskEnvelope(
-                    task_id=raw_env.task_id,
-                    task_name=raw_env.task_name,
-                    lane=raw_env.lane,
-                    args=raw_env.args,
-                    kwargs=raw_env.kwargs,
-                    attempt=raw_env.attempt,
-                    max_retries=raw_env.max_retries,
-                    enqueued_at=raw_env.enqueued_at,
-                    scheduled_at=raw_env.scheduled_at,
-                    idempotency_key=raw_env.idempotency_key,
-                    traceparent=raw_env.traceparent,
-                    receipt_handle=handle,
-                )
+                active_env = msgspec.structs.replace(raw_env, receipt_handle=handle)
                 self._in_flight[handle] = (
                     active_env,
                     now + self._config.visibility_timeout_seconds,
+                )
+                self._update_record(
+                    active_env.task_id,
+                    status="running",
+                    attempt=active_env.attempt,
+                    worker_id=self._config.consumer_name,
+                    envelope=active_env,
                 )
                 claimed.append(active_env)
 
@@ -148,7 +175,15 @@ class MemoryQueueBackend:
         """Acknowledge completed task by removing receipt handle from in-flight registry."""
         if not envelope.receipt_handle:
             return False
-        return self._in_flight.pop(envelope.receipt_handle, None) is not None
+        removed = self._in_flight.pop(envelope.receipt_handle, None) is not None
+        if removed:
+            self._update_record(
+                envelope.task_id,
+                status="completed",
+                completed_at=time.time(),
+                worker_id=None,
+            )
+        return removed
 
     async def release(
         self,
@@ -161,18 +196,9 @@ class MemoryQueueBackend:
             return False
         now = time.time()
         has_delay = delay_seconds is not None and delay_seconds > 0
-        released_env = TaskEnvelope(
-            task_id=envelope.task_id,
-            task_name=envelope.task_name,
-            lane=envelope.lane,
-            args=envelope.args,
-            kwargs=envelope.kwargs,
-            attempt=envelope.attempt,
-            max_retries=envelope.max_retries,
-            enqueued_at=envelope.enqueued_at,
+        released_env = msgspec.structs.replace(
+            envelope,
             scheduled_at=(now + delay_seconds) if has_delay and delay_seconds is not None else None,
-            idempotency_key=envelope.idempotency_key,
-            traceparent=envelope.traceparent,
             receipt_handle=None,
         )
         if has_delay:
@@ -180,7 +206,14 @@ class MemoryQueueBackend:
             self._scheduled.sort(key=lambda env: env.scheduled_at or 0.0)
         else:
             lane = released_env.lane if released_env.lane in self._lanes else self._config.default_lane
-            self._lanes[lane].append(released_env)
+            self._insert_lane_envelope(lane, released_env)
+        self._update_record(
+            envelope.task_id,
+            status="scheduled" if has_delay else "ready",
+            scheduled_at=released_env.scheduled_at,
+            worker_id=None,
+            envelope=released_env,
+        )
         return True
 
     async def nack(
@@ -197,41 +230,52 @@ class MemoryQueueBackend:
 
         err_type = type(error).__name__ if isinstance(error, Exception) else "TaskExecutionError"
         err_msg = str(error)
+        formatted_err = f"{err_type}: {err_msg}"
 
         if send_to_dlq or envelope.attempt >= envelope.max_retries:
             dlq_id = uuid.uuid4().hex
+            now = time.time()
             entry = DeadLetterEntry(
                 dlq_id=dlq_id,
                 envelope=envelope,
                 error_type=err_type,
                 error_message=err_msg,
-                failed_at=time.time(),
+                failed_at=now,
             )
             self._dlq[dlq_id] = entry
+            self._update_record(
+                envelope.task_id,
+                status="dead_letter",
+                error=formatted_err,
+                completed_at=now,
+                worker_id=None,
+            )
             return entry
 
         retry_attempt = envelope.attempt + 1
         now = time.time()
-        sched_at = now + (delay_seconds if delay_seconds is not None else 0.0)
-        rescheduled_env = TaskEnvelope(
-            task_id=envelope.task_id,
-            task_name=envelope.task_name,
-            lane=envelope.lane,
-            args=envelope.args,
-            kwargs=envelope.kwargs,
+        has_delay = delay_seconds is not None and delay_seconds > 0
+        sched_at = now + delay_seconds if has_delay and delay_seconds is not None else None
+        rescheduled_env = msgspec.structs.replace(
+            envelope,
             attempt=retry_attempt,
-            max_retries=envelope.max_retries,
-            enqueued_at=envelope.enqueued_at,
-            scheduled_at=sched_at if delay_seconds and delay_seconds > 0 else None,
-            idempotency_key=envelope.idempotency_key,
-            traceparent=envelope.traceparent,
+            scheduled_at=sched_at,
             receipt_handle=None,
         )
-        if delay_seconds and delay_seconds > 0:
+        if has_delay:
             self._scheduled.append(rescheduled_env)
             self._scheduled.sort(key=lambda env: env.scheduled_at or 0.0)
         else:
-            self._lanes[envelope.lane].append(rescheduled_env)
+            self._insert_lane_envelope(envelope.lane, rescheduled_env)
+        self._update_record(
+            envelope.task_id,
+            status="scheduled" if has_delay else "ready",
+            attempt=retry_attempt,
+            scheduled_at=sched_at,
+            error=formatted_err,
+            worker_id=None,
+            envelope=rescheduled_env,
+        )
         return None
 
     async def promote_scheduled(self, *, now: float | None = None, batch_size: int = 100) -> int:
@@ -241,8 +285,12 @@ class MemoryQueueBackend:
         remaining: list[TaskEnvelope] = []
         for env in self._scheduled:
             if promoted < batch_size and env.scheduled_at is not None and env.scheduled_at <= current_time:
+                if env.expires_at is not None and env.expires_at <= current_time:
+                    self._update_record(env.task_id, status="expired", completed_at=current_time)
+                    continue
                 lane = env.lane if env.lane in self._lanes else self._config.default_lane
-                self._lanes[lane].append(env)
+                self._insert_lane_envelope(lane, env)
+                self._update_record(env.task_id, status="ready", scheduled_at=None)
                 promoted += 1
             else:
                 remaining.append(env)
@@ -256,25 +304,241 @@ class MemoryQueueBackend:
     async def replay_dlq(self, dlq_id: str) -> TaskEnvelope | None:
         """Replay dead-letter entry by re-enqueuing with reset attempt count."""
         entry = self._dlq.pop(dlq_id, None)
-        if not entry:
+        if entry is None:
+            for key_id, candidate in list(self._dlq.items()):
+                if candidate.envelope.task_id == dlq_id:
+                    entry = self._dlq.pop(key_id)
+                    break
+        if entry is None:
             return None
-        replayed_env = TaskEnvelope(
-            task_id=entry.envelope.task_id,
-            task_name=entry.envelope.task_name,
-            lane=entry.envelope.lane,
-            args=entry.envelope.args,
-            kwargs=entry.envelope.kwargs,
+        replayed_env = msgspec.structs.replace(
+            entry.envelope,
             attempt=1,
-            max_retries=entry.envelope.max_retries,
             enqueued_at=time.time(),
             scheduled_at=None,
-            idempotency_key=entry.envelope.idempotency_key,
-            traceparent=entry.envelope.traceparent,
             receipt_handle=None,
         )
         lane = replayed_env.lane if replayed_env.lane in self._lanes else self._config.default_lane
-        self._lanes[lane].append(replayed_env)
+        self._insert_lane_envelope(lane, replayed_env)
+        self._update_record(
+            replayed_env.task_id,
+            status="ready",
+            attempt=1,
+            scheduled_at=None,
+            completed_at=None,
+            error=None,
+            worker_id=None,
+            envelope=replayed_env,
+        )
         return replayed_env
+
+    async def store_result(self, record: TaskResultRecord) -> None:
+        """Store a task execution result in memory."""
+        self._results[record.task_id] = record
+        self._update_record(
+            record.task_id,
+            status=record.status,
+            result=record.result,
+            error=record.error,
+            completed_at=record.completed_at or time.time(),
+        )
+
+    async def astore_result(self, record: TaskResultRecord) -> None:
+        """Store a task execution result asynchronously in memory."""
+        await self.store_result(record)
+
+    async def get_result(self, task_id: str) -> TaskResultRecord | None:
+        """Retrieve a task execution result from memory."""
+        return self._results.get(task_id)
+
+    async def aget_result(self, task_id: str) -> TaskResultRecord | None:
+        """Retrieve a task execution result asynchronously from memory."""
+        return await self.get_result(task_id)
+
+    async def get_task(self, task_id: str) -> TaskRecord | None:
+        """Retrieve the current ``TaskRecord`` snapshot for ``task_id``."""
+        return self._records.get(task_id)
+
+    async def list_tasks(
+        self,
+        status: str | None = None,
+        queue: str | None = None,
+        lane: str | None = None,
+        task_name: str | None = None,
+        key: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[TaskRecord], int]:
+        """List task records matching optional filters with pagination and total count."""
+        matched: list[TaskRecord] = []
+        for rec in self._records.values():
+            if status is not None and rec.status != status:
+                continue
+            if queue is not None and rec.queue != queue:
+                continue
+            if lane is not None and rec.lane != lane:
+                continue
+            if task_name is not None and rec.task_name != task_name:
+                continue
+            if key is not None and rec.idempotency_key != key:
+                continue
+            matched.append(rec)
+        matched.sort(key=lambda item: item.enqueued_at, reverse=True)
+        total = len(matched)
+        return matched[offset : offset + max(0, limit)], total
+
+    async def get_statistics(self, queue: str | None = None) -> dict[str, int]:
+        """Return aggregated status counts, DLQ count, and total task count."""
+        counts: dict[str, int] = {}
+        total = 0
+        for rec in self._records.values():
+            if queue is not None and rec.queue != queue:
+                continue
+            counts[rec.status] = counts.get(rec.status, 0) + 1
+            total += 1
+        dlq_count = sum(1 for entry in self._dlq.values() if queue is None or entry.envelope.queue == queue)
+        counts["dlq"] = dlq_count
+        counts["total"] = total
+        return counts
+
+    async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
+        """Cancel a ready, scheduled, or optionally running task in memory."""
+        now = time.time()
+        for lane_queue in self._lanes.values():
+            for idx, env in enumerate(lane_queue):
+                if env.task_id == task_id:
+                    del lane_queue[idx]
+                    self._update_record(task_id, status="cancelled", completed_at=now, worker_id=None)
+                    return True
+
+        for idx, env in enumerate(self._scheduled):
+            if env.task_id == task_id:
+                self._scheduled.pop(idx)
+                self._update_record(task_id, status="cancelled", completed_at=now, worker_id=None)
+                return True
+
+        if include_running:
+            for handle, (env, _) in list(self._in_flight.items()):
+                if env.task_id == task_id:
+                    self._in_flight.pop(handle, None)
+                    self._update_record(task_id, status="cancelled", completed_at=now, worker_id=None)
+                    return True
+
+        return False
+
+    async def retry_task(self, task_id: str) -> TaskEnvelope | None:
+        """Re-enqueue a dead-lettered, failed, cancelled, or expired task."""
+        replayed = await self.replay_dlq(task_id)
+        if replayed is not None:
+            return replayed
+        rec = self._records.get(task_id)
+        if rec is None or rec.envelope is None:
+            return None
+        if rec.status not in {"dead_letter", "failed", "cancelled", "expired"}:
+            return None
+        replayed_env = msgspec.structs.replace(
+            rec.envelope,
+            attempt=1,
+            enqueued_at=time.time(),
+            scheduled_at=None,
+            receipt_handle=None,
+        )
+        lane = replayed_env.lane if replayed_env.lane in self._lanes else self._config.default_lane
+        self._insert_lane_envelope(lane, replayed_env)
+        self._update_record(
+            task_id,
+            status="ready",
+            attempt=1,
+            scheduled_at=None,
+            completed_at=None,
+            error=None,
+            worker_id=None,
+            envelope=replayed_env,
+        )
+        return replayed_env
+
+    async def purge_terminal(
+        self,
+        older_than_seconds: float | None = None,
+        limit: int | None = None,
+    ) -> int:
+        """Delete terminal task records older than ``older_than_seconds`` while preserving forever identities."""
+        now = time.time()
+        cutoff = (now - older_than_seconds) if older_than_seconds is not None else (now + 1.0)
+        candidates = [
+            rec
+            for rec in self._records.values()
+            if rec.status in TERMINAL_STATUSES and (rec.completed_at or rec.enqueued_at) <= cutoff
+        ]
+        candidates.sort(key=lambda item: item.completed_at or item.enqueued_at)
+        if limit is not None:
+            candidates = candidates[: max(0, limit)]
+
+        purged_ids: set[str] = set()
+        for rec in candidates:
+            self._records.pop(rec.task_id, None)
+            self._results.pop(rec.task_id, None)
+            purged_ids.add(rec.task_id)
+
+        for dlq_id, entry in list(self._dlq.items()):
+            if entry.envelope.task_id in purged_ids:
+                self._dlq.pop(dlq_id, None)
+
+        for ident_key, (_, exp) in list(self._identities.items()):
+            if exp is not None and exp <= now:
+                self._identities.pop(ident_key, None)
+
+        return len(purged_ids)
+
+    async def reserve_identity(
+        self,
+        key: str,
+        task_id: str,
+        *,
+        ttl_seconds: float | None = None,
+    ) -> bool:
+        """Reserve a uniqueness identity key in memory, returning True when newly acquired."""
+        now = time.time()
+        existing = self._identities.get(key)
+        if existing is not None:
+            existing_task_id, exp = existing
+            if exp is None or exp > now:
+                return existing_task_id == task_id
+        expires_at = (now + ttl_seconds) if ttl_seconds is not None else None
+        self._identities[key] = (task_id, expires_at)
+        return True
+
+    async def has_identity(self, key: str) -> bool:
+        """Return True when an active reservation exists for ``key``."""
+        existing = self._identities.get(key)
+        if existing is None:
+            return False
+        _, exp = existing
+        if exp is not None and exp <= time.time():
+            self._identities.pop(key, None)
+            return False
+        return True
+
+    async def reset_identity(self, key: str, *, expected_task_id: str | None = None) -> bool:
+        """Release a uniqueness identity reservation and associated idempotency entry."""
+        removed = False
+        existing = self._identities.get(key)
+        if existing is not None:
+            owner_id, _ = existing
+            if expected_task_id is None or owner_id == expected_task_id:
+                self._identities.pop(key, None)
+                removed = True
+        if key in self._idempotency_keys:
+            env = self._idempotency_envelopes.get(key)
+            if expected_task_id is None or env is None or env.task_id == expected_task_id:
+                self._idempotency_keys.discard(key)
+                self._idempotency_envelopes.pop(key, None)
+                removed = True
+        return removed
+
+    async def release_identity(self, key: str, *, owner_id: str | None = None) -> bool:
+        """Alias for ``reset_identity`` compatible with SHM identity naming."""
+        return await self.reset_identity(key, expected_task_id=owner_id)
 
     async def acquire_lease(
         self,
@@ -329,5 +593,40 @@ class MemoryQueueBackend:
         self._in_flight.clear()
         self._scheduled.clear()
         self._idempotency_keys.clear()
+        self._idempotency_envelopes.clear()
+        self._identities.clear()
         self._dlq.clear()
         self._leases.clear()
+        self._records.clear()
+        self._results.clear()
+
+    def _insert_lane_envelope(self, lane: TaskLane, envelope: TaskEnvelope) -> None:
+        lane_queue = self._lanes[lane]
+        if not lane_queue or envelope.priority <= lane_queue[-1].priority:
+            lane_queue.append(envelope)
+            return
+        inserted = False
+        rebuilt: collections.deque[TaskEnvelope] = collections.deque()
+        for existing in lane_queue:
+            if not inserted and envelope.priority > existing.priority:
+                rebuilt.append(envelope)
+                inserted = True
+            rebuilt.append(existing)
+        if not inserted:
+            rebuilt.append(envelope)
+        self._lanes[lane] = rebuilt
+
+    def _expire_overdue_sync(self, now: float) -> None:
+        remaining_sched: list[TaskEnvelope] = []
+        for env in self._scheduled:
+            if env.expires_at is not None and env.expires_at <= now:
+                self._update_record(env.task_id, status="expired", completed_at=now)
+            else:
+                remaining_sched.append(env)
+        self._scheduled = remaining_sched
+
+    def _update_record(self, task_id: str, **updates: object) -> None:
+        existing = self._records.get(task_id)
+        if existing is None:
+            return
+        self._records[task_id] = msgspec.structs.replace(existing, **updates)

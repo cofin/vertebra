@@ -40,6 +40,9 @@ pub mod workers;
 pub mod ws_mount;
 pub mod zpages;
 
+pub use access_log::RequestLoggingOffloadConfig;
 pub use batcher::{Batch, BatchLimit, PendingRequest, RequestBatcher};
+pub use config::AllowedHostsOffloadConfig;
 pub use dispatcher::correlation::{CorrelationId, InFlightRequests};
 pub use routing::{HandlerId, RouteTable, Router, RouterError};
+pub use tls::ProxyHeadersOffloadConfig;

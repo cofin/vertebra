@@ -9,6 +9,7 @@ Vertebra includes distributed task queues, cron scheduling, WebSocket delta stat
 | Backend | URL Scheme | Backing Mechanism | Optional Extra |
 | --- | --- | --- | --- |
 | **Memory** | `memory://` | In-process queue for local dev and unit tests | None |
+| **SQLite** | `sqlite://` | WAL mode with atomic `BEGIN IMMEDIATE` claims, DLQ, and events | `vertebra-core[sqlite]` |
 | **PostgreSQL** | `postgresql://`, `postgres://` | Row locking (`SKIP LOCKED`) with `LISTEN/NOTIFY` wakeups | `vertebra-core[postgres]` |
 | **Oracle** | `oracle://` | Row locking (`SKIP LOCKED`) with TxEventQ / AQ wakeups | `vertebra-core[oracle]` |
 | **Redis** | `redis://`, `rediss://`, `unix://` | Redis Streams consumer groups, sorted-set delays, Pub/Sub wakeups | `vertebra-core[redis]` |
@@ -46,7 +47,7 @@ Install the extra for your chosen backend:
     poetry add "vertebra-core[postgres]"
     ```
 
-Replace `postgres` with `oracle`, `redis`, `valkey`, or `spanner` for other backends. Register `QueuePlugin` on `Vertebra(plugins=[...])` to bind `QueueService` to the application DI container, register `@task` definitions, and wire worker shutdown:
+Replace `postgres` with `sqlite`, `oracle`, `redis`, `valkey`, or `spanner` for other backends. Register `QueuePlugin` on `Vertebra(plugins=[...])` to bind `QueueService` to the application DI container, register `@task` definitions, and wire worker shutdown:
 
 ```python
 from vertebra import TypeDependency, Vertebra, post
@@ -90,7 +91,101 @@ app = Vertebra(
 )
 ```
 
-One `QueuePlugin` instance serves one application; create a plugin for each app. Run workers standalone with `vtb workers run app:app`, or alongside HTTP workers with `vtb run app:app --with-workers --queues default,io`.
+One `QueuePlugin` instance serves one application; create a plugin for each app. Run workers standalone with `vtb queues run app:app` (or `vtb workers run app:app`), or alongside HTTP workers with `vtb run app:app --with-workers --queues default,io`.
+
+### Callable `@task`, DI-in-Tasks & Execution Context
+
+`@task` returns a callable `Task[P, T]` object registered automatically with the task registry (use `discover_tasks("myapp.tasks")` to import task modules at startup). Direct calls to the decorated function are always awaited (`async def`), offloading synchronous task bodies to a worker thread unless `sync_to_thread=False`. Dispatch jobs through the bound or default `QueueService` using:
+
+- `await my_task.enqueue(...)` / `await my_task.aenqueue(...)` — async enqueue returning `TaskResult[T]`.
+- `my_task.enqueue_sync(...)` — sync enqueue for non-async callers.
+- `my_task.using(delay_seconds=..., priority=..., queue=..., lane=..., key=..., unique_by=...)` — returns a configured `Task` copy with per-call overrides.
+- `my_task.defer(...)` — returns a `QueuedBackgroundTask` for post-response execution via `BackgroundResponse`.
+
+Tasks participate directly in Vertebra's DI container: declare `TypeDependency[T]` or `NamedDependency[T]` parameters on any `@task` function. `QueueService` resolves request- and app-scoped providers per attempt (including in `run_next()`), excludes DI parameters from serialized payloads and `unique_by="arguments"` deduplication hashes, and raises `TypeError` if a caller attempts to pass a DI parameter at enqueue time.
+
+Inside a running task, inspect or update the active attempt with `get_current_task_context()` (`TaskExecutionContext`): call `ctx.beat()` to extend heartbeats, `await ctx.progress(current=1, total=2, message="halfway")` and `await ctx.log("started")` to record structured events, and `ctx.raise_if_cancelled()` to honor cooperative cancellation (`JobCancelledError`). Raise `NonRetryableError` to route permanent failures straight to dead-letter storage without retrying.
+
+```python
+from vertebra import TypeDependency
+from vertebra.framework.queues import (
+    NonRetryableError,
+    get_current_task_context,
+    task,
+)
+
+
+class Mailer:
+    async def send(self, user_id: int) -> str:
+        return f"sent:{user_id}"
+
+
+@task(name="emails.receipt", unique_by="arguments", retries=3)
+async def send_receipt(
+    order_id: int,
+    mailer: TypeDependency[Mailer],
+) -> str:
+    ctx = get_current_task_context()
+    if order_id <= 0:
+        raise NonRetryableError("invalid order_id")
+    if ctx is not None:
+        await ctx.progress(
+            current=1, total=2, message=f"sending:{order_id}"
+        )
+        await ctx.log("started")
+        ctx.raise_if_cancelled()
+    return await mailer.send(order_id)
+```
+
+### Introspection, Control, Events, SQLite & `vtb queues`
+
+`QueueService` exposes runtime inspection, control, dead-letter recovery, and event streaming across backends (including `SQLiteQueueBackend`, which provides durable single-node WAL storage via `QueueBackendSettings(kind="sqlite", dsn="sqlite:///jobs.db")` or `SQLiteQueueBackend("jobs.db")`):
+
+- **Inspect & control**: `get_statistics()`, `list_tasks(status=..., queue=..., lane=..., task_name=..., key=...)`, `get_task(task_id)`, `cancel_task(task_id, include_running=True)`, `retry_task(task_id)`, and `purge_terminal(older_than_seconds=86400)`.
+- **Dead-letter queue**: `list_dlq(limit=...)` and `replay_dlq(dlq_id)`.
+- **Events & SSE**: `list_events(task_id)` and `stream_events(task_id, replay=True, stop_on_terminal=True)` paired with `format_sse_event(event)` to stream task progress and logs over Server-Sent Events.
+- **After-response enqueue**: return `BackgroundResponse(content=..., background=send_receipt.defer(order_id=42))` from any HTTP route handler to enqueue tasks immediately after the HTTP response is submitted.
+- **CLI operations**: inspect and manage queues from the terminal with `vtb queues status`, `vtb queues list`, `vtb queues inspect <TASK_ID> --events`, `vtb queues cancel <TASK_ID>`, `vtb queues retry <TASK_ID>`, `vtb queues dlq`, `vtb queues replay-dlq <DLQ_ID>`, `vtb queues purge`, and `vtb queues run`.
+
+```python
+from vertebra import Vertebra, post
+from vertebra.framework.queues import (
+    BackgroundResponse,
+    QueueBackendSettings,
+    QueueConfig,
+    QueuePlugin,
+    task,
+)
+
+
+@task(name="invoices.generate")
+async def generate_invoice(order_id: int) -> str:
+    return f"invoice:{order_id}"
+
+
+@post("/orders/{order_id:int}/invoice")
+async def request_invoice(order_id: int) -> BackgroundResponse:
+    return BackgroundResponse(
+        content={"accepted": True, "order_id": order_id},
+        background=generate_invoice.defer(order_id=order_id),
+        status_code=202,
+    )
+
+
+app = Vertebra(
+    route_handlers=[request_invoice],
+    plugins=[
+        QueuePlugin(
+            QueueConfig(
+                backend=QueueBackendSettings(
+                    kind="sqlite", dsn="sqlite:///jobs.db"
+                ),
+            ),
+            tasks=[generate_invoice],
+        ),
+    ],
+)
+```
 
 ### Application columns and cancel requests on the Oracle queue store
 
@@ -339,7 +434,8 @@ expired socket obtains a new ticket.
 ## Key-Value Stores & Email
 
 Register `StoresPlugin` and `EmailPlugin` on `Vertebra(plugins=[...])` to wire
-key-value caches (`MemoryStore`, `KeyValueStore`, `RedisStore`, `ValkeyStore`)
+key-value caches (`MemoryStore`, `KeyValueStore`, `RedisStore`, `ValkeyStore`,
+`SQLSpecStore`, `SQLAlchemyStore` — all implementing `KeyValueStoreProtocol`)
 into `app.stores`, DI, and shutdown cleanup, and to send transactional email
 through `EmailService` over memory, SMTP, Resend, SendGrid, Mailgun, or SES
 transports. When `QueuePlugin` is also registered, `EmailPlugin` attaches

@@ -32,6 +32,7 @@ from vertebra.server._routing import make_handler_id as _make_handler_id
 
 if TYPE_CHECKING:
     from vertebra._vertebra import Request
+    from vertebra.framework.middleware._types import MiddlewareCallable, MiddlewareInput
 
 __all__ = (
     "PARAM_CONVERTERS",
@@ -89,6 +90,8 @@ class Route(msgspec.Struct, frozen=True, gc=False):
     """Merged dependency providers scoped to this route."""
     guards: tuple[Callable[..., Any], ...] = ()
     """Ordered outer-to-inner guard callables and ``Guard`` instances."""
+    middleware: tuple[MiddlewareCallable, ...] = ()
+    """Ordered outer-to-inner middleware callables wrapping this route."""
     tags: tuple[str, ...] = ()
     """Deduplicated OpenAPI tag labels."""
     status_code: int = 200
@@ -144,6 +147,11 @@ class Route(msgspec.Struct, frozen=True, gc=False):
             msgspec.structs.force_setattr(self, "type_encoders", dict(raw_encoders))
         elif not isinstance(raw_encoders, dict):
             msgspec.structs.force_setattr(self, "type_encoders", {})
+        raw_middleware: Any = self.middleware
+        if raw_middleware and not isinstance(raw_middleware, tuple):
+            msgspec.structs.force_setattr(self, "middleware", tuple(raw_middleware))
+        elif not raw_middleware and not isinstance(raw_middleware, tuple):
+            msgspec.structs.force_setattr(self, "middleware", ())
 
     def with_prefix(self, prefix: str) -> Route:
         """Return a copy of this Route with a prepended URL prefix."""
@@ -156,6 +164,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
         handler: Callable[..., Any] | None = None,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
+        middleware: MiddlewareInput = None,
         tags: Sequence[str] = (),
         sync_to_thread: bool | None = None,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -164,7 +173,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
         type_encoders: TypeEncodersInput = None,
         include_in_schema: bool | None = None,
     ) -> Route:
-        """Return a copy of this Route merging parent prefix, dependencies, guards, and layered metadata."""
+        """Return a copy of this Route merging parent prefix, dependencies, guards, middleware, and metadata."""
         normalized_prefix = normalize_prefix(prefix)
         normalized_path = _normalize_path(self.path, preserve_trailing_slash=self.preserve_trailing_slash)
         if normalized_prefix:
@@ -175,6 +184,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
         merged_deps: dict[DependencyKey, Provider] = coerce_dependencies(dependencies)
         merged_deps.update(self.dependencies)
         merged_guards = (*tuple(guards or ()), *self.guards)
+        merged_middleware = (*tuple(middleware or ()), *self.middleware)
         merged_tags = tuple(dict.fromkeys((*tags, *self.tags)))
         resolved_sync = self.sync_to_thread or bool(sync_to_thread)
         merged_exc: dict[int | type[Exception], ExceptionHandler] = (
@@ -198,6 +208,7 @@ class Route(msgspec.Struct, frozen=True, gc=False):
             sync_to_thread=resolved_sync,
             dependencies=merged_deps,
             guards=merged_guards,
+            middleware=merged_middleware,
             tags=merged_tags,
             status_code=self.status_code,
             preserve_trailing_slash=self.preserve_trailing_slash,
@@ -382,6 +393,7 @@ class Controller:
     path: ClassVar[str] = ""
     dependencies: ClassVar[DependencyInput] = {}
     guards: ClassVar[Sequence[Callable[..., Any]]] = ()
+    middleware: ClassVar[Sequence[MiddlewareCallable]] = ()
     tags: ClassVar[Sequence[str]] = ()
     sync_to_thread: ClassVar[bool] = False
     exception_handlers: ClassVar[Mapping[int | type[Exception], ExceptionHandler]] = {}
@@ -416,6 +428,7 @@ class Controller:
                         handler=bound_fn,
                         dependencies=ctrl_deps,
                         guards=cls.guards,
+                        middleware=cls.middleware,
                         tags=cls.tags,
                         sync_to_thread=cls.sync_to_thread,
                         exception_handlers=cls.exception_handlers,
@@ -521,6 +534,7 @@ class Router:
         "exception_handlers",
         "guards",
         "include_in_schema",
+        "middleware",
         "opt",
         "parameters",
         "path",
@@ -537,6 +551,7 @@ class Router:
         route_handlers: Sequence[Any] = (),
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
+        middleware: MiddlewareInput = None,
         tags: Sequence[str] = (),
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
         opt: Mapping[str, Any] | None = None,
@@ -544,10 +559,11 @@ class Router:
         type_encoders: TypeEncodersInput = None,
         include_in_schema: bool | None = None,
     ) -> None:
-        """Initialize a Router with optional path, route_handlers, dependencies, guards, and layered metadata."""
+        """Initialize a Router with optional path, route_handlers, dependencies, guards, middleware, and metadata."""
         self.path = normalize_prefix(path)
         self.dependencies: dict[DependencyKey, Provider] = coerce_dependencies(dependencies)
         self.guards: tuple[Callable[..., Any], ...] = tuple(guards) if guards else ()
+        self.middleware: tuple[MiddlewareCallable, ...] = tuple(middleware) if middleware else ()
         self.tags: tuple[str, ...] = tuple(tags)
         self.exception_handlers: dict[int | type[Exception], ExceptionHandler] = (
             dict(exception_handlers) if exception_handlers else {}
@@ -605,6 +621,7 @@ class Router:
             prefix=self.path,
             dependencies=self.dependencies,
             guards=self.guards,
+            middleware=self.middleware,
             tags=self.tags,
             exception_handlers=self.exception_handlers,
             opt=self.opt,
@@ -631,6 +648,7 @@ def route(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: MiddlewareInput = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -669,6 +687,7 @@ def route(
                 sync_to_thread=sync_to_thread,
                 dependencies=dict(coerced_deps),
                 guards=tuple(guards) if guards else (),
+                middleware=tuple(middleware) if middleware else (),
                 tags=tuple(tags),
                 status_code=status_code,
                 exception_handlers=dict(coerced_exc),
@@ -697,6 +716,7 @@ def get(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: MiddlewareInput = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -713,6 +733,7 @@ def get(
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,
+        middleware=middleware,
         tags=tags,
         status_code=status_code,
         exception_handlers=exception_handlers,
@@ -730,6 +751,7 @@ def post(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: MiddlewareInput = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -746,6 +768,7 @@ def post(
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,
+        middleware=middleware,
         tags=tags,
         status_code=status_code,
         exception_handlers=exception_handlers,
@@ -763,6 +786,7 @@ def put(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: MiddlewareInput = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -779,6 +803,7 @@ def put(
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,
+        middleware=middleware,
         tags=tags,
         status_code=status_code,
         exception_handlers=exception_handlers,
@@ -796,6 +821,7 @@ def delete(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: MiddlewareInput = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -812,6 +838,7 @@ def delete(
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,
+        middleware=middleware,
         tags=tags,
         status_code=status_code,
         exception_handlers=exception_handlers,
@@ -829,6 +856,7 @@ def patch(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: MiddlewareInput = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -845,6 +873,7 @@ def patch(
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,
+        middleware=middleware,
         tags=tags,
         status_code=status_code,
         exception_handlers=exception_handlers,
@@ -862,6 +891,7 @@ def head(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: MiddlewareInput = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -878,6 +908,7 @@ def head(
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,
+        middleware=middleware,
         tags=tags,
         status_code=status_code,
         exception_handlers=exception_handlers,
@@ -895,6 +926,7 @@ def options(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: MiddlewareInput = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -911,6 +943,7 @@ def options(
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,
+        middleware=middleware,
         tags=tags,
         status_code=status_code,
         exception_handlers=exception_handlers,
@@ -980,6 +1013,7 @@ def _route(
     sync_to_thread: bool = False,
     dependencies: DependencyInput = None,
     guards: Sequence[Callable[..., Any]] | None = None,
+    middleware: MiddlewareInput = None,
     tags: Sequence[str] = (),
     status_code: int = 200,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -996,6 +1030,7 @@ def _route(
         sync_to_thread=sync_to_thread,
         dependencies=dependencies,
         guards=guards,
+        middleware=middleware,
         tags=tags,
         status_code=status_code,
         exception_handlers=exception_handlers,

@@ -17,6 +17,8 @@ from vertebra.framework.queues.base import (
     QueueConfig,
     TaskEnvelope,
     TaskLane,
+    TaskRecord,
+    TaskResultRecord,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -44,16 +46,22 @@ def envelope_to_queue_entry(envelope: TaskEnvelope) -> QueueEntry:
         headers["idempotency_key"] = envelope.idempotency_key
     if envelope.traceparent:
         headers["traceparent"] = envelope.traceparent
+    if envelope.queue:
+        headers["lane"] = envelope.lane
+        headers["queue"] = envelope.queue
     sched_ms = int(envelope.scheduled_at * 1000) if envelope.scheduled_at is not None else None
+    exp_ms = int(envelope.expires_at * 1000) if envelope.expires_at is not None else None
     return QueueEntry(
         job_id=envelope.task_id,
-        queue=envelope.lane,
+        queue=envelope.queue or envelope.lane,
         task_name=envelope.task_name,
         payload=encode_json_bytes(envelope),
         attempt=envelope.attempt,
         max_attempts=envelope.max_retries,
         scheduled_at_ms=sched_ms,
         headers=headers,
+        priority=envelope.priority,
+        expires_at_ms=exp_ms,
     )
 
 
@@ -307,6 +315,212 @@ class _SqlQueueBackendBase:
             "CronLease | None", await cast("Any", self).acquire_lease(lease_key, owner_id, ttl_seconds, slot=slot)
         )
 
+    async def get_task(self, task_id: str) -> TaskRecord | dict[str, Any] | None:
+        """Retrieve task metadata from the backing native queue store."""
+        store = self._require_store()
+        get_task_fn = getattr(store, "get_task", None)
+        if callable(get_task_fn):
+            res = get_task_fn(task_id)
+            if inspect.isawaitable(res):
+                return cast("TaskRecord | dict[str, Any] | None", await res)
+            return cast("TaskRecord | dict[str, Any] | None", res)
+        entry = await store.get_entry(task_id)
+        if entry is None:
+            return None
+        return _entry_to_task_record(entry)
+
+    async def list_tasks(
+        self,
+        status: str | None = None,
+        queue: str | None = None,
+        lane: str | None = None,
+        task_name: str | None = None,
+        key: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[Any], int]:
+        """List task records with filtering, pagination, and exact total count."""
+        store = self._require_store()
+        list_tasks_fn = getattr(store, "list_tasks", None)
+        if callable(list_tasks_fn):
+            res = list_tasks_fn(
+                status=status,
+                queue=queue,
+                lane=lane,
+                task_name=task_name,
+                key=key,
+                limit=limit,
+                offset=offset,
+            )
+            if inspect.isawaitable(res):
+                return cast("tuple[list[Any], int]", await res)
+            return cast("tuple[list[Any], int]", res)
+        default_lane = str(getattr(self._config, "default_lane", "io"))
+        lanes_to_scan = tuple(dict.fromkeys(("cpu", "io", "agent", default_lane)))
+        if queue is not None:
+            lanes_to_scan = (queue,)
+        elif lane is not None:
+            lanes_to_scan = (lane,)
+        records: list[TaskRecord] = []
+        seen_ids: set[str] = set()
+        for lane_name in lanes_to_scan:
+            entries = await store.list_entries(lane_name, status=status, limit=max(limit + offset, 100))
+            for entry in entries:
+                if entry.job_id in seen_ids:
+                    continue
+                seen_ids.add(entry.job_id)
+                rec = _entry_to_task_record(entry, status_override=status)
+                if task_name is not None and rec.task_name != task_name:
+                    continue
+                if key is not None and rec.idempotency_key != key:
+                    continue
+                records.append(rec)
+        total = len(records)
+        return records[offset : offset + max(0, limit)], total
+
+    async def get_statistics(self, queue: str | None = None) -> dict[str, int]:
+        """Return aggregated per-status counts and DLQ count from the backing store."""
+        store = self._require_store()
+        stats_fn = getattr(store, "get_statistics", None)
+        if callable(stats_fn):
+            res = stats_fn(queue=queue)
+            if inspect.isawaitable(res):
+                return cast("dict[str, int]", await res)
+            return cast("dict[str, int]", res)
+        records, total = await self.list_tasks(queue=queue, limit=100_000, offset=0)
+        counts: dict[str, int] = {}
+        for rec in records:
+            st = rec.status if isinstance(rec, TaskRecord) else str(rec.get("status", "ready"))
+            counts[st] = counts.get(st, 0) + 1
+        dlq_entries = await self.list_dlq(limit=100_000)
+        counts["dlq"] = sum(1 for entry in dlq_entries if queue is None or entry.envelope.queue == queue)
+        counts["total"] = total
+        return counts
+
+    async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
+        """Cancel a task in the backing native queue store when supported."""
+        store = self._require_store()
+        cancel_fn = getattr(store, "cancel_task", None)
+        if callable(cancel_fn):
+            res = cancel_fn(task_id, include_running=include_running)
+            return bool(await res if inspect.isawaitable(res) else res)
+        req_cancel_fn = getattr(store, "request_cancel", None)
+        if callable(req_cancel_fn):
+            res = req_cancel_fn(task_id)
+            return bool(await res if inspect.isawaitable(res) else res)
+        return False
+
+    async def retry_task(self, task_id: str) -> TaskEnvelope | None:
+        """Re-enqueue a failed or dead-lettered task in the backing native queue store."""
+        store = self._require_store()
+        retry_fn = getattr(store, "retry_task", None)
+        if callable(retry_fn):
+            res = retry_fn(task_id)
+            payload = await res if inspect.isawaitable(res) else res
+            if payload is None:
+                return None
+            if isinstance(payload, TaskEnvelope):
+                return payload
+            env = decode_envelope_bytes(payload)
+            return msgspec.structs.replace(env, attempt=1, scheduled_at=None, receipt_handle=None)
+        return await self.replay_dlq(task_id)
+
+    async def purge_terminal(
+        self,
+        older_than_seconds: float | None = None,
+        limit: int | None = None,
+    ) -> int:
+        """Purge terminal task records older than ``older_than_seconds`` up to ``limit``."""
+        store = self._require_store()
+        purge_fn: Any = getattr(store, "purge_terminal", None)
+        if callable(purge_fn):
+            res: Any = purge_fn(older_than_seconds=older_than_seconds, limit=limit)
+            return int(await res if inspect.isawaitable(res) else res)
+        cleanup_fn: Any = getattr(store, "cleanup_terminal", None)
+        if callable(cleanup_fn):
+            before_ms = int((time.time() - (older_than_seconds or 0.0)) * 1000)
+            res = cleanup_fn(before_ms=before_ms, limit=limit)
+            return int(await res if inspect.isawaitable(res) else res)
+        return 0
+
+    async def astore_result(self, record: TaskResultRecord) -> None:
+        """Persist a task execution result in the backing native store when supported."""
+        store = self._require_store()
+        store_fn = getattr(store, "store_result", None)
+        if callable(store_fn) and record.result is not None:
+            payload = record.result if isinstance(record.result, bytes) else encode_json_bytes(record.result)
+            res = store_fn(record.task_id, payload)
+            if inspect.isawaitable(res):
+                await res
+
+    async def aget_result(self, task_id: str) -> TaskResultRecord | None:
+        """Retrieve a durable ``TaskResultRecord`` from the backing store when supported."""
+        task = await self.get_task(task_id)
+        if task is None:
+            return None
+        if isinstance(task, TaskRecord):
+            return TaskResultRecord(
+                task_id=task.task_id,
+                status=task.status,
+                result=task.result,
+                error=task.error,
+                completed_at=task.completed_at or 0.0,
+            )
+        raw_result = task.get("result")
+        decoded_result = raw_result
+        if isinstance(raw_result, bytes):
+            try:
+                decoded_result = decode_json(raw_result)
+            except msgspec.DecodeError:
+                decoded_result = raw_result
+        completed_ms = task.get("completed_at_ms")
+        return TaskResultRecord(
+            task_id=str(task["task_id"]),
+            status=str(task["status"]),
+            result=decoded_result,
+            error=str(task["error"]) if task.get("error") is not None else None,
+            completed_at=(int(completed_ms) / 1000.0) if completed_ms is not None else 0.0,
+        )
+
+    async def reserve_identity(
+        self,
+        key: str,
+        task_id: str,
+        *,
+        ttl_seconds: float | None = None,
+    ) -> bool:
+        """Reserve a uniqueness identity key in the backing store when supported."""
+        store = self._require_store()
+        reserve_fn = getattr(store, "reserve_identity", None)
+        if callable(reserve_fn):
+            res = reserve_fn(key, job_id=task_id, ttl_seconds=ttl_seconds)
+            existing = await res if inspect.isawaitable(res) else res
+            return existing is None or existing is True
+        return True
+
+    async def has_identity(self, key: str) -> bool:
+        """Return True when an active reservation exists in the backing store."""
+        store = self._require_store()
+        has_fn = getattr(store, "has_identity", None)
+        if callable(has_fn):
+            res = has_fn(key)
+            val = await res if inspect.isawaitable(res) else res
+            return bool(val)
+        return False
+
+    async def reset_identity(self, key: str, *, expected_task_id: str | None = None) -> bool:
+        """Release a uniqueness identity reservation in the backing store."""
+        store = self._require_store()
+        reset_fn = getattr(store, "reset_identity", None)
+        if callable(reset_fn):
+            res = reset_fn(key, expected_job_id=expected_task_id)
+            return bool(await res if inspect.isawaitable(res) else res)
+        release_fn = getattr(store, "release_unique_key", None)
+        if callable(release_fn):
+            res = release_fn(key)
+            return bool(await res if inspect.isawaitable(res) else res)
+        return False
+
     async def on_drain(self) -> None:
         """Optional drain lifecycle hook invoked when a worker enters lame-duck shutdown."""
         return
@@ -323,3 +537,32 @@ class _SqlQueueBackendBase:
             msg = f"Asynchronous queue operations require a configured {self._async_store_label}"
             raise ImproperConfigurationError(msg)
         return self._store
+
+
+def _entry_to_task_record(entry: QueueEntry, *, status_override: str | None = None) -> TaskRecord:
+    env = decode_entry_envelope(entry)
+    result_val: Any = entry.result
+    if isinstance(entry.result, bytes):
+        try:
+            result_val = decode_json(entry.result)
+        except msgspec.DecodeError:
+            result_val = entry.result
+    return TaskRecord(
+        task_id=entry.job_id,
+        task_name=entry.task_name,
+        status=status_override or ("completed" if entry.completed_at_ms is not None else "ready"),
+        lane=env.lane,
+        queue=env.queue,
+        priority=entry.priority,
+        attempt=entry.attempt,
+        max_retries=entry.max_attempts,
+        enqueued_at=env.enqueued_at,
+        scheduled_at=(entry.scheduled_at_ms / 1000.0) if entry.scheduled_at_ms is not None else env.scheduled_at,
+        expires_at=(entry.expires_at_ms / 1000.0) if entry.expires_at_ms is not None else env.expires_at,
+        completed_at=(entry.completed_at_ms / 1000.0) if entry.completed_at_ms is not None else None,
+        idempotency_key=env.idempotency_key or entry.headers.get("idempotency_key"),
+        worker_id=entry.worker_id,
+        result=result_val,
+        error=entry.error,
+        envelope=env,
+    )

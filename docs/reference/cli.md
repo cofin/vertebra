@@ -441,6 +441,161 @@ vtb ai mcp export-tool-spec [OPTIONS]
 | `--strict-bounds` | `flag` | `False` | Fail when any tool or nested JSON Schema description exceeds default character limits |
 | `--output` | `file` | - | Write exported specification to a file instead of stdout |
 
+#### `vtb queues status`
+
+Display queue counts across lifecycle states and dead-letter storage.
+
+```bash
+vtb queues status [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--queue` | `text` | - | Optional logical queue filter. |
+| `--json` | `flag` | `False` | Emit queue statistics as JSON. |
+
+#### `vtb queues list`
+
+List queued, running, and terminal tasks with optional filtering.
+
+```bash
+vtb queues list [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--status` | `text` | - | Filter tasks by lifecycle status. |
+| `--queue` | `text` | - | Filter tasks by logical queue name. |
+| `--lane` | `text` | - | Filter tasks by execution lane (cpu, io, agent). |
+| `--task-name` | `text` | - | Filter tasks by registered task name. |
+| `--key` | `text` | - | Filter tasks by idempotency or uniqueness key. |
+| `--limit` | `integer` | `50` | Maximum number of tasks to list. |
+| `--offset` | `integer` | `0` | Pagination offset. |
+| `--json` | `flag` | `False` | Emit task listing as JSON. |
+
+#### `vtb queues inspect`
+
+Inspect a single task record, its result, and optional lifecycle events.
+
+```bash
+vtb queues inspect [OPTIONS] <TASK_ID>
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `task_id` | `text` | Yes | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--events` | `flag` | `False` | Include recorded lifecycle events. |
+| `--json` | `flag` | `False` | Emit task details as JSON. |
+
+#### `vtb queues cancel`
+
+Cancel a pending, scheduled, or optionally running task.
+
+```bash
+vtb queues cancel [OPTIONS] <TASK_ID>
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `task_id` | `text` | Yes | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--include-running` | `flag` | `False` | Also signal cancellation for currently running tasks. |
+| `--json` | `flag` | `False` | Emit cancellation result as JSON. |
+
+#### `vtb queues retry`
+
+Retry a dead-lettered, failed, cancelled, or expired task.
+
+```bash
+vtb queues retry [OPTIONS] <TASK_ID>
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `task_id` | `text` | Yes | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--json` | `flag` | `False` | Emit re-enqueued envelope as JSON. |
+
+#### `vtb queues dlq`
+
+List dead-letter queue entries.
+
+```bash
+vtb queues dlq [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--limit` | `integer` | `100` | Maximum dead-letter entries to list. |
+| `--json` | `flag` | `False` | Emit dead-letter entries as JSON. |
+
+#### `vtb queues replay-dlq`
+
+Replay a dead-letter queue entry back onto its active lane.
+
+```bash
+vtb queues replay-dlq [OPTIONS] <DLQ_ID>
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `dlq_id` | `text` | Yes | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--json` | `flag` | `False` | Emit replayed envelope as JSON. |
+
+#### `vtb queues purge`
+
+Purge terminal task records from queue storage.
+
+```bash
+vtb queues purge [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--older-than` | `float` | - | Purge terminal tasks older than this many seconds. |
+| `--limit` | `integer` | - | Maximum number of terminal tasks to purge. |
+| `--json` | `flag` | `False` | Emit purge count as JSON. |
+
+#### `vtb queues run`
+
+Run admission-controlled background worker lanes for APP.
+
+```bash
+vtb queues run [OPTIONS] [APP]
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `app` | `text` | No | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--queues` | `text` | `"default"` | Comma-separated queue lane names. |
+| `--concurrency` | `text` | `"10"` | Comma-separated per-lane concurrency limits. |
+| `--drain-timeout` | `float` | `30.0` | Graceful drain timeout in seconds. |
+| `--oneshot` | `text` | - | Execute a single registered background job and exit. |
+| `--payload` | `text` | - | Optional JSON payload passed to --oneshot job. |
+| `--health-probe-host` | `text` | - | Host address for the worker HTTP health probe server. |
+| `--health-probe-port` | `integer range` | - | Port for worker health probe. |
+
 #### `vtb workers run`
 
 Run admission-controlled background worker lanes or a single --oneshot job for APP.

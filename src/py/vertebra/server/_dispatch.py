@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import dataclasses
 import functools
+import inspect
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 
@@ -20,17 +23,24 @@ from vertebra._vertebra import (
     submit_response_raw,
 )
 from vertebra.framework._exceptions import NotFoundException
+from vertebra.framework.middleware._pipeline import compile_middleware_chain
 from vertebra.server._exception_policy import (
     ExceptionDispatchContext,
+    apply_before_send_async,
     handle_exception_async,
     handle_exception_sync,
 )
-from vertebra.server._handler_spec import HandlerSpec
+from vertebra.server._handler_spec import (
+    HandlerSpec,
+    _coerce_middleware_response,
+    _resolve_async_storage_for_middleware,
+)
 from vertebra.server._responses import (
     _DEFAULT_EXCEPTION_CONTEXT,
     _DIRECT_SUBMIT_TYPES,
     _JSON_CONTENT_TYPE_COMPACT,
     _RAW_BUFFER_TYPES,
+    _apply_background_overrides,
     _AsyncErrorStub,
     _await_async_item,
     _coerce_response,
@@ -38,8 +48,12 @@ from vertebra.server._responses import (
     _dispatch_special_return,
     _guard_native_coro,
     _has_custom_not_found,
+    _is_background_response,
     _is_potential_special_return,
+    _make_special_middleware_sentinel,
+    _merge_special_response_headers,
     _notify_direct_submit,
+    _run_background_tasks_async,
     _runs_before_send,
     _schedule_coros,
     _submit_coerced,
@@ -51,10 +65,13 @@ from vertebra.server._responses import (
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
+    from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
     from vertebra.server._loops import EventLoopPool
 
 __all__ = (
     "BatchDispatchPlan",
+    "_compile_worker_middleware_pipeline",
+    "_run_worker_middleware_request",
     "_try_submit_native_special_return",
     "dispatch_batch",
     "get_worker_executor",
@@ -67,6 +84,10 @@ _MOUNT_INDEX_MASK = 0xFFFF
 _ZPAGES_HANDLER_ID: int = 0xFFFE_0000_0000_0001
 _REALTIME_HANDLER_ID: int = 0xFFFE_0000_0000_0002
 _WEBSOCKET_HANDLER_ID: int = 0xFFFE_0000_0000_0003
+_WORKER_MW_SPECIAL: contextvars.ContextVar[list[tuple[Response, Any, int]] | None] = contextvars.ContextVar(
+    "_vertebra_worker_mw_special",
+    default=None,
+)
 
 
 class BatchDispatchPlan(msgspec.Struct, frozen=True, gc=False):
@@ -134,6 +155,7 @@ def dispatch_batch(
     executor: ThreadPoolExecutor | None = None,
     exception_context: ExceptionDispatchContext | None = None,
     contexts_premerged: bool = False,
+    app_middleware: Sequence[MiddlewareCallable] | None = None,
 ) -> None:
     """Dispatch a partitioned batch to native handlers and mounts."""
     dispatch_ctx = exception_context if exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
@@ -144,6 +166,17 @@ def dispatch_batch(
         submit_raw is None or submit_raw is submit_response_raw
     )
     raw_batch: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]] = []
+
+    if app_middleware:
+        partitioned = _dispatch_app_middleware_partition(
+            partitioned,
+            app_middleware=app_middleware,
+            scheduler=scheduler,
+            dispatch_ctx=dispatch_ctx,
+            contexts_premerged=contexts_premerged,
+            active_submit=active_submit,
+            executor=executor,
+        )
 
     if partitioned.sync_native:
         if use_native_batch_submit:
@@ -413,22 +446,49 @@ def dispatch_batch(
                             )
 
     if partitioned.unmatched:
-        if _has_custom_not_found(dispatch_ctx):
-            for _idx, request in partitioned.unmatched:
-                _submit_exception(NotFoundException(), request, dispatch_ctx, active_submit, scheduler)
-        elif use_native_batch_submit:
-            for _idx, request in partitioned.unmatched:
-                raw_batch.append((request.request_id, 404, b"not found"))
-        else:
-            for _idx, request in partitioned.unmatched:
-                req_id = request.request_id
-                if active_submit_raw is not None:
-                    active_submit_raw(req_id, 404, b"not found")
-                else:
-                    active_submit(Response.error(404, req_id))
+        _dispatch_unmatched_items(
+            partitioned.unmatched,
+            dispatch_ctx=dispatch_ctx,
+            use_native_batch_submit=use_native_batch_submit,
+            raw_batch=raw_batch,
+            active_submit=active_submit,
+            active_submit_raw=active_submit_raw,
+            scheduler=scheduler,
+        )
 
     if raw_batch:
         submit_batch_raw(raw_batch)
+
+
+def _dispatch_unmatched_items(
+    unmatched: Sequence[tuple[int, Request]],
+    *,
+    dispatch_ctx: ExceptionDispatchContext,
+    use_native_batch_submit: bool,
+    raw_batch: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]],
+    active_submit: Callable[[Any], None],
+    active_submit_raw: Callable[..., None] | None,
+    scheduler: EventLoopPool | None,
+) -> None:
+    if _has_custom_not_found(dispatch_ctx):
+        for _idx, request in unmatched:
+            _submit_exception(NotFoundException(), request, dispatch_ctx, active_submit, scheduler)
+    elif use_native_batch_submit:
+        for _idx, request in unmatched:
+            raw_batch.append((request.request_id, 404, b"not found"))
+    else:
+        for _idx, request in unmatched:
+            req_id = request.request_id
+            if active_submit_raw is not None:
+                active_submit_raw(req_id, 404, b"not found")
+            else:
+                active_submit(Response.error(404, req_id))
+
+
+_WORKER_MW_BG_TASKS: contextvars.ContextVar[list[Any] | None] = contextvars.ContextVar(
+    "_vertebra_worker_mw_bg_tasks",
+    default=None,
+)
 
 
 def _try_submit_native_special_return(
@@ -436,7 +496,9 @@ def _try_submit_native_special_return(
     request_id: int,
     default_status: int = 200,
 ) -> bool | Coroutine[Any, Any, None]:
-    """Handle streaming, Arrow, storage, buffered struct, or tuple native handler returns from drive_native_batch."""
+    """Handle streaming, Arrow, storage, background, buffered struct, or tuple returns from drive_native_batch."""
+    if _is_background_response(raw):
+        return _dispatch_special_return(raw, request_id, submit_response, status_code=default_status)
     if isinstance(raw, _DIRECT_SUBMIT_TYPES):
         return _dispatch_special_return(raw, request_id, submit_response, status_code=default_status)
     if isinstance(raw, msgspec.Struct):
@@ -445,3 +507,235 @@ def _try_submit_native_special_return(
     elif dataclasses.is_dataclass(raw):
         return False
     return _dispatch_special_return(raw, request_id, submit_response, status_code=default_status)
+
+
+def _dispatch_app_middleware_partition(
+    partitioned: BatchDispatchPlan,
+    *,
+    app_middleware: Sequence[MiddlewareCallable],
+    scheduler: EventLoopPool | None,
+    dispatch_ctx: ExceptionDispatchContext,
+    contexts_premerged: bool,
+    active_submit: Callable[[Any], None],
+    executor: ThreadPoolExecutor | None,
+) -> BatchDispatchPlan:
+    if scheduler is None:
+        msg = "dispatch_batch requires an EventLoopPool scheduler when app_middleware is configured"
+        raise RuntimeError(msg)
+    mw_coros = _build_middleware_batch_coros(
+        partitioned,
+        app_middleware=app_middleware,
+        dispatch_ctx=dispatch_ctx,
+        contexts_premerged=contexts_premerged,
+        active_submit=active_submit,
+        executor=executor,
+    )
+    if mw_coros:
+        _schedule_coros(scheduler, mw_coros)
+    return BatchDispatchPlan(mounts=partitioned.mounts)
+
+
+def _compile_worker_middleware_pipeline(
+    middlewares: Sequence[MiddlewareCallable],
+    compiled_handlers: Mapping[int, HandlerSpec],
+    base_ctx: ExceptionDispatchContext,
+    executor: ThreadPoolExecutor | None,
+    *,
+    contexts_premerged: bool = True,
+) -> NextHandler:
+    """Compile a worker-wide outer-to-inner middleware pipeline around route dispatch."""
+    get_spec = compiled_handlers.get
+
+    async def _worker_endpoint(request: Request) -> Response:
+        bg_tasks = _WORKER_MW_BG_TASKS.get()
+        spec = get_spec(request.handler_id)
+        if spec is None:
+            base_coercer = functools.partial(
+                _coerce_middleware_response,
+                type_encoders=base_ctx.type_encoders,
+                background_tasks=bg_tasks,
+            )
+            response = cast(
+                "Response",
+                await handle_exception_async(
+                    NotFoundException(),
+                    request,
+                    base_ctx,
+                    coerce_response=base_coercer,
+                    run_before_send=False,
+                ),
+            )
+            if base_ctx.before_send:
+                response = cast("Response", await apply_before_send_async(response, request, base_ctx.before_send))
+            return response
+
+        route_ctx = spec.exception_context
+        effective_ctx = (
+            base_ctx if route_ctx is None else (route_ctx if contexts_premerged else base_ctx.merge_route(route_ctx))
+        )
+        coercer = functools.partial(
+            _coerce_middleware_response,
+            type_encoders=effective_ctx.type_encoders,
+            background_tasks=bg_tasks,
+        )
+        try:
+            if spec.is_async:
+                raw = await spec.invoker(request)
+            elif spec.sync_to_thread:
+                active_exec = executor or get_worker_executor()
+                raw = await asyncio.get_running_loop().run_in_executor(
+                    active_exec,
+                    functools.partial(contextvars.copy_context().run, spec.invoker, request),
+                )
+            else:
+                raw = spec.invoker(request)
+            if inspect.isawaitable(raw):
+                raw = await raw
+            raw = await _resolve_async_storage_for_middleware(raw, request.request_id, background_tasks=bg_tasks)
+            special_slot = _WORKER_MW_SPECIAL.get()
+            sentinel: Response | None = None
+            if special_slot is not None:
+                candidate = raw
+                eff_status = spec.status_code
+                bg_headers: Any = None
+                if _is_background_response(raw):
+                    candidate = raw.content
+                    if raw.status_code is not None:
+                        eff_status = raw.status_code
+                    bg_headers = raw.headers
+                sentinel = _make_special_middleware_sentinel(candidate, request.request_id, status_code=eff_status)
+                if sentinel is not None:
+                    if _is_background_response(raw) and bg_tasks is not None:
+                        bg_tasks.extend(raw.iter_tasks())
+                    if bg_headers:
+                        sentinel = _apply_background_overrides(
+                            sentinel,
+                            status_code=eff_status,
+                            headers=bg_headers,
+                            request_id=request.request_id,
+                        )
+                    special_slot.append((sentinel, candidate, eff_status))
+            if sentinel is not None:
+                response = sentinel
+            else:
+                response = _coerce_middleware_response(
+                    raw,
+                    request.request_id,
+                    status_code=spec.status_code,
+                    type_encoders=effective_ctx.type_encoders,
+                    background_tasks=bg_tasks,
+                )
+        except Exception as exc:
+            response = cast(
+                "Response",
+                await handle_exception_async(
+                    exc,
+                    request,
+                    effective_ctx,
+                    coerce_response=coercer,
+                    run_before_send=False,
+                ),
+            )
+        if effective_ctx.before_send:
+            response = cast("Response", await apply_before_send_async(response, request, effective_ctx.before_send))
+        return response
+
+    return compile_middleware_chain(middlewares, _worker_endpoint)
+
+
+async def _run_worker_middleware_request(
+    pipeline: NextHandler,
+    request: Request,
+    base_ctx: ExceptionDispatchContext,
+    submit: Callable[[Any], None],
+) -> None:
+    """Execute one request through the compiled worker middleware pipeline, submit, then run background tasks."""
+    bg_tasks: list[Any] = []
+    special_slot: list[tuple[Response, Any, int]] = []
+    base_coercer = functools.partial(
+        _coerce_middleware_response,
+        type_encoders=base_ctx.type_encoders,
+        background_tasks=bg_tasks,
+    )
+    token = _WORKER_MW_BG_TASKS.set(bg_tasks)
+    special_token = _WORKER_MW_SPECIAL.set(special_slot)
+    try:
+        try:
+            response: Any = await pipeline(request)
+        except Exception as exc:
+            bg_tasks.clear()
+            special_slot.clear()
+            response = cast(
+                "Response",
+                await handle_exception_async(
+                    exc,
+                    request,
+                    base_ctx,
+                    coerce_response=base_coercer,
+                    run_before_send=False,
+                ),
+            )
+            if base_ctx.before_send:
+                response = cast("Response", await apply_before_send_async(response, request, base_ctx.before_send))
+        if special_slot and response is special_slot[-1][0]:
+            sentinel_resp, special_raw, _ = special_slot[-1]
+            merged = _merge_special_response_headers(
+                special_raw,
+                status_code=sentinel_resp.status,
+                extra_headers=list(sentinel_resp.headers),
+            )
+            dispatched = _dispatch_special_return(
+                merged,
+                request.request_id,
+                submit,
+                status_code=sentinel_resp.status,
+            )
+            if inspect.iscoroutine(dispatched):
+                await dispatched
+            if bg_tasks:
+                await _run_background_tasks_async(bg_tasks)
+            return
+        if _is_background_response(response):
+            response = _coerce_middleware_response(
+                response,
+                request.request_id,
+                type_encoders=base_ctx.type_encoders,
+                background_tasks=bg_tasks,
+            )
+    finally:
+        _WORKER_MW_SPECIAL.reset(special_token)
+        _WORKER_MW_BG_TASKS.reset(token)
+    if response.request_id == 0:
+        response.request_id = request.request_id
+    submit(response)
+    if bg_tasks:
+        await _run_background_tasks_async(bg_tasks)
+
+
+def _build_middleware_batch_coros(
+    partitioned: BatchDispatchPlan,
+    *,
+    app_middleware: Sequence[MiddlewareCallable],
+    dispatch_ctx: ExceptionDispatchContext,
+    contexts_premerged: bool,
+    active_submit: Callable[[Any], None],
+    executor: ThreadPoolExecutor | None,
+) -> list[Coroutine[Any, Any, None]]:
+    batch_handlers: dict[int, HandlerSpec] = {}
+    requests: list[Request] = []
+    for group in (partitioned.sync_native, partitioned.sync_thread, partitioned.async_native):
+        for _idx, request, spec in group:
+            batch_handlers[request.handler_id] = spec
+            requests.append(request)
+    for _idx, request in partitioned.unmatched:
+        requests.append(request)
+    if not requests:
+        return []
+    pipeline = _compile_worker_middleware_pipeline(
+        app_middleware,
+        batch_handlers,
+        dispatch_ctx,
+        executor,
+        contexts_premerged=contexts_premerged,
+    )
+    return [_run_worker_middleware_request(pipeline, request, dispatch_ctx, active_submit) for request in requests]

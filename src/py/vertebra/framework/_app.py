@@ -11,7 +11,7 @@ import functools
 import inspect
 import os
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 
@@ -59,9 +59,20 @@ from vertebra.framework.procedures import Procedure, ProcedureRouter
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._mounts import resolve_mount_target, validate_mount_target_spec
+from vertebra.server._offload import OffloadPlan
 from vertebra.typing import LifecycleHook
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_grpc_frame_into
+
+if TYPE_CHECKING:
+    from vertebra.framework.middleware._config import (
+        AllowedHostsConfig,
+        CompressionConfig,
+        CORSConfig,
+        ProxyHeadersConfig,
+    )
+    from vertebra.framework.middleware._types import MiddlewareCallable, MiddlewareInput
+    from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = ("CrossOriginIsolationPolicy", "HandlerInfo", "LifecycleHook", "State", "Vertebra", "_make_handler_id")
 
@@ -85,8 +96,11 @@ class Vertebra:
 
     __slots__ = (
         "_after_exception",
+        "_allowed_hosts_config",
         "_before_send",
+        "_compression_config",
         "_controllers",
+        "_cors_config",
         "_cross_origin_isolation",
         "_databases",
         "_debug",
@@ -101,6 +115,7 @@ class Vertebra:
         "_guards",
         "_handler_index",
         "_handlers",
+        "_middleware",
         "_mounts",
         "_openapi_builder",
         "_openapi_config",
@@ -108,6 +123,8 @@ class Vertebra:
         "_parameters",
         "_plugins",
         "_procedure_router",
+        "_proxy_headers_config",
+        "_request_logging_config",
         "_route_di_registries",
         "_route_layers",
         "_routers",
@@ -131,6 +148,12 @@ class Vertebra:
         di_check_graph_divergence: Literal["warn", "raise", False] = "warn",
         di_check_graph_divergence_ignore: Collection[DependencyKey] = (),
         guards: Sequence[Callable[..., Any]] | None = None,
+        middleware: MiddlewareInput = None,
+        cors_config: CORSConfig | None = None,
+        compression_config: CompressionConfig | None = None,
+        proxy_headers_config: ProxyHeadersConfig | None = None,
+        allowed_hosts_config: AllowedHostsConfig | None = None,
+        request_logging_config: RequestLoggingConfig | None = None,
         exception_handlers: Mapping[int | type[Exception], Callable[..., Any]] | None = None,
         after_exception: Sequence[Callable[..., Any]] = (),
         before_send: Sequence[Callable[..., Any]] = (),
@@ -159,6 +182,12 @@ class Vertebra:
             di_check_graph_divergence=di_check_graph_divergence,
             di_check_graph_divergence_ignore=list(di_check_graph_divergence_ignore),
             guards=list(guards) if guards else [],
+            middleware=list(middleware) if middleware else [],
+            cors_config=cors_config,
+            compression_config=compression_config,
+            proxy_headers_config=proxy_headers_config,
+            allowed_hosts_config=allowed_hosts_config,
+            request_logging_config=request_logging_config,
             exception_handlers=dict(exception_handlers) if exception_handlers else {},
             after_exception=list(after_exception),
             before_send=list(before_send),
@@ -251,6 +280,12 @@ class Vertebra:
             ).__enter__()
 
         self._guards: tuple[Callable[..., Any], ...] = tuple(app_config.guards)
+        self._middleware: tuple[MiddlewareCallable, ...] = tuple(app_config.middleware)
+        self._cors_config: CORSConfig | None = app_config.cors_config
+        self._compression_config: CompressionConfig | None = app_config.compression_config
+        self._proxy_headers_config: ProxyHeadersConfig | None = app_config.proxy_headers_config
+        self._allowed_hosts_config: AllowedHostsConfig | None = app_config.allowed_hosts_config
+        self._request_logging_config: RequestLoggingConfig | None = app_config.request_logging_config
         self._exception_handlers: dict[int | type[Exception], Callable[..., Any]] = dict(app_config.exception_handlers)
         self._after_exception: tuple[Callable[..., Any], ...] = tuple(app_config.after_exception)
         self._before_send: tuple[Callable[..., Any], ...] = tuple(app_config.before_send)
@@ -364,6 +399,36 @@ class Vertebra:
         return self._guards
 
     @property
+    def middleware(self) -> tuple[MiddlewareCallable, ...]:
+        """Application-level middleware callables in outer-to-inner execution order."""
+        return self._middleware
+
+    @property
+    def cors_config(self) -> CORSConfig | None:
+        """Configured native CORS policy, or None when disabled."""
+        return self._cors_config
+
+    @property
+    def compression_config(self) -> CompressionConfig | None:
+        """Configured native response compression policy, or None when disabled."""
+        return self._compression_config
+
+    @property
+    def proxy_headers_config(self) -> ProxyHeadersConfig | None:
+        """Configured reverse-proxy header forwarding policy, or None when disabled."""
+        return self._proxy_headers_config
+
+    @property
+    def allowed_hosts_config(self) -> AllowedHostsConfig | None:
+        """Configured allowed Host header validation policy, or None when disabled."""
+        return self._allowed_hosts_config
+
+    @property
+    def request_logging_config(self) -> RequestLoggingConfig | None:
+        """Configured structured HTTP request/response logging policy, or None when disabled."""
+        return self._request_logging_config
+
+    @property
     def exception_handlers(self) -> dict[int | type[Exception], Callable[..., Any]]:
         """Shallow copy of registered exception handlers keyed by status code or exception type."""
         return dict(self._exception_handlers)
@@ -427,6 +492,41 @@ class Vertebra:
     def debug(self) -> bool:
         """Whether debug/development mode is enabled on this application."""
         return self._debug
+
+    @property
+    def _vertebra_offload_config_json(self) -> str | None:
+        """Serialized JSON offload plan consumed by ``vertebra-http`` via ``VERTEBRA_OFFLOAD_CONFIG``."""
+        plan = self.build_offload_plan()
+        return plan.to_server_config_json() if plan is not None else None
+
+    def build_offload_plan(self) -> OffloadPlan | None:
+        """Build a framework-neutral Rust ``OffloadPlan`` from configured native offload policies."""
+        cors_spec = self._cors_config.to_offload_spec() if self._cors_config is not None else None
+        compression_spec = self._compression_config.to_offload_spec() if self._compression_config is not None else None
+        proxy_spec = self._proxy_headers_config.to_offload_spec() if self._proxy_headers_config is not None else None
+        hosts_spec = self._allowed_hosts_config.to_offload_spec() if self._allowed_hosts_config is not None else None
+        logging_spec = (
+            self._request_logging_config.to_offload_spec()
+            if self._request_logging_config is not None and self._request_logging_config.can_offload_to_rust
+            else None
+        )
+        if (
+            cors_spec is None
+            and compression_spec is None
+            and proxy_spec is None
+            and hosts_spec is None
+            and logging_spec is None
+        ):
+            return None
+        return OffloadPlan(
+            compression=compression_spec,
+            cors=cors_spec,
+            static_mounts=(),
+            openapi=None,
+            proxy_headers=proxy_spec,
+            allowed_hosts=hosts_spec,
+            request_logging=logging_spec,
+        )
 
     def publish_discovery_document(self, document: DiscoveryDocument) -> bool:
         """Store a discovery document and hand it to the ingress when one is running.
@@ -687,6 +787,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
+        middleware: MiddlewareInput = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -721,6 +822,7 @@ class Vertebra:
                         sync_to_thread=sync_to_thread,
                         dependencies=coerce_dependencies(dependencies),
                         guards=tuple(guards) if guards else (),
+                        middleware=tuple(middleware) if middleware else (),
                         tags=tuple(tags),
                         status_code=status_code,
                         exception_handlers=dict(exception_handlers) if exception_handlers else {},
@@ -744,6 +846,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
+        middleware: MiddlewareInput = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -760,6 +863,7 @@ class Vertebra:
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,
+            middleware=middleware,
             tags=tags,
             status_code=status_code,
             exception_handlers=exception_handlers,
@@ -777,6 +881,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
+        middleware: MiddlewareInput = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -793,6 +898,7 @@ class Vertebra:
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,
+            middleware=middleware,
             tags=tags,
             status_code=status_code,
             exception_handlers=exception_handlers,
@@ -810,6 +916,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
+        middleware: MiddlewareInput = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -826,6 +933,7 @@ class Vertebra:
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,
+            middleware=middleware,
             tags=tags,
             status_code=status_code,
             exception_handlers=exception_handlers,
@@ -843,6 +951,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
+        middleware: MiddlewareInput = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -859,6 +968,7 @@ class Vertebra:
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,
+            middleware=middleware,
             tags=tags,
             status_code=status_code,
             exception_handlers=exception_handlers,
@@ -876,6 +986,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
+        middleware: MiddlewareInput = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -892,6 +1003,7 @@ class Vertebra:
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,
+            middleware=middleware,
             tags=tags,
             status_code=status_code,
             exception_handlers=exception_handlers,
@@ -909,6 +1021,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
+        middleware: MiddlewareInput = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -925,6 +1038,7 @@ class Vertebra:
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,
+            middleware=middleware,
             tags=tags,
             status_code=status_code,
             exception_handlers=exception_handlers,
@@ -942,6 +1056,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
+        middleware: MiddlewareInput = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -958,6 +1073,7 @@ class Vertebra:
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,
+            middleware=middleware,
             tags=tags,
             status_code=status_code,
             exception_handlers=exception_handlers,
@@ -1163,6 +1279,12 @@ class Vertebra:
             di_check_graph_divergence=self._di_check_graph_divergence,
             di_check_graph_divergence_ignore=list(self._di_check_graph_divergence_ignore),
             guards=list(self._guards),
+            middleware=list(self._middleware),
+            cors_config=self._cors_config,
+            compression_config=self._compression_config,
+            proxy_headers_config=self._proxy_headers_config,
+            allowed_hosts_config=self._allowed_hosts_config,
+            request_logging_config=self._request_logging_config,
             exception_handlers=dict(self._exception_handlers),
             after_exception=list(self._after_exception),
             before_send=list(self._before_send),
@@ -1223,6 +1345,12 @@ class Vertebra:
         self._di_check_graph_divergence = live_config.di_check_graph_divergence
         self._di_check_graph_divergence_ignore = frozenset(live_config.di_check_graph_divergence_ignore)
         self._guards = tuple(live_config.guards)
+        self._middleware = tuple(live_config.middleware)
+        self._cors_config = live_config.cors_config
+        self._compression_config = live_config.compression_config
+        self._proxy_headers_config = live_config.proxy_headers_config
+        self._allowed_hosts_config = live_config.allowed_hosts_config
+        self._request_logging_config = live_config.request_logging_config
         self._exception_handlers = dict(live_config.exception_handlers)
         self._after_exception = tuple(live_config.after_exception)
         self._before_send = tuple(live_config.before_send)
@@ -1359,6 +1487,7 @@ class Vertebra:
         sync_to_thread: bool = False,
         dependencies: DependencyInput = None,
         guards: Sequence[Callable[..., Any]] | None = None,
+        middleware: MiddlewareInput = None,
         tags: Sequence[str] = (),
         status_code: int = 200,
         exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
@@ -1375,6 +1504,7 @@ class Vertebra:
             sync_to_thread=sync_to_thread,
             dependencies=dependencies,
             guards=guards,
+            middleware=middleware,
             tags=tags,
             status_code=status_code,
             exception_handlers=exception_handlers,

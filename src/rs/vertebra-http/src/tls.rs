@@ -1,9 +1,10 @@
 //! TLS acceptor, mTLS `WebPkiClientVerifier`, X.509 client identity extraction,
 //! and CIDR-verified trusted-proxy auth header normalization.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use http::{HeaderMap, header::HeaderName};
+use http::{HeaderMap, HeaderValue, header::HeaderName};
+use serde::{Deserialize, Serialize};
 use vertebra_core::util::sha256_hex;
 
 /// Client certificate verification mode for mTLS connections.
@@ -117,10 +118,212 @@ pub struct TrustedProxyConfig {
 }
 
 impl TrustedProxyConfig {
+    /// Return `true` if `ip` belongs to any configured trusted proxy CIDR.
+    pub fn is_trusted_ip(&self, ip: IpAddr) -> bool {
+        self.trusted_cidrs.iter().any(|cidr| cidr.contains(ip))
+    }
+
     /// Return `true` if `peer` belongs to any configured trusted proxy CIDR.
     pub fn is_trusted(&self, peer: SocketAddr) -> bool {
-        let ip = peer.ip();
-        self.trusted_cidrs.iter().any(|cidr| cidr.contains(ip))
+        self.is_trusted_ip(peer.ip())
+    }
+}
+
+fn default_strip_untrusted() -> bool {
+    true
+}
+
+/// Reverse-proxy header stripping and forwarding configuration offloaded to Rust.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyHeadersOffloadConfig {
+    pub trusted_hosts: Vec<String>,
+    pub trusted_proxy_hops: Option<usize>,
+    #[serde(default = "default_strip_untrusted")]
+    pub strip_untrusted: bool,
+}
+
+impl Default for ProxyHeadersOffloadConfig {
+    fn default() -> Self {
+        Self {
+            trusted_hosts: Vec::new(),
+            trusted_proxy_hops: None,
+            strip_untrusted: true,
+        }
+    }
+}
+
+/// Parse a list of CIDR blocks, bare IPs, or `"*"` wildcards into deduplicated [`IpCidr`] entries.
+pub fn parse_trusted_host_cidrs(hosts: &[String]) -> Vec<IpCidr> {
+    let mut cidrs = Vec::new();
+    let mut push_unique = |cidr: IpCidr| {
+        if !cidrs.contains(&cidr) {
+            cidrs.push(cidr);
+        }
+    };
+    for raw in hosts {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "*" {
+            push_unique(IpCidr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+            push_unique(IpCidr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0));
+        } else if let Some(cidr) = IpCidr::parse(trimmed) {
+            push_unique(cidr);
+        }
+    }
+    cidrs
+}
+
+/// Effective client socket address and TLS state after trusted-proxy header normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProxyForwardingOutcome {
+    pub effective_peer: SocketAddr,
+    pub effective_secure: bool,
+}
+
+/// Startup-compiled trusted-proxy forwarding policy.
+#[derive(Debug, Clone)]
+pub struct CompiledProxyHeaders {
+    pub trusted: TrustedProxyConfig,
+    pub identity_trusted: TrustedProxyConfig,
+    pub trusted_proxy_hops: Option<usize>,
+    pub strip_untrusted: bool,
+}
+
+impl CompiledProxyHeaders {
+    /// Compile a [`ProxyHeadersOffloadConfig`] merged with any extra trusted CIDRs.
+    ///
+    /// Proxy identity header trust (`identity_trusted`) is populated strictly from
+    /// `extra_trusted` (`ServerConfig.trusted_proxies`) so wildcard forwarding configs
+    /// such as `trusted_hosts = ["*"]` cannot bypass IAP, XFCC, or mTLS stripping.
+    pub fn from_config(
+        cfg: &ProxyHeadersOffloadConfig,
+        extra_trusted: &TrustedProxyConfig,
+    ) -> Self {
+        let mut trusted_cidrs = parse_trusted_host_cidrs(&cfg.trusted_hosts);
+        for &cidr in &extra_trusted.trusted_cidrs {
+            if !trusted_cidrs.contains(&cidr) {
+                trusted_cidrs.push(cidr);
+            }
+        }
+        Self {
+            trusted: TrustedProxyConfig { trusted_cidrs },
+            identity_trusted: extra_trusted.clone(),
+            trusted_proxy_hops: cfg.trusted_proxy_hops,
+            strip_untrusted: cfg.strip_untrusted,
+        }
+    }
+
+    /// Strip untrusted proxy headers or resolve effective client IP, scheme, and host from a trusted proxy.
+    pub fn apply(
+        &self,
+        headers: &mut HeaderMap,
+        peer: SocketAddr,
+        secure: bool,
+    ) -> ProxyForwardingOutcome {
+        if !headers.is_empty() && !self.identity_trusted.is_trusted(peer) {
+            remove_proxy_identity_headers(headers);
+        }
+
+        if !self.trusted.is_trusted(peer) {
+            if !headers.is_empty() && self.strip_untrusted {
+                remove_proxy_forwarding_headers(headers);
+            }
+            return ProxyForwardingOutcome {
+                effective_peer: peer,
+                effective_secure: secure,
+            };
+        }
+
+        if self.trusted_proxy_hops == Some(0) || headers.is_empty() {
+            return ProxyForwardingOutcome {
+                effective_peer: peer,
+                effective_secure: secure,
+            };
+        }
+
+        let max_skips = self.trusted_proxy_hops.map(|hops| hops.saturating_sub(1));
+        let mut effective_peer = peer;
+        let mut effective_secure = secure;
+
+        let xff_entries = collect_csv_header_values(headers, &PROXY_HDR_X_FORWARDED_FOR);
+        let forwarded_elements = if xff_entries.is_empty() {
+            parse_rfc7239_forwarded_headers(headers)
+        } else {
+            Vec::new()
+        };
+
+        let mut forwarded_target_idx: Option<usize> = None;
+        let skipped = if !xff_entries.is_empty() {
+            let (resolved_ip, hops_skipped) =
+                walk_forwarded_ip_chain(&xff_entries, &self.trusted, max_skips);
+            if let Some(ip) = resolved_ip {
+                effective_peer = SocketAddr::new(ip, 0);
+            }
+            hops_skipped
+        } else if !forwarded_elements.is_empty() {
+            let (for_indices, for_entries): (Vec<usize>, Vec<&str>) = forwarded_elements
+                .iter()
+                .enumerate()
+                .filter_map(|(i, elem)| elem.for_param.as_deref().map(|v| (i, v)))
+                .unzip();
+            let (resolved_ip, hops_skipped) =
+                walk_forwarded_ip_chain(&for_entries, &self.trusted, max_skips);
+            if let Some(ip) = resolved_ip {
+                effective_peer = SocketAddr::new(ip, 0);
+            }
+            forwarded_target_idx = if for_indices.is_empty() {
+                forwarded_elements.len().checked_sub(1)
+            } else {
+                Some(for_indices[for_indices.len().saturating_sub(1 + hops_skipped)])
+            };
+            hops_skipped
+        } else {
+            0
+        };
+
+        let xfp_entries = collect_csv_header_values(headers, &PROXY_HDR_X_FORWARDED_PROTO);
+        let resolved_proto = if !xfp_entries.is_empty() {
+            let idx = xfp_entries.len().saturating_sub(1 + skipped);
+            Some(xfp_entries[idx])
+        } else {
+            resolve_forwarded_param(&forwarded_elements, forwarded_target_idx, |e| {
+                e.proto.as_deref()
+            })
+        };
+        if let Some(proto) = resolved_proto {
+            if proto.eq_ignore_ascii_case("https") || proto.eq_ignore_ascii_case("wss") {
+                effective_secure = true;
+            } else if proto.eq_ignore_ascii_case("http") || proto.eq_ignore_ascii_case("ws") {
+                effective_secure = false;
+            }
+        }
+
+        let xfh_entries = collect_csv_header_values(headers, &PROXY_HDR_X_FORWARDED_HOST);
+        let resolved_host = if !xfh_entries.is_empty() {
+            let idx = xfh_entries.len().saturating_sub(1 + skipped);
+            Some(xfh_entries[idx].to_owned())
+        } else {
+            resolve_forwarded_param(&forwarded_elements, forwarded_target_idx, |e| {
+                e.host.as_deref()
+            })
+            .map(str::to_owned)
+        };
+        if let Some(host) = resolved_host {
+            let trimmed = host.trim();
+            if is_valid_forwarded_host(trimmed)
+                && let Ok(val) = HeaderValue::from_str(trimmed)
+            {
+                headers.insert(http::header::HOST, val);
+            }
+        }
+
+        ProxyForwardingOutcome {
+            effective_peer,
+            effective_secure,
+        }
     }
 }
 
@@ -172,13 +375,170 @@ static PROXY_IDENTITY_HEADERS: [HeaderName; 5] = [
     PROXY_HDR_MTLS_SUBJECT,
 ];
 
+const PROXY_HDR_X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+const PROXY_HDR_X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+const PROXY_HDR_X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+static PROXY_FORWARDING_HEADERS: [HeaderName; 4] = [
+    PROXY_HDR_X_FORWARDED_FOR,
+    PROXY_HDR_X_FORWARDED_PROTO,
+    PROXY_HDR_X_FORWARDED_HOST,
+    http::header::FORWARDED,
+];
+
 fn remove_proxy_identity_headers(headers: &mut HeaderMap) {
     for name in &PROXY_IDENTITY_HEADERS {
         headers.remove(name);
     }
 }
 
-/// Strip proxy-only identity headers whenever `peer` is outside `proxy_config.trusted_cidrs`.
+fn remove_proxy_forwarding_headers(headers: &mut HeaderMap) {
+    for name in &PROXY_FORWARDING_HEADERS {
+        headers.remove(name);
+    }
+}
+
+fn collect_csv_header_values<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for val in headers.get_all(name) {
+        if let Ok(raw) = val.to_str() {
+            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(part);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Default)]
+struct ForwardedElement {
+    for_param: Option<String>,
+    proto: Option<String>,
+    host: Option<String>,
+}
+
+fn parse_rfc7239_forwarded_headers(headers: &HeaderMap) -> Vec<ForwardedElement> {
+    let mut out = Vec::new();
+    for val in headers.get_all(http::header::FORWARDED) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        let Some(elements) = split_xfcc_unquoted(raw, ',') else {
+            continue;
+        };
+        for elem_raw in elements {
+            let trimmed = elem_raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(pairs) = split_xfcc_unquoted(trimmed, ';') else {
+                continue;
+            };
+            let mut elem = ForwardedElement::default();
+            let mut valid = true;
+            for pair in pairs {
+                let pair = pair.trim();
+                if pair.is_empty() {
+                    continue;
+                }
+                let Some((k, v)) = pair.split_once('=') else {
+                    continue;
+                };
+                let Some(unquoted) = unquote_xfcc_value(v) else {
+                    valid = false;
+                    break;
+                };
+                let key = k.trim();
+                if key.eq_ignore_ascii_case("for") {
+                    elem.for_param = Some(unquoted);
+                } else if key.eq_ignore_ascii_case("proto") {
+                    elem.proto = Some(unquoted);
+                } else if key.eq_ignore_ascii_case("host") {
+                    elem.host = Some(unquoted);
+                }
+            }
+            if valid {
+                out.push(elem);
+            }
+        }
+    }
+    out
+}
+
+fn resolve_forwarded_param<'a, F>(
+    elements: &'a [ForwardedElement],
+    target_idx: Option<usize>,
+    extract: F,
+) -> Option<&'a str>
+where
+    F: Fn(&'a ForwardedElement) -> Option<&'a str>,
+{
+    let idx = target_idx?;
+    elements.get(idx).and_then(extract)
+}
+
+fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let ip_str = &rest[..end];
+        let after = &rest[end + 1..];
+        if !after.is_empty() {
+            let port_part = after.strip_prefix(':')?;
+            if port_part.is_empty() || !port_part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        return ip_str.parse::<Ipv6Addr>().ok().map(IpAddr::V6);
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Some(sa.ip());
+    }
+    None
+}
+
+fn walk_forwarded_ip_chain(
+    entries: &[&str],
+    trusted: &TrustedProxyConfig,
+    max_skips: Option<usize>,
+) -> (Option<IpAddr>, usize) {
+    if entries.is_empty() {
+        return (None, 0);
+    }
+    let mut idx = entries.len() - 1;
+    let Some(mut current) = parse_forwarded_ip(entries[idx]) else {
+        return (None, 0);
+    };
+    let mut skipped = 0usize;
+
+    while idx > 0 && trusted.is_trusted_ip(current) && max_skips.is_none_or(|limit| skipped < limit)
+    {
+        let Some(prev_ip) = parse_forwarded_ip(entries[idx - 1]) else {
+            break;
+        };
+        current = prev_ip;
+        skipped += 1;
+        idx -= 1;
+    }
+
+    (Some(current), skipped)
+}
+
+fn is_valid_forwarded_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 1024
+        && host
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+}
+
+/// Strip proxy-only identity headers (and forwarding headers when `trusted_cidrs` is non-empty)
+/// whenever `peer` is outside `proxy_config.trusted_cidrs`.
 ///
 /// Performs no work when `peer` is trusted and allocates nothing when untrusted.
 pub fn strip_untrusted_proxy_headers(
@@ -190,6 +550,9 @@ pub fn strip_untrusted_proxy_headers(
         return;
     }
     remove_proxy_identity_headers(headers);
+    if !proxy_config.trusted_cidrs.is_empty() {
+        remove_proxy_forwarding_headers(headers);
+    }
 }
 
 /// Normalize proxy-injected identity headers (`x-goog-iap-jwt-assertion`,
@@ -917,5 +1280,159 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn strip_untrusted_proxy_headers_strips_forwarding_headers_when_cidrs_configured() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        headers.insert("x-forwarded-host", HeaderValue::from_static("evil.test"));
+        headers.insert(
+            http::header::FORWARDED,
+            HeaderValue::from_static("for=1.2.3.4;proto=https;host=evil.test"),
+        );
+        headers.insert("x-request-id", HeaderValue::from_static("req-1"));
+
+        let untrusted: SocketAddr = "198.51.100.20:54321".parse().unwrap();
+        let cfg = TrustedProxyConfig {
+            trusted_cidrs: vec![IpCidr::parse("10.0.0.0/8").unwrap()],
+        };
+        strip_untrusted_proxy_headers(&mut headers, untrusted, &cfg);
+
+        for name in [
+            "x-forwarded-for",
+            "x-forwarded-proto",
+            "x-forwarded-host",
+            "forwarded",
+        ] {
+            assert!(!headers.contains_key(name), "expected {name} removed");
+        }
+        assert_eq!(headers["x-request-id"], "req-1");
+    }
+
+    #[test]
+    fn compiled_proxy_headers_walks_xff_right_to_left_and_normalizes_scheme_and_host() {
+        let cfg = ProxyHeadersOffloadConfig {
+            trusted_hosts: vec!["10.0.0.0/8".to_string(), "127.0.0.1".to_string()],
+            trusted_proxy_hops: None,
+            strip_untrusted: true,
+        };
+        let compiled = CompiledProxyHeaders::from_config(&cfg, &TrustedProxyConfig::default());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("9.9.9.9, 203.0.113.5, 10.0.1.2"),
+        );
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
+        headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("app.example.com:8443, internal.local"),
+        );
+        headers.insert(
+            http::header::HOST,
+            HeaderValue::from_static("127.0.0.1:8000"),
+        );
+
+        let trusted_peer: SocketAddr = "[::ffff:10.0.2.3]:43210".parse().unwrap();
+        let outcome = compiled.apply(&mut headers, trusted_peer, false);
+        assert_eq!(
+            outcome.effective_peer,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)), 0)
+        );
+        assert!(outcome.effective_secure);
+        assert_eq!(headers[http::header::HOST], "app.example.com:8443");
+    }
+
+    #[test]
+    fn compiled_proxy_headers_respects_hops_and_wildcard_and_rfc7239_forwarded() {
+        let cfg = ProxyHeadersOffloadConfig {
+            trusted_hosts: vec!["*".to_string()],
+            trusted_proxy_hops: Some(2),
+            strip_untrusted: true,
+        };
+        let compiled = CompiledProxyHeaders::from_config(&cfg, &TrustedProxyConfig::default());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::FORWARDED,
+            HeaderValue::from_static(
+                r#"for=9.9.9.9;proto=http, for="[2001:db8:cafe::17]:4711";proto=https;host="api.example.com", for=10.0.0.1;proto=http;host=internal"#,
+            ),
+        );
+
+        let peer: SocketAddr = "198.51.100.1:1234".parse().unwrap();
+        let outcome = compiled.apply(&mut headers, peer, false);
+        assert_eq!(
+            outcome.effective_peer,
+            SocketAddr::new(IpAddr::V6("2001:db8:cafe::17".parse().unwrap()), 0)
+        );
+        assert!(outcome.effective_secure);
+        assert_eq!(headers[http::header::HOST], "api.example.com");
+
+        let mut invalid_host_headers = HeaderMap::new();
+        invalid_host_headers.insert(http::header::HOST, HeaderValue::from_static("safe.example"));
+        invalid_host_headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("evil.example/path"),
+        );
+        compiled.apply(&mut invalid_host_headers, peer, false);
+        assert_eq!(invalid_host_headers[http::header::HOST], "safe.example");
+    }
+
+    #[test]
+    fn compiled_proxy_headers_strips_on_untrusted_peer_when_configured() {
+        let cfg = ProxyHeadersOffloadConfig {
+            trusted_hosts: vec!["10.0.0.0/8".to_string()],
+            trusted_proxy_hops: None,
+            strip_untrusted: true,
+        };
+        let compiled = CompiledProxyHeaders::from_config(&cfg, &TrustedProxyConfig::default());
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        headers.insert("x-forwarded-host", HeaderValue::from_static("spoof.test"));
+        headers.insert(http::header::HOST, HeaderValue::from_static("real.test"));
+
+        let untrusted: SocketAddr = "198.51.100.99:9999".parse().unwrap();
+        let outcome = compiled.apply(&mut headers, untrusted, false);
+        assert_eq!(outcome.effective_peer, untrusted);
+        assert!(!outcome.effective_secure);
+        assert_eq!(headers[http::header::HOST], "real.test");
+        assert!(!headers.contains_key("x-forwarded-for"));
+        assert!(!headers.contains_key("x-forwarded-proto"));
+        assert!(!headers.contains_key("x-forwarded-host"));
+    }
+
+    #[test]
+    fn compiled_proxy_headers_does_not_increment_skipped_on_unparseable_xff_entry() {
+        let cfg = ProxyHeadersOffloadConfig {
+            trusted_hosts: vec!["10.0.0.0/8".to_string()],
+            trusted_proxy_hops: None,
+            strip_untrusted: true,
+        };
+        let compiled = CompiledProxyHeaders::from_config(&cfg, &TrustedProxyConfig::default());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("garbage, 10.0.0.1"),
+        );
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
+        headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("spoof.example.com, edge.example.com"),
+        );
+        headers.insert(http::header::HOST, HeaderValue::from_static("origin.local"));
+
+        let trusted_peer: SocketAddr = "10.0.0.9:43210".parse().unwrap();
+        let outcome = compiled.apply(&mut headers, trusted_peer, true);
+        assert_eq!(
+            outcome.effective_peer,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 0)
+        );
+        assert!(!outcome.effective_secure);
+        assert_eq!(headers[http::header::HOST], "edge.example.com");
     }
 }

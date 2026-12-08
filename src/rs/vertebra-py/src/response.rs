@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyIOError, PyOverflowError, PyTypeError};
+use pyo3::exceptions::{PyIOError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyBytes, PyDict, PyList, PyString, PyTuple};
 
@@ -264,6 +264,29 @@ impl Response {
         true
     }
 
+    /// Append a header pair, permitting duplicate header names such as `set-cookie`.
+    ///
+    /// Validates header names against RFC 9110 `tchar` tokens and rejects control bytes in values.
+    #[pyo3(signature = (name, value))]
+    pub fn append_header(&mut self, name: &str, value: &str) -> PyResult<()> {
+        let name_bytes = name.as_bytes();
+        let value_bytes = value.as_bytes();
+        if name_bytes.is_empty() || name_bytes.iter().any(|&b| !is_http_tchar(b)) {
+            return Err(PyValueError::new_err("invalid header name"));
+        }
+        if value_bytes
+            .iter()
+            .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return Err(PyValueError::new_err(
+                "header value must not contain control bytes",
+            ));
+        }
+        self.headers
+            .push((name_bytes.to_vec(), value_bytes.to_vec()));
+        Ok(())
+    }
+
     /// Format this response as HTTP/1.1 wire bytes directly into a `PyBytes` buffer.
     pub fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let status_str = self.status.to_string();
@@ -303,5 +326,61 @@ impl Response {
             self.body.len(),
             self.request_id,
         )
+    }
+}
+
+#[inline]
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_header_allows_duplicates_and_rejects_crlf_injection() {
+        Python::attach(|py| {
+            let mut resp = Response::new(py, 200, None, None, 1).unwrap();
+            resp.append_header("set-cookie", "a=1; Path=/").unwrap();
+            resp.append_header("set-cookie", "b=2; HttpOnly").unwrap();
+            assert_eq!(
+                resp.headers,
+                vec![
+                    (b"set-cookie".to_vec(), b"a=1; Path=/".to_vec()),
+                    (b"set-cookie".to_vec(), b"b=2; HttpOnly".to_vec()),
+                ]
+            );
+
+            for bad_name in ["", "bad\r\nname", "bad:name", "bad name", "bad\0name"] {
+                assert!(
+                    resp.append_header(bad_name, "ok").is_err(),
+                    "expected error for name {bad_name:?}"
+                );
+            }
+            for bad_val in ["a\r\nX-Injected: 1", "a\nb", "a\rb", "a\0b"] {
+                assert!(
+                    resp.append_header("x-test", bad_val).is_err(),
+                    "expected error for value {bad_val:?}"
+                );
+            }
+        });
     }
 }

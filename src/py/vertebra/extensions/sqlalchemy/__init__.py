@@ -52,6 +52,7 @@ if TYPE_CHECKING:
         SyncBrokerPool,
         broker_creator,
     )
+    from vertebra.extensions.sqlalchemy.store import SQLAlchemyStore
     from vertebra.extensions.sqlalchemy.types import (
         BigQueryGeography,
         HalfVector,
@@ -95,6 +96,7 @@ __all__ = (
     "OracleVector",
     "PgVector",
     "SQLAlchemyAsyncDBAPI",
+    "SQLAlchemyStore",
     "SpangresAlembicImpl",
     "SpannerAlembicImpl",
     "SpannerVector",
@@ -155,6 +157,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "OracleVector": ("vertebra.extensions.sqlalchemy.types", "OracleVector"),
     "PgVector": ("vertebra.extensions.sqlalchemy.types", "PgVector"),
     "SQLAlchemyAsyncDBAPI": ("vertebra.extensions.sqlalchemy.async_adapter", "SQLAlchemyAsyncDBAPI"),
+    "SQLAlchemyStore": ("vertebra.extensions.sqlalchemy.store", "SQLAlchemyStore"),
     "SpangresAlembicImpl": ("vertebra.extensions.sqlalchemy.alembic", "SpangresAlembicImpl"),
     "SpannerAlembicImpl": ("vertebra.extensions.sqlalchemy.alembic", "SpannerAlembicImpl"),
     "SpannerVector": ("vertebra.extensions.sqlalchemy.types", "SpannerVector"),

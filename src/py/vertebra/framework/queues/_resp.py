@@ -23,6 +23,7 @@ from vertebra.framework.queues.base import (
     QueueConfig,
     TaskEnvelope,
     TaskLane,
+    TaskRecord,
     TaskResultRecord,
     make_claim_id,
 )
@@ -31,7 +32,7 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 __all__ = (
     "REDIS_QUEUE_DIALECT",
@@ -632,6 +633,237 @@ class RESPStreamQueueBackend:
                 last_slot=slot,
             )
         return None
+
+    async def get_task(self, task_id: str) -> TaskRecord | None:
+        """Retrieve a ``TaskRecord`` snapshot for ``task_id`` across result keys, DLQ, and lane streams."""
+        result_rec = await self.aget_result(task_id)
+        for entry in await self.list_dlq(limit=10_000):
+            if entry.envelope.task_id == task_id:
+                env = entry.envelope
+                return TaskRecord(
+                    task_id=env.task_id,
+                    task_name=env.task_name,
+                    status="dead_letter",
+                    lane=env.lane,
+                    queue=env.queue,
+                    priority=env.priority,
+                    attempt=env.attempt,
+                    max_retries=env.max_retries,
+                    enqueued_at=env.enqueued_at,
+                    scheduled_at=env.scheduled_at,
+                    expires_at=env.expires_at,
+                    completed_at=entry.failed_at,
+                    idempotency_key=env.idempotency_key,
+                    error=f"{entry.error_type}: {entry.error_message}",
+                    envelope=env,
+                )
+        for lane in ("cpu", "io", "agent"):
+            stream_key = f"{self._prefix}:lane:{lane}"
+            raw_entries = await self._client.xrange(stream_key, count=10_000)
+            for entry_id, fields in raw_entries:
+                env = self._decode_envelope(fields, entry_id)
+                if env.task_id == task_id:
+                    return TaskRecord(
+                        task_id=env.task_id,
+                        task_name=env.task_name,
+                        status="ready",
+                        lane=env.lane,
+                        queue=env.queue,
+                        priority=env.priority,
+                        attempt=env.attempt,
+                        max_retries=env.max_retries,
+                        enqueued_at=env.enqueued_at,
+                        scheduled_at=env.scheduled_at,
+                        expires_at=env.expires_at,
+                        idempotency_key=env.idempotency_key,
+                        envelope=env,
+                    )
+        if result_rec is not None:
+            return TaskRecord(
+                task_id=result_rec.task_id,
+                task_name="",
+                status=result_rec.status,
+                completed_at=result_rec.completed_at or None,
+                result=result_rec.result,
+                error=result_rec.error,
+            )
+        return None
+
+    async def list_tasks(
+        self,
+        status: str | None = None,
+        queue: str | None = None,
+        lane: str | None = None,
+        task_name: str | None = None,
+        key: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[TaskRecord], int]:
+        """List task records across lane and DLQ streams matching optional filters."""
+        records: list[TaskRecord] = []
+        target_lanes: tuple[str, ...] = (lane,) if lane is not None else ("cpu", "io", "agent")
+        if status in (None, "ready", "pending"):
+            for lane_name in target_lanes:
+                stream_key = f"{self._prefix}:lane:{lane_name}"
+                for entry_id, fields in await self._client.xrange(stream_key, count=10_000):
+                    env = self._decode_envelope(fields, entry_id)
+                    records.append(
+                        TaskRecord(
+                            task_id=env.task_id,
+                            task_name=env.task_name,
+                            status="ready",
+                            lane=env.lane,
+                            queue=env.queue,
+                            priority=env.priority,
+                            attempt=env.attempt,
+                            max_retries=env.max_retries,
+                            enqueued_at=env.enqueued_at,
+                            scheduled_at=env.scheduled_at,
+                            expires_at=env.expires_at,
+                            idempotency_key=env.idempotency_key,
+                            envelope=env,
+                        )
+                    )
+        if status in (None, "dead_letter"):
+            for dlq_entry in await self.list_dlq(limit=10_000):
+                env = dlq_entry.envelope
+                records.append(
+                    TaskRecord(
+                        task_id=env.task_id,
+                        task_name=env.task_name,
+                        status="dead_letter",
+                        lane=env.lane,
+                        queue=env.queue,
+                        priority=env.priority,
+                        attempt=env.attempt,
+                        max_retries=env.max_retries,
+                        enqueued_at=env.enqueued_at,
+                        scheduled_at=env.scheduled_at,
+                        expires_at=env.expires_at,
+                        completed_at=dlq_entry.failed_at,
+                        idempotency_key=env.idempotency_key,
+                        error=f"{dlq_entry.error_type}: {dlq_entry.error_message}",
+                        envelope=env,
+                    )
+                )
+        filtered: list[TaskRecord] = []
+        for rec in records:
+            if status is not None and rec.status != status:
+                continue
+            if queue is not None and rec.queue != queue:
+                continue
+            if lane is not None and rec.lane != lane:
+                continue
+            if task_name is not None and rec.task_name != task_name:
+                continue
+            if key is not None and rec.idempotency_key != key:
+                continue
+            filtered.append(rec)
+        filtered.sort(key=lambda item: item.enqueued_at, reverse=True)
+        total = len(filtered)
+        return filtered[offset : offset + max(0, limit)], total
+
+    async def get_statistics(self, queue: str | None = None) -> dict[str, int]:
+        """Return aggregated status, DLQ, and total counts from RESP streams."""
+        records, total = await self.list_tasks(queue=queue, limit=100_000, offset=0)
+        counts: dict[str, int] = {}
+        for rec in records:
+            counts[rec.status] = counts.get(rec.status, 0) + 1
+        counts["dlq"] = counts.get("dead_letter", 0)
+        counts["total"] = total
+        return counts
+
+    async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
+        """Cancel a queued task in a lane stream and record cancelled result metadata."""
+        consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
+        for lane in ("cpu", "io", "agent"):
+            stream_key = f"{self._prefix}:lane:{lane}"
+            for entry_id, fields in await self._client.xrange(stream_key, count=10_000):
+                env = self._decode_envelope(fields, entry_id)
+                if env.task_id == task_id:
+                    if include_running:
+                        await self._client.xack(stream_key, consumer_group, entry_id)
+                    await self._client.xdel(stream_key, entry_id)
+                    await self.astore_result(
+                        TaskResultRecord(
+                            task_id=task_id,
+                            status="cancelled",
+                            error="Cancelled",
+                            completed_at=time.time(),
+                        )
+                    )
+                    return True
+        return False
+
+    async def retry_task(self, task_id: str) -> TaskEnvelope | None:
+        """Replay a dead-lettered task matching ``task_id`` or ``dlq_id``."""
+        direct = await self.replay_dlq(task_id)
+        if direct is not None:
+            return direct
+        for entry in await self.list_dlq(limit=10_000):
+            if entry.envelope.task_id == task_id:
+                return await self.replay_dlq(entry.dlq_id)
+        return None
+
+    async def purge_terminal(
+        self,
+        older_than_seconds: float | None = None,
+        limit: int | None = None,
+    ) -> int:
+        """Delete dead-letter stream entries older than ``older_than_seconds`` up to ``limit``."""
+        now = time.time()
+        cutoff = (now - older_than_seconds) if older_than_seconds is not None else (now + 1.0)
+        dlq_key = f"{self._prefix}:dlq"
+        raw_entries = await self._client.xrange(dlq_key)
+        purged = 0
+        for entry_id, fields in raw_entries:
+            if limit is not None and purged >= limit:
+                break
+            norm_fields = _normalize_stream_fields(fields)
+            payload = norm_fields.get("payload")
+            if not payload:
+                continue
+            raw_bytes = payload.encode("utf-8") if isinstance(payload, str) else payload
+            dlq_entry = msgspec.convert(decode_json(raw_bytes), type=DeadLetterEntry)
+            if dlq_entry.failed_at <= cutoff:
+                await self._client.xdel(dlq_key, entry_id)
+                purged += 1
+        return purged
+
+    async def reserve_identity(
+        self,
+        key: str,
+        task_id: str,
+        *,
+        ttl_seconds: float | None = None,
+    ) -> bool:
+        """Atomically reserve an identity key via SET NX."""
+        ident_key = f"{self._prefix}:ident:{key}"
+        px = int(ttl_seconds * 1000) if ttl_seconds is not None else None
+        acquired = await self._client.set(ident_key, task_id, nx=True, px=px)
+        return bool(acquired)
+
+    async def has_identity(self, key: str) -> bool:
+        """Return True when an identity reservation exists."""
+        ident_key = f"{self._prefix}:ident:{key}"
+        return (await self._client.get(ident_key)) is not None
+
+    async def reset_identity(self, key: str, *, expected_task_id: str | None = None) -> bool:
+        """Delete an identity reservation key when supported by the underlying client."""
+        ident_key = f"{self._prefix}:ident:{key}"
+        if expected_task_id is not None:
+            current = await self._client.get(ident_key)
+            if current is None:
+                return False
+            current_str = current.decode("utf-8") if isinstance(current, bytes) else str(current)
+            if current_str != expected_task_id:
+                return False
+        delete_fn: Callable[..., Any] | None = getattr(self._client, "delete", None)
+        if callable(delete_fn):
+            deleted = await delete_fn(ident_key)
+            return bool(deleted)
+        result = await self._client.eval("return redis.call('DEL', KEYS[1])", 1, ident_key)
+        return bool(result)
 
     async def on_drain(self) -> None:
         """Optional drain lifecycle hook invoked when a worker enters lame-duck shutdown."""
