@@ -282,14 +282,11 @@ def test_makefile_isolates_pypi_duckdb_and_oracle_test_has_no_fallback() -> None
         text=True,
         check=True,
     )
-    adapter_pos = oracle_dry_run.stdout.find("src/py/tests/unit/db/test_oracle_adapter.py")
-    notify_pos = oracle_dry_run.stdout.find("src/py/tests/unit/db/test_oracle_context_notify_and_queues.py")
+    oracle_unit_pos = oracle_dry_run.stdout.find("src/py/tests/unit/db/adapters/oracle")
     native_pos = oracle_dry_run.stdout.find("src/py/tests/integration/db/test_oracle_native.py")
-    assert adapter_pos != -1
-    assert notify_pos != -1
+    assert oracle_unit_pos != -1
     assert native_pos != -1
-    assert adapter_pos < native_pos
-    assert notify_pos < native_pos
+    assert oracle_unit_pos < native_pos
     assert "test_freethreaded_gil.py" not in oracle_dry_run.stdout
 
     for target in ("redis-test", "valkey-test"):

@@ -31,7 +31,7 @@ sources:
     resource: tools/benchmarks/micro.py::benchmark_arrow_storage_pipeline
     title: Direct streaming vs buffered Arrow storage microbenchmark
   - id: tests-sqlspec-storage
-    resource: src/py/tests/unit/extensions/test_data_storage_integrations.py
+    resource: src/py/tests/unit/extensions/sqlspec/test_storage.py
     title: SQLSpec Arrow pipeline format, overwrite=False, cancellation, and benchmark tests
 ---
 
@@ -62,4 +62,4 @@ Direct backend calls (`write_arrow_sync`, `write_arrow_async`, `write_arrow_curs
 [^sqlspec-storage]: `src/py/vertebra/extensions/sqlspec/storage.py::ObjectStoreBackend` — Vertebra SQLSpec `ObjectStoreBackend` `DirectStreamWriteProtocol` and direct Arrow writers.
 [^py-arrow]: `src/py/vertebra/storage/_arrow.py::write_batches_sync` — Multipart Parquet, Arrow IPC, and CSV batch writer.
 [^bench-micro]: `tools/benchmarks/micro.py::benchmark_arrow_storage_pipeline` — Direct streaming vs buffered Arrow storage microbenchmark.
-[^tests-sqlspec-storage]: `src/py/tests/unit/extensions/test_data_storage_integrations.py` — SQLSpec Arrow pipeline format, `overwrite=False`, cancellation, and benchmark tests.
+[^tests-sqlspec-storage]: `src/py/tests/unit/extensions/sqlspec/test_storage.py` — SQLSpec Arrow pipeline format, `overwrite=False`, cancellation, and benchmark tests.

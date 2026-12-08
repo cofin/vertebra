@@ -6,7 +6,7 @@ title: "Remove tests of deleted defensive branches"
 description: "Delete rowcount-normalization and impossible-type tests whose production guard ch04 or ch05 removed."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -34,13 +34,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-07T06:55:00Z"
+last_verified_commit: 50cda042
+last_reviewed_commit: bc69d87d
+verification_evidence: "Audited all 6 defensive-branch candidates; all 6 map to live production guards and were kept (0 edits); 3468 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T07:17:00Z"
+commit: 50cda042
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

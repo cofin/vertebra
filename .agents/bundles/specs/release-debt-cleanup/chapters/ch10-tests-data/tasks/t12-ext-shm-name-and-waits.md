@@ -6,7 +6,7 @@ title: "Fix fixed SHM name and extension waits"
 description: "Give the fast-path SHM segment a unique name and swap ordering sleeps for events in extension tests."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -43,13 +43,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-07T06:55:00Z"
+last_verified_commit: f75c54fe
+last_reviewed_commit: bc69d87d
+verification_evidence: "Extension fixed SHM name replaced with unique_shm_name and ordering waits replaced; 684 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T07:17:00Z"
+commit: f75c54fe
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

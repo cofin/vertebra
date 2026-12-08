@@ -74,7 +74,7 @@ class _StubTerminalReporter:
             "src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py::test_multiprocess_duckdb_pool_sharing_sigkill_rollback_and_eviction",
             False,
         ),
-        ("src/py/tests/unit/db/test_postgres_driver.py::test_example", False),
+        ("src/py/tests/unit/db/adapters/postgres/test_driver.py::test_example", False),
         ("src/py/tests/integration/db/test_oracle_native.py::test_oracle_26ai_oson", False),
     ],
 )
@@ -143,7 +143,7 @@ def test_is_postgres_conformance_nodeid(nodeid: str, expected: bool) -> None:
                 ],
                 "skipped": [
                     _StubReport("test_driver_conformance.py::test_sync_execution_contract[oracle]", "setup"),
-                    _StubReport("src/py/tests/unit/db/test_postgres_driver.py::test_optional_skip", "setup"),
+                    _StubReport("src/py/tests/unit/db/adapters/postgres/test_driver.py::test_optional_skip", "setup"),
                 ],
             },
             None,

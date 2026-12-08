@@ -45,9 +45,9 @@ sources:
   - id: src-src-apex-index-ts
     resource: src/ts/vertebra-client/src/apex/index.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/apex/index.ts)"
-  - id: src-tests-unit-extensions-test-oracle-apex-py
-    resource: src/py/tests/unit/extensions/test_oracle_apex.py
-    title: "Python implementation module (src/py/tests/unit/extensions/test_oracle_apex.py)"
+  - id: src-tests-unit-extensions-apex-test-apex-py
+    resource: src/py/tests/unit/extensions/apex/test_apex.py
+    title: "Python implementation module (src/py/tests/unit/extensions/apex/test_apex.py)"
 ---
 
 # Oracle APEX, ORDS & 26ai Duality View Integration
@@ -57,7 +57,7 @@ sources:
 - `@vertebra/client/apex` pairs `ApexRegion` and `ApexOfflineOutbox` in the browser with server-side reactive islands and delta synchronization.
 <!-- truth: end -->
 
-[`vertebra.extensions.apex`](../../../../../src/py/vertebra/extensions/apex/__init__.py)[^src-extensions-apex-init-py] connects Oracle APEX applications, ORDS REST modules, and Oracle 26ai JSON Relational Duality Views with Vertebra (`vtb`). Coverage is in [`test_oracle_apex.py`](../../../../../src/py/tests/unit/extensions/test_oracle_apex.py)[^src-tests-unit-extensions-test-oracle-apex-py].
+[`vertebra.extensions.apex`](../../../../../src/py/vertebra/extensions/apex/__init__.py)[^src-extensions-apex-init-py] connects Oracle APEX applications, ORDS REST modules, and Oracle 26ai JSON Relational Duality Views with Vertebra (`vtb`). Coverage is in [`test_apex.py`](../../../../../src/py/tests/unit/extensions/apex/test_apex.py)[^src-tests-unit-extensions-apex-test-apex-py].
 
 ## 1. Scoped Oracle Sessions & Auth Handoff (`session.py`)
 
@@ -109,4 +109,4 @@ sources:
 [^src-agent-confirmation-py]: `src/py/vertebra/agent/confirmation.py::ConfirmationGate` — Shared `ConfirmationGate` implementation imported by APEX gateway.
 [^src-extensions-apex-openapi-py]: `src/py/vertebra/extensions/apex/openapi.py` — Python implementation module (src/py/vertebra/extensions/apex/openapi.py).
 [^src-src-apex-index-ts]: `src/ts/vertebra-client/src/apex/index.ts` — TypeScript client module (src/ts/vertebra-client/src/apex/index.ts).
-[^src-tests-unit-extensions-test-oracle-apex-py]: `src/py/tests/unit/extensions/test_oracle_apex.py` — Python implementation module (src/py/tests/unit/extensions/test_oracle_apex.py).
+[^src-tests-unit-extensions-apex-test-apex-py]: `src/py/tests/unit/extensions/apex/test_apex.py` — Python implementation module (src/py/tests/unit/extensions/apex/test_apex.py).

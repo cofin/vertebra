@@ -6,7 +6,7 @@ title: "Parametrize Postgres, Redis, and Valkey twin tests"
 description: "Merge sync and async twin tests in Postgres and Redis/Valkey db test files and deduplicate nested Redis/Valkey fake classes."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -49,13 +49,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-07T06:55:00Z"
+last_verified_commit: b906b97e
+last_reviewed_commit: bc69d87d
+verification_evidence: "Postgres, Redis, and Valkey twins parametrized and fakes collapsed (-1265 lines); 2843 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T07:17:00Z"
+commit: b906b97e
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

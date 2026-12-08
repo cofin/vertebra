@@ -6,7 +6,7 @@ title: "Move and split Postgres doubles and test files"
 description: "Move Postgres doubles into db/adapters/postgres/_doubles/, move and merge Postgres test files, and split query and driver tests into mirrored modules."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -95,13 +95,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-07T06:55:00Z"
+last_verified_commit: 376da801
+last_reviewed_commit: bc69d87d
+verification_evidence: "Postgres doubles and tests moved/split into db/adapters/postgres/; 9187 collected, 3343 + 598 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T07:17:00Z"
+commit: 376da801
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

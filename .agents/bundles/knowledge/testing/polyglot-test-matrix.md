@@ -81,8 +81,11 @@ sources:
     resource: src/rs/vertebra-db/src/arrow_shm.rs
     title: Named Arrow allocation rejection tests
   - id: src-storage-cursor-view-tests
-    resource: src/py/tests/unit/db/test_enterprise_olap_drivers.py
-    title: Retained native cursor views and DuckDB driver tests
+    resource: src/py/tests/unit/db/test_arrow.py
+    title: Retained native ArrowCursor views and Arrow SHM zero-copy tests
+  - id: src-duckdb-driver-tests
+    resource: src/py/tests/unit/db/adapters/duckdb/test_driver.py
+    title: DuckDB native driver, bootstrap, and Arrow SHM streaming tests
   - id: src-tests-unit-conftest-py
     resource: "src/py/tests/unit/conftest.py::resp3_server"
     title: Loopback RESP3 server fixture for Redis and Valkey unit tests
@@ -111,34 +114,40 @@ sources:
     resource: src/py/vertebra/agent/mcp/registry.py
     title: Unified ToolRegistry implementation
   - id: src-sqlalchemy-dialect-tests
-    resource: src/py/tests/unit/extensions/test_sqlalchemy_vtb_dialects_and_dbapi.py
-    title: SQLAlchemy 2.1 +vtb dialects, types, Alembic, and PEP 249 DBAPI tests
+    resource: src/py/tests/unit/extensions/sqlalchemy/test_dialects.py
+    title: SQLAlchemy 2.1 +vtb dialects, native cursors, and PEP 249 DBAPI tests
   - id: src-sqlspec-stack-tests
-    resource: src/py/tests/unit/extensions/test_sqlspec_vtb_stacks.py
-    title: SQLSpec StatementStack execution and PostgreSQL/Oracle adapter stack tests
+    resource: src/py/tests/unit/extensions/sqlspec/test_stacks.py
+    title: SQLSpec StatementStack execution tests
   - id: src-broker-proxy-tests
-    resource: src/py/tests/unit/extensions/test_sqlalchemy_and_sqlspec_broker_proxy.py
-    title: SyncBrokerPool, SQLSpec provider, and Proxy*Driver isolation and cancellation tests
+    resource: src/py/tests/unit/extensions/sqlalchemy/test_pool.py
+    title: SyncBrokerPool and AsyncBrokerPool isolation tests
   - id: src-ext-cache-adk-tests
-    resource: src/py/tests/unit/extensions/test_extensions_cache_adk_and_events.py
-    title: Alchemy cache regions, SQLSpec ADK stores, CDC/Events backends, and reconcile tests
+    resource: src/py/tests/unit/extensions/alchemy/test_cache.py
+    title: Alchemy cache regions unit tests
   - id: src-bigquery-stack-regressions
-    resource: src/py/tests/unit/extensions/test_sqlspec_bigquery.py
+    resource: src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery.py
     title: Actual BigQuery driver stack execution over loopback REST
   - id: src-spanner-stack-regressions
-    resource: src/py/tests/unit/extensions/test_sqlspec_spanner.py
+    resource: src/py/tests/unit/extensions/sqlspec/adapters/test_spanner.py
     title: Actual Spanner driver stack execution over external client ports
   - id: src-verify-postgres-wheel
     resource: tools/scripts/verify_postgres_wheel.py
     title: Standalone vertebra-postgres wheel, sdist, and 14-class isolation verifier
   - id: src-pg-dataplane-tests
-    resource: src/py/tests/unit/db/test_pg_dataplane_and_datafusion.py
-    title: PostgreSQL RLS tenant predicates, CDC spill bridge, DataFusion, and memfd SHM unit tests
+    resource: src/py/tests/unit/db/test_rls.py
+    title: PostgreSQL and Oracle RLS tenant predicate and session GUC unit tests
+  - id: src-db-cdc-tests
+    resource: src/py/tests/unit/db/test_cdc.py
+    title: ChangeFeed CDC spill bridge and logical emit unit tests
+  - id: src-datafusion-tests
+    resource: src/py/tests/unit/db/adapters/datafusion/test_datafusion.py
+    title: Embedded DataFusion engine, object store parquet, and memfd SHM unit tests
   - id: src-postgres-bench-tests
     resource: src/py/tests/unit/tools/test_postgres_benchmarks.py
     title: Offline PostgreSQL benchmark schema and comparator CLI unit tests
   - id: src-provider-regressions
-    resource: src/py/tests/unit/extensions/test_gcp_adapters_and_sqlalchemy.py
+    resource: src/py/tests/unit/db/adapters/spanner/test_tools.py
     title: Native provider ownership, lazy resolution, policy and driver error regressions
   - id: src-provider-schema-regressions
     resource: src/py/tests/unit/agent/test_core_and_observability.py
@@ -147,20 +156,32 @@ sources:
     resource: src/py/tests/unit/agent/test_runtime_and_workflows.py
     title: Approval binding and nested invocation ownership across controlled suspension
   - id: src-db-channels-dialers-tests
-    resource: src/py/tests/unit/db/test_db_drivers_channels_and_dialers.py
-    title: Native database drivers, Cloud SQL and AlloyDB dialers, ChannelBus, and ArrowCursor tests
+    resource: src/py/tests/unit/db/dialer/test_cloudsql_alloydb.py
+    title: Cloud SQL and AlloyDB zero-sidecar mTLS dialer tests
+  - id: src-framework-channels-tests
+    resource: src/py/tests/unit/framework/test_channels.py
+    title: Engine-neutral ChannelBus fan-out, replay, notification, and change-source pump tests
   - id: src-db-unified-contracts-tests
-    resource: src/py/tests/unit/db/test_db_unified_driver_contracts.py
+    resource: src/py/tests/unit/db/driver/test_contracts.py
     title: Unified SQL database driver contracts and cloud DB-API semantics tests
   - id: src-db-capabilities-purity-tests
-    resource: src/py/tests/unit/db/test_db_capabilities_and_purity_gates.py
-    title: Driver capability protocols, pool_key isolation, provide_driver, and AST purity gate tests
+    resource: src/py/tests/unit/db/driver/test_capabilities.py
+    title: Driver capability protocols and record struct tests
+  - id: src-db-registry-tests
+    resource: src/py/tests/unit/db/test_registry.py
+    title: DatabaseRegistry URL parsing, pool_key isolation, provide_driver, and shared SHM broker tests
+  - id: src-db-import-boundary-tests
+    resource: src/py/tests/unit/db/test_import_boundaries.py
+    title: Database AST import boundary and engine purity gate tests
   - id: src-oracle-adapter-tests
-    resource: src/py/tests/unit/db/test_oracle_adapter.py
-    title: Oracle adapter configuration, binds, and query pipeline unit tests
-  - id: src-oracle-context-notify-tests
-    resource: src/py/tests/unit/db/test_oracle_context_notify_and_queues.py
-    title: Oracle session context, AQ notifications, and queue store unit tests
+    resource: src/py/tests/unit/db/adapters/oracle/test_driver.py
+    title: Oracle driver, pool, lease, and session context unit tests
+  - id: src-oracle-notify-tests
+    resource: src/py/tests/unit/db/adapters/oracle/test_notify.py
+    title: Oracle AQ notifications, listeners, and change feed unit tests
+  - id: src-oracle-queue-tests
+    resource: src/py/tests/unit/db/adapters/oracle/test_queue.py
+    title: Oracle queue store, fencing, and extra-column unit tests
   - id: src-queue-worker-scheduler-tests
     resource: src/py/tests/unit/framework/test_queue_worker_and_scheduler.py
     title: Distributed queue workers, retry/DLQ lifecycle, cron scheduler, and Django tasks tests
@@ -168,26 +189,29 @@ sources:
     resource: src/py/tests/unit/framework/test_queue_backends_and_channels.py
     title: Queue backend configuration, stores, Lua promotion, and channel wiring tests
   - id: src-sqlite-returning-tests
-    resource: src/py/tests/unit/db/test_sqlite_driver.py
+    resource: src/py/tests/unit/db/adapters/sqlite/test_driver.py
     title: SQLite statement completion and transaction regressions
   - id: src-postgres-transaction-tests
-    resource: src/py/tests/unit/db/test_postgres_driver.py
+    resource: src/py/tests/unit/db/adapters/postgres/test_driver.py
     title: PostgreSQL transaction and affected-count regressions
   - id: src-postgres-copy-tests
-    resource: src/py/tests/unit/db/test_postgres_native_copy.py
-    title: PostgreSQL native COPY protocol and binary stream unit tests
-  - id: src-postgres-copy-cancel-tests
-    resource: src/py/tests/unit/db/test_postgres_native_copy_cancel_and_buffers.py
-    title: PostgreSQL native COPY cancellation and buffer lifecycle unit tests
+    resource: src/py/tests/unit/db/adapters/postgres/test_copy.py
+    title: PostgreSQL native COPY protocol, binary stream, cancellation, and buffer lifecycle unit tests
   - id: src-postgres-arrow-streams-tests
-    resource: src/py/tests/unit/db/test_postgres_native_arrow_streams.py
+    resource: src/py/tests/unit/db/adapters/postgres/test_arrow_streams.py
     title: PostgreSQL native Arrow stream unit tests
-  - id: src-postgres-listener-tests
-    resource: src/py/tests/unit/db/test_postgres_native_listener.py
-    title: PostgreSQL native async/sync LISTEN and NOTIFY unit tests
-  - id: src-postgres-notify-source-tests
-    resource: src/py/tests/unit/db/test_postgres_notification_source.py
-    title: PostgreSQL notification source and OAuth token refresh unit tests
+  - id: src-db-doubles
+    resource: src/py/tests/unit/db/_doubles.py
+    title: Shared database broker, lease, awaitable, reader, and conformer doubles plus settle helper
+  - id: src-db-pipeline-contract
+    resource: src/py/tests/unit/db/_pipeline_contract.py
+    title: Shared cross-engine pipeline exit contract scenarios
+  - id: src-ext-import-boundary-tests
+    resource: src/py/tests/unit/extensions/test_import_boundaries.py
+    title: Extension AST import-boundary and SQLSpec public-seam gate tests
+  - id: src-postgres-notify-tests
+    resource: src/py/tests/unit/db/adapters/postgres/test_notify.py
+    title: PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests
 ---
 
 # Polyglot Test Matrix & Environment Setup
@@ -210,7 +234,7 @@ Vertebra runs verification gates across Rust (`cargo test`), Python (`pytest` + 
 | `make dev` | `cargo build --workspace` (non-extension crates) + `maturin develop --uv` across all 13 extensions (`_vertebra`, `_bundler`, `_storage`, `_mysql`, `_bigquery`, `_mssql`, `_spanner`, `_duckdb`, `_oracle`, `_postgres`, `_sqlite`, `_redis`, `_valkey`) | Debug native build required after Rust edits before `pytest` (`make build` runs the `--release` counterpart). |
 | `make rs-test` | `rm -rf /dev/shm/test-* /dev/shm/*vertebra*` + `cargo test --workspace --features tls,http3,compression,gcp` + non-`http3` `config::tests` & `server` fail-loud check | Unit and integration tests across all 16 workspace crates plus `--no-default-features` / `--features tls,compression` gate coverage. |
 | `make py-test` | `make dev` + `mypy.stubtest` across all 13 extensions + `uv run pytest src/py/tests -v` | `.pyi` stub parity plus Python suites under [`src/py/tests/`](../../../../src/py/tests/conftest.py)[^src-tests-conftest-py] (zero third-party `duckdb` dependency outside `--group bench`). |
-| `make {sqlite,duckdb,mysql,mssql,oracle,postgres,redis,valkey}-test`, `make db-conformance`, & wheel checks | Per-crate `cargo test`, `mypy.stubtest vertebra._<engine>`, engine unit + live conformance suites (`make db-conformance ENGINE=<duckdb\|mysql\|mariadb\|mssql\|oracle\|redis\|sqlite\|valkey> [VERSION=<v>]` under zero-skip `ConformanceGate`), all 13 `*-wheel-check` targets (`core`, `sqlite`, `duckdb`, `mysql`, `mssql`, `oracle`, `postgres` via [`verify_postgres_wheel.py`](../../../../tools/scripts/verify_postgres_wheel.py)[^src-verify-postgres-wheel], `redis`, `valkey`, `storage`, `bigquery`, `spanner`, `bundler`), and `postgres-bench-check` ([`test_postgres_benchmarks.py`](../../../../src/py/tests/unit/tools/test_postgres_benchmarks.py)[^src-postgres-bench-tests]) | Scoped native database/cache crate, stub, live conformance (`oracle-test` runs `test_oracle_adapter.py` + `test_oracle_context_notify_and_queues.py`; `redis-test`/`valkey-test` run `test_queue_backends_and_channels.py`), benchmark comparator, and PEP 420 wheel isolation gates. |
+| `make {sqlite,duckdb,mysql,mssql,oracle,postgres,redis,valkey}-test`, `make db-conformance`, & wheel checks | Per-crate `cargo test`, `mypy.stubtest vertebra._<engine>`, engine unit + live conformance suites (`make db-conformance ENGINE=<duckdb\|mysql\|mariadb\|mssql\|oracle\|redis\|sqlite\|valkey> [VERSION=<v>]` under zero-skip `ConformanceGate`), all 13 `*-wheel-check` targets (`core`, `sqlite`, `duckdb`, `mysql`, `mssql`, `oracle`, `postgres` via [`verify_postgres_wheel.py`](../../../../tools/scripts/verify_postgres_wheel.py)[^src-verify-postgres-wheel], `redis`, `valkey`, `storage`, `bigquery`, `spanner`, `bundler`), and `postgres-bench-check` ([`test_postgres_benchmarks.py`](../../../../src/py/tests/unit/tools/test_postgres_benchmarks.py)[^src-postgres-bench-tests]) | Scoped native database/cache crate, stub, live conformance (`oracle-test` runs `src/py/tests/unit/db/adapters/oracle`; `redis-test`/`valkey-test` run `test_queue_backends_and_channels.py`), benchmark comparator, and PEP 420 wheel isolation gates. |
 | `make ts-test` | `cd src/ts/vertebra-client && NODE_OPTIONS="--localstorage-file=..." bun run test` | Vitest suites under [`package.json`](../../../../src/ts/vertebra-client/package.json)[^src-package-json], including behavioral React/Vue/Svelte and Angular/HTMX/Vite adapter suites. |
 | `make lint-all` | `biome check .` + `tsc --noEmit` + `ruff check` & `ruff format --check` + `mypy` (`src/py/vertebra`, `src/py/tests/{unit,integration}`, `tools/{scripts,pgo,benchmarks,docs}`, `docs/examples`) + `pyright src/py/vertebra` + `tools/scripts/check_extras.py` + fail-loud 13-extension `find_spec` & `mypy.stubtest` + `cargo fmt --check` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp -- -D warnings` | Read-only CI lint, strict TS + Python type-check, extras parity, and fail-loud stub gate (`uv run --no-sync` on all `uv` steps; `make lint` applies auto-fixes). |
 | `make docs` | `scan_public_docstrings` + `generate_cli_docs --check` + `zensical build --clean` + `postbuild` + `verify_docs_artifacts` | Docstring/CLI parity, Zensical build, `llms.txt`, and `<= 120 KB` / `<= 14` TOC HTML bounds. |
@@ -244,16 +268,30 @@ Two rules keep the jobs behind `build-native` running and fast:
 - **Matching uv cache inputs**: the `astral-sh/setup-uv` cache key includes `prune-cache` and `cache-python` along with the Python version and the `uv.lock` hash, and the action restores exact keys only. `build-native` saves the free-threaded caches unpruned with the toolchain, so `test-python` and `test-db-conformance` pass the same two inputs with `save-cache: false`. A job with different inputs misses the cache and rebuilds every dependency that ships no free-threaded wheel (`grpcio` takes 13 to 20 minutes), which exceeds the `test-python` timeout on `3.15t`. A `uv.lock` change still costs one cold `build-native` per free-threaded version.
 - **Keep-alive assertions**: the outbound HTTP client returns a connection to its pool from a background task after the response body ends, so a request sent straight after the previous one can open a second connection on a busy runner. Keep-alive tests send several sequential requests and assert that fewer connections than requests were opened; they never assert an exact connection count for more than one request.
 
-## 4. Suite Inventory, Shared-Memory Hygiene & Boundary Evidence
+## 4. Database & Extension Unit Test Layout
+
+Unit tests under `src/py/tests/unit/db/` and `src/py/tests/unit/extensions/` mirror `src/py/vertebra/db/` and `src/py/vertebra/extensions/` with an `__init__.py` in every package directory so pytest never shadows host packages (`django`, `flask`, `litestar`).
+
+| Path | Role |
+|---|---|
+| `src/py/tests/unit/db/adapters/<engine>/` | Per-engine suites (`postgres`, `oracle`, `spanner`, `mysql`, `mssql`, `sqlite`, `duckdb`, `bigquery`, `datafusion`, `redis_valkey`) with module-mirrored `test_<module>.py` files plus package-local `_doubles.py` or `conftest.py` where shared. |
+| `src/py/tests/unit/db/{driver,dialer,dbapi}/` | Core driver capabilities, unified contracts, leases, cloud auth, errors, cloud dialers, and DB-API suites. |
+| `src/py/tests/unit/db/_doubles.py`, `_pipeline_contract.py` | Shared broker/lease/awaitable doubles, the `settle(mode, value)` sync/async twin helper[^src-db-doubles], and the shared pipeline exit contract exercised across engines[^src-db-pipeline-contract]. |
+| `src/py/tests/unit/extensions/<package>/` | Package-mirrored suites (`sqlspec/`, `sqlspec/adapters/`, `sqlalchemy/`, `alchemy/`, `broker/`, `django/`, `fastapi/`, `flask/`, `starlette/`, `litestar/`, `grpc/`, `apex/`), with shared SQLSpec doubles under `sqlspec/_doubles.py` and `sqlspec/adapters/_doubles.py`. |
+| `db/test_import_boundaries.py`, `extensions/test_import_boundaries.py` | Consolidated AST and import-boundary gates for database purity, adapter isolation, and SQLSpec public-seam rules[^src-db-import-boundary-tests][^src-ext-import-boundary-tests]. |
+
+Sync and async twin tests with identical assertions parametrize over `mode` (`"sync"`, `"async"`) and resolve results via `settle(mode, value)` instead of duplicating test bodies. Shared doubles live in `_doubles.py` modules rather than importing another `test_*.py` file.
+
+## 5. Suite Inventory, Shared-Memory Hygiene & Boundary Evidence
 
 The docs example harness imports native `App` entry points or runs workflow `main()` entry points and checks their output. It parses named snippets and checks workflow launch guards. Native dispatch coverage includes guarded inventory, independent SSE subscriptions, and WebAssembly MIME and magic bytes. [^src-docs-example-tests]
 
 - **Python**: `src/py/tests/unit/` mirrors `src/py/vertebra/` 1:1 with `__init__.py` and top-level imports (`PLC0415`).
   - Server and storage suites cover hotpaths and free-threaded sharding[^src-tests-unit-server-hotpath-py], core ranges, Arrow streaming, and bulk checksums[^src-storage-core-tests][^src-storage-arrow-tests][^src-storage-bulk-tests].
-  - Database suites cover drivers, channels, dialers, unified SQL contracts, and capability purity checks[^src-db-channels-dialers-tests][^src-db-unified-contracts-tests][^src-db-capabilities-purity-tests].
-  - Engine suites cover Oracle adapters, context, notify, and queues[^src-oracle-adapter-tests][^src-oracle-context-notify-tests], SQLite `RETURNING`[^src-sqlite-returning-tests], DuckDB cursor retention[^src-storage-cursor-view-tests], and loopback `resp3_server` Redis/Valkey tests[^src-tests-unit-conftest-py].
-  - PostgreSQL suites cover transactions, COPY, Arrow streams, listeners, notify sources, RLS/CDC, and benchmarks[^src-postgres-transaction-tests][^src-postgres-copy-tests][^src-postgres-copy-cancel-tests][^src-postgres-arrow-streams-tests][^src-postgres-listener-tests][^src-postgres-notify-source-tests][^src-pg-dataplane-tests][^src-postgres-bench-tests].
-  - Framework and extension suites cover queue workers, backends, SQLAlchemy `+vtb`, SQLSpec stacks, `SyncBrokerPool` proxies, cache/ADK/events, and BigQuery/Spanner stacks[^src-queue-worker-scheduler-tests][^src-queue-backends-channels-tests][^src-sqlalchemy-dialect-tests][^src-sqlspec-stack-tests][^src-broker-proxy-tests][^src-ext-cache-adk-tests][^src-bigquery-stack-regressions][^src-spanner-stack-regressions].
+  - Database suites cover drivers, channels, dialers, unified SQL contracts, registry resolution, capabilities, and import boundary checks[^src-db-channels-dialers-tests][^src-framework-channels-tests][^src-db-unified-contracts-tests][^src-db-capabilities-purity-tests][^src-db-registry-tests][^src-db-import-boundary-tests].
+  - Engine suites cover Oracle adapters, context, notify, and queues[^src-oracle-adapter-tests][^src-oracle-notify-tests][^src-oracle-queue-tests], SQLite `RETURNING`[^src-sqlite-returning-tests], DuckDB drivers and Arrow cursor retention[^src-duckdb-driver-tests][^src-storage-cursor-view-tests], DataFusion[^src-datafusion-tests], and loopback `resp3_server` Redis/Valkey tests[^src-tests-unit-conftest-py].
+  - PostgreSQL suites cover transactions, COPY, Arrow streams, listeners, notify sources, RLS/CDC, and benchmarks[^src-postgres-transaction-tests][^src-postgres-copy-tests][^src-postgres-arrow-streams-tests][^src-postgres-notify-tests][^src-pg-dataplane-tests][^src-db-cdc-tests][^src-postgres-bench-tests].
+  - Framework and extension suites cover queue workers, backends, SQLAlchemy `+vtb` dialects, SQLSpec stacks, `SyncBrokerPool` proxies, Alchemy cache regions, and BigQuery/Spanner stacks[^src-queue-worker-scheduler-tests][^src-queue-backends-channels-tests][^src-sqlalchemy-dialect-tests][^src-sqlspec-stack-tests][^src-broker-proxy-tests][^src-ext-cache-adk-tests][^src-bigquery-stack-regressions][^src-spanner-stack-regressions].
   - Agent and MCP suites cover core dispatch, protocol sessions, SSE, skills, UI extensions, registry, and provider regressions[^src-tests-unit-agent-mcp-core-py][^src-tests-unit-agent-mcp-sessions-py][^src-tests-unit-agent-mcp-skills-py][^src-agent-mcp-registry-py][^src-provider-regressions][^src-provider-schema-regressions][^src-provider-snapshot-regressions].
 - **Rust & TypeScript**: Integration harnesses in `vertebra-core`, `vertebra-http`, `vertebra-storage`[^src-storage-native-tests], and `vertebra-db`[^src-storage-shm-tests]; Vitest suites in [`tests/agent.test.ts`](../../../../src/ts/vertebra-client/tests/agent.test.ts)[^src-ts-tests-agent-test-ts], [`tests/unit/react_vue_svelte.test.ts`](../../../../src/ts/vertebra-client/tests/unit/react_vue_svelte.test.ts)[^src-ts-tests-react-vue-svelte-ts], [`tests/unit/angular_htmx_vite.test.ts`](../../../../src/ts/vertebra-client/tests/unit/angular_htmx_vite.test.ts)[^src-ts-tests-angular-htmx-vite-ts], and sibling client modules; and zero-skip cross-engine SQL/Arrow conformance in [`test_driver_conformance.py`](../../../../src/py/tests/integration/db/test_driver_conformance.py)[^src-db-conformance].
 - **SHM Hygiene**: [`conftest.py`](../../../../src/py/tests/conftest.py)[^src-tests-conftest-py] pins AnyIO to `asyncio` and generates `test-<uuid8>` SHM names. An xdist worker (`PYTEST_XDIST_WORKER` set) removes only the names `shm_name` handed out in that test. A single-process run sweeps `/dev/shm/{test-*,vtb-*,*vertebra*}` after each test, and the controller sweeps once at session end. Use targeted `cargo test -p <crate>` during parallel runs to avoid `make rs-test` SHM sweeps. Limitation: two separate `pytest` commands running at the same time each act as a controller and can remove each other's segments, so run them one after the other or use one command with `-n`.
@@ -281,7 +319,8 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-storage-bulk-tests]: `src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py` — Native storage bulk transfers, multipart uploads, checksums, and backend tests.
 [^src-storage-native-tests]: `src/rs/vertebra-storage/tests/it/main.rs` — Native streaming and normalized S3/B2 multipart tests.
 [^src-storage-shm-tests]: `src/rs/vertebra-db/src/arrow_shm.rs` — Named Arrow allocation rejection tests.
-[^src-storage-cursor-view-tests]: `src/py/tests/unit/db/test_enterprise_olap_drivers.py` — Retained native cursor views and DuckDB driver tests.
+[^src-storage-cursor-view-tests]: `src/py/tests/unit/db/test_arrow.py` — Retained native ArrowCursor views and Arrow SHM zero-copy tests.
+[^src-duckdb-driver-tests]: `src/py/tests/unit/db/adapters/duckdb/test_driver.py` — DuckDB native driver, bootstrap, and Arrow SHM streaming tests.
 [^src-tests-unit-conftest-py]: `src/py/tests/unit/conftest.py::resp3_server` — Loopback RESP3 server fixture for Redis and Valkey unit tests.
 [^src-tests-unit-server-hotpath-py]: `src/py/tests/unit/server/test_hotpath_dispatch_and_freethreaded.py` — Server hot-path batch dispatch, subdomain consolidation, and free-threaded sharding tests.
 [^src-ts-tests-agent-test-ts]: `src/ts/vertebra-client/tests/agent.test.ts` — TypeScript Vitest suite for agent, router, and WebMCP client modules.
@@ -291,30 +330,37 @@ The docs example harness imports native `App` entry points or runs workflow `mai
 [^src-tests-unit-agent-mcp-sessions-py]: `src/py/tests/unit/agent/test_mcp_protocol_sessions_and_sse.py` — MCP protocol negotiation, session store, batching, and SSE conformance suite.
 [^src-tests-unit-agent-mcp-skills-py]: `src/py/tests/unit/agent/test_mcp_skills_and_ui_extensions.py` — MCP notifications, resource subscriptions, skills, UI extensions, and WebMCP suite.
 [^src-agent-mcp-registry-py]: `src/py/vertebra/agent/mcp/registry.py` — Unified ToolRegistry implementation.
-[^src-sqlalchemy-dialect-tests]: `src/py/tests/unit/extensions/test_sqlalchemy_vtb_dialects_and_dbapi.py` — SQLAlchemy 2.1 +vtb dialects, types, Alembic, and PEP 249 DBAPI tests.
-[^src-sqlspec-stack-tests]: `src/py/tests/unit/extensions/test_sqlspec_vtb_stacks.py` — SQLSpec StatementStack execution and PostgreSQL/Oracle adapter stack tests.
-[^src-broker-proxy-tests]: `src/py/tests/unit/extensions/test_sqlalchemy_and_sqlspec_broker_proxy.py` — SyncBrokerPool, SQLSpec provider, and Proxy*Driver isolation and cancellation tests.
-[^src-ext-cache-adk-tests]: `src/py/tests/unit/extensions/test_extensions_cache_adk_and_events.py` — Alchemy cache regions, SQLSpec ADK stores, CDC/Events backends, and reconcile tests.
-[^src-bigquery-stack-regressions]: `src/py/tests/unit/extensions/test_sqlspec_bigquery.py` — Actual BigQuery driver stack execution over loopback REST.
-[^src-spanner-stack-regressions]: `src/py/tests/unit/extensions/test_sqlspec_spanner.py` — Actual Spanner driver stack execution over external client ports.
+[^src-sqlalchemy-dialect-tests]: `src/py/tests/unit/extensions/sqlalchemy/test_dialects.py` — SQLAlchemy 2.1 +vtb dialects, native cursors, and PEP 249 DBAPI tests.
+[^src-sqlspec-stack-tests]: `src/py/tests/unit/extensions/sqlspec/test_stacks.py` — SQLSpec StatementStack execution tests.
+[^src-broker-proxy-tests]: `src/py/tests/unit/extensions/sqlalchemy/test_pool.py` — SyncBrokerPool and AsyncBrokerPool isolation tests.
+[^src-ext-cache-adk-tests]: `src/py/tests/unit/extensions/alchemy/test_cache.py` — Alchemy cache regions unit tests.
+[^src-bigquery-stack-regressions]: `src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery.py` — Actual BigQuery driver stack execution over loopback REST.
+[^src-spanner-stack-regressions]: `src/py/tests/unit/extensions/sqlspec/adapters/test_spanner.py` — Actual Spanner driver stack execution over external client ports.
 [^src-verify-postgres-wheel]: `tools/scripts/verify_postgres_wheel.py` — Standalone vertebra-postgres wheel, sdist, and 14-class isolation verifier.
-[^src-pg-dataplane-tests]: `src/py/tests/unit/db/test_pg_dataplane_and_datafusion.py` — PostgreSQL RLS tenant predicates, CDC spill bridge, DataFusion, and memfd SHM unit tests.
+[^src-pg-dataplane-tests]: `src/py/tests/unit/db/test_rls.py` — PostgreSQL and Oracle RLS tenant predicate and session GUC unit tests.
+[^src-db-cdc-tests]: `src/py/tests/unit/db/test_cdc.py` — ChangeFeed CDC spill bridge and logical emit unit tests.
+[^src-datafusion-tests]: `src/py/tests/unit/db/adapters/datafusion/test_datafusion.py` — Embedded DataFusion engine, object store parquet, and memfd SHM unit tests.
 [^src-postgres-bench-tests]: `src/py/tests/unit/tools/test_postgres_benchmarks.py` — Offline PostgreSQL benchmark schema and comparator CLI unit tests.
-[^src-provider-regressions]: `src/py/tests/unit/extensions/test_gcp_adapters_and_sqlalchemy.py` — Native provider ownership, lazy resolution, policy and driver error regressions.
+[^src-provider-regressions]: `src/py/tests/unit/db/adapters/spanner/test_tools.py` — Native provider ownership, lazy resolution, policy and driver error regressions.
 [^src-provider-schema-regressions]: `src/py/tests/unit/agent/test_core_and_observability.py` — Neutral provider schema and validation boundaries.
 [^src-provider-snapshot-regressions]: `src/py/tests/unit/agent/test_runtime_and_workflows.py` — Approval binding and nested invocation ownership across controlled suspension.
-[^src-db-channels-dialers-tests]: `src/py/tests/unit/db/test_db_drivers_channels_and_dialers.py` — Native database drivers, Cloud SQL and AlloyDB dialers, ChannelBus, and ArrowCursor tests.
-[^src-db-unified-contracts-tests]: `src/py/tests/unit/db/test_db_unified_driver_contracts.py` — Unified SQL database driver contracts and cloud DB-API semantics tests.
-[^src-db-capabilities-purity-tests]: `src/py/tests/unit/db/test_db_capabilities_and_purity_gates.py` — Driver capability protocols, pool_key isolation, provide_driver, and AST purity gate tests.
-[^src-oracle-adapter-tests]: `src/py/tests/unit/db/test_oracle_adapter.py` — Oracle adapter configuration, binds, and query pipeline unit tests.
-[^src-oracle-context-notify-tests]: `src/py/tests/unit/db/test_oracle_context_notify_and_queues.py` — Oracle session context, AQ notifications, and queue store unit tests.
+[^src-db-channels-dialers-tests]: `src/py/tests/unit/db/dialer/test_cloudsql_alloydb.py` — Cloud SQL and AlloyDB zero-sidecar mTLS dialer tests.
+[^src-framework-channels-tests]: `src/py/tests/unit/framework/test_channels.py` — Engine-neutral ChannelBus fan-out, replay, notification, and change-source pump tests.
+[^src-db-unified-contracts-tests]: `src/py/tests/unit/db/driver/test_contracts.py` — Unified SQL database driver contracts and cloud DB-API semantics tests.
+[^src-db-capabilities-purity-tests]: `src/py/tests/unit/db/driver/test_capabilities.py` — Driver capability protocols and record struct tests.
+[^src-db-registry-tests]: `src/py/tests/unit/db/test_registry.py` — DatabaseRegistry URL parsing, pool_key isolation, provide_driver, and shared SHM broker tests.
+[^src-db-import-boundary-tests]: `src/py/tests/unit/db/test_import_boundaries.py` — Database AST import boundary and engine purity gate tests.
+[^src-oracle-adapter-tests]: `src/py/tests/unit/db/adapters/oracle/test_driver.py` — Oracle driver, pool, lease, and session context unit tests.
+[^src-oracle-notify-tests]: `src/py/tests/unit/db/adapters/oracle/test_notify.py` — Oracle AQ notifications, listeners, and change feed unit tests.
+[^src-oracle-queue-tests]: `src/py/tests/unit/db/adapters/oracle/test_queue.py` — Oracle queue store, fencing, and extra-column unit tests.
 [^src-queue-worker-scheduler-tests]: `src/py/tests/unit/framework/test_queue_worker_and_scheduler.py` — Distributed queue workers, retry/DLQ lifecycle, cron scheduler, and Django tasks tests.
 [^src-queue-backends-channels-tests]: `src/py/tests/unit/framework/test_queue_backends_and_channels.py` — Queue backend configuration, stores, Lua promotion, and channel wiring tests.
-[^src-sqlite-returning-tests]: `src/py/tests/unit/db/test_sqlite_driver.py` — SQLite statement completion and transaction regressions.
-[^src-postgres-transaction-tests]: `src/py/tests/unit/db/test_postgres_driver.py` — PostgreSQL transaction and affected-count regressions.
-[^src-postgres-copy-tests]: `src/py/tests/unit/db/test_postgres_native_copy.py` — PostgreSQL native COPY protocol and binary stream unit tests.
-[^src-postgres-copy-cancel-tests]: `src/py/tests/unit/db/test_postgres_native_copy_cancel_and_buffers.py` — PostgreSQL native COPY cancellation and buffer lifecycle unit tests.
-[^src-postgres-arrow-streams-tests]: `src/py/tests/unit/db/test_postgres_native_arrow_streams.py` — PostgreSQL native Arrow stream unit tests.
-[^src-postgres-listener-tests]: `src/py/tests/unit/db/test_postgres_native_listener.py` — PostgreSQL native async/sync LISTEN and NOTIFY unit tests.
-[^src-postgres-notify-source-tests]: `src/py/tests/unit/db/test_postgres_notification_source.py` — PostgreSQL notification source and OAuth token refresh unit tests.
+[^src-sqlite-returning-tests]: `src/py/tests/unit/db/adapters/sqlite/test_driver.py` — SQLite statement completion and transaction regressions.
+[^src-postgres-transaction-tests]: `src/py/tests/unit/db/adapters/postgres/test_driver.py` — PostgreSQL transaction and affected-count regressions.
+[^src-postgres-copy-tests]: `src/py/tests/unit/db/adapters/postgres/test_copy.py` — PostgreSQL native COPY protocol, binary stream, cancellation, and buffer lifecycle unit tests.
+[^src-postgres-arrow-streams-tests]: `src/py/tests/unit/db/adapters/postgres/test_arrow_streams.py` — PostgreSQL native Arrow stream unit tests.
+[^src-db-doubles]: `src/py/tests/unit/db/_doubles.py` — Shared database broker, lease, awaitable, reader, and conformer doubles plus settle helper.
+[^src-db-pipeline-contract]: `src/py/tests/unit/db/_pipeline_contract.py` — Shared cross-engine pipeline exit contract scenarios.
+[^src-ext-import-boundary-tests]: `src/py/tests/unit/extensions/test_import_boundaries.py` — Extension AST import-boundary and SQLSpec public-seam gate tests.
+[^src-postgres-notify-tests]: `src/py/tests/unit/db/adapters/postgres/test_notify.py` — PostgreSQL native LISTEN/NOTIFY, event hooks, notification source, and OAuth token refresh unit tests.
 [^src-docs-example-tests]: `src/py/tests/unit/docs/test_examples.py` exercises documentation examples.

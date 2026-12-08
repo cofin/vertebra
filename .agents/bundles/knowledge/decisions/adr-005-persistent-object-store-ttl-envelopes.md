@@ -20,7 +20,7 @@ sources:
   resource: src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine
   title: Local backend fallback without unsupported attributes
 - id: store-consumers
-  resource: src/py/tests/unit/extensions/test_litestar_plugin.py
+  resource: src/py/tests/unit/extensions/litestar/test_plugin.py
   title: Native Local reconstruction, namespace, and corruption consumers
 verified:
 - by: agent:flow-setup
@@ -64,4 +64,4 @@ Native consumer tests cover cross-instance Local expiration and renewal, immorta
 
 [^litestar-store]: `src/py/vertebra/extensions/litestar/store.py::ObjectStoreLitestarStore` — Authoritative persistent value envelope and Store behavior.
 [^native-storage]: `src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine` — Native backend attributes and Local fallback.
-[^store-consumers]: `src/py/tests/unit/extensions/test_litestar_plugin.py` — Real native storage and Litestar consumers.
+[^store-consumers]: `src/py/tests/unit/extensions/litestar/test_plugin.py` — Real native storage and Litestar consumers.

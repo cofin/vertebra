@@ -6,7 +6,7 @@ title: "Split Oracle, MySQL, and MSSQL tests into engine directories"
 description: "Move Oracle doubles and split Oracle, MySQL, and MSSQL test files into db/adapters/{oracle,mysql,mssql}/ and switch Makefile targets to directories."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -64,13 +64,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-07T06:55:00Z"
+last_verified_commit: 96866faf
+last_reviewed_commit: bc69d87d
+verification_evidence: "Oracle, MySQL, and MSSQL tests moved/split + Makefile updated; 9187 collected, 1201 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T07:17:00Z"
+commit: 96866faf
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

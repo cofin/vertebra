@@ -6,7 +6,7 @@ title: "Move engine doubles out of test modules"
 description: "Give Spanner and BigQuery doubles their own modules and fold Postgres counting pools into postgres_ports."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on:
@@ -69,13 +69,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-07T06:55:00Z"
+last_verified_commit: 72151e7a
+last_reviewed_commit: bc69d87d
+verification_evidence: "Spanner, BigQuery, and Postgres doubles moved out of test modules; 854 passed; 0 test-to-test imports"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:50:00Z"
-commit: null
+updated_at: "2026-12-07T07:17:00Z"
+commit: 72151e7a
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

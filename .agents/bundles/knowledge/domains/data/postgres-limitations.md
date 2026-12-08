@@ -71,7 +71,7 @@ sources:
 
 - **Async Single-Call Pool Fast Path**: `AsyncPostgreSQLDriver` routes direct query/DML methods through `_single_call()` -> native `fetch_rows`/`fetch_dicts`/`fetch_value`/`execute_dml`, returning the native awaitable directly on pinned, tenant, and `_fast_pool` paths when no token provider, client factory, or broker is active.
 - **OAuth2 Clock Source**: `GcpTokenCache` / `ScopedTokenProvider` checks freshness against `SystemTime::now()` and integer `expires_in` seconds with no Python clock-injection hook; tests bound lifetimes via `refresh_skew_ms` and loop `call_later`.
-- **SQLSpec & Unit Test Doubles**: `PostgresSyncDriver` / `PostgresAsyncDriver` dispatch via native cursors with `TypedParameter` coercion registered in `build_postgres_statement_config()`. Unit tests (`test_postgres_native_adapters.py`, `test_postgres_compiler_transport.py`) verify these paths against `FakeSyncPostgresPool` / `FakeAsyncPostgresPool`; live benchmark capture requires a reachable Docker daemon.
+- **SQLSpec & Unit Test Doubles**: `PostgresSyncDriver` / `PostgresAsyncDriver` dispatch via native cursors with `TypedParameter` coercion registered in `build_postgres_statement_config()`. Unit tests (`db/adapters/postgres/test_adapters.py`, `extensions/sqlspec/adapters/test_postgres_compiler.py`) verify these paths against `FakeSyncPostgresPool` / `FakeAsyncPostgresPool`; live benchmark capture requires a reachable Docker daemon.
 
 [^pg-config-py]: `src/py/vertebra/db/adapters/postgres/config.py::PostgreSQLConfig` — Pooler mode gating, `derive_direct_config`, and `direct_dsn` resolution.
 [^pg-supervisor]: `src/rs/vertebra-postgres/src/replication/supervisor.rs::ReplicationSupervisor` — Multi-generation verified reconnect supervisor and pooler/identity checks.
