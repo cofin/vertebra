@@ -159,7 +159,7 @@ class SyncValkeyDriver(CommonDriverMixin[ValkeyConfig]):
         invalidations = self._client.drain_invalidations()
         if invalidations:
             if self._broker is not None and hasattr(self._broker, "publish_invalidation"):
-                self._broker.publish_invalidation(invalidations)
+                cast("Any", self._broker).publish_invalidation(invalidations)
             for listener in self._invalidation_listeners:
                 listener(invalidations)
 
@@ -468,7 +468,7 @@ class SyncValkeyDriver(CommonDriverMixin[ValkeyConfig]):
                 msg = _decode_pubsub_item(item)
                 messages.append(msg)
                 if self._broker is not None:
-                    self._broker.publish(msg.channel, msg.payload)
+                    cast("Any", self._broker).publish(msg.channel, msg.payload)
         return messages
 
     def reconnect(self, password: str | None = None) -> None:

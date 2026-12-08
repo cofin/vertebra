@@ -176,26 +176,16 @@ async def test_duckdb_execute_many_reports_affected_rows() -> None:
 
 
 class _MockLeaseGrant:
-    __slots__ = ("generation", "slot_index")
+    __slots__ = ("_broker", "generation", "slot_index")
 
-    def __init__(self, slot_index: int = 0, generation: int = 1) -> None:
+    def __init__(self, broker: _MockBroker | None = None, slot_index: int = 0, generation: int = 1) -> None:
+        self._broker = broker
         self.slot_index = slot_index
         self.generation = generation
 
-
-class _MockLeaseTable:
-    def __init__(self) -> None:
-        self.acquired: int = 0
-        self.released: int = 0
-
-    def acquire(self, worker_pid: int) -> _MockLeaseGrant:
-        _ = worker_pid
-        self.acquired += 1
-        return _MockLeaseGrant(slot_index=0, generation=self.acquired)
-
-    def release(self, slot_index: int, generation: int) -> None:
-        _ = (slot_index, generation)
-        self.released += 1
+    def release(self) -> None:
+        if self._broker is not None:
+            self._broker.release(self.slot_index, self.generation)
 
 
 class _MockStatementEntry:
@@ -241,22 +231,27 @@ class _MockStatementCache:
 
 class _MockBroker:
     def __init__(self) -> None:
-        self.lease_table = _MockLeaseTable()
+        self.acquired: int = 0
+        self.released: int = 0
         self._statement_cache = _MockStatementCache()
 
     def acquire(
         self,
-        worker_pid: int,
-        ttl_ns: int = 0,
-        timeout_ms: int = 5000,
-        bind_key_hash: int = 0,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
     ) -> _MockLeaseGrant:
-        _ = (ttl_ns, timeout_ms, bind_key_hash)
-        return self.lease_table.acquire(worker_pid)
+        _ = (bind_key, worker_id)
+        self.acquired += 1
+        return _MockLeaseGrant(self, slot_index=0, generation=self.acquired)
 
     def release(self, slot_index: int, generation: int) -> bool:
-        self.lease_table.release(slot_index, generation)
+        _ = (slot_index, generation)
+        self.released += 1
         return True
+
+    def quarantine(self, lease: Any, /) -> None:
+        _ = lease
 
     def statement_cache(self) -> _MockStatementCache:
         return self._statement_cache
@@ -335,19 +330,19 @@ def test_sqlite_initialization_pragmas_and_no_broker_lease(tmp_path: Path) -> No
 
     rows = driver.select("SELECT id, label FROM items ORDER BY id")
     assert rows == [{"id": 1, "label": "first"}, {"id": 2, "label": "second"}]
-    assert broker.lease_table.acquired == 0
-    assert broker.lease_table.released == 0
+    assert broker.acquired == 0
+    assert broker.released == 0
 
     arrow_cur = driver.select_to_arrow("SELECT id, label FROM items ORDER BY id", threshold_rows=1)
     assert arrow_cur.shm_region is not None
     assert arrow_cur.to_pylist() == rows
-    assert broker.lease_table.acquired == 0
-    assert broker.lease_table.released == 0
+    assert broker.acquired == 0
+    assert broker.released == 0
     driver.close()
 
 
 def test_cloudsql_and_alloydb_dialers_and_ephemeral_keys() -> None:
-    """Verify Cloud SQL and AlloyDB dialer URI parsing, MetadataExchange protobuf encoding, and RSA key generation."""
+    """Verify Cloud SQL and AlloyDB dialer URI parsing, MetadataExchange protobuf encoding, and native key generation."""
     csql_cfg = CloudSQLConfig(
         instance_connection_name="my-proj:us-central1:my-inst",
         enable_iam_auth=True,
@@ -356,8 +351,8 @@ def test_cloudsql_and_alloydb_dialers_and_ephemeral_keys() -> None:
     assert csql_dialer.uri.project == "my-proj"
     assert csql_dialer.uri.region == "us-central1"
     assert csql_dialer.uri.instance == "my-inst"
-    pub_pem, priv_pem = csql_dialer.generate_ephemeral_keypair()
-    assert "BEGIN PUBLIC KEY" in pub_pem or "BEGIN RSA PUBLIC KEY" in pub_pem
+    cert_pem, priv_pem = csql_dialer.generate_ephemeral_keypair()
+    assert "BEGIN CERTIFICATE" in cert_pem
     assert "PRIVATE KEY" in priv_pem
 
     alloy_cfg = AlloyDBConfig(
@@ -636,8 +631,8 @@ def test_sqlalchemy_dbapi_embedded_engines_take_no_broker_lease(url: str) -> Non
     assert cur.fetchone() == (1, "vtb")
     cur.close()
     conn.close()
-    assert broker.lease_table.acquired == 0
-    assert broker.lease_table.released == 0
+    assert broker.acquired == 0
+    assert broker.released == 0
 
 
 class _LedgerRow(msgspec.Struct, frozen=True, gc=False):
@@ -1017,7 +1012,7 @@ def test_postgresql_tenant_session_prepares_numeric_binds(config_defaults: bool)
         PostgreSQLConfig(dsn="postgresql://localhost:5432/app"),
         pool=FakeSyncPostgresPool(cluster),
     )
-    config = PostgresSyncConfig(native.config, broker=object(), share_pool=False)
+    config = PostgresSyncConfig(native.config, broker=_MockBroker(), share_pool=False)
     adapter = PostgresSyncDriver(native, statement_config=config.statement_config if config_defaults else None)
     try:
         result = adapter.apply_tenant_predicate(TenantPredicate(table_alias="o", tenant_value="acme"))
@@ -1039,7 +1034,7 @@ async def test_postgresql_tenant_session_prepares_async_numeric_binds(config_def
         PostgreSQLConfig(dsn="postgresql://localhost:5432/app"),
         pool=FakeAsyncPostgresPool(cluster),
     )
-    config = PostgresAsyncConfig(native.config, broker=object(), share_pool=False)
+    config = PostgresAsyncConfig(native.config, broker=_MockBroker(), share_pool=False)
     adapter = PostgresAsyncDriver(native, statement_config=config.statement_config if config_defaults else None)
     try:
         result = await adapter.apply_tenant_predicate(TenantPredicate(table_alias="o", tenant_value="acme"))

@@ -9,6 +9,7 @@ import threading
 from collections.abc import Buffer, Callable, Mapping, Sequence
 from typing import Any, Final, Self
 
+from vertebra._vertebra import ArrowCursor as NativeArrowCursor
 from vertebra.db.driver import DataError
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, import_optional
@@ -24,33 +25,6 @@ __all__ = (
 )
 
 ARROW_SHM_THRESHOLD_ROWS: Final[int] = 256
-_SHM_SEQ_LOCK = threading.Lock()
-_SHM_SEQ_COUNTER = 0
-_VTBARROW_MAGIC: Final[bytes] = b"VTBARROW"
-_VTBARROW_HEADER_SIZE: Final[int] = 16
-
-
-def _new_native_ipc_cursor(payload: Buffer, *, error_prefix: str) -> Any:
-    """Validate and construct a native `vertebra._vertebra.ArrowCursor` over raw Arrow IPC bytes."""
-    native_mod = import_optional("vertebra._vertebra")
-    native_cls = getattr(native_mod, "ArrowCursor", None) if native_mod is not None else None
-    from_ipc_bytes = getattr(native_cls, "from_ipc_bytes", None) if native_cls is not None else None
-    if not callable(from_ipc_bytes):
-        raise MissingDependencyError("vertebra._vertebra.ArrowCursor", install_package="vertebra-core")
-    try:
-        return from_ipc_bytes(payload)
-    except (TypeError, ValueError, OSError, RuntimeError, BufferError) as exc:
-        msg = f"{error_prefix}: {exc}"
-        raise DataError(msg) from exc
-
-
-def _unnest_polars_arrow_result(pl: Any, out: Any) -> Any:
-    """Unpack struct-typed `polars.Series` results from `polars.from_arrow` into a `polars.DataFrame`."""
-    series_cls = getattr(pl, "Series", None)
-    if isinstance(series_cls, type) and isinstance(out, series_cls):
-        series_out: Any = out
-        return series_out.struct.unnest()
-    return out
 
 
 class ArrowCursor:
@@ -126,135 +100,8 @@ class ArrowCursor:
         self._shm_anchor = shm_anchor
         self._row_count = row_count
         self._ipc_table_cache: Any = None
-        self._native_ipc_cursor: Any = None
+        self._native_ipc_cursor: NativeArrowCursor | None = None
         self._released = False
-
-    def _check_not_released(self) -> None:
-        """Raise `ValueError` when the cursor has already been released."""
-        if self._released:
-            msg = "ArrowCursor has been released"
-            raise ValueError(msg)
-
-    def _validated_buffer_view(self) -> memoryview:
-        """Return `self.buffer_view()` while mapping invalid non-buffer inputs to `DataError`."""
-        try:
-            return self.buffer_view()
-        except BufferError:
-            raise
-        except TypeError as exc:
-            msg = f"ArrowCursor buffer is not a valid bytes-like object: {exc}"
-            raise DataError(msg) from exc
-
-    def _ensure_native_ipc_cursor(self) -> Any:
-        """Lazily construct and memoize a native `from_ipc_bytes` cursor over `self._buffer`."""
-        self._check_not_released()
-        if self._native_ipc_cursor is None:
-            view = self._validated_buffer_view()
-            self._native_ipc_cursor = _new_native_ipc_cursor(
-                view,
-                error_prefix="ArrowCursor buffer does not contain a valid Arrow IPC stream",
-            )
-        return self._native_ipc_cursor
-
-    def _try_native_ipc_cursor(self) -> Any:
-        """Return a memoized native IPC cursor when `self._buffer` contains valid IPC bytes, else `None`."""
-        if self._released:
-            return None
-        if self._native_ipc_cursor is not None:
-            return self._native_ipc_cursor
-        with contextlib.suppress(DataError, MissingDependencyError, BufferError):
-            view = self._validated_buffer_view()
-            if len(view) == 0:
-                return None
-            self._native_ipc_cursor = _new_native_ipc_cursor(
-                view,
-                error_prefix="ArrowCursor buffer does not contain a valid Arrow IPC stream",
-            )
-        return self._native_ipc_cursor
-
-    def __len__(self) -> int:
-        """Return the number of rows in the cursor without materializing row tuples."""
-        if self._rows:
-            return len(self._rows)
-        if self._row_count is not None:
-            return self._row_count
-        if self._shm_cursor is not None and hasattr(self._shm_cursor, "row_count"):
-            native_rc = self._shm_cursor.row_count
-            if not isinstance(native_rc, bool) and isinstance(native_rc, int) and native_rc >= 0:
-                return native_rc
-        ipc_table = self._ipc_table()
-        if ipc_table is not None:
-            return int(ipc_table.num_rows)
-        if import_optional("pyarrow") is None:
-            native_cur = self._try_native_ipc_cursor()
-            if native_cur is not None:
-                return int(native_cur.row_count)
-        return 0
-
-    def __buffer__(self, flags: int, /) -> memoryview:
-        """Return a PEP 688 zero-copy memoryview over the serialized Arrow IPC payload."""
-        return self.buffer_view()
-
-    def __arrow_c_schema__(self) -> Any:
-        """Export the Arrow C Schema PyCapsule (`arrow_schema`) without decoding record batches."""
-        self._check_not_released()
-        if self._shm_cursor is not None and hasattr(self._shm_cursor, "__arrow_c_schema__"):
-            return self._shm_cursor.__arrow_c_schema__()
-        pa = import_optional("pyarrow")
-        if pa is not None:
-            if self._ipc_table_cache is not None:
-                return self._ipc_table_cache.schema.__arrow_c_schema__()
-            view = self._validated_buffer_view()
-            if len(view) > 0:
-                try:
-                    schema = pa.ipc.open_stream(pa.py_buffer(view)).schema
-                except (pa.ArrowException, TypeError, ValueError, OSError, RuntimeError, BufferError) as exc:
-                    msg = f"ArrowCursor buffer does not contain a valid Arrow IPC stream: {exc}"
-                    raise DataError(msg) from exc
-                return schema.__arrow_c_schema__()
-            tbl = self.to_arrow_table()
-            if tbl is not self and hasattr(tbl, "schema") and hasattr(tbl.schema, "__arrow_c_schema__"):
-                return tbl.schema.__arrow_c_schema__()
-        else:
-            view = self._validated_buffer_view()
-            if len(view) > 0:
-                return self._ensure_native_ipc_cursor().__arrow_c_schema__()
-        raise TypeError("ArrowCursor payload cannot be exported as an Arrow C Schema")
-
-    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
-        """Export the Arrow C Stream PyCapsule (`arrow_array_stream`) for zero-copy consumers."""
-        self._check_not_released()
-        if self._shm_cursor is not None and hasattr(self._shm_cursor, "__arrow_c_stream__"):
-            return self._shm_cursor.__arrow_c_stream__(requested_schema=requested_schema)
-        pa = import_optional("pyarrow")
-        if pa is not None:
-            if self._ipc_table_cache is not None and hasattr(self._ipc_table_cache, "__arrow_c_stream__"):
-                return self._ipc_table_cache.__arrow_c_stream__(requested_schema=requested_schema)
-            view = self._validated_buffer_view()
-            if len(view) > 0:
-                try:
-                    reader = pa.ipc.open_stream(pa.py_buffer(view))
-                except (pa.ArrowException, TypeError, ValueError, OSError, RuntimeError, BufferError) as exc:
-                    msg = f"ArrowCursor buffer does not contain a valid Arrow IPC stream: {exc}"
-                    raise DataError(msg) from exc
-                if hasattr(reader, "__arrow_c_stream__"):
-                    return reader.__arrow_c_stream__(requested_schema=requested_schema)
-            tbl = self.to_arrow_table()
-            if tbl is not self and hasattr(tbl, "__arrow_c_stream__"):
-                return tbl.__arrow_c_stream__(requested_schema=requested_schema)
-        else:
-            view = self._validated_buffer_view()
-            if len(view) > 0:
-                return self._ensure_native_ipc_cursor().__arrow_c_stream__(requested_schema)
-        raise TypeError("ArrowCursor payload cannot be exported as an Arrow C Stream")
-
-    def __enter__(self) -> Self:
-        """Enter the context manager and return `self`."""
-        return self
-
-    def __exit__(self, exc_type: Any = None, exc_val: Any = None, exc_tb: Any = None) -> None:
-        """Release any underlying shared-memory or mmap resources upon exiting the context."""
-        self.close()
 
     @property
     def columns(self) -> list[str]:
@@ -325,6 +172,89 @@ class ArrowCursor:
             return self._mmap
         return self._buffer if self._used_shm else None
 
+    def __len__(self) -> int:
+        """Return the number of rows in the cursor without materializing row tuples."""
+        if self._rows:
+            return len(self._rows)
+        if self._row_count is not None:
+            return self._row_count
+        if self._shm_cursor is not None and hasattr(self._shm_cursor, "row_count"):
+            native_rc = self._shm_cursor.row_count
+            if not isinstance(native_rc, bool) and isinstance(native_rc, int) and native_rc >= 0:
+                return native_rc
+        ipc_table = self._ipc_table()
+        if ipc_table is not None:
+            return int(ipc_table.num_rows)
+        if import_optional("pyarrow") is None:
+            native_cur = self._try_native_ipc_cursor()
+            if native_cur is not None:
+                return int(native_cur.row_count)
+        return 0
+
+    def __buffer__(self, flags: int, /) -> memoryview:
+        """Return a PEP 688 zero-copy memoryview over the serialized Arrow IPC payload."""
+        return self.buffer_view()
+
+    def __arrow_c_schema__(self) -> Any:
+        """Export the Arrow C Schema PyCapsule (`arrow_schema`) without decoding record batches."""
+        self._check_not_released()
+        if self._shm_cursor is not None and hasattr(self._shm_cursor, "__arrow_c_schema__"):
+            return self._shm_cursor.__arrow_c_schema__()
+        pa = import_optional("pyarrow")
+        if pa is not None:
+            if self._ipc_table_cache is not None:
+                return self._ipc_table_cache.schema.__arrow_c_schema__()
+            view = self._validated_buffer_view()
+            if len(view) > 0:
+                try:
+                    schema = pa.ipc.open_stream(pa.py_buffer(view)).schema
+                except (pa.ArrowException, TypeError, ValueError, OSError, RuntimeError, BufferError) as exc:
+                    msg = f"ArrowCursor buffer does not contain a valid Arrow IPC stream: {exc}"
+                    raise DataError(msg) from exc
+                return schema.__arrow_c_schema__()
+            tbl = self.to_arrow_table()
+            if tbl is not self and hasattr(tbl, "schema") and hasattr(tbl.schema, "__arrow_c_schema__"):
+                return tbl.schema.__arrow_c_schema__()
+        else:
+            view = self._validated_buffer_view()
+            if len(view) > 0:
+                return self._ensure_native_ipc_cursor().__arrow_c_schema__()
+        raise TypeError("ArrowCursor payload cannot be exported as an Arrow C Schema")
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+        """Export the Arrow C Stream PyCapsule (`arrow_array_stream`) for zero-copy consumers."""
+        self._check_not_released()
+        if self._shm_cursor is not None and hasattr(self._shm_cursor, "__arrow_c_stream__"):
+            return self._shm_cursor.__arrow_c_stream__(requested_schema=requested_schema)
+        pa = import_optional("pyarrow")
+        if pa is not None:
+            if self._ipc_table_cache is not None and hasattr(self._ipc_table_cache, "__arrow_c_stream__"):
+                return self._ipc_table_cache.__arrow_c_stream__(requested_schema=requested_schema)
+            view = self._validated_buffer_view()
+            if len(view) > 0:
+                try:
+                    reader = pa.ipc.open_stream(pa.py_buffer(view))
+                except (pa.ArrowException, TypeError, ValueError, OSError, RuntimeError, BufferError) as exc:
+                    msg = f"ArrowCursor buffer does not contain a valid Arrow IPC stream: {exc}"
+                    raise DataError(msg) from exc
+                return reader.__arrow_c_stream__(requested_schema=requested_schema)
+            tbl = self.to_arrow_table()
+            if tbl is not self and hasattr(tbl, "__arrow_c_stream__"):
+                return tbl.__arrow_c_stream__(requested_schema=requested_schema)
+        else:
+            view = self._validated_buffer_view()
+            if len(view) > 0:
+                return self._ensure_native_ipc_cursor().__arrow_c_stream__(requested_schema)
+        raise TypeError("ArrowCursor payload cannot be exported as an Arrow C Stream")
+
+    def __enter__(self) -> Self:
+        """Enter the context manager and return `self`."""
+        return self
+
+    def __exit__(self, exc_type: Any = None, exc_val: Any = None, exc_tb: Any = None) -> None:
+        """Release any underlying shared-memory or mmap resources upon exiting the context."""
+        self.close()
+
     def buffer_view(self) -> memoryview:
         """Return a zero-copy memoryview over the serialized Arrow IPC stream."""
         if self._released:
@@ -367,12 +297,12 @@ class ArrowCursor:
             pl = ensure_module("polars", package="polars")
             if hasattr(self._shm_cursor, "to_polars"):
                 return self._shm_cursor.to_polars()
-            return _unnest_polars_arrow_result(pl, pl.from_arrow(self))
+            return self._unnest_polars_arrow_result(pl, pl.from_arrow(self))
         view = self._validated_buffer_view()
         if len(view) > 0:
             self._ensure_native_ipc_cursor()
             pl = ensure_module("polars", package="polars")
-            return _unnest_polars_arrow_result(pl, pl.from_arrow(self))
+            return self._unnest_polars_arrow_result(pl, pl.from_arrow(self))
         pl = ensure_module("polars", package="polars")
         cols = self._columns or tuple(f"col_{i}" for i in range(len(self._rows[0]) if self._rows else 0))
         pydict = {col: [r[idx] if idx < len(r) else None for r in self._rows] for idx, col in enumerate(cols)}
@@ -398,10 +328,9 @@ class ArrowCursor:
             if len(view) > 0:
                 if pa is not None:
                     tbl = self.to_arrow_table()
-                    if hasattr(tbl, "to_pylist"):
-                        ipc_res: list[dict[str, Any]] = tbl.to_pylist()
-                        if ipc_res or not self._rows:
-                            return ipc_res
+                    ipc_res: list[dict[str, Any]] = tbl.to_pylist()
+                    if ipc_res or not self._rows:
+                        return ipc_res
                 elif self._rows:
                     native_cur = self._try_native_ipc_cursor()
                     if native_cur is not None:
@@ -426,7 +355,7 @@ class ArrowCursor:
         has_native_backing = (
             self._shm_cursor is not None or self._mmap is not None or self._native_ipc_cursor is not None
         )
-        if self._native_ipc_cursor is not None and hasattr(self._native_ipc_cursor, "release"):
+        if self._native_ipc_cursor is not None:
             with contextlib.suppress(Exception):
                 released = bool(self._native_ipc_cursor.release()) or released
         if self._shm_cursor is not None and hasattr(self._shm_cursor, "release"):
@@ -486,11 +415,9 @@ class ArrowCursor:
         use_shm = len(tuple_rows) >= threshold_rows or len(ipc_bytes) >= 65_536
         shm_cursor_obj: Any = None
         if use_shm:
-            native_mod = import_optional("vertebra._vertebra")
-            native_arrow_cls = getattr(native_mod, "ArrowCursor", None) if native_mod is not None else None
-            if native_arrow_cls is None or not hasattr(native_arrow_cls, "write_ipc_to_shm"):
-                raise MissingDependencyError("vertebra._vertebra.ArrowCursor", install_package="vertebra-core")
-            shm_cursor_obj = native_arrow_cls.write_ipc_to_shm(cls._next_shm_segment_name(), ipc_bytes, len(tuple_rows))
+            shm_cursor_obj = NativeArrowCursor.write_ipc_to_shm(
+                cls._next_shm_segment_name(), ipc_bytes, len(tuple_rows)
+            )
 
         return cls(
             ipc_bytes,
@@ -499,6 +426,49 @@ class ArrowCursor:
             used_shm=use_shm,
             shm_cursor=shm_cursor_obj,
         )
+
+    def _check_not_released(self) -> None:
+        """Raise `ValueError` when the cursor has already been released."""
+        if self._released:
+            msg = "ArrowCursor has been released"
+            raise ValueError(msg)
+
+    def _validated_buffer_view(self) -> memoryview:
+        """Return `self.buffer_view()` while mapping invalid non-buffer inputs to `DataError`."""
+        try:
+            return self.buffer_view()
+        except BufferError:
+            raise
+        except TypeError as exc:
+            msg = f"ArrowCursor buffer is not a valid bytes-like object: {exc}"
+            raise DataError(msg) from exc
+
+    def _ensure_native_ipc_cursor(self) -> NativeArrowCursor:
+        """Lazily construct and memoize a native `from_ipc_bytes` cursor over `self._buffer`."""
+        self._check_not_released()
+        if self._native_ipc_cursor is None:
+            view = self._validated_buffer_view()
+            self._native_ipc_cursor = _new_native_ipc_cursor(
+                view,
+                error_prefix="ArrowCursor buffer does not contain a valid Arrow IPC stream",
+            )
+        return self._native_ipc_cursor
+
+    def _try_native_ipc_cursor(self) -> NativeArrowCursor | None:
+        """Return a memoized native IPC cursor when `self._buffer` contains valid IPC bytes, else `None`."""
+        if self._released:
+            return None
+        if self._native_ipc_cursor is not None:
+            return self._native_ipc_cursor
+        with contextlib.suppress(DataError, BufferError):
+            view = self._validated_buffer_view()
+            if len(view) == 0:
+                return None
+            self._native_ipc_cursor = _new_native_ipc_cursor(
+                view,
+                error_prefix="ArrowCursor buffer does not contain a valid Arrow IPC stream",
+            )
+        return self._native_ipc_cursor
 
     @staticmethod
     def _next_shm_segment_name() -> str:
@@ -525,6 +495,15 @@ class ArrowCursor:
         if pa is not None and isinstance(data, (pa.Table, pa.RecordBatch)):
             return data
         return None
+
+    @staticmethod
+    def _unnest_polars_arrow_result(pl: Any, out: Any) -> Any:
+        """Unpack struct-typed `polars.Series` results from `polars.from_arrow` into a `polars.DataFrame`."""
+        series_cls = getattr(pl, "Series", None)
+        if isinstance(series_cls, type) and isinstance(out, series_cls):
+            series_out: Any = out
+            return series_out.struct.unnest()
+        return out
 
     def _ipc_table(self) -> Any:
         """Return the memoized `pyarrow.Table` for the native SHM cursor or IPC buffer.
@@ -554,14 +533,6 @@ class ArrowCursor:
 def write_arrow_shm(table: Any) -> memoryview:
     """Serialize a PyArrow Table, RecordBatch, ArrowCursor, or row sequence into a shared-memory Arrow IPC buffer."""
     pa = ensure_module("pyarrow", package="pyarrow", extra="arrow")
-    native_mod = import_optional("vertebra._vertebra")
-    if native_mod is not None:
-        native_fn = getattr(native_mod, "write_arrow_shm", None)
-        if callable(native_fn):
-            with contextlib.suppress(TypeError, ValueError, OSError, RuntimeError):
-                raw_res = native_fn(table)
-                if isinstance(raw_res, (bytes, bytearray, memoryview)):
-                    return memoryview(raw_res)
 
     if isinstance(table, (bytes, bytearray, memoryview)):
         payload = bytes(table)
@@ -624,7 +595,6 @@ def read_arrow_shm(region: Any, length: int | None = None) -> ArrowCursor:
     alive raises `BufferError`; release the cursor and drop decoded tables first.
 
     Raises:
-        MissingDependencyError: When neither `pyarrow` nor `vertebra._vertebra` is installed.
         ValueError: When a `VTBARROW` header is shorter than `16` bytes or declares a payload
             longer than the region.
         DataError: When the payload is empty or not a valid Arrow IPC stream.
@@ -692,6 +662,21 @@ def is_arrow_bulk_input(data: Any) -> bool:
         and type(data[0]).__name__ == "PyCapsule"
         and type(data[1]).__name__ == "PyCapsule"
     )
+
+
+_SHM_SEQ_LOCK = threading.Lock()
+_SHM_SEQ_COUNTER = 0
+_VTBARROW_MAGIC: Final[bytes] = b"VTBARROW"
+_VTBARROW_HEADER_SIZE: Final[int] = 16
+
+
+def _new_native_ipc_cursor(payload: Buffer, *, error_prefix: str) -> NativeArrowCursor:
+    """Validate and construct a native `vertebra._vertebra.ArrowCursor` over raw Arrow IPC bytes."""
+    try:
+        return NativeArrowCursor.from_ipc_bytes(payload)
+    except (TypeError, ValueError, OSError, RuntimeError, BufferError) as exc:
+        msg = f"{error_prefix}: {exc}"
+        raise DataError(msg) from exc
 
 
 def _hydrate_rows_with_schema(

@@ -119,12 +119,9 @@ from vertebra.db.adapters.spanner import AsyncSpannerDriver, SpannerConfig, Sync
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 from vertebra.db.dbapi import AsyncDBAPIConnection, InterfaceError
 from vertebra.db.dialer import aws_rds_root_ca_pem
-from vertebra.db.driver._cloud_auth import (
-    AZURE_MYSQL_SCOPE,
-    AwsRdsIamTokenProvider,
-    AzureEntraTokenProvider,
-    DatabaseTokenProvider,
-)
+from vertebra.db.driver._aws_auth import AwsRdsIamTokenProvider
+from vertebra.db.driver._cloud_auth import AZURE_MYSQL_SCOPE, DatabaseTokenProvider
+from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.extensions._web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.extensions.alchemy import (
     AsyncSHMBrokerTransport,

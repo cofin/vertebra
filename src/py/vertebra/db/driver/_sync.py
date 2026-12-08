@@ -220,13 +220,12 @@ class SyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]
         chunk = max(1, int(batch_size))
         cursor = self.select_to_arrow(sql, parameters, **kwargs)
         table = cursor.to_arrow_table()
-        if hasattr(table, "to_batches"):
-            batches = table.to_batches(max_chunksize=chunk)
-            if batches:
-                yield from batches
-                return
-            if cursor.row_count == 0:
-                return
+        batches = table.to_batches(max_chunksize=chunk)
+        if batches:
+            yield from batches
+            return
+        if cursor.row_count == 0:
+            return
         rows = cursor.to_pylist()
         for idx in range(0, len(rows), chunk):
             yield rows[idx : idx + chunk]

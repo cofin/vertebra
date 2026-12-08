@@ -57,7 +57,7 @@ sources:
   resource: src/py/vertebra/db/adapters/datafusion/core.py::DataFusionCore
   title: DataFusion session builder, source registration, and planner helpers
 - id: entra-auth
-  resource: src/py/vertebra/db/driver/_cloud_auth.py::AzureEntraTokenProvider
+  resource: src/py/vertebra/db/driver/_entra_auth.py::AzureEntraTokenProvider
   title: Azure Entra ID database token provider and PostgreSQL/MySQL default scope wiring
 - id: gcp-wif
   resource: src/rs/vertebra-core/src/gcp_auth/source.rs::parse_external_account_json
@@ -84,7 +84,7 @@ sources:
   resource: src/rs/vertebra-db/src/dialer.rs::AwsRdsDialer
   title: Native AWS RDS, Aurora DSQL, and Azure Entra endpoint dialer metadata and RDS Root CA bundle
 - id: aws-sigv4-auth
-  resource: src/py/vertebra/db/driver/_cloud_auth.py::AwsRdsIamTokenProvider
+  resource: src/py/vertebra/db/driver/_aws_auth.py::AwsRdsIamTokenProvider
   title: Ambient AWS RDS and Aurora DSQL SigV4 credential chains and temporary credential expiry clamping
 - id: py-aws-azure-dialers
   resource: src/py/vertebra/db/dialer/aws.py::SyncAwsRdsDialer
@@ -119,8 +119,8 @@ sources:
 
 ## Cloud IAM, Dialers & Test Coverage Caveats
 
-- **Azure Entra ID (`_cloud_auth.py`)**: Supports explicit client credentials, ambient `AZURE_*` env vars, Workload Identity Federation (`AZURE_FEDERATED_TOKEN_FILE`), Managed Identity (`IDENTITY_ENDPOINT` + `IDENTITY_HEADER`), and VM IMDS (`169.254.169.254`). Adapter configs inject `AZURE_{POSTGRES,MYSQL,MSSQL,REDIS}_SCOPE`; direct unscoped calls raise `ImproperConfigurationError`. Loopback, link-local, and `IDENTITY_ENDPOINT` requests bypass HTTP proxies while remote HTTPS authorities honor them [^entra-auth].
-- **AWS RDS & Aurora DSQL (`_cloud_auth.py`)**: `AwsRdsIamTokenProvider` (`ttl <= 900s`) and `AwsAuroraDsqlIamTokenProvider` (`ttl <= 604800s`) resolve explicit keys, `AWS_*` env vars, `~/.aws/{credentials,config}`, Web Identity STS, allowlisted container endpoints, and EC2 IMDSv2 off-loop. External `credential_process`, AWS SSO device flows, and chained `source_profile` `AssumeRole` profiles are not executed without an external helper [^aws-sigv4-auth].
+- **Azure Entra ID (`_entra_auth.py`)**: Supports explicit client credentials, ambient `AZURE_*` env vars, Workload Identity Federation (`AZURE_FEDERATED_TOKEN_FILE`), Managed Identity (`IDENTITY_ENDPOINT` + `IDENTITY_HEADER`), and VM IMDS (`169.254.169.254`). Adapter configs inject `AZURE_{POSTGRES,MYSQL,MSSQL,REDIS}_SCOPE`; direct unscoped calls raise `ImproperConfigurationError`. Loopback, link-local, and `IDENTITY_ENDPOINT` requests bypass HTTP proxies while remote HTTPS authorities honor them [^entra-auth].
+- **AWS RDS & Aurora DSQL (`_aws_auth.py`)**: `AwsRdsIamTokenProvider` (`ttl <= 900s`) and `AwsAuroraDsqlIamTokenProvider` (`ttl <= 604800s`) resolve explicit keys, `AWS_*` env vars, `~/.aws/{credentials,config}`, Web Identity STS, allowlisted container endpoints, and EC2 IMDSv2 off-loop. External `credential_process`, AWS SSO device flows, and chained `source_profile` `AssumeRole` profiles are not executed without an external helper [^aws-sigv4-auth].
 - **TLS Defaults & Scope Quirks**: `PostgreSQLConfig` and `MySQLConfig` attach `aws_rds_root_ca_pem()` for remote RDS hosts without custom CAs (note: an attached CA remains if `msgspec.structs.replace` changes the host; MySQL `verify-ca` also checks the hostname). `MSSQLConfig` with Entra rejects unencrypted/login-only modes and `trust_server_certificate=True` on remote hosts. `AzureEntraDialer` picks Azure Government/China authorities automatically, whereas standalone configs default to public cloud unless `scope=` is set. Loopback, Unix socket, and Cloud SQL targets keep local defaults [^aws-azure-rs-dialers] [^py-aws-azure-dialers] [^pg-mysql-cloud-tls].
 - **Offline Mock Verification**: STS, ECS, IMDSv2, Entra, MSSQL `FEDAUTH`, CockroachDB (`--cluster=<id>`, `RESET ALL`, `cockroach_restart`), AlloyDB `v1beta`/`v1alpha` fallback, Oracle queue stores (`:named` binds, `JSON_VALUE`, `MERGE`), and Spanner queue stores (`FOR UPDATE`, `LEFT JOIN`) are verified against loopback harnesses or fake drivers rather than live cloud services [^crdb-alloydb] [^oracle-queue] [^spanner-queue].
 - **CI Gates**: Live DuckDB `httpfs` tests require `VERTEBRA_CONFORMANCE_DUCKDB_HTTPFS=1` (outbound network needed for `INSTALL httpfs`), and `conformance-oracle` in `.github/workflows/ci.yml` uses `continue-on-error: true` to isolate Oracle Free container startup variance [^ci-workflow].
@@ -218,7 +218,7 @@ Comparatorless async timings: Spanner `2.52 ms`, BigQuery `54.34 ms`, PostgreSQL
 [^queue-store-protocol]: `src/py/vertebra/db/driver/capabilities.py::AsyncQueueStore` — Extended `AsyncQueueStore` and `SyncQueueStore` protocol methods and `QueueReservation` record.
 [^ci-workflow]: `.github/workflows/ci.yml` — Non-blocking `conformance-oracle` job and `test-db-conformance` matrix.
 [^datafusion-core]: `src/py/vertebra/db/adapters/datafusion/core.py::DataFusionCore` — DataFusion session builder, source registration, and planner helpers.
-[^entra-auth]: `src/py/vertebra/db/driver/_cloud_auth.py::AzureEntraTokenProvider` — Azure Entra ID database token provider and PostgreSQL/MySQL/MSSQL/Redis/Valkey default scope wiring.
+[^entra-auth]: `src/py/vertebra/db/driver/_entra_auth.py::AzureEntraTokenProvider` — Azure Entra ID database token provider and PostgreSQL/MySQL/MSSQL/Redis/Valkey default scope wiring.
 [^gcp-wif]: `src/rs/vertebra-core/src/gcp_auth/source.rs::parse_external_account_json` — Google Cloud `external_account` workload identity federation parser and restrictions.
 [^mssql-entra]: `src/py/vertebra/db/adapters/mssql/config.py::MSSQLConfig` — SQL Server `AZURE_MSSQL_SCOPE` normalization and `set_aad_token` reconnect override behavior.
 [^driver-stubs]: `src/py/vertebra/_bigquery.pyi::BigQueryQueryResult` — Stub-only `@type_check_only` `TypedDict` shapes in `_bigquery.pyi` and `_spanner.pyi`.
@@ -226,7 +226,7 @@ Comparatorless async timings: Spanner `2.52 ms`, BigQuery `54.34 ms`, PostgreSQL
 [^oracle-queue]: `src/py/vertebra/db/adapters/oracle/queue.py::AsyncOracleQueueStore` — Extended Oracle queue store methods, `JSON_VALUE` key lookups, and forever-safe `vertebra_queue_unique_keys` cleanup.
 [^spanner-queue]: `src/py/vertebra/db/adapters/spanner/queue.py::AsyncSpannerQueueStore` — Extended Spanner queue store methods across GoogleSQL and Spangres dialects with transactional `reserve_identity` and `cleanup_terminal`.
 [^aws-azure-rs-dialers]: `src/rs/vertebra-db/src/dialer.rs::AwsRdsDialer` — Native AWS RDS, Aurora DSQL, and Azure Entra dialer metadata, SigV4 token signing, and bundled AWS RDS Root CAs.
-[^aws-sigv4-auth]: `src/py/vertebra/db/driver/_cloud_auth.py::AwsRdsIamTokenProvider` — Ambient AWS SigV4 credential chains (`~/.aws`, Web Identity STS, ECS, IMDSv2) and temporary credential expiry clamping.
+[^aws-sigv4-auth]: `src/py/vertebra/db/driver/_aws_auth.py::AwsRdsIamTokenProvider` — Ambient AWS SigV4 credential chains (`~/.aws`, Web Identity STS, ECS, IMDSv2) and temporary credential expiry clamping.
 [^py-aws-azure-dialers]: `src/py/vertebra/db/dialer/aws.py::SyncAwsRdsDialer` — Python sync/async AWS RDS, Aurora DSQL, and Azure Entra `verify-full` TLS dialers and `connection_kwargs()`.
 [^pg-mysql-cloud-tls]: `src/py/vertebra/db/adapters/postgres/options.py::build_native_client_options` — PostgreSQL and MySQL Azure Entra default scopes, bundled RDS Root CA attachment, and remote TLS enforcement.
 [^cargo-release-profile]: `src/rs/Cargo.toml` — Rust workspace `[profile.release]` `panic = "unwind"` policy.

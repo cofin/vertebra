@@ -67,7 +67,7 @@ from vertebra.db.driver import (
     AwsRdsIamTokenProvider,
     AzureEntraTokenProvider,
 )
-from vertebra.db.driver._cloud_auth import is_loopback_host
+from vertebra.db.driver._auth_http import is_loopback_host
 from vertebra.db.driver.capabilities import (
     NotificationEvent,
 )

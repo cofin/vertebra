@@ -6,7 +6,7 @@ title: "Move cache key and memory helpers out"
 description: "Move cache/_sync.py module helpers into cache/_keys.py and memory backend state into cache/_memory.py, hoisting hot-path msgpack imports and removing the double bytes copy in _encode_envelope."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -35,13 +35,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: a30b04b3
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "cache/_keys.py + _memory.py split (-514 LOC), hoisted msgpack, cache_memory_get_set 695.9k ops/s, 120 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: a30b04b3
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md

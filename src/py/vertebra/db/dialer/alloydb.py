@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 
 import anyio
 
+from vertebra._vertebra import encode_alloydb_metadata_exchange as _native_encode_alloydb_metadata_exchange
 from vertebra.db.dialer._base import (
     DEFAULT_CONNECTOR_RETRY_COUNT,
     DEFAULT_CONNECTOR_RETRY_DELAY,
@@ -27,7 +28,6 @@ from vertebra.db.dialer._base import (
     validate_connector_retry_config,
 )
 from vertebra.typing import FrozenBaseStruct
-from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
@@ -172,29 +172,8 @@ class _BaseAlloyDBDialer(_BaseGCPDialer):
         oauth2_token: str = "",
     ) -> bytes:
         """Encode a 4-byte big-endian length-prefixed AlloyDB MetadataExchangeRequest protobuf frame."""
-        mode = int(auth_type)
-        native_mod = import_optional("vertebra._vertebra")
-        if native_mod is not None and mode in (AlloyDBAuthType.BUILT_IN, AlloyDBAuthType.IAM):
-            native_fn: Callable[[str, str, bool], bytes] | None = getattr(
-                native_mod, "encode_alloydb_metadata_exchange", None
-            )
-            if callable(native_fn):
-                return bytes(native_fn(user_agent, oauth2_token, mode == AlloyDBAuthType.IAM))
-
-        body = bytearray()
-        if user_agent:
-            ua_bytes = user_agent.encode("utf-8")
-            body.append(0x0A)
-            body.extend(_BaseAlloyDBDialer._encode_varint(len(ua_bytes)))
-            body.extend(ua_bytes)
-        body.append(0x10)
-        body.extend(_BaseAlloyDBDialer._encode_varint(mode))
-        if oauth2_token:
-            tok_bytes = oauth2_token.encode("utf-8")
-            body.append(0x1A)
-            body.extend(_BaseAlloyDBDialer._encode_varint(len(tok_bytes)))
-            body.extend(tok_bytes)
-        return struct.pack(">I", len(body)) + bytes(body)
+        mode = AlloyDBAuthType(auth_type)
+        return _native_encode_alloydb_metadata_exchange(user_agent, oauth2_token, mode == AlloyDBAuthType.IAM)
 
     @staticmethod
     def decode_metadata_exchange(frame: bytes) -> dict[str, Any]:

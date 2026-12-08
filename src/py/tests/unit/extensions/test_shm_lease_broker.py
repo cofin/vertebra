@@ -13,7 +13,6 @@ import threading
 import time
 import warnings
 import weakref
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -476,24 +475,20 @@ async def test_session_broker_attach_and_acquire_avoid_placeholder_compile_and_s
 
 
 @pytest.mark.anyio
-async def test_broker_lease_plan_releases_async_connection_lease_via_release_sync() -> None:
-    """Verify _BrokerLeasePlan, _release_lease, and _release_pid_lease release AsyncConnectionLease via release_sync()."""
-    from vertebra.db.driver._common import CommonDriverMixin, _BrokerLeasePlan, _release_lease
+async def test_release_lease_releases_async_connection_lease_via_release_sync() -> None:
+    """Verify _release_lease and _release_pid_lease release AsyncConnectionLease via release_sync()."""
+    from vertebra.db.driver._common import CommonDriverMixin, _release_lease
 
     transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
-    plan = _BrokerLeasePlan(transport)
     lease = await transport.acquire(worker_id=1)
     assert transport.metrics().active_leases == 1
-    assert plan.lease_release_method(lease) == "release_sync"
-    _release_lease(transport, plan, lease)
+    _release_lease(transport, lease)
     assert transport.metrics().active_leases == 0
 
     class _DummyDriver(CommonDriverMixin[Any]):
-        def __init__(self, broker: Any) -> None:
-            self._broker = broker
-            self._cached_lease_plan = None
+        __slots__ = ()
 
-    dummy = _DummyDriver(transport)
+    dummy = _DummyDriver(object(), broker=transport)
     lease_two = await transport.acquire(worker_id=2)
     assert transport.metrics().active_leases == 1
     with warnings.catch_warnings(record=True) as caught:
@@ -501,6 +496,27 @@ async def test_broker_lease_plan_releases_async_connection_lease_via_release_syn
         dummy._release_pid_lease(lease_two)
     assert transport.metrics().active_leases == 0
     assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+
+
+def test_session_brokers_reject_non_conforming_transport_without_quarantine() -> None:
+    """Verify SyncSHMSessionBroker and AsyncSHMSessionBroker reject transports missing quarantine()."""
+
+    class _NoQuarantineTransport:
+        def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> object:
+            _ = (bind_key, worker_id)
+            return object()
+
+        def release(self, lease_id: str) -> bool:
+            _ = lease_id
+            return True
+
+    bad_transport: Any = _NoQuarantineTransport()
+    with pytest.raises(TypeError, match="SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
+        SyncSHMSessionBroker(transport=bad_transport)
+    with pytest.raises(TypeError, match="SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
+        AsyncSHMSessionBroker(transport=bad_transport)
+    with pytest.raises(TypeError, match="SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
+        SyncSHMSessionBroker(transport=cast("Any", object()))
 
 
 @pytest.mark.anyio
@@ -686,46 +702,6 @@ def test_async_broker_weakref_evicts_closed_event_loop() -> None:
     del loop
     gc.collect()
     assert loop_ref() is None
-
-
-@pytest.mark.anyio
-async def test_async_broker_mock_native_fallback_uses_sync_pool() -> None:
-    """Verify AsyncSHMBrokerTransport falls back to SyncPool when _native lacks wait_for_wake_async."""
-    grant = SimpleNamespace(
-        slot_index=0,
-        generation=1,
-        worker_pid=1,
-        is_overflow=False,
-        acquired_ns=10,
-        expiry_ns=0,
-        bind_key_hash=0,
-    )
-    calls: list[str] = []
-
-    class _MockNative:
-        def statement_cache(self) -> None:
-            return None
-
-        def lookup_partition(self, _key_hash: int) -> None:
-            return None
-
-        def try_acquire(self, **_kwargs: Any) -> None:
-            calls.append("try_acquire")
-            return None
-
-        def acquire(self, *_args: Any, **_kwargs: Any) -> Any:
-            calls.append("acquire")
-            return grant
-
-        def release(self, _slot: int, _gen: int) -> bool:
-            calls.append("release")
-            return True
-
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0), native=cast("Any", _MockNative()))
-    lease = await transport.acquire(worker_id=1, timeout_ms=100)
-    assert lease.slot_index == 0
-    assert await transport.release(lease.lease_id) is True
-    assert calls == ["try_acquire", "acquire", "release"]
 
 
 @pytest.mark.anyio

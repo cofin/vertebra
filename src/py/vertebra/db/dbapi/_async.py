@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Protocol, cast
+from typing import Any, Protocol
 
 from vertebra.db.dbapi._sync import (
     InterfaceError,
@@ -27,6 +27,10 @@ class AsyncSQLDriverProtocol(Protocol):
 
     dialect: str
     closed: bool
+
+    def cursor(self, *, lazy_begin: bool = False) -> Any:
+        """Create an asynchronous PEP 249 cursor for this driver."""
+        ...
 
     async def execute(
         self,
@@ -61,35 +65,7 @@ class AsyncSQLDriverProtocol(Protocol):
         ...
 
 
-def _build_async_driver(
-    config: AnyDatabaseConfig | BaseDatabaseConfig,
-    *,
-    broker: Any,
-    share_pool: bool,
-    lease_managed: bool,
-) -> tuple[AsyncSQLDriverProtocol, bool]:
-    """Construct or acquire an asynchronous driver for config inside PEP 249 error translation."""
-    try:
-        has_shared_key = config.pool_key() is not None
-        has_custom_broker = broker is not None and broker is not DatabaseRegistry._DEFAULT_BROKER
-        if share_pool and not lease_managed and has_shared_key and not has_custom_broker:
-            driver = DatabaseRegistry.default().get_shared_driver(cast("Any", config))
-            return cast("AsyncSQLDriverProtocol", driver), False
-        target_registry = DatabaseRegistry(broker=None if lease_managed else broker)
-        build_fn = getattr(config, "build_async_driver", None)
-        if not callable(build_fn):
-            msg = f"{type(config).__name__} does not support asynchronous DBAPI connections"
-            raise InterfaceError(msg)
-        driver = build_fn(target_registry)
-        return cast("AsyncSQLDriverProtocol", driver), True
-    except Exception as exc:
-        mapped = _connect_error(exc)
-        if mapped is None:
-            raise
-        raise mapped from exc
-
-
-class AsyncDBAPIConnection(_BaseDBAPIConnection):
+class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
     """Standalone asynchronous PEP 249 connection backed by Vertebra async drivers."""
 
     __slots__ = ("cursor",)
@@ -105,7 +81,22 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection):
         autocommit: bool | None = None,
         **kwargs: Any,
     ) -> None:
-        """Initialize asynchronous PEP 249 connection with a non-empty database URL."""
+        """Initialize an asynchronous PEP 249 connection.
+
+        Args:
+            url: Non-empty database URL or typed database configuration.
+            driver: Optional pre-built asynchronous driver. Ownership transfers to
+                this connection, so ``close()`` closes the supplied driver.
+            broker: Optional shared-memory lease broker.
+            share_pool: When ``True`` and no ``driver`` or custom ``broker`` is
+                supplied, reuse the shared registry driver (which ``close()``
+                leaves open). When ``False``, build a private driver owned and
+                closed by this connection.
+            lease_managed: When ``True``, bypass shared registry reuse and build
+                a private driver for pool-managed leases.
+            autocommit: Explicit autocommit mode override.
+            **kwargs: Engine-specific configuration overrides.
+        """
         self._init_connection(
             url,
             driver=driver,
@@ -114,13 +105,13 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection):
             lease_managed=lease_managed,
             autocommit=autocommit,
             connect_kwargs=kwargs,
-            driver_builder=_build_async_driver,
+            driver_builder=self._build_driver,
         )
 
     @property
     def driver(self) -> AsyncSQLDriverProtocol | None:
         """Return the active asynchronous driver."""
-        return cast("AsyncSQLDriverProtocol | None", self._driver)
+        return self._driver
 
     def __getattr__(self, name: str) -> Any:
         if self._driver is not None and hasattr(self._driver, name):
@@ -171,6 +162,34 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection):
                     await self._driver.close()
                 self.closed = True
                 self.cursor = self._closed_cursor
+
+    @staticmethod
+    def _build_driver(
+        config: AnyDatabaseConfig | BaseDatabaseConfig,
+        *,
+        broker: Any,
+        share_pool: bool,
+        lease_managed: bool,
+    ) -> tuple[Any, bool]:
+        """Construct or acquire an asynchronous driver for config inside PEP 249 error translation."""
+        try:
+            has_shared_key = config.pool_key() is not None
+            has_custom_broker = broker is not None and broker is not DatabaseRegistry._DEFAULT_BROKER
+            if share_pool and not lease_managed and has_shared_key and not has_custom_broker:
+                driver = DatabaseRegistry.default().get_shared_driver(config)
+                return driver, False
+            target_registry = DatabaseRegistry(broker=None if lease_managed else broker)
+            build_fn = getattr(config, "build_async_driver", None)
+            if not callable(build_fn):
+                msg = f"{type(config).__name__} does not support asynchronous DBAPI connections"
+                raise InterfaceError(msg)
+            driver = build_fn(target_registry)
+            return driver, True
+        except Exception as exc:
+            mapped = _connect_error(exc)
+            if mapped is None:
+                raise
+            raise mapped from exc
 
 
 class AsyncDBAPIModule(_BaseDBAPIModule):

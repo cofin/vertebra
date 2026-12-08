@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from sqlalchemy import exc
 from sqlalchemy.dialects.mysql.base import MySQLDialect as BaseMySQLDialect
 
 from vertebra.extensions.sqlalchemy.dialects._base import (
@@ -22,6 +23,9 @@ _MYSQL_DISCONNECT_CODES: frozenset[int] = frozenset({1927, 2006, 2013, 2014, 204
 
 class _MySQLDialectMixin:
     """Shared MySQL dialect behavior for vendor error extraction, charset detection, and disconnects."""
+
+    _disconnect_codes = _MYSQL_DISCONNECT_CODES
+    _guard_parent_dbapi = True
 
     def _detect_charset(self, connection: Any) -> str:
         """Detect the active connection character set, defaulting to utf8mb4."""
@@ -48,7 +52,7 @@ class _MySQLDialectMixin:
             if row and row[0]:
                 val = row[0]
                 return val.decode() if isinstance(val, bytes) else str(val)
-        except Exception:
+        except exc.SQLAlchemyError:
             pass
         return "utf8mb4"
 
@@ -61,7 +65,7 @@ class _MySQLDialectMixin:
             vendor_code = _extract_vendor_code(current)
             if vendor_code is not None:
                 return vendor_code
-            args = getattr(current, "args", ())
+            args = current.args
             if args:
                 first = args[0]
                 if isinstance(first, int) and not isinstance(first, bool):
@@ -69,11 +73,8 @@ class _MySQLDialectMixin:
                 if isinstance(first, BaseException):
                     current = first
                     continue
-            current = getattr(current, "__cause__", None)
+            current = current.__cause__
         return None
-
-    _disconnect_codes = _MYSQL_DISCONNECT_CODES
-    _guard_parent_dbapi = True
 
     def _extract_error_code_for_disconnect(self, e: Exception) -> int | None:
         return self._extract_error_code(e)

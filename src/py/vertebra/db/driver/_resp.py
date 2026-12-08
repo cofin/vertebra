@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Callable
 from typing import Any, ClassVar, Final, Literal, Self
 from urllib.parse import urlparse
@@ -10,9 +9,10 @@ from urllib.parse import urlparse
 import msgspec
 
 from vertebra._vertebra import DatabaseError
-from vertebra.db.driver._cloud_auth import AZURE_REDIS_SCOPE, AzureEntraTokenProvider, DatabaseTokenProvider
+from vertebra.db.driver._cloud_auth import AZURE_REDIS_SCOPE, DatabaseTokenProvider
 from vertebra.db.driver._common import BaseDatabaseConfig
-from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
+from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
+from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import import_optional
 
 __all__ = (
@@ -94,100 +94,47 @@ class Resp3Error(DatabaseError):
 def crc16_xmodem(
     data: bytes | bytearray | memoryview | str,
     *,
-    native_module: str | None = None,
+    native_module: Literal["vertebra._redis", "vertebra._valkey"] | None = None,
 ) -> int:
-    """Compute CRC16-XMODEM (polynomial 0x1021, initial value 0x0000) for RESP cluster keys."""
+    """Compute the CRC16-XMODEM checksum for RESP cluster keys via the native RESP companion extension."""
     raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
-    if native_module is not None:
-        native = import_optional(native_module)
-        if native is not None:
-            native_fn: Callable[[bytes], int] | None = getattr(native, "crc16_xmodem", None)
-            if callable(native_fn):
-                with contextlib.suppress(TypeError):
-                    return int(native_fn(raw))
-    crc = 0x0000
-    for byte in raw:
-        crc ^= byte << 8
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if (crc & 0x8000) else (crc << 1) & 0xFFFF
-    return crc
+    _, native = _resolve_resp_native(native_module)
+    return int(native.crc16_xmodem(raw))
 
 
-def hash_slot(key: str | bytes, *, native_module: str | None = None) -> int:
+def hash_slot(
+    key: str | bytes,
+    *,
+    native_module: Literal["vertebra._redis", "vertebra._valkey"] | None = None,
+) -> int:
     """Compute the RESP cluster hash slot (0..16383) for a key string or bytes."""
     raw = key if isinstance(key, bytes) else key.encode("utf-8")
-    if native_module is not None:
-        native = import_optional(native_module)
-        if native is not None:
-            native_fn: Callable[[bytes], int] | None = (
-                getattr(native, "hash_slot", None)
-                or getattr(native, "redis_hash_slot", None)
-                or getattr(native, "valkey_hash_slot", None)
-            )
-            if callable(native_fn):
-                with contextlib.suppress(TypeError):
-                    return int(native_fn(raw))
-    start = raw.find(b"{")
-    if start != -1:
-        end = raw.find(b"}", start + 1)
-        if end != -1 and end > start + 1:
-            raw = raw[start + 1 : end]
-    return crc16_xmodem(raw, native_module=native_module) % HASH_SLOT_COUNT
+    resolved_name, native = _resolve_resp_native(native_module)
+    if resolved_name == "vertebra._valkey":
+        return int(native.valkey_hash_slot(raw))
+    return int(native.hash_slot(raw))
 
 
 def parse_cluster_redirect(
     error_message: str | bytes,
     *,
-    native_module: str | None = None,
+    native_module: Literal["vertebra._redis", "vertebra._valkey"] | None = None,
 ) -> ClusterRedirect | None:
     """Parse a RESP Cluster MOVED or ASK redirection error."""
-    if native_module is not None:
-        native = import_optional(native_module)
-        if native is not None:
-            native_fn: Callable[[str], tuple[str, int, str, int] | None] | None = getattr(
-                native, "parse_cluster_redirect", None
-            )
-            if callable(native_fn):
-                msg_str = (
-                    error_message.decode("utf-8", errors="replace")
-                    if isinstance(error_message, bytes)
-                    else str(error_message)
-                )
-                with contextlib.suppress(TypeError):
-                    parsed_native = native_fn(msg_str)
-                    if parsed_native is not None:
-                        parsed_kind, slot, host, port = parsed_native
-                        return ClusterRedirect(
-                            kind="MOVED" if parsed_kind == "MOVED" else "ASK",
-                            slot=slot,
-                            host=host,
-                            port=port,
-                        )
-    text = error_message.decode("utf-8", errors="replace") if isinstance(error_message, bytes) else error_message
-    text = text.strip()
-    if text.startswith("-"):
-        text = text[1:].strip()
-    parts = text.split()
-    if len(parts) >= 3 and parts[0] in ("MOVED", "ASK"):
-        kind: Literal["MOVED", "ASK"] = "MOVED" if parts[0] == "MOVED" else "ASK"
-        with contextlib.suppress(ValueError):
-            slot = int(parts[1])
-            target = parts[2]
-            parsed_url = urlparse(f"//{target}")
-            if parsed_url.hostname and parsed_url.port:
-                return ClusterRedirect(
-                    kind=kind,
-                    slot=slot,
-                    host=parsed_url.hostname,
-                    port=parsed_url.port,
-                )
-    return None
-
-
-def _encode_resp_array(parts: list[str]) -> bytes:
-    encoded = [p.encode("utf-8") for p in parts]
-    header = f"*{len(encoded)}\r\n".encode("ascii")
-    return header + b"".join(f"${len(item)}\r\n".encode("ascii") + item + b"\r\n" for item in encoded)
+    msg_str = (
+        error_message.decode("utf-8", errors="replace") if isinstance(error_message, bytes) else str(error_message)
+    )
+    _, native = _resolve_resp_native(native_module)
+    parsed = native.parse_cluster_redirect(msg_str)
+    if parsed is None:
+        return None
+    parsed_kind, slot, host, port = parsed
+    return ClusterRedirect(
+        kind="MOVED" if parsed_kind == "MOVED" else "ASK",
+        slot=slot,
+        host=host,
+        port=port,
+    )
 
 
 def is_resp_auth_rejection(exc: BaseException) -> bool:
@@ -277,18 +224,6 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
                 self, "iam_token_provider", self.iam_token_provider.with_default_scope(AZURE_REDIS_SCOPE)
             )
 
-    @staticmethod
-    def _redact_url(url: str) -> str:
-        """Return a URL representation with embedded userinfo passwords masked."""
-        if "://" in url:
-            scheme, rest = url.split("://", 1)
-            if "@" in rest:
-                userinfo, tail = rest.split("@", 1)
-                if ":" in userinfo:
-                    user, _ = userinfo.split(":", 1)
-                    return f"{scheme}://{user}:***@{tail}"
-        return url
-
     @property
     def effective_cache_capacity(self) -> int:
         """Return the configured LRU client cache capacity."""
@@ -340,21 +275,6 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
     def effective_sentinel_enabled(self) -> bool:
         """Return True when Sentinel master discovery is active."""
         return bool(self.topology == "sentinel" or (self.sentinel_nodes and self.effective_sentinel_master_name))
-
-    def _handshake_credentials(self, iam_token: str | None) -> tuple[str | None, str | None]:
-        parsed = urlparse(self.url)
-        iam_active = self.effective_iam_enabled
-        effective_password = (
-            iam_token
-            if (iam_active and iam_token is not None)
-            else (self.password if self.password is not None else parsed.password)
-        )
-        effective_user = (
-            (self.username or parsed.username or "default")
-            if iam_active
-            else (self.username if self.username is not None else parsed.username)
-        )
-        return effective_user, effective_password
 
     def build_handshake_commands(self, *, iam_token: str | None = None) -> list[bytes]:
         """Build the initial RESP3 HELLO 3 and optional CLIENT TRACKING wire commands."""
@@ -420,3 +340,71 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
         except TypeError:
             provider_key = id(db_provider)
         return (*base_key, type(db_provider).__qualname__, provider_key)
+
+    @staticmethod
+    def _redact_url(url: str) -> str:
+        """Return a URL representation with embedded userinfo passwords masked."""
+        if "://" in url:
+            scheme, rest = url.split("://", 1)
+            if "@" in rest:
+                userinfo, tail = rest.split("@", 1)
+                if ":" in userinfo:
+                    user, _ = userinfo.split(":", 1)
+                    return f"{scheme}://{user}:***@{tail}"
+        return url
+
+    def _handshake_credentials(self, iam_token: str | None) -> tuple[str | None, str | None]:
+        parsed = urlparse(self.url)
+        iam_active = self.effective_iam_enabled
+        effective_password = (
+            iam_token
+            if (iam_active and iam_token is not None)
+            else (self.password if self.password is not None else parsed.password)
+        )
+        effective_user = (
+            (self.username or parsed.username or "default")
+            if iam_active
+            else (self.username if self.username is not None else parsed.username)
+        )
+        return effective_user, effective_password
+
+
+type _RespNativeModuleName = Literal["vertebra._redis", "vertebra._valkey"]
+
+_RESP_NATIVE_MODULES: Final[tuple[_RespNativeModuleName, ...]] = ("vertebra._valkey", "vertebra._redis")
+
+
+def _resolve_resp_native(native_module: _RespNativeModuleName | None) -> tuple[_RespNativeModuleName, Any]:
+    """Return `(module_name, module)` for the requested or installed RESP companion extension."""
+    if native_module is not None:
+        if native_module == "vertebra._redis":
+            extra = "redis"
+        elif native_module == "vertebra._valkey":
+            extra = "valkey"
+        else:
+            msg = f"Unsupported RESP native module {native_module!r}; expected 'vertebra._redis' or 'vertebra._valkey'"
+            raise ValueError(msg)
+        native = import_optional(native_module)
+        if native is None:
+            raise MissingDependencyError(
+                f"vertebra-core[{extra}]",
+                install_package=f"vertebra-core[{extra}]",
+                extra=extra,
+            )
+        return native_module, native
+
+    for candidate in _RESP_NATIVE_MODULES:
+        native = import_optional(candidate)
+        if native is not None:
+            return candidate, native
+    raise MissingDependencyError(
+        "vertebra-core[valkey]",
+        install_package="vertebra-core[valkey]",
+        extra="valkey",
+    )
+
+
+def _encode_resp_array(parts: list[str]) -> bytes:
+    encoded = [p.encode("utf-8") for p in parts]
+    header = f"*{len(encoded)}\r\n".encode("ascii")
+    return header + b"".join(f"${len(item)}\r\n".encode("ascii") + item + b"\r\n" for item in encoded)

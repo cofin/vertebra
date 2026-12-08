@@ -26,14 +26,15 @@ if TYPE_CHECKING:
         AsyncDatabaseDriver,
         ThreadOffloadAsyncDatabaseDriver,
     )
+    from vertebra.db.driver._aws_auth import (
+        AwsAuroraDsqlIamTokenProvider,
+        AwsRdsIamTokenProvider,
+    )
     from vertebra.db.driver._cloud_auth import (
         AZURE_MSSQL_SCOPE,
         AZURE_MYSQL_SCOPE,
         AZURE_POSTGRES_SCOPE,
         AZURE_REDIS_SCOPE,
-        AwsAuroraDsqlIamTokenProvider,
-        AwsRdsIamTokenProvider,
-        AzureEntraTokenProvider,
         DatabaseTokenProvider,
     )
     from vertebra.db.driver._common import (
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
         BaseDatabaseConfig,
         CommonDriverMixin,
     )
+    from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
     from vertebra.db.driver._resp import (
         HASH_SLOT_COUNT,
         NON_KEY_COMMANDS,
@@ -150,8 +152,10 @@ __all__ = (
 __lazy_modules__ = [
     "vertebra._vertebra",
     "vertebra.db.driver._async",
+    "vertebra.db.driver._aws_auth",
     "vertebra.db.driver._cloud_auth",
     "vertebra.db.driver._common",
+    "vertebra.db.driver._entra_auth",
     "vertebra.db.driver._resp",
     "vertebra.db.driver._sync",
     "vertebra.db.driver.capabilities",
@@ -182,9 +186,9 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "AsyncPipeline": ("vertebra.db.driver.capabilities", "AsyncPipeline"),
     "AsyncPipelineCapable": ("vertebra.db.driver.capabilities", "AsyncPipelineCapable"),
     "AsyncQueueStore": ("vertebra.db.driver.capabilities", "AsyncQueueStore"),
-    "AwsAuroraDsqlIamTokenProvider": ("vertebra.db.driver._cloud_auth", "AwsAuroraDsqlIamTokenProvider"),
-    "AwsRdsIamTokenProvider": ("vertebra.db.driver._cloud_auth", "AwsRdsIamTokenProvider"),
-    "AzureEntraTokenProvider": ("vertebra.db.driver._cloud_auth", "AzureEntraTokenProvider"),
+    "AwsAuroraDsqlIamTokenProvider": ("vertebra.db.driver._aws_auth", "AwsAuroraDsqlIamTokenProvider"),
+    "AwsRdsIamTokenProvider": ("vertebra.db.driver._aws_auth", "AwsRdsIamTokenProvider"),
+    "AzureEntraTokenProvider": ("vertebra.db.driver._entra_auth", "AzureEntraTokenProvider"),
     "BaseDatabaseConfig": ("vertebra.db.driver._common", "BaseDatabaseConfig"),
     "ClusterRedirect": ("vertebra.db.driver._resp", "ClusterRedirect"),
     "CommonDriverMixin": ("vertebra.db.driver._common", "CommonDriverMixin"),

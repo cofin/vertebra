@@ -6,7 +6,7 @@ title: "Cut over-checks and duplication in SQLAlchemy extension"
 description: "Delete dead code in dialects/spanner.py, narrow exception handling and attribute reads in dialects/mysql.py, drop ensure_module/getattr probes in alembic/hooks.py, type alembic/ops.py, and deduplicate types.py helpers."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on: []
@@ -35,13 +35,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: d1a5a1ea
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "SQLAlchemy spanner/mysql/alembic/types cleaned, 376 passed, ruff/mypy/pyright 0 errors"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: d1a5a1ea
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md

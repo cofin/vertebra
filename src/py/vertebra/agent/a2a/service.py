@@ -94,8 +94,8 @@ from vertebra.agent.core.sse import (
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import SyncCacheStore
+from vertebra.cache._keys import parse_url_scheme
 from vertebra.cache._prefix import resolve_relative_key_prefix
-from vertebra.cache._sync import _parse_url_scheme
 from vertebra.utils.http_client import AsyncHttpClient, HttpClientError
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
 
@@ -175,7 +175,7 @@ class A2AConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     def __post_init__(self) -> None:
         """Validate cache URL scheme and positive integer task retention and capacity limits."""
         if self.cache_url is not None:
-            _parse_url_scheme(self.cache_url)
+            parse_url_scheme(self.cache_url)
         require_positive_int(self.max_tasks, "A2AConfig.max_tasks")
         require_positive_int(self.task_ttl_seconds, "A2AConfig.task_ttl_seconds")
 

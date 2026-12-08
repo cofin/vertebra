@@ -9,7 +9,7 @@ import socket
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 
@@ -56,6 +56,14 @@ class _RecordingBroker:
     def __init__(self) -> None:
         self.published: list[tuple[str, bytes]] = []
         self.invalidated: list[list[str]] = []
+
+    def acquire(self, *, bind_key: str | None = None, worker_id: int = 0) -> None:
+        """Satisfy SyncBrokerLeaseSource without issuing a lease."""
+        _ = (bind_key, worker_id)
+
+    def quarantine(self, lease: object, /) -> None:
+        """Satisfy SyncBrokerLeaseSource without quarantining."""
+        _ = lease
 
     def publish(self, channel: str, payload: bytes) -> None:
         """Record a published message on channel."""
@@ -821,7 +829,7 @@ def test_redis_and_valkey_core_reexport_shared_resp_types_and_constants() -> Non
             "user:{42}:profile",
             "MOVED 3999 127.0.0.1:6381",
             ClusterRedirect(kind="MOVED", slot=3999, host="127.0.0.1", port=6381),
-            id="pure-python-moved",
+            id="default-auto-resolved-moved",
         ),
         pytest.param(
             "vertebra._redis",
@@ -839,19 +847,51 @@ def test_redis_and_valkey_core_reexport_shared_resp_types_and_constants() -> Non
         ),
     ],
 )
-def test_shared_resp_helpers_match_pure_python_and_native_paths(
-    native_module: str | None,
+def test_shared_resp_helpers_dispatch_to_native_modules(
+    native_module: Literal["vertebra._redis", "vertebra._valkey"] | None,
     key: str,
     redirect_msg: str,
     expected_redirect: ClusterRedirect,
 ) -> None:
-    """Shared _resp helpers must match across pure-Python and native module dispatch."""
+    """Shared _resp helpers dispatch across default auto-resolution and explicit native companion modules."""
     assert shared_resp_mod.crc16_xmodem(b"123456789", native_module=native_module) == 0x31C3
     assert shared_resp_mod.hash_slot(key, native_module=native_module) == hash_slot(b"42")
     parsed = shared_resp_mod.parse_cluster_redirect(redirect_msg, native_module=native_module)
     assert parsed == expected_redirect
     assert isinstance(parsed, ClusterRedirect)
     assert ClusterRedirect.parse(redirect_msg) == expected_redirect
+
+
+def test_shared_resp_helpers_fallback_between_companions_and_raise_when_both_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default native_module auto-resolves installed companion and raises MissingDependencyError when both are absent."""
+    monkeypatch.setitem(sys.modules, "vertebra._valkey", None)
+    reset_dependency_cache("vertebra._valkey")
+    try:
+        assert shared_resp_mod.crc16_xmodem(b"123456789") == 0x31C3
+        assert shared_resp_mod.hash_slot("{user}1") == shared_resp_mod.hash_slot(
+            "{user}1", native_module="vertebra._redis"
+        )
+        assert shared_resp_mod.parse_cluster_redirect("MOVED 3999 127.0.0.1:6381") == ClusterRedirect(
+            kind="MOVED", slot=3999, host="127.0.0.1", port=6381
+        )
+        with pytest.raises(MissingDependencyError) as valkey_exc:
+            shared_resp_mod.hash_slot("{user}1", native_module="vertebra._valkey")
+        assert valkey_exc.value.package == "vertebra-core[valkey]"
+
+        monkeypatch.setitem(sys.modules, "vertebra._redis", None)
+        reset_dependency_cache("vertebra._redis")
+        with pytest.raises(MissingDependencyError):
+            shared_resp_mod.crc16_xmodem(b"123456789")
+        with pytest.raises(MissingDependencyError):
+            shared_resp_mod.hash_slot("{user}1")
+        with pytest.raises(MissingDependencyError):
+            shared_resp_mod.parse_cluster_redirect("MOVED 3999 127.0.0.1:6381")
+    finally:
+        monkeypatch.undo()
+        reset_dependency_cache("vertebra._valkey")
+        reset_dependency_cache("vertebra._redis")
 
 
 async def _start_mock_cluster_nodes(

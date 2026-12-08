@@ -6,7 +6,7 @@ title: "Remove dead lease and broker shapes"
 description: "Delete lease_table, slot_idx, tuple and string lease forms, transport release_lease(slot, gen, in_tx=), and the unused lease_releases_itself method."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on: []
@@ -34,13 +34,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: 0d5abf2a
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "lease_table/slot_idx/lease_releases_itself removed, 461 passed, ruff/mypy/pyright 0 errors"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: 0d5abf2a
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md

@@ -39,90 +39,9 @@ __all__ = (
 type VectorStorageFormat = Literal["float32", "float64", "int8", "binary"]
 type VectorDistanceMetric = Literal["cosine", "l2", "inner_product"]
 
-_PGVECTOR_OPERATORS: dict[str, str] = {
-    "cosine": "<=>",
-    "l2": "<->",
-    "l1": "<+>",
-    "inner_product": "<#>",
-}
-
-_ORACLE_METRICS: dict[str, str] = {
-    "cosine": "COSINE",
-    "l2": "EUCLIDEAN",
-    "l1": "MANHATTAN",
-    "inner_product": "DOT",
-}
-
-_MYSQL_DISTANCE_FUNCTIONS: dict[str, str] = {
-    "cosine": "DISTANCE_COSINE",
-    "l2": "DISTANCE_EUCLIDEAN",
-    "inner_product": "DISTANCE_DOT",
-}
-
-_GCP_DISTANCE_FUNCTIONS: dict[str, str] = {
-    "cosine": "COSINE_DISTANCE",
-    "l2": "EUCLIDEAN_DISTANCE",
-    "inner_product": "DOT_PRODUCT",
-}
-
-_SPANNER_APPROX_FUNCTIONS: dict[str, str] = {
-    "cosine": "APPROX_COSINE_DISTANCE",
-    "l2": "APPROX_EUCLIDEAN_DISTANCE",
-    "inner_product": "APPROX_DOT_PRODUCT",
-}
-
-
-class _VectorDistance(ColumnElement[float]):
-    """Dialect-deferred vector distance expression returning a float column element."""
-
-    inherit_cache = True
-    _traverse_internals = [
-        ("left", InternalTraversal.dp_clauseelement),
-        ("right", InternalTraversal.dp_clauseelement),
-        ("metric", InternalTraversal.dp_string),
-        ("approximate", InternalTraversal.dp_boolean),
-        ("options_json", InternalTraversal.dp_string),
-    ]
-
-    def __init__(
-        self,
-        left: ColumnElement[Any],
-        right: ColumnElement[Any],
-        metric: str,
-        *,
-        approximate: bool = False,
-        options_json: str = "",
-    ) -> None:
-        """Initialize a dialect-deferred vector distance AST node."""
-        self.left = left
-        self.right = right
-        self.metric = metric
-        self.approximate = approximate
-        self.options_json = options_json
-        self.type = Float()
-
 
 class _VectorComparator(UserDefinedType.Comparator[Any]):
     """Dialect-aware vector distance operators for similarity search."""
-
-    def _distance(
-        self,
-        other: Sequence[float] | ColumnElement[Any],
-        metric: str,
-        *,
-        approximate: bool = False,
-        options_json: str = "",
-    ) -> _VectorDistance:
-        operand: ColumnElement[Any] = (
-            other if isinstance(other, ColumnElement) else literal([float(v) for v in other], type_=self.type)
-        )
-        return _VectorDistance(
-            self.expr,
-            operand,
-            metric,
-            approximate=approximate,
-            options_json=options_json,
-        )
 
     def cosine_distance(self, other: Sequence[float] | ColumnElement[Any]) -> _VectorDistance:
         """Build a cosine distance SQL expression."""
@@ -161,18 +80,24 @@ class _VectorComparator(UserDefinedType.Comparator[Any]):
             options_json=options_json,
         )
 
-
-def _decode_text_vector(value: str) -> list[float]:
-    trimmed = value.strip().lstrip("[").rstrip("]")
-    if not trimmed:
-        return []
-    try:
-        decoded = decode_json(f"[{trimmed}]")
-        if isinstance(decoded, list):
-            return [float(x) for x in decoded]
-    except Exception:
-        pass
-    return [float(item) for item in trimmed.split(",") if item.strip()]
+    def _distance(
+        self,
+        other: Sequence[float] | ColumnElement[Any],
+        metric: str,
+        *,
+        approximate: bool = False,
+        options_json: str = "",
+    ) -> _VectorDistance:
+        operand: ColumnElement[Any] = (
+            other if isinstance(other, ColumnElement) else literal([float(v) for v in other], type_=self.type)
+        )
+        return _VectorDistance(
+            self.expr,
+            operand,
+            metric,
+            approximate=approximate,
+            options_json=options_json,
+        )
 
 
 class Vector(UserDefinedType[Any]):
@@ -370,19 +295,7 @@ class PgVector(UserDefinedType[Any]):
     def bind_processor(self, dialect: Dialect | Any) -> Any:
         """Return bind processor converting sequence of floats to pgvector string."""
         _ = dialect
-
-        def _process(value: Any) -> Any:
-            if value is None:
-                return None
-            if isinstance(value, _vertebra.VectorView):
-                return "[" + ",".join(str(float(x)) for x in value.to_list()) + "]"
-            if isinstance(value, (list, tuple)):
-                return "[" + ",".join(str(float(x)) for x in value) + "]"
-            if isinstance(value, str):
-                return value
-            return "[" + ",".join(str(float(x)) for x in value) + "]"
-
-        return _process
+        return _bind_pgvector_text
 
     def result_processor(self, dialect: Dialect | Any, coltype: Any) -> Any:
         """Return result processor converting pgvector result to list of floats."""
@@ -444,19 +357,7 @@ class HalfVector(UserDefinedType[Any]):
     def bind_processor(self, dialect: Dialect | Any) -> Any:
         """Return bind processor converting sequence of floats to halfvec string."""
         _ = dialect
-
-        def _process(value: Any) -> Any:
-            if value is None:
-                return None
-            if isinstance(value, _vertebra.VectorView):
-                return "[" + ",".join(str(float(x)) for x in value.to_list()) + "]"
-            if isinstance(value, (list, tuple)):
-                return "[" + ",".join(str(float(x)) for x in value) + "]"
-            if isinstance(value, str):
-                return value
-            return "[" + ",".join(str(float(x)) for x in value) + "]"
-
-        return _process
+        return _bind_pgvector_text
 
     def result_processor(self, dialect: Dialect | Any, coltype: Any) -> Any:
         """Return result processor converting halfvec result to list of floats."""
@@ -686,32 +587,12 @@ class BigQueryGeography(UserDefinedType[Any]):
     def bind_processor(self, dialect: Dialect | Any) -> Any:
         """Return bind processor converting spatial payload to WKT string."""
         _ = dialect
-
-        def _process(value: Any) -> str | None:
-            if value is None:
-                return None
-            if isinstance(value, str):
-                return value
-            if isinstance(value, (bytes, bytearray)):
-                return bytes(value).decode("utf-8")
-            return str(value)
-
-        return _process
+        return _coerce_geography_wkt
 
     def result_processor(self, dialect: Dialect | Any, coltype: Any) -> Any:
         """Return result processor converting GEOGRAPHY to WKT string."""
         _ = (dialect, coltype)
-
-        def _process(value: Any) -> str | None:
-            if value is None:
-                return None
-            if isinstance(value, str):
-                return value
-            if isinstance(value, (bytes, bytearray)):
-                return bytes(value).decode("utf-8")
-            return str(value)
-
-        return _process
+        return _coerce_geography_wkt
 
 
 class MsgspecJSON(TypeDecorator[Any]):
@@ -767,16 +648,11 @@ class MsgspecJSON(TypeDecorator[Any]):
         _ = dialect
         if value is None or isinstance(value, (dict, list)):
             return value
-        if isinstance(value, memoryview):
+        if isinstance(value, (bytes, bytearray, memoryview)):
             raw = bytes(value)
             if raw.startswith(b"\x01"):
                 raw = raw[1:]
             return decode_json(raw)
-        if isinstance(value, (bytes, bytearray)):
-            raw_b = bytes(value)
-            if raw_b.startswith(b"\x01"):
-                raw_b = raw_b[1:]
-            return decode_json(raw_b)
         if isinstance(value, str):
             return decode_json(value)
         return value
@@ -793,6 +669,102 @@ class MsgspecJSON(TypeDecorator[Any]):
         if base == "mssql":
             return "NVARCHAR(MAX)"
         return "JSON"
+
+
+_PGVECTOR_OPERATORS: dict[str, str] = {
+    "cosine": "<=>",
+    "l2": "<->",
+    "l1": "<+>",
+    "inner_product": "<#>",
+}
+
+_ORACLE_METRICS: dict[str, str] = {
+    "cosine": "COSINE",
+    "l2": "EUCLIDEAN",
+    "l1": "MANHATTAN",
+    "inner_product": "DOT",
+}
+
+_MYSQL_DISTANCE_FUNCTIONS: dict[str, str] = {
+    "cosine": "DISTANCE_COSINE",
+    "l2": "DISTANCE_EUCLIDEAN",
+    "inner_product": "DISTANCE_DOT",
+}
+
+_GCP_DISTANCE_FUNCTIONS: dict[str, str] = {
+    "cosine": "COSINE_DISTANCE",
+    "l2": "EUCLIDEAN_DISTANCE",
+    "inner_product": "DOT_PRODUCT",
+}
+
+_SPANNER_APPROX_FUNCTIONS: dict[str, str] = {
+    "cosine": "APPROX_COSINE_DISTANCE",
+    "l2": "APPROX_EUCLIDEAN_DISTANCE",
+    "inner_product": "APPROX_DOT_PRODUCT",
+}
+
+
+class _VectorDistance(ColumnElement[float]):
+    """Dialect-deferred vector distance expression returning a float column element."""
+
+    inherit_cache = True
+    _traverse_internals = [
+        ("left", InternalTraversal.dp_clauseelement),
+        ("right", InternalTraversal.dp_clauseelement),
+        ("metric", InternalTraversal.dp_string),
+        ("approximate", InternalTraversal.dp_boolean),
+        ("options_json", InternalTraversal.dp_string),
+    ]
+
+    def __init__(
+        self,
+        left: ColumnElement[Any],
+        right: ColumnElement[Any],
+        metric: str,
+        *,
+        approximate: bool = False,
+        options_json: str = "",
+    ) -> None:
+        """Initialize a dialect-deferred vector distance AST node."""
+        self.left = left
+        self.right = right
+        self.metric = metric
+        self.approximate = approximate
+        self.options_json = options_json
+        self.type = Float()
+
+
+def _decode_text_vector(value: str) -> list[float]:
+    trimmed = value.strip().lstrip("[").rstrip("]")
+    if not trimmed:
+        return []
+    try:
+        decoded = decode_json(f"[{trimmed}]")
+        if isinstance(decoded, list):
+            return [float(x) for x in decoded]
+    except Exception:
+        pass
+    return [float(item) for item in trimmed.split(",") if item.strip()]
+
+
+def _bind_pgvector_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, _vertebra.VectorView):
+        return "[" + ",".join(str(float(x)) for x in value.to_list()) + "]"
+    if isinstance(value, str):
+        return value
+    return "[" + ",".join(str(float(x)) for x in value) + "]"
+
+
+def _coerce_geography_wkt(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8")
+    return str(value)
 
 
 @compiles(_VectorDistance)

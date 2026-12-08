@@ -18,13 +18,11 @@ from vertebra.db.dialer._base import (
     parse_connector_retry_delay,
     validate_connector_retry_config,
 )
-from vertebra.db.driver._cloud_auth import (
-    AZURE_MYSQL_SCOPE,
-    AwsRdsIamTokenProvider,
-    AzureEntraTokenProvider,
-    is_loopback_host,
-)
+from vertebra.db.driver._auth_http import is_loopback_host
+from vertebra.db.driver._aws_auth import AwsRdsIamTokenProvider
+from vertebra.db.driver._cloud_auth import AZURE_MYSQL_SCOPE
 from vertebra.db.driver._common import MYSQL_DIALECT_TAG, BaseDatabaseConfig
+from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
 

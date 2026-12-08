@@ -6,7 +6,7 @@ title: "Pin DBAPI caller-driver ownership with regression tests"
 description: "Write regression tests that decide whether SyncDBAPIConnection and AsyncDBAPIConnection close a caller-supplied driver, then make code and docstrings match."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -35,13 +35,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: 739afedd
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "caller-driver ownership transfer confirmed & pinned with 4 regression cases, 164 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: 739afedd
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md

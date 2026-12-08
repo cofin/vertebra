@@ -136,17 +136,9 @@ SCHEME_REGISTRY: dict[str, type[AnyDatabaseConfig]] = {
 BROKER_NAME_ENV: Final = "VERTEBRA_BROKER_SHM_NAME"
 """Environment variable naming the shared-memory broker segment a process tree shares."""
 
-_BROKER_ATTACH_ERRORS: Final = (OSError, RuntimeError, TimeoutError, ValueError)
-
-_logger = logging.getLogger(__name__)
-
 
 class DatabaseRegistry:
     """Named registry of configured database, cache, analytics, and cloud dialer instances."""
-
-    _DEFAULT_REGISTRY: ClassVar[DatabaseRegistry | None] = None
-    _DEFAULT_BROKER: ClassVar[Any] = None
-    _CLASS_LOCK: ClassVar[threading.RLock] = threading.RLock()
 
     __slots__ = (
         "_broker",
@@ -159,6 +151,10 @@ class DatabaseRegistry:
         "_shared_sync_drivers",
         "_sync_drivers",
     )
+
+    _DEFAULT_REGISTRY: ClassVar[DatabaseRegistry | None] = None
+    _DEFAULT_BROKER: ClassVar[Any] = None
+    _CLASS_LOCK: ClassVar[threading.RLock] = threading.RLock()
 
     def __init__(self, *, broker: Any = None) -> None:
         self._configs: dict[str, AnyDatabaseConfig | BaseDatabaseConfig] = {}
@@ -339,14 +335,11 @@ class DatabaseRegistry:
                 return SyncCloudSQLDialer(config) if sync else AsyncCloudSQLDialer(config)
             return SyncAlloyDBDialer(config) if sync else AsyncAlloyDBDialer(config)
 
-        return cast(
-            "SyncCloudSQLDialer | AsyncCloudSQLDialer | SyncAlloyDBDialer | AsyncAlloyDBDialer",
-            self._get_or_create_shared(
-                self._shared_dialers,
-                key,
-                ("dialer", *key),
-                _build,
-            ),
+        return self._get_or_create_shared(
+            self._shared_dialers,
+            key,
+            ("dialer", *key),
+            _build,
         )
 
     def get_shared_driver(self, config_or_url: AnyDatabaseConfig | BaseDatabaseConfig | str) -> AnyDatabaseDriver:
@@ -361,15 +354,12 @@ class DatabaseRegistry:
         with contextlib.suppress(RuntimeError):
             loop_id = id(asyncio.get_running_loop())
         key = (*base_key, loop_id)
-        return cast(
-            "AnyDatabaseDriver",
-            self._get_or_create_shared(
-                self._shared_async_drivers,
-                key,
-                ("async", *key),
-                lambda: self._build_async_driver(config),
-                is_alive=self._is_driver_open,
-            ),
+        return self._get_or_create_shared(
+            self._shared_async_drivers,
+            key,
+            ("async", *key),
+            lambda: self._build_async_driver(config),
+            is_alive=self._is_driver_open,
         )
 
     def get_shared_sync_driver(
@@ -383,15 +373,12 @@ class DatabaseRegistry:
         key = config.pool_key()
         if key is None:
             return self._build_sync_driver(config)
-        return cast(
-            "AnySyncDatabaseDriver",
-            self._get_or_create_shared(
-                self._shared_sync_drivers,
-                key,
-                ("sync", *key),
-                lambda: self._build_sync_driver(config),
-                is_alive=self._is_driver_open,
-            ),
+        return self._get_or_create_shared(
+            self._shared_sync_drivers,
+            key,
+            ("sync", *key),
+            lambda: self._build_sync_driver(config),
+            is_alive=self._is_driver_open,
         )
 
     @staticmethod
@@ -399,15 +386,15 @@ class DatabaseRegistry:
         """Return True when a cached driver has not been marked closed."""
         return not getattr(driver, "_closed", False) and not getattr(driver, "closed", False)
 
-    def _get_or_create_shared(
+    def _get_or_create_shared[T](
         self,
-        cache: dict[tuple[Any, ...], Any],
+        cache: dict[tuple[Any, ...], T],
         key: tuple[Any, ...],
         lock_key: tuple[Any, ...],
-        builder: Callable[[], Any],
+        builder: Callable[[], T],
         *,
-        is_alive: Callable[[Any], bool] | None = None,
-    ) -> Any:
+        is_alive: Callable[[T], bool] | None = None,
+    ) -> T:
         """Lookup or construct a shared registry entry under a per-key lock without blocking warm reads."""
         with self._lock:
             cached = cache.get(key)
@@ -546,3 +533,8 @@ def provide_driver(
         return reg.get_shared_sync_driver(name_or_config) if sync else reg.get_shared_driver(name_or_config)
     msg = f"Unsupported driver target: {type(name_or_config)!r}"
     raise TypeError(msg)
+
+
+_BROKER_ATTACH_ERRORS: Final = (OSError, RuntimeError, TimeoutError, ValueError)
+
+_logger = logging.getLogger(__name__)

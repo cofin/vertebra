@@ -1710,3 +1710,77 @@ async def test_async_dbapi_getattr_does_not_shadow_cursor() -> None:
         assert conn.cursor.keywords == {"lazy_begin": True}
     finally:
         await conn.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_dbapi_close_ownership_of_supplied_driver(mode: str) -> None:
+    """Verify closing a DBAPI connection closes a caller-supplied driver."""
+    if mode == "sync":
+        driver = SyncSQLiteDriver()
+        conn = SyncDBAPIConnection(driver=driver, share_pool=False)
+        assert conn.driver is cast("Any", driver)
+        assert driver.closed is False
+        conn.close()
+        assert conn.closed is True
+        assert driver.closed is True
+        return
+
+    async_driver = AsyncSQLiteDriver()
+    async_conn = AsyncDBAPIConnection(driver=async_driver, share_pool=False)
+    assert async_conn.driver is cast("Any", async_driver)
+    assert async_driver.closed is False
+    await async_conn.close()
+    assert async_conn.closed is True
+    assert async_driver.closed is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("share_pool", [True, False], ids=["shared_pool", "private_pool"])
+async def test_dbapi_close_ownership_of_built_driver(
+    tmp_path: Path,
+    mode: str,
+    share_pool: bool,
+) -> None:
+    """Verify built SQLite URL drivers stay open when shared via registry and close when private."""
+    url = f"sqlite:///{tmp_path / f'ownership_{mode}_{share_pool}.sqlite3'}"
+    if mode == "sync":
+        conn = SyncDBAPIConnection(url, share_pool=share_pool)
+        driver = conn.driver
+        assert isinstance(driver, SyncSQLiteDriver)
+        assert conn.config is not None
+        try:
+            if share_pool:
+                assert driver is DatabaseRegistry.default().get_shared_sync_driver(conn.config)
+            assert driver.closed is False
+            conn.close()
+            assert conn.closed is True
+            assert driver.closed is (not share_pool)
+            if share_pool:
+                assert driver.select_value("SELECT 1") == 1
+        finally:
+            if not conn.closed:
+                conn.close()
+            if share_pool and not driver.closed:
+                driver.close()
+        return
+
+    async_conn = AsyncDBAPIConnection(url, share_pool=share_pool)
+    async_driver = async_conn.driver
+    assert isinstance(async_driver, AsyncSQLiteDriver)
+    assert async_conn.config is not None
+    try:
+        if share_pool:
+            assert async_driver is DatabaseRegistry.default().get_shared_driver(async_conn.config)
+        assert async_driver.closed is False
+        await async_conn.close()
+        assert async_conn.closed is True
+        assert async_driver.closed is (not share_pool)
+        if share_pool:
+            assert await async_driver.select_value("SELECT 1") == 1
+    finally:
+        if not async_conn.closed:
+            await async_conn.close()
+        if share_pool and not async_driver.closed:
+            await async_driver.close()

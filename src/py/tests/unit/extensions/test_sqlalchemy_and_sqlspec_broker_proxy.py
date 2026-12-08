@@ -940,7 +940,7 @@ def test_broker_pool_shared_contention_dispose_creator_failure_bind_class_and_no
 async def test_async_broker_pool_shared_contention_dispose_and_real_rollback_failure(
     tmp_path: Path,
 ) -> None:
-    """Verify shared async contention, fake double dispose without quarantine_sync, and async rollback quarantine."""
+    """Verify shared async contention, minimal async double dispose, and async rollback quarantine."""
     async_db = tmp_path / "shared_async.db"
     async_url = f"sqlite+vtb_async:///{async_db}"
     async_t = AsyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
@@ -1904,3 +1904,38 @@ async def test_async_broker_pool_in_greenlet_and_unawaited_guard(tmp_path: Path)
     finally:
         await greenlet_spawn(pool.dispose)
         await transport.close()
+
+
+def test_broker_pool_rejects_non_conforming_broker_without_quarantine() -> None:
+    """Verify SyncBrokerPool, AsyncBrokerPool, bind_class, and broker_creator reject brokers lacking quarantine()."""
+
+    class _AcquireReleaseOnlyBroker:
+        def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> object:
+            _ = (bind_key, worker_id)
+            return object()
+
+        def release(self, lease_id: str) -> bool:
+            _ = lease_id
+            return True
+
+    bad_broker: Any = _AcquireReleaseOnlyBroker()
+    pattern = r"SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"
+    with pytest.raises(TypeError, match=pattern):
+        SyncBrokerPool(creator=lambda: object(), broker=bad_broker, pool_key="bad-sync")
+    with pytest.raises(TypeError, match=pattern):
+        AsyncBrokerPool(creator=lambda: object(), broker=bad_broker, pool_key="bad-async")
+    with pytest.raises(TypeError, match=pattern):
+        SyncBrokerPool.bind_class(broker=bad_broker)
+    with pytest.raises(TypeError, match=pattern):
+        broker_creator("sqlite+vtb:///:memory:", broker=bad_broker)
+
+    async def _sample_coro() -> None:
+        return None
+
+    async def _check_loop_error() -> None:
+        coro = _sample_coro()
+        with pytest.raises(ImproperConfigurationError, match="SyncBrokerLeaseSource") as exc_info:
+            SyncBrokerPool._run_coro_sync(coro)
+        assert "quarantine_sync" not in str(exc_info.value)
+
+    asyncio.run(_check_loop_error())

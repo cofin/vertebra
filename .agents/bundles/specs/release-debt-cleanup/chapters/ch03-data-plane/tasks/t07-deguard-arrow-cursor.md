@@ -6,7 +6,7 @@ title: "Remove hasattr probes from ArrowCursor"
 description: "Drop hasattr probes on the internally built native IPC cursor and pyarrow readers; keep every probe on caller-supplied SHM regions."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -29,13 +29,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
+last_verified_at: "2026-12-06T16:20:00Z"
+last_verified_commit: 2567f132
 last_reviewed_commit: null
-verification_evidence: null
+verification_evidence: "ArrowCursor internal hasattr probes removed + duck-typed SHM tests added, 2678 passed"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T16:20:00Z"
+commit: 2567f132
 sources:
   - id: scout
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-data-plane.md

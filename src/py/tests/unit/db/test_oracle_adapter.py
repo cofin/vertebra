@@ -2273,36 +2273,50 @@ def test_cursor_out_bind_no_dbapi_import_in_crate() -> None:
 class _RecordingLeaseGrant:
     """Lease grant double with slot_index and generation attributes."""
 
-    def __init__(self, slot_index: int, generation: int = 1) -> None:
+    def __init__(
+        self,
+        broker: _RecordingLeaseBroker | _AsyncRecordingLeaseBroker,
+        slot_index: int,
+        generation: int = 1,
+    ) -> None:
+        self._broker = broker
         self.slot_index = slot_index
         self.generation = generation
+
+    def release(self) -> None:
+        """Release this lease grant back to its recording broker."""
+        self._broker.release(self.slot_index, self.generation)
 
 
 class _RecordingLeaseBroker:
     """Recording broker double asserting checkout-level lease acquire and release counts."""
 
     def __init__(self, *, refuse: bool = False) -> None:
-        self.acquire_calls: list[tuple[int, int, int]] = []
+        self.acquire_calls: list[tuple[str | None, int | None]] = []
         self.release_calls: list[tuple[int, int]] = []
         self.refuse = refuse
         self._next_slot = 0
 
     def acquire(
         self,
-        owner_pid: int,
-        timeout_ms: int = 5000,
-        bind_key_hash: int = 0,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
     ) -> _RecordingLeaseGrant | None:
         """Record an acquire attempt and return ``None`` on refusal, as the native broker does at its timeout."""
-        self.acquire_calls.append((owner_pid, timeout_ms, bind_key_hash))
+        self.acquire_calls.append((bind_key, worker_id))
         if self.refuse:
             return None
         self._next_slot += 1
-        return _RecordingLeaseGrant(self._next_slot)
+        return _RecordingLeaseGrant(self, self._next_slot)
 
     def release(self, slot_index: int, generation: int) -> None:
         """Record a release call for the given slot and generation."""
         self.release_calls.append((slot_index, generation))
+
+    def quarantine(self, lease: Any, /) -> None:
+        """Record quarantine for protocol conformance."""
+        _ = lease
 
 
 @pytest.mark.parametrize(
@@ -2513,8 +2527,16 @@ def test_sync_oracle_driver_lease_pool_attach_failure_releases_client() -> None:
     pool = SyncOraclePool(native_pool=raw_pool)
 
     class _AsyncBroker:
-        async def acquire(self, owner_pid: int, timeout_ms: int = 5000) -> Any:
-            return (owner_pid, timeout_ms)
+        async def acquire(
+            self,
+            *,
+            bind_key: str | None = "default",
+            worker_id: int | None = None,
+        ) -> Any:
+            return (bind_key, worker_id)
+
+        async def quarantine(self, lease: Any, /) -> None:
+            _ = lease
 
     driver = SyncOracleDriver(pool=pool, broker=_AsyncBroker())
     with pytest.raises(InterfaceError, match="Async broker transport"):
@@ -2569,26 +2591,30 @@ class _AsyncRecordingLeaseBroker:
     def __init__(self, *, refuse: bool = False) -> None:
         self.refuse = refuse
         self._next_slot = 0
-        self.acquire_calls: list[tuple[int, int, int]] = []
+        self.acquire_calls: list[tuple[str | None, int | None]] = []
         self.release_calls: list[tuple[int, int]] = []
 
     async def acquire(
         self,
-        owner_pid: int,
-        timeout_ms: int = 5000,
-        bind_key_hash: int = 0,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
     ) -> _RecordingLeaseGrant | None:
         """Record an async acquire attempt and return ``None`` on refusal or a grant."""
         await asyncio.sleep(0)
-        self.acquire_calls.append((owner_pid, timeout_ms, bind_key_hash))
+        self.acquire_calls.append((bind_key, worker_id))
         if self.refuse:
             return None
         self._next_slot += 1
-        return _RecordingLeaseGrant(self._next_slot)
+        return _RecordingLeaseGrant(self, self._next_slot)
 
     def release(self, slot_index: int, generation: int) -> None:
         """Record a release call for the given slot and generation."""
         self.release_calls.append((slot_index, generation))
+
+    async def quarantine(self, lease: Any, /) -> None:
+        """Record quarantine for protocol conformance."""
+        _ = lease
 
 
 @pytest.mark.parametrize(
