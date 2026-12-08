@@ -407,7 +407,7 @@ markers = [
 filterwarnings = [
     "ignore:Legacy A2A tracing is deprecated:DeprecationWarning:a2a\\.utils\\.telemetry",
     "ignore:'MultiCommand' is deprecated:DeprecationWarning:rich_click",
-    "ignore:`use_(rich_)?markdown=` will be deprecated:PendingDeprecationWarning",
+    "ignore:`use_(rich_)?mark(down|up)=` will be deprecated:PendingDeprecationWarning",
     "ignore:invalid character '\\+' in URL-safe Base64 data:FutureWarning:google\\.protobuf\\.json_format",
 ]
 

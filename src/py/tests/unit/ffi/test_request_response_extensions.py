@@ -85,9 +85,9 @@ def test_response_append_header_rejects_invalid_names(bad_name: str) -> None:
     ["ok\r\nX-Injected: 1", "line1\nline2", "line1\rline2", "null\0byte"],
 )
 def test_response_append_header_rejects_crlf_and_nul_values(bad_value: str) -> None:
-    """`Response.append_header` rejects CR, LF, and NUL bytes in header values."""
+    """`Response.append_header` rejects control bytes such as CR, LF, and NUL in header values."""
     resp = Response(200, b"ok")
-    with pytest.raises(ValueError, match="CR, LF, or NUL"):
+    with pytest.raises(ValueError, match="header value must not contain control bytes"):
         resp.append_header("x-test", bad_value)
 
 
@@ -142,8 +142,8 @@ def test_response_set_header_rejects_invalid_names(bad_name: str) -> None:
     ["ok\r\nX-Injected: 1", "line1\nline2", "line1\rline2", "null\0byte"],
 )
 def test_response_set_header_rejects_crlf_and_nul_values(bad_value: str) -> None:
-    """`Response.set_header` rejects CR, LF, and NUL bytes without removing existing headers."""
+    """`Response.set_header` rejects control bytes without removing existing headers."""
     resp = Response(200, b"ok", headers=[("Content-Security-Policy", "default-src 'self'")])
-    with pytest.raises(ValueError, match="CR, LF, or NUL"):
+    with pytest.raises(ValueError, match="header value must not contain control bytes"):
         resp.set_header("content-security-policy", bad_value)
     assert resp.headers == [(b"Content-Security-Policy", b"default-src 'self'")]

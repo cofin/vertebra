@@ -749,23 +749,24 @@ def fan_out_plan(
 @pytest.mark.anyio
 async def test_ready_steps_dispatch_concurrently(owner: AgentContext) -> None:
     events: list[tuple[str, int]] = []
+    all_entered = anyio.Event()
 
     async def work(value: int) -> int:
         events.append(("enter", value))
-        await anyio.sleep(0.02)
+        if len(events) == 10:
+            all_entered.set()
+        await all_entered.wait()
         events.append(("exit", value))
         return value
 
     plan, actions = fan_out_plan("parallel", 10, Tool(work))
-    started = anyio.current_time()
-    result = await WorkflowEngine().run_plan(
-        plan, actions=actions, store=MemoryWorkflowCheckpointStore(), context=owner, run_id="parallel"
-    )
-    elapsed = anyio.current_time() - started
+    with anyio.fail_after(2.0):
+        result = await WorkflowEngine().run_plan(
+            plan, actions=actions, store=MemoryWorkflowCheckpointStore(), context=owner, run_id="parallel"
+        )
     assert result.status == "completed"
     assert result.node_outputs == {f"p{index:02d}": index for index in range(10)}
     assert [kind for kind, _ in events[:10]] == ["enter"] * 10
-    assert elapsed < 0.15
 
 
 @pytest.mark.anyio
