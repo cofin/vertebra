@@ -122,6 +122,9 @@ class Vector(UserDefinedType[Any]):
     ) -> None:
         """Initialize dense vector column type with dimensions, precision, and column name."""
         resolved_dim = dim if dim is not None else dimensions
+        if resolved_dim is not None and (isinstance(resolved_dim, bool) or resolved_dim <= 0):
+            msg = f"Vector dimensions must be a positive integer, got {resolved_dim!r}"
+            raise ValueError(msg)
         resolved_prec = storage_format if storage_format is not None else precision
         self.dimensions = resolved_dim
         self.precision: VectorStorageFormat = resolved_prec

@@ -367,11 +367,13 @@ def _publish(stage: Path, output: Path, previous: Path) -> None:
     try:
         _remove_tree_if_present(output)
         _place_tree(stage, output)
-    except Exception:
+    except BaseException:
         if had_output:
-            _restore_output(previous, output)
+            with contextlib.suppress(OSError):
+                _restore_output(previous, output)
         else:
-            _remove_tree_if_present(output)
+            with contextlib.suppress(OSError):
+                _remove_tree_if_present(output)
         raise
 
 
@@ -383,8 +385,9 @@ def _backup_output(output: Path, previous: Path) -> None:
             raise
         try:
             shutil.copytree(output, previous, symlinks=True)
-        except Exception:
-            _remove_tree_if_present(previous)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                _remove_tree_if_present(previous)
             raise
 
 

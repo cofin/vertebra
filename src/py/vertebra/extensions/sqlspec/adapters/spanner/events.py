@@ -402,7 +402,24 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
             msg = f"Spanner events extension config '{key}' must be a string"
             raise ImproperConfigurationError(msg)
         cleaned = value.strip()
-        return cleaned or None
+        if not cleaned:
+            return None
+        if any(token in cleaned for token in (";", "--", "/*", "*/")) or "\x00" in cleaned:
+            msg = f"Spanner events extension config '{key}' contains forbidden SQL tokens"
+            raise ImproperConfigurationError(msg)
+        depth = 0
+        for ch in cleaned:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    msg = f"Spanner events extension config '{key}' has unbalanced parentheses"
+                    raise ImproperConfigurationError(msg)
+        if depth != 0:
+            msg = f"Spanner events extension config '{key}' has unbalanced parentheses"
+            raise ImproperConfigurationError(msg)
+        return cleaned
 
     @staticmethod
     def _encode_payload_bytes(payload: Any) -> bytes:
