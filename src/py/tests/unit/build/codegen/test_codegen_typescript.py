@@ -696,11 +696,15 @@ def test_generated_routes_ts_passes_strict_tsc_and_runtime_checks(tmp_path: Path
     app.add_route(Route(method="WEBSOCKET", path="/ws/events", handler=events_stream, name="ws:events"))
 
     routes = RouteCollector().collect(app)
-    populated_ts = render_routes_ts(routes)
+    populated_ts = render_routes_ts(routes, csrf_cookie_name="app_csrf", csrf_header_name="x-app-csrf")
+    assert 'export const CSRF_COOKIE_NAME = "app_csrf";' in populated_ts
+    assert 'export const CSRF_HEADER_NAME = "x-app-csrf";' in populated_ts
     assert '"legacy.detail": { readonly id: string };' in populated_ts
     assert '"api.custom": Record<string, never>;' in populated_ts
     assert '"proto.key": { readonly toString: string };' in populated_ts
     empty_ts = render_routes_ts([])
+    assert 'export const CSRF_COOKIE_NAME = "vtb_csrf";' in empty_ts
+    assert 'export const CSRF_HEADER_NAME = "x-csrf-token";' in empty_ts
     types_dts = TypeScriptGenerator().generate(routes)
 
     populated_file = tmp_path / "routes.ts"
@@ -714,8 +718,26 @@ def test_generated_routes_ts_passes_strict_tsc_and_runtime_checks(tmp_path: Path
     consumer_file.write_text(
         textwrap.dedent(
             """
-            import { createRoutes, route, wsUrl } from "./routes.ts";
+            import {
+              CSRF_COOKIE_NAME,
+              CSRF_HEADER_NAME,
+              type RouteName,
+              createRoutes,
+              getRouteNames,
+              hasRoute,
+              isRoute,
+              route,
+              toRoute,
+              wsUrl,
+            } from "./routes.ts";
 
+            const cookieName: string = CSRF_COOKIE_NAME;
+            const headerName: string = CSRF_HEADER_NAME;
+            const allNames: RouteName[] = getRouteNames();
+            const maybeName: RouteName | null = toRoute("/users/42");
+            const matched: boolean = isRoute("/users/42", "users:*");
+            const checkName: string = "health";
+            const narrowed: RouteName | null = hasRoute(checkName) ? checkName : null;
             const a: string = route("health");
             const b: string = route("health", undefined, { query: { verbose: true, skip: null } });
             const c: string = route("users:detail", { id: 42 });
@@ -742,7 +764,7 @@ def test_generated_routes_ts_passes_strict_tsc_and_runtime_checks(tmp_path: Path
             // @ts-expect-error unknown route name
             route("does.not.exist");
 
-            void [a, b, c, d, e, f, g, h, i, j, k, w1, w2, c1, c2];
+            void [cookieName, headerName, allNames, maybeName, matched, narrowed, a, b, c, d, e, f, g, h, i, j, k, w1, w2, c1, c2];
             """
         ),
         encoding="utf-8",
@@ -776,9 +798,19 @@ def test_generated_routes_ts_passes_strict_tsc_and_runtime_checks(tmp_path: Path
         runtime_check.write_text(
             textwrap.dedent(
                 """
-                import { createRoutes, route, wsUrl } from "./routes.ts";
+                import {
+                  CSRF_COOKIE_NAME,
+                  CSRF_HEADER_NAME,
+                  createRoutes,
+                  getRouteNames,
+                  hasRoute,
+                  isRoute,
+                  route,
+                  toRoute,
+                  wsUrl,
+                } from "./routes.ts";
 
-                function assertEqual(actual: string, expected: string): void {
+                function assertEqual(actual: string | boolean | null, expected: string | boolean | null): void {
                   if (actual !== expected) {
                     throw new Error(`Expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
                   }
@@ -800,6 +832,23 @@ def test_generated_routes_ts_passes_strict_tsc_and_runtime_checks(tmp_path: Path
                   }
                 }
 
+                assertEqual(CSRF_COOKIE_NAME, "app_csrf");
+                assertEqual(CSRF_HEADER_NAME, "x-app-csrf");
+                assertEqual(hasRoute("health"), true);
+                assertEqual(hasRoute("toString"), false);
+                assertEqual(hasRoute("missing"), false);
+                assertEqual(getRouteNames().includes("users:detail"), true);
+                assertEqual(toRoute("/health"), "health");
+                assertEqual(toRoute("https://example.com/users/42?tab=profile#bio"), "users:detail");
+                assertEqual(toRoute("/users/not-a-number"), null);
+                assertEqual(toRoute("/flags/true"), "flags.check");
+                assertEqual(toRoute("/files/docs/guide.md"), "files.read");
+                assertEqual(toRoute("/api/v1:custom"), "api.custom");
+                assertEqual(isRoute("/users/42", "users:detail"), true);
+                assertEqual(isRoute("/users/42", "users:*"), true);
+                assertEqual(isRoute("/users/42", "*"), true);
+                assertEqual(isRoute("/users/42", "flags.*"), false);
+                assertEqual(isRoute("/nonexistent", "*"), false);
                 assertEqual(route("health"), "/health");
                 assertEqual(
                   route("health", undefined, { query: { a: "1", b: 2, c: true, d: null, e: undefined } }),

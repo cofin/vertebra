@@ -8,6 +8,9 @@ generated:
   by: flow-implement
   at: "2026-11-12T02:22:54Z"
 verified:
+  - by: agent:coordinator
+    at: "2026-12-08T02:15:00Z"
+    commit: 8be11953
   - by: agent:bb-executor
     at: "2026-11-21T01:40:00Z"
     commit: 06e99fbf
@@ -39,6 +42,9 @@ sources:
   - id: pg-session-rs
     resource: src/rs/vertebra-postgres/src/session/connection_tx.rs::PostgresConnection::reset_for_pool_return
     title: CockroachDB RESET ALL / cockroach_restart and AlloyDB v1beta/v1alpha fallback contracts
+  - id: pg-notify-py
+    resource: src/py/vertebra/db/adapters/postgres/notify.py
+    title: Sync and async PostgresNotificationSource eager LISTEN and listener reuse
 ---
 
 # PostgreSQL Native Driver Limitations
@@ -56,7 +62,7 @@ sources:
 
 ### Poolers, Autocommit Reset & Idle Probes
 
-- **Session-Pinned Features Behind Poolers**: Set `direct_dsn` on [`PostgreSQLConfig`](../../../../../src/py/vertebra/db/adapters/postgres/config.py)[^pg-config-py] behind PgBouncer `transaction`/`statement` pooling so `derive_direct_config()` isolates `LISTEN/NOTIFY`, logical replication, and migrations onto direct session connections.
+- **Session-Pinned Features Behind Poolers**: Set `direct_dsn` on [`PostgreSQLConfig`](../../../../../src/py/vertebra/db/adapters/postgres/config.py)[^pg-config-py] behind PgBouncer `transaction`/`statement` pooling so `derive_direct_config()` isolates `LISTEN/NOTIFY`, logical replication, and migrations onto direct session connections. In [`notify.py`](../../../../../src/py/vertebra/db/adapters/postgres/notify.py)[^pg-notify-py], if `subscribe()` runs while `_listening` is `True` and `_listener` is `None` or closed (such as mid-dial or during reconnect), it records the validated channels into `_subscribed_channels` and returns early without blocking for the live `LISTEN` command.
 - **Autocommit Pool Reset Bypass**: Outside a transaction or tenant scope, pooled queries ([`pool.rs`](../../../../../src/rs/vertebra-postgres/src/pool.rs)) skip `DISCARD ALL` and retain prepared statements when the command ends idle with a standard tag (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `VALUES`, `SHOW`, `EXPLAIN`) and does not mention `set_config`, `advisory`, `temp`, or `unlogged`. Run session-mutating UDFs inside an explicit transaction or tenant scope so full reset occurs.
 - **Idle Liveness Probe Window**: `PostgresPool` hands out the most recently returned connection first and skips the idle-socket probe for connections returned under 1 second ago; a server disconnect in that window surfaces as a query error.
 - **Bind Rewriting**: `vertebra._postgres.compile_binds` and [`binds.py`](../../../../../src/py/vertebra/db/adapters/postgres/binds.py) rewrite `%(name)s` and `%s` placeholders to `$1..$N`, rejecting ordinary-string backslash escapes in favor of explicit `E'...'`.
@@ -80,3 +86,4 @@ sources:
 [^pg-sqlspec-py]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py::PostgresSyncConfig` — PostgreSQL SQLSpec adapter configs and `ParameterStyle.NUMERIC` driver.
 [^pg-arrow-py]: `src/py/vertebra/db/arrow.py::ArrowCursor` — Zero-copy `VTBARROW` cursor, Arrow C Stream export, and optional `pyarrow`/`polars` conversion.
 [^pg-session-rs]: `src/rs/vertebra-postgres/src/session/connection_tx.rs::PostgresConnection::reset_for_pool_return` — CockroachDB `RESET ALL` / `cockroach_restart` and AlloyDB `v1beta`/`v1alpha` fallback contracts.
+[^pg-notify-py]: `src/py/vertebra/db/adapters/postgres/notify.py` — Sync and async `PostgresNotificationSource` eager `LISTEN` and listener reuse.

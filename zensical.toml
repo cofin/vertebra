@@ -30,6 +30,7 @@ nav = [
       { "DI, Security & OpenAPI" = "usage/framework-features.md" },
       { "Passkeys, OAuth & App Associations" = "usage/native-webview-identity.md" },
       { "Queues, LiveState, Email & Telemetry" = "usage/queues-and-realtime.md" },
+      { "Migrating from Litestar" = "usage/litestar-migration.md" },
     ] },
     { "Server & Runtime" = [
       { "Server & Workers" = "usage/server-and-workers.md" },

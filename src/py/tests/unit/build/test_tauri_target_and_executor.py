@@ -1,0 +1,221 @@
+"""Tests for Tauri SPA target validation/export, lockfile-aware executor, and Vite lifecycle improvements."""
+
+import shutil
+import sys
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from vertebra.build import (
+    LOCKFILE_PRIORITY,
+    TAURI_TARGET_ENV,
+    TauriConfig,
+    TauriTargetPlan,
+    build_exec_argv,
+    build_vite_argv,
+    detect_package_manager,
+    export_tauri_spa,
+    resolve_local_bin,
+    resolve_tauri_target,
+    validate_tauri_dev_url,
+)
+from vertebra.build._vite import DevServerProcess
+from vertebra.utils.serializers import decode_json, encode_json
+
+
+def _write_tauri_project(
+    project: Path,
+    *,
+    frontend_dist_in_conf: str = "../native-dist",
+    dev_url: str | None = "http://127.0.0.1:5173",
+    toml_extra: str = "",
+) -> None:
+    (project / "src").mkdir(exist_ok=True)
+    (project / "src" / "main.ts").write_text('document.body.dataset.app = "tauri";\n', encoding="utf-8")
+    (project / "src-tauri").mkdir(exist_ok=True)
+    build_obj: dict[str, str] = {"frontendDist": frontend_dist_in_conf}
+    if dev_url is not None:
+        build_obj["devUrl"] = dev_url
+    (project / "src-tauri" / "tauri.conf.json").write_text(
+        encode_json({"productName": "VertebraDesktop", "build": build_obj}),
+        encoding="utf-8",
+    )
+    (project / "pyproject.toml").write_text(
+        f'[tool.vertebra]\nentry = "src/main.ts"\n\n[tool.vertebra.tauri]\n{toml_extra}\n',
+        encoding="utf-8",
+    )
+
+
+def test_tauri_config_load_absent_and_present(tmp_path: Path) -> None:
+    """Verify TauriConfig.load returns None when omitted and parses kebab/snake fields when present."""
+    (tmp_path / "pyproject.toml").write_text('[tool.vertebra]\nentry = "src/main.ts"\n', encoding="utf-8")
+    assert TauriConfig.load(tmp_path) is None
+
+    (tmp_path / "pyproject.toml").write_text(
+        """\
+[tool.vertebra.tauri]
+conf-path = "desktop/tauri.conf.json"
+frontend-dist = "desktop-dist"
+public-dir = "desktop-public"
+disable-service-worker = false
+""",
+        encoding="utf-8",
+    )
+    loaded = TauriConfig.load(tmp_path)
+    assert loaded == TauriConfig(
+        conf_path="desktop/tauri.conf.json",
+        frontend_dist="desktop-dist",
+        public_dir="desktop-public",
+        disable_service_worker=False,
+    )
+
+
+def test_validate_tauri_dev_url_accepts_valid_and_rejects_unsafe_urls() -> None:
+    """Verify validate_tauri_dev_url enforces scheme, host, port, root path, and concrete bind IP."""
+    assert validate_tauri_dev_url("http://127.0.0.1:5173") == "http://127.0.0.1:5173"
+    assert validate_tauri_dev_url("http://127.0.0.1:5173/") == "http://127.0.0.1:5173"
+    assert validate_tauri_dev_url("https://[::1]:8443", scheme="https", host="::1", port=8443) == "https://[::1]:8443"
+
+    for bad_url, kwargs in (
+        ("http://0.0.0.0:5173", {"host": "0.0.0.0"}),
+        ("http://[::]:5173", {"host": "::"}),
+        ("http://127.0.0.1:5173/app", {}),
+        ("http://127.0.0.1:5173?foo=bar", {}),
+        ("http://127.0.0.1:5173#hash", {}),
+        ("http://user@127.0.0.1:5173", {}),
+        ("http://127.0.0.1:5173\\evil", {}),
+        (" http://127.0.0.1:5173", {}),
+        ("https://127.0.0.1:5173", {"scheme": "http"}),
+        ("http://localhost:5173", {"host": "127.0.0.1"}),
+        ("http://127.0.0.1:3000", {"port": 5173}),
+    ):
+        with pytest.raises(ValueError):
+            validate_tauri_dev_url(bad_url, **kwargs)
+
+
+def test_resolve_tauri_target_validates_paths_overlaps_symlinks_and_conf(tmp_path: Path) -> None:
+    """Verify resolve_tauri_target validates tauri.conf.json, rejects overlaps/symlinks/escapes, and serializes env JSON."""
+    _write_tauri_project(tmp_path)
+    plan = resolve_tauri_target(tmp_path, serve=True, port=5173)
+    assert isinstance(plan, TauriTargetPlan)
+    assert TAURI_TARGET_ENV == "VERTEBRA_TAURI_TARGET"
+    assert plan.frontend_dist == (tmp_path / "native-dist").resolve()
+    assert plan.dev_url == "http://127.0.0.1:5173"
+    env_payload = decode_json(plan.to_env_json())
+    assert env_payload["frontendDist"] == str(plan.frontend_dist)
+    assert env_payload["assetBaseUrl"] == "./"
+    assert env_payload["disableServiceWorker"] is True
+    assert env_payload["devUrl"] == "http://127.0.0.1:5173"
+
+    for protected in ("src", "public", ".git", "node_modules", "dist", "src-tauri"):
+        with pytest.raises(ValueError, match="overlaps protected directory"):
+            resolve_tauri_target(tmp_path, TauriConfig(frontend_dist=protected))
+
+    with pytest.raises(ValueError, match="escapes the project root"):
+        resolve_tauri_target(tmp_path, TauriConfig(frontend_dist="../escape-dist"))
+
+    real_dir = tmp_path / "real-target"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link-dist"
+    link_dir.symlink_to(real_dir, target_is_directory=True)
+    with pytest.raises(ValueError, match="symbolic link"):
+        resolve_tauri_target(tmp_path, TauriConfig(frontend_dist="link-dist"))
+
+    mismatch_project = tmp_path / "mismatch"
+    mismatch_project.mkdir()
+    _write_tauri_project(mismatch_project, frontend_dist_in_conf="../other-dist")
+    with pytest.raises(ValueError, match="does not match configured frontend_dist"):
+        resolve_tauri_target(mismatch_project)
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static SPA export uses Bun's browser bundler")
+def test_export_tauri_spa_writes_relative_assets_and_disables_service_worker(tmp_path: Path) -> None:
+    """Verify export_tauri_spa delegates to export_static_spa with ./ asset base and disableServiceWorker flag."""
+    _write_tauri_project(tmp_path)
+    plan = export_tauri_spa(tmp_path, development=True)
+    assert (plan.frontend_dist / "index.html").is_file()
+    index_html = (plan.frontend_dist / "index.html").read_text(encoding="utf-8")
+    assert 'src="./vertebra-config.js"' in index_html
+    runtime_js = (plan.frontend_dist / "vertebra-config.js").read_text(encoding="utf-8")
+    assert '"disableServiceWorker":true' in runtime_js
+
+
+def test_executor_detects_lockfiles_local_bin_and_builds_argv(tmp_path: Path) -> None:
+    """Verify lockfile priority, local node_modules/.bin precedence, and manager-specific exec argv."""
+    assert LOCKFILE_PRIORITY[0] == ("bun.lock", "bun")
+
+    for lockfile, expected_manager, which_bin, expected_prefix in (
+        ("bun.lock", "bun", "bunx", ["/bin/bunx"]),
+        ("pnpm-lock.yaml", "pnpm", "pnpm", ["/bin/pnpm", "exec"]),
+        ("yarn.lock", "yarn", "yarn", ["/bin/yarn", "exec"]),
+        ("deno.lock", "deno", "deno", ["/bin/deno", "run", "-A"]),
+        ("package-lock.json", "npm", "npx", ["/bin/npx"]),
+    ):
+        proj = tmp_path / expected_manager
+        proj.mkdir()
+        (proj / lockfile).write_text("", encoding="utf-8")
+        assert detect_package_manager(proj) == expected_manager
+        with patch("shutil.which", side_effect=lambda name, b=which_bin: f"/bin/{b}" if name == b else None):
+            assert build_exec_argv(["vite", "build"], project_dir=proj) == [*expected_prefix, "vite", "build"]
+            assert build_vite_argv("build", project_dir=proj) == [*expected_prefix, "vite", "build"]
+
+    local_proj = tmp_path / "local-bin"
+    bin_dir = local_proj / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    local_vite = bin_dir / "vite"
+    local_vite.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    local_vite.chmod(0o755)
+    (local_proj / "pnpm-lock.yaml").write_text("", encoding="utf-8")
+
+    assert resolve_local_bin(local_proj, "vite") == local_vite
+    assert build_exec_argv(["vite", "--version"], project_dir=local_proj) == [str(local_vite), "--version"]
+    assert build_vite_argv("--port", "5173", project_dir=local_proj) == [str(local_vite), "--port", "5173"]
+
+
+def test_vite_dev_server_stderr_ring_buffer_and_stdin_eof_shutdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify DevServerProcess bounds stderr to 100 lines and stops cooperatively on stdin EOF."""
+    ready_marker = tmp_path / "ready.txt"
+    eof_marker = tmp_path / "eof-clean.txt"
+    fake_vite = tmp_path / "node_modules" / ".bin" / "vite"
+    fake_vite.parent.mkdir(parents=True)
+    fake_vite.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "for i in range(140):\n"
+        "    sys.stderr.write(f'stderr-line-{i}\\n')\n"
+        "sys.stderr.flush()\n"
+        f"open({str(ready_marker)!r}, 'w', encoding='utf-8').write('ready')\n"
+        "sys.stdin.read()\n"
+        f"open({str(eof_marker)!r}, 'w', encoding='utf-8').write('eof')\n",
+        encoding="utf-8",
+    )
+    fake_vite.chmod(0o755)
+
+    def _wait_marker(_self: DevServerProcess, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if ready_marker.is_file():
+                return True
+            time.sleep(0.02)
+        return False
+
+    monkeypatch.setattr(DevServerProcess, "_wait_for_ready", _wait_marker)
+
+    def _running(proc: DevServerProcess) -> bool:
+        return proc.is_running
+
+    dev_server = DevServerProcess(tmp_path, 5173)
+    dev_server.start()
+    assert _running(dev_server) is True
+    dev_server.stop()
+    assert _running(dev_server) is False
+    assert eof_marker.is_file()
+    assert eof_marker.read_text(encoding="utf-8") == "eof"
+    assert len(dev_server.stderr_lines) == 100
+    assert dev_server.stderr_lines[0] == "stderr-line-40"
+    assert dev_server.stderr_lines[-1] == "stderr-line-139"

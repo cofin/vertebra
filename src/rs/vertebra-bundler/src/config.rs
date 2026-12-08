@@ -1,13 +1,113 @@
 //! Configuration types for the bundler
 
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+
+/// Validate a bundle entry target string.
+pub(crate) fn validate_entry_target(target: &str) -> std::result::Result<(), String> {
+    match target {
+        "browser" | "service-worker" => Ok(()),
+        other => Err(format!(
+            "Invalid bundle entry target '{other}'; expected 'browser' or 'service-worker'"
+        )),
+    }
+}
+
+/// Validate a relative output filename, rejecting absolute paths and parent traversal.
+pub(crate) fn validate_output_name(name: &str) -> std::result::Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("Bundle output_name must not be empty".to_string());
+    }
+    if name.starts_with('/') || name.starts_with('\\') || name.contains('\\') {
+        return Err(format!(
+            "Bundle output_name '{name}' must be a relative POSIX path"
+        ));
+    }
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return Err(format!(
+            "Bundle output_name '{name}' must not be an absolute path"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Bundle output_name '{name}' must not escape the output directory"
+                ));
+            }
+            Component::CurDir => {}
+            Component::Normal(_) => {
+                has_normal = true;
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "Bundle output_name '{name}' must contain at least one filename segment"
+        ));
+    }
+    Ok(())
+}
+
+/// Specification for a single bundle entry point and target runtime.
+#[pyclass(immutable_type, from_py_object)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleEntrySpec {
+    /// Entry point source file path
+    #[pyo3(get, set)]
+    pub entry: String,
+
+    /// Target runtime ("browser" or "service-worker")
+    #[pyo3(get, set)]
+    pub target: String,
+
+    /// Optional explicit output filename relative to outdir
+    #[pyo3(get, set)]
+    pub output_name: Option<String>,
+
+    /// Whether to include a content hash in the output filename (ignored for service-worker)
+    #[pyo3(get, set)]
+    pub hash: bool,
+}
+
+#[pymethods]
+impl BundleEntrySpec {
+    #[new]
+    #[pyo3(signature = (entry, target="browser".to_string(), output_name=None, hash=false))]
+    pub fn new(
+        entry: String,
+        target: String,
+        output_name: Option<String>,
+        hash: bool,
+    ) -> PyResult<Self> {
+        validate_entry_target(&target).map_err(PyValueError::new_err)?;
+        if let Some(ref name) = output_name {
+            validate_output_name(name).map_err(PyValueError::new_err)?;
+        }
+        Ok(Self {
+            entry,
+            target,
+            output_name,
+            hash,
+        })
+    }
+
+    pub fn __repr__(&self) -> String {
+        format!(
+            "BundleEntrySpec(entry='{}', target='{}', output_name={:?}, hash={})",
+            self.entry, self.target, self.output_name, self.hash
+        )
+    }
+}
 
 /// Configuration for production builds
 #[pyclass(immutable_type, from_py_object)]
 #[derive(Clone, Debug)]
 pub struct BundleConfig {
-    /// Entry point file path
+    /// Entry point file path (used when `entries` is empty)
     #[pyo3(get, set)]
     pub entry: String,
 
@@ -26,18 +126,23 @@ pub struct BundleConfig {
     /// Target environment (es2020, es2022, esnext)
     #[pyo3(get, set)]
     pub target: String,
+
+    /// Optional multi-entry specifications overriding the single `entry` field
+    #[pyo3(get, set)]
+    pub entries: Vec<BundleEntrySpec>,
 }
 
 #[pymethods]
 impl BundleConfig {
     #[new]
-    #[pyo3(signature = (entry, outdir="dist".to_string(), minify=true, sourcemap=false, target="es2022".to_string()))]
+    #[pyo3(signature = (entry="".to_string(), outdir="dist".to_string(), minify=true, sourcemap=false, target="es2022".to_string(), entries=vec![]))]
     pub fn new(
         entry: String,
         outdir: String,
         minify: bool,
         sourcemap: bool,
         target: String,
+        entries: Vec<BundleEntrySpec>,
     ) -> Self {
         Self {
             entry,
@@ -45,6 +150,7 @@ impl BundleConfig {
             minify,
             sourcemap,
             target,
+            entries,
         }
     }
 
@@ -65,6 +171,7 @@ impl Default for BundleConfig {
             minify: true,
             sourcemap: false,
             target: "es2022".to_string(),
+            entries: Vec::new(),
         }
     }
 }
@@ -185,23 +292,29 @@ pub struct BundleOutput {
     /// Whether this is an entry point
     #[pyo3(get)]
     pub is_entry: bool,
+
+    /// Target runtime ("browser" or "service-worker")
+    #[pyo3(get)]
+    pub target: String,
 }
 
 #[pymethods]
 impl BundleOutput {
     #[new]
-    pub fn new(path: String, size: u64, is_entry: bool) -> Self {
+    #[pyo3(signature = (path, size, is_entry, target="browser".to_string()))]
+    pub fn new(path: String, size: u64, is_entry: bool, target: String) -> Self {
         Self {
             path,
             size,
             is_entry,
+            target,
         }
     }
 
     pub fn __repr__(&self) -> String {
         format!(
-            "BundleOutput(path='{}', size={}, is_entry={})",
-            self.path, self.size, self.is_entry
+            "BundleOutput(path='{}', size={}, is_entry={}, target='{}')",
+            self.path, self.size, self.is_entry, self.target
         )
     }
 }
@@ -218,6 +331,7 @@ mod tests {
         assert!(config.minify);
         assert!(!config.sourcemap);
         assert_eq!(config.target, "es2022");
+        assert!(config.entries.is_empty());
     }
 
     #[test]
@@ -228,5 +342,24 @@ mod tests {
         assert_eq!(config.hmr_port, 5173);
         assert_eq!(config.extensions, vec!["ts", "tsx", "js", "jsx"]);
         assert_eq!(config.debounce_ms, 100);
+    }
+
+    #[test]
+    fn test_validate_entry_target_and_output_name() {
+        assert!(validate_entry_target("browser").is_ok());
+        assert!(validate_entry_target("service-worker").is_ok());
+        assert!(validate_entry_target("node").is_err());
+
+        assert!(validate_output_name("sw.js").is_ok());
+        assert!(validate_output_name("./sw.js").is_ok());
+        assert!(validate_output_name("workers/sw.js").is_ok());
+        assert!(validate_output_name("").is_err());
+        assert!(validate_output_name(".").is_err());
+        assert!(validate_output_name("./").is_err());
+        assert!(validate_output_name("./.").is_err());
+        assert!(validate_output_name("../sw.js").is_err());
+        assert!(validate_output_name("a/../sw.js").is_err());
+        assert!(validate_output_name("/abs/sw.js").is_err());
+        assert!(validate_output_name("sub\\sw.js").is_err());
     }
 }

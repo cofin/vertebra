@@ -71,7 +71,13 @@ app = Vertebra(
 )
 ```
 
-A2A task IDs, event streams, and webhook configurations are scoped to the authenticated caller and tenant.
+A2A task IDs, event streams, and webhook configurations are scoped to the authenticated caller and tenant. `A2AConfig.tenant_header` (default `"X-A2A-Tenant"`) applies as a fallback when neither the URL path `{tenant}` nor the request payload specifies `tenant`, and `A2AConfig.agent_card_route_opt` attaches custom route metadata (such as auth policy opts) to the published Agent Card route. Inspect cards or dispatch test turns from the CLI:
+
+```bash
+vtb ai a2a card --app app:app --json
+vtb ai a2a send "Check order 42" --url https://orders.example.com/a2a \
+  --tenant acme --json
+```
 
 ### gRPC bindings
 
@@ -165,7 +171,22 @@ and closes the client the dispatcher built. `A2AService.aclose` closes a dispatc
 ## Browser WebMCP & Protocol Bridges
 
 - **Browser WebMCP**: Use `@vertebra/client/webmcp` to register client-side tools on `document.modelContext` (falling back to `navigator.modelContext`) via `registerWebMCPTools`. Mark server tools with `@mcp_tool(webmcp=True)` to publish them in `/.well-known/webmcp.json`, including confirmation hints when `requires_confirmation=True`.
-- **Protocol bridges**: Convert between MCP tools and A2A agents in either direction using `vertebra.agent.bridges`. `a2a_card_to_mcp_tools` calls the A2A 1.0 interface by default; pass `dialect="0.3"` for an agent that publishes the 0.3 interface.
+- **Protocol bridges**: Expose any `Agent` or `AgentGroup` directly as an A2A service or MCP server with `agent_to_a2a` and `agent_to_mcp`, import MCP tools onto an agent with `mcp_to_tools` or `discover_mcp_tools`, or bridge remote A2A cards with `a2a_card_to_mcp_tools` (`dialect="0.3"` for 0.3 endpoints):
+
+```python
+from vertebra.agent import Agent
+from vertebra.agent.bridges import (
+    agent_to_a2a,
+    agent_to_mcp,
+    discover_mcp_tools,
+    mcp_to_tools,
+)
+
+agent = Agent(name="ops", instructions="Handle incident triage.")
+a2a_service = agent_to_a2a(agent, path="/a2a", tenant_header="X-A2A-Tenant")
+mcp_core = agent_to_mcp(agent, path="/mcp")
+bridged_tools = mcp_to_tools(mcp_core)
+```
 
 ## PlanTree Decomposition & DAG Workflows
 

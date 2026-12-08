@@ -59,7 +59,7 @@ __all__ = [
 ]
 
 
-class AgentPluginConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class AgentPluginConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Configuration options for mounting the agentic harness."""
 
     mcp: MCPConfig | None = msgspec.field(default_factory=MCPConfig)
@@ -113,7 +113,11 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         self.observability = self.config.observability or AgentTelemetryRecorder()
         recorder = getattr(self.observability, "recorder", self.observability)
         self.runtime = self.config.runtime or AgentRuntime(telemetry=recorder)
-        self.mcp_registry = ToolRegistry(confirmation_gate=self.runtime.confirmation_gate)
+        infer_annotations = self.config.mcp.infer_http_method_annotations if self.config.mcp is not None else True
+        self.mcp_registry = ToolRegistry(
+            confirmation_gate=self.runtime.confirmation_gate,
+            infer_http_method_annotations=infer_annotations,
+        )
         for item in tools:
             self._inspect_item(item)
         self.skill_catalog = SkillCatalog.coerce(self.config.skills, telemetry=recorder)
@@ -173,6 +177,8 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
 
     def _mount_native_protocols(self, app: Vertebra) -> None:
         """Mount native MCP and A2A protocol handlers and discovery documents onto ``app``."""
+        if self.mcp_service is not None:
+            self.mcp_service.bind_di(app.dependency_registry, app.dependency_context)
         if self.mcp_http_handler is not None:
             self.mcp_http_handler.mount(app, identity_source=self.config.identity_source)
 
@@ -644,7 +650,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     http_method=methods,
                     status_code=200,
                     include_in_schema=False,
-                    opt={"exclude_from_auth": True} if path == card_path else {},
+                    opt={"exclude_from_auth": True, **handler.config.agent_card_route_opt} if path == card_path else {},
                     signature_namespace={"LitestarRequest": litestar.Request, "LitestarResponse": litestar.Response},
                 )(endpoint)
             )

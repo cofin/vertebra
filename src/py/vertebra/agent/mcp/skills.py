@@ -5,6 +5,7 @@ to load and serve skill packages with SHA-256 integrity verification.
 """
 
 import hashlib
+import logging
 import math
 import mimetypes
 import os
@@ -14,7 +15,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, cast, runtime_checkable
 
 import anyio
 import anyio.to_thread
@@ -25,12 +26,13 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import CallableShape, callable_shape
 from vertebra.agent.mcp.models import MCPIcon, ResourceEntry, coerce_mcp_icons
 from vertebra.agent.telemetry import AgentTelemetryRecorder
-from vertebra.typing import VertebraError
+from vertebra.typing import ImproperConfigurationError, VertebraError
 from vertebra.utils.module_loader import import_optional
 
 __all__ = [
     "SKILL_FILE_NAME",
     "SKILL_URI_PREFIX",
+    "AsyncSkillSource",
     "FilesystemSkillSource",
     "MCPSkillsConfig",
     "Skill",
@@ -41,6 +43,8 @@ __all__ = [
     "SkillSource",
     "parse_skill_frontmatter",
 ]
+
+_logger = logging.getLogger(__name__)
 
 SKILL_URI_PREFIX: str = "skill://"
 SKILL_FILE_NAME: str = "SKILL.md"
@@ -71,6 +75,44 @@ class SkillFile(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional in-memory file payload for synthetic skills."""
     real_path: str | None = None
     """Resolved filesystem path for on-disk skill files."""
+
+    @classmethod
+    def from_content(
+        cls,
+        relative_path: str,
+        content: bytes | str,
+        *,
+        skill_name: str | None = None,
+    ) -> "SkillFile":
+        """Construct an in-memory ``SkillFile`` with path-traversal validation, digest, size, and MIME type."""
+        cls._validate_relative_path(relative_path)
+        if skill_name is not None:
+            _validate_skill_slug(skill_name)
+        raw_bytes = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+        mime, _ = mimetypes.guess_type(relative_path)
+        return cls(
+            path=relative_path,
+            digest=f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}",
+            size_bytes=len(raw_bytes),
+            mime_type="text/markdown"
+            if relative_path.endswith(f"/{SKILL_FILE_NAME}") or relative_path == SKILL_FILE_NAME
+            else mime or "application/octet-stream",
+            content_bytes=raw_bytes,
+            real_path=None,
+        )
+
+    @staticmethod
+    def _validate_relative_path(relative_path: str) -> None:
+        if not relative_path:
+            msg = "Skill file relative path must be a non-empty string"
+            raise ValueError(msg)
+        if relative_path.startswith("/") or relative_path.endswith("/") or has_invalid_skill_uri_chars(relative_path):
+            msg = f"Invalid skill file relative path: {relative_path!r}"
+            raise ValueError(msg)
+        segments = relative_path.split("/")
+        if any(not seg or seg in {".", ".."} for seg in segments):
+            msg = f"Path traversal or empty segment rejected in skill file path: {relative_path!r}"
+            raise ValueError(msg)
 
 
 class Skill(msgspec.Struct, frozen=True, kw_only=True):
@@ -104,17 +146,83 @@ class Skill(msgspec.Struct, frozen=True, kw_only=True):
     """The source captured every readable file within its configured limits."""
 
     @classmethod
+    def from_content(
+        cls,
+        skill_md: str | bytes,
+        files: Mapping[str, bytes | str | SkillFile] | None = None,
+        *,
+        resource_path: str | None = None,
+    ) -> "Skill":
+        """Construct an in-memory ``Skill`` by parsing ``SKILL.md`` frontmatter and optional auxiliary files."""
+        if isinstance(skill_md, bytes):
+            raw_bytes = skill_md
+            try:
+                text = skill_md.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                msg = f"SKILL.md is not valid UTF-8: {exc}"
+                raise ValueError(msg) from exc
+        else:
+            text = skill_md
+            raw_bytes = skill_md.encode("utf-8")
+
+        frontmatter, body = parse_skill_frontmatter(text)
+        raw_name = frontmatter.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            msg = "SKILL.md frontmatter must declare a non-empty string 'name'"
+            raise ValueError(msg)
+        name = raw_name.strip()
+        _validate_skill_slug(name)
+
+        raw_description = frontmatter.get("description")
+        if not isinstance(raw_description, str) or not raw_description.strip():
+            msg = f"Skill {name!r} frontmatter must declare a non-empty string 'description'"
+            raise ValueError(msg)
+        description = raw_description.strip()
+
+        built_files: dict[str, SkillFile] = {
+            SKILL_FILE_NAME: SkillFile.from_content(SKILL_FILE_NAME, raw_bytes, skill_name=name)
+        }
+        if files:
+            for rel_path, item in files.items():
+                if rel_path == SKILL_FILE_NAME:
+                    msg = "files mapping must not override 'SKILL.md'"
+                    raise ValueError(msg)
+                if isinstance(item, SkillFile):
+                    SkillFile._validate_relative_path(rel_path)
+                    if item.path != rel_path:
+                        msg = f"SkillFile path {item.path!r} does not match mapping key {rel_path!r}"
+                        raise ValueError(msg)
+                    built_files[rel_path] = item
+                else:
+                    built_files[rel_path] = SkillFile.from_content(rel_path, item, skill_name=name)
+
+        raw_fm_title = frontmatter.get("title")
+        resolved_title = str(raw_fm_title) if raw_fm_title is not None else None
+        return cls(
+            name=name,
+            description=description,
+            body=body,
+            title=resolved_title,
+            tags=_extract_skill_tags(frontmatter),
+            icons=_extract_skill_icons(frontmatter),
+            meta=_extract_skill_meta(frontmatter),
+            files=built_files,
+            frontmatter=frontmatter,
+            resource_path=resource_path,
+        )
+
+    @classmethod
     def build(
         cls,
         name: str,
         description: str,
         *,
-        body: str,
+        body: str = "",
         title: str | None = None,
         tags: Sequence[str] = (),
         icons: Sequence[MCPIcon | Mapping[str, Any]] = (),
         meta: Mapping[str, Any] | None = None,
-        files: Mapping[str, bytes | str] | None = None,
+        files: Mapping[str, bytes | str | SkillFile] | None = None,
         frontmatter: Mapping[str, Any] | None = None,
         resource_path: str | None = None,
         dynamic_resources: bool = False,
@@ -129,8 +237,11 @@ class Skill(msgspec.Struct, frozen=True, kw_only=True):
         built_files: dict[str, SkillFile] = {}
         if files:
             for rel_path, raw in files.items():
-                content = raw.encode("utf-8") if isinstance(raw, str) else raw
-                built_files[rel_path] = describe_skill_file(rel_path, content)
+                if isinstance(raw, SkillFile):
+                    built_files[rel_path] = raw
+                else:
+                    content = raw.encode("utf-8") if isinstance(raw, str) else raw
+                    built_files[rel_path] = describe_skill_file(rel_path, content)
         return cls(
             name=name,
             description=description,
@@ -147,10 +258,27 @@ class Skill(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class SkillSource(Protocol):
-    """Protocol for sources providing skill packages."""
+    """Protocol for synchronous sources providing skill packages."""
 
     def load_skills(self) -> Sequence[Skill]:
         """Load and return all discovered skills."""
+        ...
+
+
+@runtime_checkable
+class AsyncSkillSource(Protocol):
+    """Protocol for async request-aware sources providing skill packages."""
+
+    async def list_skills(self, context: AgentContext | None) -> Sequence[Skill]:
+        """Return all skills visible to ``context``; names must be unique within the result."""
+        ...
+
+    async def get_skill(self, context: AgentContext | None, name: str) -> Skill | None:
+        """Return the skill named ``name`` visible to ``context``, or ``None``."""
+        ...
+
+    async def read_file(self, context: AgentContext | None, skill: Skill, file: SkillFile) -> bytes:
+        """Return raw file bytes for ``file`` belonging to ``skill``."""
         ...
 
 
@@ -283,6 +411,28 @@ class FilesystemSkillSource:
                     skills.append(skill)
         return skills
 
+    async def list_skills(self, context: AgentContext | None = None) -> list[Skill]:
+        """Asynchronously scan configured directories and return discovered skills."""
+        del context
+        return await anyio.to_thread.run_sync(self.load_skills)
+
+    async def get_skill(self, context: AgentContext | None, name: str) -> Skill | None:
+        """Asynchronously retrieve the first filesystem skill matching ``name``."""
+        for skill in await self.list_skills(context):
+            if skill.name == name:
+                return skill
+        return None
+
+    async def read_file(self, context: AgentContext | None, skill: Skill, file: SkillFile) -> bytes:
+        """Read bytes for ``file`` from memory or its resolved local filesystem path."""
+        del context, skill
+        if file.content_bytes is not None:
+            return file.content_bytes
+        if file.real_path is not None:
+            path = Path(file.real_path).absolute()
+            return await anyio.to_thread.run_sync(_read_local_file, path, file.size_bytes)
+        raise FileNotFoundError(f"No storage found for file '{file.path}'")
+
     def _load_directory(self, skill_dir: Path, root: Path) -> Skill | None:
         if _has_symlink_ancestor(skill_dir, root):
             return None
@@ -377,7 +527,7 @@ class SkillCatalog:
         skills: Sequence[Skill] = (),
         telemetry: AgentTelemetryRecorder | None = None,
         *,
-        sources: Sequence[SkillSource] = (),
+        sources: Sequence[SkillSource | AsyncSkillSource] = (),
         config: MCPSkillsConfig | None = None,
         directory_read: bool | None = None,
         expose_as_prompts: bool | None = None,
@@ -385,7 +535,7 @@ class SkillCatalog:
     ) -> None:
         self.telemetry = telemetry if telemetry is not None else AgentTelemetryRecorder()
         self.config = config
-        self._sources: list[SkillSource] = list(sources)
+        self._sources: list[SkillSource | AsyncSkillSource] = list(sources)
         self.directory_read: bool = (
             directory_read if directory_read is not None else (config.directory_read if config is not None else True)
         )
@@ -402,14 +552,25 @@ class SkillCatalog:
         self._manual_skills: dict[str, Skill] = {s.name: s for s in skills}
         self._manual_wire_skills: dict[str, Skill] = {s.resource_path or s.name: s for s in skills}
         self._wire_source_skills: dict[str, Skill] = {}
+        self._per_source_static: dict[int, list[Skill]] = {}
         self._wire_source_changed = False
-        source_skills = self._load_from_sources() if (self._sources and not skills) else {}
+        source_skills = self._load_from_sources() if self._sources else {}
         self._skills: dict[str, Skill] = {**source_skills, **self._manual_skills}
 
     @property
     def generation(self) -> int:
         """Return the change counter, increased once per catalog change before listeners run."""
         return self._generation
+
+    @property
+    def sources(self) -> tuple[SkillSource | AsyncSkillSource, ...]:
+        """Return configured skill sources in priority order."""
+        return tuple(self._sources)
+
+    @property
+    def has_dynamic_sources(self) -> bool:
+        """Return True when the catalog includes at least one request-aware async skill source."""
+        return any(_is_dynamic_async_source(src) for src in self._sources)
 
     @classmethod
     def coerce(
@@ -434,14 +595,18 @@ class SkillCatalog:
         telemetry: AgentTelemetryRecorder | None = None,
     ) -> "SkillCatalog":
         """Instantiate a SkillCatalog from an MCPSkillsConfig."""
-        sources: list[SkillSource] = [
+        sources: list[SkillSource | AsyncSkillSource] = [
             FilesystemSkillSource(
                 base_paths=config.resolved_paths(),
                 max_files_per_skill=config.max_files_per_skill,
                 max_bytes_per_skill=config.max_bytes_per_skill,
             )
         ]
-        sources.extend(src for src in config.sources if hasattr(src, "load_skills") and callable(src.load_skills))
+        sources.extend(
+            src
+            for src in config.sources
+            if callable(getattr(src, "load_skills", None)) or isinstance(src, AsyncSkillSource)
+        )
         return cls(telemetry=telemetry, sources=sources, config=config)
 
     def add_listener(self, listener: Callable[..., Any]) -> None:
@@ -451,6 +616,10 @@ class SkillCatalog:
         with no arguments. The call shape is read once here.
         """
         self._listeners.append((listener, callable_shape(listener)))
+
+    def notify_list_changed(self) -> None:
+        """Advance catalog generation and notify registered listeners of a skill list change."""
+        self._notify()
 
     def register_skill(self, skill: Skill) -> None:
         """Register or replace a skill in the catalog and notify listeners if changed."""
@@ -495,65 +664,181 @@ class SkillCatalog:
         tags: Sequence[str] | None = None,
         query: str | None = None,
     ) -> list[Skill]:
-        """Return skills sorted by name, optionally filtered by tag intersection and query substring."""
-        required_tags = {str(t).strip().lower() for t in tags if str(t).strip()} if tags is not None else set()
-        query_norm = query.strip().lower() if query else ""
-        matched: list[Skill] = []
-        for key in sorted(self._skills.keys()):
-            skill = self._skills[key]
-            if required_tags:
-                skill_tags = {t.lower() for t in _extract_skill_tags(skill.frontmatter, skill.tags)}
-                if not required_tags.issubset(skill_tags):
-                    continue
-            if query_norm:
-                title_text = (skill.title or "").lower()
-                if (
-                    query_norm not in skill.name.lower()
-                    and query_norm not in title_text
-                    and query_norm not in skill.description.lower()
-                ):
-                    continue
-            matched.append(skill)
-        return matched
+        """Return static skills sorted by name, optionally filtered by tag intersection and query substring."""
+        return _filter_skills(
+            [self._skills[key] for key in sorted(self._skills.keys())],
+            tags=tags,
+            query=query,
+        )
+
+    async def alist_skills(
+        self,
+        context: AgentContext | None = None,
+        *,
+        tags: Sequence[str] | None = None,
+        query: str | None = None,
+    ) -> list[Skill]:
+        """Return all skills visible to ``context`` across static and async sources, sorted by name."""
+        if not self.has_dynamic_sources:
+            return self.list_skills(tags=tags, query=query)
+        by_name, _ = await self._acollect_skills(context)
+        ordered = [by_name[name][0] for name in sorted(by_name.keys())]
+        return _filter_skills(ordered, tags=tags, query=query)
 
     def get_skill(self, name_or_uri: str) -> Skill | None:
-        """Retrieve a skill by slug name, ``skill://<name>``, or ``skill://<name>/SKILL.md``."""
-        if has_invalid_skill_uri_chars(name_or_uri):
-            return None
-        direct = self._skills.get(name_or_uri)
-        if direct is not None:
-            return direct
-        if not name_or_uri.startswith(SKILL_URI_PREFIX):
-            return None
-        raw = name_or_uri.removeprefix(SKILL_URI_PREFIX).strip("/")
-        if not raw:
-            return None
-        if "/" not in raw:
-            return self._skills.get(raw)
-        skill_name, subpath = raw.split("/", 1)
-        if subpath != SKILL_FILE_NAME:
+        """Retrieve a static skill by slug name, ``skill://<name>``, or ``skill://<name>/SKILL.md``."""
+        skill_name = _extract_skill_name(name_or_uri, direct_keys=self._skills)
+        if skill_name is None:
             return None
         return self._skills.get(skill_name)
 
+    async def aget_skill(self, context: AgentContext | None, name_or_uri: str) -> Skill | None:
+        """Retrieve a skill visible to ``context`` by slug name or canonical ``skill://`` URI."""
+        if not self.has_dynamic_sources:
+            return self.get_skill(name_or_uri)
+        skill_name = _extract_skill_name(name_or_uri)
+        if skill_name is None:
+            return None
+        resolved = await self._aresolve_skill_with_source(context, skill_name)
+        return resolved[0] if resolved is not None else None
+
     def get_file_descriptor(self, uri: str) -> tuple[Skill, SkillFile | None, str] | None:
-        """Resolve a ``skill://`` URI to its ``(Skill, SkillFile | None, subpath)`` triple."""
-        if not uri.startswith(SKILL_URI_PREFIX) or has_invalid_skill_uri_chars(uri):
+        """Resolve a ``skill://`` URI against static skills to ``(Skill, SkillFile | None, subpath)``."""
+        parsed = _parse_skill_file_uri(uri)
+        if parsed is None:
             return None
-        raw = uri.removeprefix(SKILL_URI_PREFIX).strip("/")
-        if not raw:
-            return None
-        parts = raw.split("/", 1)
-        skill_name = parts[0]
-        subpath = parts[1] if len(parts) > 1 else SKILL_FILE_NAME
+        skill_name, subpath = parsed
         skill = self._skills.get(skill_name)
         if skill is None:
             return None
         return skill, skill.files.get(subpath), subpath
 
+    async def aget_file_descriptor(
+        self,
+        context: AgentContext | None,
+        uri: str,
+    ) -> tuple[Skill, SkillFile | None, str] | None:
+        """Resolve a ``skill://`` URI visible to ``context`` to ``(Skill, SkillFile | None, subpath)``."""
+        if not self.has_dynamic_sources:
+            return self.get_file_descriptor(uri)
+        parsed = _parse_skill_file_uri(uri)
+        if parsed is None:
+            return None
+        skill_name, subpath = parsed
+        skill = await self.aget_skill(context, skill_name)
+        if skill is None:
+            return None
+        return skill, skill.files.get(subpath), subpath
+
     def resource_entries(self) -> list[ResourceEntry]:
-        """Project active skills and visible skill files into ``ResourceEntry`` descriptors."""
+        """Project active static skills and visible skill files into ``ResourceEntry`` descriptors."""
+        return self._project_resource_entries(self.list_skills())
+
+    async def aresource_entries(self, context: AgentContext | None = None) -> list[ResourceEntry]:
+        """Project skills visible to ``context`` into ``ResourceEntry`` descriptors."""
+        if not self.has_dynamic_sources:
+            return self.resource_entries()
+        return self._project_resource_entries(await self.alist_skills(context))
+
+    def read_directory(self, uri: str) -> list[str]:
+        """Return file relative paths belonging to the requested static skill URI."""
+        parsed = self._parse_directory_uri(uri)
+        if parsed is None:
+            return []
+        skill_name, subpath = parsed
+        skill = self._skills.get(skill_name)
+        if skill is None:
+            return []
+        return _list_skill_directory_files(skill, subpath)
+
+    async def aread_directory(self, context: AgentContext | None, uri: str) -> list[str]:
+        """Return file relative paths belonging to a skill URI visible to ``context``."""
+        if not self.has_dynamic_sources:
+            return self.read_directory(uri)
+        parsed = self._parse_directory_uri(uri)
+        if parsed is None:
+            return []
+        skill_name, subpath = parsed
+        skill = await self.aget_skill(context, skill_name)
+        if skill is None:
+            return []
+        return _list_skill_directory_files(skill, subpath)
+
+    async def read_file(self, uri: str) -> bytes:
+        """Read and verify the SHA-256 digest of a static skill file."""
+        skill_name, subpath = self._parse_read_uri(uri)
+        skill = self._skills.get(skill_name)
+        if skill is None:
+            raise KeyError(f"Skill '{skill_name}' not found")
+
+        skill_file = skill.files.get(subpath)
+        if skill_file is None:
+            if subpath == SKILL_FILE_NAME and skill.body:
+                with self.telemetry.span_rpc("mcp", f"skill://{skill_name}/{subpath}"):
+                    return skill.body.encode("utf-8")
+            raise KeyError(f"File '{subpath}' not found in skill '{skill_name}'")
+
+        return await self.read_descriptor(uri, skill_file)
+
+    async def aread_file(self, context: AgentContext | None, uri: str) -> bytes:
+        """Read and verify the SHA-256 digest of a skill file visible to ``context``."""
+        if not self.has_dynamic_sources:
+            return await self.read_file(uri)
+        skill_name, subpath = self._parse_read_uri(uri)
+        resolved = await self._aresolve_skill_with_source(context, skill_name)
+        if resolved is None:
+            raise KeyError(f"Skill '{skill_name}' not found")
+        skill, source = resolved
+        skill_file = skill.files.get(subpath)
+        if skill_file is None:
+            if subpath == SKILL_FILE_NAME and skill.body:
+                with self.telemetry.span_rpc("mcp", f"skill://{skill_name}/{subpath}"):
+                    return skill.body.encode("utf-8")
+            raise KeyError(f"File '{subpath}' not found in skill '{skill_name}'")
+        return await self.aread_descriptor(context, uri, skill, skill_file, source=source)
+
+    async def read_descriptor(self, uri: str, descriptor: SkillFile) -> bytes:
+        """Read the manifest's exact bytes under its path and integrity constraints."""
+        if descriptor.content_bytes is not None:
+            content = descriptor.content_bytes
+        elif descriptor.real_path is not None:
+            path = Path(descriptor.real_path).absolute()
+            content = await anyio.to_thread.run_sync(_read_local_file, path, descriptor.size_bytes)
+        else:
+            raise FileNotFoundError(f"No storage found for file '{descriptor.path}'")
+        return self._verify_and_record(uri, descriptor, content)
+
+    async def aread_descriptor(
+        self,
+        context: AgentContext | None,
+        uri: str,
+        skill: Skill,
+        descriptor: SkillFile,
+        *,
+        source: AsyncSkillSource | None = None,
+    ) -> bytes:
+        """Read bytes for ``descriptor`` via inline content, ``source.read_file``, or local path with digest verification."""
+        if descriptor.content_bytes is not None:
+            content = descriptor.content_bytes
+        elif source is not None:
+            content = await source.read_file(context, skill, descriptor)
+        elif descriptor.real_path is not None:
+            path = Path(descriptor.real_path).absolute()
+            content = await anyio.to_thread.run_sync(_read_local_file, path, descriptor.size_bytes)
+        else:
+            raise FileNotFoundError(f"No storage found for file '{descriptor.path}'")
+        return self._verify_and_record(uri, descriptor, content)
+
+    def _verify_and_record(self, uri: str, descriptor: SkillFile, content: bytes) -> bytes:
+        actual_digest = f"sha256:{hashlib.sha256(content).hexdigest()}"
+        if len(content) != descriptor.size_bytes or actual_digest != descriptor.digest:
+            raise SkillIntegrityError(f"Digest or size mismatch for '{uri}'")
+        with self.telemetry.span_rpc("mcp", uri):
+            return content
+
+    def _project_resource_entries(self, skills: Sequence[Skill]) -> list[ResourceEntry]:
         entries: list[ResourceEntry] = []
-        for skill in self.list_skills():
+        for skill in skills:
             skill_meta = dict(skill.meta) if skill.meta else None
             if not skill.files:
                 entries.append(
@@ -586,30 +871,21 @@ class SkillCatalog:
                 )
         return entries
 
-    def read_directory(self, uri: str) -> list[str]:
-        """Return file relative paths belonging to the requested skill URI."""
+    def _parse_directory_uri(self, uri: str) -> tuple[str, str] | None:
         if not self.directory_read:
             raise SkillAccessError("Skill directory listing is disabled by MCPSkillsConfig.directory_read=False")
         if not uri.startswith(SKILL_URI_PREFIX):
-            return []
+            return None
         if has_invalid_skill_uri_chars(uri):
             raise SkillAccessError(f"Invalid character rejected in skill directory URI: {uri}")
         raw = uri.removeprefix(SKILL_URI_PREFIX).strip("/")
         if ".." in Path(raw).parts:
             raise SkillAccessError(f"Path traversal rejected in skill directory URI: {uri}")
         parts = raw.split("/", 1)
-        skill_name = parts[0]
-        skill = self._skills.get(skill_name)
-        if skill is None:
-            return []
-        subpath = parts[1] if len(parts) > 1 else ""
-        if not subpath:
-            return sorted(skill.files.keys())
-        prefix = subpath if subpath.endswith("/") else f"{subpath}/"
-        return sorted(f for f in skill.files if f.startswith(prefix))
+        return parts[0], parts[1] if len(parts) > 1 else ""
 
-    async def read_file(self, uri: str) -> bytes:
-        """Read and verify the SHA-256 digest of a skill file."""
+    @staticmethod
+    def _parse_read_uri(uri: str) -> tuple[str, str]:
         if not uri.startswith(SKILL_URI_PREFIX):
             raise KeyError(f"Invalid skill URI: {uri}")
         if has_invalid_skill_uri_chars(uri):
@@ -618,45 +894,114 @@ class SkillCatalog:
         if ".." in Path(raw).parts:
             raise SkillAccessError(f"Path traversal rejected in skill file URI: {uri}")
         parts = raw.split("/", 1)
-        skill_name = parts[0]
-        subpath = parts[1] if len(parts) > 1 else SKILL_FILE_NAME
+        return parts[0], parts[1] if len(parts) > 1 else SKILL_FILE_NAME
 
-        skill = self._skills.get(skill_name)
-        if skill is None:
-            raise KeyError(f"Skill '{skill_name}' not found")
+    async def _acollect_skills(
+        self,
+        context: AgentContext | None,
+    ) -> tuple[dict[str, tuple[Skill, AsyncSkillSource | None]], dict[str, tuple[Skill, AsyncSkillSource | None]]]:
+        by_name: dict[str, tuple[Skill, AsyncSkillSource | None]] = {}
+        wire: dict[str, tuple[Skill, AsyncSkillSource | None]] = {}
+        for src in self._sources:
+            if _is_dynamic_async_source(src):
+                async_src = cast("AsyncSkillSource", src)
+                source_skills = await async_src.list_skills(context)
+                seen_in_source: set[str] = set()
+                for skill in source_skills:
+                    if skill.name in seen_in_source:
+                        msg = f"SkillSource {src!r} returned duplicate skill name {skill.name!r}"
+                        raise ImproperConfigurationError(msg)
+                    seen_in_source.add(skill.name)
+                    if skill.name in by_name:
+                        _logger.warning(
+                            "Skill %r from source %r is shadowed by an earlier source; keeping first definition.",
+                            skill.name,
+                            src,
+                        )
+                        continue
+                    by_name[skill.name] = (skill, async_src)
+                    wire.setdefault(skill.resource_path or skill.name, (skill, async_src))
+            else:
+                static_skills = self._per_source_static.get(id(src), ())
+                for skill in static_skills:
+                    wire_key = skill.resource_path or skill.name
+                    if skill.name in by_name:
+                        existing_skill = by_name[skill.name][0]
+                        if (existing_skill.resource_path or existing_skill.name) == wire_key:
+                            _logger.warning(
+                                "Skill %r from source %r is shadowed by an earlier source; keeping first definition.",
+                                skill.name,
+                                src,
+                            )
+                    else:
+                        by_name[skill.name] = (skill, None)
+                    wire.setdefault(wire_key, (skill, None))
+        for name, skill in self._manual_skills.items():
+            by_name[name] = (skill, None)
+        for wire_key, skill in self._manual_wire_skills.items():
+            wire[wire_key] = (skill, None)
+        return by_name, wire
 
-        skill_file = skill.files.get(subpath)
-        if skill_file is None:
-            if subpath == SKILL_FILE_NAME and skill.body:
-                with self.telemetry.span_rpc("mcp", f"skill://{skill_name}/{subpath}"):
-                    return skill.body.encode("utf-8")
-            raise KeyError(f"File '{subpath}' not found in skill '{skill_name}'")
+    async def _acollect_wire_skills_with_sources(
+        self,
+        context: AgentContext | None,
+    ) -> list[tuple[Skill, AsyncSkillSource | None]]:
+        if not self.has_dynamic_sources:
+            return [(skill, None) for skill in self.list_wire_skills()]
+        _, wire = await self._acollect_skills(context)
+        return list(wire.values())
 
-        return await self.read_descriptor(uri, skill_file)
-
-    async def read_descriptor(self, uri: str, descriptor: SkillFile) -> bytes:
-        """Read the manifest's exact bytes under its path and integrity constraints."""
-        if descriptor.content_bytes is not None:
-            content = descriptor.content_bytes
-        elif descriptor.real_path is not None:
-            path = Path(descriptor.real_path).absolute()
-            content = await anyio.to_thread.run_sync(_read_local_file, path, descriptor.size_bytes)
-        else:
-            raise FileNotFoundError(f"No storage found for file '{descriptor.path}'")
-        actual_digest = f"sha256:{hashlib.sha256(content).hexdigest()}"
-        if len(content) != descriptor.size_bytes or actual_digest != descriptor.digest:
-            raise SkillIntegrityError(f"Digest or size mismatch for '{uri}'")
-        with self.telemetry.span_rpc("mcp", uri):
-            return content
+    async def _aresolve_skill_with_source(
+        self,
+        context: AgentContext | None,
+        skill_name: str,
+    ) -> tuple[Skill, AsyncSkillSource | None] | None:
+        if skill_name in self._manual_skills:
+            return self._manual_skills[skill_name], None
+        for src in self._sources:
+            if _is_dynamic_async_source(src):
+                async_src = cast("AsyncSkillSource", src)
+                skill = await async_src.get_skill(context, skill_name)
+                if skill is None:
+                    continue
+                if skill.name != skill_name:
+                    msg = f"SkillSource {src!r} returned skill {skill.name!r} for requested name {skill_name!r}"
+                    raise ImproperConfigurationError(msg)
+                return skill, async_src
+            for skill in self._per_source_static.get(id(src), ()):
+                if skill.name == skill_name:
+                    return skill, None
+        return None
 
     def _load_from_sources(self) -> dict[str, Skill]:
         loaded: dict[str, Skill] = {}
         wire: dict[str, Skill] = {}
+        per_source: dict[int, list[Skill]] = {}
         for src in self._sources:
-            for skill in src.load_skills():
+            if _is_dynamic_async_source(src):
+                continue
+            sync_src = cast("SkillSource", src)
+            src_skills = list(sync_src.load_skills())
+            per_source[id(src)] = src_skills
+            seen_identities: set[tuple[str, str]] = set()
+            for skill in src_skills:
+                identity = (skill.name, skill.resource_path or skill.name)
+                if identity in seen_identities:
+                    msg = f"SkillSource {src!r} returned duplicate skill name {skill.name!r}"
+                    raise ImproperConfigurationError(msg)
+                seen_identities.add(identity)
                 if skill.resource_path == skill.name or skill.name not in loaded:
                     loaded[skill.name] = skill
-                wire[skill.resource_path or skill.name] = skill
+                elif skill.name in loaded and (loaded[skill.name].resource_path or loaded[skill.name].name) == (
+                    skill.resource_path or skill.name
+                ):
+                    _logger.warning(
+                        "Skill %r from source %r is shadowed by an earlier source; keeping first definition.",
+                        skill.name,
+                        src,
+                    )
+                wire.setdefault(skill.resource_path or skill.name, skill)
+        self._per_source_static = per_source
         self._wire_source_changed = wire != self._wire_source_skills
         self._wire_source_skills = wire
         return loaded
@@ -668,6 +1013,77 @@ class SkillCatalog:
                 listener("skills")
             else:
                 listener()
+
+
+def _is_dynamic_async_source(source: Any) -> bool:
+    return isinstance(source, AsyncSkillSource) and not callable(getattr(source, "load_skills", None))
+
+
+def _validate_skill_slug(name: str) -> None:
+    if not name or "/" in name or name in {".", ".."} or has_invalid_skill_uri_chars(name):
+        msg = f"Invalid skill name: {name!r}"
+        raise ValueError(msg)
+
+
+def _extract_skill_name(name_or_uri: str, *, direct_keys: Mapping[str, Any] | None = None) -> str | None:
+    if has_invalid_skill_uri_chars(name_or_uri):
+        return None
+    if direct_keys is not None and name_or_uri in direct_keys:
+        return name_or_uri
+    if not name_or_uri.startswith(SKILL_URI_PREFIX):
+        return name_or_uri if "/" not in name_or_uri and name_or_uri not in {"", ".", ".."} else None
+    raw = name_or_uri.removeprefix(SKILL_URI_PREFIX).strip("/")
+    if not raw:
+        return None
+    if "/" not in raw:
+        return raw
+    skill_name, subpath = raw.split("/", 1)
+    if subpath != SKILL_FILE_NAME:
+        return None
+    return skill_name
+
+
+def _parse_skill_file_uri(uri: str) -> tuple[str, str] | None:
+    if not uri.startswith(SKILL_URI_PREFIX) or has_invalid_skill_uri_chars(uri):
+        return None
+    raw = uri.removeprefix(SKILL_URI_PREFIX).strip("/")
+    if not raw:
+        return None
+    parts = raw.split("/", 1)
+    return parts[0], parts[1] if len(parts) > 1 else SKILL_FILE_NAME
+
+
+def _list_skill_directory_files(skill: Skill, subpath: str) -> list[str]:
+    if not subpath:
+        return sorted(skill.files.keys())
+    prefix = subpath if subpath.endswith("/") else f"{subpath}/"
+    return sorted(f for f in skill.files if f.startswith(prefix))
+
+
+def _filter_skills(
+    skills: Sequence[Skill],
+    *,
+    tags: Sequence[str] | None = None,
+    query: str | None = None,
+) -> list[Skill]:
+    required_tags = {str(t).strip().lower() for t in tags if str(t).strip()} if tags is not None else set()
+    query_norm = query.strip().lower() if query else ""
+    matched: list[Skill] = []
+    for skill in skills:
+        if required_tags:
+            skill_tags = {t.lower() for t in _extract_skill_tags(skill.frontmatter, skill.tags)}
+            if not required_tags.issubset(skill_tags):
+                continue
+        if query_norm:
+            title_text = (skill.title or "").lower()
+            if (
+                query_norm not in skill.name.lower()
+                and query_norm not in title_text
+                and query_norm not in skill.description.lower()
+            ):
+                continue
+        matched.append(skill)
+    return matched
 
 
 def _extract_skill_tags(frontmatter: Mapping[str, Any], explicit: Sequence[str] = ()) -> tuple[str, ...]:
@@ -697,6 +1113,8 @@ def _extract_skill_meta(frontmatter: Mapping[str, Any], explicit: Mapping[str, A
     if explicit is not None:
         return dict(explicit)
     raw = frontmatter.get("meta")
+    if not isinstance(raw, Mapping):
+        raw = frontmatter.get("_meta")
     return dict(raw) if isinstance(raw, Mapping) else {}
 
 
@@ -717,7 +1135,9 @@ _MAX_FRONTMATTER_CHARS = 128 * 1024
 def _json_yaml_loader() -> type[Any]:
     """Use safe constructors with JSON-compatible scalar resolution and reject YAML aliases."""
     yaml_mod: Any = import_optional("yaml")
-    assert yaml_mod is not None
+    if yaml_mod is None:
+        msg = "PyYAML is required to load skill frontmatter"
+        raise RuntimeError(msg)
     base_loader: Any = yaml_mod.SafeLoader
     alias_event: Any = yaml_mod.AliasEvent
     composer_error: Any = yaml_mod.composer.ComposerError

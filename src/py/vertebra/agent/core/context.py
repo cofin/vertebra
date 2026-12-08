@@ -30,6 +30,7 @@ __all__ = [
     "bind_agent_context",
     "current_agent_context",
     "enter_request_task",
+    "freeze_request_meta",
     "reset_agent_context",
     "sanitize_user_snapshot",
 ]
@@ -256,6 +257,7 @@ class AgentContext:
         progress_reporter: ProgressReporter | None = None,
         trace_context: Any = None,
         metadata: dict[str, Any] | None = None,
+        meta: Mapping[str, Any] | None = None,
     ) -> None:
         self.identity = identity if identity is not None else _ANONYMOUS_IDENTITY
         self.session_id = session_id
@@ -264,6 +266,7 @@ class AgentContext:
         self.progress_reporter = progress_reporter if progress_reporter is not None else ProgressReporter()
         self.trace_context = trace_context
         self.metadata = metadata if metadata is not None else {}
+        self.meta: Mapping[str, Any] | None = meta
 
     @classmethod
     def current(cls) -> "AgentContext | None":
@@ -431,6 +434,7 @@ class AgentContext:
             progress_reporter=self.progress_reporter,
             trace_context=self.trace_context,
             metadata=dict(self.metadata),
+            meta=self.meta,
         )
 
     @staticmethod
@@ -466,6 +470,55 @@ def current_agent_context() -> AgentContext | None:
 def bind_agent_context(ctx: AgentContext) -> contextvars.Token[AgentContext | None]:
     """Bind an AgentContext to the current execution task."""
     return _CURRENT_AGENT_CONTEXT.set(ctx)
+
+
+_FREEZABLE_CONTAINERS = (Mapping, list, tuple, set)
+type _FreezeKind = Literal["mapping", "sequence", "set"]
+
+
+def freeze_request_meta(value: Any) -> Any:
+    """Iteratively freeze nested mappings, lists, tuples, and sets while rejecting cyclic containers."""
+    if not isinstance(value, _FREEZABLE_CONTAINERS):
+        return value
+    root: dict[str, Any] = {"v": value}
+    seen: set[int] = set()
+    stack: list[tuple[Any, Any, Any, _FreezeKind | None, int]] = [(root, "v", value, None, 0)]
+    while stack:
+        parent, key, current, kind, source_id = stack.pop()
+        if kind is not None:
+            seen.discard(source_id)
+            if kind == "mapping":
+                parent[key] = FrozenDict(current)
+            elif kind == "set":
+                parent[key] = frozenset(current)
+            else:
+                parent[key] = tuple(current)
+            continue
+        obj_id = id(current)
+        if obj_id in seen:
+            msg = "Cyclic reference in request metadata"
+            raise ValueError(msg)
+        seen.add(obj_id)
+        if isinstance(current, Mapping):
+            copied: dict[Any, Any] = {}
+            stack.append((parent, key, copied, "mapping", obj_id))
+            for child_key, item in current.items():
+                copied[child_key] = item
+                if isinstance(item, _FREEZABLE_CONTAINERS):
+                    stack.append((copied, child_key, item, None, 0))
+        elif isinstance(current, (list, tuple)):
+            copied_seq = list(current)
+            stack.append((parent, key, copied_seq, "sequence", obj_id))
+            for idx, item in enumerate(copied_seq):
+                if isinstance(item, _FREEZABLE_CONTAINERS):
+                    stack.append((copied_seq, idx, item, None, 0))
+        elif isinstance(current, set):
+            copied_set = list(current)
+            stack.append((parent, key, copied_set, "set", obj_id))
+            for idx, item in enumerate(copied_set):
+                if isinstance(item, _FREEZABLE_CONTAINERS):
+                    stack.append((copied_set, idx, item, None, 0))
+    return root["v"]
 
 
 def sanitize_user_snapshot(mapping: Mapping[Any, Any]) -> dict[str, Any]:

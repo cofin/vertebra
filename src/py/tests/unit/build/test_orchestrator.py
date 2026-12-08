@@ -14,6 +14,7 @@ from click.testing import CliRunner
 
 from vertebra.build import (
     BuildConfig,
+    BuildEntryConfig,
     BuildOrchestrator,
     BundleConfig,
     BundleDevConfig,
@@ -456,3 +457,69 @@ def test_public_bundler_facade_config_first_api(tmp_path: Path) -> None:
         Bundler().build()
     with pytest.raises(ValueError, match="BundleDevConfig"):
         Bundler().start_dev()
+
+
+def test_native_build_multi_entry_with_service_worker(tmp_path: Path) -> None:
+    """BuildOrchestrator.build() passes resolved_entries including service-worker to native Bundler."""
+    app_dir = tmp_path / "frontend"
+    sw_dir = tmp_path / "workers"
+    app_dir.mkdir()
+    sw_dir.mkdir()
+    (app_dir / "app.ts").write_text("export const version: number = 1;\n", encoding="utf-8")
+    (sw_dir / "sw.ts").write_text("self.addEventListener('install', () => {});\n", encoding="utf-8")
+
+    config = BuildConfig(
+        outdir="dist",
+        bundler="native",
+        entry_configs=(
+            BuildEntryConfig(src="frontend/app.ts", target="browser"),
+            BuildEntryConfig(src="workers/sw.ts", target="service-worker", output="sw.js", hash=False),
+        ),
+    )
+    orch = BuildOrchestrator(tmp_path, config)
+    assert orch.build() is True
+    assert (tmp_path / "dist" / "app.js").is_file()
+    assert (tmp_path / "dist" / "sw.js").is_file()
+    assert "install" in (tmp_path / "dist" / "sw.js").read_text(encoding="utf-8")
+
+
+def test_native_dev_collects_watch_dirs_for_all_entries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native dev mode collects watch roots across all resolved entry parent directories."""
+    import vertebra._bundler as bundler_mod
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "workers").mkdir()
+    (tmp_path / "src" / "main.ts").write_text("export const main = 1;\n", encoding="utf-8")
+    (tmp_path / "workers" / "sw.ts").write_text("export const sw = 2;\n", encoding="utf-8")
+
+    captured_dev_configs: list[Any] = []
+    orig_bundler = bundler_mod.Bundler
+
+    class _CapturingBundler:
+        def __init__(self, config: Any = None, *, dev_config: Any = None) -> None:
+            captured_dev_configs.append(dev_config)
+            self._inner = orig_bundler(config, dev_config=dev_config)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(bundler_mod, "Bundler", _CapturingBundler)
+
+    config = BuildConfig(
+        entry="src/main.ts",
+        outdir="dist",
+        bundler="native",
+        entry_configs=(BuildEntryConfig(src="workers/sw.ts", target="service-worker"),),
+    )
+    orch = BuildOrchestrator(tmp_path, config)
+    orch.dev()
+    try:
+        assert len(captured_dev_configs) == 1
+        watch_dirs = set(captured_dev_configs[0].watch_dirs)
+        assert str((tmp_path / "src").resolve()) in watch_dirs
+        assert str((tmp_path / "workers").resolve()) in watch_dirs
+    finally:
+        orch.stop()

@@ -191,6 +191,8 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     """Optional caller policy for the stateless Skills resource and manifest projection."""
     hide_app_only_tools: bool = True
     """Hide app-only tools from ``tools/list`` when caller capabilities lack the UI extension."""
+    infer_http_method_annotations: bool = True
+    """Infer default MCP ``ToolAnnotations`` hints from a route handler's HTTP methods."""
     cache_url: str | None = None
     """Optional `vertebra.cache` backend URL for distributed sessions, tasks, and SSE replay."""
     session_store: "MCPSessionStore | CacheMCPSessionStore | None" = None

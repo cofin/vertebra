@@ -174,7 +174,10 @@ class MCPHttpHandler:
         catalog = self.service.skill_catalog
         skill_names = (
             (skill.name for skill in catalog.list_skills())
-            if catalog is not None and self.bindings.authorization is None and not self.service._has_protected_skills
+            if catalog is not None
+            and self.bindings.authorization is None
+            and not self.service._has_protected_skills
+            and not catalog.has_dynamic_sources
             else None
         )
         return build_well_known_mcp_document(
@@ -777,6 +780,7 @@ def _copy_context(
         cancellation_token=source.cancellation_token,
         trace_context=source.trace_context,
         metadata=metadata if metadata is not None else dict(source.metadata),
+        meta=source.meta,
     )
 
 

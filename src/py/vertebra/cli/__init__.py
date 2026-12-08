@@ -45,7 +45,9 @@ def _build_cli() -> Any:
     plugin_registry = ensure_module("vertebra.cli.plugin_registry")
     ai_mod = ensure_module("vertebra.cli.ai")
     build_mod = ensure_module("vertebra.cli.build")
+    convert_mod = ensure_module("vertebra.cli.convert")
     dev_mod = ensure_module("vertebra.cli.dev")
+    doctor_mod = ensure_module("vertebra.cli.doctor")
     init_mod = ensure_module("vertebra.cli.init")
     inspect_mod = ensure_module("vertebra.cli.inspect_cmd")
     js_mod = ensure_module("vertebra.cli.js")
@@ -94,6 +96,8 @@ def _build_cli() -> Any:
     root_cli.add_command(security_mod.security)
     root_cli.add_command(workers_mod.workers)
     root_cli.add_command(build_mod.build, name="build")
+    root_cli.add_command(convert_mod.convert)
+    root_cli.add_command(doctor_mod.doctor)
     return root_cli
 
 

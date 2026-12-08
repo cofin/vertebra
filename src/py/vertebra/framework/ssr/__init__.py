@@ -7,6 +7,7 @@ Node/Bun sidecar subprocess fallbacks.
 from __future__ import annotations
 
 import contextlib
+import html
 import inspect
 import logging
 import os
@@ -17,6 +18,7 @@ import socket
 import subprocess
 import time
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -25,6 +27,18 @@ import msgspec
 from vertebra.build._assets import ResolvedAssetTags, escape_html_json
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
+from vertebra.framework.ssr._circuit_breaker import (
+    CircuitBreakerOpenError,
+    CircuitState,
+    SSRCircuitBreaker,
+)
+from vertebra.framework.ssr._ipc import (
+    IPCError,
+    IPCTimeoutError,
+    IPCWorkerCrashError,
+    SSRIPCTransport,
+    StdioIPCTransport,
+)
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.sync_tools import SyncPool
@@ -36,11 +50,20 @@ __all__ = (
     "AsyncEmbeddedSSRClient",
     "AsyncSSRClient",
     "AsyncSidecarSSRClient",
+    "AsyncStdioSSRClient",
+    "CircuitBreakerOpenError",
+    "CircuitState",
+    "IPCError",
+    "IPCTimeoutError",
+    "IPCWorkerCrashError",
+    "SSRCircuitBreaker",
     "SSRConfig",
     "SSRFrame",
+    "SSRIPCTransport",
     "SSRPlugin",
     "SSRRenderTimeoutError",
     "SSRResult",
+    "StdioIPCTransport",
     "SyncEmbeddedSSRClient",
     "SyncSSRClient",
     "SyncSidecarSSRClient",
@@ -58,11 +81,13 @@ class SSRRenderTimeoutError(TimeoutError):
     """Raised when a native QuickJS or sidecar SSR render exceeds its configured deadline."""
 
 
-class SSRFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class SSRFrame(msgspec.Struct, frozen=True, kw_only=True):
     """Length-prefixed binary frame for SSR IPC communication."""
 
     component: str
+    """Frontend component identifier being rendered."""
     props: dict[str, Any] = msgspec.field(default_factory=dict)
+    """Serializable component props payload."""
 
     @classmethod
     def encode(cls, component: str, props: dict[str, Any] | None = None) -> bytes:
@@ -80,28 +105,51 @@ class SSRFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 class SSRConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Configuration for SSR execution backends and static site prerendering."""
+    """Configuration for SSR execution backends, circuit breaking, and static site prerendering."""
 
-    mode: Literal["native", "sidecar"] = "native"
+    mode: Literal["native", "sidecar", "stdio"] = "native"
+    """Execution backend mode: embedded QuickJS (``native``), HTTP ``sidecar``, or NDJSON ``stdio``."""
     entry: str = ""
+    """Path to the SSR entry module or bundle."""
     bundle_path: str | None = None
+    """Optional alias for the compiled SSR bundle path."""
     sidecar_url: str = "http://127.0.0.1:13714/render"
+    """HTTP render endpoint URL when communicating with a sidecar process."""
     sidecar_port: int = 13714
+    """TCP port bound by the HTTP sidecar process."""
+    sidecar_command: tuple[str, ...] = ()
+    """Explicit command line used to spawn the worker subprocess in ``stdio`` mode."""
     pool_size: int = 4
+    """Number of embedded QuickJS isolates allocated in native mode."""
     timeout_ms: int = 1000
+    """Per-render timeout in milliseconds for embedded QuickJS execution."""
     timeout: float = 2.0
+    """Per-render timeout in seconds for IPC and sidecar transports."""
     prerender_routes: tuple[str, ...] = ()
+    """Static route paths pre-rendered at build time."""
     fallback_to_csr: bool = True
+    """Fall back to client-side rendering instead of raising when SSR fails or the circuit is open."""
+    circuit_breaker_enabled: bool = True
+    """Enable the thread-safe SSR circuit breaker around render calls."""
+    circuit_breaker_failure_threshold: int = 3
+    """Consecutive SSR failures required to trip the circuit breaker open."""
+    circuit_breaker_reset_timeout: float = 30.0
+    """Cooldown in seconds before an open circuit allows a half-open probe."""
 
 
-class SSRResult(msgspec.Struct, frozen=True, gc=False):
+class SSRResult(msgspec.Struct, frozen=True):
     """Result of an SSR render operation."""
 
     html: str = ""
+    """Rendered HTML string returned by the SSR engine."""
     head: list[str] = msgspec.field(default_factory=list)
+    """Head HTML fragments emitted by the SSR engine."""
     body: str = ""
+    """Rendered body markup emitted by the SSR engine."""
     status: int = 200
+    """HTTP status code associated with the rendered page."""
     fallback_csr: bool = False
+    """True when the result fell back to client-side rendering."""
 
 
 class SyncSSRClient(Protocol):
@@ -118,6 +166,7 @@ class SyncSSRClient(Protocol):
             mode=config.mode,
             entry=config.entry or config.bundle_path,
             pool_size=config.pool_size,
+            timeout_ms=config.timeout_ms,
             sidecar_port=config.sidecar_port,
         )
 
@@ -136,7 +185,10 @@ class AsyncSSRClient(Protocol):
             mode=config.mode,
             entry=config.entry or config.bundle_path,
             pool_size=config.pool_size,
+            timeout_ms=config.timeout_ms,
             sidecar_port=config.sidecar_port,
+            sidecar_command=config.sidecar_command,
+            timeout=config.timeout,
         )
 
 
@@ -217,34 +269,135 @@ class AsyncEmbeddedSSRClient:
         self._sync_client.stop()
 
 
-class SSRPlugin(InitPlugin):
-    """Init plugin managing native QuickJS or sidecar SSR client lifecycles and DI providers."""
+class AsyncStdioSSRClient:
+    """Asynchronous SSR client backed by an NDJSON ``SSRIPCTransport`` worker subprocess."""
 
-    __slots__ = ("_async_mode", "_client", "_config", "_owns_client", "_state_key")
+    __slots__ = ("_timeout", "_transport")
+
+    def __init__(
+        self,
+        command: Sequence[str] | None = None,
+        *,
+        entry: str | None = None,
+        transport: SSRIPCTransport | None = None,
+        timeout: float = 2.0,
+        max_restarts: int = 3,
+    ) -> None:
+        """Initialize the stdio SSR client from an explicit transport, command, or JS entry path."""
+        self._timeout: float = float(timeout)
+        if transport is not None:
+            self._transport: SSRIPCTransport = transport
+        else:
+            resolved_cmd: tuple[str, ...]
+            if command:
+                resolved_cmd = tuple(command)
+            elif entry:
+                runtime = shutil.which("bun") or shutil.which("node")
+                if not runtime:
+                    msg = "Node.js or Bun required for SSR stdio mode when sidecar_command is omitted"
+                    raise RuntimeError(msg)
+                resolved_cmd = (runtime, entry)
+            else:
+                msg = "AsyncStdioSSRClient requires transport, command, or entry"
+                raise ValueError(msg)
+            self._transport = StdioIPCTransport(
+                resolved_cmd,
+                default_timeout=self._timeout,
+                max_restarts=max_restarts,
+            )
+
+    @property
+    def transport(self) -> SSRIPCTransport:
+        """Underlying NDJSON IPC transport communicating with the SSR worker."""
+        return self._transport
+
+    @staticmethod
+    def from_config(config: SSRConfig) -> AsyncStdioSSRClient | None:
+        """Instantiate an ``AsyncStdioSSRClient`` from an ``SSRConfig``."""
+        entry = config.entry or config.bundle_path
+        if not config.sidecar_command and not entry:
+            return None
+        return AsyncStdioSSRClient(
+            command=config.sidecar_command or None,
+            entry=entry,
+            timeout=config.timeout,
+        )
+
+    async def render(self, page: dict[str, Any]) -> SSRResult:
+        """Render an Inertia page or fragment payload asynchronously over NDJSON stdio IPC."""
+        try:
+            response = await self._transport.send_request({"action": "render", "page": page}, timeout=self._timeout)
+        except IPCTimeoutError as exc:
+            raise SSRRenderTimeoutError(str(exc)) from exc
+        body_content = str(response.get("body", response.get("html", "")))
+        raw_head = response.get("head", [])
+        head = [str(item) for item in raw_head] if isinstance(raw_head, list) else []
+        status = int(response.get("status", 200))
+        return SSRResult(
+            html=body_content,
+            head=head,
+            body=body_content,
+            status=status,
+            fallback_csr=False,
+        )
+
+    def invalidate(self, paths: list[str] | None = None) -> None:
+        """Record module invalidation in stdio mode (no-op for stateless worker requests)."""
+        _ = paths
+
+    def stop(self) -> None:
+        """Synchronously terminate the underlying stdio subprocess when shutting down."""
+        terminate_sync = getattr(self._transport, "terminate_sync", None)
+        if callable(terminate_sync):
+            terminate_sync()
+
+    async def aclose(self) -> None:
+        """Gracefully close the underlying stdio IPC transport."""
+        await self._transport.close()
+
+
+class SSRPlugin(InitPlugin):
+    """Init plugin managing native QuickJS, sidecar, or stdio SSR clients, circuit breaker, and DI providers."""
+
+    __slots__ = ("_async_mode", "_circuit_breaker", "_client", "_config", "_owns_client", "_state_key")
 
     def __init__(
         self,
         config: SSRConfig | None = None,
         *,
         client: AsyncSSRClient | SyncSSRClient | None = None,
+        circuit_breaker: SSRCircuitBreaker | None = None,
         async_mode: bool = True,
         state_key: str = "ssr_client",
     ) -> None:
-        """Initialize the SSR plugin with an SSRConfig or pre-built SSR client."""
+        """Initialize the SSR plugin with an SSRConfig, optional pre-built client, and circuit breaker."""
         self._config = config or SSRConfig()
         self._async_mode = async_mode
         self._state_key = state_key
+        if circuit_breaker is not None:
+            self._circuit_breaker: SSRCircuitBreaker | None = circuit_breaker
+        elif self._config.circuit_breaker_enabled:
+            self._circuit_breaker = SSRCircuitBreaker(
+                failure_threshold=self._config.circuit_breaker_failure_threshold,
+                reset_timeout=self._config.circuit_breaker_reset_timeout,
+            )
+        else:
+            self._circuit_breaker = None
+
         if client is not None:
             self._client: AsyncSSRClient | SyncSSRClient | None = client
             self._owns_client = False
         else:
             entry = self._config.entry or self._config.bundle_path
-            if entry:
+            if entry or (self._config.mode == "stdio" and self._config.sidecar_command):
                 self._client = create_ssr_client(
                     mode=self._config.mode,
                     entry=entry,
                     pool_size=self._config.pool_size,
+                    timeout_ms=self._config.timeout_ms,
                     sidecar_port=self._config.sidecar_port,
+                    sidecar_command=self._config.sidecar_command,
+                    timeout=self._config.timeout,
                     async_mode=async_mode,
                 )
                 self._owns_client = self._client is not None
@@ -262,14 +415,29 @@ class SSRPlugin(InitPlugin):
         """Active SSR client instance when initialized, otherwise ``None``."""
         return self._client
 
+    @property
+    def circuit_breaker(self) -> SSRCircuitBreaker | None:
+        """Active ``SSRCircuitBreaker`` guarding SSR renders, or ``None`` when disabled."""
+        return self._circuit_breaker
+
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
-        """Register SSR configuration, client DI providers, and shutdown hooks."""
+        """Register SSR configuration, circuit breaker, client DI providers, and shutdown hooks."""
         app_config.state["ssr_config"] = self._config
         app_config.state["ssr_plugin"] = self
+        app_config.state["ssr_circuit_breaker"] = self._circuit_breaker
         app_config.dependencies.setdefault(
             SSRConfig,
             Provider.value(self._config, key=SSRConfig, scope="app"),
         )
+        if self._circuit_breaker is not None:
+            app_config.dependencies.setdefault(
+                SSRCircuitBreaker,
+                Provider.value(self._circuit_breaker, key=SSRCircuitBreaker, scope="app"),
+            )
+            app_config.dependencies.setdefault(
+                "ssr_circuit_breaker",
+                Provider.value(self._circuit_breaker, key="ssr_circuit_breaker", scope="app"),
+            )
         if self._client is not None:
             app_config.state[self._state_key] = self._client
             app_config.dependencies.setdefault(
@@ -287,7 +455,11 @@ class SSRPlugin(InitPlugin):
                     Provider.value(self._client, key=SyncSSRClient, scope="app"),
                 )
             if self._owns_client:
-                app_config.on_shutdown.append(self._client.stop)
+                aclose = getattr(self._client, "aclose", None)
+                if inspect.iscoroutinefunction(aclose):
+                    app_config.on_shutdown.append(aclose)
+                else:
+                    app_config.on_shutdown.append(self._client.stop)
         return app_config
 
 
@@ -296,6 +468,7 @@ def create_sync_ssr_client(
     mode: str = "native",
     entry: str | None = None,
     pool_size: int = 4,
+    timeout_ms: int = 1000,
     sidecar_port: int = 13714,
 ) -> SyncSSRClient | None:
     """Create the appropriate synchronous SSR client based on mode."""
@@ -304,7 +477,7 @@ def create_sync_ssr_client(
 
     if mode == "native":
         try:
-            return SyncEmbeddedSSRClient(entry, pool_size)
+            return SyncEmbeddedSSRClient(entry, pool_size, timeout_ms=timeout_ms)
         except ImportError:
             logger.warning("Native SSR (vertebra._bundler) unavailable. Falling back to sidecar mode.")
             return SyncSidecarSSRClient(entry, sidecar_port)
@@ -320,15 +493,23 @@ def create_async_ssr_client(
     mode: str = "native",
     entry: str | None = None,
     pool_size: int = 4,
+    timeout_ms: int = 1000,
     sidecar_port: int = 13714,
+    sidecar_command: Sequence[str] = (),
+    timeout: float = 2.0,
 ) -> AsyncSSRClient | None:
     """Create the appropriate asynchronous SSR client based on mode."""
+    if mode == "stdio":
+        if not sidecar_command and not entry:
+            return None
+        return AsyncStdioSSRClient(command=sidecar_command or None, entry=entry, timeout=timeout)
+
     if not entry:
         return None
 
     if mode == "native":
         try:
-            return AsyncEmbeddedSSRClient(entry, pool_size)
+            return AsyncEmbeddedSSRClient(entry, pool_size, timeout_ms=timeout_ms)
         except ImportError:
             logger.warning("Native SSR (vertebra._bundler) unavailable. Falling back to sidecar mode.")
             return AsyncSidecarSSRClient(entry, sidecar_port)
@@ -344,21 +525,28 @@ def create_ssr_client(
     mode: str = "native",
     entry: str | None = None,
     pool_size: int = 4,
+    timeout_ms: int = 1000,
     sidecar_port: int = 13714,
+    sidecar_command: Sequence[str] = (),
+    timeout: float = 2.0,
     async_mode: bool = False,
 ) -> SyncSSRClient | AsyncSSRClient | None:
     """Create the appropriate SSR client based on mode and concurrency model."""
-    if async_mode:
+    if async_mode or mode == "stdio":
         return create_async_ssr_client(
             mode=mode,
             entry=entry,
             pool_size=pool_size,
+            timeout_ms=timeout_ms,
             sidecar_port=sidecar_port,
+            sidecar_command=sidecar_command,
+            timeout=timeout,
         )
     return create_sync_ssr_client(
         mode=mode,
         entry=entry,
         pool_size=pool_size,
+        timeout_ms=timeout_ms,
         sidecar_port=sidecar_port,
     )
 
@@ -376,15 +564,14 @@ def render_page_shell(
     head_items = list(result.head) if result else []
     if asset_tags is not None:
         head_items.extend(asset_tags.tags)
+    nonce_attr = f' nonce="{html.escape(csp_nonce, quote=True)}"' if csp_nonce else ""
     if static_props is not None:
-        nonce_attr = f' nonce="{csp_nonce}"' if csp_nonce else ""
         escaped_static = escape_html_json(encode_json(static_props))
         head_items.append(
             f'<script id="vertebra-static-props" type="application/json"{nonce_attr}>{escaped_static}</script>'
         )
     body_content = result.body or result.html if result else ""
     page_json = escape_html_json(encode_json(page))
-    nonce_attr = f' nonce="{csp_nonce}"' if csp_nonce else ""
     app_div = (
         f'<div id="app">\n{body_content}\n'
         f'<script data-page="app" type="application/json"{nonce_attr}>\n{page_json}\n</script>\n</div>'
@@ -395,44 +582,44 @@ def render_page_shell(
         or "@inertia" in root_template
         or "<body" in root_template.lower()
     ):
-        html = root_template
+        rendered_html = root_template
         head_str = "\n".join(head_items)
         head_tokens = ("<!--ssr-head-->", "<!--inertia-head-->", "@inertiaHead")
-        has_head_marker = any(token in html for token in head_tokens)
+        has_head_marker = any(token in rendered_html for token in head_tokens)
         for token in head_tokens:
-            html = html.replace(token, head_str)
-        if not has_head_marker and head_str and "</head>" in html.lower():
-            html = re.sub(
+            rendered_html = rendered_html.replace(token, head_str)
+        if not has_head_marker and head_str and "</head>" in rendered_html.lower():
+            rendered_html = re.sub(
                 r"</head>",
                 lambda match: f"{head_str}\n{match.group(0)}",
-                html,
+                rendered_html,
                 count=1,
                 flags=re.IGNORECASE,
             )
-        has_inertia_marker = "<!--inertia-->" in html or "@inertia" in html
+        has_inertia_marker = "<!--inertia-->" in rendered_html or "@inertia" in rendered_html
         if has_inertia_marker:
-            if "<!--ssr-body-->" in html:
-                html = html.replace("<!--ssr-body-->", body_content)
+            if "<!--ssr-body-->" in rendered_html:
+                rendered_html = rendered_html.replace("<!--ssr-body-->", body_content)
             replaced = False
             for token in ("<!--inertia-->", "@inertia"):
-                if token in html:
-                    html = html.replace(token, "" if replaced else app_div, 1)
+                if token in rendered_html:
+                    rendered_html = rendered_html.replace(token, "" if replaced else app_div, 1)
                     replaced = True
-            return html
-        if "<!--ssr-body-->" in html:
-            return html.replace("<!--ssr-body-->", app_div)
-        if "</body>" in html.lower():
+            return rendered_html
+        if "<!--ssr-body-->" in rendered_html:
+            return rendered_html.replace("<!--ssr-body-->", app_div)
+        if "</body>" in rendered_html.lower():
             return re.sub(
                 r"</body>",
                 lambda match: f"{app_div}\n{match.group(0)}",
-                html,
+                rendered_html,
                 count=1,
                 flags=re.IGNORECASE,
             )
         return re.sub(
             r"<body[^>]*>",
             lambda match: f"{match.group(0)}\n{app_div}",
-            html,
+            rendered_html,
             count=1,
             flags=re.IGNORECASE,
         )

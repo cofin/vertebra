@@ -11,6 +11,9 @@ generated:
   by: flow/0.28.0
   at: "2026-11-12T01:15:00Z"
 verified:
+- by: agent:coordinator
+  at: "2026-12-08T02:15:00Z"
+  commit: 8be11953
 - by: agent:flow-executor
   at: "2026-11-29T03:36:55Z"
   commit: dd43135e
@@ -51,6 +54,15 @@ sources:
 - id: agent-plugin
   resource: src/py/vertebra/agent/plugin.py::AgentPlugin.mount_native
   title: Header-only native context construction without peer socket address
+- id: mcp-mrtr
+  resource: src/py/vertebra/agent/mcp/mrtr.py::CacheMRTRStore
+  title: Cache-backed MRTR store rejecting combined L1+L2 AsyncCacheStore instances
+- id: mcp-skills
+  resource: src/py/vertebra/agent/mcp/skills.py
+  title: MCP skill wire metadata assembly preserving first-defined keys
+- id: a2a-config
+  resource: src/py/vertebra/agent/a2a/config.py::A2AConfig
+  title: A2A configuration advertising HTTP+JSON unconditionally
 ---
 
 # MCP Implementation Limitations
@@ -62,6 +74,8 @@ sources:
 - `McpClient` defaults to stateless MCP 2026-07-28. It selects session initialization with `mode: "session"` or through the opt-in discovery probe. The bridge owns the extra GET session relay. [^mcp-ts-client].
 - Native `App` routes constructed via `AgentPlugin.mount_native` supply headers without socket peer addresses, so `MtlsIdentitySource` refuses header identity on header-only native paths [^mcp-identity] [^agent-plugin].
 - When `MCPConfig.continuation` is unset and a tool triggers MRTR confirmation/elicitation, `MCPCore` falls back to a process-local ephemeral `MRTRManager` (logging a warning once) bounded by `MCPConfig.confirmation_timeout_seconds` (default `120.0 s`); multi-worker confirmation or elicitation deployments must configure a shared `MCPConfig.continuation` backend.
+- `CacheMRTRStore` rejects combined L1+L2 `AsyncCacheStore` instances with `ImproperConfigurationError`, prefers atomic `getdel`/`pop` consumption, and constructs its `anyio.Lock` lazily [^mcp-mrtr].
+- `mcp/skills.py` populates wire dictionaries with `wire.setdefault(...)` so first-defined keys are preserved, and `agent_to_a2a` always advertises `HTTP+JSON` (`A2AConfig` exposes no `enable_rest` toggle) [^mcp-skills] [^a2a-config].
 <!-- truth: end -->
 
 ## Scope & Operational Notes
@@ -83,3 +97,6 @@ Shared MCP continuations require a shared signing key and atomically consumed re
 [^mcp-ts-client]: `src/ts/vertebra-client/src/agent/mcp.ts::McpClient` — Stateless MCP `2026-07-28` TypeScript client SDK.
 [^mcp-identity]: `src/py/vertebra/agent/core/identity.py::MtlsIdentitySource` — Immediate-peer proxy policy.
 [^agent-plugin]: `src/py/vertebra/agent/plugin.py::AgentPlugin.mount_native` — Header-only native context forwarding.
+[^mcp-mrtr]: `src/py/vertebra/agent/mcp/mrtr.py::CacheMRTRStore` — Cache-backed MRTR store rejecting combined L1+L2 `AsyncCacheStore` instances.
+[^mcp-skills]: `src/py/vertebra/agent/mcp/skills.py` — MCP skill wire metadata assembly preserving first-defined keys.
+[^a2a-config]: `src/py/vertebra/agent/a2a/config.py::A2AConfig` — A2A configuration advertising `HTTP+JSON` unconditionally.

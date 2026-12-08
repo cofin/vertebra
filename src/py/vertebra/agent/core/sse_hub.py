@@ -212,7 +212,7 @@ class HubStreamBroker(SseStreamBroker):
             self.publish(session_id, frame)
         return len(targets)
 
-    def attach(  # type: ignore[override]
+    def attach(
         self,
         stream_id: str,
         *,

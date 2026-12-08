@@ -1,9 +1,10 @@
-"""Inertia.js v3 protocol middleware and response primitives.
+"""Inertia.js v3 protocol middleware, PRG state/redirect helpers, and response primitives.
 
 Implements the full Inertia v3 protocol: request detection, version conflict
 handling, partial reloads, deferred/merge/deep-merge/once/scroll/optional
-prop types, page object construction, SSR integration with CSR fallback,
-and redirect fixup.
+prop types, session and signed sessionless PRG flash/errors state, 303 redirect
+enforcement, page object construction, circuit-broken SSR integration with CSR
+fallback, and struct alias preservation.
 """
 
 from __future__ import annotations
@@ -20,8 +21,29 @@ import msgspec
 from vertebra.build._assets import AssetManifest, EarlyHintsSpec, ResolvedAssetTags
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
+from vertebra.framework.inertia._redirects import (
+    InertiaBack,
+    InertiaExternalRedirect,
+    InertiaRedirect,
+    InertiaRedirectMiddleware,
+    _get_header,
+)
+from vertebra.framework.inertia._state import (
+    MAX_SESSION_FLASH_MESSAGES,
+    InertiaTransientState,
+    RedirectStatePersistence,
+    _pop_clear_flash_cookie,
+    clear_history,
+    consume_inertia_state,
+    error,
+    flash,
+    persist_transient_state_for_redirect,
+    share,
+)
 from vertebra.framework.ssr import (
     AsyncSSRClient,
+    CircuitBreakerOpenError,
+    SSRCircuitBreaker,
     SSRConfig,
     SSRPlugin,
     SSRResult,
@@ -35,113 +57,246 @@ if TYPE_CHECKING:
     from vertebra.framework._config import AppConfig
 
 __all__ = (
+    "MAX_SESSION_FLASH_MESSAGES",
     "AsyncInertiaMiddleware",
     "AsyncSSRClient",
     "DeepMergeProp",
     "DeferredProp",
+    "InertiaBack",
     "InertiaConfig",
+    "InertiaExternalRedirect",
     "InertiaHttpResponse",
     "InertiaPlugin",
+    "InertiaRedirect",
+    "InertiaRedirectMiddleware",
     "InertiaResponse",
+    "InertiaTransientState",
+    "InertiaTypeGenConfig",
     "MergeProp",
     "OnceProp",
     "OptionalProp",
+    "RedirectStatePersistence",
     "SSRResult",
     "ScrollProp",
     "SyncInertiaMiddleware",
     "SyncSSRClient",
+    "clear_history",
+    "consume_inertia_state",
+    "error",
+    "flash",
     "inertia",
+    "persist_transient_state_for_redirect",
+    "share",
 )
 
 logger = logging.getLogger("vertebra.inertia")
 
 
-class InertiaConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Configuration for the Inertia.js v3 middleware."""
+class InertiaTypeGenConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Configuration controlling generated TypeScript page-prop definitions for Inertia."""
+
+    include_default_auth: bool = True
+    """Include default ``auth`` shared prop typings in generated page prop interfaces."""
+    include_default_flash: bool = True
+    """Include default ``flash`` typings in generated page prop interfaces."""
+    output_path: str | None = None
+    """Optional filesystem path where generated Inertia TypeScript definitions are written."""
+
+
+class InertiaConfig(msgspec.Struct, frozen=True, kw_only=True):
+    """Configuration for the Inertia.js v3 middleware, PRG transport, and SSR integration."""
 
     enabled: bool = False
+    """Enable Inertia.js response negotiation."""
     root_template: str = "index.html"
+    """HTML template string or path rendered on initial full-page visits."""
     version: str | None = None
+    """Explicit asset version string; derived from the Vite manifest hash when omitted."""
     ssr: SSRConfig | None = None
+    """Optional SSR configuration attached to this Inertia application."""
     shared_data: dict[str, Any] = msgspec.field(default_factory=dict)
+    """Application-wide props merged into every Inertia page response."""
     static_props: dict[str, Any] = msgspec.field(default_factory=dict)
+    """Static JSON props embedded into the initial HTML shell (must not contain special prop wrappers)."""
     manifest_path: str = "dist/.vite/manifest.json"
+    """Path to the Vite manifest used when computing automatic asset versions."""
     asset_manifest: AssetManifest | None = None
+    """Optional pre-loaded ``AssetManifest`` used for script/CSS tags and 103 Early Hints."""
     entry: str = "index.html"
+    """Manifest entrypoint key resolved when ``asset_manifest`` is configured."""
     asset_url: str = "/static/"
+    """Public URL prefix prepended to manifest asset paths."""
     early_hints: bool = True
+    """Emit HTTP ``Link`` headers and 103 Early Hints specs when ``asset_manifest`` is present."""
     csp_nonce_header: str = "X-CSP-Nonce"
+    """Fallback header name read for CSP nonces when SecurityPlugin does not manage nonces."""
+    encrypt_history: bool = False
+    """Instruct Inertia v3 clients to encrypt browser history state by default."""
+    extra_session_page_props: tuple[str, ...] = ()
+    """Additional session keys copied automatically into Inertia page props."""
+    shared_page_prop_types: dict[str, Any] = msgspec.field(default_factory=dict)
+    """Optional Python type annotations describing shared page props for code generation."""
+    type_gen: InertiaTypeGenConfig | None = None
+    """Optional Inertia TypeScript prop generation settings."""
+    sessionless: bool = False
+    """Persist PRG flash/shared/error state in an HMAC-SHA256 signed cookie instead of server sessions."""
+    flash_cookie_name: str = "inertia_flash"
+    """HTTP cookie name used when ``sessionless`` PRG mode is enabled."""
+    flash_secret: str | bytes | None = None
+    """Signing secret required for HMAC-SHA256 verification when ``sessionless`` is True."""
+    allow_insecure_flash_cookie: bool = False
+    """Omit the ``Secure`` attribute on sessionless flash cookies for local HTTP development."""
+
+    def __post_init__(self) -> None:
+        """Validate sessionless secret requirements, tuple normalization, and static prop constraints."""
+        raw_extra: Any = self.extra_session_page_props
+        if isinstance(raw_extra, (str, bytes)):
+            msg = "InertiaConfig.extra_session_page_props must be a sequence of session key names"
+            raise ValueError(msg)
+        if not isinstance(raw_extra, tuple):
+            msgspec.structs.force_setattr(self, "extra_session_page_props", tuple(raw_extra))
+
+        if self.sessionless:
+            secret = self.flash_secret
+            if secret is None:
+                msg = "InertiaConfig.flash_secret is required when sessionless=True"
+                raise ValueError(msg)
+            if isinstance(secret, bytes):
+                if not secret.strip():
+                    msg = "InertiaConfig.flash_secret must be non-empty when sessionless=True"
+                    raise ValueError(msg)
+            elif not secret.strip():
+                msg = "InertiaConfig.flash_secret must be non-empty when sessionless=True"
+                raise ValueError(msg)
+
+        for key, value in self.static_props.items():
+            if isinstance(value, _SPECIAL_PROP_TYPES):
+                msg = (
+                    f"InertiaConfig.static_props[{key!r}] cannot use special or merge prop wrapper "
+                    f"{type(value).__name__}"
+                )
+                raise ValueError(msg)
 
     @property
     def ssr_enabled(self) -> bool:
         """Whether an SSR configuration is attached."""
         return self.ssr is not None
 
+    def __repr__(self) -> str:
+        """Return a developer representation with ``flash_secret`` redacted."""
+        secret_display = "<redacted>" if self.flash_secret is not None else "None"
+        return (
+            f"InertiaConfig(enabled={self.enabled!r}, "
+            f"root_template={self.root_template!r}, "
+            f"version={self.version!r}, "
+            f"ssr={self.ssr!r}, "
+            f"encrypt_history={self.encrypt_history!r}, "
+            f"extra_session_page_props={self.extra_session_page_props!r}, "
+            f"sessionless={self.sessionless!r}, "
+            f"flash_cookie_name={self.flash_cookie_name!r}, "
+            f"flash_secret={secret_display}, "
+            f"allow_insecure_flash_cookie={self.allow_insecure_flash_cookie!r})"
+        )
 
-class DeferredProp(msgspec.Struct, frozen=True, gc=False):
+
+class DeferredProp(msgspec.Struct, frozen=True):
     """A prop whose value is deferred until a subsequent partial reload."""
 
     resolver: Callable[[], Any]
+    """Callable producing the deferred prop value when requested."""
     group: str = "default"
+    """Deferred fetch group name batched by the Inertia v3 client."""
     once: bool = False
+    """Cache the resolved prop on the client across subsequent navigations when True."""
     expires_in: int | None = None
+    """Optional client-side cache expiration timestamp or duration for ``once`` deferred props."""
 
 
-class MergeProp(msgspec.Struct, frozen=True, gc=False):
+class MergeProp(msgspec.Struct, frozen=True):
     """A prop whose value is merged during partial reloads."""
 
     resolver: Callable[[], Any]
+    """Callable producing the incremental list or object payload to merge."""
     prepend: bool = False
+    """Prepend new items instead of appending when True."""
 
 
-class DeepMergeProp(msgspec.Struct, frozen=True, gc=False):
+class DeepMergeProp(msgspec.Struct, frozen=True):
     """A prop whose value is deep-merged during partial reloads."""
 
     resolver: Callable[[], Any]
+    """Callable producing the nested mapping payload to deep-merge."""
 
 
-class OnceProp(msgspec.Struct, frozen=True, gc=False):
+class OnceProp(msgspec.Struct, frozen=True):
     """A prop resolved only once; subsequent requests skip it if cached."""
 
     resolver: Callable[[], Any]
+    """Callable producing the once-cached prop value."""
     expires_in: int | None = None
+    """Optional cache expiration timestamp or duration emitted in ``onceProps`` metadata."""
 
 
-class ScrollProp(msgspec.Struct, frozen=True, gc=False):
+class ScrollProp(msgspec.Struct, frozen=True):
     """A prop carrying infinite-scroll pagination metadata."""
 
     resolver: Callable[[], Any]
+    """Callable producing the page items for infinite scroll."""
     page_name: str = "page"
+    """Query parameter name identifying the current page."""
     current_page: int = 1
+    """Current 1-based page number."""
     next_page: int | None = None
+    """Next page number, or None when on the last page."""
     previous_page: int | None = None
+    """Previous page number, or None when on the first page."""
 
 
-class OptionalProp(msgspec.Struct, frozen=True, gc=False):
+class OptionalProp(msgspec.Struct, frozen=True):
     """A prop resolved only during partial reloads that explicitly request it."""
 
     resolver: Callable[[], Any]
+    """Callable producing the lazily evaluated prop value."""
 
 
-class InertiaResponse(msgspec.Struct, frozen=True, gc=False):
+class InertiaResponse(msgspec.Struct, frozen=True):
     """Value returned by an Inertia page handler."""
 
     component: str
-    props: dict[str, Any] = msgspec.field(default_factory=dict)
+    """Frontend page component name resolved by the Inertia client."""
+    props: Mapping[str, Any] | msgspec.Struct = msgspec.field(default_factory=dict)
+    """Page props mapping or ``msgspec.Struct`` converted via ``msgspec.to_builtins`` preserving ``rename=`` aliases."""
     encrypt_history: bool = False
+    """Encrypt browser history state for this response when True."""
     clear_history: bool = False
+    """Instruct the Inertia client to clear encrypted history state when True."""
+
+    def __post_init__(self) -> None:
+        """Convert top-level ``msgspec.Struct`` props preserving ``rename=`` aliases or copy mappings into a dict."""
+        if isinstance(self.props, msgspec.Struct):
+            converted = msgspec.to_builtins(self.props)
+            if not isinstance(converted, dict):
+                msg = f"InertiaResponse.props struct must serialize to a mapping, got {type(converted).__name__}"
+                raise TypeError(msg)
+            msgspec.structs.force_setattr(self, "props", converted)
+        elif not isinstance(self.props, dict):
+            msgspec.structs.force_setattr(self, "props", dict(self.props))
 
 
-class InertiaHttpResponse(msgspec.Struct, frozen=True, gc=False):
+class InertiaHttpResponse(msgspec.Struct, frozen=True):
     """HTTP response produced by Inertia middleware."""
 
     status: int = 200
+    """HTTP status code returned to the client."""
     headers: dict[str, str] = msgspec.field(default_factory=dict)
+    """HTTP response headers emitted alongside the body."""
     body: bytes = b""
+    """UTF-8 encoded HTML or JSON response body."""
     early_hints: EarlyHintsSpec | None = None
+    """Optional 103 Early Hints preload specification resolved from the Vite manifest."""
 
     def to_fastpath_tuple(self) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview]:
-        """Serialize into the `(status, headers, body)` tuple native dispatch submits as a buffered response."""
+        """Serialize into the ``(status, headers, body)`` tuple native dispatch submits as a buffered response."""
         return (
             self.status,
             [(name.encode("latin-1"), value.encode("latin-1")) for name, value in self.headers.items()],
@@ -151,28 +306,31 @@ class InertiaHttpResponse(msgspec.Struct, frozen=True, gc=False):
 
 def inertia(
     component: str,
-    props: dict[str, Any] | None = None,
+    props: Mapping[str, Any] | msgspec.Struct | None = None,
     *,
     encrypt_history: bool = False,
     clear_history: bool = False,
 ) -> InertiaResponse:
-    """Create an Inertia response descriptor."""
+    """Create an Inertia response descriptor accepting a mapping or ``msgspec.Struct``."""
+    resolved_props: Mapping[str, Any] | msgspec.Struct = {} if props is None else props
     return InertiaResponse(
         component=component,
-        props=props or {},
+        props=resolved_props,
         encrypt_history=encrypt_history,
         clear_history=clear_history,
     )
 
 
 class InertiaPlugin(InitPlugin):
-    """Init plugin registering Inertia.js v3 middleware, DI providers, and automatic response negotiation."""
+    """Init plugin registering Inertia.js v3 middleware, 303 redirect middleware, DI providers, and negotiation."""
 
     __slots__ = (
         "_async_middleware",
         "_async_ssr_client",
+        "_circuit_breaker",
         "_config",
         "_owns_ssr_clients",
+        "_redirect_middleware",
         "_sync_middleware",
         "_sync_ssr_client",
     )
@@ -185,8 +343,9 @@ class InertiaPlugin(InitPlugin):
         config: InertiaConfig | None = None,
         *,
         ssr_client: AsyncSSRClient | SyncSSRClient | None = None,
+        circuit_breaker: SSRCircuitBreaker | None = None,
     ) -> None:
-        """Initialize the Inertia plugin with configuration and an optional SSR client."""
+        """Initialize the Inertia plugin with configuration, optional SSR client, and optional circuit breaker."""
         resolved_config = config if config is not None else InertiaConfig(enabled=True)
         if not resolved_config.enabled:
             resolved_config = msgspec.structs.replace(resolved_config, enabled=True)
@@ -195,18 +354,39 @@ class InertiaPlugin(InitPlugin):
         self._async_ssr_client: AsyncSSRClient | None = None
         self._sync_ssr_client: SyncSSRClient | None = None
 
+        if circuit_breaker is not None:
+            self._circuit_breaker: SSRCircuitBreaker | None = circuit_breaker
+        elif self._config.ssr is not None and self._config.ssr.circuit_breaker_enabled:
+            self._circuit_breaker = SSRCircuitBreaker(
+                failure_threshold=self._config.ssr.circuit_breaker_failure_threshold,
+                reset_timeout=self._config.ssr.circuit_breaker_reset_timeout,
+            )
+        else:
+            self._circuit_breaker = None
+
         if ssr_client is not None:
             if inspect.iscoroutinefunction(ssr_client.render):
                 self._async_ssr_client = cast("AsyncSSRClient", ssr_client)
             else:
                 self._sync_ssr_client = cast("SyncSSRClient", ssr_client)
                 self._async_ssr_client = cast("AsyncSSRClient", ssr_client)
-        elif self._config.ssr is not None and (self._config.ssr.entry or self._config.ssr.bundle_path):
+        elif self._config.ssr is not None and (
+            self._config.ssr.entry or self._config.ssr.bundle_path or self._config.ssr.sidecar_command
+        ):
             self._async_ssr_client = AsyncSSRClient.from_config(self._config.ssr)
             self._owns_ssr_clients = self._async_ssr_client is not None
 
-        self._async_middleware = AsyncInertiaMiddleware(self._config, ssr_client=self._async_ssr_client)
-        self._sync_middleware = SyncInertiaMiddleware(self._config, ssr_client=self._sync_ssr_client)
+        self._async_middleware = AsyncInertiaMiddleware(
+            self._config,
+            ssr_client=self._async_ssr_client,
+            circuit_breaker=self._circuit_breaker,
+        )
+        self._sync_middleware = SyncInertiaMiddleware(
+            self._config,
+            ssr_client=self._sync_ssr_client,
+            circuit_breaker=self._circuit_breaker,
+        )
+        self._redirect_middleware = InertiaRedirectMiddleware(self._config)
 
     @property
     def config(self) -> InertiaConfig:
@@ -224,17 +404,25 @@ class InertiaPlugin(InitPlugin):
         return self._sync_middleware
 
     @property
+    def redirect_middleware(self) -> InertiaRedirectMiddleware:
+        """HTTP middleware enforcing Inertia 303 redirects and PRG flash persistence."""
+        return self._redirect_middleware
+
+    @property
     def has_async_ssr(self) -> bool:
         """Whether the asynchronous middleware's SSR client renders via a coroutine."""
         client = self._async_middleware.ssr_client
         return client is not None and inspect.iscoroutinefunction(client.render)
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
-        """Register Inertia middleware in state, DI, SSR client adoption, and shutdown hooks."""
+        """Register Inertia middleware, redirect middleware, DI providers, SSR adoption, and shutdown hooks."""
         app_config.state["inertia_plugin"] = self
         app_config.state["inertia_config"] = self._config
         app_config.state["inertia_middleware"] = self._async_middleware
         app_config.state["sync_inertia_middleware"] = self._sync_middleware
+
+        if not any(isinstance(mw, InertiaRedirectMiddleware) for mw in app_config.middleware):
+            app_config.middleware.append(self._redirect_middleware)
 
         app_config.dependencies.setdefault(
             InertiaConfig,
@@ -260,7 +448,11 @@ class InertiaPlugin(InitPlugin):
         app_config.on_app_ready.append(self._adopt_ssr_client)
         app_config.on_app_ready.append(self._configure_csp_nonce)
         if self._owns_ssr_clients:
-            app_config.on_shutdown.append(self._stop_ssr)
+            aclose = getattr(self._async_ssr_client, "aclose", None)
+            if inspect.iscoroutinefunction(aclose):
+                app_config.on_shutdown.append(aclose)
+            else:
+                app_config.on_shutdown.append(self._stop_ssr)
         return app_config
 
     def _configure_csp_nonce(self, app: Vertebra) -> None:
@@ -270,11 +462,19 @@ class InertiaPlugin(InitPlugin):
         self._sync_middleware.bind_csp_nonce_managed(managed)
 
     def _adopt_ssr_client(self, app: Vertebra) -> None:
-        """Bind the application's SSRPlugin client to both middlewares when the plugin has no client of its own.
+        """Bind the application's SSRPlugin client and circuit breaker when the plugin has no client of its own.
 
         Runs after every plugin has initialised, so the registration order of InertiaPlugin and SSRPlugin does
         not matter. An application without an SSRPlugin client clears a client adopted from an earlier one.
         """
+        app_breaker = app.state.get("ssr_circuit_breaker")
+        if isinstance(app_breaker, SSRCircuitBreaker):
+            self._async_middleware.bind_circuit_breaker(app_breaker)
+            self._sync_middleware.bind_circuit_breaker(app_breaker)
+        elif self._circuit_breaker is not None:
+            self._async_middleware.bind_circuit_breaker(self._circuit_breaker)
+            self._sync_middleware.bind_circuit_breaker(self._circuit_breaker)
+
         if self._async_ssr_client is not None or self._sync_ssr_client is not None:
             return
         ssr_plugin = app.state.get("ssr_plugin")
@@ -290,18 +490,28 @@ class InertiaPlugin(InitPlugin):
 
 
 class _BaseInertiaMiddleware:
-    """Shared Inertia.js v3 protocol configuration, prop resolution, and HTML shell rendering."""
+    """Shared Inertia.js v3 protocol configuration, prop resolution, PRG state merging, and HTML rendering."""
 
-    __slots__ = ("_config", "_csp_nonce_managed", "_ssr", "_version")
+    __slots__ = ("_circuit_breaker", "_config", "_csp_nonce_managed", "_ssr", "_version")
 
     def __init__(
         self,
         config: InertiaConfig | None = None,
         ssr_client: SyncSSRClient | AsyncSSRClient | None = None,
+        circuit_breaker: SSRCircuitBreaker | None = None,
     ) -> None:
         self._config = config or InertiaConfig()
         self._csp_nonce_managed = False
         self._ssr = ssr_client
+        if circuit_breaker is not None:
+            self._circuit_breaker: SSRCircuitBreaker | None = circuit_breaker
+        elif self._config.ssr is not None and self._config.ssr.circuit_breaker_enabled:
+            self._circuit_breaker = SSRCircuitBreaker(
+                failure_threshold=self._config.ssr.circuit_breaker_failure_threshold,
+                reset_timeout=self._config.ssr.circuit_breaker_reset_timeout,
+            )
+        else:
+            self._circuit_breaker = None
         self._version: str | None = self._config.version
 
     @property
@@ -309,9 +519,18 @@ class _BaseInertiaMiddleware:
         """Bound SSR client for first-visit HTML rendering, or ``None`` for CSR."""
         return self._ssr
 
+    @property
+    def circuit_breaker(self) -> SSRCircuitBreaker | None:
+        """Bound ``SSRCircuitBreaker`` guarding SSR render invocations, or ``None``."""
+        return self._circuit_breaker
+
     def bind_ssr_client(self, ssr_client: SyncSSRClient | AsyncSSRClient | None) -> None:
         """Replace the SSR client that renders first-visit HTML; ``None`` falls back to client-side rendering."""
         self._ssr = ssr_client
+
+    def bind_circuit_breaker(self, circuit_breaker: SSRCircuitBreaker | None) -> None:
+        """Replace the ``SSRCircuitBreaker`` consulted before SSR renders."""
+        self._circuit_breaker = circuit_breaker
 
     def bind_csp_nonce_managed(self, managed: bool) -> None:
         """Mark whether SecurityPlugin manages per-request CSP nonces for this application."""
@@ -368,25 +587,49 @@ class _BaseInertiaMiddleware:
 
     def build_page_object(self, request: Any, response: InertiaResponse) -> dict[str, Any]:
         """Construct the full Inertia v3 page object synchronously."""
-        merged_props, shared_keys = self._merge_props(response)
+        consumed_shared, consumed_flash, consumed_errors, consumed_clear = consume_inertia_state(
+            request,
+            config=self._config,
+        )
+        merged_props, shared_keys = self._merge_props(request, response, consumed_shared)
         resolved_props, metadata = self.resolve_props(
             request,
             merged_props,
             response.component,
             shared_keys=shared_keys,
         )
-        return self._assemble_page_object(request, response, resolved_props, metadata)
+        return self._assemble_page_object(
+            request,
+            response,
+            resolved_props,
+            metadata,
+            consumed_flash=consumed_flash,
+            consumed_errors=consumed_errors,
+            consumed_clear_history=consumed_clear,
+        )
 
     async def abuild_page_object(self, request: Any, response: InertiaResponse) -> dict[str, Any]:
         """Construct the full Inertia v3 page object asynchronously."""
-        merged_props, shared_keys = self._merge_props(response)
+        consumed_shared, consumed_flash, consumed_errors, consumed_clear = consume_inertia_state(
+            request,
+            config=self._config,
+        )
+        merged_props, shared_keys = self._merge_props(request, response, consumed_shared)
         resolved_props, metadata = await self.aresolve_props(
             request,
             merged_props,
             response.component,
             shared_keys=shared_keys,
         )
-        return self._assemble_page_object(request, response, resolved_props, metadata)
+        return self._assemble_page_object(
+            request,
+            response,
+            resolved_props,
+            metadata,
+            consumed_flash=consumed_flash,
+            consumed_errors=consumed_errors,
+            consumed_clear_history=consumed_clear,
+        )
 
     def _plan_props(
         self,
@@ -493,37 +736,92 @@ class _BaseInertiaMiddleware:
         response: InertiaResponse,
         resolved_props: dict[str, Any],
         metadata: dict[str, Any],
+        *,
+        consumed_flash: dict[str, list[str]] | None = None,
+        consumed_errors: dict[str, str] | None = None,
+        consumed_clear_history: bool = False,
     ) -> dict[str, Any]:
-        """Assemble the final Inertia v3 page payload dictionary."""
+        """Assemble the final Inertia v3 page payload dictionary with errors, csrf_token, flash, and history flags."""
+        error_bag = (_get_header(request, "X-Inertia-Error-Bag") or "").strip()
+        if consumed_errors:
+            existing_errors = resolved_props.get("errors")
+            merged_errors: dict[str, Any] = dict(existing_errors) if isinstance(existing_errors, Mapping) else {}
+            if error_bag:
+                bag_existing = merged_errors.get(error_bag)
+                bag_map: dict[str, Any] = dict(bag_existing) if isinstance(bag_existing, Mapping) else {}
+                for field_key, err_msg in consumed_errors.items():
+                    bag_map.setdefault(field_key, err_msg)
+                merged_errors[error_bag] = bag_map
+            else:
+                for field_key, err_msg in consumed_errors.items():
+                    merged_errors.setdefault(field_key, err_msg)
+            resolved_props["errors"] = merged_errors
+        elif error_bag and isinstance(resolved_props.get("errors"), Mapping):
+            existing_err_map = resolved_props["errors"]
+            if existing_err_map and error_bag not in existing_err_map:
+                resolved_props["errors"] = {error_bag: dict(existing_err_map)}
+
+        req_state = getattr(request, "state", None)
+        if isinstance(req_state, Mapping):
+            csrf_token = req_state.get("csrf_token")
+            if isinstance(csrf_token, str) and csrf_token:
+                resolved_props["csrf_token"] = csrf_token
+
         page: dict[str, Any] = {
             "component": response.component,
             "props": resolved_props,
             "url": _build_request_url(request),
             "version": self.get_version(),
         }
-        if response.encrypt_history:
+        if consumed_flash:
+            page["flash"] = consumed_flash
+        if self._config.encrypt_history or response.encrypt_history:
             page["encryptHistory"] = True
-        if response.clear_history:
+        if response.clear_history or consumed_clear_history:
             page["clearHistory"] = True
         page.update(metadata)
         return page
 
-    def _merge_props(self, response: InertiaResponse) -> tuple[dict[str, Any], frozenset[str]]:
-        """Merge configured shared_data with response props."""
+    def _merge_props(
+        self,
+        request: Any,
+        response: InertiaResponse,
+        consumed_shared: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], frozenset[str]]:
+        """Merge shared_data, extra_session_page_props, consumed shared state, and response props in order."""
         merged_props: dict[str, Any] = {}
-        shared_keys = frozenset(self._config.shared_data.keys()) if self._config.shared_data else frozenset()
+        shared_key_set: set[str] = set()
+
         if self._config.shared_data:
             merged_props.update(self._config.shared_data)
-        merged_props.update(response.props)
-        return merged_props, shared_keys
+            shared_key_set.update(self._config.shared_data.keys())
+
+        if self._config.extra_session_page_props:
+            req_state = getattr(request, "state", None)
+            session = req_state.get("session") if isinstance(req_state, Mapping) else None
+            if isinstance(session, Mapping):
+                for session_key in self._config.extra_session_page_props:
+                    if session_key in session:
+                        merged_props[session_key] = session[session_key]
+                        shared_key_set.add(session_key)
+
+        if consumed_shared:
+            merged_props.update(consumed_shared)
+            shared_key_set.update(consumed_shared.keys())
+
+        if isinstance(response.props, Mapping):
+            merged_props.update(response.props)
+        return merged_props, frozenset(shared_key_set)
 
     def _render_html_response(
         self,
         request: Any,
         page: dict[str, Any],
         ssr_result: SSRResult | None,
+        *,
+        clear_flash_cookie: str | None = None,
     ) -> InertiaHttpResponse:
-        """Render the HTML page shell with resolved asset tags, early hints, and CSP nonce."""
+        """Render the HTML page shell with resolved asset tags, early hints, CSP nonce, and flash cookie clearing."""
         state = getattr(request, "state", None)
         state_nonce = state.get("csp_nonce") if isinstance(state, Mapping) else None
         nonce_managed = self._csp_nonce_managed or (
@@ -542,6 +840,9 @@ class _BaseInertiaMiddleware:
             "Content-Type": "text/html; charset=utf-8",
             "Vary": "X-Inertia",
         }
+        if clear_flash_cookie is not None:
+            resp_headers["Set-Cookie"] = clear_flash_cookie
+
         manifest = self._config.asset_manifest
         if manifest is not None and self._config.entry in manifest.entries:
             asset_tags = manifest.resolve_entry(
@@ -605,17 +906,28 @@ class _BaseInertiaMiddleware:
         return None
 
     @staticmethod
-    def _build_json_response(page: dict[str, Any]) -> InertiaHttpResponse:
+    def _build_json_response(
+        page: dict[str, Any],
+        *,
+        clear_flash_cookie: str | None = None,
+    ) -> InertiaHttpResponse:
         """Serialize an Inertia page object into a JSON HTTP response."""
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "X-Inertia": "true",
+            "Vary": "X-Inertia",
+        }
+        if clear_flash_cookie is not None:
+            headers["Set-Cookie"] = clear_flash_cookie
         return InertiaHttpResponse(
             status=200,
-            headers={
-                "Content-Type": "application/json",
-                "X-Inertia": "true",
-                "Vary": "X-Inertia",
-            },
+            headers=headers,
             body=encode_json(page, as_bytes=True),
         )
+
+    @property
+    def _fallback_to_csr(self) -> bool:
+        return self._config.ssr.fallback_to_csr if self._config.ssr is not None else True
 
 
 class SyncInertiaMiddleware(_BaseInertiaMiddleware):
@@ -627,8 +939,9 @@ class SyncInertiaMiddleware(_BaseInertiaMiddleware):
         self,
         config: InertiaConfig | None = None,
         ssr_client: SyncSSRClient | None = None,
+        circuit_breaker: SSRCircuitBreaker | None = None,
     ) -> None:
-        super().__init__(config=config, ssr_client=ssr_client)
+        super().__init__(config=config, ssr_client=ssr_client, circuit_breaker=circuit_breaker)
 
     def process(self, request: Any, response: InertiaResponse) -> InertiaHttpResponse:
         """Process an Inertia response into a full HTTP response synchronously."""
@@ -639,26 +952,47 @@ class SyncInertiaMiddleware(_BaseInertiaMiddleware):
                 return conflict
 
         page = self.build_page_object(request, response)
+        clear_cookie = _pop_clear_flash_cookie(request)
 
         if is_inertia:
-            return self._build_json_response(page)
+            return self._build_json_response(page, clear_flash_cookie=clear_cookie)
 
         ssr_result: SSRResult | None = None
         if self._config.ssr_enabled and self._ssr is not None:
-            try:
-                render_fn = self._ssr.render
-                if inspect.iscoroutinefunction(render_fn):
-                    logger.warning("AsyncSSRClient passed to synchronous process(); falling back to CSR")
-                    ssr_result = None
+            render_fn = self._ssr.render
+            if inspect.iscoroutinefunction(render_fn):
+                logger.warning("AsyncSSRClient passed to synchronous process(); falling back to CSR")
+            else:
+                breaker = self._circuit_breaker
+                fallback = self._fallback_to_csr
+                if breaker is not None and not breaker.allow_request():
+                    if fallback:
+                        logger.warning("SSR circuit breaker is open, falling back to CSR")
+                    else:
+                        raise CircuitBreakerOpenError("SSR circuit breaker is open")
                 else:
-                    res = render_fn(page)
-                    if isinstance(res, SSRResult):
-                        ssr_result = res
-            except Exception:
-                logger.warning("SSR render failed, falling back to CSR", exc_info=True)
-                ssr_result = None
+                    recorded = False
+                    try:
+                        res = render_fn(page)
+                        if isinstance(res, SSRResult):
+                            ssr_result = res
+                        if breaker is not None:
+                            breaker.record_success()
+                            recorded = True
+                    except Exception:
+                        if breaker is not None:
+                            breaker.record_failure()
+                            recorded = True
+                        if fallback:
+                            logger.warning("SSR render failed, falling back to CSR", exc_info=True)
+                            ssr_result = None
+                        else:
+                            raise
+                    finally:
+                        if breaker is not None and not recorded:
+                            breaker.record_failure()
 
-        return self._render_html_response(request, page, ssr_result)
+        return self._render_html_response(request, page, ssr_result, clear_flash_cookie=clear_cookie)
 
 
 class AsyncInertiaMiddleware(_BaseInertiaMiddleware):
@@ -670,8 +1004,9 @@ class AsyncInertiaMiddleware(_BaseInertiaMiddleware):
         self,
         config: InertiaConfig | None = None,
         ssr_client: AsyncSSRClient | None = None,
+        circuit_breaker: SSRCircuitBreaker | None = None,
     ) -> None:
-        super().__init__(config=config, ssr_client=ssr_client)
+        super().__init__(config=config, ssr_client=ssr_client, circuit_breaker=circuit_breaker)
 
     async def process(self, request: Any, response: InertiaResponse) -> InertiaHttpResponse:
         """Process an Inertia response into a full HTTP response asynchronously."""
@@ -682,47 +1017,59 @@ class AsyncInertiaMiddleware(_BaseInertiaMiddleware):
                 return conflict
 
         page = await self.abuild_page_object(request, response)
+        clear_cookie = _pop_clear_flash_cookie(request)
 
         if is_inertia:
-            return self._build_json_response(page)
+            return self._build_json_response(page, clear_flash_cookie=clear_cookie)
 
         ssr_result: SSRResult | None = None
         if self._config.ssr_enabled and self._ssr is not None:
-            try:
-                render_fn = self._ssr.render
-                if inspect.iscoroutinefunction(render_fn):
-                    ssr_result = await render_fn(page)
+            breaker = self._circuit_breaker
+            fallback = self._fallback_to_csr
+            if breaker is not None and not breaker.allow_request():
+                if fallback:
+                    logger.warning("SSR circuit breaker is open, falling back to CSR")
                 else:
-                    res = render_fn(page)
-                    if inspect.isawaitable(res):
-                        ssr_result = await res
+                    raise CircuitBreakerOpenError("SSR circuit breaker is open")
+            else:
+                recorded = False
+                try:
+                    render_fn = self._ssr.render
+                    if inspect.iscoroutinefunction(render_fn):
+                        ssr_result = await render_fn(page)
                     else:
-                        ssr_result = res
-            except Exception:
-                logger.warning("SSR render failed, falling back to CSR", exc_info=True)
-                ssr_result = None
+                        res = render_fn(page)
+                        if inspect.isawaitable(res):
+                            ssr_result = await res
+                        else:
+                            ssr_result = res
+                    if breaker is not None:
+                        breaker.record_success()
+                        recorded = True
+                except Exception:
+                    if breaker is not None:
+                        breaker.record_failure()
+                        recorded = True
+                    if fallback:
+                        logger.warning("SSR render failed, falling back to CSR", exc_info=True)
+                        ssr_result = None
+                    else:
+                        raise
+                finally:
+                    if breaker is not None and not recorded:
+                        breaker.record_failure()
 
-        return self._render_html_response(request, page, ssr_result)
+        return self._render_html_response(request, page, ssr_result, clear_flash_cookie=clear_cookie)
 
 
-def _get_header(request: Any, name: str) -> str | None:
-    """Lookup an HTTP request header case-insensitively."""
-    headers = getattr(request, "headers", None)
-    if headers is None:
-        return None
-    if hasattr(headers, "get"):
-        val = headers.get(name)
-        if val is not None:
-            return str(val)
-        lower_name = name.lower()
-        val = headers.get(lower_name)
-        if val is not None:
-            return str(val)
-        if hasattr(headers, "items"):
-            for key, item_val in headers.items():
-                if str(key).lower() == lower_name:
-                    return str(item_val)
-    return None
+_SPECIAL_PROP_TYPES: tuple[type[Any], ...] = (
+    DeferredProp,
+    MergeProp,
+    DeepMergeProp,
+    OnceProp,
+    ScrollProp,
+    OptionalProp,
+)
 
 
 def _build_request_url(request: Any) -> str:

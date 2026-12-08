@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import inspect
 import weakref
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Buffer, Callable, Iterable
@@ -197,7 +198,7 @@ class ChannelBus:
         if self._notification_source is not None:
             close_meth = getattr(self._notification_source, "close", None)
             if callable(close_meth):
-                if asyncio.iscoroutinefunction(close_meth):
+                if inspect.iscoroutinefunction(close_meth):
                     await close_meth()
                 else:
                     close_meth()

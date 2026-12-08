@@ -336,6 +336,19 @@ impl BackpressureController {
         }
     }
 
+    #[inline]
+    fn bucket_now_ms(&self, exact_now_ms: u64) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = exact_now_ms;
+            self.coarse_elapsed_ms()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            exact_now_ms
+        }
+    }
+
     /// Advance the circuit-breaker clock by `delta` for deterministic testing.
     #[doc(hidden)]
     pub fn advance_circuit_clock_for_test(&self, delta: Duration) {
@@ -618,7 +631,7 @@ impl BackpressureController {
             return;
         }
         let now_ms = self.elapsed_ms();
-        self.record_bucket_sample(now_ms, false);
+        self.record_bucket_sample(self.bucket_now_ms(now_ms), false);
         loop {
             match word >> PHASE_SHIFT {
                 PHASE_OPEN => {
@@ -672,7 +685,8 @@ impl BackpressureController {
     /// Record a failed request (5xx or internal error) without locks.
     pub fn record_failure(&self) {
         let now_ms = self.elapsed_ms();
-        self.record_bucket_sample(now_ms, true);
+        let bucket_now_ms = self.bucket_now_ms(now_ms);
+        self.record_bucket_sample(bucket_now_ms, true);
 
         let mut word = self.circuit_word.0.load(Ordering::Acquire);
         loop {
@@ -706,7 +720,7 @@ impl BackpressureController {
                     }
                 }
                 _ => {
-                    let (total, failures) = self.sum_window_buckets(now_ms);
+                    let (total, failures) = self.sum_window_buckets(bucket_now_ms);
                     if total < self.config.circuit_breaker.min_samples {
                         return;
                     }

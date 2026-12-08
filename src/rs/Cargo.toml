@@ -40,7 +40,7 @@ todo = "warn"
 [workspace.dependencies]
 arrow-array = { version = "=60.1.0", default-features = false }
 arrow-buffer = { version = "=60.2.0", default-features = false }
-arrow-data = { version = "=60.1.0", default-features = false }
+arrow-data = { version = "=60.2.0", default-features = false }
 arrow-ipc = { version = "=60.1.0", default-features = false }
 arrow-schema = { version = "=60.2.0", default-features = false }
 async-trait = "0.1"
@@ -80,9 +80,11 @@ rcgen = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "http2"] }
 rustls = { version = "0.23", features = ["aws_lc_rs"] }
 rustls-pemfile = "2"
+semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 sha2 = "0.10"
+tar = "0.4"
 thiserror = "2.0"
 tiberius = { version = "=0.13.0", default-features = false, features = ["tds73", "rustls", "chrono"] }
 tokio = { version = "1.54", features = ["full"] }

@@ -914,7 +914,7 @@ def test_flask_alchemy_factory_and_app_binding() -> None:
     assert ext.config == [sync_cfg]
     assert "advanced_alchemy" in app.extensions
 
-    routing_cfg = RoutingConfig(primary_connection_string="sqlite+vtb:///:memory:")
+    routing_cfg = RoutingConfig(engines={"default": ["sqlite+vtb:///:memory:"]})
     routed_cfg = create_sync_alchemy_config(framework="flask", routing_config=routing_cfg)
     assert isinstance(routed_cfg, FlaskSQLAlchemySyncConfig)
     assert routed_cfg.routing_config is routing_cfg

@@ -921,6 +921,8 @@ def test_worker_main_shm_transport_initialized_once(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(server_worker_module, "init_transport", fake_init_transport)
     monkeypatch.setattr(server_worker_module, "get_request_notify_fd", lambda: -1)
     monkeypatch.setattr(server_worker_module, "get_batch", fake_get_batch)
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "0")
+    monkeypatch.delenv("VERTEBRA_SERVER_ACTIVE")
     monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "shm")
     monkeypatch.setenv("VERTEBRA_APP", "fake.module:app")
     monkeypatch.setenv("VERTEBRA_WORKERS", "1")
@@ -966,6 +968,8 @@ def test_worker_main_clears_executor_on_shutdown(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(server_worker_module, "init_transport", lambda **kwargs: None)
     monkeypatch.setattr(server_worker_module, "get_request_notify_fd", lambda: -1)
     monkeypatch.setattr(server_worker_module, "ThreadPoolExecutor", FakeExecutor)
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "0")
+    monkeypatch.delenv("VERTEBRA_SERVER_ACTIVE")
     monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "shm")
     monkeypatch.setenv("VERTEBRA_APP", "fake.module:app")
     monkeypatch.setenv("VERTEBRA_WORKERS", "1")
@@ -996,6 +1000,8 @@ def test_worker_module_executes_main_when_run_as_script(monkeypatch: pytest.Monk
         "run_worker",
         lambda handlers, **kwargs: run_worker_calls.append((handlers, kwargs)),
     )
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "0")
+    monkeypatch.delenv("VERTEBRA_SERVER_ACTIVE")
     monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "shm")
     monkeypatch.setenv("VERTEBRA_APP", "fake_worker_app:app")
     monkeypatch.setenv("VERTEBRA_WORKERS", "1")

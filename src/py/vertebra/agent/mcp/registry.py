@@ -21,6 +21,7 @@ from vertebra.agent.core.schema import (
     ToolExposure,
     ToolSpec,
     extract_ui_resource_uris,
+    strip_docstring_sections,
 )
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import (
@@ -43,6 +44,7 @@ __all__ = (
     "MCPAppAudience",
     "RegistryChangeKind",
     "ToolRegistry",
+    "infer_http_method_annotations",
 )
 
 type RegistryChangeKind = Literal["tools", "resources", "prompts"]
@@ -59,6 +61,27 @@ _MCP_APPS_SOURCE = (
 )
 
 
+def infer_http_method_annotations(handler: Any) -> dict[str, bool]:
+    """Infer default MCP ``ToolAnnotations`` hints from a route handler's HTTP methods."""
+    raw_methods = getattr(handler, "http_methods", None)
+    if not raw_methods:
+        single = getattr(handler, "http_method", None) or getattr(handler, "method", None)
+        raw_methods = (single,) if single else ()
+    iterable = raw_methods if isinstance(raw_methods, (set, frozenset, list, tuple)) else (raw_methods,)
+    methods = {val.upper() for method in iterable if isinstance((val := getattr(method, "value", method)), str) and val}
+    if not methods:
+        return {}
+    if methods <= {"GET", "HEAD"}:
+        return {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True}
+    if methods == {"PUT"}:
+        return {"readOnlyHint": False, "idempotentHint": True}
+    if methods == {"DELETE"}:
+        return {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True}
+    if methods <= {"POST", "PATCH"}:
+        return {"readOnlyHint": False}
+    return {}
+
+
 class ToolRegistry:
     """Central catalog of tools (ToolSpec + Tool), resources, resource templates, and prompts.
 
@@ -72,6 +95,7 @@ class ToolRegistry:
         schema_cache: SchemaDigestCache | None = None,
         *,
         confirmation_gate: ConfirmationGate | None = None,
+        infer_http_method_annotations: bool = True,
     ) -> None:
         self._entries: dict[str, tuple[ToolSpec, Tool]] = {}
         self._resources: dict[str, ResourceEntry] = {}
@@ -90,6 +114,7 @@ class ToolRegistry:
         self._projections: dict[tuple[str, bool], tuple[ToolSpec, dict[str, Any]]] = {}
         self.schema_cache = schema_cache if schema_cache is not None else SchemaDigestCache()
         self.confirmation_gate = confirmation_gate
+        self.infer_http_method_annotations = infer_http_method_annotations
 
     @property
     def skill_controllers(self) -> dict[str, Any]:
@@ -428,8 +453,7 @@ class ToolRegistry:
                 options.get("mcp_description")
                 or opt_tool_dict.get("description")
                 or meta_dict.get("description")
-                or getattr(fn, "__doc__", "")
-                or ""
+                or strip_docstring_sections(getattr(fn, "__doc__", None))
             )
             raw_confirmation = options.get(
                 "mcp_requires_confirmation",
@@ -452,9 +476,14 @@ class ToolRegistry:
                     ),
                 )
             )
-            raw_annotations = (
-                options.get("mcp_annotations") or opt_tool_dict.get("annotations") or meta_dict.get("annotations") or {}
-            )
+            merged_annotations: dict[str, Any] = {}
+            if self.infer_http_method_annotations and not options.get("_mcp_synthesized_tool"):
+                _merge_annotations(merged_annotations, infer_http_method_annotations(handler))
+            _merge_annotations(merged_annotations, meta_dict.get("annotations"))
+            _merge_annotations(merged_annotations, opt_tool_dict.get("annotations"))
+            _merge_annotations(merged_annotations, options.get("mcp_annotations"))
+            if "mcp_read_only" in options and options["mcp_read_only"] is not None:
+                merged_annotations["readOnlyHint"] = bool(options["mcp_read_only"])
             resolved_title = options.get("mcp_title") or opt_tool_dict.get("title") or meta_dict.get("title") or ""
             raw_tool_meta = options.get("mcp_meta") or opt_tool_dict.get("meta") or meta_dict.get("meta")
             resolved_tool_meta = dict(raw_tool_meta) if isinstance(raw_tool_meta, Mapping) else None
@@ -467,7 +496,7 @@ class ToolRegistry:
                     requires_confirmation=resolved_confirmation,
                     timeout_seconds=resolved_timeout,
                     webmcp=resolved_webmcp,
-                    annotations=dict(raw_annotations),
+                    annotations=merged_annotations,
                     meta=resolved_tool_meta,
                 )
             )
@@ -493,7 +522,7 @@ class ToolRegistry:
                     uri=opt_res.strip(),
                     name=getattr(fn, "__name__", "resource"),
                     title=options.get("mcp_resource_title"),
-                    description=getattr(fn, "__doc__", "") or "",
+                    description=strip_docstring_sections(getattr(fn, "__doc__", None)),
                     mimeType="text/plain",
                     icons=coerce_mcp_icons(options.get("mcp_resource_icons")),
                     meta=(
@@ -525,7 +554,7 @@ class ToolRegistry:
                 ResourceTemplateEntry(
                     uriTemplate=opt_tmpl.strip(),
                     name=getattr(fn, "__name__", "template"),
-                    description=getattr(fn, "__doc__", "") or "",
+                    description=strip_docstring_sections(getattr(fn, "__doc__", None)),
                     mimeType="text/plain",
                     reader=fn,
                 )
@@ -547,21 +576,15 @@ class ToolRegistry:
             self.register_prompt(
                 PromptEntry(
                     name=prompt_name,
-                    description=getattr(fn, "__doc__", "") or "",
+                    description=strip_docstring_sections(getattr(fn, "__doc__", None)),
                     arguments=(),
                     getter=fn,
                 )
             )
 
     def register_routes(self, routes: Iterable[Any]) -> None:
-        """Register an iterable of route objects or route handler callables."""
-        for route in routes:
-            handler_map = getattr(route, "route_handler_map", None)
-            if isinstance(handler_map, dict):
-                for h_obj in handler_map.values():
-                    self.register_route_handler(h_obj)
-            else:
-                self.register_route_handler(route)
+        """Recursively register an iterable of route objects, nested routers, or route handler callables."""
+        self._register_routes_recursive(routes, visited=set())
 
     def discover_app_routes(self, app: Any) -> None:
         """Scan an application's routes and controllers for explicit MCP annotations."""
@@ -573,6 +596,28 @@ class ToolRegistry:
         routes = getattr(app, "routes", ()) or ()
         self.register_routes(routes)
 
+    def _register_routes_recursive(self, routes: Iterable[Any], *, visited: set[int]) -> None:
+        for route in routes:
+            route_id = id(route)
+            if route_id in visited:
+                continue
+            visited.add(route_id)
+            handler_map = getattr(route, "route_handler_map", None)
+            if isinstance(handler_map, Mapping):
+                self._register_routes_recursive(handler_map.values(), visited=visited)
+                continue
+            nested_routes = getattr(route, "routes", None)
+            nested_handlers = getattr(route, "route_handlers", None)
+            walked_children = False
+            if isinstance(nested_routes, Iterable) and not isinstance(nested_routes, (str, bytes, Mapping)):
+                self._register_routes_recursive(nested_routes, visited=visited)
+                walked_children = True
+            if isinstance(nested_handlers, Iterable) and not isinstance(nested_handlers, (str, bytes, Mapping)):
+                self._register_routes_recursive(nested_handlers, visited=visited)
+                walked_children = True
+            if not walked_children:
+                self.register_route_handler(route)
+
     def _notify(self, kind: RegistryChangeKind) -> None:
         self._generation += 1
         for listener, shape in self._listeners:
@@ -580,6 +625,24 @@ class ToolRegistry:
                 listener(kind)
             else:
                 listener()
+
+
+_ANNOTATION_KEY_MAP: dict[str, str] = {
+    "read_only": "readOnlyHint",
+    "destructive": "destructiveHint",
+    "idempotent": "idempotentHint",
+    "open_world": "openWorldHint",
+    "untrustedContentHint": "openWorldHint",
+    "consequential": "consequentialHint",
+}
+
+
+def _merge_annotations(target: dict[str, Any], source: Any) -> None:
+    if not isinstance(source, Mapping):
+        return
+    for key, value in source.items():
+        canonical = _ANNOTATION_KEY_MAP.get(str(key), str(key))
+        target[canonical] = value
 
 
 def _project_tool(spec: ToolSpec, *, apps_enabled: bool) -> dict[str, Any]:

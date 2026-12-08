@@ -8,14 +8,14 @@ import html
 import os
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 from vertebra.build._assets import AssetManifest, ManifestEntry, escape_html_json
-from vertebra.build._config import BuildConfig
+from vertebra.build._config import BuildConfig, BuildEntryConfig
 from vertebra.build._import_map import ImportMapGenerator, load_client_subpaths
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json
@@ -64,6 +64,24 @@ console.log(JSON.stringify({
   graph: result.metafile.outputs,
 }));
 """
+_SW_BUN_DRIVER = """
+import { relative } from "node:path";
+const { entry, outdir, sdk, minify } = await Bun.stdin.json();
+const result = await Bun.build({
+  entrypoints: [entry], outdir, target: "browser", format: "esm",
+  splitting: false, minify, env: "disable",
+  naming: { entry: "[name].[ext]", chunk: "[name]-[hash].[ext]", asset: "[name]-[hash].[ext]" },
+  plugins: [{ name: "vertebra-client", setup(build) {
+    build.onResolve({ filter: /^@vertebra\\/client(?:\\/|$)/ }, ({ path }) =>
+      Object.hasOwn(sdk, path) ? { path: sdk[path] } : undefined);
+  }}],
+});
+if (!result.success) {
+  throw new Error(result.logs.map((item) => item.message).join("\\n") || "Service worker bundle failed");
+}
+const entries = result.outputs.filter(({ kind }) => kind === "entry-point").map(({ path }) => relative(outdir, path));
+console.log(JSON.stringify({ entry: entries }));
+"""
 
 
 def export_static_spa(
@@ -75,21 +93,30 @@ def export_static_spa(
     asset_base_url: str | None = None,
     development: bool = False,
     sdk_client: Path | None = None,
+    disable_service_worker: bool = False,
+    public_dir: Path | None = None,
 ) -> Path:
     """Build the selected frontend and atomically publish its verified output tree.
 
     A production export minifies and, when ``config.precompress`` is set, writes zstd, brotli, and gzip
     siblings for compressible files. A development export does neither. ``sdk_client`` names an
     already copied ``@vertebra/client`` package to alias, so repeated development exports skip the
-    per-build SDK copy.
+    per-build SDK copy. Configured ``service-worker`` entries are emitted unhashed without HMR
+    injection and omitted from ``index.html`` script tags.
     """
     project = project.resolve()
     asset_base = _asset_base(asset_base_url if asset_base_url is not None else config.asset_base_url)
     api_base = _api_base(
         api_base_url if api_base_url is not None else os.environ.get("API_BASE_URL", config.api_base_url)
     )
-    source = _select_entry(project, config, entry)
-    output = _output_directory(project, config.outdir, source)
+    source, sw_entries = _select_entries(project, config, entry)
+    resolved_public = public_dir if public_dir is not None else (project / "public")
+    output = _output_directory(
+        project,
+        config.outdir,
+        (source, *(sw_path for _, sw_path in sw_entries)),
+        public_dir=resolved_public,
+    )
     bun = shutil.which("bun")
     if bun is None:
         raise RuntimeError("Static SPA builds require Bun on PATH")
@@ -99,9 +126,33 @@ def export_static_spa(
         stage = scratch / "output"
         stage.mkdir()
         client = sdk_client if sdk_client is not None else ImportMapGenerator.sync_wheel_client(scratch)
-        manifest = _bundle(bun, project, source, stage, asset_base, _sdk_aliases(client), minify=not development)
-        _write_document(stage, manifest, asset_base, api_base, development=development)
-        _copy_public(project / "public", stage)
+        aliases = _sdk_aliases(client)
+        manifest = _bundle(bun, project, source, stage, asset_base, aliases, minify=not development)
+        if sw_entries:
+            merged_entries = dict(manifest.entries)
+            for idx, (sw_cfg, sw_source) in enumerate(sw_entries):
+                sw_key, sw_entry = _bundle_service_worker(
+                    bun,
+                    project,
+                    sw_cfg,
+                    sw_source,
+                    stage,
+                    scratch,
+                    aliases,
+                    minify=not development,
+                    index=idx,
+                )
+                merged_entries[sw_key] = sw_entry
+            manifest = AssetManifest(entries=merged_entries)
+        _write_document(
+            stage,
+            manifest,
+            asset_base,
+            api_base,
+            development=development,
+            disable_service_worker=disable_service_worker,
+        )
+        _copy_public(resolved_public, stage)
         if config.precompress and not development:
             _precompress(stage)
         owner = stage / _OWNERSHIP_FILE
@@ -150,28 +201,52 @@ def _has_control(value: str) -> bool:
     return any(ord(char) < 32 or ord(char) == 127 for char in value)
 
 
-def _select_entry(project: Path, config: BuildConfig, selected: str | None) -> Path:
-    configured = ((config.entry,) if config.entry else ()) + config.entries
-    paths = [project / option for option in configured]
+def _select_entries(
+    project: Path,
+    config: BuildConfig,
+    selected: str | None,
+) -> tuple[Path, list[tuple[BuildEntryConfig, Path]]]:
+    resolved = config.resolved_entries
+    browser_entries = [item for item in resolved if item.target == "browser"]
+    sw_entries = [item for item in resolved if item.target == "service-worker"]
+    browser_paths = [project / item.src for item in browser_entries]
     if selected is None:
-        if not paths:
+        if not browser_paths:
             raise ValueError("Configure a frontend entry or select it with --entry")
-        if len(paths) > 1:
+        if len(browser_paths) > 1:
             raise ValueError("Select one configured frontend entry with --entry")
-        source = paths[0].resolve()
+        source = browser_paths[0].resolve()
     else:
         source = (project / selected).resolve()
-    if paths and source not in {path.resolve() for path in paths}:
+    if browser_paths and source not in {path.resolve() for path in browser_paths}:
         raise ValueError("The selected frontend entry is not configured in [tool.vertebra]")
     if not source.is_relative_to(project) or not source.is_file() or source.suffix not in _JAVASCRIPT:
         raise ValueError("The static frontend entry must be an existing JS or TS module within the project")
-    return source
+
+    validated_sw: list[tuple[BuildEntryConfig, Path]] = []
+    for sw_cfg in sw_entries:
+        sw_source = (project / sw_cfg.src).resolve()
+        if not sw_source.is_relative_to(project) or not sw_source.is_file() or sw_source.suffix not in _JAVASCRIPT:
+            raise ValueError("The service-worker entry must be an existing JS or TS module within the project")
+        validated_sw.append((sw_cfg, sw_source))
+    return source, validated_sw
 
 
-def _output_directory(project: Path, configured: str, source: Path) -> Path:
+def _output_directory(
+    project: Path,
+    configured: str,
+    sources: Sequence[Path],
+    *,
+    public_dir: Path | None = None,
+) -> Path:
     target = project / configured
     output = target.resolve()
-    protected = (project / "public", project / ".git", project / ".vertebra", source)
+    protected = (
+        public_dir if public_dir is not None else (project / "public"),
+        project / ".git",
+        project / ".vertebra",
+        *sources,
+    )
     if (
         target.is_symlink()
         or output == project
@@ -222,6 +297,60 @@ def _bundle(
         raise RuntimeError(result.stderr.strip() or "Bun did not finish the static frontend build")
     metadata = decode_json(result.stdout)
     return _manifest(stage, metadata)
+
+
+def _bundle_service_worker(
+    bun: str,
+    project: Path,
+    sw_cfg: BuildEntryConfig,
+    sw_source: Path,
+    stage: Path,
+    scratch: Path,
+    sdk: dict[str, str],
+    *,
+    minify: bool,
+    index: int,
+) -> tuple[str, ManifestEntry]:
+    rel_path = _relative_artifact(sw_cfg.resolved_output)
+    if rel_path in _RESERVED or rel_path == _HMR_FILE:
+        raise ValueError(f"Service worker output collides with a reserved build file: {rel_path}")
+    destination = stage / rel_path
+    if destination.exists():
+        raise ValueError(f"Service worker output collides with another generated output: {rel_path}")
+
+    sw_stage = scratch / f"sw-{index}"
+    sw_stage.mkdir(parents=True, exist_ok=True)
+    request = {
+        "entry": str(sw_source),
+        "outdir": str(sw_stage),
+        "sdk": sdk,
+        "minify": minify,
+    }
+    result = subprocess.run(
+        [bun, "--eval", _SW_BUN_DRIVER],
+        cwd=project,
+        input=encode_json(request),
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or f"Bun did not finish building service worker {sw_cfg.src}")
+    metadata = decode_json(result.stdout)
+    emitted = [_relative_artifact(item) for item in metadata.get("entry", ())]
+    if len(emitted) != 1 or not (sw_stage / emitted[0]).is_file():
+        raise RuntimeError(f"Bun must emit one entry bundle for service worker {sw_cfg.src}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(sw_stage / emitted[0], destination)
+    return (
+        rel_path,
+        ManifestEntry(
+            file=rel_path,
+            src=sw_cfg.src,
+            is_entry=False,
+            integrity=_integrity(destination),
+        ),
+    )
 
 
 def _relative_artifact(raw: str) -> str:
@@ -314,11 +443,34 @@ def _integrity(file: Path) -> str:
     return "sha384-" + base64.b64encode(digest).decode("ascii")
 
 
-def _write_document(stage: Path, manifest: AssetManifest, asset_base: str, api_base: str, *, development: bool) -> None:
+def _write_document(
+    stage: Path,
+    manifest: AssetManifest,
+    asset_base: str,
+    api_base: str,
+    *,
+    development: bool,
+    disable_service_worker: bool = False,
+) -> None:
     runtime = stage / _RUNTIME_FILE
-    defaults = escape_html_json(encode_json({"apiBaseURL": api_base}))
-    runtime.write_text(
-        f"""(() => {{
+    if disable_service_worker:
+        defaults = escape_html_json(encode_json({"apiBaseURL": api_base, "disableServiceWorker": True}))
+        runtime.write_text(
+            f"""(() => {{
+  const defaults = {defaults};
+  const bootstrap = globalThis.__VERTEBRA_CONFIG__;
+  globalThis.__VERTEBRA_CONFIG__ = Object.freeze({{
+    apiBaseURL: typeof bootstrap?.apiBaseURL === "string" ? bootstrap.apiBaseURL : defaults.apiBaseURL,
+    disableServiceWorker: typeof bootstrap?.disableServiceWorker === "boolean" ? bootstrap.disableServiceWorker : defaults.disableServiceWorker,
+  }});
+}})();
+""",
+            encoding="utf-8",
+        )
+    else:
+        defaults = escape_html_json(encode_json({"apiBaseURL": api_base}))
+        runtime.write_text(
+            f"""(() => {{
   const defaults = {defaults};
   const bootstrap = globalThis.__VERTEBRA_CONFIG__;
   globalThis.__VERTEBRA_CONFIG__ = Object.freeze({{
@@ -326,8 +478,8 @@ def _write_document(stage: Path, manifest: AssetManifest, asset_base: str, api_b
   }});
 }})();
 """,
-        encoding="utf-8",
-    )
+            encoding="utf-8",
+        )
     main = next(name for name, entry in manifest.entries.items() if entry.is_entry)
     tags = manifest.resolve_entry(main, asset_url=asset_base).to_html()
     href = html.escape(f"{asset_base}{_RUNTIME_FILE}", quote=True)

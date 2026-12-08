@@ -3,6 +3,7 @@ import { defineConfig } from "tsup";
 export default defineConfig({
   entry: [
     "src/index.ts",
+    "src/csrf.ts",
     "src/vite/index.ts",
     "src/react/index.tsx",
     "src/vue/index.ts",

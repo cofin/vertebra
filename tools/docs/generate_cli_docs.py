@@ -20,7 +20,7 @@ _RICH_TAG_PATTERN = re.compile(
     r"\[/?(?:dim|bold|italic|underline|cyan|green|yellow|red|blue|magenta|white)(?:\s+[a-z]+)?\]"
 )
 _ENV_HINT_PATTERN = re.compile(r"\(env:\s*([A-Z0-9_]+)\)")
-_LIFECYCLE_COMMANDS: tuple[str, ...] = ("run", "dev", "init", "build")
+_LIFECYCLE_COMMANDS: tuple[str, ...] = ("run", "dev", "init", "build", "doctor", "convert litestar")
 _JS_COMMANDS: tuple[str, ...] = (
     "js add",
     "js remove",
@@ -28,6 +28,8 @@ _JS_COMMANDS: tuple[str, ...] = (
     "js install",
     "js build",
     "js generate-types",
+    "js typecheck",
+    "js test",
     "js exec",
 )
 

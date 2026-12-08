@@ -19,6 +19,7 @@ from vertebra.agent.mcp.models import SKILLS_EXTENSION, ResourceEntry
 from vertebra.agent.mcp.skills import (
     SKILL_FILE_NAME,
     SKILL_URI_PREFIX,
+    AsyncSkillSource,
     Skill,
     SkillAccessError,
     SkillCatalog,
@@ -73,7 +74,7 @@ class SkillsBinding:
 
     async def list_skills(self, params: Mapping[str, Any], context: AgentContext) -> dict[str, Any]:
         """Return a page of complete, authorized catalog manifests."""
-        index = self._index()
+        index = await self._aindex(context)
         visible = await self._visible(index, context)
         return _page_result(
             "skills",
@@ -84,7 +85,7 @@ class SkillsBinding:
     async def get_skill(self, params: Mapping[str, Any], context: AgentContext) -> dict[str, Any]:
         """Return the full manifest for a canonical SKILL.md URI."""
         path = _requested_path(params)
-        index = self._index()
+        index = await self._aindex(context)
         entry = index.entries.get(path)
         if entry is not None:
             package = index.files[path][0]
@@ -96,7 +97,7 @@ class SkillsBinding:
 
     async def resource_entries(self, context: AgentContext) -> list[ResourceEntry]:
         """Return authorized file descriptors for the core resources/list handler."""
-        index = self._index()
+        index = await self._aindex(context)
         if self.authorize is None:
             return list(index.resources)
         files = (await self._visible(index, context)).files
@@ -110,14 +111,14 @@ class SkillsBinding:
             path = _requested_path({"uri": uri})
         except JSONRPCException:
             return False
-        return path in (await self._visible(self._index(), context)).files
+        return path in (await self._visible(await self._aindex(context), context)).files
 
     async def can_read_slug_resource(self, uri: object, context: AgentContext) -> bool:
         """Authorize a slug-addressed resource without changing its wire shape."""
         if not isinstance(uri, str) or not uri.startswith(SKILL_URI_PREFIX):
             return False
         relative = _segments(uri.removeprefix(SKILL_URI_PREFIX).strip("/"))
-        if relative is None or (skill := self.catalog.get_skill(relative[0])) is None:
+        if relative is None or (skill := await self.catalog.aget_skill(context, relative[0])) is None:
             return False
         if len(relative) > 1:
             path = "/".join(relative[1:])
@@ -145,13 +146,19 @@ class SkillsBinding:
     async def read_resource(self, params: Mapping[str, Any], context: AgentContext) -> dict[str, Any]:
         """Return the exact verified bytes of a file in an authorized skill."""
         path = _requested_path(params)
-        entry = (await self._visible(self._index(), context)).files.get(path)
+        entry = (await self._visible(await self._aindex(context), context)).files.get(path)
         if entry is None:
             raise _invalid("Skill resource is unavailable")
         package, descriptor = entry
         uri = _uri(path)
         try:
-            content = await self.catalog.read_descriptor(uri, descriptor)
+            content = await self.catalog.aread_descriptor(
+                context,
+                uri,
+                package.skill,
+                descriptor,
+                source=package.source,
+            )
         except SkillIntegrityError as exc:
             raise _invalid("Skill resource integrity check failed") from exc
         except (OSError, SkillAccessError) as exc:
@@ -175,7 +182,7 @@ class SkillsBinding:
         path = _requested_path(params)
         if not self.catalog.directory_read or not await self._allowed(context, path):
             raise _invalid("Skill directory is unavailable")
-        index = self._index()
+        index = await self._aindex(context)
         visible = await self._visible(index, context)
         files = visible.files
         dirs = (
@@ -225,9 +232,18 @@ class SkillsBinding:
         index = self._package_index
         generation = self.catalog.generation
         if index is None or index.generation != generation:
-            index = self._build_index(generation, self.catalog.list_wire_skills())
+            index = self._build_index(generation, [(skill, None) for skill in self.catalog.list_wire_skills()])
             self._package_index = index
         return index
+
+    async def _aindex(self, context: AgentContext) -> _PackageIndex:
+        """Return a per-request index when dynamic async sources are present, else the cached index."""
+        if not self.catalog.has_dynamic_sources:
+            return self._index()
+        return self._build_index(
+            self.catalog.generation,
+            await self.catalog._acollect_wire_skills_with_sources(context),
+        )
 
     async def _visible(self, index: _PackageIndex, context: AgentContext) -> _Visible:
         """Filter indexed packages through the authorizer without rebuilding any package."""
@@ -243,10 +259,14 @@ class SkillsBinding:
         return _Visible(tuple(visible), _resource_files(visible))
 
     @classmethod
-    def _build_index(cls, generation: int, skills: list[Skill]) -> _PackageIndex:
+    def _build_index(
+        cls,
+        generation: int,
+        skills: Sequence[tuple[Skill, AsyncSkillSource | None]],
+    ) -> _PackageIndex:
         """Build packages, merge nested files, and derive every map for one catalog generation."""
         packages = sorted(
-            (package for skill in skills if (package := cls._package(skill)) is not None),
+            (package for skill, source in skills if (package := cls._package(skill, source=source)) is not None),
             key=lambda package: package.root,
         )
         conflicted = cls._include_nested_files(packages)
@@ -267,7 +287,7 @@ class SkillsBinding:
         )
 
     @staticmethod
-    def _package(skill: Skill) -> _Package | None:
+    def _package(skill: Skill, *, source: AsyncSkillSource | None = None) -> _Package | None:
         if not skill.manifest_complete or not (root := _segments(skill.resource_path or skill.name)):
             return None
         if len(skill.name) > 64 or not _SKILL_NAME.fullmatch(skill.name) or root[-1] != skill.name:
@@ -309,7 +329,7 @@ class SkillsBinding:
         for directory in skill.directories:
             if segments := _segments(directory):
                 dirs.add((*root, *segments))
-        return _Package(skill, root, frontmatter, files, dirs)
+        return _Package(skill, root, frontmatter, files, dirs, source)
 
     @staticmethod
     def _include_nested_files(packages: list[_Package]) -> set[_Path]:
@@ -365,15 +385,16 @@ _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 type _Path = tuple[str, ...]
 
 
-class _Package(msgspec.Struct, frozen=True, gc=False):
+class _Package(msgspec.Struct, frozen=True):
     skill: Skill
     root: _Path
     frontmatter: dict[str, Any]
     files: dict[_Path, SkillFile]
     directories: set[_Path]
+    source: AsyncSkillSource | None = None
 
 
-class _PackageIndex(msgspec.Struct, frozen=True, gc=False):
+class _PackageIndex(msgspec.Struct, frozen=True):
     """Packages and derived maps built once per catalog generation."""
 
     generation: int
@@ -385,7 +406,7 @@ class _PackageIndex(msgspec.Struct, frozen=True, gc=False):
     resources: tuple[ResourceEntry, ...]
 
 
-class _Visible(msgspec.Struct, frozen=True, gc=False):
+class _Visible(msgspec.Struct, frozen=True):
     """Packages and file map visible to one caller."""
 
     packages: tuple[_Package, ...]

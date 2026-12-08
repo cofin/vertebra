@@ -86,6 +86,23 @@ def shm_name(_issued_shm_names: list[str]) -> str:
     return name
 
 
+_ISOLATED_ENV_KEYS: Final[tuple[str, ...]] = ("VERTEBRA_SERVER_ACTIVE", "VERTEBRA_RUST_OFFLOAD")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_offload_env() -> Any:
+    """Restore runtime offload environment flags after each test to prevent cross-test bleed."""
+    previous = {key: os.environ.get(key) for key in _ISOLATED_ENV_KEYS}
+    try:
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 @pytest.fixture(autouse=True)
 def _cleanup_shm(_issued_shm_names: list[str]) -> Any:
     """Clean up stale shared memory after each test."""

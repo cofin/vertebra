@@ -1,4 +1,14 @@
 import type { ClientConfig } from "../client/types";
+import { type CsrfFetchOptions, DEFAULT_CSRF_HEADER_NAME, getCsrfToken, isSafeMethod, isTrustedOrigin } from "../csrf";
+
+/** Configuration options for {@link initHtmx}. */
+export interface HtmxConfig extends ClientConfig {
+  /**
+   * Automatic CSRF header injection on unsafe HTMX requests targeting trusted origins.
+   * Enabled by default; pass `false` to opt out or a {@link CsrfFetchOptions} object to customize.
+   */
+  readonly csrf?: boolean | CsrfFetchOptions;
+}
 
 const FORM_ENCODINGS = ["multipart/form-data", "application/x-www-form-urlencoded"];
 
@@ -50,13 +60,45 @@ function hasFormEncoding(
   return hasFormHeader(headers) || isFormContentType(detail.encoding) || targetHasFormEncoding(detail.elt ?? target);
 }
 
+function hasHeaderCaseInsensitive(headers: Record<string, string>, headerName: string): boolean {
+  const lowerTarget = headerName.toLowerCase();
+  return Object.keys(headers).some((key) => key.toLowerCase() === lowerTarget);
+}
+
+function applyHtmxCsrfHeader(
+  config: HtmxConfig,
+  detail: Record<string, unknown>,
+  headers: Record<string, string>,
+  verb: string,
+): void {
+  if (config.csrf === false || verb === "") {
+    return;
+  }
+  const csrfOptions: CsrfFetchOptions = typeof config.csrf === "object" && config.csrf !== null ? config.csrf : {};
+  if (isSafeMethod(verb, csrfOptions.safeMethods)) {
+    return;
+  }
+  if (typeof detail.path !== "string" || !isTrustedOrigin(detail.path, csrfOptions.trustedOrigins)) {
+    return;
+  }
+  const headerName = csrfOptions.headerName ?? DEFAULT_CSRF_HEADER_NAME;
+  if (hasHeaderCaseInsensitive(headers, headerName)) {
+    return;
+  }
+  const resolvedToken = csrfOptions.token !== undefined ? csrfOptions.token : getCsrfToken(csrfOptions);
+  if (resolvedToken !== null && resolvedToken !== "") {
+    headers[headerName] = resolvedToken;
+  }
+}
+
 /**
  * Initialize HTMX 2 integration for Vertebra.
  *
- * Auto-intercepts HTMX requests to inject Vertebra headers
- * and handle JSON bodies for mutations.
+ * Auto-intercepts HTMX requests to inject Vertebra headers,
+ * auto-attach CSRF headers on trusted unsafe mutations, and
+ * handle JSON bodies for mutations.
  */
-export function initHtmx(config: ClientConfig): void {
+export function initHtmx(config: HtmxConfig): void {
   if (typeof document === "undefined") return;
 
   document.addEventListener("htmx:configRequest", (event: Event) => {
@@ -79,6 +121,8 @@ export function initHtmx(config: ClientConfig): void {
     if (verb !== "" && verb !== "GET" && !hasFormEncoding(detail, headers, event.target)) {
       headers["Content-Type"] = "application/json";
     }
+
+    applyHtmxCsrfHeader(config, detail, headers, verb);
   });
 
   document.addEventListener("htmx:responseError", (event: Event) => {

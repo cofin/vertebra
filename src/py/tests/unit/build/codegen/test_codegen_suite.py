@@ -9,6 +9,7 @@ import pytest
 
 from vertebra import InitPlugin, Vertebra, get
 from vertebra.build.codegen import (
+    AsyncAPIGenerator,
     Body,
     CodegenConfig,
     CodegenPlugin,
@@ -16,6 +17,7 @@ from vertebra.build.codegen import (
     FromHeader,
     FromPath,
     FromQuery,
+    InertiaPageMetadata,
     JSONBody,
     MsgPackBody,
     MultipartBody,
@@ -32,11 +34,23 @@ from vertebra.build.codegen import (
     URLEncodedBody,
     ValibotGenerator,
     ZodGenerator,
+    extract_inertia_pages,
+    extract_ws_server_url,
+    generate_inertia_pages_json,
+    normalize_asyncapi_document,
     procedure,
+    render_channels_ts,
+    render_inertia_dts,
+    render_page_props_ts,
 )
 from vertebra.build.codegen._ir import ObjectType, PrimitiveType
 from vertebra.build.codegen._metadata import RouteCollector
 from vertebra.framework._exceptions import RouteNameCollisionError
+from vertebra.framework._router import Route
+from vertebra.framework.asyncapi import AsyncAPIConfig, AsyncAPIPlugin, AsyncServerDef
+from vertebra.framework.inertia import InertiaConfig, InertiaPlugin, InertiaTypeGenConfig
+from vertebra.framework.security import CsrfConfig, SecurityConfig, SecurityPlugin
+from vertebra.utils.serializers import decode_json
 
 
 class CreateOrderInput(msgspec.Struct, gc=False):
@@ -476,3 +490,202 @@ def test_route_collector_deduplicate_rejects_explicit_name_collision() -> None:
 
     with pytest.raises(RouteNameCollisionError, match="custom:route"):
         RouteCollector().collect(app)
+
+
+def test_route_collector_filters_type_gen_false_and_only_exclude_after_collision_check() -> None:
+    """RouteCollector skips type_gen=False, records component, and checks collisions before filtering."""
+    app = Vertebra()
+
+    @app.get("/users", name="users.list", opt={"component": "Users/Index"})
+    def list_users() -> list[str]:
+        return []
+
+    @app.get("/admin/dashboard", name="admin.dashboard", opt={"page": "Admin/Dashboard"})
+    def admin_dashboard() -> dict[str, int]:
+        return {"count": 1}
+
+    @app.get("/internal/debug", name="internal.debug", opt={"type_gen": False})
+    def internal_debug() -> str:
+        return "hidden"
+
+    @app.get("/health", name="health.check")
+    def health_check() -> str:
+        return "ok"
+
+    all_routes = RouteCollector().collect(app)
+    by_op = {r.operation_id: r for r in all_routes}
+    assert "internal.debug" not in by_op
+    assert by_op["users.list"].component == "Users/Index"
+    assert by_op["admin.dashboard"].component == "Admin/Dashboard"
+    assert by_op["health.check"].component is None
+
+    only_users = RouteCollector().collect(app, only_routes=("users.*",))
+    assert [r.operation_id for r in only_users] == ["users.list"]
+
+    only_by_path_sub = RouteCollector().collect(app, only_routes=("/admin",))
+    assert [r.operation_id for r in only_by_path_sub] == ["admin.dashboard"]
+
+    without_admin = RouteCollector().collect(app, exclude_routes=("admin.*", "/health"))
+    assert [r.operation_id for r in without_admin] == ["users.list"]
+
+    colliding_app = Vertebra()
+
+    @colliding_app.get("/first", opt={"vertebra_route": "dup.name"})
+    def first_handler() -> str:
+        return "first"
+
+    @colliding_app.get("/second", opt={"vertebra_route": "dup.name"})
+    def second_handler() -> str:
+        return "second"
+
+    with pytest.raises(RouteNameCollisionError, match="dup.name"):
+        RouteCollector().collect(colliding_app, exclude_routes=("dup.*",))
+
+
+def test_codegen_plugin_emit_all_with_csrf_inertia_and_asyncapi(tmp_path: Path) -> None:
+    """CodegenPlugin.emit_all extracts CsrfConfig from app and emits Inertia, AsyncAPI, and channels artifacts."""
+    inertia_plugin = InertiaPlugin(
+        InertiaConfig(
+            enabled=True,
+            static_props={"appName": "Vertebra"},
+            extra_session_page_props=("locale",),
+            shared_page_prop_types={"tenantId": int},
+            type_gen=InertiaTypeGenConfig(include_default_auth=True, include_default_flash=True),
+        )
+    )
+    asyncapi_plugin = AsyncAPIPlugin(
+        AsyncAPIConfig(title="Vertebra Live", version="2.0.0"),
+        servers={"prod": AsyncServerDef(host="realtime.example.com", protocol="wss", pathname="/rt")},
+    )
+    security_plugin = SecurityPlugin(
+        SecurityConfig(
+            csrf=CsrfConfig(
+                secret="test-csrf-secret-value-for-codegen-1234",
+                cookie_name="custom_csrf_cookie",
+                header_name="x-custom-csrf",
+                secure=False,
+                allow_insecure=True,
+            )
+        )
+    )
+
+    app = Vertebra(plugins=[inertia_plugin, asyncapi_plugin, security_plugin])
+
+    @app.get("/orders/{order_id:int}", name="orders.show", opt={"component": "Orders/Show"})
+    def show_order(order_id: int) -> OrderRecord:
+        return OrderRecord(order_id=str(order_id), sku="sku-1", quantity=1)
+
+    @app.get("/admin/secret", name="admin.secret")
+    def admin_secret() -> str:
+        return "secret"
+
+    async def order_updates(order_id: int, data: CreateOrderInput) -> OrderRecord:
+        return OrderRecord(order_id=str(order_id), sku=data.sku, quantity=data.quantity)
+
+    app.add_route(Route(method="WEBSOCKET", path="/ws/orders/{order_id:int}", handler=order_updates, name="orders_ws"))
+
+    routes = RouteCollector().collect(app)
+    cfg = CodegenConfig(
+        output_dir=tmp_path / "gen",
+        enable_routes=True,
+        enable_typescript=False,
+        enable_manifest=False,
+        enable_valibot=False,
+        enable_zod=False,
+        enable_openapi=False,
+        enable_procedures=False,
+        enable_inertia_types=True,
+        enable_asyncapi=True,
+        enable_channels=True,
+        exclude_routes=("admin.*",),
+    )
+    written = CodegenPlugin(cfg).emit_all(routes, app=app)
+
+    assert set(written) == {"routes", "inertia_pages", "page_props", "inertia_dts", "asyncapi", "channels"}
+
+    routes_ts = written["routes"].read_text(encoding="utf-8")
+    assert 'export const CSRF_COOKIE_NAME = "custom_csrf_cookie";' in routes_ts
+    assert 'export const CSRF_HEADER_NAME = "x-custom-csrf";' in routes_ts
+    assert "admin.secret" not in routes_ts
+    assert "orders.show" in routes_ts
+
+    inertia_json = decode_json(written["inertia_pages"].read_text(encoding="utf-8"))
+    assert "Orders/Show" in inertia_json["pages"]
+    assert inertia_json["sharedProps"]["appName"] == {"optional": False, "type": "string"}
+    assert inertia_json["sharedProps"]["locale"] == {"optional": True, "type": "unknown"}
+    assert inertia_json["sharedProps"]["tenantId"] == {"optional": False, "type": "number"}
+
+    page_props_ts = written["page_props"].read_text(encoding="utf-8")
+    assert '"Orders/Show":' in page_props_ts
+    assert "readonly tenantId: number;" in page_props_ts
+
+    inertia_dts = written["inertia_dts"].read_text(encoding="utf-8")
+    assert 'declare module "@inertiajs/core"' in inertia_dts
+
+    asyncapi_doc = decode_json(written["asyncapi"].read_text(encoding="utf-8"))
+    assert asyncapi_doc["asyncapi"] == "3.0.0"
+    assert asyncapi_doc["info"]["title"] == "Vertebra Live"
+
+    channels_ts = written["channels"].read_text(encoding="utf-8")
+    assert 'export const WS_SERVER_URL = "wss://realtime.example.com/rt";' in channels_ts
+    assert "export function createTypedChannels(" in channels_ts
+
+    assert callable(extract_inertia_pages)
+    assert callable(generate_inertia_pages_json)
+    assert callable(render_page_props_ts)
+    assert callable(render_inertia_dts)
+    assert callable(normalize_asyncapi_document)
+    assert callable(extract_ws_server_url)
+    assert callable(render_channels_ts)
+    assert InertiaPageMetadata is not None
+    assert AsyncAPIGenerator is not None
+
+
+def test_codegen_config_from_targets_maps_inertia_and_asyncapi_end_to_end(tmp_path: Path) -> None:
+    """CodegenConfig.from_targets maps inertia and asyncapi targets and emits all five expected files."""
+    inertia_plugin = InertiaPlugin(
+        InertiaConfig(
+            enabled=True,
+            static_props={"site": "Vertebra"},
+            shared_page_prop_types={"orgId": int},
+        )
+    )
+    asyncapi_plugin = AsyncAPIPlugin(
+        AsyncAPIConfig(title="Vertebra Events", version="1.2.0"),
+        servers={"prod": AsyncServerDef(host="ws.example.com", protocol="wss", pathname="/events")},
+    )
+    app = Vertebra(plugins=[inertia_plugin, asyncapi_plugin])
+
+    @app.get("/orders/{order_id:int}", name="orders.show", opt={"component": "Orders/Show"})
+    def show_order(order_id: int) -> OrderRecord:
+        return OrderRecord(order_id=str(order_id), sku="sku-1", quantity=1)
+
+    async def order_stream(order_id: int, data: CreateOrderInput) -> OrderRecord:
+        return OrderRecord(order_id=str(order_id), sku=data.sku, quantity=data.quantity)
+
+    app.add_route(Route(method="WEBSOCKET", path="/ws/orders/{order_id:int}", handler=order_stream, name="orders_ws"))
+
+    out_dir = tmp_path / "from-targets"
+    cfg = CodegenConfig.from_targets(["inertia", "asyncapi"], output_dir=out_dir)
+    assert cfg.enable_inertia_types is True
+    assert cfg.enable_asyncapi is True
+    assert cfg.enable_channels is True
+
+    routes = RouteCollector().collect(app)
+    written = CodegenPlugin(cfg).emit_all(routes, app=app)
+
+    for expected_file in ("inertia-pages.json", "page-props.ts", "inertia.d.ts", "asyncapi.json", "channels.ts"):
+        assert (out_dir / expected_file).is_file()
+    assert {"inertia_pages", "page_props", "inertia_dts", "asyncapi", "channels"}.issubset(written)
+
+    inertia_pages = decode_json((out_dir / "inertia-pages.json").read_text(encoding="utf-8"))
+    assert "Orders/Show" in inertia_pages["pages"]
+    assert inertia_pages["sharedProps"]["orgId"] == {"optional": False, "type": "number"}
+    assert "Orders/Show" in (out_dir / "page-props.ts").read_text(encoding="utf-8")
+    assert 'declare module "@inertiajs/core"' in (out_dir / "inertia.d.ts").read_text(encoding="utf-8")
+
+    asyncapi_doc = decode_json((out_dir / "asyncapi.json").read_text(encoding="utf-8"))
+    assert asyncapi_doc["info"]["title"] == "Vertebra Events"
+    assert 'export const WS_SERVER_URL = "wss://ws.example.com/events";' in (out_dir / "channels.ts").read_text(
+        encoding="utf-8"
+    )

@@ -26,6 +26,42 @@ Or run it from the CLI:
 vtb js build
 ```
 
+### Multi-entry builds, JS toolchain & package managers
+
+Declare multiple browser or service-worker entry points under
+`[[tool.vertebra.entries]]` in `pyproject.toml`. Entries with
+`target = "service-worker"` emit non-hashed, HMR-free scripts suitable for
+root-scoped service workers:
+
+```toml
+[[tool.vertebra.entries]]
+src = "frontend/src/main.tsx"
+target = "browser"
+
+[[tool.vertebra.entries]]
+src = "frontend/src/sw.ts"
+target = "service-worker"
+output = "sw.js"
+```
+
+Vertebra ships a built-in JavaScript toolchain alongside lockfile-aware
+package manager detection (`bun.lock`, `pnpm-lock.yaml`, `yarn.lock`,
+`deno.lock`, `package-lock.json`) for `pnpm`, `yarn`, `bun`, `deno`, and `npm`:
+
+```bash
+vtb js install --frozen
+vtb js install --offline
+vtb js typecheck
+vtb js test
+vtb doctor
+```
+
+- `vtb js install` resolves npm dependencies natively in Rust with SRI-verified
+  caching and `vertebra-js.lock`, `package-lock.json`, or `bun.lock` support.
+- `vtb js typecheck` runs a managed, SHA-256-verified `tsgo` binary.
+- `vtb js test` executes unit tests with the embedded Oxc + QuickJS runner.
+- `vtb doctor` audits lockfile alignment, manifests, Tauri config, and codegen.
+
 ## Threaded WebAssembly
 
 Enable cross-origin isolation on the frontend served by Vertebra. The policy
@@ -308,6 +344,45 @@ the asset manifest and root template for the initial HTML response. Inertia
 page props travel with the page response. For server-pushed changes after
 the page loads, see [Live State & Pub/Sub Channels](queues-and-realtime.md#livestate-pubsub-channels).
 
+### Shared state, PRG redirects, TypeGen & AsyncAPI
+
+Use `share`, `flash`, `error`, and `clear_history` during a request, and return
+`InertiaRedirect`, `InertiaBack`, or `InertiaExternalRedirect` for Post/Redirect/Get
+flows. `InertiaPlugin` rewrites `301`/`302` redirects after `PUT`, `PATCH`, or
+`DELETE` to HTTP `303 See Other`, preserves `msgspec.Struct` field aliases in
+props, and supports signed-cookie `InertiaConfig(sessionless=True, flash_secret=...)`
+handoffs when server sessions are disabled:
+
+```python
+from vertebra import post
+from vertebra._vertebra import Request
+from vertebra.framework.inertia import (
+    InertiaBack,
+    InertiaRedirect,
+    clear_history,
+    error,
+    flash,
+    share,
+)
+
+
+@post("/settings")
+async def save_settings(request: Request) -> InertiaRedirect | InertiaBack:
+    share(request, "section", "profile")
+    flash(request, "Settings saved.", category="success")
+    clear_history(request)
+    return InertiaRedirect(request, "/dashboard")
+```
+
+Generate typed Inertia page manifests (`inertia-pages.json`, `page-props.ts`,
+`inertia.d.ts`) and AsyncAPI 3.0 channel clients (`channels.ts`, covering
+`servers`, `operations`, and protocol bindings) from your application:
+
+```bash
+vtb js generate-types --target inertia --output frontend/src/generated
+vtb js generate-types --target asyncapi --output frontend/src/generated
+```
+
 ## QuickJS Server-Side Rendering
 
 Attach `SSRPlugin` on `Vertebra(plugins=[...])` to manage the embedded QuickJS
@@ -348,6 +423,26 @@ app = Vertebra(
 `ssr=SSRConfig()` without a bundle path turns that on and leaves the client to
 `SSRPlugin`. If the embedded pool cannot load the bundle, `SSRPlugin` starts the
 subprocess renderer instead.
+
+### Circuit breaker, stdio IPC & component fragments
+
+Guard sidecar SSR calls with `SSRCircuitBreaker`, communicate with Node or Bun
+workers over newline-delimited JSON (NDJSON) stdio via `StdioIPCTransport`, and render isolated
+HTML islands with `FragmentEngine`, `ComponentResponse`, and `vite_fragment`:
+
+```python
+from vertebra.framework.fragments import (
+    ComponentResponse,
+    FragmentEngine,
+    vite_fragment,
+)
+from vertebra.framework.ssr import SSRCircuitBreaker, StdioIPCTransport
+
+breaker = SSRCircuitBreaker(failure_threshold=3, reset_timeout=30.0)
+transport = StdioIPCTransport(["node", "static/ssr/worker.mjs"])
+engine = FragmentEngine(circuit_breaker=breaker, fallback_to_csr=True)
+snippet = vite_fragment("PricingCard", {"plan": "pro"}, mode="static")
+```
 
 ## HTMX & Vite Helpers
 

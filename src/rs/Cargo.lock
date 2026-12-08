@@ -264,9 +264,9 @@ dependencies = [
 
 [[package]]
 name = "arrow-data"
-version = "60.1.0"
+version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "415b7fbc4cf56b080bb5677a4ae74211b5c79e571ed37a1d547633ec07f3b43b"
+checksum = "d0a7becabdb9bf3fa058b55845c52e0f792bedc88fd0e28d6580c9730a902b60"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -6618,10 +6618,12 @@ dependencies = [
 name = "vertebra-bundler"
 version = "0.11.0"
 dependencies = [
+ "base64 0.22.1",
  "brotli",
  "criterion",
  "crossbeam-channel",
  "flate2",
+ "hex",
  "oxc_allocator",
  "oxc_ast",
  "oxc_codegen",
@@ -6631,11 +6633,18 @@ dependencies = [
  "oxc_transformer",
  "pyo3",
  "pyo3-build-config",
+ "reqwest 0.13.5",
  "rolldown-notify",
  "rolldown-notify-debouncer-mini",
  "rquickjs",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "zstd",
 ]
 

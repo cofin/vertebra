@@ -57,7 +57,7 @@ class TaskHandlers(CoreBase):
         try:
             with contextlib.suppress(TaskLookupError):
                 try:
-                    result = await tool.call(arguments, context=context)
+                    result = await self._invoke_tool_with_di(tool, arguments, context, context)
                     output = self._format_tool_output(result)
                     bindings = self._active_tool_bindings(context)
                     if bindings:

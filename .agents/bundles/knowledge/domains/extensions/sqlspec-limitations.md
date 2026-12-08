@@ -14,8 +14,11 @@ tags:
 generated:
   by: flow/0.30.1
   at: "2026-11-17T06:55:00Z"
-last_reviewed_commit: f3b624a2
+last_reviewed_commit: 8be11953
 verified:
+  - by: agent:coordinator
+    at: "2026-12-08T02:15:00Z"
+    commit: 8be11953
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -86,6 +89,12 @@ sources:
   - id: src-dbapi-sync
     resource: src/py/vertebra/db/dbapi/_sync.py
     title: PEP 249 connect_args allowlists and +vtb scheme normalization
+  - id: src-sqlspec-store
+    resource: src/py/vertebra/extensions/sqlspec/store.py
+    title: Standalone SQLSpecStore key-value store and SQLite schema-qualified index DDL
+  - id: src-spanner-events
+    resource: src/py/vertebra/extensions/sqlspec/adapters/spanner/events.py
+    title: SpannerEventQueueStore DDL OPTIONS normalization across GoogleSQL and spangres
 ---
 
 # SQLSpec Adapter, Proxy & Store Limitations
@@ -96,7 +105,8 @@ sources:
 - **Data Dictionaries & ADK**: All eight adapters subclass both sync and async upstream `sqlspec.data_dictionary.dialects.<dialect>.dictionary` classes [^src-sqlspec-mysql-dict] [^src-sqlspec-pg-dict]. Shared ADK bases in `_adk/` and adapter `adk/` packages provide no fallback stores and require the app-installed `google-adk` via `ensure_module` [^src-sqlspec-adk] [^src-sqlspec-postgres-adk].
 - **Oracle Sessionless Gap & TxEventQ**: `vertebra._oracle` lacks native sessionless transaction FFI hooks, so `OracleSyncDriver` / `OracleAsyncDriver` raise `DialectNotSupportedError` on sessionless calls against `vertebra._oracle` [^src-sqlspec-oracle-driver]. `Oracle*EventsBackend` commits `DBMS_AQ.DEQUEUE` on dequeue and re-publishes on `nack()` [^src-sqlspec-oracle-events].
 - **Session Reset Bounds (`reset_session_on_release=True`)**: BigQuery skips stateless REST connections and calls `BQ.ABORT_SESSION` only when a `session_id` exists; Spanner clears only local transaction flags; DuckDB drops temporary objects/non-baseline catalogs and restores pragmas; MSSQL executes `EXEC sp_reset_connection` as a T-SQL batch rather than setting a TDS packet flag [^src-sqlspec-bigquery-typing] [^src-sqlspec-spanner-typing] [^src-sqlspec-duckdb-typing] [^src-sqlspec-mssql-typing].
-- **Storage Aliases, Tenant Guards & Replica Cloud Auth**: `register_storage_alias` preserves pre-configured store instances across `clear_cache()` (rejecting extra kwargs on pre-configured `ObjectStoreBackend`) [^src-sqlspec-storage]. BigQuery and Spanner reject `tenant_predicate` / `tenant_id` with `NotSupportedError` [^src-sqlspec-bigquery-driver] [^src-sqlspec-spanner-driver]. `derive_pool` preserves `token_provider` and CA bundles across PostgreSQL/MySQL replicas, though AWS SigV4 providers bind one `endpoint_host` and need per-replica overrides [^src-sqlspec-postgres-config] [^src-sqlspec-mysql-config] [^src-dbapi-sync].
+- **Storage Aliases, Direct Arrow Writes, Tenant Guards & Replica Cloud Auth**: `register_storage_alias` preserves pre-configured store instances across `clear_cache()` (rejecting extra kwargs on pre-configured `ObjectStoreBackend`) [^src-sqlspec-storage]. Under `sqlspec>=0.75.0`, `ObjectStoreBackend` implements `DirectStreamWriteProtocol` (`supports_direct_arrow_write`, `open_write_stream_sync`, `open_write_stream_async`) and direct `write_arrow_sync`/`write_arrow_async` streaming across `parquet`, `arrow-ipc`, and `csv` (`overwrite=False` -> `if_not_exists=True`) [^src-sqlspec-storage]. BigQuery and Spanner reject `tenant_predicate` / `tenant_id` with `NotSupportedError` [^src-sqlspec-bigquery-driver] [^src-sqlspec-spanner-driver]. `derive_pool` preserves `token_provider` and CA bundles across PostgreSQL/MySQL replicas, though AWS SigV4 providers bind one `endpoint_host` and need per-replica overrides [^src-sqlspec-postgres-config] [^src-sqlspec-mysql-config] [^src-dbapi-sync].
+- **Store & Event DDL Bounds**: Standalone `SQLSpecStore` emits SQLite schema-qualified indexes using `CREATE INDEX IF NOT EXISTS schema.idx ON bare_table` [^src-sqlspec-store]. `SpannerEventQueueStore._normalize_ddl_options` validates `table_options`/`index_options` string types on GoogleSQL and silently omits `OPTIONS` clauses on PostgreSQL-dialect Spanner (`spangres`) [^src-spanner-events].
 <!-- truth: end -->
 
 ## Operational Boundaries
@@ -125,7 +135,8 @@ sources:
 
 ### Storage Aliases & Cloud Auth Inheritance
 
-- **Storage Aliases**: [`sqlspec/storage.py`](../../../../../src/py/vertebra/extensions/sqlspec/storage.py)[^src-sqlspec-storage] registers `"vertebra"` via `ObjectStoreRegistry._register_native_backend` (`StorageRegistry.register_backend()`). Passing a live store or `ObjectStoreBackend` to `register_storage_alias` registers an instance alias surviving `clear_cache()`; passing `base_path` or extra kwargs with a pre-configured `ObjectStoreBackend` raises `ImproperConfigurationError`.
+- **Storage Aliases & Direct Arrow Write Dispatch**: [`sqlspec/storage.py`](../../../../../src/py/vertebra/extensions/sqlspec/storage.py)[^src-sqlspec-storage] registers `"vertebra"` via `ObjectStoreRegistry._register_native_backend` (`StorageRegistry.register_backend()`). Passing a live store or `ObjectStoreBackend` to `register_storage_alias` registers an instance alias surviving `clear_cache()`; passing `base_path` or extra kwargs with a pre-configured `ObjectStoreBackend` raises `ImproperConfigurationError`. `sqlspec>=0.75.0` ships `DirectStreamWriteProtocol`, and `ObjectStoreBackend` implements `supports_direct_arrow_write(file_format, *, overwrite=True)`, `open_write_stream_sync`, and `open_write_stream_async` across `parquet`, `arrow`, `ipc`, `arrow-ipc`, `feather`, and `csv` without whole-table buffering (forwarding `overwrite=False` as `if_not_exists=True` conditional multipart writes, raising `FileExistsError` on destination conflicts).
+- **SQLite Store Index DDL & Spanner Event Options**: [`SQLSpecStore`](../../../../../src/py/vertebra/extensions/sqlspec/store.py)[^src-sqlspec-store] qualifies the SQLite index name rather than the `ON` table name when a schema is configured, matching SQLite `CREATE INDEX` syntax. [`SpannerEventQueueStore._normalize_ddl_options`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/spanner/events.py)[^src-spanner-events] rejects non-string `table_options`/`index_options` values and omits `OPTIONS` clauses on `spangres` databases.
 - **Connector Retries & Replica Cloud Auth**: PostgreSQL ([`postgres/config.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py)[^src-sqlspec-postgres-config]), MySQL ([`mysql/config.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/mysql/config.py)[^src-sqlspec-mysql-config]), and MSSQL configs forward `connector_retry_*` into Python Cloud SQL/AlloyDB dialers (Rust `vertebra-postgres` `CloudConnector` issues a single bounded request within the connect deadline). `derive_pool` preserves `token_provider` and CA bundles (`ca_pem` on PG, `ssl_ca` on MySQL unless overridden in the replica URL). Distinct AWS replica endpoints require explicit SigV4 `token_provider` overrides because SigV4 binds one `endpoint_host:port`. In PEP 249 `connect_args` ([`dbapi/_sync.py`](../../../../../src/py/vertebra/db/dbapi/_sync.py)[^src-dbapi-sync]), PG `ca_pem` and MySQL `ssl_ca` accept `str`, while MSSQL `ca_pem` requires `bytes`.
 
 [^src-sqlspec-driver]: `src/py/vertebra/extensions/sqlspec/_driver/base.py` — `BaseSyncDriver` and `BaseAsyncDriver` native cursor dispatch and statement config pass-through.
@@ -147,3 +158,5 @@ sources:
 [^src-sqlspec-postgres-config]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py` — `PostgresSyncConfig` and `PostgresAsyncConfig` `derive_pool` cloud auth preservation.
 [^src-sqlspec-mysql-config]: `src/py/vertebra/extensions/sqlspec/adapters/mysql/config.py` — `MySQLSyncConfig` and `MySQLAsyncConfig` `derive_pool` cloud auth and `ssl_ca` preservation.
 [^src-dbapi-sync]: `src/py/vertebra/db/dbapi/_sync.py` — PEP 249 `connect_args` allowlists and `+vtb` scheme normalization.
+[^src-sqlspec-store]: `src/py/vertebra/extensions/sqlspec/store.py` — Standalone `SQLSpecStore` key-value store and SQLite schema-qualified index DDL.
+[^src-spanner-events]: `src/py/vertebra/extensions/sqlspec/adapters/spanner/events.py` — `SpannerEventQueueStore` DDL `OPTIONS` normalization across GoogleSQL and `spangres`.

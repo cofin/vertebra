@@ -13,6 +13,8 @@ from vertebra.agent.core.guards import (
 )
 from vertebra.agent.core.schema import tool
 from vertebra.agent.mcp import (
+    MCPConfig,
+    MCPCore,
     PromptEntry,
     PromptMessage,
     ResourceEntry,
@@ -20,9 +22,13 @@ from vertebra.agent.mcp import (
     SkillController,
     TextContent,
     ToolRegistry,
+    infer_http_method_annotations,
+    mcp_tool,
     prompt,
     resource,
 )
+from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
+from vertebra.framework._router import Route, Router
 
 
 @pytest.mark.anyio
@@ -158,3 +164,102 @@ def test_registry_generation_completion_shape_and_listeners() -> None:
     assert stored[1].positional == ("argument", "value")
     assert reg.get_completion("ref") is complete
     assert reg.get_completion_shape("missing") is None
+
+
+@pytest.mark.parametrize(
+    ("handler", "expected"),
+    [
+        (
+            Route(method="GET", path="/items", handler=lambda: None),
+            {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        ),
+        (
+            Route(method="HEAD", path="/items", handler=lambda: None),
+            {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        ),
+        (Route(method="PUT", path="/items/1", handler=lambda: None), {"readOnlyHint": False, "idempotentHint": True}),
+        (
+            Route(method="DELETE", path="/items/1", handler=lambda: None),
+            {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True},
+        ),
+        (Route(method="POST", path="/items", handler=lambda: None), {"readOnlyHint": False}),
+        (Route(method="PATCH", path="/items/1", handler=lambda: None), {"readOnlyHint": False}),
+        (
+            type("LitestarMulti", (), {"http_methods": {"GET", "HEAD"}})(),
+            {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        ),
+        (type("LitestarMixed", (), {"http_methods": {"GET", "POST"}})(), {}),
+    ],
+)
+def test_infer_http_method_annotations(handler: Any, expected: dict[str, bool]) -> None:
+    """infer_http_method_annotations derives default MCP behavioral hints from HTTP methods."""
+    assert infer_http_method_annotations(handler) == expected
+
+
+def test_registry_annotation_precedence_config_toggle_and_recursive_routers() -> None:
+    """Route handler registration applies annotation precedence, config toggles, and recursive router traversal."""
+
+    @mcp_tool(name="delete_item", annotations={"destructiveHint": False, "openWorldHint": True})
+    def delete_item(item_id: str) -> str:
+        """Delete an item.
+
+        Args:
+            item_id: Identifier to remove.
+        """
+        return item_id
+
+    route = Route(
+        method="DELETE",
+        path="/items/{item_id}",
+        handler=delete_item,
+        opt={
+            "mcp_tool": {"annotations": {"idempotentHint": False}},
+            "mcp_annotations": {"openWorldHint": False},
+            "mcp_read_only": True,
+        },
+    )
+
+    inner_router = Router(path="/v1", route_handlers=[route])
+    outer_router = Router(path="/api", route_handlers=[inner_router])
+
+    reg = ToolRegistry()
+    reg.register_routes([outer_router])
+    spec = reg.get_spec("delete_item")
+    assert spec is not None
+    assert spec.description == "Delete an item."
+    assert spec.annotations.read_only is True
+    assert spec.annotations.destructive is False
+    assert spec.annotations.idempotent is False
+    assert spec.annotations.open_world is False
+
+    @mcp_tool(name="list_items")
+    def list_items() -> list[str]:
+        return []
+
+    get_route = Route(method="GET", path="/items", handler=list_items)
+    disabled_core = MCPCore(config=MCPConfig(infer_http_method_annotations=False))
+    disabled_core.registry.register_route_handler(get_route)
+    disabled_spec = disabled_core.registry.get_spec("list_items")
+    assert disabled_spec is not None
+    assert disabled_spec.annotations.to_mcp_dict() == {}
+
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(infer_http_method_annotations=False)))
+    assert plugin.mcp_registry.infer_http_method_annotations is False
+
+    class _NestedContainer:
+        def __init__(self, children: list[Any]) -> None:
+            self.routes = children
+
+    leaf_container = _NestedContainer([get_route])
+    cyclic_container = _NestedContainer([leaf_container])
+    leaf_container.routes.append(cyclic_container)
+
+    enabled_reg = ToolRegistry()
+    enabled_reg.register_routes([cyclic_container])
+    enabled_spec = enabled_reg.get_spec("list_items")
+    assert enabled_spec is not None
+    assert enabled_spec.annotations.to_mcp_dict() == {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+    }

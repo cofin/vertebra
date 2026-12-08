@@ -72,6 +72,9 @@ class A2AHttpHandler:
         self._http_sdk: _HttpSdk | None = None
         self._rpc_path = self._route_path(self.config.path)
         self._card_path = self._route_path(self.config.agent_card_path)
+        self._tenant_header: str | None = (
+            self.config.tenant_header.lower() if self.config.tenant_header is not None else None
+        )
         self._v03_path = (
             self._rpc_path
             if bindings is None
@@ -204,9 +207,12 @@ class A2AHttpHandler:
             for tenant in ("", "/{tenant}")
             if self._rest_prefix is not None and self.request_handler is not None
         )
+        card_opt = dict(self.config.agent_card_route_opt)
         for method, path in self.route_bindings():
             if (method, path) in rest_templates:
                 app._route(method, path)(rest_endpoint(self._rest_resolver(method, path)))
+            elif path == self._card_path and card_opt:
+                app.add_route(Route(method=method, path=path, handler=endpoint, opt=dict(card_opt)))
             else:
                 app._route(method, path)(endpoint)
         if self.request_handler is not None and self._rpc_path != "/":
@@ -584,6 +590,11 @@ class A2AHttpHandler:
         resp_bytes = await self.service.handle_decoded(parsed, context)
         return 200, {"Content-Type": "application/json", "A2A-Version": "1.0"}, resp_bytes
 
+    def _header_tenant(self, headers: Mapping[str, str]) -> str:
+        if self._tenant_header is None:
+            return ""
+        return headers.get(self._tenant_header, "").strip()
+
     def _call(
         self, headers: Mapping[str, str], context: AgentContext | None, transport: str, tenant: str = ""
     ) -> "A2ACall":
@@ -943,7 +954,8 @@ class A2AHttpHandler:
         try:
             request_id, notification, name, raw_params = self._rpc_request(headers, body)
             params = self._decode_rpc_operation(headers, name, raw_params)
-            call = self._call(headers, context, "JSONRPC")
+            fallback_tenant = "" if params.tenant else self._header_tenant(headers)
+            call = self._call(headers, context, "JSONRPC", fallback_tenant)
             response = await self._respond(name, params, call, response_headers, request_id, rpc=True)
             if not notification:
                 return response
@@ -977,7 +989,8 @@ class A2AHttpHandler:
         response_headers = {"Content-Type": "application/a2a+json", **_VERSION_HEADER}
         try:
             params = self._rest_params(_OPERATIONS[name], headers, body, query, fields)
-            call = self._call(headers, context, "HTTP+JSON", tenant)
+            effective_tenant = tenant or ("" if params.tenant else self._header_tenant(headers))
+            call = self._call(headers, context, "HTTP+JSON", effective_tenant)
             return await self._respond(name, params, call, response_headers)
         except (msgspec.DecodeError, sdk.json.ParseError):
             error: A2AError = errors.InvalidParamsError("Invalid A2A request fields")

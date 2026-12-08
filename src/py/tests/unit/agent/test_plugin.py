@@ -629,3 +629,40 @@ def test_register_route_handler_opts_out_false_none_and_blank_mcp_tool(opt_val: 
     registry = ToolRegistry()
     registry.register_route_handler(handler, opt={"mcp_tool": opt_val})
     assert registry.list_tools() == []
+
+
+def test_agent_plugin_litestar_a2a_merges_agent_card_route_opt() -> None:
+    """AgentPlugin._mount_litestar_a2a merges agent_card_route_opt onto the Agent Card route only."""
+    litestar = pytest.importorskip("litestar")
+
+    plugin = AgentPlugin(
+        AgentPluginConfig(
+            mcp=None,
+            a2a=A2AConfig(
+                agent_card=AgentCard(name="LitestarOptAgent"),
+                agent_card_route_opt={"custom_card_opt": "yes", "exclude_from_auth": False},
+            ),
+        )
+    )
+    app = litestar.Litestar(route_handlers=[], plugins=[plugin])
+    by_path = {route.path: route.route_handlers for route in app.routes}
+    card_handlers = by_path["/.well-known/agent-card.json"]
+    assert card_handlers
+    for handler in card_handlers:
+        assert handler.opt == {"exclude_from_auth": False, "custom_card_opt": "yes"}
+
+    rpc_handlers = by_path["/a2a"]
+    assert rpc_handlers
+    for handler in rpc_handlers:
+        assert "custom_card_opt" not in handler.opt
+
+    default_plugin = AgentPlugin(
+        AgentPluginConfig(
+            mcp=None,
+            a2a=A2AConfig(agent_card=AgentCard(name="DefaultLitestarOptAgent")),
+        )
+    )
+    default_app = litestar.Litestar(route_handlers=[], plugins=[default_plugin])
+    default_by_path = {route.path: route.route_handlers for route in default_app.routes}
+    for handler in default_by_path["/.well-known/agent-card.json"]:
+        assert handler.opt == {"exclude_from_auth": True}

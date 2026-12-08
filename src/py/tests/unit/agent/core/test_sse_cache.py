@@ -12,6 +12,7 @@ import pytest
 
 from tests.unit.agent.core._sse_doubles import _drain, _run_threads, _take
 from vertebra.agent.core.sse import (
+    SseAttachStream,
     SseEventIdSequence,
     SseFrame,
     SseReplayGapError,
@@ -201,6 +202,7 @@ async def test_cache_sse_retained_attach_before_first_publish_has_no_gap() -> No
     broker = CacheSseStreamBroker(SyncCacheStore("memory://"))
     broker.open_topic("req-1")
     stream = broker.attach("req-1", replay="retained", heartbeat_seconds=1.0)
+    assert isinstance(stream, SseAttachStream)
 
     async def publish_later() -> None:
         await anyio.sleep(0.05)
@@ -562,7 +564,9 @@ async def test_cache_broker_attach_resumes_frames_from_another_broker() -> None:
     writer.publish("s", SseFrame(id="1", data=b"a"))
     writer.publish("s", SseFrame(id="2", data=b"b"))
     writer.publish("s", SseFrame(id="3", data=b"c"), terminal=True)
-    assert await _drain(reader.attach("s", replay="cursor", cursor="1")) == [
+    stream = reader.attach("s", replay="cursor", cursor="1")
+    assert isinstance(stream, SseAttachStream)
+    assert await _drain(stream) == [
         b"id: 2\ndata: b\n\n",
         b"id: 3\ndata: c\n\n",
     ]

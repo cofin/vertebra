@@ -10,9 +10,10 @@ from __future__ import annotations
 import copy
 import inspect
 import logging
+import re
 import types
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, nullcontext, suppress
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast, get_args, get_origin, get_type_hints
 from urllib.parse import unquote
 
@@ -27,6 +28,7 @@ from vertebra.agent.core.guards import (
     RateLimitExceededError,
 )
 from vertebra.agent.core.guards import authorize as authorize_guards
+from vertebra.framework.di import Dependency, extract_dependency_marker
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import schema_components
 
@@ -53,6 +55,7 @@ __all__ = [
     "execute_tool_calls",
     "extract_ui_resource_uris",
     "is_app_only_tool",
+    "strip_docstring_sections",
     "tool",
     "validate_tool_descriptions",
 ]
@@ -69,8 +72,33 @@ STRIP_TYPE_NAMES: frozenset[str] = frozenset(
         "ASGIConnection",
         "FromDishka",
         "State",
+        "DIRegistry",
+        "DIContext",
     }
 )
+
+
+def strip_docstring_sections(docstring: str | None) -> str:
+    """Return docstring summary and body prose with Google, NumPy, and Sphinx sections stripped."""
+    if not docstring:
+        return ""
+    cleaned = inspect.cleandoc(docstring)
+    lines = cleaned.splitlines()
+    prose_lines: list[str] = []
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.lower() in _GOOGLE_HEADER_LOWER:
+            break
+        if _SPHINX_FIELD_RE.match(stripped):
+            break
+        if (
+            stripped.lower() in _NUMPY_SECTION_TITLES
+            and idx + 1 < len(lines)
+            and re.match(r"^-{3,}\s*$", lines[idx + 1].strip())
+        ):
+            break
+        prose_lines.append(line)
+    return "\n".join(prose_lines).strip()
 
 
 class ToolAnnotations(FrozenBaseStruct, frozen=True, kw_only=True, cache_hash=True):
@@ -264,12 +292,20 @@ class SchemaBuilder:
             for name in strip_names:
                 if stripped_str in (name, f"{name}|None", f"None|{name}", f"Optional[{name}]"):
                     return True
+        _, dep_marker, _ = extract_dependency_marker(ann)
+        if dep_marker is not None:
+            return True
         origin = get_origin(ann)
         if origin is Annotated:
             ann_args = get_args(ann)
             if ann_args and SchemaBuilder.is_stripped_annotation(ann_args[0], strip_names):
                 return True
-            return any(hasattr(meta, "dependency") for meta in ann_args[1:])
+            return any(
+                hasattr(meta, "dependency")
+                or isinstance(meta, Dependency)
+                or (isinstance(meta, type) and issubclass(meta, Dependency))
+                for meta in ann_args[1:]
+            )
         if origin is types.UnionType or origin is Union:
             non_none = [arg for arg in get_args(ann) if arg is not types.NoneType]
             return bool(non_none) and all(SchemaBuilder.is_stripped_annotation(arg, strip_names) for arg in non_none)
@@ -285,14 +321,36 @@ class SchemaBuilder:
         globalns.setdefault("Union", Union)
         globalns.setdefault("Any", Any)
         globalns.setdefault("msgspec", msgspec)
+        localns: dict[str, Any] = {}
+        with suppress(TypeError, ValueError):
+            localns.update(inspect.getclosurevars(target).nonlocals)
         try:
-            hints = dict(get_type_hints(target, globalns=globalns, include_extras=True))
+            hints = dict(get_type_hints(target, globalns=globalns, localns=localns, include_extras=True))
         except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
-            hints = {}
-            raw_annotations = getattr(target, "__annotations__", None) or {}
-            for name, val in raw_annotations.items():
-                if not isinstance(val, str):
-                    hints[name] = val
+            caller_locals: dict[str, Any] = {}
+            frame = inspect.currentframe()
+            try:
+                caller = frame.f_back if frame is not None else None
+                depth = 0
+                frames: list[Any] = []
+                while caller is not None and depth < 12:
+                    if caller.f_code.co_filename != __file__:
+                        frames.append(caller)
+                    caller = caller.f_back
+                    depth += 1
+                for caller_frame in reversed(frames):
+                    caller_locals.update(caller_frame.f_locals)
+            finally:
+                del frame
+            merged_localns = {**caller_locals, **localns}
+            try:
+                hints = dict(get_type_hints(target, globalns=globalns, localns=merged_localns, include_extras=True))
+            except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
+                hints = {}
+                raw_annotations = getattr(target, "__annotations__", None) or {}
+                for name, val in raw_annotations.items():
+                    if not isinstance(val, str):
+                        hints[name] = val
         sig = inspect.signature(fn)
         for param_name, param in sig.parameters.items():
             if param_name not in hints and param.annotation is not inspect.Parameter.empty:
@@ -431,6 +489,33 @@ class SchemaBuilder:
         return schema_dict
 
     @staticmethod
+    def _is_di_annotation(ann: Any) -> bool:
+        """Return whether ``ann`` represents a native Vertebra DI marker or DI container type."""
+        if getattr(ann, "__name__", "") in _DI_TYPE_NAMES:
+            return True
+        if isinstance(ann, str):
+            stripped_str = ann.replace(" ", "")
+            for name in _DI_TYPE_NAMES:
+                if stripped_str in (name, f"{name}|None", f"None|{name}", f"Optional[{name}]"):
+                    return True
+        _, dep_marker, _ = extract_dependency_marker(ann)
+        if dep_marker is not None:
+            return True
+        origin = get_origin(ann)
+        if origin is Annotated:
+            ann_args = get_args(ann)
+            if ann_args and SchemaBuilder._is_di_annotation(ann_args[0]):
+                return True
+            return any(
+                isinstance(meta, Dependency) or (isinstance(meta, type) and issubclass(meta, Dependency))
+                for meta in ann_args[1:]
+            )
+        if origin is types.UnionType or origin is Union:
+            non_none = [arg for arg in get_args(ann) if arg is not types.NoneType]
+            return bool(non_none) and all(SchemaBuilder._is_di_annotation(arg) for arg in non_none)
+        return False
+
+    @staticmethod
     def _build_strip_names(strip_types: Sequence[type | str]) -> set[str]:
         strip_names = set(STRIP_TYPE_NAMES)
         for st in strip_types:
@@ -511,6 +596,7 @@ class Tool:
         self.fn = fn
         self._instance = instance
         self._signature = inspect.signature(fn)
+        self._all_hints = SchemaBuilder.resolve_callable_hints(fn)
         self._param_hints = SchemaBuilder.resolve_parameter_hints(fn)
         self._injected_params: frozenset[str] = frozenset(
             param_name
@@ -560,7 +646,9 @@ class Tool:
         resolved_name = str(name or meta_dict.get("name") or getattr(fn, "__name__", "tool"))
         resolved_title = str(title if title is not None else (meta_dict.get("title") or ""))
         resolved_description = str(
-            description if description is not None else (meta_dict.get("description") or inspect.getdoc(fn) or "")
+            description
+            if description is not None
+            else (meta_dict.get("description") or strip_docstring_sections(inspect.getdoc(fn)))
         )
         resolved_predicate = confirmation_predicate
         meta_confirmation = meta_dict.get("requires_confirmation", False)
@@ -740,12 +828,25 @@ class Tool:
                 call_kwargs[param_name] = resolved_dependencies[param_name]
                 continue
 
-            ann = self._param_hints.get(param_name, param.annotation)
-            if (
-                param_name not in self._param_hints
-                and not hasattr(param.default, "dependency")
-                and SchemaBuilder.is_stripped_annotation(ann)
-            ) or param_name == "context":
+            ann = self._all_hints.get(param_name, param.annotation)
+            if param_name not in self._param_hints:
+                if param_name == "context" or (
+                    not hasattr(param.default, "dependency")
+                    and not SchemaBuilder._is_di_annotation(ann)
+                    and SchemaBuilder.is_stripped_annotation(ann)
+                ):
+                    if context is not None:
+                        call_kwargs[param_name] = context
+                    continue
+                if SchemaBuilder._is_di_annotation(ann):
+                    if param.default is not inspect.Parameter.empty:
+                        continue
+                    raise ToolArgumentError(
+                        param_name=param_name,
+                        message=f"Missing required dependency: {param_name}",
+                        pointer=f"/{param_name}",
+                    )
+            elif param_name == "context":
                 if context is not None:
                     call_kwargs[param_name] = context
                 continue
@@ -1014,6 +1115,55 @@ def validate_tool_descriptions(
 
 
 _LOGGER = logging.getLogger(__name__)
+_DI_TYPE_NAMES: frozenset[str] = frozenset({"DIRegistry", "DIContext"})
+_GOOGLE_HEADER_LOWER: frozenset[str] = frozenset(
+    {
+        "args:",
+        "arguments:",
+        "params:",
+        "parameters:",
+        "keyword args:",
+        "keyword arguments:",
+        "other parameters:",
+        "returns:",
+        "return:",
+        "raises:",
+        "yields:",
+        "yield:",
+        "notes:",
+        "note:",
+        "examples:",
+        "example:",
+        "attributes:",
+        "references:",
+        "see also:",
+        "warnings:",
+        "warning:",
+        "todo:",
+        "todos:",
+    }
+)
+_NUMPY_SECTION_TITLES: frozenset[str] = frozenset(
+    {
+        "parameters",
+        "args",
+        "arguments",
+        "other parameters",
+        "returns",
+        "yields",
+        "raises",
+        "attributes",
+        "see also",
+        "notes",
+        "references",
+        "examples",
+        "warnings",
+    }
+)
+_SPHINX_FIELD_RE: re.Pattern[str] = re.compile(
+    r"^:(?:param|parameter|arg|argument|key|keyword|type|vartype|returns|return|rtype|raises|raise|except|exception)\b",
+    re.IGNORECASE,
+)
 _MAX_DESCRIPTION_SCHEMA_DEPTH: int = 64
 _MAX_DESCRIPTION_SCHEMA_VISITS: int = 10_000
 _SCHEMA_MAP_KEYWORDS: tuple[tuple[str, bool], ...] = (

@@ -47,6 +47,8 @@ from vertebra.agent.mcp import (
     SkillAccessError,
     SkillCatalog,
     SkillController,
+    SkillFile,
+    SkillIntegrityError,
     TaskLookupError,
     TextContent,
     ToolRegistry,
@@ -1526,3 +1528,184 @@ async def test_skills_binding_authorizers_fail_closed_on_non_string_uri(bad_uri:
     ctx = AgentContext()
     assert await binding.can_read_resource(bad_uri, ctx) is False
     assert await binding.can_read_slug_resource(bad_uri, ctx) is False
+
+
+@pytest.mark.anyio
+async def test_skill_from_content_async_source_shadowing_duplicates_and_integrity(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Skill/SkillFile.from_content, FilesystemSkillSource async methods, duplicate/shadowing, and digest checks."""
+    sf = SkillFile.from_content("docs/guide.md", "hello", skill_name="alpha")
+    assert sf.path == "docs/guide.md"
+    assert sf.size_bytes == 5
+    assert sf.digest.startswith("sha256:")
+    assert sf.content_bytes == b"hello"
+
+    for bad_path in ("", "/abs.md", "../escape.md", "sub/../up.md", "a//b.md", "bad?q=1"):
+        with pytest.raises(ValueError, match="path|Path|Invalid"):
+            SkillFile.from_content(bad_path, "x")
+
+    built_empty_body = Skill.build("minimal", "Minimal skill")
+    assert built_empty_body.body == ""
+
+    skill_md = "---\nname: alpha\ndescription: Alpha skill\ntags:\n  - ops\n---\nRunbook body"
+    parsed = Skill.from_content(skill_md, files={"docs/guide.md": sf, "extra.txt": b"data"})
+    assert parsed.name == "alpha"
+    assert parsed.description == "Alpha skill"
+    assert parsed.body == "Runbook body"
+    assert parsed.tags == ("ops",)
+    assert set(parsed.files.keys()) == {"SKILL.md", "docs/guide.md", "extra.txt"}
+
+    with pytest.raises(ValueError, match="SKILL.md"):
+        Skill.from_content(skill_md, files={"SKILL.md": "override"})
+    with pytest.raises(ValueError, match="name"):
+        Skill.from_content("---\ndescription: Missing name\n---\nBody")
+    with pytest.raises(ValueError, match="description"):
+        Skill.from_content("---\nname: no-desc\n---\nBody")
+
+    fs_root = tmp_path / "fs_skills"
+    fs_dir = fs_root / "fs-skill"
+    fs_dir.mkdir(parents=True)
+    (fs_dir / "SKILL.md").write_text("---\nname: fs-skill\ndescription: Disk skill\n---\nDisk body", encoding="utf-8")
+    (fs_dir / "ref.txt").write_text("disk-ref", encoding="utf-8")
+    fs_source = FilesystemSkillSource([fs_root])
+    async_fs_skills = await fs_source.list_skills(None)
+    assert [s.name for s in async_fs_skills] == ["fs-skill"]
+    fetched_fs = await fs_source.get_skill(None, "fs-skill")
+    assert fetched_fs is not None
+    assert await fs_source.read_file(None, fetched_fs, fetched_fs.files["ref.txt"]) == b"disk-ref"
+
+    class _DupAsyncSource:
+        async def list_skills(self, context: AgentContext | None) -> list[Skill]:
+            del context
+            return [Skill.build("dup", "One"), Skill.build("dup", "Two")]
+
+        async def get_skill(self, context: AgentContext | None, name: str) -> Skill | None:
+            del context, name
+            return None
+
+        async def read_file(self, context: AgentContext | None, skill: Skill, file: SkillFile) -> bytes:
+            del context, skill, file
+            return b""
+
+    dup_catalog = SkillCatalog(sources=[_DupAsyncSource()])
+    with pytest.raises(ImproperConfigurationError, match="duplicate"):
+        await dup_catalog.alist_skills(AgentContext())
+
+    class _ShadowSource:
+        def __init__(self, desc: str, payload: bytes, *, tamper: bool = False) -> None:
+            self._desc = desc
+            self._payload = payload
+            self._tamper = tamper
+            self._file = SkillFile(
+                path="lazy.txt",
+                digest=SkillFile.from_content("lazy.txt", payload).digest,
+                size_bytes=len(payload),
+                mime_type="text/plain",
+                content_bytes=None,
+            )
+            self._skill = Skill(
+                name="shared",
+                description=desc,
+                body="body",
+                files={"lazy.txt": self._file},
+            )
+
+        async def list_skills(self, context: AgentContext | None) -> list[Skill]:
+            del context
+            return [self._skill]
+
+        async def get_skill(self, context: AgentContext | None, name: str) -> Skill | None:
+            del context
+            return self._skill if name == "shared" else None
+
+        async def read_file(self, context: AgentContext | None, skill: Skill, file: SkillFile) -> bytes:
+            del context, skill, file
+            return b"corrupted" if self._tamper else self._payload
+
+    s1 = _ShadowSource("first", b"ok-bytes")
+    s2 = _ShadowSource("second", b"other")
+    shadow_catalog = SkillCatalog(sources=[s1, s2])
+    with caplog.at_level("WARNING"):
+        listed = await shadow_catalog.alist_skills(AgentContext())
+    assert len(listed) == 1
+    assert listed[0].description == "first"
+    assert "shadowed" in caplog.text
+    assert await shadow_catalog.aread_file(AgentContext(), "skill://shared/lazy.txt") == b"ok-bytes"
+
+    tampered_catalog = SkillCatalog(sources=[_ShadowSource("bad", b"ok-bytes", tamper=True)])
+    with pytest.raises(SkillIntegrityError):
+        await tampered_catalog.aread_file(AgentContext(), "skill://shared/lazy.txt")
+
+    notified: list[str] = []
+    shadow_catalog.add_listener(lambda kind: notified.append(kind))
+    prev_gen = shadow_catalog.generation
+    shadow_catalog.notify_list_changed()
+    assert shadow_catalog.generation == prev_gen + 1
+    assert notified == ["skills"]
+
+
+@pytest.mark.anyio
+async def test_hybrid_skill_catalog_loads_static_sources_alongside_manual_and_async_sources() -> None:
+    """Hybrid SkillCatalog loads static SkillSource entries when manual skills and AsyncSkillSource are combined."""
+    manual_only = Skill.build("manual-only", "Manual skill", body="Manual body")
+    manual_override = Skill.build("shared-name", "Manual override", body="Manual wins")
+    static_only = Skill.build("static-only", "Static source skill", body="Static body", files={"note.txt": "static"})
+    static_shadowed = Skill.build("shared-name", "Static shadowed", body="Static loses")
+    async_only = Skill.build("async-only", "Async source skill", body="Async body", files={"dyn.txt": "dynamic"})
+    async_shadowed = Skill.build("shared-name", "Async shadowed", body="Async loses")
+
+    class _StaticSource:
+        def load_skills(self) -> list[Skill]:
+            return [static_only, static_shadowed]
+
+    class _DynamicAsyncSource:
+        async def list_skills(self, context: AgentContext | None) -> list[Skill]:
+            del context
+            return [async_only, async_shadowed]
+
+        async def get_skill(self, context: AgentContext | None, name: str) -> Skill | None:
+            del context
+            if name == "async-only":
+                return async_only
+            if name == "shared-name":
+                return async_shadowed
+            return None
+
+        async def read_file(self, context: AgentContext | None, skill: Skill, file: SkillFile) -> bytes:
+            del context, skill
+            return file.content_bytes or b""
+
+    catalog = SkillCatalog(
+        skills=[manual_only, manual_override],
+        sources=[_StaticSource(), _DynamicAsyncSource()],
+    )
+
+    assert [s.name for s in catalog.list_skills()] == ["manual-only", "shared-name", "static-only"]
+    static_loaded = catalog.get_skill("static-only")
+    assert static_loaded is not None
+    assert static_loaded.description == "Static source skill"
+    shared_sync = catalog.get_skill("shared-name")
+    assert shared_sync is not None
+    assert shared_sync.description == "Manual override"
+
+    ctx = AgentContext()
+    async_listed = await catalog.alist_skills(ctx)
+    assert [(s.name, s.description) for s in async_listed] == [
+        ("async-only", "Async source skill"),
+        ("manual-only", "Manual skill"),
+        ("shared-name", "Manual override"),
+        ("static-only", "Static source skill"),
+    ]
+    fetched_static = await catalog.aget_skill(ctx, "static-only")
+    assert fetched_static is not None
+    assert fetched_static.body == "Static body"
+    fetched_shared = await catalog.aget_skill(ctx, "shared-name")
+    assert fetched_shared is not None
+    assert fetched_shared.description == "Manual override"
+    fetched_async = await catalog.aget_skill(ctx, "async-only")
+    assert fetched_async is not None
+    assert fetched_async.body == "Async body"
+    assert await catalog.aread_file(ctx, "skill://static-only/note.txt") == b"static"
+    assert await catalog.aread_file(ctx, "skill://async-only/dyn.txt") == b"dynamic"

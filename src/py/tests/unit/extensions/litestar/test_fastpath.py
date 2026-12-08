@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import uuid
+import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -1327,7 +1328,9 @@ async def test_litestar_fastpath_v3_jsonbody_head_sync_to_thread_and_store_expor
     async def v3_body(payload: LitestarJSONBody[_Item]) -> dict[str, str]:
         return {"name": payload.name}
 
-    app = Litestar(route_handlers=[threaded_route, typed_body, head_check, v3_body])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r".*query parameter 'payload'.*", category=DeprecationWarning)
+        app = Litestar(route_handlers=[threaded_route, typed_body, head_check, v3_body])
     fp = FastPath.from_app(app)
 
     async def noop_receive() -> dict[str, Any]:

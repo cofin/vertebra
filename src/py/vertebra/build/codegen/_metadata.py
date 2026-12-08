@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import inspect
 import re
 import types
@@ -90,19 +91,35 @@ class RouteMetadata(msgspec.Struct, frozen=True, gc=False):
     """Codegen metadata derived from a registered HTTP or WebSocket route."""
 
     operation_id: str
+    """Unique operation identifier or explicit route name used in generated clients."""
     handler_fn: Any
+    """Underlying Python callable handling the route."""
     source_file: Path
+    """Filesystem path of the Python source file defining ``handler_fn``."""
     params: dict[str, TypeNode]
+    """Extracted parameter IR types keyed by Python parameter name."""
     return_type: TypeNode
+    """Extracted return value IR type."""
     path: str
+    """URL path template registered for the route."""
     method: str
+    """HTTP method or ``WEBSOCKET``."""
     handler_name: str
+    """Function or method name of ``handler_fn``."""
     protocol: Literal["http", "websocket"] = "http"
+    """Transport protocol associated with the route."""
     channel_key: str | None = None
+    """Collision-free AsyncAPI or WebSocket channel key when ``protocol == 'websocket'``."""
     receive_schema: TypeNode | None = None
+    """Optional inbound message IR type for WebSocket handlers."""
     send_schema: TypeNode | None = None
+    """Optional outbound message IR type for WebSocket handlers."""
     include_in_schema: bool = True
+    """Whether the route should be included in OpenAPI and AsyncAPI schema output."""
     explicit_name: bool = False
+    """Whether ``operation_id`` came from an explicit route name or ``opt['vertebra_route']``."""
+    component: str | None = None
+    """Optional Inertia page component name declared via ``opt['component']`` or ``opt['page']``."""
 
 
 class RouteCollector:
@@ -111,7 +128,13 @@ class RouteCollector:
     def __init__(self, extractor: TypeExtractor | None = None) -> None:
         self._extractor = extractor or TypeExtractor()
 
-    def collect(self, app: Any) -> list[RouteMetadata]:
+    def collect(
+        self,
+        app: Any,
+        *,
+        only_routes: Sequence[str] = (),
+        exclude_routes: Sequence[str] = (),
+    ) -> list[RouteMetadata]:
         """Discover all HTTP and WebSocket routes in the given application object."""
         allocator = ChannelKeyAllocator()
         if isinstance(app, Vertebra):
@@ -127,7 +150,8 @@ class RouteCollector:
                 collected = self._collect_flask(app, allocator)
             else:
                 collected = []
-        return self._deduplicate_collected(collected)
+        deduped = self._deduplicate_collected(collected)
+        return _filter_routes(deduped, only_routes=only_routes, exclude_routes=exclude_routes)
 
     @staticmethod
     def _deduplicate_collected(routes: list[RouteMetadata]) -> list[RouteMetadata]:
@@ -176,6 +200,8 @@ class RouteCollector:
         selected_routes: list[tuple[Route, bool, str | None]] = []
         seen_paths: dict[tuple[str, str], int] = {}
         for route in app.routes:
+            if _is_type_gen_disabled(route.opt):
+                continue
             is_schema_hidden = (not route.include_in_schema) or bool(route.opt.get("exclude_from_schema"))
             opt_name = _extract_opt_route_name(route.opt)
             if is_schema_hidden and not opt_name:
@@ -203,6 +229,8 @@ class RouteCollector:
         ws_routes = getattr(app, "ws_routes", None) or getattr(app, "_ws_routes", None) or ()
         for ws_route in ws_routes:
             opt = getattr(ws_route, "opt", None)
+            if _is_type_gen_disabled(opt):
+                continue
             ws_include = getattr(ws_route, "include_in_schema", True)
             is_schema_hidden = (not ws_include) or (isinstance(opt, dict) and bool(opt.get("exclude_from_schema")))
             opt_name = _extract_opt_route_name(opt)
@@ -238,7 +266,12 @@ class RouteCollector:
                 fn = getattr(handler_obj, "fn", handler_obj)
                 fn_name = getattr(fn, "__name__", getattr(handler_obj, "name", "ws_handler"))
                 opt = getattr(handler_obj, "opt", {}) or {}
-                if fn_name in _INTERNAL_WS_HANDLER_NAMES or opt.get("exclude_from_schema") or opt.get("_internal_ws"):
+                if (
+                    fn_name in _INTERNAL_WS_HANDLER_NAMES
+                    or _is_type_gen_disabled(opt)
+                    or opt.get("exclude_from_schema")
+                    or opt.get("_internal_ws")
+                ):
                     continue
                 collected.append(
                     self._from_websocket_handler(
@@ -256,6 +289,9 @@ class RouteCollector:
                     method_str = str(getattr(method_key, "value", method_key)).upper()
                     if method_str == "HEAD":
                         continue
+                    handler_opt = getattr(handler_obj, "opt", None)
+                    if _is_type_gen_disabled(handler_opt):
+                        continue
                     fn = getattr(handler_obj, "fn", handler_obj)
                     if method_str == "WEBSOCKET":
                         fn_name = getattr(fn, "__name__", "ws_handler")
@@ -263,7 +299,14 @@ class RouteCollector:
                             continue
                         collected.append(self._from_websocket_handler(route_path, fn, allocator=allocator))
                     else:
-                        collected.append(self._from_generic_http_handler(method_str, route_path, fn))
+                        collected.append(
+                            self._from_generic_http_handler(
+                                method_str,
+                                route_path,
+                                fn,
+                                component=_extract_opt_component(handler_opt),
+                            )
+                        )
         return collected
 
     def _collect_asgi_routes(self, app: Any, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:
@@ -371,9 +414,17 @@ class RouteCollector:
             protocol="http",
             include_in_schema=not is_schema_hidden,
             explicit_name=bool(explicit_id),
+            component=_extract_opt_component(route.opt),
         )
 
-    def _from_generic_http_handler(self, method: str, path: str, handler: Any) -> RouteMetadata:
+    def _from_generic_http_handler(
+        self,
+        method: str,
+        path: str,
+        handler: Any,
+        *,
+        component: str | None = None,
+    ) -> RouteMetadata:
         params, return_type = self._extractor.extract(handler)
         excluded_names = {"request", "req", "self", "cls", "_controller_self", "socket", "ws", "websocket"}
         filtered_params = {k: v for k, v in params.items() if k not in excluded_names}
@@ -388,6 +439,7 @@ class RouteCollector:
             method=method.upper(),
             handler_name=handler_name,
             protocol="http",
+            component=component,
         )
 
     def _from_websocket_handler(
@@ -475,6 +527,50 @@ def _extract_opt_route_name(opt: Any) -> str | None:
     if isinstance(raw, str) and raw.strip():
         return raw
     return None
+
+
+def _extract_opt_component(opt: Any) -> str | None:
+    """Return a non-blank Inertia component name from ``opt['component']`` or ``opt['page']``."""
+    if not isinstance(opt, dict):
+        return None
+    raw = opt.get("component") or opt.get("page")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _is_type_gen_disabled(opt: Any) -> bool:
+    """Return True when route options explicitly set ``opt['type_gen'] = False``."""
+    return isinstance(opt, dict) and opt.get("type_gen") is False
+
+
+def _matches_pattern(candidate: str, pattern: str) -> bool:
+    """Match ``candidate`` against ``pattern`` using globbing when wildcards exist, else substring matching."""
+    if not pattern:
+        return False
+    if any(ch in pattern for ch in "*?["):
+        return fnmatch.fnmatchcase(candidate, pattern)
+    return pattern in candidate
+
+
+def _matches_route_patterns(candidates: Sequence[str], patterns: Sequence[str]) -> bool:
+    """Return True when any candidate string matches any pattern in ``patterns``."""
+    return any(_matches_pattern(candidate, pattern) for pattern in patterns for candidate in candidates)
+
+
+def _filter_routes(
+    routes: Sequence[RouteMetadata],
+    *,
+    only_routes: Sequence[str] = (),
+    exclude_routes: Sequence[str] = (),
+) -> list[RouteMetadata]:
+    """Filter collected routes by ``only_routes`` and ``exclude_routes`` against operation ID and path."""
+    result = list(routes)
+    if only_routes:
+        result = [r for r in result if _matches_route_patterns((r.operation_id, r.path), only_routes)]
+    if exclude_routes:
+        result = [r for r in result if not _matches_route_patterns((r.operation_id, r.path), exclude_routes)]
+    return result
 
 
 def _normalize_route_path(path: str) -> str:

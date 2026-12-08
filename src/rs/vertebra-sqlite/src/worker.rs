@@ -21,10 +21,24 @@ use crate::value::{BoundParams, PipelineResultItem, QueryResult, SqliteValue, St
 
 const MAX_CANCELLED_OP_IDS: usize = 4096;
 const STATEMENT_CACHE_CAPACITY: usize = 256;
+const PROGRESS_HANDLER_INTERVAL: i32 = 1024;
 
 struct SlotInterrupt {
     handle: Arc<InterruptHandle>,
     running_op: Arc<AtomicU64>,
+    cancelled_op: Arc<AtomicU64>,
+}
+
+struct RunningOpGuard<'a> {
+    running_op: &'a AtomicU64,
+    cancelled_op: &'a AtomicU64,
+}
+
+impl Drop for RunningOpGuard<'_> {
+    fn drop(&mut self) {
+        self.running_op.store(0, Ordering::Release);
+        self.cancelled_op.store(0, Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -35,23 +49,26 @@ struct InterruptState {
 }
 
 impl InterruptState {
-    fn register_slot(&mut self, handle: &Arc<InterruptHandle>) -> Arc<AtomicU64> {
+    fn register_slot(&mut self, handle: &Arc<InterruptHandle>) -> (Arc<AtomicU64>, Arc<AtomicU64>) {
         let running_op = Arc::new(AtomicU64::new(0));
+        let cancelled_op = Arc::new(AtomicU64::new(0));
         self.slots.push(SlotInterrupt {
             handle: Arc::clone(handle),
             running_op: Arc::clone(&running_op),
+            cancelled_op: Arc::clone(&cancelled_op),
         });
-        running_op
+        (running_op, cancelled_op)
     }
 
     fn take_if_cancelled(&mut self, op_id: u64) -> bool {
         self.cancelled.remove(&op_id)
     }
 
-    fn begin_op(&mut self, op_id: u64, running_op: &AtomicU64) -> bool {
+    fn begin_op(&mut self, op_id: u64, running_op: &AtomicU64, cancelled_op: &AtomicU64) -> bool {
         if self.cancelled.remove(&op_id) {
             return false;
         }
+        cancelled_op.store(0, Ordering::Release);
         running_op.store(op_id, Ordering::Release);
         true
     }
@@ -60,6 +77,7 @@ impl InterruptState {
         if op_id != 0 {
             for slot in &self.slots {
                 if slot.running_op.load(Ordering::Acquire) == op_id {
+                    slot.cancelled_op.store(op_id, Ordering::Release);
                     slot.handle.interrupt();
                     return true;
                 }
@@ -78,7 +96,9 @@ impl InterruptState {
 
     fn cancel_all(&self) {
         for slot in &self.slots {
-            if slot.running_op.load(Ordering::Acquire) != 0 {
+            let active = slot.running_op.load(Ordering::Acquire);
+            if active != 0 {
+                slot.cancelled_op.store(active, Ordering::Release);
                 slot.handle.interrupt();
             }
         }
@@ -104,6 +124,7 @@ fn normalize_begin_sql(mode: &str) -> Result<&'static str, SqliteClientError> {
 struct WorkerSlot {
     conn: Mutex<Option<Connection>>,
     running_op: Arc<AtomicU64>,
+    cancelled_op: Arc<AtomicU64>,
     interrupts: Arc<Mutex<InterruptState>>,
     last_rowid: Option<Arc<AtomicI64>>,
     in_transaction: Option<Arc<AtomicBool>>,
@@ -117,13 +138,24 @@ impl WorkerSlot {
         last_rowid: Option<Arc<AtomicI64>>,
         in_transaction: Option<Arc<AtomicBool>>,
     ) -> Result<Self, SqliteClientError> {
-        let conn = open_worker_connection(&config, is_writer)?;
+        let mut conn = open_worker_connection(&config, is_writer)?;
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         let interrupt_handle = Arc::new(conn.get_interrupt_handle());
-        let running_op = interrupts.lock().register_slot(&interrupt_handle);
+        let (running_op, cancelled_op) = interrupts.lock().register_slot(&interrupt_handle);
+        let handler_running = Arc::clone(&running_op);
+        let handler_cancelled = Arc::clone(&cancelled_op);
+        conn.progress_handler(
+            PROGRESS_HANDLER_INTERVAL,
+            Some(move || {
+                let active = handler_running.load(Ordering::Acquire);
+                active != 0 && handler_cancelled.load(Ordering::Acquire) == active
+            }),
+        )
+        .map_err(SqliteClientError::from_rusqlite)?;
         Ok(Self {
             conn: Mutex::new(Some(conn)),
             running_op,
+            cancelled_op,
             interrupts,
             last_rowid,
             in_transaction,
@@ -142,9 +174,13 @@ impl WorkerSlot {
                 "SQLite connection is closed",
             ));
         };
-        let res = run_flagged_op(&self.interrupts, op_id, &self.running_op, || {
-            f(conn, self.last_rowid.as_ref())
-        });
+        let res = run_flagged_op(
+            &self.interrupts,
+            op_id,
+            &self.running_op,
+            &self.cancelled_op,
+            || f(conn, self.last_rowid.as_ref()),
+        );
         if let Some(in_tx) = self.in_transaction.as_ref() {
             in_tx.store(!conn.is_autocommit(), Ordering::Release);
         }
@@ -226,16 +262,19 @@ fn run_flagged_op<T>(
     interrupts: &Mutex<InterruptState>,
     op_id: u64,
     running_op: &AtomicU64,
+    cancelled_op: &AtomicU64,
     f: impl FnOnce() -> Result<T, SqliteClientError>,
 ) -> Result<T, SqliteClientError> {
-    if !interrupts.lock().begin_op(op_id, running_op) {
+    if !interrupts.lock().begin_op(op_id, running_op, cancelled_op) {
         return Err(SqliteClientError::Cancelled(
             "operation cancelled".to_string(),
         ));
     }
-    let res = f();
-    running_op.store(0, Ordering::Release);
-    res
+    let _guard = RunningOpGuard {
+        running_op,
+        cancelled_op,
+    };
+    f()
 }
 
 fn execute_statement(
@@ -1329,6 +1368,40 @@ mod tests {
 
         pool.rollback().expect("uncancelled rollback");
         assert!(!pool.in_transaction());
+        pool.close();
+    }
+
+    #[test]
+    fn cancel_between_begin_op_and_step_interrupts_endless_query() {
+        let pool = SqlitePool::open(SqliteClientConfig::default()).expect("open memory pool");
+        let op_id = pool.next_op_id();
+        let err = pool
+            .writer
+            .with_conn(op_id, |conn, _| {
+                assert!(pool.cancel_operation(op_id));
+                let mut stmt = conn
+                    .prepare(
+                        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c",
+                    )
+                    .map_err(SqliteClientError::from_rusqlite)?;
+                let mut rows = stmt.raw_query();
+                while rows
+                    .next()
+                    .map_err(SqliteClientError::from_rusqlite)?
+                    .is_some()
+                {}
+                Ok(())
+            })
+            .expect_err("mid-startup cancel must interrupt statement via progress_handler");
+        assert_eq!(err.sqlstate(), Some("57014"));
+        assert!(matches!(
+            err,
+            SqliteClientError::Operational { code: Some(9), .. }
+        ));
+        let after = pool
+            .fetch_all("SELECT 2".to_string(), BoundParams::default())
+            .expect("subsequent query after cancel must succeed");
+        assert_eq!(after.rows.len(), 1);
         pool.close();
     }
 }

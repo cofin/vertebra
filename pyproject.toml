@@ -404,6 +404,12 @@ markers = [
     "driver_engine(engine): mark integration test with its target database driver engine",
     "postgres_benchmark: live PostgreSQL comparative benchmark suite against psycopg and asyncpg",
 ]
+filterwarnings = [
+    "ignore:Legacy A2A tracing is deprecated:DeprecationWarning:a2a\\.utils\\.telemetry",
+    "ignore:'MultiCommand' is deprecated:DeprecationWarning:rich_click",
+    "ignore:`use_(rich_)?mark(down|up)=` will be deprecated:PendingDeprecationWarning",
+    "ignore:invalid character '\\+' in URL-safe Base64 data:FutureWarning:google\\.protobuf\\.json_format",
+]
 
 [tool.coverage.run]
 source = ["src/py/vertebra"]

@@ -37,7 +37,7 @@ class SkillHandlers(CoreBase):
     ) -> list[Skill]:
         if not self.config.skills_enabled or self.skill_catalog is None:
             return []
-        skills = self.skill_catalog.list_skills(tags=tags, query=query)
+        skills = await self.skill_catalog.alist_skills(context, tags=tags, query=query)
         binding = self._skills_binding
         if binding is None or not binding.has_authorization:
             return skills
@@ -109,7 +109,7 @@ class SkillHandlers(CoreBase):
         if self.skill_catalog is None:
             msg = "Skill catalog not configured"
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
-        skill = self.skill_catalog.get_skill(str(skill_name))
+        skill = await self.skill_catalog.aget_skill(context, str(skill_name))
         binding = self._skills_binding
         if skill is None or (
             binding is not None and binding.has_authorization and not await binding.can_view_slug_skill(skill, context)
@@ -197,8 +197,8 @@ class SkillHandlers(CoreBase):
             return await binding.read_resource({"uri": uri}, context)
 
         try:
-            descriptor = self.skill_catalog.get_file_descriptor(uri)
-            file_bytes = await self.skill_catalog.read_file(uri)
+            descriptor = await self.skill_catalog.aget_file_descriptor(context, uri)
+            file_bytes = await self.skill_catalog.aread_file(context, uri)
         except SkillAccessError as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
         except (KeyError, OSError, FileNotFoundError) as exc:
@@ -248,7 +248,7 @@ class SkillHandlers(CoreBase):
         if binding is not None and binding.has_authorization and not await binding.can_read_slug_resource(uri, context):
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Skill directory is unavailable"))
         try:
-            files = self.skill_catalog.read_directory(uri)
+            files = await self.skill_catalog.aread_directory(context, uri)
         except SkillAccessError as exc:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
         return self._with_meta("resources/directory/read", {"files": files}, context=context)
