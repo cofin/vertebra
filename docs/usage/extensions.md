@@ -95,7 +95,7 @@ app = Litestar(
 
 ## SQLSpec Integration
 
-`vertebra.extensions.sqlspec` provides per-engine adapters for SQLSpec 0.74.1+, statement pipelining, shared-memory connection proxying, and ADK, Events, and Litestar stores.
+`vertebra.extensions.sqlspec` provides per-engine adapters for SQLSpec 0.75.0+, statement pipelining, shared-memory connection proxying, and ADK, Events, and Litestar stores.
 
 === "uv"
 
@@ -142,7 +142,7 @@ sqlspec_plugin = create_sqlspec_plugin(sqlite_cfg, pg_cfg)
 
 ## SQLAlchemy and Advanced Alchemy
 
-`vertebra.extensions.alchemy` and `vertebra.extensions.sqlalchemy` support SQLAlchemy 2.1+, Alembic 1.18+, and Advanced Alchemy 1.12+ on top of Vertebra's native drivers and caching backends.
+`vertebra.extensions.alchemy` and `vertebra.extensions.sqlalchemy` support SQLAlchemy 2.1+, Alembic 1.18+, and Advanced Alchemy 1.13.0b5+ on top of Vertebra's native drivers and caching backends.
 
 For DuckDB or GCP SQLAlchemy dialects, add the upstream dialect packages:
 

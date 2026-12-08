@@ -5,12 +5,12 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import time
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 import msgspec
+import pydantic
 import pytest
-from advanced_alchemy.cache import CacheManager
-from advanced_alchemy.cache._null import NO_VALUE, SyncCacheRegionProtocol
+from advanced_alchemy.cache import NO_VALUE, CacheManager, SyncCacheRegionProtocol
 from advanced_alchemy.filters import LimitOffsetFilter
 from advanced_alchemy.repository import SQLAlchemyAsyncRepository, SQLAlchemySyncRepository
 from advanced_alchemy.service import (
@@ -59,6 +59,12 @@ class _CachedUser(_CacheBase):
 class _UserDto(msgspec.Struct, frozen=True, gc=False):
     id: int
     name: str
+
+
+@pydantic.dataclasses.dataclass
+class _ValidatedUserDataclass:
+    id: Annotated[int, pydantic.Field(gt=0)]
+    name: Annotated[str, pydantic.Field(min_length=2)]
 
 
 class _AsyncUserRepository(SQLAlchemyAsyncRepository[_CachedUser]):
@@ -448,3 +454,38 @@ def test_legacy_cache_classes_and_sqlalchemy_cache_module_deleted() -> None:
     assert django_source is not None and django_source.origin is not None
     with open(django_source.origin, encoding="utf-8") as handle:
         assert "vertebra.extensions.alchemy" not in handle.read()
+
+
+def test_zero_copy_service_mixin_delegates_pydantic_dataclass_validation() -> None:
+    """ZeroCopyServiceMixin skips zero-copy projection for Pydantic dataclasses so ResultConverter enforces validation."""
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        _CacheBase.metadata.create_all(engine)
+        session_factory = sessionmaker(engine, expire_on_commit=False)
+        with session_factory() as session:
+            service = _SyncUserService(session=session)
+            valid_users = [_CachedUser(id=1, name="Ada"), _CachedUser(id=2, name="Grace")]
+            single = service.to_schema(valid_users[0], schema_type=_ValidatedUserDataclass)
+            assert single == _ValidatedUserDataclass(id=1, name="Ada")
+
+            page = service.to_schema(
+                valid_users,
+                total=2,
+                filters=[LimitOffsetFilter(limit=10, offset=0)],
+                schema_type=_ValidatedUserDataclass,
+            )
+            assert isinstance(page, OffsetPagination)
+            assert page.items == [
+                _ValidatedUserDataclass(id=1, name="Ada"),
+                _ValidatedUserDataclass(id=2, name="Grace"),
+            ]
+            assert page.total == 2
+
+            invalid_user = _CachedUser(id=0, name="A")
+            with pytest.raises(pydantic.ValidationError):
+                service.to_schema(invalid_user, schema_type=_ValidatedUserDataclass)
+
+            with pytest.raises(pydantic.ValidationError):
+                service.to_schema([invalid_user], total=1, schema_type=_ValidatedUserDataclass)
+    finally:
+        engine.dispose()

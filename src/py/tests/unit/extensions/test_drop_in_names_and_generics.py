@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import importlib
+import inspect
 import subprocess
 import sys
 import warnings
@@ -14,6 +15,7 @@ from typing import Any, cast, get_args, get_origin
 
 import click
 import msgspec
+import pyarrow as pa
 import pytest
 import sqlalchemy
 import sqlalchemy.ext.asyncio
@@ -25,11 +27,20 @@ from advanced_alchemy._listeners import (
     touch_updated_timestamp,
 )
 from advanced_alchemy.base import BigIntAuditBase
+from advanced_alchemy.cache import (
+    NO_VALUE as UPSTREAM_NO_VALUE,
+)
+from advanced_alchemy.cache import (
+    AsyncCacheRegionProtocol,
+    SyncCacheRegionProtocol,
+)
 from advanced_alchemy.config import RoutingConfig
 from advanced_alchemy.exceptions import (
     DuplicateKeyError,
     ForeignKeyError,
+    IntegrityError,
     InvalidCursorError,
+    RepositoryError,
     wrap_sqlalchemy_exception,
 )
 from advanced_alchemy.extensions.litestar import SQLAlchemyPlugin
@@ -43,6 +54,7 @@ from advanced_alchemy.filters import (
 from advanced_alchemy.filters import (
     RelationshipFilter as UpstreamRelationshipFilter,
 )
+from advanced_alchemy.mixins import AuditColumnsIndexed
 from advanced_alchemy.repository import SQLAlchemySyncRepository
 from advanced_alchemy.routing import RoutingAsyncSessionMaker, RoutingSyncSessionMaker
 from advanced_alchemy.routing.selectors import RoundRobinSelector
@@ -57,6 +69,7 @@ from advanced_alchemy.service import (
     SQLAlchemySyncRepositoryService,
     schema_dump,
 )
+from advanced_alchemy.types import Bool
 from advanced_alchemy.types.file_object import FileObject
 from advanced_alchemy.types.file_object.registry import storages
 from advanced_alchemy.utils.dependencies import CursorDefaults, resolve_cursor_settings
@@ -68,10 +81,14 @@ from litestar.params import SkipValidation
 from litestar.plugins import InitPluginProtocol
 from litestar.testing import TestClient
 from sqlalchemy import Boolean, ForeignKey, Integer, String, create_engine, event, select
+from sqlalchemy.dialects.oracle.base import OracleDialect
+from sqlalchemy.dialects.sqlite.base import SQLiteDialect
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import IntegrityError as SQLAlchemyIntegrityError
-from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
+from sqlalchemy.exc import StatementError as SQLAlchemyStatementError
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 from sqlalchemy.pool import StaticPool
+from sqlspec.core import SQL, ArrowResult
 
 import vertebra
 import vertebra._bundler as native_bundler_mod
@@ -83,6 +100,7 @@ import vertebra.build as build_mod
 import vertebra.db.adapters.postgres as postgres_adapter_mod
 import vertebra.db.rls as rls_mod
 import vertebra.extensions.alchemy as alchemy_ext
+import vertebra.extensions.alchemy.cache as alchemy_cache_mod
 import vertebra.extensions.broker as broker_mod
 import vertebra.extensions.django as django_ext
 import vertebra.extensions.fastapi as fastapi_ext
@@ -97,6 +115,7 @@ import vertebra.framework.procedures as vtb_procedures
 import vertebra.framework.queues as queues_mod
 import vertebra.framework.stores as stores_mod
 from vertebra.build.codegen import CodegenConfig, CodegenPlugin
+from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cli.plugin_registry import (
     CLIPluginProtocol,
     discover_entry_point_commands,
@@ -995,7 +1014,7 @@ async def test_r209_sqlalchemy_store_delete_expired() -> None:
 def test_r209_routing_session_maker_listeners() -> None:
     """Verify RoutingSyncSessionMaker and RoutingAsyncSessionMaker attach listeners and update timestamps."""
     sync_cfg = create_sync_alchemy_config(
-        routing_config=RoutingConfig(primary_connection_string="sqlite:///:memory:"),
+        routing_config=RoutingConfig(engines={"default": ["sqlite:///:memory:"]}),
     )
     sync_maker = sync_cfg.create_session_maker()
     assert isinstance(sync_maker, RoutingSyncSessionMaker)
@@ -1022,7 +1041,7 @@ def test_r209_routing_session_maker_listeners() -> None:
         session.commit()
 
     async_cfg = create_async_alchemy_config(
-        routing_config=RoutingConfig(primary_connection_string="sqlite+vtb_async:///:memory:"),
+        routing_config=RoutingConfig(engines={"default": ["sqlite+vtb_async:///:memory:"]}),
     )
     async_maker = async_cfg.create_session_maker()
     assert isinstance(async_maker, RoutingAsyncSessionMaker)
@@ -1746,7 +1765,7 @@ def test_advanced_alchemy_1130b3_late_bound_engine_factories(monkeypatch: pytest
     assert sync_urls == ["sqlite+vtb:///:memory:"]
 
     sync_routing_cfg = create_sync_alchemy_config(
-        routing_config=RoutingConfig(primary_connection_string="sqlite:///:memory:"),
+        routing_config=RoutingConfig(engines={"default": ["sqlite:///:memory:"]}),
     )
     sync_maker = sync_routing_cfg.create_session_maker()
     assert len(sync_urls) == 2
@@ -1757,7 +1776,7 @@ def test_advanced_alchemy_1130b3_late_bound_engine_factories(monkeypatch: pytest
     assert async_urls == ["sqlite+vtb_async:///:memory:"]
 
     async_routing_cfg = create_async_alchemy_config(
-        routing_config=RoutingConfig(primary_connection_string="sqlite+vtb_async:///:memory:"),
+        routing_config=RoutingConfig(engines={"default": ["sqlite+vtb_async:///:memory:"]}),
     )
     async_maker = async_routing_cfg.create_session_maker()
     assert len(async_urls) == 2
@@ -1765,7 +1784,7 @@ def test_advanced_alchemy_1130b3_late_bound_engine_factories(monkeypatch: pytest
 
     direct_engine = real_create_async_engine("sqlite+vtb_async:///:memory:")
     routing_session = RoutingAsyncSession(
-        routing_config=RoutingConfig(primary_connection_string="sqlite+vtb_async:///:memory:"),
+        routing_config=RoutingConfig(engines={"default": ["sqlite+vtb_async:///:memory:"]}),
         selectors={"default": RoundRobinSelector([direct_engine])},
         default_engine=direct_engine,
     )
@@ -1998,3 +2017,95 @@ def test_make_host_binder_chained_base_slots_post_bind_and_missing_dep(
     )
     with pytest.raises(RuntimeError, match="Cyclic host binding"):
         cycle_getattr("A")
+
+
+class _IndexedAuditBase(DeclarativeBase):
+    pass
+
+
+class _IndexedAuditItem(_IndexedAuditBase, AuditColumnsIndexed):
+    __tablename__ = "aa_1130b5_indexed_audit_item"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    flag: Mapped[bool] = mapped_column(Bool(), default=False)
+
+
+def test_advanced_alchemy_1130b5_and_sqlspec_0750_compatibility() -> None:
+    """Verify AA 1.13.0b5 exports, AuditColumnsIndexed, Bool, StatementError wrapping, and ArrowResult single-pass consumption."""
+    assert _IndexedAuditItem.__table__.c.created_at.index is True
+    assert _IndexedAuditItem.__table__.c.updated_at.index is True
+
+    bool_type = Bool()
+    assert bool_type.python_type is bool
+    assert str(bool_type.compile(dialect=SQLiteDialect())) == "BOOLEAN"
+
+    ora23 = OracleDialect()
+    ora23.server_version_info = (23, 5, 0)
+    assert str(bool_type.compile(dialect=ora23)) == "BOOLEAN"
+
+    ora19 = OracleDialect()
+    ora19.server_version_info = (19, 0, 0)
+    ora19.supports_native_boolean = False
+    assert str(bool_type.compile(dialect=ora19)) == "SMALLINT"
+
+    assert alchemy_cache_mod.NO_VALUE is UPSTREAM_NO_VALUE
+    sync_region: SyncCacheRegionProtocol = alchemy_cache_mod.SyncCacheRegion(SyncCacheStore("memory://"))
+    async_region = alchemy_cache_mod.AsyncCacheRegion(AsyncCacheStore("memory://"))
+    cache_ops = ("get", "get_or_create", "set", "delete", "invalidate")
+    for method_name in (*cache_ops, "configure"):
+        sync_proto_attr = getattr(SyncCacheRegionProtocol, method_name)
+        async_proto_attr = getattr(AsyncCacheRegionProtocol, method_name)
+        assert callable(sync_proto_attr)
+        assert callable(async_proto_attr)
+        sync_attr = getattr(sync_region, method_name)
+        assert callable(sync_attr)
+        assert inspect.iscoroutinefunction(sync_attr) is inspect.iscoroutinefunction(sync_proto_attr)
+        async_attr = getattr(async_region, method_name)
+        assert callable(async_attr)
+        if method_name in cache_ops:
+            assert inspect.iscoroutinefunction(async_attr) is inspect.iscoroutinefunction(async_proto_attr)
+    assert sync_region.configure("memory", expiration_time=60) is sync_region
+    assert sync_region.get("missing") is UPSTREAM_NO_VALUE
+    assert sync_region.get_or_create("k", lambda: "v") == "v"
+    assert sync_region.get("k") == "v"
+    sync_region.delete("k")
+    assert sync_region.get("k") is UPSTREAM_NO_VALUE
+
+    async def _verify_async_region() -> None:
+        assert async_region.configure("memory", expiration_time=60) is async_region
+        assert await async_region.get("missing") is UPSTREAM_NO_VALUE
+
+        async def _creator() -> str:
+            return "v"
+
+        assert await async_region.get_or_create("k", _creator) == "v"
+        assert await async_region.get("k") == "v"
+        await async_region.delete("k")
+        assert await async_region.get("k") is UPSTREAM_NO_VALUE
+
+    asyncio.run(_verify_async_region())
+
+    with pytest.raises(RepositoryError) as stmt_exc, wrap_sqlalchemy_exception():
+        raise SQLAlchemyStatementError(
+            "bad bind",
+            "SELECT * FROM items WHERE id = :id",
+            {"id": "bad"},
+            ValueError("bad bind"),
+        )
+    assert not isinstance(stmt_exc.value, IntegrityError)
+
+    batch = pa.record_batch({"id": [1, 2], "name": ["ada", "grace"]})
+    consumed_reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
+    consumed_result = ArrowResult(statement=SQL("SELECT id, name FROM users"), data=consumed_reader)
+    assert consumed_result.get_data() is consumed_reader
+    with pytest.raises(ValueError, match="already handed out"):
+        consumed_result.to_dict()
+
+    materialized_reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
+    materialized_result = ArrowResult(statement=SQL("SELECT id, name FROM users"), data=materialized_reader)
+    expected_rows = [{"id": 1, "name": "ada"}, {"id": 2, "name": "grace"}]
+    assert materialized_result.to_dict() == expected_rows
+    assert materialized_result.num_rows == 2
+    replayed_reader = materialized_result.get_data()
+    assert isinstance(replayed_reader, pa.RecordBatchReader)
+    assert replayed_reader.read_all().to_pylist() == expected_rows

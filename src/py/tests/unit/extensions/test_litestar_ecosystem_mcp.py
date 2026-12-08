@@ -11,9 +11,11 @@ from unittest.mock import AsyncMock, MagicMock
 import litestar_mcp
 import pytest
 from litestar import Litestar, get
+from litestar.exceptions import ImproperlyConfiguredException
 from litestar.testing import TestClient
 from litestar_mcp import MCPConfig as LitestarMCPConfig
 from litestar_mcp import MCPSkillsConfig as LitestarMCPSkillsConfig
+from litestar_queues import QueuePlugin, WorkerConfig
 
 from vertebra.agent.mcp import MCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
@@ -24,6 +26,8 @@ from vertebra.extensions.litestar.mcp import (
     create_mcp_plugin,
     create_shm_mcp_task_config,
 )
+from vertebra.extensions.litestar.queues import DITaskDependencyProvider, create_shm_queue_config
+from vertebra.framework.di import DIRegistry
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
@@ -210,8 +214,10 @@ def test_litestar_mcp_delegation_no_duplicate_opt_mcp_tool_and_canonical_well_kn
     assert offload_doc["skills"] == []
 
 
-def test_create_mcp_plugin_requires_litestar_mcp_0_20_2_protocol_versions(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify create_mcp_plugin fails loud when litestar_mcp lacks 2025-11-25 support."""
+def test_create_mcp_plugin_requires_litestar_mcp_0_22_0_and_protocol_versions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify create_mcp_plugin fails loud below 0.22.0 or without 2025-11-25 support."""
     monkeypatch.setattr(
         "vertebra.extensions.litestar.mcp.plugin.ensure_module",
         lambda *_args, **_kwargs: SimpleNamespace(SUPPORTED_PROTOCOL_VERSIONS=("2026-07-28", "2025-06-18")),
@@ -219,7 +225,17 @@ def test_create_mcp_plugin_requires_litestar_mcp_0_20_2_protocol_versions(monkey
     with pytest.raises(MissingDependencyError) as exc_info:
         create_mcp_plugin(name="Old MCP", enable_tasks=False)
     assert exc_info.value.package == "litestar-mcp"
-    assert exc_info.value.install_package == "litestar-mcp>=0.21.0"
+    assert exc_info.value.install_package == "litestar-mcp>=0.22.0"
+
+    monkeypatch.setattr(
+        "vertebra.extensions.litestar.mcp.plugin.ensure_module",
+        lambda *_args, **_kwargs: SimpleNamespace(SUPPORTED_PROTOCOL_VERSIONS=("2026-07-28", "2025-11-25")),
+    )
+    monkeypatch.setattr("vertebra.extensions.litestar.mcp.plugin.version", lambda _pkg: "0.21.0")
+    with pytest.raises(MissingDependencyError) as version_exc:
+        create_mcp_plugin(name="Old Version MCP", enable_tasks=False)
+    assert version_exc.value.package == "litestar-mcp"
+    assert version_exc.value.install_package == "litestar-mcp>=0.22.0"
 
 
 def test_litestar_mcp_well_known_merges_skill_catalog_names(tmp_path: Path) -> None:
@@ -633,3 +649,47 @@ def test_agent_protocol_mount_refuses_nested_litestar_route_claim() -> None:
     plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(path="/internal/tooling")))
     with pytest.raises(ValueError, match="/internal/tooling"):
         Litestar(route_handlers=[router], plugins=[plugin])
+
+
+def test_mcp_tasks_in_process_executor_with_queue_dependency_provider() -> None:
+    """Verify explicit in_process task executor avoids QueueTaskExecutor clash with task_dependency_provider."""
+    in_process_task_cfg = create_shm_mcp_task_config(executor="in_process")
+    assert in_process_task_cfg.executor is None
+
+    provider = DITaskDependencyProvider(DIRegistry())
+    worker_cfg = WorkerConfig(placement="external")
+
+    @get("/ping", mcp_tool="ping")
+    async def ping() -> dict[str, str]:
+        """Return health status."""
+        return {"status": "ok"}
+
+    queue_plugin_ok = QueuePlugin(create_shm_queue_config(task_dependency_provider=provider, worker=worker_cfg))
+    mcp_plugin_ok = create_mcp_plugin(name="In-Process MCP", enable_tasks=True, task_executor="in_process")
+    app_ok = Litestar(route_handlers=[ping], plugins=[queue_plugin_ok, mcp_plugin_ok])
+    with TestClient(app=app_ok) as client:
+        wk_resp = client.get("/.well-known/mcp.json")
+        assert wk_resp.status_code == 200
+        assert "ping" in wk_resp.json()["tools"]
+
+    queue_plugin_cfg = QueuePlugin(create_shm_queue_config(task_dependency_provider=provider, worker=worker_cfg))
+    mcp_plugin_cfg = create_mcp_plugin(
+        config=LitestarMCPConfig(name="In-Process Config MCP", tasks=in_process_task_cfg)
+    )
+    app_cfg = Litestar(route_handlers=[ping], plugins=[queue_plugin_cfg, mcp_plugin_cfg])
+    with TestClient(app=app_cfg) as client:
+        assert client.get("/.well-known/mcp.json").status_code == 200
+
+    queue_plugin_default = QueuePlugin(create_shm_queue_config(task_dependency_provider=provider, worker=worker_cfg))
+    mcp_plugin_default = create_mcp_plugin(name="Default Executor MCP", enable_tasks=True)
+    with pytest.raises(ImproperlyConfiguredException, match="task_dependency_provider"):
+        Litestar(route_handlers=[ping], plugins=[queue_plugin_default, mcp_plugin_default])
+
+
+def test_create_mcp_plugin_rejects_config_and_task_executor_together() -> None:
+    """Verify create_mcp_plugin raises ValueError when both config and task_executor are supplied."""
+    with pytest.raises(ValueError, match="task_executor"):
+        create_mcp_plugin(
+            config=LitestarMCPConfig(name="Explicit Config MCP", tasks=False),
+            task_executor="in_process",
+        )

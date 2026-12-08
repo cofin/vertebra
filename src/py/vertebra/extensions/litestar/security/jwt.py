@@ -174,6 +174,7 @@ def create_jwt_authentication_mechanism(
     principal_factory: Callable[[dict[str, Any]], Any] | None = None,
     slot: str = "bearer",
     session_capable: bool = False,
+    header_credential: bool | None = None,
     jwks_verifier: JWKSVerifier | None = None,
     issuer: str | None = None,
     audience: str | tuple[str, ...] | None = None,
@@ -188,6 +189,7 @@ def create_jwt_authentication_mechanism(
         principal_factory=principal_factory,
         slot=slot,
         session_capable=session_capable,
+        header_credential=header_credential,
         jwks_verifier=jwks_verifier,
         issuer=issuer,
         audience=audience,
@@ -207,6 +209,7 @@ class _JWTAuthenticationMechanismImpl:
         principal_factory: Callable[[dict[str, Any]], Any] | None = None,
         slot: str = "bearer",
         session_capable: bool = False,
+        header_credential: bool | None = None,
         jwks_verifier: JWKSVerifier | None = None,
         issuer: str | None = None,
         audience: str | tuple[str, ...] | None = None,
@@ -228,6 +231,11 @@ class _JWTAuthenticationMechanismImpl:
             if security_scheme is not None
             else spec_mod.SecurityScheme(type="http", scheme="bearer", bearer_format="JWT")
         )
+        resolved_header_credential = (
+            not session_capable and resolved_scheme.security_scheme_in != "cookie"
+            if header_credential is None
+            else header_credential
+        )
         sec_mod.AuthenticationMechanism.__init__(
             self,
             authenticator=authenticator,
@@ -235,6 +243,7 @@ class _JWTAuthenticationMechanismImpl:
             scheme_name=scheme_name,
             security_scheme=resolved_scheme,
             session_capable=session_capable,
+            header_credential=resolved_header_credential,
         )
 
 

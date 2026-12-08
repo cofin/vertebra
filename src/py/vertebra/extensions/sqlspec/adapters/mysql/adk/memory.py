@@ -139,7 +139,7 @@ class _MySQLADKMemorySQLMixin:
             f"    author VARCHAR(256),{owner_line}\n"
             "    timestamp TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\n"
             "    content_json JSON NOT NULL,\n"
-            "    content_text TEXT NOT NULL,\n"
+            "    content_text LONGTEXT NOT NULL,\n"
             "    metadata_json JSON,\n"
             "    inserted_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\n"
             f"    embedding {embedding_col},\n"

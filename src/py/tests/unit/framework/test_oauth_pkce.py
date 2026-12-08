@@ -666,7 +666,7 @@ def test_form_parser_and_provider_registrations_reject_ambiguous_input() -> None
         OAuthClient(
             {
                 "first": _issuer(),
-                "second": msgspec.structs.replace(_issuer(), redirect_uris=("https://APP.example:443/oauth/callback",)),
+                "second": msgspec.structs.replace(_issuer(), redirect_uris=("https://app.example:443/oauth/callback",)),
             },
             MemoryOAuthTransactionStore(),
             _IssuerFixture().issue,

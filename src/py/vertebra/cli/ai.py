@@ -399,7 +399,7 @@ def serve(app_path: str | None, app_dir: str | None) -> None:
         litestar_stdio = ensure_module(
             "litestar_mcp.mcp.stdio",
             package="litestar-mcp",
-            install_package="litestar-mcp>=0.21.0",
+            install_package="litestar-mcp>=0.22.0",
         )
         exit_code = anyio.run(lambda: litestar_stdio.run_stdio(env.app))
         if exit_code != 0:

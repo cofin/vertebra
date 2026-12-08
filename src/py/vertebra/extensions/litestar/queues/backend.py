@@ -36,6 +36,7 @@ try:
     from litestar_queues.backends.base import (
         BaseQueueBackend,
         is_external_dispatch_reservation,
+        normalize_task_list_query,
         record_matches_filters,
     )
     from litestar_queues.backends.factory import queue_backend
@@ -46,6 +47,7 @@ try:
         QueuedTaskRecord,
         QueueStatistics,
         StaleTaskRecoveryResult,
+        TaskListPage,
         TaskRequest,
         TaskReservation,
         TaskStatus,
@@ -66,7 +68,7 @@ if TYPE_CHECKING:
         SHMQueueBackend,
         SHMQueueBackendConfig,
     )
-    from vertebra.framework.di import DependencyKey
+    from vertebra.framework.di import DependencyBinding, DependencyKey
 
 __all__ = (
     "DITaskDependencyProvider",
@@ -78,6 +80,23 @@ __all__ = (
 )
 
 _TASK_REQUEST_SEEDS: Final[tuple[str, ...]] = ("task", "record", "context", "task_id")
+_STORE_STATUS_ORDER: Final[tuple[str, ...]] = (
+    "ready",
+    "claimed",
+    "completed",
+    "dead_letter",
+    "cancelled",
+    "expired",
+)
+_TASK_STATUS_TO_STORE_STATUS: Final[dict[TaskStatus, str]] = {
+    "pending": "ready",
+    "scheduled": "ready",
+    "running": "claimed",
+    "completed": "completed",
+    "failed": "dead_letter",
+    "cancelled": "cancelled",
+    "expired": "expired",
+}
 _SHM_EXPORT_MAP: dict[str, tuple[str, str]] = {
     "SHMExecutionBackend": ("vertebra.extensions.litestar.queues.shm_backend", "SHMExecutionBackend"),
     "SHMQueueBackend": ("vertebra.extensions.litestar.queues.shm_backend", "SHMQueueBackend"),
@@ -569,6 +588,61 @@ class StoreQueueBackend(BaseQueueBackend):
         store_status = await self._get_entry_status(entry.job_id)
         return _entry_to_record(entry, store_status=store_status)
 
+    async def list_tasks(
+        self,
+        *,
+        status: TaskStatus | Sequence[TaskStatus] | None = None,
+        queue: str | None = None,
+        task_name: str | None = None,
+        key: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> TaskListPage:
+        """Return a paginated slice of task records ordered newest first."""
+        statuses, resolved_limit, resolved_offset = normalize_task_list_query(
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
+        if statuses == ():
+            return TaskListPage(items=[], limit=resolved_limit, offset=resolved_offset, total=0)
+        status_set = set(statuses) if statuses is not None else None
+        store_statuses = (
+            tuple(dict.fromkeys(_TASK_STATUS_TO_STORE_STATUS[item] for item in statuses))
+            if statuses is not None
+            else _STORE_STATUS_ORDER
+        )
+        initial_limit = max(resolved_offset + resolved_limit, 1000)
+        matched: list[QueuedTaskRecord] = []
+        seen_ids: set[UUID] = set()
+        for store_status in store_statuses:
+            entries = await self._list_all_store_entries(
+                queue,
+                store_status=store_status,
+                initial_limit=initial_limit,
+            )
+            for entry in entries:
+                record = _entry_to_record(entry, store_status=store_status)
+                if record.id in seen_ids:
+                    continue
+                if record_matches_filters(
+                    record,
+                    statuses=status_set,
+                    queue=queue,
+                    task_name=task_name,
+                    key=key,
+                ):
+                    seen_ids.add(record.id)
+                    matched.append(record)
+        matched.sort(key=lambda record: (record.created_at, str(record.id)), reverse=True)
+        page_items = matched[resolved_offset : resolved_offset + resolved_limit]
+        return TaskListPage(
+            items=page_items,
+            limit=resolved_limit,
+            offset=resolved_offset,
+            total=len(matched),
+        )
+
     async def cancel_task(
         self,
         task_id: UUID,
@@ -819,6 +893,24 @@ class StoreQueueBackend(BaseQueueBackend):
             if _inspect.isawaitable(res):
                 await res
 
+    async def _list_all_store_entries(
+        self,
+        queue: str | None,
+        *,
+        store_status: str,
+        initial_limit: int,
+    ) -> list[QueueEntry]:
+        """Fetch all entries for a status bucket by doubling the fetch limit until exhausted."""
+        fetch_limit = max(initial_limit, 1000)
+        previous_count = -1
+        while True:
+            entries = await self._store.list_entries(queue, status=store_status, limit=fetch_limit)
+            entry_count = len(entries)
+            if entry_count < fetch_limit or entry_count <= previous_count:
+                return entries
+            previous_count = entry_count
+            fetch_limit *= 2
+
     async def _get_entry_status(self, job_id: str) -> str | None:
         if isinstance(self._store, _EntryStatusStore):
             return await self._store.get_entry_status(job_id)
@@ -860,6 +952,11 @@ class DITaskDependencyProvider:
     def app_di_context(self) -> DIContext | None:
         """Externally supplied app-scoped DIContext, if any."""
         return self._app_di_context
+
+    def dependency_parameter_names(self, task: Any) -> frozenset[str]:
+        """Return parameter names resolved by this DI provider for a queue task."""
+        bindings = _inspect_task_dependency_bindings(task, di_plugins=self._di_registry.di_plugins)
+        return frozenset(binding.name for binding in bindings)
 
     async def open(self) -> None:
         """Prepare the frozen task registry and lazily initialize an owned app DIContext if needed."""
@@ -1195,22 +1292,62 @@ def _reservation_to_task_reservation(reservation: QueueReservation) -> TaskReser
     )
 
 
+def _extract_task_callable(task: Any) -> Any:
+    """Return the wrapped callable from a litestar-queues Task or mock task."""
+    for attr in ("fn", "function", "callable"):
+        candidate = getattr(task, attr, None)
+        if candidate is not None:
+            return candidate
+    return None
+
+
+def _inspect_task_dependency_bindings(
+    task: Any,
+    *,
+    di_plugins: Sequence[Any],
+) -> tuple[DependencyBinding, ...]:
+    """Inspect explicit Dependency-marked parameters for a task, rejecting positional-only ones."""
+    fn = _extract_task_callable(task)
+    if fn is None:
+        return ()
+
+    bindings = inspect_callable_bindings(fn, di_plugins=di_plugins)
+    marked = tuple(binding for binding in bindings if not binding.is_variadic and binding.marker is not None)
+    if not marked:
+        return ()
+
+    try:
+        signature = _inspect.signature(fn)
+    except (TypeError, ValueError):
+        signature = None
+
+    if signature is not None:
+        task_name = getattr(task, "name", getattr(fn, "__name__", repr(fn)))
+        for binding in marked:
+            param = signature.parameters.get(binding.name)
+            if param is not None and param.kind is _inspect.Parameter.POSITIONAL_ONLY:
+                msg = (
+                    f"Task {task_name!r} parameter {binding.name!r} "
+                    "cannot use a Dependency marker on a positional-only parameter"
+                )
+                raise DIRegistrationError(msg)
+
+    return marked
+
+
 async def _resolve_task_dependencies(
     task: Any,
     task_registry: DIRegistry,
     active_ctx: DIContext,
 ) -> dict[str, Any]:
     """Resolve explicit Dependency-marked parameters for a litestar-queues task callable."""
-    fn = getattr(task, "fn", getattr(task, "callable", None))
-    if fn is None:
+    bindings = _inspect_task_dependency_bindings(task, di_plugins=task_registry.di_plugins)
+    if not bindings:
         return {}
 
+    fn = _extract_task_callable(task)
     deps: dict[str, Any] = {}
-    bindings = inspect_callable_bindings(fn, di_plugins=task_registry.di_plugins)
     for binding in bindings:
-        if binding.is_variadic or binding.marker is None:
-            continue
-
         dep_key = binding.dependency_key
         if dep_key is None:
             if binding.has_default:

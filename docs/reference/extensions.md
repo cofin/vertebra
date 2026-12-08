@@ -6,7 +6,7 @@
 | --- | --- |
 | **Litestar** | Mount Litestar apps on Vertebra, replace `litestar run`, and compile static routes into the Rust router. |
 | **Litestar Ecosystem** | Optional plugins under `vertebra.extensions.litestar.*` for queues, security, autowire, email, MCP, and Vite. |
-| **SQLSpec** | Per-engine `sqlspec>=0.74.1` adapters, data dictionaries, event and session stores, statement stacks, and object-store Arrow streaming. |
+| **SQLSpec** | Per-engine `sqlspec>=0.75.0` adapters, data dictionaries, event and session stores, statement stacks, and object-store Arrow streaming. |
 | **SQLAlchemy & Alchemy** | Sync and async `+vtb` dialects, broker-backed pools, multi-tier cache regions, request-scoped sessions, and file attachment storage. |
 | **Django 6.0+** | Database backends for PostgreSQL, MySQL, Oracle, SQLite, and Spanner, plus cache, object storage, and Arrow query support. |
 | **Oracle APEX** | Reverse-proxy ORDS and APEX sessions, verify session state, and hydrate TypeScript UI islands. |
