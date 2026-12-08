@@ -1,0 +1,105 @@
+---
+type: Task
+id: "ch05-sqlspec:t08"
+chapter_id: ch05-sqlspec
+title: "Share ADK twin members: MySQL, MSSQL"
+description: "Move no-I/O members duplicated across the MySQL, MSSQL Sync/Async ADK stores into each engine's existing SQL mixins."
+worksheet_format: compact
+status: stable
+state: pending
+priority: P2
+verification_strategy: characterization
+depends_on:
+  - "ch05-sqlspec:t06"
+read_set:
+  - "src/py/vertebra/extensions/sqlspec/adapters/mysql/adk.py::MySQLSyncADKStore"
+  - "src/py/vertebra/extensions/sqlspec/adapters/mssql/adk.py::MSSQLSyncADKStore"
+  - "src/py/vertebra/extensions/sqlspec/_adk.py::AdapterSyncADKStore"
+files:
+  - src/py/vertebra/extensions/sqlspec/adapters/mysql/adk.py
+  - src/py/vertebra/extensions/sqlspec/adapters/mssql/adk.py
+tests:
+  - src/py/tests/unit/extensions/test_sqlspec_sqlite_mysql_mssql_duckdb.py
+  - src/py/tests/unit/extensions/test_sqlspec_vtb_stacks.py
+estimated_loc: 600
+plan_revision: 2
+plan_commit: a75234db
+state_revision: 1
+claimed_by: null
+claimed_at: null
+blocked_reason: null
+unblock_condition: null
+next_step: null
+last_verified_at: null
+last_verified_commit: null
+last_reviewed_commit: null
+verification_evidence: null
+created_at: "2026-12-06T02:10:00Z"
+updated_at: "2026-12-06T02:10:00Z"
+commit: null
+sources:
+  - id: root-spec
+    resource: .agents/bundles/specs/release-debt-cleanup/spec.md
+    title: "Root spec: requirements, classification, and Owner Approval Register"
+  - id: scout
+    resource: .agents/bundles/specs/release-debt-cleanup/research/scout-sqlspec.md
+    title: "Scout audit: SQLSpec Extension"
+  - id: adk-base
+    resource: src/py/vertebra/extensions/sqlspec/_adk.py
+    title: "Shared ADK store bases and helpers"
+tags:
+  - sqlspec
+  - cleanup
+  - adk
+  - sync-async
+---
+
+# Share ADK twin members: MySQL, MSSQL
+
+## Objective & Scope Boundary
+
+Continue scout finding 1 [^scout] for MySQL, MSSQL. Each engine's Sync and Async stores keep only I/O methods. Class: `equivalent`. Requirement: R3.
+
+## Bounded Read Manifest
+
+- `adapters/mysql/adk.py::_MySQLADKSessionSQLMixin`, `::_MySQLADKMemorySQLMixin`, `::_MySQLADKArtifactSQLMixin`
+- `adapters/mssql/adk.py::_MSSQLADKSessionSQLMixin`, `::_MSSQLADKMemorySQLMixin`, `::_MSSQLADKArtifactSQLMixin`
+- The six Sync/Async store classes per engine in `adapters/mysql/adk.py`, `adapters/mssql/adk.py`.
+- `_adk.py` core bases from t06.
+
+## Contracts & Edge Cases
+
+- Root decision: share members that perform no I/O through a common base. No code generation and no thread offload [^root-spec].
+- No-I/O members are statement plans (`*_sql_and_params`), DDL builders, row decoders, settings and table-name setup, and argument validation.
+- I/O members stay on the Sync and Async classes: anything that opens `provide_session`, calls `execute`, `select*`, `commit`, or awaits.
+- Public class names and their MRO roots (`BaseSyncADKStore`, `BaseAsyncADKStore`, and the memory and artifact bases) stay unchanged.
+- Duplicated `__init__` bodies become one `_init_common(...)` on the shared base, called from each twin `__init__`.
+- SQL and DDL text stays engine-specific (chapter keep list).
+
+## Test Matrix
+
+| Case | Input | Expected Outcome |
+| --- | --- | --- |
+| Store behavior | MySQL, MSSQL session, memory, and artifact tests | Same pass count as before |
+| Twin diff | Normalised diff of each Sync/Async pair | Only I/O methods differ |
+
+## Verification
+
+```bash
+uv run --no-sync ruff check src/py/vertebra/extensions/sqlspec && uv run --no-sync pyright src/py/vertebra/extensions/sqlspec
+uv run --no-sync pytest \
+  src/py/tests/unit/extensions/test_sqlspec_sqlite_mysql_mssql_duckdb.py \
+  src/py/tests/unit/extensions/test_sqlspec_vtb_stacks.py \
+  -q --tb=short
+```
+
+## Acceptance Criteria
+
+- Every MySQL, MSSQL Sync/Async store pair differs only in I/O methods.
+- The Verification commands pass. Pass counts match the pre-task run, minus tests deleted on purpose.
+
+Provenance: [^adk-base].
+
+[^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec: requirements, classification, and Owner Approval Register.
+[^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-sqlspec.md` — Scout audit: SQLSpec Extension.
+[^adk-base]: `src/py/vertebra/extensions/sqlspec/_adk.py` — Shared ADK store bases and helpers.
