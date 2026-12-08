@@ -6,7 +6,7 @@ title: "Stop returning encoded frames from submit_raw_response"
 description: "PA-21: submit_raw_response stops encoding ResponseSlot frames for its return value and returns None; delete ResponseSlot, AsgiRunner.last_trailer_frames, and the tests that pinned the returned bytes."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: regression_tdd
 depends_on:
@@ -48,8 +48,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: 87bb6702
+verification_evidence: "PA-21 submit_raw_response->None, generic encode_headers_compact, 0 ResponseSlot/last_trailer_frames hits, stubtest + 119 Python tests pass"
+updated_at: "2026-12-06T09:25:00Z"
+commit: 87bb6702
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

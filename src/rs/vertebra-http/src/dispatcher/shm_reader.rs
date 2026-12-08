@@ -8,7 +8,7 @@
 //! and completes the corresponding correlations in the dispatcher.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
@@ -188,7 +188,7 @@ impl ResponseReaderRegistry {
         });
 
         let previous = {
-            let mut guard = self.readers.lock().unwrap();
+            let mut guard = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
             guard.insert(
                 worker_id,
                 ReaderHandle {
@@ -209,7 +209,7 @@ impl ResponseReaderRegistry {
     /// Cancel and await termination of `worker_id`'s response reader before ring reclamation.
     pub async fn stop_and_join_worker(&self, worker_id: usize) {
         let entry = {
-            let mut guard = self.readers.lock().unwrap();
+            let mut guard = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
             guard.remove(&worker_id)
         };
         if let Some(entry) = entry {
@@ -223,7 +223,7 @@ impl ResponseReaderRegistry {
     /// Cancel and await termination of every registered response reader task.
     pub async fn stop_and_join_all(&self) {
         let entries: Vec<(usize, ReaderHandle)> = {
-            let mut guard = self.readers.lock().unwrap();
+            let mut guard = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
             guard.drain().collect()
         };
         for (_, entry) in &entries {
@@ -239,7 +239,7 @@ impl ResponseReaderRegistry {
     /// Await all currently registered response reader tasks without cancelling them.
     pub async fn join_all(&self) {
         let entries: Vec<(usize, ReaderHandle)> = {
-            let mut guard = self.readers.lock().unwrap();
+            let mut guard = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
             guard.drain().collect()
         };
         for (worker_id, entry) in entries {
@@ -251,7 +251,10 @@ impl ResponseReaderRegistry {
 
     /// Return the number of registered worker reader handles.
     pub fn active_readers(&self) -> usize {
-        self.readers.lock().unwrap().len()
+        self.readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 }
 

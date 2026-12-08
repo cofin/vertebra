@@ -15,7 +15,6 @@ pub mod gcp_auth;
 #[cfg(feature = "gcp-auth")]
 pub mod gcp_identity;
 pub mod grpc;
-pub mod guards;
 pub mod id;
 pub mod ipc;
 pub mod layout;
@@ -32,6 +31,7 @@ pub mod py_async;
 pub mod realtime;
 pub mod router;
 pub mod shm;
+pub mod sigv4;
 pub mod sse_control;
 pub mod sync;
 pub mod telemetry;

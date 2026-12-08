@@ -83,20 +83,6 @@ fn push_hex_byte(out: &mut String, byte: u8) {
     out.push(HEX[(byte & 0x0f) as usize] as char);
 }
 
-/// Fixed-layout telemetry span record for zero-allocation SPSC ring export.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpanRecord {
-    pub trace_id: [u8; 16],
-    pub span_id: [u8; 8],
-    pub parent_span_id: [u8; 8],
-    pub start_unix_ns: u64,
-    pub duration_ns: u64,
-    pub status_code: u16,
-    pub span_kind: u8,
-    pub flags: u8,
-}
-
 fn is_sql_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }

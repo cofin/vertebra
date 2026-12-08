@@ -6,7 +6,7 @@ title: "Share sync and async object store bodies"
 description: "Factor the repeated option building and engine cloning in PySyncObjectStore and PyAsyncObjectStore into private helpers, keeping each Python signature, and drop too_many_arguments allows that the helpers make unnecessary."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -31,8 +31,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: aaa18ff6
+verification_evidence: "vertebra-storage/src/lib.rs -133 LOC, 16 lib tests + clippy -D warnings + _storage stubtest pass"
+updated_at: "2026-12-06T09:25:00Z"
+commit: aaa18ff6
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

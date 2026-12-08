@@ -1,0 +1,889 @@
+use crate::TEST_OCI_RSA_PEM;
+use _storage::oci::{
+    EMPTY_BODY_SHA256_BASE64, OciCavageCredentials, sha256_base64, sign_oci_cavage_request,
+};
+use _storage::store::ObjectStoreEngine;
+use bytes::Bytes;
+use std::collections::HashMap;
+
+#[tokio::test]
+async fn test_oci_cavage_signing_and_native_rest_v2_crud() {
+    let pem = TEST_OCI_RSA_PEM.to_string();
+
+    let creds = OciCavageCredentials {
+        tenancy_ocid: "ocid1.tenancy.oc1..aaaa".to_string(),
+        user_ocid: "ocid1.user.oc1..bbbb".to_string(),
+        fingerprint: "12:34:56:78:90:ab:cd:ef".to_string(),
+        private_key_pem: pem.clone(),
+    };
+
+    assert_eq!(sha256_base64(&[]), EMPTY_BODY_SHA256_BASE64);
+    let get_headers = sign_oci_cavage_request(
+        &creds,
+        "GET",
+        "https://objectstorage.us-ashburn-1.oraclecloud.com/n/myns/b/mybucket/o/file.parquet",
+        None,
+        None,
+        1_700_000_000,
+    )
+    .expect("sign OCI GET");
+    assert!(
+        get_headers
+            .authorization
+            .contains("headers=\"(request-target) date host\"")
+    );
+    assert!(get_headers.x_content_sha256.is_none());
+
+    let empty_post_headers = sign_oci_cavage_request(
+        &creds,
+        "POST",
+        "https://objectstorage.us-ashburn-1.oraclecloud.com/n/myns/b/mybucket/u",
+        Some(&[]),
+        Some("application/json"),
+        1_700_000_000,
+    )
+    .expect("sign OCI 0-byte POST");
+    assert_eq!(
+        empty_post_headers.x_content_sha256.as_deref(),
+        Some(EMPTY_BODY_SHA256_BASE64)
+    );
+    assert!(empty_post_headers.authorization.contains(
+        "headers=\"(request-target) date host x-content-sha256 content-type content-length\""
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock oci server");
+    let addr = listener.local_addr().expect("local addr");
+
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for step in 0..3 {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req_str.contains("authorization: Signature version=\"1\"")
+                        || req_str.contains("Authorization: Signature version=\"1\"")
+                );
+                let resp = match step {
+                    0 => {
+                        assert!(req_str.starts_with("PUT /n/myns/b/mybucket/o/"));
+                        "HTTP/1.1 200 OK\r\netag: \"oci-etag-1\"\r\nopc-version-id: v1\r\nContent-Length: 0\r\n\r\n".to_string()
+                    }
+                    1 => {
+                        assert!(req_str.starts_with("GET /n/myns/b/mybucket/o/"));
+                        let body = "oci-native-rest-v2-payload";
+                        format!(
+                            "HTTP/1.1 200 OK\r\netag: \"oci-etag-1\"\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    _ => {
+                        assert!(req_str.starts_with("GET /n/myns/b/mybucket/o?"));
+                        let body = r#"{"objects":[{"name":"datasets/test.bin","size":26,"etag":"oci-etag-1"}]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let mut opts = HashMap::new();
+    opts.insert("endpoint".to_string(), format!("http://{addr}"));
+    opts.insert("tenancy_ocid".to_string(), creds.tenancy_ocid);
+    opts.insert("user_ocid".to_string(), creds.user_ocid);
+    opts.insert("fingerprint".to_string(), creds.fingerprint);
+    opts.insert("private_key_pem".to_string(), pem);
+
+    let engine =
+        ObjectStoreEngine::from_url("oci://mybucket@myns", Some(&opts)).expect("build OCI engine");
+    let put_meta = engine
+        .put(
+            "datasets/test.bin",
+            Bytes::from_static(b"oci-native-rest-v2-payload"),
+        )
+        .await
+        .expect("OCI put");
+    assert_eq!(put_meta.etag.as_deref(), Some("\"oci-etag-1\""));
+
+    let fetched = engine.get("datasets/test.bin").await.expect("OCI get");
+    assert_eq!(&fetched[..], b"oci-native-rest-v2-payload");
+
+    let listed = engine.list(Some("datasets")).await.expect("OCI list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, "datasets/test.bin");
+
+    server.await.expect("join mock oci server");
+}
+
+#[tokio::test]
+async fn test_oci_streaming_get_opts_conditional_put_copy_and_paginated_list() {
+    use _storage::oci::OciObjectStore;
+    use futures::TryStreamExt;
+    use object_store::path::Path as StorePath;
+    use object_store::{
+        Attribute, AttributeValue, Attributes, CopyMode, CopyOptions, GetOptions, GetRange,
+        ObjectStore, PutMode, PutOptions, PutPayload, RenameOptions, RenameTargetMode,
+        UpdateVersion,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback oci");
+    let addr = listener.local_addr().expect("oci addr");
+    let captured_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured_reqs);
+    let wr_ok_polls = Arc::new(AtomicUsize::new(0));
+    let wr_ok_polls_srv = Arc::clone(&wr_ok_polls);
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let log = Arc::clone(&captured_srv);
+            let wr_polls = Arc::clone(&wr_ok_polls_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut total = 0usize;
+                loop {
+                    let n = socket.read(&mut buf[total..]).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                        let expected_cl = hdr_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if total >= hdr_end + 4 + expected_cl {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf[..total]).into_owned();
+                let req_lower = req.to_ascii_lowercase();
+                let first_line = req.lines().next().unwrap_or("");
+                log.lock().expect("lock").push(req.clone());
+
+                if first_line.starts_with("PUT /n/ns1/b/bkt1/o/") {
+                    if req_lower.contains("if-none-match: *") && first_line.contains("existing") {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    if req_lower.contains("if-match: stale-etag") {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\netag: \"oci-etag-1\"\r\nopc-version-id: v-101\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+
+                if first_line.starts_with("POST /n/ns1/b/bkt1/actions/copyObject ") {
+                    let wr_id = if req.contains("\"destinationObjectIfNoneMatchETag\":\"*\"")
+                        && req.contains("\"destinationObjectName\":\"dup.bin\"")
+                    {
+                        "wr-dup"
+                    } else {
+                        "wr-ok"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 202 Accepted\r\nopc-work-request-id: {wr_id}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                if first_line.starts_with("GET /workRequests/") {
+                    let body = if first_line.starts_with("GET /workRequests/wr-dup/errors ") {
+                        r#"[{"code":"PreconditionFailed","message":"The destination object already exists","timestamp":"2026-11-06T12:00:00Z"}]"#.to_string()
+                    } else if first_line.starts_with("GET /workRequests/wr-dup ") {
+                        r#"{"id":"wr-dup","operationType":"COPY_OBJECT","status":"FAILED"}"#
+                            .to_string()
+                    } else {
+                        let status = if wr_polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            "IN_PROGRESS"
+                        } else {
+                            "COMPLETED"
+                        };
+                        format!(
+                            r#"{{"id":"wr-ok","operationType":"COPY_OBJECT","status":"{status}"}}"#
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                if first_line.starts_with("POST /n/ns1/b/bkt1/actions/renameObject ") {
+                    let resp: &[u8] = if req.contains("\"sourceName\":\"missing.bin\"") {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if req.contains("\"newObjIfNoneMatchETag\":\"*\"")
+                        && req.contains("\"newName\":\"taken.bin\"")
+                    {
+                        b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = socket.write_all(resp).await;
+                    return;
+                }
+
+                if first_line.starts_with("HEAD /n/ns1/b/bkt1/o/") {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Type: application/json\r\nopc-meta-owner: team-a\r\netag: \"oci-etag-1\"\r\nopc-version-id: v-101\r\nLast-Modified: Wed, 06 Nov 2026 12:00:00 GMT\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+
+                if first_line.starts_with("GET /n/ns1/b/bkt1/o/stream.bin ") {
+                    if req_lower.contains("if-none-match: \"oci-etag-1\"") {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    if req_lower.contains("if-match: \"wrong\"") {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    if req_lower.contains("range: bytes=2-5") {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/10\r\nContent-Length: 4\r\netag: \"oci-etag-1\"\r\nConnection: close\r\n\r\n2345",
+                            )
+                            .await;
+                        return;
+                    }
+                    if req_lower.contains("range: bytes=4-") {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\netag: \"oci-etag-1\"\r\nConnection: close\r\n\r\n456789",
+                            )
+                            .await;
+                        return;
+                    }
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\nopc-meta-stage: raw\r\netag: \"oci-etag-1\"\r\nConnection: close\r\n\r\n5\r\n01234\r\n5\r\n56789\r\n0\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+
+                if first_line.starts_with("GET /n/ns1/b/bkt1/o?") {
+                    let body = if first_line.contains("delimiter=%2F")
+                        || first_line.contains("delimiter=/")
+                    {
+                        if first_line.contains("start=dir%2Fk2") {
+                            r#"{"objects":[{"name":"dir/k2~raw%25.parquet","size":12,"etag":"e2","timeCreated":"2026-11-06T12:00:00Z"}],"prefixes":["dir/sub2/","dir/sub1/"]}"#
+                        } else {
+                            r#"{"objects":[{"name":"dir/k1~raw%25.parquet","size":8,"etag":"e1","timeCreated":"2026-11-06T12:00:00Z"}],"prefixes":["dir/sub1/"],"nextStartWith":"dir/k2"}"#
+                        }
+                    } else if first_line.contains("start=p2") {
+                        r#"{"objects":[{"name":"p2/item~2%25.bin","size":20,"etag":"e2"}]}"#
+                    } else {
+                        r#"{"objects":[{"name":"p1/item~1%25.bin","size":10,"etag":"e1"}],"nextStartWith":"p2"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let oci = OciObjectStore::new(
+        "ns1".to_string(),
+        "bkt1".to_string(),
+        "us-ashburn-1".to_string(),
+        Some(format!("http://127.0.0.1:{}", addr.port())),
+        None,
+    )
+    .expect("build oci store");
+
+    let mut put_attrs = Attributes::new();
+    put_attrs.insert(
+        Attribute::ContentType,
+        AttributeValue::from("application/json"),
+    );
+    put_attrs.insert(
+        Attribute::Metadata("owner".into()),
+        AttributeValue::from("team-a"),
+    );
+    let create_res = oci
+        .put_opts(
+            &StorePath::parse("new~1%25.json").expect("parse"),
+            PutPayload::from_static(b"{}"),
+            PutOptions {
+                mode: PutMode::Create,
+                attributes: put_attrs,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("oci PutMode::Create");
+    assert_eq!(create_res.e_tag.as_deref(), Some("\"oci-etag-1\""));
+    assert_eq!(create_res.version.as_deref(), Some("v-101"));
+
+    let dup_err = oci
+        .put_opts(
+            &StorePath::parse("existing.json").expect("parse"),
+            PutPayload::from_static(b"{}"),
+            PutOptions {
+                mode: PutMode::Create,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("PutMode::Create 412 must map to AlreadyExists");
+    assert!(matches!(dup_err, object_store::Error::AlreadyExists { .. }));
+
+    let stale_err = oci
+        .put_opts(
+            &StorePath::parse("existing.json").expect("parse"),
+            PutPayload::from_static(b"{}"),
+            PutOptions {
+                mode: PutMode::Update(UpdateVersion {
+                    e_tag: Some("stale-etag".to_string()),
+                    version: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("PutMode::Update 412 must map to Precondition");
+    assert!(matches!(
+        stale_err,
+        object_store::Error::Precondition { .. }
+    ));
+
+    let empty_uv_err = oci
+        .put_opts(
+            &StorePath::parse("existing.json").expect("parse"),
+            PutPayload::from_static(b"{}"),
+            PutOptions {
+                mode: PutMode::Update(UpdateVersion {
+                    e_tag: None,
+                    version: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("empty UpdateVersion must fail");
+    assert!(matches!(
+        empty_uv_err,
+        object_store::Error::Precondition { .. }
+    ));
+
+    let version_only_err = oci
+        .put_opts(
+            &StorePath::parse("existing.json").expect("parse"),
+            PutPayload::from_static(b"{}"),
+            PutOptions {
+                mode: PutMode::Update(UpdateVersion {
+                    e_tag: None,
+                    version: Some("v-101".to_string()),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("PutMode::Update without e_tag must not fall back to version");
+    assert!(matches!(
+        version_only_err,
+        object_store::Error::Precondition { .. }
+    ));
+
+    let stream_loc = StorePath::parse("stream.bin").expect("parse");
+    let streamed = oci
+        .get_opts(&stream_loc, GetOptions::default())
+        .await
+        .expect("streamed get_opts");
+    assert_eq!(
+        streamed
+            .attributes
+            .get(&Attribute::Metadata("stage".into())),
+        Some(&AttributeValue::from("raw"))
+    );
+    let chunks: Vec<Bytes> = streamed
+        .into_stream()
+        .try_collect()
+        .await
+        .expect("collect chunks");
+    let combined: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+    assert_eq!(combined, b"0123456789");
+
+    let ranged = oci
+        .get_opts(
+            &stream_loc,
+            GetOptions {
+                range: Some(GetRange::Bounded(2..6)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("ranged get_opts");
+    assert_eq!(ranged.range, 2..6);
+    assert_eq!(ranged.meta.size, 10);
+    assert_eq!(&ranged.bytes().await.expect("ranged bytes")[..], b"2345");
+
+    let ignored_range = oci
+        .get_opts(
+            &stream_loc,
+            GetOptions {
+                range: Some(GetRange::Bounded(0..4)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("200 response to a Range request must be rejected");
+    assert!(
+        matches!(&ignored_range, object_store::Error::Generic { source, .. } if source.to_string().contains("expected 206")),
+        "unexpected ignored range error: {ignored_range:?}"
+    );
+
+    let offset_no_cr = oci
+        .get_opts(
+            &stream_loc,
+            GetOptions {
+                range: Some(GetRange::Offset(4)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("206 offset response without Content-Range must be rejected");
+    assert!(
+        matches!(&offset_no_cr, object_store::Error::Generic { source, .. } if source.to_string().contains("Content-Range")),
+        "unexpected offset error: {offset_no_cr:?}"
+    );
+
+    let (rev_start, rev_end) = (5u64, 2u64);
+    let reversed = oci
+        .get_opts(
+            &stream_loc,
+            GetOptions {
+                range: Some(GetRange::Bounded(rev_start..rev_end)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("reversed bounded range must be rejected");
+    assert!(matches!(reversed, object_store::Error::Generic { .. }));
+
+    let empty_range = oci
+        .get_opts(
+            &stream_loc,
+            GetOptions {
+                range: Some(GetRange::Bounded(3..3)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("empty bounded range verifies existence via HEAD");
+    assert_eq!(empty_range.range, 3..3);
+    assert_eq!(empty_range.meta.size, 10);
+    assert_eq!(empty_range.meta.e_tag.as_deref(), Some("\"oci-etag-1\""));
+    assert!(empty_range.bytes().await.expect("empty bytes").is_empty());
+
+    let past_end = oci
+        .get_opts(
+            &stream_loc,
+            GetOptions {
+                range: Some(GetRange::Bounded(11..11)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("empty bounded range past object size must be rejected");
+    assert!(matches!(past_end, object_store::Error::Generic { .. }));
+
+    let not_mod = oci
+        .get_opts(
+            &stream_loc,
+            GetOptions {
+                if_none_match: Some("\"oci-etag-1\"".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("304 must map to NotModified");
+    assert!(matches!(not_mod, object_store::Error::NotModified { .. }));
+
+    let precond_get = oci
+        .get_opts(
+            &stream_loc,
+            GetOptions {
+                if_match: Some("\"wrong\"".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("412 on GET must map to Precondition");
+    assert!(matches!(
+        precond_get,
+        object_store::Error::Precondition { .. }
+    ));
+
+    let head_res = oci
+        .get_opts(
+            &stream_loc,
+            GetOptions {
+                head: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("head get_opts");
+    assert_eq!(head_res.meta.size, 10);
+    assert_eq!(
+        head_res.attributes.get(&Attribute::ContentType),
+        Some(&AttributeValue::from("application/json"))
+    );
+    assert_eq!(
+        head_res
+            .attributes
+            .get(&Attribute::Metadata("owner".into())),
+        Some(&AttributeValue::from("team-a"))
+    );
+
+    oci.copy_opts(
+        &stream_loc,
+        &StorePath::parse("copied.bin").expect("parse"),
+        CopyOptions {
+            mode: CopyMode::Create,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("copy_if_not_exists ok");
+
+    let copy_dup = oci
+        .copy_opts(
+            &stream_loc,
+            &StorePath::parse("dup.bin").expect("parse"),
+            CopyOptions {
+                mode: CopyMode::Create,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("copy Create work request FAILED must map to AlreadyExists");
+    assert!(matches!(
+        copy_dup,
+        object_store::Error::AlreadyExists { .. }
+    ));
+    assert!(
+        wr_ok_polls.load(Ordering::SeqCst) >= 2,
+        "copyObject must poll the work request until COMPLETED"
+    );
+
+    oci.rename_opts(
+        &stream_loc,
+        &StorePath::parse("renamed.bin").expect("parse"),
+        RenameOptions::new().with_target_mode(RenameTargetMode::Overwrite),
+    )
+    .await
+    .expect("plain rename ok");
+
+    let rename_taken = oci
+        .rename_opts(
+            &stream_loc,
+            &StorePath::parse("taken.bin").expect("parse"),
+            RenameOptions::new().with_target_mode(RenameTargetMode::Create),
+        )
+        .await
+        .expect_err("rename Create conflict must map to AlreadyExists");
+    assert!(matches!(
+        rename_taken,
+        object_store::Error::AlreadyExists { .. }
+    ));
+
+    let rename_missing = oci
+        .rename_opts(
+            &StorePath::parse("missing.bin").expect("parse"),
+            &StorePath::parse("anywhere.bin").expect("parse"),
+            RenameOptions::new(),
+        )
+        .await
+        .expect_err("rename of missing source must map to NotFound");
+    assert!(matches!(
+        rename_missing,
+        object_store::Error::NotFound { .. }
+    ));
+
+    let all_items: Vec<_> = oci.list(None).try_collect().await.expect("paginated list");
+    let all_paths: Vec<String> = all_items.iter().map(|m| m.location.to_string()).collect();
+    assert_eq!(all_paths, vec!["p1/item~1%25.bin", "p2/item~2%25.bin"]);
+
+    let delim_res = oci
+        .list_with_delimiter(Some(&StorePath::parse("dir").expect("parse")))
+        .await
+        .expect("paginated list_with_delimiter");
+    let delim_paths: Vec<String> = delim_res
+        .objects
+        .iter()
+        .map(|m| m.location.to_string())
+        .collect();
+    let delim_prefixes: Vec<String> = delim_res
+        .common_prefixes
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        delim_paths,
+        vec!["dir/k1~raw%25.parquet", "dir/k2~raw%25.parquet"]
+    );
+    assert_eq!(delim_prefixes, vec!["dir/sub1", "dir/sub2"]);
+
+    let reqs = captured_reqs.lock().expect("lock");
+    let put_req = reqs[0].to_ascii_lowercase();
+    assert!(put_req.contains("if-none-match: *"));
+    assert!(put_req.contains("content-type: application/json"));
+    assert!(put_req.contains("opc-meta-owner: team-a"));
+    let rename_bodies: Vec<&String> = reqs
+        .iter()
+        .filter(|r| r.starts_with("POST /n/ns1/b/bkt1/actions/renameObject "))
+        .collect();
+    assert_eq!(rename_bodies.len(), 3);
+    assert!(rename_bodies[0].contains(r#"{"sourceName":"stream.bin","newName":"renamed.bin"}"#));
+    assert!(rename_bodies[1].contains(r#""newObjIfNoneMatchETag":"*""#));
+    assert!(
+        reqs.iter()
+            .any(|r| r.starts_with("GET /workRequests/wr-dup/errors "))
+    );
+}
+
+#[tokio::test]
+async fn test_oci_cavage_conditional_put_signs_only_canonical_headers() {
+    use _storage::oci::OciObjectStore;
+    use object_store::path::Path as StorePath;
+    use object_store::{
+        Attribute, AttributeValue, Attributes, ObjectStore, PutMode, PutOptions, PutPayload,
+    };
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback oci");
+    let addr = listener.local_addr().expect("oci addr");
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let log = Arc::clone(&captured_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut total = 0usize;
+                loop {
+                    let n = socket.read(&mut buf[total..]).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                        let expected_cl = hdr_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if total >= hdr_end + 4 + expected_cl {
+                            break;
+                        }
+                    }
+                }
+                log.lock()
+                    .expect("lock")
+                    .push(String::from_utf8_lossy(&buf[..total]).into_owned());
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\netag: \"signed-etag\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let creds = OciCavageCredentials {
+        tenancy_ocid: "ocid1.tenancy.oc1..aaaa".to_string(),
+        user_ocid: "ocid1.user.oc1..bbbb".to_string(),
+        fingerprint: "12:34:56:78:90:ab:cd:ef".to_string(),
+        private_key_pem: TEST_OCI_RSA_PEM.to_string(),
+    };
+    let oci = OciObjectStore::new(
+        "ns1".to_string(),
+        "bkt1".to_string(),
+        "us-ashburn-1".to_string(),
+        Some(format!("http://127.0.0.1:{}", addr.port())),
+        Some(creds),
+    )
+    .expect("build signed oci store");
+
+    let mut attrs = Attributes::new();
+    attrs.insert(
+        Attribute::ContentType,
+        AttributeValue::from("application/json"),
+    );
+    attrs.insert(
+        Attribute::Metadata("owner".into()),
+        AttributeValue::from("team-a"),
+    );
+    let res = oci
+        .put_opts(
+            &StorePath::parse("signed.json").expect("parse"),
+            PutPayload::from_static(b"{\"a\":1}"),
+            PutOptions {
+                mode: PutMode::Create,
+                attributes: attrs,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("signed PutMode::Create");
+    assert_eq!(res.e_tag.as_deref(), Some("\"signed-etag\""));
+
+    let reqs = captured.lock().expect("lock");
+    assert_eq!(reqs.len(), 1);
+    let req = &reqs[0];
+    let req_lower = req.to_ascii_lowercase();
+    let auth_line = req
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+        .expect("Authorization header present");
+    let signed_headers = auth_line
+        .split_once("headers=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(list, _)| list)
+        .expect("headers=\"...\" parameter");
+    assert_eq!(
+        signed_headers,
+        "(request-target) date host x-content-sha256 content-type content-length"
+    );
+    assert!(auth_line.contains("algorithm=\"rsa-sha256\""));
+    assert!(req_lower.contains("if-none-match: *"));
+    assert!(req_lower.contains("opc-meta-owner: team-a"));
+    assert!(req_lower.contains("content-type: application/json"));
+    assert!(req_lower.contains("content-length: 7"));
+    assert!(req_lower.contains(&format!(
+        "x-content-sha256: {}",
+        sha256_base64(b"{\"a\":1}").to_ascii_lowercase()
+    )));
+}
+
+#[test]
+fn test_oci_cavage_partial_credentials_fail_closed() {
+    use _storage::store::StorageError;
+
+    ObjectStoreEngine::from_url("oci://warehouse@mytenancy", None)
+        .expect("unauthenticated OCI store with zero Cavage fields");
+
+    let mut full_opts = HashMap::new();
+    full_opts.insert(
+        "tenancy_ocid".to_string(),
+        "ocid1.tenancy.oc1..aaaa".to_string(),
+    );
+    full_opts.insert("user_ocid".to_string(), "ocid1.user.oc1..bbbb".to_string());
+    full_opts.insert(
+        "fingerprint".to_string(),
+        "12:34:56:78:90:ab:cd:ef".to_string(),
+    );
+    full_opts.insert("private_key_pem".to_string(), TEST_OCI_RSA_PEM.to_string());
+    ObjectStoreEngine::from_url("oci://warehouse@mytenancy", Some(&full_opts))
+        .expect("complete 4-field OCI Cavage store");
+
+    let partial_cases: Vec<Vec<(&str, &str)>> = vec![
+        vec![("tenancy_ocid", "ocid1.tenancy.oc1..aaaa")],
+        vec![
+            ("tenancy_ocid", "ocid1.tenancy.oc1..aaaa"),
+            ("user_ocid", "ocid1.user.oc1..bbbb"),
+        ],
+        vec![
+            ("tenancy_ocid", "ocid1.tenancy.oc1..aaaa"),
+            ("user_ocid", "ocid1.user.oc1..bbbb"),
+            ("fingerprint", "12:34:56:78:90:ab:cd:ef"),
+        ],
+        vec![
+            ("user_ocid", "ocid1.user.oc1..bbbb"),
+            ("fingerprint", "12:34:56:78:90:ab:cd:ef"),
+            ("private_key_pem", TEST_OCI_RSA_PEM),
+        ],
+        vec![
+            ("tenancy_ocid", "ocid1.tenancy.oc1..aaaa"),
+            ("user_ocid", "ocid1.user.oc1..bbbb"),
+            ("fingerprint", "   "),
+            ("private_key_pem", TEST_OCI_RSA_PEM),
+        ],
+    ];
+    for pairs in partial_cases {
+        let mut opts = HashMap::new();
+        for (k, v) in &pairs {
+            opts.insert((*k).to_string(), (*v).to_string());
+        }
+        let err = match ObjectStoreEngine::from_url("oci://warehouse@mytenancy", Some(&opts)) {
+            Ok(_) => panic!("partial OCI Cavage options must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, StorageError::InvalidInput(_)),
+            "expected InvalidInput, got {err:?}"
+        );
+    }
+}

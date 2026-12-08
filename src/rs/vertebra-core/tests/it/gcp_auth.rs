@@ -729,7 +729,7 @@ struct MockIdTokenJwtClaims<'a> {
 }
 
 fn sign_test_id_token(aud: serde_json::Value, exp_offset_secs: i64) -> String {
-    let now_secs = vertebra_core::gcp_auth::current_unix_ms() / 1_000;
+    let now_secs = vertebra_core::util::unix_now_ms() / 1_000;
     let exp = if exp_offset_secs >= 0 {
         now_secs.saturating_add(exp_offset_secs as u64)
     } else {
@@ -1017,7 +1017,7 @@ async fn id_token_metadata_formats_claims_validation_and_eviction() {
     assert!(urls[0].contains("format=standard"));
     assert!(urls[0].contains("audience=https%3A%2F%2Faud-1"));
 
-    let now_ms = vertebra_core::gcp_auth::current_unix_ms();
+    let now_ms = vertebra_core::util::unix_now_ms();
     assert!(std_cache.get_cached("https://aud-1", now_ms).is_none());
     assert!(std_cache.get_cached("https://aud-2", now_ms).is_some());
     assert!(std_cache.get_cached("https://aud-3", now_ms).is_some());

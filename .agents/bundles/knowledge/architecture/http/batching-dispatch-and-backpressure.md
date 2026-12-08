@@ -79,11 +79,11 @@ sources:
 - `ResponseReaderRegistry` isolates slow response streams via per-stream `StreamPumpTable` queues (`DEFAULT_STREAM_QUEUE_DEPTH = 64`) and joins worker reader tasks before `RingPair::reclaim()`.
 <!-- truth: end -->
 
-After [`server.rs`](../../../../../src/rs/vertebra-http/src/server.rs)[^src-vertebra-http-src-server-rs] reads an HTTP request over a lazy `IdleTimeoutStream` (tracking socket `activity` and only polling or resetting its Tokio `Sleep` deadline when `poll_read` returns `Poll::Pending` after the prior deadline expires), [`response::handle`](../../../../../src/rs/vertebra-http/src/response.rs)[^src-vertebra-http-src-response-rs] admits and routes the request (see [HTTP Ingress](ingress-and-routing.md)), enqueues a `PendingRequest` on the connection's pinned `RequestBatcher` shard, and awaits its `oneshot` reply. Batchers drain ready requests without lingering timers and hand each batch to [`Dispatcher`](../../../../../src/rs/vertebra-http/src/dispatcher/mod.rs)[^src-vertebra-http-src-dispatcher-mod-rs].
+After [`server.rs`](../../../../../src/rs/vertebra-http/src/server.rs)[^src-vertebra-http-src-server-rs] reads an HTTP request over a lazy `IdleTimeoutStream` (tracking socket `activity` and only polling or resetting its Tokio `Sleep` deadline when `poll_read` returns `Poll::Pending` after the prior deadline expires), [`response::handle_with_peer_shard`](../../../../../src/rs/vertebra-http/src/response.rs)[^src-vertebra-http-src-response-rs] admits and routes the request (see [HTTP Ingress](ingress-and-routing.md)), enqueues a `PendingRequest` on the connection's pinned `RequestBatcher` shard, and awaits its `oneshot` reply. Batchers drain ready requests without lingering timers and hand each batch to [`Dispatcher`](../../../../../src/rs/vertebra-http/src/dispatcher/mod.rs)[^src-vertebra-http-src-dispatcher-mod-rs].
 
 ```mermaid
 flowchart LR
-    Handle["response::handle"] --> BP["BackpressureController (zero-Arc permit + coarse clock)"]
+    Handle["response::handle_with_peer_shard"] --> BP["BackpressureController (zero-Arc permit + coarse clock)"]
     BP --> Router["Router::lookup_method"]
     Router --> Batcher["Connection-pinned RequestBatcher shards (1..8)"]
     Batcher --> Disp["Dispatcher"]

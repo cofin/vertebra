@@ -6,7 +6,7 @@ title: "Recover poisoned mutexes in all runtime crates"
 description: "PA-22: replace production .lock()/.read()/.write() calls that unwrap or expect with unwrap_or_else(PoisonError::into_inner) across vertebra-core, vertebra-http, vertebra-py, vertebra-bundler, and vertebra-storage."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: regression_tdd
 depends_on:
@@ -60,8 +60,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: 253bdea8
+verification_evidence: "PA-22 poisoned mutex recovery across 5 runtime crates, 0 production lock unwraps, 35 bridge + 11 notify tests pass"
+updated_at: "2026-12-06T09:25:00Z"
+commit: 253bdea8
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

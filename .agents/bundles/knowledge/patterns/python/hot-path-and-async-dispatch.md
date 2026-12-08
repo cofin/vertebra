@@ -78,7 +78,7 @@ sources:
     resource: src/py/vertebra/agent/core/context.py::enter_request_task
     title: "Task entry before agent context binding on the native eager path"
   - id: src-vertebra-py-src-asgi-rs
-    resource: src/rs/vertebra-py/src/asgi.rs::drive_native_batch
+    resource: src/rs/vertebra-py/src/asgi/batch.rs::drive_native_batch
     title: "Eager native coroutine stepping with PyIter_Send"
   - id: src-vertebra-py-src-request-rs
     resource: src/rs/vertebra-py/src/request.rs
@@ -167,5 +167,5 @@ Provenance sources: [^src-server-rsgi-adapter-py], [^src-server-wsgi-adapter-py]
 [^src-utils-sync-tools-py]: `src/py/vertebra/utils/sync_tools.py` — Python implementation module (src/py/vertebra/utils/sync_tools.py).
 [^src-extensions-litestar-fastpath-py]: `src/py/vertebra/extensions/litestar/fastpath.py` — Python implementation module (src/py/vertebra/extensions/litestar/fastpath.py).
 [^src-agent-core-context-py]: `src/py/vertebra/agent/core/context.py::enter_request_task` — Task entry before agent context binding on the native eager path.
-[^src-vertebra-py-src-asgi-rs]: `src/rs/vertebra-py/src/asgi.rs::drive_native_batch` — Eager native coroutine stepping with `PyIter_Send`.
+[^src-vertebra-py-src-asgi-rs]: `src/rs/vertebra-py/src/asgi/batch.rs::drive_native_batch` — Eager native coroutine stepping with `PyIter_Send`.
 [^src-vertebra-py-src-request-rs]: `src/rs/vertebra-py/src/request.rs` — Rust Request PyO3 binding and direct Request::body access (src/rs/vertebra-py/src/request.rs).

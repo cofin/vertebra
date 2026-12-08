@@ -844,12 +844,6 @@ impl TieredRingSet {
         }
     }
 
-    /// Select the ring for the given response size.
-    pub fn select_ring(&self, response_size: usize) -> Option<&Arc<SpscRing>> {
-        self.select_ring_with_bit(response_size)
-            .map(|(ring, _)| ring)
-    }
-
     /// Get the SHM handle (FD) for each tier ring, for FD inheritance.
     #[cfg(unix)]
     pub fn handles(&self) -> [Option<RawFd>; 4] {

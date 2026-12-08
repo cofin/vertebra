@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use pyo3::IntoPyObjectExt;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{
     PyBufferError, PyFileExistsError, PyFileNotFoundError, PyOSError, PyPermissionError,
@@ -35,8 +36,7 @@ use crate::r2::chunk_uniform_parts;
 use crate::signing::{
     AwsSigV4HeaderConfig, AzureSasConfig, GcsSignConfig, GcsV4CanonicalRequest, GcsVerifyConfig,
     HmacSigner, S3SignConfig, resolve_gcs_endpoint_origin, sign_aws_sigv4_headers,
-    sign_azure_sas_url, sign_gcs_v4_with_iam_endpoint_and_cache, sign_s3_v4_url,
-    verify_azure_sas_url, verify_gcs_v4_url, verify_s3_v4_url,
+    sign_gcs_v4_iam_url, verify_azure_sas_url, verify_gcs_v4_url,
 };
 use crate::store::{
     MultipartUploadSession, ObjectStoreEngine, PutConditionalOptions, StorageError,
@@ -89,6 +89,13 @@ fn to_py_err(err: StorageError) -> PyErr {
     }
 }
 
+fn run_sync<T: Send>(
+    py: Python<'_>,
+    fut: impl Future<Output = Result<T, StorageError>> + Send,
+) -> PyResult<T> {
+    py.detach(|| block_on_storage(fut)).map_err(to_py_err)
+}
+
 fn validate_chunk_size(chunk_size: Option<usize>) -> PyResult<Option<usize>> {
     if chunk_size == Some(0) {
         return Err(PyValueError::new_err("chunk_size must be >= 1"));
@@ -96,22 +103,101 @@ fn validate_chunk_size(chunk_size: Option<usize>) -> PyResult<Option<usize>> {
     Ok(chunk_size)
 }
 
-fn validate_concurrency(concurrency: i64) -> PyResult<usize> {
-    if concurrency < 1 {
-        return Err(PyValueError::new_err("concurrency must be >= 1"));
+fn validate_positive_i64(name: &str, value: i64) -> PyResult<usize> {
+    if value < 1 {
+        return Err(PyValueError::new_err(format!("{name} must be >= 1")));
     }
-    usize::try_from(concurrency).map_err(|_| PyValueError::new_err("concurrency is too large"))
+    usize::try_from(value).map_err(|_| PyValueError::new_err(format!("{name} is too large")))
 }
 
-fn validate_batch_size(batch_size: i64) -> PyResult<usize> {
-    if batch_size < 1 {
-        return Err(PyValueError::new_err("batch_size must be >= 1"));
+fn validate_limit(limit: usize) -> PyResult<usize> {
+    if limit == 0 {
+        return Err(PyValueError::new_err("limit must be >= 1"));
     }
-    usize::try_from(batch_size).map_err(|_| PyValueError::new_err("batch_size is too large"))
+    Ok(limit)
 }
 
-fn meta_to_py(py: Python<'_>, meta: StoredObjectMeta) -> PyResult<Py<PyAny>> {
-    Ok(Py::new(py, PyObjectMeta::from(meta))?.into_any())
+fn build_put_file_opts(
+    checksum: bool,
+    expected_sha256: Option<String>,
+    expected_crc32c: Option<String>,
+    expected_md5: Option<String>,
+    kms_key_name: Option<String>,
+) -> PutConditionalOptions {
+    PutConditionalOptions {
+        checksum,
+        expected_sha256,
+        expected_crc32c,
+        expected_md5,
+        kms_key_name,
+        ..PutConditionalOptions::default()
+    }
+}
+
+fn metas_into_py(metas: Vec<StoredObjectMeta>) -> Vec<PyObjectMeta> {
+    metas.into_iter().map(PyObjectMeta::from).collect()
+}
+
+trait IntoAsyncPy: Send + 'static {
+    fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>>;
+}
+
+impl IntoAsyncPy for () {
+    fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(py.None())
+    }
+}
+
+impl IntoAsyncPy for bool {
+    fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.into_py_any(py)
+    }
+}
+
+impl IntoAsyncPy for usize {
+    fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.into_py_any(py)
+    }
+}
+
+impl IntoAsyncPy for Bytes {
+    fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(PyBytes::new(py, &self).into_any().unbind())
+    }
+}
+
+impl IntoAsyncPy for StorageBuffer {
+    fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(Py::new(py, self)?.into_any())
+    }
+}
+
+impl IntoAsyncPy for StoredObjectMeta {
+    fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(Py::new(py, PyObjectMeta::from(self))?.into_any())
+    }
+}
+
+impl IntoAsyncPy for Vec<StoredObjectMeta> {
+    fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        metas_into_py(self).into_py_any(py)
+    }
+}
+
+impl<U: Send + 'static> IntoAsyncPy for (Vec<StoredObjectMeta>, U)
+where
+    for<'py> U: IntoPyObject<'py>,
+{
+    fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        (metas_into_py(self.0), self.1).into_py_any(py)
+    }
+}
+
+impl IntoAsyncPy for MultipartUploadSession {
+    fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let session = Arc::new(tokio::sync::Mutex::new(self));
+        Ok(Py::new(py, PyAsyncMultipartUpload { session })?.into_any())
+    }
 }
 
 fn build_store_engine(
@@ -127,36 +213,38 @@ fn build_store_engine(
         .map_err(to_py_err)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn make_put_opts(
-    content_type: Option<String>,
-    attributes: Option<HashMap<String, String>>,
-    if_not_exists: bool,
-    if_match: Option<String>,
-    if_none_match: Option<String>,
-    checksum: bool,
-    expected_sha256: Option<String>,
-    expected_crc32c: Option<String>,
-    expected_md5: Option<String>,
-    kms_key_name: Option<String>,
-) -> PutConditionalOptions {
-    PutConditionalOptions {
-        if_not_exists,
-        if_match,
-        if_none_match,
-        content_type,
-        attributes: attributes.unwrap_or_default(),
-        checksum,
-        expected_sha256,
-        expected_crc32c,
-        expected_md5,
-        kms_key_name,
+async fn fetch_bytes(
+    engine: &ObjectStoreEngine,
+    path: &str,
+    expected_sha256: Option<&str>,
+) -> Result<Bytes, StorageError> {
+    match expected_sha256 {
+        Some(expected) => engine.get_verified(path, expected).await,
+        None => engine.get(path).await,
     }
 }
 
-fn metas_to_py_list(py: Python<'_>, metas: Vec<StoredObjectMeta>) -> PyResult<Py<PyAny>> {
-    let converted: Vec<PyObjectMeta> = metas.into_iter().map(PyObjectMeta::from).collect();
-    Ok(converted.into_pyobject(py)?.into_any().unbind())
+async fn fetch_file(
+    engine: &ObjectStoreEngine,
+    path: &str,
+    file_path: &str,
+    expected_sha256: Option<&str>,
+) -> Result<StoredObjectMeta, StorageError> {
+    match expected_sha256 {
+        Some(expected) => engine.get_file_verified(path, file_path, expected).await,
+        None => engine.get_file(path, file_path).await,
+    }
+}
+
+async fn open_stream(
+    engine: &ObjectStoreEngine,
+    path: &str,
+    expected_sha256: Option<&str>,
+) -> Result<BoxStream<'static, Result<Bytes, StorageError>>, StorageError> {
+    match expected_sha256 {
+        Some(expected) => engine.get_stream_verified(path, expected).await,
+        None => engine.get_stream(path).await,
+    }
 }
 
 fn extract_token_cache_capsule(
@@ -239,6 +327,10 @@ fn extract_buffer_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Byt
     Ok(Bytes::from(copied))
 }
 
+fn extract_buffer_parts(py: Python<'_>, parts: &[Bound<'_, PyAny>]) -> PyResult<Vec<Bytes>> {
+    parts.iter().map(|p| extract_buffer_bytes(py, p)).collect()
+}
+
 /// Zero-copy read-only Python buffer wrapping Rust `bytes::Bytes`.
 #[pyclass(
     name = "StorageBuffer",
@@ -314,6 +406,14 @@ where
         |_, err| to_py_err(err),
         STORAGE_COMPLETION_DRAINER_ATTR,
     )
+}
+
+fn spawn_async<F, T>(py: Python<'_>, fut: F) -> PyResult<TaskAwaitable>
+where
+    F: Future<Output = Result<T, StorageError>> + Send + 'static,
+    T: IntoAsyncPy,
+{
+    spawn_rust_task(py, fut, |py, value| value.into_async_py(py))
 }
 
 #[pyclass(
@@ -478,10 +578,7 @@ impl AsyncStreamState {
                 expected_sha256,
             } = std::mem::replace(&mut self.init, AsyncStreamInit::Open(None))
         {
-            let stream = match expected_sha256.as_deref() {
-                Some(expected) => engine.get_stream_verified(&path, expected).await?,
-                None => engine.get_stream(&path).await?,
-            };
+            let stream = open_stream(&engine, &path, expected_sha256.as_deref()).await?;
             self.init = AsyncStreamInit::Open(Some(stream));
         }
         let AsyncStreamInit::Open(ref mut stream_opt) = self.init else {
@@ -501,6 +598,24 @@ pub struct PyAsyncStreamReader {
     state: Arc<tokio::sync::Mutex<AsyncStreamState>>,
 }
 
+impl PyAsyncStreamReader {
+    fn spawn_next(
+        &self,
+        py: Python<'_>,
+        on_eof: fn(Python<'_>) -> PyResult<Py<PyAny>>,
+    ) -> PyResult<TaskAwaitable> {
+        let state = Arc::clone(&self.state);
+        spawn_rust_task(
+            py,
+            async move { state.lock().await.next_bytes().await },
+            move |py, next| match next {
+                Some(data) => StorageBuffer { data }.into_async_py(py),
+                None => on_eof(py),
+            },
+        )
+    }
+}
+
 #[pymethods]
 impl PyAsyncStreamReader {
     fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -508,47 +623,21 @@ impl PyAsyncStreamReader {
     }
 
     fn __anext__(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let state = Arc::clone(&self.state);
-        spawn_rust_task(
-            py,
-            async move {
-                let mut guard = state.lock().await;
-                guard.next_bytes().await
-            },
-            |py, next| match next {
-                Some(data) => Ok(Py::new(py, StorageBuffer { data })?.into_any()),
-                None => Err(PyStopAsyncIteration::new_err(())),
-            },
-        )
+        self.spawn_next(py, |_| Err(PyStopAsyncIteration::new_err(())))
     }
 
     fn next_chunk(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let state = Arc::clone(&self.state);
-        spawn_rust_task(
-            py,
-            async move {
-                let mut guard = state.lock().await;
-                guard.next_bytes().await
-            },
-            |py, next| match next {
-                Some(data) => Ok(Py::new(py, StorageBuffer { data })?.into_any()),
-                None => Ok(py.None()),
-            },
-        )
+        self.spawn_next(py, |py| Ok(py.None()))
     }
 
     fn aclose(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
         let state = Arc::clone(&self.state);
-        spawn_rust_task(
-            py,
-            async move {
-                let mut guard = state.lock().await;
-                guard.init = AsyncStreamInit::Open(None);
-                guard.pending = Bytes::new();
-                Ok(())
-            },
-            |py, ()| Ok(py.None()),
-        )
+        spawn_async(py, async move {
+            let mut guard = state.lock().await;
+            guard.init = AsyncStreamInit::Open(None);
+            guard.pending = Bytes::new();
+            Ok(())
+        })
     }
 
     fn close(&self, py: Python<'_>) {
@@ -623,38 +712,22 @@ impl PyAsyncMultipartUpload {
     fn write_part(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<TaskAwaitable> {
         let chunk = extract_buffer_bytes(py, data)?;
         let session = Arc::clone(&self.session);
-        spawn_rust_task(
+        spawn_async(
             py,
-            async move {
-                let mut guard = session.lock().await;
-                guard.write_chunk(chunk).await
-            },
-            |py, ()| Ok(py.None()),
+            async move { session.lock().await.write_chunk(chunk).await },
         )
     }
 
     fn complete(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
         let session = Arc::clone(&self.session);
-        spawn_rust_task(
-            py,
-            async move {
-                let mut guard = session.lock().await;
-                guard.complete_with_meta().await
-            },
-            |py, meta| Ok(Py::new(py, PyObjectMeta::from(meta))?.into_any()),
-        )
+        spawn_async(py, async move {
+            session.lock().await.complete_with_meta().await
+        })
     }
 
     fn abort(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
         let session = Arc::clone(&self.session);
-        spawn_rust_task(
-            py,
-            async move {
-                let mut guard = session.lock().await;
-                guard.abort().await
-            },
-            |py, ()| Ok(py.None()),
-        )
+        spawn_async(py, async move { session.lock().await.abort().await })
     }
 }
 
@@ -719,37 +792,24 @@ impl PySyncObjectStore {
         kms_key_name: Option<String>,
     ) -> PyResult<PyObjectMeta> {
         let payload = extract_buffer_bytes(py, data)?;
-        if content_type.is_none()
-            && attributes.is_none()
-            && !if_not_exists
-            && if_match.is_none()
-            && if_none_match.is_none()
-            && !checksum
-            && expected_sha256.is_none()
-            && expected_crc32c.is_none()
-            && expected_md5.is_none()
-            && kms_key_name.is_none()
-            && let Some(res) = self.engine.try_put_memory_sync(path, payload.clone())
-        {
-            return Ok(PyObjectMeta::from(res.map_err(to_py_err)?));
-        }
-        let opts = make_put_opts(
-            content_type,
-            attributes,
+        let opts = PutConditionalOptions {
             if_not_exists,
             if_match,
             if_none_match,
+            content_type,
+            attributes: attributes.unwrap_or_default(),
             checksum,
             expected_sha256,
             expected_crc32c,
             expected_md5,
             kms_key_name,
-        );
-        let engine = self.engine.clone();
-        let meta = py
-            .detach(|| block_on_storage(async move { engine.put_opts(path, payload, opts).await }))
-            .map_err(to_py_err)?;
-        Ok(PyObjectMeta::from(meta))
+        };
+        if opts == PutConditionalOptions::default()
+            && let Some(res) = self.engine.try_put_memory_sync(path, payload.clone())
+        {
+            return Ok(PyObjectMeta::from(res.map_err(to_py_err)?));
+        }
+        run_sync(py, self.engine.put_opts(path, payload, opts)).map(PyObjectMeta::from)
     }
 
     #[pyo3(signature = (path, file_path, *, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None, kms_key_name=None))]
@@ -765,25 +825,14 @@ impl PySyncObjectStore {
         expected_md5: Option<String>,
         kms_key_name: Option<String>,
     ) -> PyResult<PyObjectMeta> {
-        let opts = make_put_opts(
-            None,
-            None,
-            false,
-            None,
-            None,
+        let opts = build_put_file_opts(
             checksum,
             expected_sha256,
             expected_crc32c,
             expected_md5,
             kms_key_name,
         );
-        let engine = self.engine.clone();
-        let meta = py
-            .detach(|| {
-                block_on_storage(async move { engine.put_file_opts(path, file_path, opts).await })
-            })
-            .map_err(to_py_err)?;
-        Ok(PyObjectMeta::from(meta))
+        run_sync(py, self.engine.put_file_opts(path, file_path, opts)).map(PyObjectMeta::from)
     }
 
     #[pyo3(signature = (path, file_path, *, expected_sha256=None))]
@@ -794,18 +843,11 @@ impl PySyncObjectStore {
         file_path: &str,
         expected_sha256: Option<String>,
     ) -> PyResult<PyObjectMeta> {
-        let engine = self.engine.clone();
-        let meta = py
-            .detach(|| {
-                block_on_storage(async move {
-                    match expected_sha256.as_deref() {
-                        Some(expected) => engine.get_file_verified(path, file_path, expected).await,
-                        None => engine.get_file(path, file_path).await,
-                    }
-                })
-            })
-            .map_err(to_py_err)?;
-        Ok(PyObjectMeta::from(meta))
+        run_sync(
+            py,
+            fetch_file(&self.engine, path, file_path, expected_sha256.as_deref()),
+        )
+        .map(PyObjectMeta::from)
     }
 
     #[pyo3(signature = (pairs, *, concurrency=16))]
@@ -815,12 +857,8 @@ impl PySyncObjectStore {
         pairs: Vec<(String, String)>,
         concurrency: i64,
     ) -> PyResult<Vec<PyObjectMeta>> {
-        let concurrency = validate_concurrency(concurrency)?;
-        let engine = self.engine.clone();
-        let metas = py
-            .detach(|| block_on_storage(async move { engine.get_files(pairs, concurrency).await }))
-            .map_err(to_py_err)?;
-        Ok(metas.into_iter().map(PyObjectMeta::from).collect())
+        let concurrency = validate_positive_i64("concurrency", concurrency)?;
+        run_sync(py, self.engine.get_files(pairs, concurrency)).map(metas_into_py)
     }
 
     #[pyo3(signature = (pairs, *, concurrency=16))]
@@ -830,12 +868,8 @@ impl PySyncObjectStore {
         pairs: Vec<(String, String)>,
         concurrency: i64,
     ) -> PyResult<Vec<PyObjectMeta>> {
-        let concurrency = validate_concurrency(concurrency)?;
-        let engine = self.engine.clone();
-        let metas = py
-            .detach(|| block_on_storage(async move { engine.put_files(pairs, concurrency).await }))
-            .map_err(to_py_err)?;
-        Ok(metas.into_iter().map(PyObjectMeta::from).collect())
+        let concurrency = validate_positive_i64("concurrency", concurrency)?;
+        run_sync(py, self.engine.put_files(pairs, concurrency)).map(metas_into_py)
     }
 
     #[pyo3(signature = (sources, dst, *, content_type=None))]
@@ -846,13 +880,7 @@ impl PySyncObjectStore {
         dst: &str,
         content_type: Option<String>,
     ) -> PyResult<PyObjectMeta> {
-        let engine = self.engine.clone();
-        let meta = py
-            .detach(|| {
-                block_on_storage(async move { engine.compose(sources, dst, content_type).await })
-            })
-            .map_err(to_py_err)?;
-        Ok(PyObjectMeta::from(meta))
+        run_sync(py, self.engine.compose(sources, dst, content_type)).map(PyObjectMeta::from)
     }
 
     #[pyo3(signature = (path, *, content_type=None, attributes=None, if_not_exists=false, if_match=None, if_none_match=None, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None, kms_key_name=None))]
@@ -872,22 +900,19 @@ impl PySyncObjectStore {
         expected_md5: Option<String>,
         kms_key_name: Option<String>,
     ) -> PyResult<PySyncMultipartUpload> {
-        let opts = make_put_opts(
-            content_type,
-            attributes,
+        let opts = PutConditionalOptions {
             if_not_exists,
             if_match,
             if_none_match,
+            content_type,
+            attributes: attributes.unwrap_or_default(),
             checksum,
             expected_sha256,
             expected_crc32c,
             expected_md5,
             kms_key_name,
-        );
-        let engine = self.engine.clone();
-        let session = py
-            .detach(|| block_on_storage(async move { engine.create_multipart(path, opts).await }))
-            .map_err(to_py_err)?;
+        };
+        let session = run_sync(py, self.engine.create_multipart(path, opts))?;
         Ok(PySyncMultipartUpload {
             session: Mutex::new(session),
         })
@@ -899,15 +924,8 @@ impl PySyncObjectStore {
         path: &str,
         parts: Vec<Bound<'_, PyAny>>,
     ) -> PyResult<PyObjectMeta> {
-        let chunks = parts
-            .iter()
-            .map(|p| extract_buffer_bytes(py, p))
-            .collect::<PyResult<Vec<_>>>()?;
-        let engine = self.engine.clone();
-        let meta = py
-            .detach(|| block_on_storage(async move { engine.put_multipart(path, chunks).await }))
-            .map_err(to_py_err)?;
-        Ok(PyObjectMeta::from(meta))
+        let chunks = extract_buffer_parts(py, &parts)?;
+        run_sync(py, self.engine.put_multipart(path, chunks)).map(PyObjectMeta::from)
     }
 
     #[pyo3(signature = (path, *, expected_sha256=None))]
@@ -922,26 +940,15 @@ impl PySyncObjectStore {
         {
             return Ok(PyBytes::new(py, &res.map_err(to_py_err)?));
         }
-        let engine = self.engine.clone();
-        let data = py
-            .detach(|| {
-                block_on_storage(async move {
-                    match expected_sha256.as_deref() {
-                        Some(expected) => engine.get_verified(path, expected).await,
-                        None => engine.get(path).await,
-                    }
-                })
-            })
-            .map_err(to_py_err)?;
+        let data = run_sync(
+            py,
+            fetch_bytes(&self.engine, path, expected_sha256.as_deref()),
+        )?;
         Ok(PyBytes::new(py, &data))
     }
 
     fn get_buffer(&self, py: Python<'_>, path: &str) -> PyResult<StorageBuffer> {
-        let engine = self.engine.clone();
-        let data = py
-            .detach(|| block_on_storage(async move { engine.get(path).await }))
-            .map_err(to_py_err)?;
-        Ok(StorageBuffer { data })
+        run_sync(py, self.engine.get(path)).map(|data| StorageBuffer { data })
     }
 
     #[pyo3(signature = (path, *, chunk_size=None, expected_sha256=None))]
@@ -953,17 +960,10 @@ impl PySyncObjectStore {
         expected_sha256: Option<String>,
     ) -> PyResult<PySyncStreamReader> {
         let chunk_size = validate_chunk_size(chunk_size)?;
-        let engine = self.engine.clone();
-        let stream = py
-            .detach(|| {
-                block_on_storage(async move {
-                    match expected_sha256.as_deref() {
-                        Some(expected) => engine.get_stream_verified(path, expected).await,
-                        None => engine.get_stream(path).await,
-                    }
-                })
-            })
-            .map_err(to_py_err)?;
+        let stream = run_sync(
+            py,
+            open_stream(&self.engine, path, expected_sha256.as_deref()),
+        )?;
         Ok(PySyncStreamReader {
             state: Mutex::new(SyncStreamState {
                 stream: Some(stream),
@@ -983,51 +983,34 @@ impl PySyncObjectStore {
         if let Some(res) = self.engine.try_get_range_memory_sync(path, offset, length) {
             return Ok(PyBytes::new(py, &res.map_err(to_py_err)?));
         }
-        let engine = self.engine.clone();
-        let data = py
-            .detach(|| {
-                block_on_storage(async move { engine.get_range(path, offset, length).await })
-            })
-            .map_err(to_py_err)?;
+        let data = run_sync(py, self.engine.get_range(path, offset, length))?;
         Ok(PyBytes::new(py, &data))
     }
 
     fn head(&self, py: Python<'_>, path: &str) -> PyResult<PyObjectMeta> {
-        let engine = self.engine.clone();
-        let meta = py
-            .detach(|| block_on_storage(async move { engine.head(path).await }))
-            .map_err(to_py_err)?;
-        Ok(PyObjectMeta::from(meta))
+        run_sync(py, self.engine.head(path)).map(PyObjectMeta::from)
     }
 
     fn exists(&self, py: Python<'_>, path: &str) -> PyResult<bool> {
-        let engine = self.engine.clone();
-        py.detach(|| block_on_storage(async move { engine.exists(path).await }))
-            .map_err(to_py_err)
+        run_sync(py, self.engine.exists(path))
     }
 
     fn delete(&self, py: Python<'_>, path: &str) -> PyResult<()> {
-        let engine = self.engine.clone();
-        py.detach(|| block_on_storage(async move { engine.delete(path).await }))
-            .map_err(to_py_err)
+        run_sync(py, self.engine.delete(path))
     }
 
     #[pyo3(signature = (paths, *, batch_size=1000))]
     fn delete_many(&self, py: Python<'_>, paths: Vec<String>, batch_size: i64) -> PyResult<usize> {
-        let batch_size = validate_batch_size(batch_size)?;
+        let batch_size = validate_positive_i64("batch_size", batch_size)?;
         if paths.is_empty() {
             return Ok(0);
         }
-        let engine = self.engine.clone();
-        py.detach(|| block_on_storage(async move { engine.delete_many(paths, batch_size).await }))
-            .map_err(to_py_err)
+        run_sync(py, self.engine.delete_many(paths, batch_size))
     }
 
     #[pyo3(signature = (src, dst, *, if_not_exists=false))]
     fn copy(&self, py: Python<'_>, src: &str, dst: &str, if_not_exists: bool) -> PyResult<()> {
-        let engine = self.engine.clone();
-        py.detach(|| block_on_storage(async move { engine.copy(src, dst, if_not_exists).await }))
-            .map_err(to_py_err)
+        run_sync(py, self.engine.copy(src, dst, if_not_exists))
     }
 
     #[pyo3(signature = (src, dst, *, if_not_exists=false, atomic_only=false))]
@@ -1039,24 +1022,16 @@ impl PySyncObjectStore {
         if_not_exists: bool,
         atomic_only: bool,
     ) -> PyResult<()> {
-        let engine = self.engine.clone();
-        py.detach(|| {
-            block_on_storage(async move {
-                engine
-                    .rename_with_options(src, dst, if_not_exists, atomic_only)
-                    .await
-            })
-        })
-        .map_err(to_py_err)
+        run_sync(
+            py,
+            self.engine
+                .rename_with_options(src, dst, if_not_exists, atomic_only),
+        )
     }
 
     #[pyo3(signature = (prefix=None))]
     fn list(&self, py: Python<'_>, prefix: Option<&str>) -> PyResult<Vec<PyObjectMeta>> {
-        let engine = self.engine.clone();
-        let items = py
-            .detach(|| block_on_storage(async move { engine.list(prefix).await }))
-            .map_err(to_py_err)?;
-        Ok(items.into_iter().map(PyObjectMeta::from).collect())
+        run_sync(py, self.engine.list(prefix)).map(metas_into_py)
     }
 
     #[pyo3(signature = (prefix=None, offset=None, limit=1000))]
@@ -1067,16 +1042,9 @@ impl PySyncObjectStore {
         offset: Option<&str>,
         limit: usize,
     ) -> PyResult<(Vec<PyObjectMeta>, Option<String>)> {
-        if limit == 0 {
-            return Err(PyValueError::new_err("limit must be >= 1"));
-        }
-        let engine = self.engine.clone();
-        let (items, cursor) = py
-            .detach(|| {
-                block_on_storage(async move { engine.list_page(prefix, offset, limit).await })
-            })
-            .map_err(to_py_err)?;
-        Ok((items.into_iter().map(PyObjectMeta::from).collect(), cursor))
+        let limit = validate_limit(limit)?;
+        let (items, cursor) = run_sync(py, self.engine.list_page(prefix, offset, limit))?;
+        Ok((metas_into_py(items), cursor))
     }
 
     #[pyo3(signature = (prefix=None))]
@@ -1085,14 +1053,8 @@ impl PySyncObjectStore {
         py: Python<'_>,
         prefix: Option<&str>,
     ) -> PyResult<(Vec<PyObjectMeta>, Vec<String>)> {
-        let engine = self.engine.clone();
-        let (items, prefixes) = py
-            .detach(|| block_on_storage(async move { engine.list_with_delimiter(prefix).await }))
-            .map_err(to_py_err)?;
-        Ok((
-            items.into_iter().map(PyObjectMeta::from).collect(),
-            prefixes,
-        ))
+        let (items, prefixes) = run_sync(py, self.engine.list_with_delimiter(prefix))?;
+        Ok((metas_into_py(items), prefixes))
     }
 }
 
@@ -1105,6 +1067,17 @@ impl PySyncObjectStore {
 )]
 pub struct PyAsyncObjectStore {
     engine: ObjectStoreEngine,
+}
+
+impl PyAsyncObjectStore {
+    fn spawn<F, Fut, T>(&self, py: Python<'_>, op: F) -> PyResult<TaskAwaitable>
+    where
+        F: FnOnce(ObjectStoreEngine) -> Fut,
+        Fut: Future<Output = Result<T, StorageError>> + Send + 'static,
+        T: IntoAsyncPy,
+    {
+        spawn_async(py, op(self.engine.clone()))
+    }
 }
 
 #[pymethods]
@@ -1157,23 +1130,21 @@ impl PyAsyncObjectStore {
         kms_key_name: Option<String>,
     ) -> PyResult<TaskAwaitable> {
         let payload = extract_buffer_bytes(py, data)?;
-        let opts = make_put_opts(
-            content_type,
-            attributes,
+        let opts = PutConditionalOptions {
             if_not_exists,
             if_match,
             if_none_match,
+            content_type,
+            attributes: attributes.unwrap_or_default(),
             checksum,
             expected_sha256,
             expected_crc32c,
             expected_md5,
             kms_key_name,
-        );
-        let engine = self.engine.clone();
-        spawn_rust_task(
+        };
+        self.spawn(
             py,
-            async move { engine.put_opts(&path, payload, opts).await },
-            meta_to_py,
+            |e| async move { e.put_opts(&path, payload, opts).await },
         )
     }
 
@@ -1190,24 +1161,16 @@ impl PyAsyncObjectStore {
         expected_md5: Option<String>,
         kms_key_name: Option<String>,
     ) -> PyResult<TaskAwaitable> {
-        let opts = make_put_opts(
-            None,
-            None,
-            false,
-            None,
-            None,
+        let opts = build_put_file_opts(
             checksum,
             expected_sha256,
             expected_crc32c,
             expected_md5,
             kms_key_name,
         );
-        let engine = self.engine.clone();
-        spawn_rust_task(
-            py,
-            async move { engine.put_file_opts(&path, &file_path, opts).await },
-            meta_to_py,
-        )
+        self.spawn(py, |e| async move {
+            e.put_file_opts(&path, &file_path, opts).await
+        })
     }
 
     #[pyo3(signature = (path, file_path, *, expected_sha256=None))]
@@ -1218,17 +1181,9 @@ impl PyAsyncObjectStore {
         file_path: String,
         expected_sha256: Option<String>,
     ) -> PyResult<TaskAwaitable> {
-        let engine = self.engine.clone();
-        spawn_rust_task(
-            py,
-            async move {
-                match expected_sha256.as_deref() {
-                    Some(expected) => engine.get_file_verified(&path, &file_path, expected).await,
-                    None => engine.get_file(&path, &file_path).await,
-                }
-            },
-            meta_to_py,
-        )
+        self.spawn(py, |e| async move {
+            fetch_file(&e, &path, &file_path, expected_sha256.as_deref()).await
+        })
     }
 
     #[pyo3(signature = (pairs, *, concurrency=16))]
@@ -1238,13 +1193,8 @@ impl PyAsyncObjectStore {
         pairs: Vec<(String, String)>,
         concurrency: i64,
     ) -> PyResult<TaskAwaitable> {
-        let concurrency = validate_concurrency(concurrency)?;
-        let engine = self.engine.clone();
-        spawn_rust_task(
-            py,
-            async move { engine.get_files(pairs, concurrency).await },
-            metas_to_py_list,
-        )
+        let concurrency = validate_positive_i64("concurrency", concurrency)?;
+        self.spawn(py, |e| async move { e.get_files(pairs, concurrency).await })
     }
 
     #[pyo3(signature = (pairs, *, concurrency=16))]
@@ -1254,13 +1204,8 @@ impl PyAsyncObjectStore {
         pairs: Vec<(String, String)>,
         concurrency: i64,
     ) -> PyResult<TaskAwaitable> {
-        let concurrency = validate_concurrency(concurrency)?;
-        let engine = self.engine.clone();
-        spawn_rust_task(
-            py,
-            async move { engine.put_files(pairs, concurrency).await },
-            metas_to_py_list,
-        )
+        let concurrency = validate_positive_i64("concurrency", concurrency)?;
+        self.spawn(py, |e| async move { e.put_files(pairs, concurrency).await })
     }
 
     #[pyo3(signature = (sources, dst, *, content_type=None))]
@@ -1271,12 +1216,9 @@ impl PyAsyncObjectStore {
         dst: String,
         content_type: Option<String>,
     ) -> PyResult<TaskAwaitable> {
-        let engine = self.engine.clone();
-        spawn_rust_task(
-            py,
-            async move { engine.compose(sources, &dst, content_type).await },
-            meta_to_py,
-        )
+        self.spawn(py, |e| async move {
+            e.compose(sources, &dst, content_type).await
+        })
     }
 
     #[pyo3(signature = (path, *, content_type=None, attributes=None, if_not_exists=false, if_match=None, if_none_match=None, checksum=false, expected_sha256=None, expected_crc32c=None, expected_md5=None, kms_key_name=None))]
@@ -1296,32 +1238,19 @@ impl PyAsyncObjectStore {
         expected_md5: Option<String>,
         kms_key_name: Option<String>,
     ) -> PyResult<TaskAwaitable> {
-        let opts = make_put_opts(
-            content_type,
-            attributes,
+        let opts = PutConditionalOptions {
             if_not_exists,
             if_match,
             if_none_match,
+            content_type,
+            attributes: attributes.unwrap_or_default(),
             checksum,
             expected_sha256,
             expected_crc32c,
             expected_md5,
             kms_key_name,
-        );
-        let engine = self.engine.clone();
-        spawn_rust_task(
-            py,
-            async move { engine.create_multipart(&path, opts).await },
-            |py, session| {
-                Ok(Py::new(
-                    py,
-                    PyAsyncMultipartUpload {
-                        session: Arc::new(tokio::sync::Mutex::new(session)),
-                    },
-                )?
-                .into_any())
-            },
-        )
+        };
+        self.spawn(py, |e| async move { e.create_multipart(&path, opts).await })
     }
 
     fn put_multipart(
@@ -1330,16 +1259,8 @@ impl PyAsyncObjectStore {
         path: String,
         parts: Vec<Bound<'_, PyAny>>,
     ) -> PyResult<TaskAwaitable> {
-        let chunks = parts
-            .iter()
-            .map(|p| extract_buffer_bytes(py, p))
-            .collect::<PyResult<Vec<_>>>()?;
-        let engine = self.engine.clone();
-        spawn_rust_task(
-            py,
-            async move { engine.put_multipart(&path, chunks).await },
-            meta_to_py,
-        )
+        let chunks = extract_buffer_parts(py, &parts)?;
+        self.spawn(py, |e| async move { e.put_multipart(&path, chunks).await })
     }
 
     #[pyo3(signature = (path, *, expected_sha256=None))]
@@ -1349,23 +1270,16 @@ impl PyAsyncObjectStore {
         path: String,
         expected_sha256: Option<String>,
     ) -> PyResult<TaskAwaitable> {
-        let engine = self.engine.clone();
-        spawn_rust_task(
-            py,
-            async move {
-                match expected_sha256.as_deref() {
-                    Some(expected) => engine.get_verified(&path, expected).await,
-                    None => engine.get(&path).await,
-                }
-            },
-            |py, data| Ok(PyBytes::new(py, &data).into_any().unbind()),
-        )
+        self.spawn(py, |e| async move {
+            fetch_bytes(&e, &path, expected_sha256.as_deref()).await
+        })
     }
 
     fn get_buffer(&self, py: Python<'_>, path: String) -> PyResult<TaskAwaitable> {
-        let engine = self.engine.clone();
-        spawn_rust_task(py, async move { engine.get(&path).await }, |py, data| {
-            Ok(Py::new(py, StorageBuffer { data })?.into_any())
+        self.spawn(py, |e| async move {
+            Ok(StorageBuffer {
+                data: e.get(&path).await?,
+            })
         })
     }
 
@@ -1400,33 +1314,22 @@ impl PyAsyncObjectStore {
         offset: u64,
         length: u64,
     ) -> PyResult<TaskAwaitable> {
-        let engine = self.engine.clone();
-        spawn_rust_task(
+        self.spawn(
             py,
-            async move { engine.get_range(&path, offset, length).await },
-            |py, data| Ok(PyBytes::new(py, &data).into_any().unbind()),
+            |e| async move { e.get_range(&path, offset, length).await },
         )
     }
 
     fn head(&self, py: Python<'_>, path: String) -> PyResult<TaskAwaitable> {
-        let engine = self.engine.clone();
-        spawn_rust_task(py, async move { engine.head(&path).await }, meta_to_py)
+        self.spawn(py, |e| async move { e.head(&path).await })
     }
 
     fn exists(&self, py: Python<'_>, path: String) -> PyResult<TaskAwaitable> {
-        let engine = self.engine.clone();
-        spawn_rust_task(
-            py,
-            async move { engine.exists(&path).await },
-            |py, exists| Ok(exists.into_pyobject(py)?.to_owned().into_any().unbind()),
-        )
+        self.spawn(py, |e| async move { e.exists(&path).await })
     }
 
     fn delete(&self, py: Python<'_>, path: String) -> PyResult<TaskAwaitable> {
-        let engine = self.engine.clone();
-        spawn_rust_task(py, async move { engine.delete(&path).await }, |py, ()| {
-            Ok(py.None())
-        })
+        self.spawn(py, |e| async move { e.delete(&path).await })
     }
 
     #[pyo3(signature = (paths, *, batch_size=1000))]
@@ -1436,15 +1339,13 @@ impl PyAsyncObjectStore {
         paths: Vec<String>,
         batch_size: i64,
     ) -> PyResult<Py<PyAny>> {
-        let batch_size = validate_batch_size(batch_size)?;
+        let batch_size = validate_positive_i64("batch_size", batch_size)?;
         if paths.is_empty() {
-            return Ok(ready_ok(py, 0usize.into_pyobject(py)?.into_any().unbind())?.into_any());
+            return Ok(ready_ok(py, 0usize.into_py_any(py)?)?.into_any());
         }
-        let engine = self.engine.clone();
-        let awaitable = spawn_rust_task(
+        let awaitable = self.spawn(
             py,
-            async move { engine.delete_many(paths, batch_size).await },
-            |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
+            |e| async move { e.delete_many(paths, batch_size).await },
         )?;
         Ok(Py::new(py, awaitable)?.into_any())
     }
@@ -1457,11 +1358,9 @@ impl PyAsyncObjectStore {
         dst: String,
         if_not_exists: bool,
     ) -> PyResult<TaskAwaitable> {
-        let engine = self.engine.clone();
-        spawn_rust_task(
+        self.spawn(
             py,
-            async move { engine.copy(&src, &dst, if_not_exists).await },
-            |py, ()| Ok(py.None()),
+            |e| async move { e.copy(&src, &dst, if_not_exists).await },
         )
     }
 
@@ -1474,26 +1373,15 @@ impl PyAsyncObjectStore {
         if_not_exists: bool,
         atomic_only: bool,
     ) -> PyResult<TaskAwaitable> {
-        let engine = self.engine.clone();
-        spawn_rust_task(
-            py,
-            async move {
-                engine
-                    .rename_with_options(&src, &dst, if_not_exists, atomic_only)
-                    .await
-            },
-            |py, ()| Ok(py.None()),
-        )
+        self.spawn(py, |e| async move {
+            e.rename_with_options(&src, &dst, if_not_exists, atomic_only)
+                .await
+        })
     }
 
     #[pyo3(signature = (prefix=None))]
     fn list(&self, py: Python<'_>, prefix: Option<String>) -> PyResult<TaskAwaitable> {
-        let engine = self.engine.clone();
-        spawn_rust_task(
-            py,
-            async move { engine.list(prefix.as_deref()).await },
-            metas_to_py_list,
-        )
+        self.spawn(py, |e| async move { e.list(prefix.as_deref()).await })
     }
 
     #[pyo3(signature = (prefix=None, offset=None, limit=1000))]
@@ -1504,23 +1392,11 @@ impl PyAsyncObjectStore {
         offset: Option<String>,
         limit: usize,
     ) -> PyResult<TaskAwaitable> {
-        if limit == 0 {
-            return Err(PyValueError::new_err("limit must be >= 1"));
-        }
-        let engine = self.engine.clone();
-        spawn_rust_task(
-            py,
-            async move {
-                engine
-                    .list_page(prefix.as_deref(), offset.as_deref(), limit)
-                    .await
-            },
-            |py, (items, cursor)| {
-                let converted: Vec<PyObjectMeta> =
-                    items.into_iter().map(PyObjectMeta::from).collect();
-                Ok((converted, cursor).into_pyobject(py)?.into_any().unbind())
-            },
-        )
+        let limit = validate_limit(limit)?;
+        self.spawn(py, |e| async move {
+            e.list_page(prefix.as_deref(), offset.as_deref(), limit)
+                .await
+        })
     }
 
     #[pyo3(signature = (prefix=None))]
@@ -1529,16 +1405,9 @@ impl PyAsyncObjectStore {
         py: Python<'_>,
         prefix: Option<String>,
     ) -> PyResult<TaskAwaitable> {
-        let engine = self.engine.clone();
-        spawn_rust_task(
-            py,
-            async move { engine.list_with_delimiter(prefix.as_deref()).await },
-            |py, (items, prefixes)| {
-                let converted: Vec<PyObjectMeta> =
-                    items.into_iter().map(PyObjectMeta::from).collect();
-                Ok((converted, prefixes).into_pyobject(py)?.into_any().unbind())
-            },
-        )
+        self.spawn(py, |e| async move {
+            e.list_with_delimiter(prefix.as_deref()).await
+        })
     }
 }
 
@@ -1557,7 +1426,7 @@ fn py_sign_hmac_url(
         let signer = HmacSigner::new(secret.as_bytes());
         signer.sign_url(base_url, method, expires_in_secs, timestamp)
     })
-    .map_err(to_py_err)
+    .map_err(PyErr::from)
 }
 
 #[pyfunction]
@@ -1572,7 +1441,7 @@ fn py_verify_hmac_url(
         let signer = HmacSigner::new(secret.as_bytes());
         signer.verify_url(signed_url, method, timestamp)
     })
-    .map_err(to_py_err)
+    .map_err(PyErr::from)
 }
 
 #[pyfunction]
@@ -1601,9 +1470,9 @@ fn py_sign_s3_v4_url(
             endpoint,
             virtual_hosted_style,
         };
-        sign_s3_v4_url(&cfg, method, object_path, expires_in_secs, timestamp)
+        cfg.sign_v4_url(method, object_path, expires_in_secs, timestamp)
     })
-    .map_err(to_py_err)
+    .map_err(PyErr::from)
 }
 
 #[pyfunction]
@@ -1630,9 +1499,9 @@ fn py_verify_s3_v4_url(
             endpoint,
             virtual_hosted_style,
         };
-        verify_s3_v4_url(&cfg, method, signed_url, timestamp)
+        cfg.verify_v4_url(method, signed_url, timestamp)
     })
-    .map_err(to_py_err)
+    .map_err(PyErr::from)
 }
 
 #[pyfunction]
@@ -1663,21 +1532,20 @@ fn py_sign_gcs_v4_iam_url(
         access_token,
         endpoint,
     };
-    py.detach(|| {
-        block_on_storage(async move {
-            sign_gcs_v4_with_iam_endpoint_and_cache(
-                &cfg,
-                token_cache.as_ref(),
-                method,
-                object_path,
-                expires_in_secs,
-                timestamp,
-                iam_endpoint,
-            )
-            .await
-        })
+    run_sync(py, async {
+        sign_gcs_v4_iam_url(
+            &cfg,
+            None,
+            token_cache.as_ref(),
+            method,
+            object_path,
+            expires_in_secs,
+            timestamp,
+            iam_endpoint,
+        )
+        .await
+        .map_err(StorageError::from)
     })
-    .map_err(to_py_err)
 }
 
 #[pyfunction]
@@ -1742,8 +1610,8 @@ fn py_sign_azure_sas_url(
         access_key_b64: access_key.to_string(),
         endpoint,
     };
-    py.detach(|| sign_azure_sas_url(&cfg, method, blob_path, expires_in_secs, timestamp))
-        .map_err(to_py_err)
+    py.detach(|| cfg.sign_sas_url(method, blob_path, expires_in_secs, timestamp))
+        .map_err(PyErr::from)
 }
 
 #[pyfunction]
@@ -1909,8 +1777,9 @@ fn py_sign_gcs_v4_iam_url_async(
     spawn_rust_task(
         py,
         async move {
-            sign_gcs_v4_with_iam_endpoint_and_cache(
+            sign_gcs_v4_iam_url(
                 &cfg,
+                None,
                 token_cache.as_ref(),
                 &method,
                 &object_path,
@@ -1919,6 +1788,7 @@ fn py_sign_gcs_v4_iam_url_async(
                 &iam_endpoint,
             )
             .await
+            .map_err(StorageError::from)
         },
         |py, signed| Ok(signed.into_pyobject(py)?.into_any().unbind()),
     )

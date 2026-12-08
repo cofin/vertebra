@@ -10,12 +10,16 @@ All notable changes to Vertebra are documented on this page.
 - `vertebra.server._dispatch.partition_batch` now accepts compiled `HandlerSpec` entries only and resolves mounted sub-applications strictly via `MOUNT_HANDLER_BASE | mount_idx` bitmask encoding, removing path-prefix mount matching fallbacks.
 - Server dispatch (`vertebra.server._dispatch`, `vertebra.server.worker`, `vertebra.server._exception_policy`) and protocol adapters (`AsgiRunner`, `RsgiAdapter`, `WsgiAdapter`) now accept only the native `Request` (and `_AsyncErrorStub` on async error paths), reading `request_id`, `method`, and `path` directly and removing per-request `principal`, `security_context`, upload-hook, header duck-typing, and stub-scope fallbacks.
 - `Worker(error_handler=...)` and `run_worker(error_handler=...)` now seed `ExceptionDispatchContext.error_handler` as the single carrier of the worker error handler. Removed `_resolve_exception_context`, the separate `error_handler` parameter from `dispatch_batch`, `_await_async_item`, and internal dispatch helpers, and the redundant `Worker._error_handler` slot.
+- `vertebra._vertebra.submit_raw_response` now returns `None` instead of encoded frame bytes, avoiding redundant frame encoding on the response submission path.
+- Rust runtime crates (`vertebra-core`, `vertebra-http`, `vertebra-py`, `vertebra-bundler`, `vertebra-storage`) recover poisoned `Mutex`, `RwLock`, and `Condvar` locks via `PoisonError::into_inner` instead of panicking on subsequent acquisitions.
+- Attaching to a pre-v2 `ShmCache` shared-memory header in `vertebra-core` now reports `InvalidMagic` instead of `UnsupportedAbi(1)`, and the internal batch-loop callback class in `vertebra-py` is renamed from `_NativeBatchLoopCallback` to `_BatchLoopCallback`.
 
 ### Removed
 
 - Removed buffered batch dispatch (`async_mode`, `batch_timeout`, and the unused `handlers` parameter) from `vertebra.server._dispatch.dispatch_batch`, along with the internal test-only helpers `_call_handler`, `_handler_meta`, `_resolve_handler_args`, and `build_error_response`. `dispatch_batch` now always submits responses asynchronously through `submit`, `submit_raw`, or native batch submission.
 - Removed the `vr_cls` parameter from `create_exception_response`, `create_debug_response`, `create_problem_details_response`, `dispatch_batch`, `handle_exception_sync`, `handle_exception_async`, `apply_before_send_sync`, `apply_before_send_async`, and internal response-coercion and dispatch helpers; these paths now construct native `Response` instances directly, and custom `coerce_response` callbacks take `(raw, request_id, *, status_code=...)`.
 - Removed `vertebra.utils.deprecation` (`DeprecatedKind`, `deprecated`, `warn_deprecation`) and unused internal utilities across `vertebra.utils.config_tools` (`parse_pyproject_config`, `normalize_connection_config`, `parse_mysql_dsn`, `resolve_config_sync`, `resolve_config_async`), `vertebra.utils.type_guards` (`DictProtocol`, `has_dict_attribute`, `is_dict_row`, `is_mapping_like`, `is_iterable_parameters`), `vertebra.utils.type_converters` (`should_json_encode_sequence`, `DEFAULT_SPECIAL_CHARS`), and `vertebra.utils.module_loader` (`resolve_optional_attr`).
+- Removed `AsgiRunner.last_trailer_frames` and the internal `ResponseSlot` wire codec in `vertebra-core`.
 
 ## 0.11.0
 

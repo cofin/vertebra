@@ -33,7 +33,7 @@ sources:
   resource: src/rs/vertebra-db/src/broker_capsule.rs::BrokerEngineCapsule
   title: Versioned C-ABI vtable and ABI version constant for native engine capsules
 - id: core-broker
-  resource: src/rs/vertebra-core/src/broker.rs::MAX_POOL_PARTITIONS
+  resource: src/rs/vertebra-core/src/broker/mod.rs::MAX_POOL_PARTITIONS
   title: Compile-time SHM lease partition table limit and dialect tags
 - id: core-shm
   resource: src/rs/vertebra-core/src/shm.rs::ShmOwnerHeader
@@ -72,7 +72,7 @@ sources:
 [^broker-engines]: `src/py/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery` — Native engine capsule module discovery list.
 [^broker-transport]: `src/py/vertebra/extensions/broker/transport.py::AsyncSHMBrokerTransport` — Async SHM broker transport, `AsyncConnectionLease`, and `AsyncBrokerStream` contracts.
 [^broker-capsule]: `src/rs/vertebra-db/src/broker_capsule.rs::BrokerEngineCapsule` — Versioned C-ABI vtable (`BROKER_ENGINE_ABI_VERSION = 1`).
-[^core-broker]: `src/rs/vertebra-core/src/broker.rs::MAX_POOL_PARTITIONS` — Compile-time SHM lease partition limit (`64`).
+[^core-broker]: `src/rs/vertebra-core/src/broker/mod.rs::MAX_POOL_PARTITIONS` — Compile-time SHM lease partition limit (`64`).
 [^core-shm]: `src/rs/vertebra-core/src/shm.rs::ShmOwnerHeader` — Named POSIX SHM owner header and macOS `31`-byte `PSHMNAMLEN` limit.
 [^core-cleanup]: `src/rs/vertebra-core/src/cleanup.rs::MAX_OWNED_SEGMENTS` — Async-signal-safe owned SHM segment tracking limit (`256`).
 [^core-attach]: `src/rs/vertebra-core/src/broker_attach.rs::AttachError` — Unix UDS `SCM_RIGHTS` permission and secret authentication errors.

@@ -1,0 +1,533 @@
+use crate::{CountingStore, leftover_part_files, patterned_payload};
+use _storage::oci::{R2_UNIFORM_PART_SIZE, chunk_uniform_parts};
+use _storage::signing::AzureSasConfig;
+use _storage::store::{BackendConfig, ObjectStoreEngine};
+use bytes::Bytes;
+use tempfile::TempDir;
+
+#[test]
+fn test_r2_uniform_part_chunking_and_azure_sas_signing() {
+    let payload = Bytes::from(vec![b'a'; R2_UNIFORM_PART_SIZE * 2 + 1234]);
+    let parts = chunk_uniform_parts(payload, R2_UNIFORM_PART_SIZE);
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0].len(), R2_UNIFORM_PART_SIZE);
+    assert_eq!(parts[1].len(), R2_UNIFORM_PART_SIZE);
+    assert_eq!(parts[2].len(), 1234);
+
+    let sas_cfg = AzureSasConfig {
+        account: "devstoreaccount1".to_string(),
+        container: "datasets".to_string(),
+        access_key_b64:
+            "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
+                .to_string(),
+        endpoint: Some("http://127.0.0.1:4577/devstoreaccount1".to_string()),
+    };
+    let sas_url = sas_cfg
+        .sign_sas_url("GET", "parquet/part-0.parquet", 3600, 1_700_000_000)
+        .expect("azure sas url");
+    assert!(sas_url.contains("sv=2020-12-06"));
+    assert!(sas_url.contains("sp=r"));
+    assert!(sas_url.contains("sig="));
+}
+
+#[tokio::test]
+async fn test_incremental_r2_uniform_multipart_session() {
+    assert_incremental_uniform_multipart_session("r2").await;
+}
+
+#[tokio::test]
+async fn test_incremental_oci_uniform_multipart_session() {
+    assert_incremental_uniform_multipart_session("oci").await;
+}
+
+#[tokio::test]
+async fn test_incremental_s3_uniform_multipart_session() {
+    assert_incremental_uniform_multipart_session("s3").await;
+}
+
+#[tokio::test]
+async fn test_incremental_gcs_uniform_multipart_session() {
+    assert_incremental_uniform_multipart_session("gs").await;
+}
+
+async fn write_small_multipart_chunks(
+    scheme: &str,
+    chunk_count: usize,
+    chunk_len: usize,
+) -> (Vec<usize>, Vec<u8>, Bytes) {
+    use _storage::store::PutConditionalOptions;
+    use std::sync::Arc;
+
+    let counting = Arc::new(CountingStore::new(std::time::Duration::ZERO));
+    let engine = ObjectStoreEngine::with_store(counting.clone(), scheme);
+    let mut session = engine
+        .create_multipart("blobs/small-chunks.bin", PutConditionalOptions::default())
+        .await
+        .expect("create multipart session");
+    let mut expected = Vec::with_capacity(chunk_count * chunk_len);
+    for chunk_idx in 0..chunk_count {
+        let data: Vec<u8> = (0..chunk_len)
+            .map(|offset| ((chunk_idx * 31 + offset) % 251) as u8)
+            .collect();
+        expected.extend_from_slice(&data);
+        session
+            .write_chunk(Bytes::from(data))
+            .await
+            .expect("write_chunk");
+    }
+    session.complete().await.expect("complete multipart");
+    let stored_parts = counting
+        .uploads
+        .part_sizes
+        .lock()
+        .expect("part sizes lock")
+        .clone();
+    assert_eq!(
+        stored_parts,
+        session.part_sizes_flushed(),
+        "session part ledger must match parts received by the store"
+    );
+    let fetched = engine
+        .get("blobs/small-chunks.bin")
+        .await
+        .expect("get completed object");
+    (stored_parts, expected, fetched)
+}
+
+#[tokio::test]
+async fn test_gcs_multipart_coalesces_small_chunks_into_uniform_parts() {
+    const CHUNK_LEN: usize = 64 * 1024;
+    const CHUNK_COUNT: usize = 300;
+
+    for scheme in ["gs", "gcs"] {
+        let (parts, expected, fetched) =
+            write_small_multipart_chunks(scheme, CHUNK_COUNT, CHUNK_LEN).await;
+        let total = CHUNK_COUNT * CHUNK_LEN;
+        assert_eq!(
+            parts.len(),
+            total.div_ceil(R2_UNIFORM_PART_SIZE),
+            "{scheme}: unexpected part count {parts:?}"
+        );
+        let (tail, non_final) = parts.split_last().expect("at least one part");
+        assert!(
+            non_final.iter().all(|&len| len == R2_UNIFORM_PART_SIZE),
+            "{scheme}: every non-final part must be exactly 8 MiB, got {parts:?}"
+        );
+        assert_eq!(*tail, total - non_final.len() * R2_UNIFORM_PART_SIZE);
+        assert_eq!(fetched.len(), total);
+        assert_eq!(
+            &fetched[..],
+            &expected[..],
+            "{scheme}: bytes must round-trip"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_non_uniform_backends_upload_chunks_as_written() {
+    const CHUNK_LEN: usize = 64 * 1024;
+    const CHUNK_COUNT: usize = 20;
+
+    for scheme in ["az", "azure", "memory", "file"] {
+        let (parts, expected, fetched) =
+            write_small_multipart_chunks(scheme, CHUNK_COUNT, CHUNK_LEN).await;
+        assert_eq!(
+            parts,
+            vec![CHUNK_LEN; CHUNK_COUNT],
+            "{scheme}: chunks must pass through without coalescing"
+        );
+        assert_eq!(
+            &fetched[..],
+            &expected[..],
+            "{scheme}: bytes must round-trip"
+        );
+    }
+}
+
+async fn assert_incremental_uniform_multipart_session(scheme: &str) {
+    use _storage::store::PutConditionalOptions;
+    use std::sync::Arc;
+
+    let engine =
+        ObjectStoreEngine::with_store(Arc::new(object_store::memory::InMemory::new()), scheme);
+    let mut session = engine
+        .create_multipart(
+            "blobs/r2_incremental.bin",
+            PutConditionalOptions {
+                content_type: Some("application/octet-stream".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create r2 multipart session");
+
+    let chunk_sizes = [
+        3 * 1024 * 1024,
+        3 * 1024 * 1024,
+        3 * 1024 * 1024,
+        1024 * 1024,
+        512 * 1024,
+    ];
+    let mut expected = Vec::with_capacity(chunk_sizes.iter().sum());
+    for (part_idx, &len) in chunk_sizes.iter().enumerate() {
+        let data: Vec<u8> = (0..len)
+            .map(|offset| ((part_idx * 37 + offset) % 253) as u8)
+            .collect();
+        expected.extend_from_slice(&data);
+        session
+            .write_chunk(Bytes::from(data))
+            .await
+            .expect("write_chunk");
+        if part_idx < 2 {
+            assert!(
+                session.part_sizes_flushed().is_empty(),
+                "must buffer until 8 MiB threshold"
+            );
+        } else {
+            assert_eq!(
+                session.part_sizes_flushed(),
+                &[R2_UNIFORM_PART_SIZE],
+                "must flush exact 8 MiB part immediately upon crossing threshold"
+            );
+        }
+    }
+
+    let _put_res = session.complete().await.expect("complete r2 multipart");
+    assert_eq!(
+        session.part_sizes_flushed(),
+        &[R2_UNIFORM_PART_SIZE, 2 * 1024 * 1024 + 512 * 1024]
+    );
+
+    let fetched = engine
+        .get("blobs/r2_incremental.bin")
+        .await
+        .expect("get completed r2 object");
+    assert_eq!(fetched.len(), 10 * 1024 * 1024 + 512 * 1024);
+    assert_eq!(&fetched[..], &expected[..]);
+
+    let mut empty_session = engine
+        .create_multipart("blobs/r2_empty.bin", PutConditionalOptions::default())
+        .await
+        .expect("create empty multipart");
+    empty_session
+        .complete()
+        .await
+        .expect("complete 0-byte multipart");
+    let empty_fetched = engine.get("blobs/r2_empty.bin").await.expect("get empty");
+    assert!(empty_fetched.is_empty());
+}
+
+#[tokio::test]
+async fn test_multipart_abort_cleanup_and_idempotency() {
+    use _storage::store::PutConditionalOptions;
+
+    let engine = ObjectStoreEngine::new(BackendConfig::Memory).expect("memory engine");
+    let mut session = engine
+        .create_multipart("blobs/aborted.bin", PutConditionalOptions::default())
+        .await
+        .expect("create multipart");
+    session
+        .write_chunk(Bytes::from_static(b"part1"))
+        .await
+        .expect("write part1");
+    session.abort().await.expect("first abort");
+    session.abort().await.expect("second idempotent abort");
+
+    assert!(
+        !engine
+            .exists("blobs/aborted.bin")
+            .await
+            .expect("exists check")
+    );
+}
+
+#[tokio::test]
+async fn test_put_file_streams_multipart_and_get_file_renames_atomically() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let large = patterned_payload(10 * 1024 * 1024, 7);
+    let small = patterned_payload(4096, 3);
+    let large_src = tmp.path().join("large.bin");
+    let small_src = tmp.path().join("small.bin");
+    std::fs::write(&large_src, &large).expect("write large source");
+    std::fs::write(&small_src, &small).expect("write small source");
+
+    let local_root = tmp.path().join("store-root");
+    let local_url = format!("file://{}", local_root.display());
+    let engines = [
+        ObjectStoreEngine::new(BackendConfig::Memory).expect("memory engine"),
+        ObjectStoreEngine::from_url(&local_url, None).expect("local engine"),
+    ];
+
+    for (idx, engine) in engines.iter().enumerate() {
+        let meta = engine
+            .put_file("files/large.bin", large_src.to_str().expect("utf8 path"))
+            .await
+            .expect("put_file large");
+        assert_eq!(meta.size, large.len() as u64);
+        assert_eq!(meta.path, "files/large.bin");
+        let fetched = engine.get("files/large.bin").await.expect("get large");
+        assert_eq!(fetched.len(), large.len());
+        assert!(
+            fetched[..] == large[..],
+            "uploaded large payload must match"
+        );
+
+        let small_meta = engine
+            .put_file("files/small.bin", small_src.to_str().expect("utf8 path"))
+            .await
+            .expect("put_file small");
+        assert_eq!(small_meta.size, small.len() as u64);
+
+        let out_dir = tmp.path().join(format!("out-{idx}"));
+        let target = out_dir.join("nested").join("download.bin");
+        let got = engine
+            .get_file("files/large.bin", target.to_str().expect("utf8 path"))
+            .await
+            .expect("get_file large");
+        assert_eq!(got.size, large.len() as u64);
+        assert_eq!(got.path, "files/large.bin");
+        let on_disk = std::fs::read(&target).expect("read downloaded file");
+        assert!(on_disk == large, "downloaded large payload must match");
+        assert!(leftover_part_files(&out_dir).is_empty());
+
+        let missing_target = out_dir.join("missing.bin");
+        let missing = engine
+            .get_file(
+                "files/absent.bin",
+                missing_target.to_str().expect("utf8 path"),
+            )
+            .await
+            .expect_err("missing key must fail");
+        assert!(matches!(
+            missing,
+            _storage::store::StorageError::ObjectStore(object_store::Error::NotFound { .. })
+        ));
+        assert!(!missing_target.exists());
+        assert!(leftover_part_files(&out_dir).is_empty());
+    }
+
+    let counting = Arc::new(CountingStore::new(std::time::Duration::ZERO));
+    let counted = ObjectStoreEngine::with_store(counting.clone(), "memory");
+    counted
+        .put_file("c/large.bin", large_src.to_str().expect("utf8 path"))
+        .await
+        .expect("counted put_file large");
+    assert_eq!(counting.multipart_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counting.put_calls.load(Ordering::SeqCst), 0);
+    counted
+        .put_file("c/small.bin", small_src.to_str().expect("utf8 path"))
+        .await
+        .expect("counted put_file small");
+    assert_eq!(counting.multipart_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counting.put_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        counted.get("c/large.bin").await.expect("get counted").len(),
+        large.len()
+    );
+}
+
+#[tokio::test]
+async fn test_compose_multipart_fallback_and_empty_sources() {
+    use _storage::store::StorageError;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let local_url = format!("file://{}", tmp.path().display());
+    let engines = [
+        ObjectStoreEngine::new(BackendConfig::Memory).expect("memory engine"),
+        ObjectStoreEngine::from_url(&local_url, None).expect("local engine"),
+    ];
+    for engine in &engines {
+        engine
+            .put("parts/a", Bytes::from_static(b"alpha-"))
+            .await
+            .expect("put a");
+        engine
+            .put("parts/b", Bytes::from_static(b"bravo-"))
+            .await
+            .expect("put b");
+        engine
+            .put("parts/c", Bytes::from_static(b"charlie"))
+            .await
+            .expect("put c");
+
+        let meta = engine
+            .compose(
+                vec![
+                    "parts/a".to_string(),
+                    "parts/b".to_string(),
+                    "parts/c".to_string(),
+                ],
+                "joined.txt",
+                Some("text/plain".to_string()),
+            )
+            .await
+            .expect("fallback compose");
+        assert_eq!(meta.size, 19);
+        assert_eq!(meta.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(
+            &engine.get("joined.txt").await.expect("get joined")[..],
+            b"alpha-bravo-charlie"
+        );
+
+        let single = engine
+            .compose(vec!["parts/c".to_string()], "single.txt", None)
+            .await
+            .expect("single-source compose");
+        assert_eq!(single.size, 7);
+
+        match engine.compose(Vec::new(), "empty.txt", None).await {
+            Err(StorageError::InvalidInput(_)) => {}
+            other => panic!("empty sources must be InvalidInput, got {other:?}"),
+        }
+        match engine
+            .compose(vec!["../escape".to_string()], "bad.txt", None)
+            .await
+        {
+            Err(StorageError::InvalidInput(_)) => {}
+            other => panic!("traversal source must be InvalidInput, got {other:?}"),
+        }
+
+        let missing = engine
+            .compose(
+                vec!["parts/a".to_string(), "parts/missing".to_string()],
+                "partial.txt",
+                None,
+            )
+            .await
+            .expect_err("missing source must fail");
+        assert!(matches!(
+            missing,
+            StorageError::ObjectStore(object_store::Error::NotFound { .. })
+        ));
+        assert!(!engine.exists("partial.txt").await.expect("exists partial"));
+    }
+}
+
+#[tokio::test]
+async fn test_multipart_compose_frames_parts_and_cancellation_aborts_upload() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let counting = Arc::new(CountingStore::new(std::time::Duration::ZERO));
+    let engine = ObjectStoreEngine::with_store(counting.clone(), "memory");
+    let chunk = 64 * 1024;
+    let mut sources = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..300u32 {
+        let data = patterned_payload(chunk, (i % 251) as u8);
+        expected.extend_from_slice(&data);
+        let key = format!("small/part-{i:04}");
+        engine
+            .put(&key, Bytes::from(data))
+            .await
+            .expect("seed part");
+        sources.push(key);
+    }
+    let total = expected.len();
+    let meta = engine
+        .compose(sources.clone(), "framed/out.bin", None)
+        .await
+        .expect("multipart compose");
+    assert_eq!(meta.size, total as u64);
+    let parts = counting.uploads.parts.load(Ordering::SeqCst);
+    let max_parts = total.div_ceil(8 * 1024 * 1024);
+    assert!(
+        parts <= max_parts,
+        "{} source chunks must be framed into at most {max_parts} parts, got {parts}",
+        sources.len()
+    );
+    assert!(engine.get("framed/out.bin").await.expect("get composed") == expected);
+
+    let stalled = Arc::new(
+        CountingStore::new(std::time::Duration::ZERO)
+            .with_stream_stall(std::time::Duration::from_secs(30)),
+    );
+    let stalled_engine = ObjectStoreEngine::with_store(stalled.clone(), "memory");
+    stalled_engine
+        .put("slow/a", Bytes::from_static(b"alpha"))
+        .await
+        .expect("seed slow source");
+    let task_engine = stalled_engine.clone();
+    let task = tokio::spawn(async move {
+        task_engine
+            .compose(vec!["slow/a".to_string()], "slow/out", None)
+            .await
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while stalled.get_ok.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "compose never started reading its source"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(stalled.multipart_calls.load(Ordering::SeqCst), 1);
+    task.abort();
+    assert!(task.await.expect_err("aborted compose").is_cancelled());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while stalled.uploads.aborts.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dropped compose must abort its multipart upload"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(stalled.uploads.completes.load(Ordering::SeqCst), 0);
+    assert!(!stalled_engine.exists("slow/out").await.expect("exists"));
+}
+
+#[tokio::test]
+async fn test_multipart_session_failed_part_or_commit_never_commits_and_stays_abortable() {
+    use _storage::store::PutConditionalOptions;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let counting = Arc::new(CountingStore::new(std::time::Duration::ZERO));
+    let engine = ObjectStoreEngine::with_store(counting.clone(), "memory");
+    let probes = &counting.uploads;
+
+    probes.fail_parts.store(true, Ordering::SeqCst);
+    let mut session = engine
+        .create_multipart("mp/failed-part", PutConditionalOptions::default())
+        .await
+        .expect("create session");
+    session
+        .write_chunk(Bytes::from_static(b"payload"))
+        .await
+        .expect_err("injected part failure");
+    probes.fail_parts.store(false, Ordering::SeqCst);
+    session
+        .complete()
+        .await
+        .expect_err("a session with a failed part must not commit");
+    assert_eq!(probes.completes.load(Ordering::SeqCst), 0);
+    session.abort().await.expect("abort after failed part");
+    assert_eq!(probes.aborts.load(Ordering::SeqCst), 1);
+    assert!(!engine.exists("mp/failed-part").await.expect("exists"));
+
+    probes.fail_complete.store(true, Ordering::SeqCst);
+    let mut session = engine
+        .create_multipart("mp/failed-commit", PutConditionalOptions::default())
+        .await
+        .expect("create session");
+    session
+        .write_chunk(Bytes::from_static(b"payload"))
+        .await
+        .expect("write chunk");
+    session
+        .complete()
+        .await
+        .expect_err("injected commit failure");
+    assert_eq!(probes.completes.load(Ordering::SeqCst), 1);
+    session
+        .abort()
+        .await
+        .expect("abort reaches the upload whose commit failed");
+    assert_eq!(probes.aborts.load(Ordering::SeqCst), 2);
+    session.abort().await.expect("second abort is a no-op");
+    assert_eq!(probes.aborts.load(Ordering::SeqCst), 2);
+    assert!(!engine.exists("mp/failed-commit").await.expect("exists"));
+}

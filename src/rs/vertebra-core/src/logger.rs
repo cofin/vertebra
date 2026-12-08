@@ -1,7 +1,7 @@
 //! Non-blocking GIL-free buffered log queue and background consumer (`logger.rs`).
 
 use std::collections::VecDeque;
-use std::io::{self, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -261,10 +261,6 @@ impl AsyncLogCore {
         }
     }
 
-    pub fn spawn_stdout(capacity: usize, policy: OverflowPolicy) -> Self {
-        Self::spawn(capacity, policy, Duration::from_millis(25), io::stdout())
-    }
-
     pub fn write_bytes(&self, payload: &[u8]) -> bool {
         self.queue.push(payload.to_vec())
     }
@@ -294,6 +290,8 @@ impl Drop for AsyncLogCore {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use super::*;
 
     #[test]

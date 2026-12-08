@@ -129,6 +129,7 @@ pub struct CompiledOpenApiCache {
     pub body: Bytes,
     pub etag: HeaderValue,
     pub content_type: HeaderValue,
+    pub content_length: HeaderValue,
     pub etag_str: String,
 }
 
@@ -152,11 +153,13 @@ impl CompiledOpenApiCache {
             cfg.content_type.as_str()
         };
         let content_type = HeaderValue::from_str(ct_raw).ok()?;
+        let content_length = HeaderValue::from_str(&body.len().to_string()).ok()?;
         Some(Self {
             schema_path: cfg.schema_path.clone(),
             body,
             etag,
             content_type,
+            content_length,
             etag_str: cfg.etag.clone(),
         })
     }
@@ -385,18 +388,6 @@ impl ServerState {
         self
     }
 
-    /// Set the bound UDP HTTP/3 QUIC port on this `ServerState`.
-    pub fn with_http3_port(mut self, port: Option<u16>) -> Self {
-        self.http3_port = port;
-        self
-    }
-
-    /// Configure default WebSocket settings for `/__vertebra/ws/{topic}`.
-    pub fn with_ws_config(mut self, ws_config: WsConfig) -> Self {
-        self.ws_config = ws_config;
-        self
-    }
-
     /// Configure allowed `Origin` values for `/__vertebra/ws/{topic}`.
     pub fn with_ws_allowed_origins(mut self, origins: Vec<String>) -> Self {
         self.ws_allowed_origins = origins;
@@ -506,18 +497,6 @@ pub fn bind_udp_listener(addr: SocketAddr, reuse_port: bool) -> io::Result<std::
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     Ok(socket.into())
-}
-
-/// Run the HTTP server with sharded collector channels until the shutdown signal resolves.
-pub async fn run_with_collector(
-    config: Arc<ServerConfig>,
-    router: Arc<Router>,
-    dispatcher: Arc<Dispatcher>,
-    collector_shards: Vec<tokio::sync::mpsc::Sender<PendingRequest>>,
-    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let state = ServerState::new(router, dispatcher, config, collector_shards);
-    run_with_collector_state(state, shutdown).await
 }
 
 /// Run the HTTP server using a pre-constructed [`ServerState`] until `shutdown` resolves.

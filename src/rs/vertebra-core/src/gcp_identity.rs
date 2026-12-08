@@ -3,15 +3,16 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, dangerous::insecure_decode, encode};
 use serde::{Deserialize, Serialize};
 
 use crate::gcp_auth::{
-    ExternalAccountStsRequest, GcpAuthSource, GcpTokenCache, current_unix_ms, normalize_gcp_options,
+    ExternalAccountStsRequest, GcpAuthSource, GcpTokenCache, normalize_gcp_options,
 };
+use crate::util::unix_now_ms;
 
 pub const DEFAULT_ID_TOKEN_REFRESH_SKEW_MS: u64 = 300_000;
 pub const DEFAULT_MAX_ID_TOKEN_AUDIENCES: usize = 64;
@@ -326,10 +327,7 @@ impl GcpIdTokenCache {
 
     pub fn get_cached(&self, audience: &str, now_unix_ms: u64) -> Option<Arc<GcpIdTokenSnapshot>> {
         let aud = validate_id_token_audience(audience).ok()?;
-        let guard = self
-            .entries
-            .read()
-            .expect("id token snapshot lock poisoned");
+        let guard = self.entries.read().unwrap_or_else(PoisonError::into_inner);
         let entry = guard.get(aud)?;
         let lifetime_ms = entry
             .snapshot
@@ -351,10 +349,7 @@ impl GcpIdTokenCache {
         let Ok(aud) = validate_id_token_audience(audience) else {
             return;
         };
-        let mut guard = self
-            .entries
-            .write()
-            .expect("id token snapshot lock poisoned");
+        let mut guard = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(current) = guard.get(aud)
             && current.snapshot.generation == failed_generation
         {
@@ -368,7 +363,7 @@ impl GcpIdTokenCache {
         force_refresh: bool,
     ) -> Result<Arc<GcpIdTokenSnapshot>, String> {
         let aud = validate_id_token_audience(audience)?.to_string();
-        let now = current_unix_ms();
+        let now = unix_now_ms();
         if !force_refresh && let Some(snap) = self.get_cached(&aud, now) {
             return Ok(snap);
         }
@@ -377,7 +372,7 @@ impl GcpIdTokenCache {
             let mut locks = self
                 .inflight_locks
                 .lock()
-                .expect("id token inflight lock map poisoned");
+                .unwrap_or_else(PoisonError::into_inner);
             if locks.len() > self.options.max_audiences {
                 locks.retain(|_, lock| Arc::strong_count(lock) > 1);
             }
@@ -389,7 +384,7 @@ impl GcpIdTokenCache {
         };
 
         let _flight = flight_lock.lock().await;
-        let now_after_lock = current_unix_ms();
+        let now_after_lock = unix_now_ms();
         if !force_refresh && let Some(snap) = self.get_cached(&aud, now_after_lock) {
             return Ok(snap);
         }
@@ -405,10 +400,7 @@ impl GcpIdTokenCache {
         });
 
         {
-            let mut guard = self
-                .entries
-                .write()
-                .expect("id token snapshot lock poisoned");
+            let mut guard = self.entries.write().unwrap_or_else(PoisonError::into_inner);
             guard.insert(
                 aud.clone(),
                 CachedIdTokenEntry {

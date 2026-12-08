@@ -3,8 +3,8 @@
 pub mod ring_pair;
 
 use std::cell::UnsafeCell;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use self::ring_pair::{ResponseData, RingPair, RingPairError};
@@ -87,6 +87,14 @@ impl Backend {
         if let Backend::SharedMemory(ring_pair) = self {
             ring_pair.cancel_request_sleep();
         }
+    }
+}
+
+fn map_ring_pair_error(error: RingPairError) -> TransportError {
+    match error {
+        RingPairError::ResponseTooLarge(_) => TransportError::ResponseTooLarge,
+        RingPairError::Channel(ChannelError::Full) => TransportError::RingFull,
+        _ => TransportError::Disconnected,
     }
 }
 
@@ -207,11 +215,7 @@ impl Transport {
             Backend::SharedMemory(ring_pair) => ring_pair
                 .response_rings
                 .send_response(correlation_id, status, headers_raw, body)
-                .map_err(|e| match e {
-                    RingPairError::ResponseTooLarge(_) => TransportError::ResponseTooLarge,
-                    RingPairError::Channel(ChannelError::Full) => TransportError::RingFull,
-                    _ => TransportError::Disconnected,
-                }),
+                .map_err(map_ring_pair_error),
         }
     }
 
@@ -229,11 +233,7 @@ impl Transport {
             Backend::SharedMemory(ring_pair) => ring_pair
                 .response_rings
                 .send_response_blocking(correlation_id, status, headers_raw, body)
-                .map_err(|e| match e {
-                    RingPairError::ResponseTooLarge(_) => TransportError::ResponseTooLarge,
-                    RingPairError::Channel(ChannelError::Full) => TransportError::RingFull,
-                    _ => TransportError::Disconnected,
-                }),
+                .map_err(map_ring_pair_error),
         }
     }
 
@@ -250,11 +250,7 @@ impl Transport {
             Backend::InProcess(_) => Err(TransportError::Disconnected),
             Backend::SharedMemory(pair) => pair
                 .send_stream_frame(correlation_id, status, flags, headers_raw, body)
-                .map_err(|error| match error {
-                    RingPairError::ResponseTooLarge(_) => TransportError::ResponseTooLarge,
-                    RingPairError::Channel(ChannelError::Full) => TransportError::RingFull,
-                    _ => TransportError::Disconnected,
-                }),
+                .map_err(map_ring_pair_error),
         }
     }
 
@@ -271,11 +267,7 @@ impl Transport {
             Backend::InProcess(_) => Err(TransportError::Disconnected),
             Backend::SharedMemory(pair) => pair
                 .send_stream_frame_blocking(correlation_id, status, flags, headers_raw, body)
-                .map_err(|error| match error {
-                    RingPairError::ResponseTooLarge(_) => TransportError::ResponseTooLarge,
-                    RingPairError::Channel(ChannelError::Full) => TransportError::RingFull,
-                    _ => TransportError::Disconnected,
-                }),
+                .map_err(map_ring_pair_error),
         }
     }
 
@@ -283,22 +275,6 @@ impl Transport {
         match &self.backend {
             Backend::InProcess(_) => None,
             Backend::SharedMemory(pair) => Some(pair.max_stream_frame_payload()),
-        }
-    }
-
-    /// Send a pre-encoded raw response frame back through the shared-memory transport.
-    pub fn send_response_bytes(&self, raw_frame: &[u8]) -> Result<(), TransportError> {
-        match &self.backend {
-            Backend::InProcess(_) => Ok(()),
-            Backend::SharedMemory(ring_pair) => {
-                ring_pair
-                    .send_response_bytes(raw_frame)
-                    .map_err(|e| match e {
-                        RingPairError::ResponseTooLarge(_) => TransportError::ResponseTooLarge,
-                        RingPairError::Channel(ChannelError::Full) => TransportError::RingFull,
-                        _ => TransportError::Disconnected,
-                    })
-            }
         }
     }
 
@@ -597,11 +573,6 @@ impl DataSlab {
     /// Snapshot the used portion of the slab into an owned `Vec`.
     pub fn snapshot(&self) -> Vec<u8> {
         let used = self.offset.load(Ordering::Acquire);
-        self.snapshot_used(used)
-    }
-
-    /// Snapshot exactly `used` bytes into an owned `Vec`.
-    pub fn snapshot_used(&self, used: usize) -> Vec<u8> {
         // SAFETY: no concurrent writes after seal_batch().
         let data = unsafe { &*self.data.get() };
         data[..used].to_vec()
@@ -681,11 +652,6 @@ impl TransportArena {
     /// Snapshot all written nodes into an owned `Vec`.
     pub fn snapshot(&self) -> Vec<TransportNode> {
         let len = self.len.load(Ordering::Acquire) as usize;
-        self.snapshot_len(len)
-    }
-
-    /// Snapshot exactly `len` nodes into an owned `Vec`.
-    pub fn snapshot_len(&self, len: usize) -> Vec<TransportNode> {
         // SAFETY: no concurrent writes after seal_batch() publishes the length via Acquire/Release.
         let nodes = unsafe { &*self.nodes.get() };
         nodes[..len].to_vec()
@@ -755,12 +721,16 @@ impl BufferPool {
 
     /// Take a buffer pair from the pool, or allocate a fresh one if empty.
     pub fn take(&self) -> (Vec<u8>, Vec<TransportNode>) {
-        self.pairs.lock().unwrap().pop().unwrap_or_else(|| {
-            (
-                vec![0u8; self.slab_capacity],
-                vec![TransportNode::default(); self.arena_capacity],
-            )
-        })
+        self.pairs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| {
+                (
+                    vec![0u8; self.slab_capacity],
+                    vec![TransportNode::default(); self.arena_capacity],
+                )
+            })
     }
 
     /// Return a buffer pair to the pool for reuse.
@@ -783,7 +753,10 @@ impl BufferPool {
         unsafe {
             nodes.set_len(self.arena_capacity.min(nodes.capacity()));
         }
-        self.pairs.lock().unwrap().push((slab, nodes));
+        self.pairs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((slab, nodes));
     }
 }
 
@@ -1112,27 +1085,15 @@ impl BatchSnapshot {
         nodes: Vec<TransportNode>,
         pool: std::sync::Arc<BufferPool>,
     ) -> Self {
-        Self::new_pooled_with_flags(slab, nodes, pool, 0)
-    }
-
-    /// Create a pool-backed snapshot with protocol flags.
-    pub fn new_pooled_with_flags(
-        slab: Vec<u8>,
-        nodes: Vec<TransportNode>,
-        pool: std::sync::Arc<BufferPool>,
-        flags: u32,
-    ) -> Self {
-        #[cfg(feature = "compression")]
-        let decompressed_slab = Self::try_decompress_slab_opt(&slab, flags);
         Self {
             backing: SnapshotBacking::Slab {
                 slab,
                 nodes,
                 pool: Some(pool),
                 #[cfg(feature = "compression")]
-                decompressed_slab,
+                decompressed_slab: None,
             },
-            flags,
+            flags: 0,
         }
     }
 
@@ -1148,14 +1109,9 @@ impl BatchSnapshot {
 
     /// Create a zero-copy snapshot directly from in-process `Bytes`-backed requests.
     pub fn from_inprocess(requests: Vec<InProcessRequest>) -> Self {
-        Self::from_inprocess_with_flags(requests, 0)
-    }
-
-    /// Create a zero-copy in-process snapshot with protocol flags.
-    pub fn from_inprocess_with_flags(requests: Vec<InProcessRequest>, flags: u32) -> Self {
         Self {
             backing: SnapshotBacking::InProcess { requests },
-            flags,
+            flags: 0,
         }
     }
 
@@ -1962,18 +1918,26 @@ impl<'a> ShmBatchWriter<'a> {
     #[cfg(unix)]
     pub fn write_overflow_envelope(&mut self) -> Result<(String, Vec<u8>), crate::shm::ShmError> {
         let total_len = self.serialized_size();
-        let (name, mut region) = crate::shm::ShmRegion::create_overflow_region("rq", total_len)?;
-        // SAFETY: `region` was freshly created exclusively with at least `total_len` bytes.
-        let written = self.serialize_into(unsafe { &mut region.as_mut_slice()[..total_len] });
-        debug_assert_eq!(written, total_len);
-        let name_bytes = name.as_bytes();
-        let mut envelope = Vec::with_capacity(16 + name_bytes.len());
-        envelope.extend_from_slice(&REQUEST_OVERFLOW_MAGIC.to_le_bytes());
-        envelope.extend_from_slice(&(total_len as u64).to_le_bytes());
-        envelope.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
-        envelope.extend_from_slice(name_bytes);
-        Ok((name, envelope))
+        write_overflow_envelope_with(total_len, |buf| self.serialize_into(buf))
     }
+}
+
+#[cfg(unix)]
+fn write_overflow_envelope_with(
+    total_len: usize,
+    serialize: impl FnOnce(&mut [u8]) -> usize,
+) -> Result<(String, Vec<u8>), crate::shm::ShmError> {
+    let (name, mut region) = crate::shm::ShmRegion::create_overflow_region("rq", total_len)?;
+    // SAFETY: `region` was freshly created exclusively with at least `total_len` bytes.
+    let written = serialize(unsafe { &mut region.as_mut_slice()[..total_len] });
+    debug_assert_eq!(written, total_len);
+    let name_bytes = name.as_bytes();
+    let mut envelope = Vec::with_capacity(16 + name_bytes.len());
+    envelope.extend_from_slice(&REQUEST_OVERFLOW_MAGIC.to_le_bytes());
+    envelope.extend_from_slice(&(total_len as u64).to_le_bytes());
+    envelope.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+    envelope.extend_from_slice(name_bytes);
+    Ok((name, envelope))
 }
 
 impl BatchSnapshot {
@@ -1981,17 +1945,7 @@ impl BatchSnapshot {
     #[cfg(unix)]
     pub fn write_overflow_envelope(&self) -> Result<(String, Vec<u8>), crate::shm::ShmError> {
         let total_len = self.serialized_size();
-        let (name, mut region) = crate::shm::ShmRegion::create_overflow_region("rq", total_len)?;
-        // SAFETY: `region` was freshly created exclusively with at least `total_len` bytes.
-        let written = self.serialize_into(unsafe { &mut region.as_mut_slice()[..total_len] });
-        debug_assert_eq!(written, total_len);
-        let name_bytes = name.as_bytes();
-        let mut envelope = Vec::with_capacity(16 + name_bytes.len());
-        envelope.extend_from_slice(&REQUEST_OVERFLOW_MAGIC.to_le_bytes());
-        envelope.extend_from_slice(&(total_len as u64).to_le_bytes());
-        envelope.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
-        envelope.extend_from_slice(name_bytes);
-        Ok((name, envelope))
+        write_overflow_envelope_with(total_len, |buf| self.serialize_into(buf))
     }
 }
 
@@ -2047,14 +2001,17 @@ pub fn push_compact_pair(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 /// Encode headers into the compact binary format.
 ///
 /// Format per header: `[name_len: u8][name: bytes][value_len: u16 LE][value: bytes]`
-pub fn encode_headers_compact(headers: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+pub fn encode_headers_compact<K: AsRef<[u8]>, V: AsRef<[u8]>>(headers: &[(K, V)]) -> Vec<u8> {
     if headers.is_empty() {
         return Vec::new();
     }
-    let estimated_size: usize = headers.iter().map(|(k, v)| 3 + k.len() + v.len()).sum();
+    let estimated_size: usize = headers
+        .iter()
+        .map(|(k, v)| 3 + k.as_ref().len() + v.as_ref().len())
+        .sum();
     let mut buf = Vec::with_capacity(estimated_size);
     for (name, value) in headers {
-        push_compact_pair(&mut buf, name, value);
+        push_compact_pair(&mut buf, name.as_ref(), value.as_ref());
     }
     buf
 }

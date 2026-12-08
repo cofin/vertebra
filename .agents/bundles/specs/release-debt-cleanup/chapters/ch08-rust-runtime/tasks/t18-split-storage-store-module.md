@@ -6,7 +6,7 @@ title: "Split storage store.rs into a module directory"
 description: "Pure move of vertebra-storage store.rs (4,413 lines) into store/mod.rs, error.rs, digest.rs, multipart.rs, config.rs, engine.rs, and gcs_compose.rs with unchanged public paths."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -33,8 +33,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: 21d481c6
+verification_evidence: "vertebra-storage/src/store.rs split into 7 submodules, 16/16 lib parity + clippy -D warnings + _storage stubtest pass"
+updated_at: "2026-12-06T09:25:00Z"
+commit: 21d481c6
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

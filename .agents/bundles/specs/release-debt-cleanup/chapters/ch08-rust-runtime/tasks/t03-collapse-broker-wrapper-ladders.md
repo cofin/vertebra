@@ -6,7 +6,7 @@ title: "Collapse broker wrapper ladders and stale comments"
 description: "Fold delegating constructors and openers in vertebra-core broker.rs into one function per behavior, make test-only pub items private, and delete restating comments and the Task 2.1 banner."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -36,8 +36,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: 57448eae
+verification_evidence: "cargo clippy -D warnings pass, vertebra-core ITs 51/51 passed, 0 Ordering::/SAFETY diff"
+updated_at: "2026-12-06T09:25:00Z"
+commit: 57448eae
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

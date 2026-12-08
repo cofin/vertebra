@@ -64,8 +64,8 @@ sources:
     resource: src/py/vertebra/server/_wsgi/_adapter.py
     title: "Python implementation module (src/py/vertebra/server/_wsgi/_adapter.py)"
   - id: src-vertebra-py-src-asgi-rs
-    resource: src/rs/vertebra-py/src/asgi.rs
-    title: "Rust implementation module (src/rs/vertebra-py/src/asgi.rs)"
+    resource: src/rs/vertebra-py/src/asgi/mod.rs
+    title: "Rust ASGI module root and submodule exports (src/rs/vertebra-py/src/asgi/mod.rs)"
   - id: src-vertebra-py-src-rsgi-mod-rs
     resource: src/rs/vertebra-py/src/rsgi/mod.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/rsgi/mod.rs)"
@@ -98,16 +98,16 @@ sources:
 
 Mounted applications (`App.mount(prefix, app_or_spec, protocol=..., lazy=True)` or `vtb run --mount`) run through protocol adapters built via [`_build_mount_adapters` / `_instantiate_mount_runners`](../../../../../src/py/vertebra/server/_mounts.py)[^src-server-mounts-py] for [`Worker`](../../../../../src/py/vertebra/server/worker.py)[^src-server-worker-py] after resolving lazy string specs via `resolve_mount_target` (`detect_interface` checks `__rsgi__`, then ASGI, then WSGI) on the loop selected by [`resolve_loop_backend`](../../../../../src/py/vertebra/server/_loops.py)[^src-server-loops-py]. Mounts resolve strictly in `O(1)` via `MOUNT_HANDLER_BASE | mount_idx` in [`partition_batch`](../../../../../src/py/vertebra/server/_dispatch.py)[^src-server-dispatch-py] (see [PyO3 FFI & Batch Dispatch](pyo3-ffi-and-batch-dispatch.md) and [Framework Extensions](../../domains/extensions/litestar.md)).
 
-## ASGI 3.0 (`asgi.rs`, `_asgi/_runner.py`)
+## ASGI 3.0 (`asgi/`, `_asgi/_runner.py`)
 
-### Rust `AsgiScope`, `AsgiProtocol` & `drive_asgi_batch` ([`asgi.rs`](../../../../../src/rs/vertebra-py/src/asgi.rs)[^src-vertebra-py-src-asgi-rs])
+### Rust `AsgiScope`, `AsgiProtocol` & `drive_asgi_batch` ([`asgi/mod.rs`](../../../../../src/rs/vertebra-py/src/asgi/mod.rs)[^src-vertebra-py-src-asgi-rs])
 
-- **`AsgiScope`**: Lazy mapping (`immutable_type`, conditional `freelist = 128` on GIL builds) over `Arc<BatchSnapshot>` with a 24-slot inline cache (`KNOWN_KEYS`: `0..14` standard ASGI 3.0, `14..20` Litestar v2/v3, `20..24` Starlette/FastAPI; interned via `pyo3::intern!`, using `PyFrozenDict::empty` and immortal singletons on Python 3.15) tracked by a `u32` `populated_mask` so `Drop` decrements only materialized slots via `trailing_zeros()` instead of scanning all 24 slots. `body_bytes()` reads directly from `BatchSnapshot` without allocating an ASGI request dict.
-- **Immediate Awaitables**: `EmptyAwaitable` and `ValueAwaitable` (`frozen, immutable_type`) complete on `__next__` via `PyStopIteration` without yielding to the event loop.
-- **`AsgiProtocol`**: Implements `receive`, `send`, `__call__`, and `send_raw_response(status, headers, body)` in Rust. `receive()` returns `http.request` via `ValueAwaitable` and parks on a disconnect future only on subsequent reads. `send_raw_response()` bypasses intermediate ASGI dicts; `send()` streams progressive chunks via `submit_stream_frame` (and `http.response.pathsend`), emitting `STREAM_FLAG_ERROR` on mid-stream failure.
-- **Coroutine Stepping (`drive_asgi_batch`, `drive_native_batch`)**: Steps each coroutine once with `PyIter_Send(coro, None, &mut result)`:
+- **`AsgiScope`** ([`asgi/scope.rs`](../../../../../src/rs/vertebra-py/src/asgi/scope.rs)): Lazy mapping (`immutable_type`, conditional `freelist = 128` on GIL builds) over `Arc<BatchSnapshot>` with a 24-slot inline cache (`KNOWN_KEYS`: `0..14` standard ASGI 3.0, `14..20` Litestar v2/v3, `20..24` Starlette/FastAPI; interned via `pyo3::intern!`, using `PyFrozenDict::empty` and immortal singletons on Python 3.15) tracked by a `u32` `populated_mask` so `Drop` decrements only materialized slots via `trailing_zeros()` instead of scanning all 24 slots. `body_bytes()` reads directly from `BatchSnapshot` without allocating an ASGI request dict.
+- **Immediate Awaitables** ([`asgi/awaitables.rs`](../../../../../src/rs/vertebra-py/src/asgi/awaitables.rs)): `EmptyAwaitable` and `ValueAwaitable` (`frozen, immutable_type`) complete on `__next__` via `PyStopIteration` without yielding to the event loop.
+- **`AsgiProtocol`** ([`asgi/protocol.rs`](../../../../../src/rs/vertebra-py/src/asgi/protocol.rs)): Implements `receive`, `send`, `__call__`, and `send_raw_response(status, headers, body)` in Rust. `receive()` returns `http.request` via `ValueAwaitable` and parks on a disconnect future only on subsequent reads. `send_raw_response()` bypasses intermediate ASGI dicts; `send()` streams progressive chunks via `submit_stream_frame` (and `http.response.pathsend`), emitting `STREAM_FLAG_ERROR` on mid-stream failure.
+- **Coroutine Stepping (`drive_asgi_batch`, `drive_native_batch` in [`asgi/batch.rs`](../../../../../src/rs/vertebra-py/src/asgi/batch.rs))**: Steps each coroutine once with `PyIter_Send(coro, None, &mut result)`:
   - `PYGEN_RETURN`: completes with zero `asyncio.Task` allocations and flushes inline replies through `ResponseSubmitter::submit_batch_flushed` (moving owned `Vec<u8>` headers/bodies zero-copy into `Bytes` on Embedded mode and serializing SHM writes under `ShmResponseLock`).
-  - `PYGEN_NEXT`: wraps `(coro, first_yielded, finalizer)` in Rust `_SteppedCoroutine`, scheduled directly via `loop.create_task`.
+  - `PYGEN_NEXT`: wraps `(coro, first_yielded, finalizer)` in Rust `_SteppedCoroutine` ([`asgi/stepped.rs`](../../../../../src/rs/vertebra-py/src/asgi/stepped.rs)), scheduled directly via `loop.create_task`.
   - `PYGEN_ERROR`: logs unhandled exceptions and emits `500` if headers were not sent.
 
 ### `AsgiRunner`, `AsgiLifespan` & Fastpath Attachment
@@ -146,7 +146,7 @@ Mounted applications (`App.mount(prefix, app_or_spec, protocol=..., lazy=True)` 
 [^src-server-asgi-wire-py]: `src/py/vertebra/server/_asgi/_wire.py` — Python implementation module (src/py/vertebra/server/_asgi/_wire.py).
 [^src-server-rsgi-adapter-py]: `src/py/vertebra/server/_rsgi/_adapter.py` — Python implementation module (src/py/vertebra/server/_rsgi/_adapter.py).
 [^src-server-wsgi-adapter-py]: `src/py/vertebra/server/_wsgi/_adapter.py` — Python implementation module (src/py/vertebra/server/_wsgi/_adapter.py).
-[^src-vertebra-py-src-asgi-rs]: `src/rs/vertebra-py/src/asgi.rs` — Rust implementation module (src/rs/vertebra-py/src/asgi.rs).
+[^src-vertebra-py-src-asgi-rs]: `src/rs/vertebra-py/src/asgi/mod.rs` — Rust ASGI module root and submodule exports (src/rs/vertebra-py/src/asgi/mod.rs).
 [^src-vertebra-py-src-rsgi-mod-rs]: `src/rs/vertebra-py/src/rsgi/mod.rs` — Rust implementation module (src/rs/vertebra-py/src/rsgi/mod.rs).
 [^src-vertebra-py-src-rsgi-scope-rs]: `src/rs/vertebra-py/src/rsgi/scope.rs` — Rust implementation module (src/rs/vertebra-py/src/rsgi/scope.rs).
 [^src-vertebra-py-src-rsgi-http-rs]: `src/rs/vertebra-py/src/rsgi/http.rs` — Rust implementation module (src/rs/vertebra-py/src/rsgi/http.rs).

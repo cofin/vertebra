@@ -2,14 +2,12 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, TimeZone, Utc};
-use hmac::{Hmac, Mac};
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
 use rsa::pkcs1v15::{Signature as RsaSignature, SigningKey, VerifyingKey};
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
@@ -21,15 +19,14 @@ use url::Url;
 use vertebra_core::gcp_auth::{
     GcpTokenCache, SharedGcpTokenCacheHandle, extract_adc_service_account_key,
 };
-use vertebra_core::outbound::{SigV4Credentials, sign_headers};
-use vertebra_core::util::{constant_time_eq, sha256_hex};
+use vertebra_core::outbound::sign_headers;
+use vertebra_core::sigv4::{self, SigV4Credentials};
+use vertebra_core::util::{constant_time_eq, hmac_sha256, sha256_hex, url_is_loopback};
 
 use crate::store::StorageError;
 
 pub const MIN_PRESIGN_EXPIRES_SECS: u64 = 1;
 pub const MAX_PRESIGN_EXPIRES_SECS: u64 = 604_800;
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Typed error returned by multi-cloud URL and header signing operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,18 +85,15 @@ pub fn validate_expires_in_secs(expires_in_secs: u64) -> Result<u64, SigningErro
 /// Percent-encode `input` per RFC 3986 (`%20` for spaces, uppercase hex, preserving `-._~` and optionally `/`).
 pub(crate) fn rfc3986_encode(input: &str, encode_slash: bool) -> String {
     let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(b as char);
-            }
-            b'/' if !encode_slash => {
-                out.push('/');
-            }
-            _ => {
-                let _ = write!(&mut out, "%{b:02X}");
-            }
+    if encode_slash {
+        sigv4::encode_rfc3986(input.as_bytes(), &mut out);
+        return out;
+    }
+    for (index, segment) in input.split('/').enumerate() {
+        if index > 0 {
+            out.push('/');
         }
+        sigv4::encode_rfc3986(segment.as_bytes(), &mut out);
     }
     out
 }
@@ -163,18 +157,6 @@ pub(crate) fn parse_rsa_public_key(pem: &str) -> Result<RsaPublicKey, SigningErr
         .map_err(|e| SigningError::InvalidKey(format!("invalid RSA verification key PEM: {e}")))
 }
 
-fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<Vec<u8>, SigningError> {
-    if key.is_empty() {
-        return Err(SigningError::InvalidKey(
-            "HMAC signing key must not be empty".to_string(),
-        ));
-    }
-    let mut mac = HmacSha256::new_from_slice(key)
-        .map_err(|e| SigningError::InvalidKey(format!("invalid HMAC key length: {e}")))?;
-    mac.update(message);
-    Ok(mac.finalize().into_bytes().to_vec())
-}
-
 #[derive(Clone, Debug)]
 pub struct HmacSigner {
     secret: Vec<u8>,
@@ -187,7 +169,7 @@ impl HmacSigner {
         }
     }
 
-    pub fn sign_url_checked(
+    pub fn sign_url(
         &self,
         base_url: &str,
         method: &str,
@@ -195,6 +177,11 @@ impl HmacSigner {
         now_unix: i64,
     ) -> Result<String, SigningError> {
         validate_expires_in_secs(expires_in_secs)?;
+        if self.secret.is_empty() {
+            return Err(SigningError::InvalidKey(
+                "HMAC signing key must not be empty".to_string(),
+            ));
+        }
         let mut url = Url::parse(base_url)
             .map_err(|e| SigningError::InvalidInput(format!("invalid URL `{base_url}`: {e}")))?;
         let expires_at = now_unix
@@ -202,7 +189,7 @@ impl HmacSigner {
             .ok_or_else(|| SigningError::InvalidExpiry("expiry timestamp overflow".to_string()))?;
         let upper_method = method.trim().to_ascii_uppercase();
         let canonical = format!("{upper_method}\n{}\n{expires_at}", url.path());
-        let sig = hex::encode(hmac_sha256(&self.secret, canonical.as_bytes())?);
+        let sig = hex::encode(hmac_sha256(&self.secret, canonical.as_bytes()));
         url.query_pairs_mut()
             .append_pair("X-Vtb-Expires", &expires_at.to_string())
             .append_pair("X-Vtb-Method", &upper_method)
@@ -210,18 +197,7 @@ impl HmacSigner {
         Ok(url.into())
     }
 
-    pub fn sign_url(
-        &self,
-        base_url: &str,
-        method: &str,
-        expires_in_secs: u64,
-        now_unix: i64,
-    ) -> Result<String, StorageError> {
-        self.sign_url_checked(base_url, method, expires_in_secs, now_unix)
-            .map_err(StorageError::from)
-    }
-
-    pub fn verify_url_checked(
+    pub fn verify_url(
         &self,
         signed_url: &str,
         method: &str,
@@ -248,19 +224,14 @@ impl HmacSigner {
         if now_unix > exp || !m.eq_ignore_ascii_case(method.trim()) {
             return Ok(false);
         }
+        if self.secret.is_empty() {
+            return Err(SigningError::InvalidKey(
+                "HMAC signing key must not be empty".to_string(),
+            ));
+        }
         let canonical = format!("{}\n{}\n{}", m.to_ascii_uppercase(), parsed.path(), exp);
-        let expected = hex::encode(hmac_sha256(&self.secret, canonical.as_bytes())?);
+        let expected = hex::encode(hmac_sha256(&self.secret, canonical.as_bytes()));
         Ok(constant_time_eq(sig.as_bytes(), expected.as_bytes()))
-    }
-
-    pub fn verify_url(
-        &self,
-        signed_url: &str,
-        method: &str,
-        now_unix: i64,
-    ) -> Result<bool, StorageError> {
-        self.verify_url_checked(signed_url, method, now_unix)
-            .map_err(StorageError::from)
     }
 }
 
@@ -350,7 +321,7 @@ impl S3SignConfig {
             _ => effective_host_only,
         };
 
-        let canonical_uri = if self.virtual_hosted_style {
+        let raw_path = if self.virtual_hosted_style {
             if endpoint_prefix.is_empty() {
                 format!("/{encoded_object}")
             } else {
@@ -367,6 +338,7 @@ impl S3SignConfig {
                 rfc3986_encode(endpoint_prefix, false)
             )
         };
+        let canonical_uri = sigv4::canonical_uri(&raw_path, false);
         let full_url = format!("{}://{host}{canonical_uri}", base_url.scheme());
 
         let credential_scope = format!("{datestamp}/{region}/s3/aws4_request");
@@ -397,21 +369,11 @@ impl S3SignConfig {
             canonical_querystring,
             host
         );
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-            amz_date,
-            credential_scope,
-            sha256_hex(canonical_request.as_bytes())
-        );
-
-        let k_date = hmac_sha256(
-            format!("AWS4{}", self.secret_access_key).as_bytes(),
-            datestamp.as_bytes(),
-        )?;
-        let k_region = hmac_sha256(&k_date, region.as_bytes())?;
-        let k_service = hmac_sha256(&k_region, b"s3")?;
-        let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
-        let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+        let string_to_sign =
+            sigv4::string_to_sign(&amz_date, &credential_scope, &canonical_request);
+        let k_signing =
+            sigv4::derive_signing_key(&self.secret_access_key, &datestamp, region, "s3");
+        let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
 
         Ok(format!(
             "{full_url}?{canonical_querystring}&X-Amz-Signature={signature}"
@@ -529,29 +491,6 @@ impl S3SignConfig {
     }
 }
 
-pub fn sign_s3_v4_url(
-    config: &S3SignConfig,
-    method: &str,
-    object_path: &str,
-    expires_in_secs: u64,
-    now_unix: i64,
-) -> Result<String, StorageError> {
-    config
-        .sign_v4_url(method, object_path, expires_in_secs, now_unix)
-        .map_err(StorageError::from)
-}
-
-pub fn verify_s3_v4_url(
-    config: &S3SignConfig,
-    method: &str,
-    signed_url: &str,
-    now_unix: i64,
-) -> Result<bool, StorageError> {
-    config
-        .verify_v4_url(method, signed_url, now_unix)
-        .map_err(StorageError::from)
-}
-
 #[derive(Clone, Debug)]
 pub struct GcsSignConfig {
     pub bucket: String,
@@ -615,35 +554,13 @@ pub fn build_gcs_v4_canonical_request(
     now_unix: i64,
     endpoint: Option<&str>,
 ) -> Result<GcsV4CanonicalRequest, SigningError> {
-    build_gcs_v4_canonical_request_with_algorithm(
-        "GOOG4-RSA-SHA256",
-        bucket,
-        service_account_email,
-        method,
-        object_path,
-        expires_in_secs,
-        now_unix,
-        endpoint,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_gcs_v4_canonical_request_with_algorithm(
-    algorithm: &str,
-    bucket: &str,
-    credential_identity: &str,
-    method: &str,
-    object_path: &str,
-    expires_in_secs: u64,
-    now_unix: i64,
-    endpoint: Option<&str>,
-) -> Result<GcsV4CanonicalRequest, SigningError> {
+    const ALGORITHM: &str = "GOOG4-RSA-SHA256";
     validate_expires_in_secs(expires_in_secs)?;
     let trimmed_bucket = bucket.trim();
     if trimmed_bucket.is_empty() {
         return Err(SigningError::InvalidInput("empty GCS bucket".to_string()));
     }
-    let trimmed_identity = credential_identity.trim();
+    let trimmed_identity = service_account_email.trim();
     if trimmed_identity.is_empty() {
         return Err(SigningError::InvalidKey(
             "missing GCS service_account_email or access_key_id".to_string(),
@@ -679,7 +596,7 @@ fn build_gcs_v4_canonical_request_with_algorithm(
     let credential = format!("{trimmed_identity}/{credential_scope}");
 
     let mut query_params = [
-        ("X-Goog-Algorithm".to_string(), algorithm.to_string()),
+        ("X-Goog-Algorithm".to_string(), ALGORITHM.to_string()),
         ("X-Goog-Credential".to_string(), credential),
         ("X-Goog-Date".to_string(), goog_date.clone()),
         ("X-Goog-Expires".to_string(), expires_in_secs.to_string()),
@@ -701,8 +618,7 @@ fn build_gcs_v4_canonical_request_with_algorithm(
         host
     );
     let string_to_sign = format!(
-        "{}\n{}\n{}\n{}",
-        algorithm,
+        "{ALGORITHM}\n{}\n{}\n{}",
         goog_date,
         credential_scope,
         sha256_hex(canonical_request.as_bytes())
@@ -781,57 +697,12 @@ pub struct GcsVerifyConfig {
     pub endpoint: Option<String>,
 }
 
-fn derive_gcs_v4_hmac_key(
-    secret_access_key: &str,
-    datestamp: &str,
-    region: &str,
-) -> Result<Vec<u8>, SigningError> {
+fn derive_gcs_v4_hmac_key(secret_access_key: &str, datestamp: &str, region: &str) -> [u8; 32] {
     let secret = format!("GOOG4{secret_access_key}");
-    let k_date = hmac_sha256(secret.as_bytes(), datestamp.as_bytes())?;
-    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
-    let k_service = hmac_sha256(&k_region, b"storage")?;
+    let k_date = hmac_sha256(secret.as_bytes(), datestamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"storage");
     hmac_sha256(&k_service, b"goog4_request")
-}
-
-/// Sign a GCS V4 presigned URL using GCS XML HMAC interoperability credentials (`GOOG4-HMAC-SHA256`).
-#[allow(clippy::too_many_arguments)]
-pub fn sign_gcs_v4_hmac_url(
-    bucket: &str,
-    access_key_id: &str,
-    secret_access_key: &str,
-    method: &str,
-    object_path: &str,
-    expires_in_secs: u64,
-    now_unix: i64,
-    endpoint: Option<&str>,
-) -> Result<String, SigningError> {
-    let trimmed_secret = secret_access_key.trim();
-    if trimmed_secret.is_empty() {
-        return Err(SigningError::InvalidKey(
-            "missing GCS HMAC secret_access_key".to_string(),
-        ));
-    }
-    let canonical = build_gcs_v4_canonical_request_with_algorithm(
-        "GOOG4-HMAC-SHA256",
-        bucket,
-        access_key_id,
-        method,
-        object_path,
-        expires_in_secs,
-        now_unix,
-        endpoint,
-    )?;
-    let timestamp: DateTime<Utc> = Utc
-        .timestamp_opt(now_unix, 0)
-        .single()
-        .ok_or_else(|| SigningError::InvalidExpiry("invalid unix timestamp".to_string()))?;
-    let datestamp = timestamp.format("%Y%m%d").to_string();
-    let k_signing = derive_gcs_v4_hmac_key(trimmed_secret, &datestamp, "auto")?;
-    let hex_sig = hex::encode(hmac_sha256(
-        &k_signing,
-        canonical.string_to_sign.as_bytes(),
-    )?);
-    assemble_gcs_iam_v4_url(&canonical, &hex_sig)
 }
 
 /// Verify a GCS V4 (`GOOG4-RSA-SHA256` or `GOOG4-HMAC-SHA256`) presigned URL offline.
@@ -1094,8 +965,8 @@ pub fn verify_gcs_v4_url(
             if !constant_time_eq(cred_id.as_bytes(), ak.as_bytes()) {
                 return Ok(false);
             }
-            let k_signing = derive_gcs_v4_hmac_key(sk, datestamp, region)?;
-            let expected_sig = hmac_sha256(&k_signing, string_to_sign.as_bytes())?;
+            let k_signing = derive_gcs_v4_hmac_key(sk, datestamp, region);
+            let expected_sig = hmac_sha256(&k_signing, string_to_sign.as_bytes());
             Ok(constant_time_eq(&sig_bytes, &expected_sig))
         }
         _ => Ok(false),
@@ -1134,18 +1005,8 @@ static IAM_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
-fn is_loopback_iam_endpoint(iam_base_url: &str) -> bool {
-    let Ok(parsed) = Url::parse(iam_base_url.trim()) else {
-        return false;
-    };
-    matches!(
-        parsed.host_str(),
-        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
-    )
-}
-
 fn select_iam_http_client(iam_base_url: &str) -> &'static reqwest::Client {
-    if is_loopback_iam_endpoint(iam_base_url) {
+    if url_is_loopback(iam_base_url) {
         &IAM_LOOPBACK_CLIENT
     } else {
         &IAM_HTTP_CLIENT
@@ -1217,8 +1078,9 @@ fn get_or_create_signing_token_cache(
     Some(Arc::clone(entry))
 }
 
+/// Sign a GCS V4 presigned URL locally via RSA when a private key is available, or remotely via IAM `signBlob`.
 #[allow(clippy::too_many_arguments)]
-pub async fn sign_gcs_v4_with_options_and_handle_checked(
+pub async fn sign_gcs_v4_iam_url(
     config: &GcsSignConfig,
     credentials_options: Option<&HashMap<String, String>>,
     token_cache: Option<&SharedGcpTokenCacheHandle>,
@@ -1374,101 +1236,6 @@ pub async fn sign_gcs_v4_with_options_and_handle_checked(
     assemble_gcs_iam_v4_url(&canonical, &hex_sig)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn sign_gcs_v4_with_options_and_cache_checked(
-    config: &GcsSignConfig,
-    credentials_options: Option<&HashMap<String, String>>,
-    token_cache: Option<&Arc<GcpTokenCache>>,
-    method: &str,
-    object_path: &str,
-    expires_in_secs: u64,
-    now_unix: i64,
-    iam_base_url: &str,
-) -> Result<String, SigningError> {
-    let handle = token_cache
-        .cloned()
-        .map(SharedGcpTokenCacheHandle::from_arc);
-    sign_gcs_v4_with_options_and_handle_checked(
-        config,
-        credentials_options,
-        handle.as_ref(),
-        method,
-        object_path,
-        expires_in_secs,
-        now_unix,
-        iam_base_url,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn sign_gcs_v4_with_options_and_cache(
-    config: &GcsSignConfig,
-    credentials_options: Option<&HashMap<String, String>>,
-    token_cache: Option<&Arc<GcpTokenCache>>,
-    method: &str,
-    object_path: &str,
-    expires_in_secs: u64,
-    now_unix: i64,
-    iam_base_url: &str,
-) -> Result<String, StorageError> {
-    sign_gcs_v4_with_options_and_cache_checked(
-        config,
-        credentials_options,
-        token_cache,
-        method,
-        object_path,
-        expires_in_secs,
-        now_unix,
-        iam_base_url,
-    )
-    .await
-    .map_err(StorageError::from)
-}
-
-pub async fn sign_gcs_v4_with_iam_endpoint_and_cache(
-    config: &GcsSignConfig,
-    token_cache: Option<&SharedGcpTokenCacheHandle>,
-    method: &str,
-    object_path: &str,
-    expires_in_secs: u64,
-    now_unix: i64,
-    iam_base_url: &str,
-) -> Result<String, StorageError> {
-    sign_gcs_v4_with_options_and_handle_checked(
-        config,
-        None,
-        token_cache,
-        method,
-        object_path,
-        expires_in_secs,
-        now_unix,
-        iam_base_url,
-    )
-    .await
-    .map_err(StorageError::from)
-}
-
-pub async fn sign_gcs_v4_with_iam_endpoint(
-    config: &GcsSignConfig,
-    method: &str,
-    object_path: &str,
-    expires_in_secs: u64,
-    now_unix: i64,
-    iam_base_url: &str,
-) -> Result<String, StorageError> {
-    sign_gcs_v4_with_iam_endpoint_and_cache(
-        config,
-        None,
-        method,
-        object_path,
-        expires_in_secs,
-        now_unix,
-        iam_base_url,
-    )
-    .await
-}
-
 #[derive(Clone, Debug)]
 pub struct AzureSasConfig {
     pub account: String,
@@ -1544,7 +1311,7 @@ impl AzureSasConfig {
         let string_to_sign = format!(
             "{sp}\n{st}\n{se}\n{canonicalized_resource}\n\n\nhttps\n{sv}\n{sr}\n\n\n\n\n\n"
         );
-        let sig_bytes = hmac_sha256(&raw_key, string_to_sign.as_bytes())?;
+        let sig_bytes = hmac_sha256(&raw_key, string_to_sign.as_bytes());
         let sig_b64 = BASE64_STANDARD.encode(sig_bytes);
 
         let base_endpoint = self
@@ -1568,19 +1335,6 @@ impl AzureSasConfig {
             base_endpoint.trim_end_matches('/')
         ))
     }
-}
-
-/// Generate a zero-I/O Azure Shared Key Blob SAS URL (`sv=2020-12-06`).
-pub fn sign_azure_sas_url(
-    config: &AzureSasConfig,
-    method: &str,
-    blob_path: &str,
-    expires_in_secs: u64,
-    now_unix: i64,
-) -> Result<String, StorageError> {
-    config
-        .sign_sas_url(method, blob_path, expires_in_secs, now_unix)
-        .map_err(StorageError::from)
 }
 
 /// Verify an Azure Shared Key Blob SAS URL (`sv=2020-12-06` or `sv=2022-11-02`) offline in constant time.
@@ -1762,7 +1516,7 @@ pub fn verify_azure_sas_url(
     let Ok(decoded_sig) = BASE64_STANDARD.decode(sig.as_bytes()) else {
         return Ok(false);
     };
-    let expected_sig = hmac_sha256(&raw_key, string_to_sign.as_bytes())?;
+    let expected_sig = hmac_sha256(&raw_key, string_to_sign.as_bytes());
     Ok(constant_time_eq(&decoded_sig, &expected_sig))
 }
 

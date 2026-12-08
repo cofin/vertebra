@@ -17,7 +17,7 @@ sources:
   resource: src/py/vertebra/extensions/litestar/store.py::ObjectStoreLitestarStore
   title: Versioned envelope encoding and expiration semantics
 - id: native-storage
-  resource: src/rs/vertebra-storage/src/store.rs::ObjectStoreEngine
+  resource: src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine
   title: Local backend fallback without unsupported attributes
 - id: store-consumers
   resource: src/py/tests/unit/extensions/test_litestar_plugin.py
@@ -63,5 +63,5 @@ Each stored value carries envelope and decoding overhead. One object write publi
 Native consumer tests cover cross-instance Local expiration and renewal, immortal-value behavior, corrupt-envelope rejection, and confined namespace deletion. Preserve these consumer contracts when changing the encoding or metadata path [^store-consumers].
 
 [^litestar-store]: `src/py/vertebra/extensions/litestar/store.py::ObjectStoreLitestarStore` — Authoritative persistent value envelope and Store behavior.
-[^native-storage]: `src/rs/vertebra-storage/src/store.rs::ObjectStoreEngine` — Native backend attributes and Local fallback.
+[^native-storage]: `src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine` — Native backend attributes and Local fallback.
 [^store-consumers]: `src/py/tests/unit/extensions/test_litestar_plugin.py` — Real native storage and Litestar consumers.

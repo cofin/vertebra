@@ -3,7 +3,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use http::HeaderMap;
+use http::{HeaderMap, header::HeaderName};
 use vertebra_core::util::sha256_hex;
 
 /// Client certificate verification mode for mTLS connections.
@@ -159,6 +159,39 @@ pub fn extract_client_identity_from_der(der: &[u8]) -> Result<ClientIdentity, St
     })
 }
 
+const PROXY_HDR_IAP_JWT: HeaderName = HeaderName::from_static("x-goog-iap-jwt-assertion");
+const PROXY_HDR_XFCC: HeaderName = HeaderName::from_static("x-forwarded-client-cert");
+const PROXY_HDR_SUBJECT_DN: HeaderName = HeaderName::from_static("ssl-client-subject-dn");
+const PROXY_HDR_SAN_URI: HeaderName = HeaderName::from_static("x-client-ssl-san-uri");
+const PROXY_HDR_MTLS_SUBJECT: HeaderName = HeaderName::from_static("x-vertebra-mtls-subject");
+static PROXY_IDENTITY_HEADERS: [HeaderName; 5] = [
+    PROXY_HDR_IAP_JWT,
+    PROXY_HDR_XFCC,
+    PROXY_HDR_SUBJECT_DN,
+    PROXY_HDR_SAN_URI,
+    PROXY_HDR_MTLS_SUBJECT,
+];
+
+fn remove_proxy_identity_headers(headers: &mut HeaderMap) {
+    for name in &PROXY_IDENTITY_HEADERS {
+        headers.remove(name);
+    }
+}
+
+/// Strip proxy-only identity headers whenever `peer` is outside `proxy_config.trusted_cidrs`.
+///
+/// Performs no work when `peer` is trusted and allocates nothing when untrusted.
+pub fn strip_untrusted_proxy_headers(
+    headers: &mut HeaderMap,
+    peer: SocketAddr,
+    proxy_config: &TrustedProxyConfig,
+) {
+    if proxy_config.is_trusted(peer) || headers.is_empty() {
+        return;
+    }
+    remove_proxy_identity_headers(headers);
+}
+
 /// Normalize proxy-injected identity headers (`x-goog-iap-jwt-assertion`,
 /// `x-forwarded-client-cert`, `ssl-client-subject-dn`, `x-client-ssl-san-uri`,
 /// `x-vertebra-mtls-subject`) and `authorization` bearer tokens.
@@ -180,11 +213,7 @@ pub fn normalize_trusted_proxy_headers(
         .map(|s| s.trim().to_string());
 
     if !proxy_config.is_trusted(peer) {
-        headers.remove("x-goog-iap-jwt-assertion");
-        headers.remove("x-forwarded-client-cert");
-        headers.remove("ssl-client-subject-dn");
-        headers.remove("x-client-ssl-san-uri");
-        headers.remove("x-vertebra-mtls-subject");
+        remove_proxy_identity_headers(headers);
         return ProxyAuthMetadata {
             bearer_token,
             ..Default::default()
@@ -192,12 +221,12 @@ pub fn normalize_trusted_proxy_headers(
     }
 
     let iap_jwt_assertion = headers
-        .get("x-goog-iap-jwt-assertion")
+        .get(&PROXY_HDR_IAP_JWT)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string());
 
     let xfcc_raw = headers
-        .get("x-forwarded-client-cert")
+        .get(&PROXY_HDR_XFCC)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string());
 
@@ -798,6 +827,95 @@ mod tests {
             "x-vertebra-mtls-subject",
         ] {
             assert!(!headers.contains_key(name), "expected {name} removed");
+        }
+    }
+
+    #[test]
+    fn strip_untrusted_proxy_headers_removes_all_proxy_headers_for_untrusted_peer() {
+        let mut headers = HeaderMap::new();
+        for name in [
+            &PROXY_HDR_IAP_JWT,
+            &PROXY_HDR_XFCC,
+            &PROXY_HDR_SUBJECT_DN,
+            &PROXY_HDR_SAN_URI,
+            &PROXY_HDR_MTLS_SUBJECT,
+        ] {
+            headers.append(name, http::HeaderValue::from_static("spoofed-1"));
+            headers.append(name, http::HeaderValue::from_static("spoofed-2"));
+        }
+        headers.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_static("Bearer keep-me"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-request-id"),
+            http::HeaderValue::from_static("req-42"),
+        );
+
+        let untrusted = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 443);
+        let cfg = TrustedProxyConfig {
+            trusted_cidrs: vec![IpCidr::parse("10.0.0.0/8").unwrap()],
+        };
+        strip_untrusted_proxy_headers(&mut headers, untrusted, &cfg);
+
+        for name in [
+            &PROXY_HDR_IAP_JWT,
+            &PROXY_HDR_XFCC,
+            &PROXY_HDR_SUBJECT_DN,
+            &PROXY_HDR_SAN_URI,
+            &PROXY_HDR_MTLS_SUBJECT,
+        ] {
+            assert!(!headers.contains_key(name), "expected {name} removed");
+        }
+        assert_eq!(headers[http::header::AUTHORIZATION], "Bearer keep-me");
+        assert_eq!(headers["x-request-id"], "req-42");
+
+        let mut empty = HeaderMap::new();
+        strip_untrusted_proxy_headers(&mut empty, untrusted, &cfg);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn strip_untrusted_proxy_headers_preserves_headers_for_trusted_peer() {
+        let mut headers = HeaderMap::new();
+        for name in [
+            &PROXY_HDR_IAP_JWT,
+            &PROXY_HDR_XFCC,
+            &PROXY_HDR_SUBJECT_DN,
+            &PROXY_HDR_SAN_URI,
+            &PROXY_HDR_MTLS_SUBJECT,
+        ] {
+            headers.insert(name, http::HeaderValue::from_static("verified"));
+        }
+        let cfg = TrustedProxyConfig {
+            trusted_cidrs: vec![
+                IpCidr::parse("10.0.0.0/8").unwrap(),
+                IpCidr::parse("fd00::/8").unwrap(),
+            ],
+        };
+
+        for trusted_peer in [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 4, 5, 6)), 8443),
+            SocketAddr::new(
+                IpAddr::V6(Ipv4Addr::new(10, 4, 5, 6).to_ipv6_mapped()),
+                8443,
+            ),
+            SocketAddr::new(IpAddr::V6("fd00::1".parse::<Ipv6Addr>().unwrap()), 8443),
+        ] {
+            strip_untrusted_proxy_headers(&mut headers, trusted_peer, &cfg);
+            for name in [
+                &PROXY_HDR_IAP_JWT,
+                &PROXY_HDR_XFCC,
+                &PROXY_HDR_SUBJECT_DN,
+                &PROXY_HDR_SAN_URI,
+                &PROXY_HDR_MTLS_SUBJECT,
+            ] {
+                assert_eq!(
+                    headers.get(name).and_then(|v| v.to_str().ok()),
+                    Some("verified"),
+                    "expected {name} preserved for trusted peer {trusted_peer}"
+                );
+            }
         }
     }
 }

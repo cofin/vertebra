@@ -6,7 +6,7 @@ title: "Delete dead vertebra-core pub items and the guards module"
 description: "Remove vertebra-core pub items whose only repo-wide reference is their definition, and delete the bench-only guards module with its bench target."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -41,8 +41,11 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+last_verified_at: "2026-12-06T09:25:00Z"
+last_verified_commit: bc75c85e
+verification_evidence: "cargo check all-targets exit 0, vertebra-core lib 253 passed + broker ITs 13 passed, VECTOR_FLAG_L2_NORMALIZED kept"
+updated_at: "2026-12-06T09:25:00Z"
+commit: bc75c85e
 sources:
   - id: scout-rust-runtime
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-rust-runtime.md

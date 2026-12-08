@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::RwLock;
+use std::sync::{PoisonError, RwLock};
 
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -344,17 +344,20 @@ impl SchemaDigestCache {
         let digest = fnv1a_64(json_bytes);
         let etag = format!("\"{:016x}\"", digest);
         let entry = (digest, etag.clone(), json_bytes.to_vec());
-        self.inner.write().unwrap().insert(key, entry);
+        self.inner
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, entry);
         (digest, etag)
     }
 
     pub fn get_etag(&self, key: &str) -> Option<String> {
-        let state = self.inner.read().unwrap();
+        let state = self.inner.read().unwrap_or_else(PoisonError::into_inner);
         state.entries.get(key).map(|(_, etag, _)| etag.clone())
     }
 
     pub fn get_bytes<'py>(&self, py: Python<'py>, key: &str) -> Option<Bound<'py, PyBytes>> {
-        let state = self.inner.read().unwrap();
+        let state = self.inner.read().unwrap_or_else(PoisonError::into_inner);
         state
             .entries
             .get(key)
@@ -362,7 +365,11 @@ impl SchemaDigestCache {
     }
 
     pub fn combined_etag(&self) -> String {
-        self.inner.read().unwrap().etag.clone()
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .etag
+            .clone()
     }
 }
 

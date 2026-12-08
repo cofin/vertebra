@@ -6,6 +6,7 @@ from typing import Any, cast
 import pytest
 
 from vertebra._vertebra import AsgiProtocol, AsgiScope, Request, drive_asgi_batch, init_transport
+from vertebra.server._asgi import _runner as runner_module
 from vertebra.server._asgi._runner import FLAG_FINAL, FLAG_TRAILERS, AsgiRunner
 from vertebra.server._asgi._wire import (
     PathSendResponse,
@@ -197,8 +198,20 @@ async def test_asgi_runner_lifespan_state_and_zerocopysend_integration() -> None
 
 
 @pytest.mark.anyio
-async def test_asgi_trailers_forwarded_to_native_response() -> None:
-    """Verify AsgiRunner encodes and forwards trailer frames with FLAG_TRAILERS via submit_raw_response."""
+async def test_asgi_trailers_forwarded_to_native_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify AsgiRunner forwards trailer headers with FLAG_TRAILERS | FLAG_FINAL via submit_raw_response."""
+    submitted: list[tuple[int, int, list[tuple[str, str]], bytes, int]] = []
+
+    def fake_submit_raw_response(
+        request_id: int,
+        status: int,
+        headers: list[tuple[str, str]],
+        body: bytes,
+        flags: int = FLAG_FINAL,
+    ) -> None:
+        submitted.append((request_id, status, headers, body, flags))
+
+    monkeypatch.setattr(runner_module, "_native_submit_raw_response", fake_submit_raw_response)
 
     async def app(scope: Any, receive: Any, send: Any) -> None:
         resp = TrailerResponse(
@@ -214,13 +227,15 @@ async def test_asgi_trailers_forwarded_to_native_response() -> None:
 
         assert result.status == 200
         assert result.trailers == [(b"grpc-status", b"0"), (b"x-digest", b"sha256:abcd")]
-        assert len(runner.last_trailer_frames) == 1
-        raw_frame = runner.last_trailer_frames[0]
-        flags_in_frame = int.from_bytes(raw_frame[10:12], "little")
-        assert flags_in_frame & FLAG_TRAILERS == FLAG_TRAILERS
-        assert flags_in_frame & FLAG_FINAL == FLAG_FINAL
-        assert b"grpc-status" in raw_frame
-        assert b"sha256:abcd" in raw_frame
+        assert submitted == [
+            (
+                88,
+                200,
+                [("grpc-status", "0"), ("x-digest", "sha256:abcd")],
+                b"",
+                FLAG_TRAILERS | FLAG_FINAL,
+            )
+        ]
     finally:
         runner.close()
 
