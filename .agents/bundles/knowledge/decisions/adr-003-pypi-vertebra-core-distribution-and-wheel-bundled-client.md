@@ -14,6 +14,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:coordinator
+    at: "2026-12-08T02:36:00Z"
+    commit: 8be11953
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -65,8 +68,8 @@ Full-stack Python + TypeScript applications frequently suffer from version skew 
 
 ## Consequences
 
-- `pyproject.toml` configures `[project] name = "vertebra-core"` (`0.4.0`), `[tool.maturin] python-packages = ["vertebra"]`, and `[tool.maturin] include` for `src/py/vertebra/server/_js/bundle/**/*` (in both `sdist` and `wheel`), while `importlib.metadata.version("vertebra-core")` resolves the installed package version.
-- `src/ts/vertebra-client/package.json` (`0.4.0`, lockstep with `vertebra-core`) builds all 17 `@vertebra/client` ESM entrypoints and `.d.ts` declarations via `tsup` (`tsup.config.ts`) and syncs `dist/` into `src/py/vertebra/server/_js/bundle/` via `bun scripts/sync-bundle.mjs` prior to building wheels. At project setup/build time, `ImportMapGenerator.sync_wheel_client(output_dir)` copies the wheel-bundled `server/_js/bundle/` directory and emits a version-synchronized `package.json` (via `_resolve_client_version()`) into `<output_dir>/client/`, and user documentation never instructs running `npm install @vertebra/client` or `bun add @vertebra/client`.
+- `pyproject.toml` configures `[project] name = "vertebra-core"` (`0.11.0`), `[tool.maturin] python-packages = ["vertebra"]`, and `[tool.maturin] include` for `src/py/vertebra/server/_js/bundle/**/*` (in both `sdist` and `wheel`), while `importlib.metadata.version("vertebra-core")` resolves the installed package version.
+- `src/ts/vertebra-client/package.json` (`0.11.0`, lockstep with `vertebra-core`) builds all 18 `@vertebra/client` ESM entrypoints and `.d.ts` declarations via `tsup` (`tsup.config.ts`) and syncs `dist/` into `src/py/vertebra/server/_js/bundle/` via `bun scripts/sync-bundle.mjs` prior to building wheels. At project setup/build time, `ImportMapGenerator.sync_wheel_client(output_dir)` copies the wheel-bundled `server/_js/bundle/` directory and emits a version-synchronized `package.json` (via `_resolve_client_version()`) into `<output_dir>/client/`, and user documentation never instructs running `npm install @vertebra/client` or `bun add @vertebra/client`.
 
 Provenance sources: [^src-pyproject-toml], [^src-package-json], [^src-tsup-config-ts], [^src-sync-bundle-mjs], [^src-build-import-map-py], [^src-framework-dev-py].
 

@@ -97,7 +97,7 @@ sources:
 # Frontend Bundler, Codegen & Client SDK Domain
 
 <!-- truth: start -->
-- `vertebra._bundler` (`Bundler`, `SourceWatcher`, `SSRPool`), `vertebra.build`, and `@vertebra/client` (`17` subpath exports including `./router`, `./webmcp`, and `./agent`) form Vertebra's integrated frontend transform, HMR, SSR, and typed client SDK surface.
+- `vertebra._bundler` (`Bundler`, `SourceWatcher`, `SSRPool`), `vertebra.build`, and `@vertebra/client` (`18` subpath exports including `./csrf`, `./router`, `./webmcp`, and `./agent`) form Vertebra's integrated frontend transform, HMR, SSR, and typed client SDK surface.
 - `tsup.config.ts` stages built `@vertebra/client` bundles into `src/py/vertebra/server/_js/bundle/` for wheel distribution, with `DevMiddleware`, `load_client_subpaths()`, and `get_vertebra_client_vite_aliases()` falling back to `src/ts/vertebra-client/` in source checkouts.
 - `RouteRegistry` (`Record<string, RouteDefinition>`), `routeUrl`, and `wsUrl` drive typed HTTP/WebSocket URL construction, `QueryCache` keeps `staleTime: 0` Suspense queries epoch-stable until `invalidate()`, `svelte/store` backs `@vertebra/client/svelte` without runes, HTMX guards `detail` and form encodings, and WebMCP `requiresConfirmation` fails closed via `WebMCPConfirmationHandler` (`onConfirm`).
 <!-- truth: end -->

@@ -3,6 +3,10 @@ type: Gotcha
 title: Native Dispatch Guard and Exception Handling Limitations
 description: Open caveats in precompiled guard bindings, before_send coverage, and exception policy routing inside native request dispatch.
 status: draft
+verified:
+- by: agent:coordinator
+  at: "2026-12-08T02:15:00Z"
+  commit: 8be11953
 tags:
 - server
 - dispatch
@@ -28,6 +32,21 @@ sources:
 - id: vtb-dispatch-tests
   resource: src/py/tests/unit/server/test_dispatch_exceptions_and_guards.py
   title: Guard binding and dispatch exception handling tests
+- id: vtb-http-tls
+  resource: src/rs/vertebra-http/src/tls.rs
+  title: RFC 7239 Forwarded parsing and CompiledProxyHeaders.identity_trusted isolation
+- id: vtb-http-config
+  resource: src/rs/vertebra-http/src/config.rs
+  title: CompiledAllowedHosts optional port matching and proxy header configuration
+- id: vtb-http-access-log
+  resource: src/rs/vertebra-http/src/access_log.rs
+  title: Default obfuscate_cookies set including CSRF, session binding, and inertia flash
+- id: vtb-py-response
+  resource: src/rs/vertebra-py/src/response.rs
+  title: RFC 9110 tchar and CTL-free header validation in set_header and append_header
+- id: vtb-middleware-builtin
+  resource: src/py/vertebra/framework/middleware/_builtin.py
+  title: Python Forwarded trust boundary, AllowedHostsMiddleware port matching, and RequestLoggingMiddleware
 ---
 
 # Native Dispatch Guard and Exception Handling Limitations
@@ -101,9 +120,22 @@ sources:
 - A non-JSON line can still reach `stderr` with `VERTEBRA_LOG_FORMAT=json` (for example the `Error: ...` line on a non-startup failure). The JSON test checks only the `vertebra-server starting` record.
 - No test covers `preserve_user_handlers=True` keeping an app-installed root handler in the embedded path, the `err.print` fallbacks, or two free-threaded workers failing at once.
 
+## Proxy headers, streaming middleware, and header validation
+
+- RFC 7239 `Forwarded` trust-boundary walks isolate client-supplied values outside trusted CIDRs in both [`tls.rs`](../../../../../src/rs/vertebra-http/src/tls.rs)[^vtb-http-tls] and [`_builtin.py`](../../../../../src/py/vertebra/framework/middleware/_builtin.py)[^vtb-middleware-builtin]. `CompiledProxyHeaders.identity_trusted` is configured separately from forwarding `trusted_hosts` so proxy identity headers are accepted only from explicitly trusted identity proxies [^vtb-http-tls] [^vtb-http-config].
+- `CompiledAllowedHosts` and `AllowedHostsMiddleware` accept optional `:port` suffixes on configured host patterns [^vtb-http-config] [^vtb-middleware-builtin].
+- Default `obfuscate_cookies` redaction covers `vtb_csrf`, `__host-vtb-session-binding`, and `inertia_flash` in both Rust access logging and Python `RequestLoggingConfig` [^vtb-http-access-log].
+- Streaming responses, `TopicSubscription`, `GrpcResponseStream`, and async `StreamingStorageResponse` pass through app and route middleware (including `BackgroundResponse` unwrapping) without collapsing into unary buffers [^vtb-responses] [^vtb-handler-spec] [^vtb-dispatch].
+- `Response.set_header` and `Response.append_header` validate header names against RFC 9110 `tchar` and reject control characters in header values via shared `validate_header_pair` [^vtb-py-response].
+
 [^vtb-dispatch]: `src/py/vertebra/server/_dispatch.py::dispatch_batch` — Native batch dispatch and exception policy routing.
 [^vtb-handler-spec]: `src/py/vertebra/server/_handler_spec.py::compile_handler_table` — Handler spec compilation and pre-merged route exception contexts.
 [^vtb-guards]: `src/py/vertebra/server/_guards.py::_GuardPlan` — Precompiled guard plans and security context resolution.
 [^vtb-responses]: `src/py/vertebra/server/_responses.py::_await_async_item` — Async response completion, `_guard_native_coro`, and `before_send` predicate.
 [^vtb-worker]: `src/py/vertebra/server/worker.py::Worker._process_native_batch` — Worker native batch loop and exception context wiring.
 [^vtb-dispatch-tests]: `src/py/tests/unit/server/test_dispatch_exceptions_and_guards.py` — Guard binding and dispatch exception handling tests.
+[^vtb-http-tls]: `src/rs/vertebra-http/src/tls.rs` — RFC 7239 `Forwarded` parsing and `CompiledProxyHeaders.identity_trusted` isolation.
+[^vtb-http-config]: `src/rs/vertebra-http/src/config.rs` — `CompiledAllowedHosts` optional port matching and proxy header configuration.
+[^vtb-http-access-log]: `src/rs/vertebra-http/src/access_log.rs` — Default `obfuscate_cookies` set including `vtb_csrf`, `__host-vtb-session-binding`, and `inertia_flash`.
+[^vtb-py-response]: `src/rs/vertebra-py/src/response.rs` — RFC 9110 `tchar` and CTL-free header validation in `set_header` and `append_header`.
+[^vtb-middleware-builtin]: `src/py/vertebra/framework/middleware/_builtin.py` — Python `Forwarded` trust boundary, `AllowedHostsMiddleware` port matching, and `RequestLoggingMiddleware`.

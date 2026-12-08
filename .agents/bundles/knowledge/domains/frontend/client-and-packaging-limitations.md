@@ -15,6 +15,9 @@ generated:
   by: flow/0.30.1
   at: "2026-11-17T08:02:00Z"
 verified:
+  - by: agent:coordinator
+    at: "2026-12-08T02:15:00Z"
+    commit: 8be11953
   - by: agent:flow-executor
     at: "2026-11-17T08:02:00Z"
     commit: 5a833832
@@ -43,6 +46,24 @@ sources:
   - id: pyproject-toml
     resource: pyproject.toml
     title: "Root pyproject.toml [tool.uv.sources] and [zstandard] extra"
+  - id: bundler-npm-rs
+    resource: src/rs/vertebra-bundler/src/npm.rs
+    title: "Native npm tarball bounds, atomic staging extraction, and verify_lockfile_satisfies"
+  - id: bundler-test-runner-rs
+    resource: src/rs/vertebra-bundler/src/test_runner.rs
+    title: "Embedded Oxc transform diagnostics and QuickJS runtime/context reset"
+  - id: build-typecheck-py
+    resource: src/py/vertebra/build/_typecheck.py
+    title: "Managed tsgo checksum table defaulting empty (fail-closed)"
+  - id: ssr-ipc-py
+    resource: src/py/vertebra/framework/ssr/_ipc.py
+    title: "StdioIPCTransport correlation ID validation, deadlines, and shutdown sync"
+  - id: inertia-redirects-py
+    resource: src/py/vertebra/framework/inertia/_redirects.py
+    title: "Inertia redirect header percent-encoding for non-ASCII locations"
+  - id: codegen-ts-py
+    resource: src/py/vertebra/build/codegen/_typescript.py
+    title: "toRoute() specificity ranking (static, parameterized, catch-all)"
 ---
 
 # Client, Bundler, WASM, and Packaging Limitations
@@ -53,7 +74,12 @@ sources:
 - `OnefileBuilder` and `vtb build --onefile` default to stdlib `zlib` compression (`compression="zlib"`); selecting `--compression zstd` resolves `zstandard` lazily via `ensure_module` and raises `MissingDependencyError` unless the `[zstandard]` extra is installed [^onefile-py] [^cli-build-py].
 - `_validate_policy_support` raises `ImproperConfigurationError` for `WASMSandboxPolicy(allow_network=True)` under WASI preview1 `wasmtime` runtimes lacking `WasiConfig.inherit_network`, when `Linker.define_wasi`/`Store.set_wasi` are absent, or in `exports` callback mode [^wasm-init-py].
 - `registerWebMCPTools` fails closed for tools marked `requiresConfirmation: true`: when `onConfirm` is omitted and `globalThis.confirm` is unavailable (headless, SSR, or worker environments), `execute` throws a cancellation error instead of invoking the tool [^webmcp-ts].
-- `.github/workflows/release.yaml` `validate_release_manifest` blocks `build_wheels` and `build_sdist` if `[tool.uv.sources]` in `pyproject.toml` contains any `git`, `rev`, `branch`, or `tag` source pins; `pyproject.toml` currently references only local workspace wheel paths alongside PyPI version specifiers (`sqlspec>=0.74.0`, `advanced-alchemy>=1.13.0b3`) [^release-yaml] [^pyproject-toml].
+- `.github/workflows/release.yaml` `validate_release_manifest` blocks `build_wheels` and `build_sdist` if `[tool.uv.sources]` in `pyproject.toml` contains any `git`, `rev`, `branch`, or `tag` source pins; `pyproject.toml` currently references only local workspace wheel paths alongside PyPI version specifiers (`sqlspec>=0.75.0`, `advanced-alchemy>=1.13.0b5`) [^release-yaml] [^pyproject-toml].
+- `vertebra-bundler` npm resolution enforces `http`/`https` tarball URLs, a `128 MiB` chunked download cap, bounded gzip streams, `50,000` archive entries, atomic staging-directory extraction, and `(source, dep_name)` semver constraints with `checked_add(1)` upper bounds; `verify_lockfile_satisfies` validates semver ranges and does not re-resolve non-`latest` dist-tags offline [^bundler-npm-rs].
+- `TSGO_CHECKSUMS` defaults to `{}`, so managed `tsgo` downloads fail closed unless an explicit checksum table override is supplied [^build-typecheck-py].
+- Oxc transform diagnostics are checked through `transform_result.diagnostics` in both `bundler.rs` and `test_runner.rs`; `test_runner.rs` propagates bail on file-read, transpile, or init errors and recreates the QuickJS runtime and context on timeout, unsettled promises, or pending jobs [^bundler-rs] [^bundler-test-runner-rs].
+- `StdioIPCTransport` copies outgoing payloads before assigning integer `id`, rejects non-`int` response IDs (`type(req_id) is not int`), bounds write-lock acquisition and `stdin.drain()` by deadline, reads `stderr` in `4096`-byte chunks, and synchronizes post-spawn `self._closed` with `close()` [^ssr-ipc-py].
+- Inertia redirect headers percent-encode non-ASCII locations, and TypeScript `toRoute()` codegen ranks static routes ahead of parameterized routes ahead of catch-all routes [^inertia-redirects-py] [^codegen-ts-py].
 <!-- truth: end -->
 
 ## Operational Boundaries
@@ -63,7 +89,8 @@ sources:
 - **Onefile `zstd` Extra Requirement**: [`OnefileBuilder`](../../../../../src/py/vertebra/build/packaging/onefile.py)[^onefile-py] and [`vtb build`](../../../../../src/py/vertebra/cli/build.py)[^cli-build-py] default to stdlib `zlib` (`b"ZLIB"`, level 9) so single-binary builds work in base installs without compiled compression wheels. Passing `--compression zstd` (`compression="zstd"`) calls `ensure_module("zstandard", package="zstandard", extra="zstandard")` and fails with `MissingDependencyError` when `[zstandard]` is not installed.
 - **WASI Preview1 `allow_network=True` Rejection**: [`_validate_policy_support`](../../../../../src/py/vertebra/wasm/__init__.py)[^wasm-init-py] enforces fail-closed capability checks at `WASMPluginHost` construction and `register_module` time. Because `wasmtime` WASI preview1 `WasiConfig` omits `inherit_network` (and Python `exports` callbacks have no WASI sandbox), `WASMSandboxPolicy(allow_network=True)` raises `ImproperConfigurationError`.
 - **WebMCP Headless Confirmation Gate**: [`registerWebMCPTools`](../../../../../src/ts/vertebra-client/src/webmcp.ts)[^webmcp-ts] gates tools with `requiresConfirmation: true` through `resolveConfirmation`. Without an explicit `onConfirm: WebMCPConfirmationHandler` or a browser `globalThis.confirm` function, execution fails closed with `Error("WebMCP tool call '<name>' cancelled: user confirmation declined")`.
-- **Release Git-Pin Check**: [`release.yaml`](../../../../../.github/workflows/release.yaml)[^release-yaml] runs `validate_release_manifest` before wheel and sdist builds, rejecting any `[tool.uv.sources]` git pin in [`pyproject.toml`](../../../../../pyproject.toml)[^pyproject-toml]. Both `sqlspec` (`>=0.74.0`) and `advanced-alchemy` (`>=1.13.0b3`) resolve from published PyPI specifiers with zero upstream git pins.
+- **Release Git-Pin Check**: [`release.yaml`](../../../../../.github/workflows/release.yaml)[^release-yaml] runs `validate_release_manifest` before wheel and sdist builds, rejecting any `[tool.uv.sources]` git pin in [`pyproject.toml`](../../../../../pyproject.toml)[^pyproject-toml]. Both `sqlspec` (`>=0.75.0`) and `advanced-alchemy` (`>=1.13.0b5`) resolve from published PyPI specifiers with zero upstream git pins.
+- **Native npm, `tsgo`, QuickJS & SSR Bounds**: [`npm.rs`](../../../../../src/rs/vertebra-bundler/src/npm.rs)[^bundler-npm-rs] rejects invalid package name characters, non-`http`/`https` tarball URLs, downloads over `128 MiB`, and tarballs exceeding `50,000` entries; offline lockfile checks via `verify_lockfile_satisfies` do not refresh non-`latest` dist-tags. [`_typecheck.py`](../../../../../src/py/vertebra/build/_typecheck.py)[^build-typecheck-py] leaves `TSGO_CHECKSUMS = {}` so managed downloads require caller-supplied SHA-256 digests. [`test_runner.rs`](../../../../../src/rs/vertebra-bundler/src/test_runner.rs)[^bundler-test-runner-rs] recreates the QuickJS runtime and context after timeouts or unsettled jobs, and [`_ipc.py`](../../../../../src/py/vertebra/framework/ssr/_ipc.py)[^ssr-ipc-py] closes newly spawned child processes if `close()` races with startup.
 
 Related domain capabilities live in [Frontend Bundler, Codegen & Client SDK Domain](bundler-and-client-sdk.md), [Standalone & Onefile Packaging, Wheel Matrix, and PGO Tooling](packaging-and-pgo.md), and [WASM Plugin Host & Browser Bridge](wasm.md).
 
@@ -75,3 +102,9 @@ Related domain capabilities live in [Frontend Bundler, Codegen & Client SDK Doma
 [^webmcp-ts]: `src/ts/vertebra-client/src/webmcp.ts` — WebMCP fail-closed `requiresConfirmation` execution gate.
 [^release-yaml]: `.github/workflows/release.yaml` — Release workflow `validate_release_manifest` git-pin blocker.
 [^pyproject-toml]: `pyproject.toml` — Root `pyproject.toml` `[tool.uv.sources]` and `[zstandard]` extra.
+[^bundler-npm-rs]: `src/rs/vertebra-bundler/src/npm.rs` — Native npm tarball bounds, atomic staging extraction, and `verify_lockfile_satisfies`.
+[^bundler-test-runner-rs]: `src/rs/vertebra-bundler/src/test_runner.rs` — Embedded Oxc transform diagnostics and QuickJS runtime/context reset.
+[^build-typecheck-py]: `src/py/vertebra/build/_typecheck.py` — Managed `tsgo` checksum table defaulting empty (fail-closed).
+[^ssr-ipc-py]: `src/py/vertebra/framework/ssr/_ipc.py` — `StdioIPCTransport` correlation ID validation, deadlines, and shutdown synchronization.
+[^inertia-redirects-py]: `src/py/vertebra/framework/inertia/_redirects.py` — Inertia redirect header percent-encoding for non-ASCII locations.
+[^codegen-ts-py]: `src/py/vertebra/build/codegen/_typescript.py` — `toRoute()` specificity ranking (static, parameterized, catch-all).

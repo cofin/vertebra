@@ -13,6 +13,9 @@ generated:
   by: agent:coordinator
   at: "2026-12-01T22:25:00Z"
 verified:
+  - by: agent:coordinator
+    at: "2026-12-08T02:15:00Z"
+    commit: 8be11953
   - by: agent:flow-executor
     at: "2026-12-06T06:15:00Z"
     commit: c111e2ea
@@ -47,6 +50,30 @@ sources:
   - id: src-telemetry-logger-py
     resource: src/py/vertebra/telemetry/logger.py
     title: LoggingConfig.configure_stdlib root logger setup
+  - id: src-security-rate-limit-py
+    resource: src/py/vertebra/framework/security/rate_limit.py
+    title: Trusted-proxy hop extraction and non-empty trusted_proxies validation
+  - id: src-security-principal-py
+    resource: src/py/vertebra/framework/security/_principal.py
+    title: Evidence trait matching and CredentialRestrictions resolution
+  - id: src-security-step-up-py
+    resource: src/py/vertebra/framework/security/step_up.py
+    title: StepUpGrantState evidence_traits purpose prefix contract
+  - id: src-security-sessions-py
+    resource: src/py/vertebra/framework/security/sessions.py
+    title: KVSessionStore and SQLSpecSessionStore account index and rebind semantics
+  - id: src-server-guards-py
+    resource: src/py/vertebra/server/_guards.py
+    title: Guard AuthorizationSnapshot DI override restriction intersection
+  - id: src-asgi-ws-bridge-py
+    resource: src/py/vertebra/server/_asgi/_ws_bridge.py
+    title: AsgiWebSocketRegistry session tracking without periodic background recheck
+  - id: src-auth-oauth-accounts-py
+    resource: src/py/vertebra/framework/auth/oauth_accounts.py
+    title: OAuthAccountService account ID generation and ProviderTokenSet storage
+  - id: src-pyproject-toml
+    resource: pyproject.toml
+    title: Optional cryptography dependency extra declaration
 ---
 
 # Built-In Plugin Limitations
@@ -63,6 +90,9 @@ sources:
 - One `InertiaPlugin` instance owns one middleware pair, so two live applications sharing it render through the SSR client of the application readied last; a handler annotated with a return type that cannot be an `InertiaResponse` is not negotiated even if it returns one [^src-framework-inertia-init-py] [^src-server-handler-spec-py].
 - One `QueuePlugin` instance serves one application and refuses a second [^src-framework-queues-plugin-py].
 - An application closes every store registered through `StoresPlugin` at shutdown, so a store shared by two applications is closed by each [^src-framework-stores-py].
+- `SecurityPlugin` isolates compiled route maps per app (`_routes_by_app`), enforces opted-in `csrf_required=True` routes even under excluded prefixes (skipping safe HTTP methods), and requires non-empty `trusted_proxies` whenever `trusted_proxy_hops` is configured [^src-framework-security-plugin-py] [^src-security-rate-limit-py].
+- Custom `AuthorizationSnapshot` DI overrides are narrowed through `resolve_authorization(snap, sec_ctx.restrictions)` so route/credential restrictions are never bypassed; `StepUpGrantState.evidence_traits()` retains `purpose:<x>` traits, while bare `req.purpose` values do not match `evidence.methods` or `amr` directly [^src-server-guards-py] [^src-security-principal-py] [^src-security-step-up-py].
+- `cryptography>=42.0` is an optional extra (`vertebra-core[cryptography]`) rather than a core dependency; `KVSessionStore`/`SQLSpecSessionStore` multi-key account index and `rebind` updates are non-transactional across independent KV writes, `AsgiWebSocketRegistry` runs no background periodic recheck watcher, and OAuth handoff `ProviderTokenSet` encryption depends on a caller-configured secret protector [^src-pyproject-toml] [^src-security-sessions-py] [^src-asgi-ws-bridge-py] [^src-auth-oauth-accounts-py].
 <!-- truth: end -->
 
 ## Operational Boundaries
@@ -72,6 +102,7 @@ sources:
 - **Spans follow `before_send`**: the [`TelemetryPlugin`](../../../../../src/py/vertebra/telemetry/plugin.py)[^src-telemetry-plugin-py] guard opens a span for each matched route and the `before_send` hook closes it. A response that never reaches the hook leaves its entry in the open-span map until it is evicted, and a request rejected before guards run is matched to an open span only when its request id agrees.
 - **Shared plugin instances**: plugins that hold per-application objects ([`InertiaPlugin`](../../../../../src/py/vertebra/framework/inertia/__init__.py)[^src-framework-inertia-init-py], [`QueuePlugin`](../../../../../src/py/vertebra/framework/queues/plugin.py)[^src-framework-queues-plugin-py], `SecurityPlugin`) are built for one application each. Create one instance per application.
 - **Store ownership**: [`StoresPlugin`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py] hands its stores to the application, which closes them at shutdown. `PasskeyPlugin` never closes a store, and `OAuthPlugin`, `SSRPlugin`, `GrpcPlugin`, and `SecurityPlugin` close only the clients they built.
+- **Security platform boundaries**: [`enforce_csrf`](../../../../../src/py/vertebra/framework/security/plugin.py)[^src-framework-security-plugin-py] applies `exclude_prefixes` only when a route carries no explicit plan (`plan is None`), preserving opted-in `csrf_required=True` under excluded prefixes while bypassing safe HTTP methods. [`rate_limit.py`](../../../../../src/py/vertebra/framework/security/rate_limit.py)[^src-security-rate-limit-py] rejects `trusted_proxy_hops` when `trusted_proxies` is empty; cross-worker atomic rate-limit increments require a shared store rather than per-process limiters. [`sessions.py`](../../../../../src/py/vertebra/framework/security/sessions.py)[^src-security-sessions-py] leaves `KVSessionStore` / `SQLSpecSessionStore` account index maintenance non-atomic across concurrent multi-key mutations, [`AsgiWebSocketRegistry`](../../../../../src/py/vertebra/server/_asgi/_ws_bridge.py)[^src-asgi-ws-bridge-py] checks ticket/epoch validity at connect without a background periodic watcher, and [`oauth_accounts.py`](../../../../../src/py/vertebra/framework/auth/oauth_accounts.py)[^src-auth-oauth-accounts-py] relies on a configured protector to encrypt persisted `ProviderTokenSet` payloads.
 
 Current plugin capabilities live in [Framework Subdomains](subdomains.md).
 
@@ -84,3 +115,11 @@ Current plugin capabilities live in [Framework Subdomains](subdomains.md).
 [^src-framework-queues-plugin-py]: `src/py/vertebra/framework/queues/plugin.py` — `QueuePlugin` application binding.
 [^src-framework-stores-py]: `src/py/vertebra/framework/stores.py` — `StoresPlugin` store registration.
 [^src-telemetry-logger-py]: `src/py/vertebra/telemetry/logger.py` — `LoggingConfig.configure_stdlib` root logger setup.
+[^src-security-rate-limit-py]: `src/py/vertebra/framework/security/rate_limit.py` — Trusted-proxy hop extraction and non-empty `trusted_proxies` validation.
+[^src-security-principal-py]: `src/py/vertebra/framework/security/_principal.py` — Evidence trait matching and `CredentialRestrictions` resolution.
+[^src-security-step-up-py]: `src/py/vertebra/framework/security/step_up.py` — `StepUpGrantState.evidence_traits()` `purpose:<x>` contract.
+[^src-security-sessions-py]: `src/py/vertebra/framework/security/sessions.py` — `KVSessionStore` and `SQLSpecSessionStore` account index and `rebind` semantics.
+[^src-server-guards-py]: `src/py/vertebra/server/_guards.py` — Guard `AuthorizationSnapshot` DI override restriction intersection.
+[^src-asgi-ws-bridge-py]: `src/py/vertebra/server/_asgi/_ws_bridge.py` — `AsgiWebSocketRegistry` session tracking without periodic background recheck.
+[^src-auth-oauth-accounts-py]: `src/py/vertebra/framework/auth/oauth_accounts.py` — `OAuthAccountService` account ID generation and `ProviderTokenSet` storage.
+[^src-pyproject-toml]: `pyproject.toml` — Optional `cryptography` dependency extra declaration.

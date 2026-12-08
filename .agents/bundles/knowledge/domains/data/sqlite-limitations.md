@@ -12,6 +12,9 @@ generated:
   by: flow/0.30.1
   at: "2026-11-16T00:30:00Z"
 verified:
+  - by: agent:coordinator
+    at: "2026-12-08T02:15:00Z"
+    commit: 8be11953
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -46,6 +49,12 @@ sources:
   - id: sqlite-driver
     resource: src/py/vertebra/db/adapters/sqlite/driver.py
     title: Python SQLite driver barrel exporting SyncSQLiteDriver and AsyncSQLiteDriver
+  - id: sqlite-queue
+    resource: src/py/vertebra/db/adapters/sqlite/queue.py
+    title: SQLiteQueueStore schema-qualified index DDL and 5-attempt reserve_identity retry loop
+  - id: queue-service
+    resource: src/py/vertebra/framework/queues/service.py
+    title: QueueService reservation rollback, cross-process dedup lookup, and DI arg binding
 ---
 
 # SQLite Native Driver Limitations
@@ -80,6 +89,7 @@ sources:
 - **Single-Call Slot Binding**: `SyncSQLiteDriver` and `AsyncSQLiteDriver` bind `fetch_dicts`, `fetch_rows`, `fetch_value`, and `execute_dml` directly in `_bind_client` and swap them to `_raise_closed` on `close()`. Custom `_client=` test doubles must expose those four methods plus `last_statement_rowid`. `lastrowid` reads `client.last_statement_rowid` (untouched by `execute_many`, `cursor()`, or failed statements) [^sqlite-py-cursor].
 - **Release Benchmark Sample (2026-11-21, 2,000 iterations)**: `point_select_1` sync `0.93 us` vs `sqlite3` `1.56 us`, async `42.8 us` vs `aiosqlite` `84.7 us`; `multi_row_select_10` sync `4.81 us` vs `13.22 us`, async `47.6 us` vs `100.2 us`; `cursor_point_select_1` sync `0.74 us` vs `1.33 us`.
 - **SQLAlchemy `AUTOCOMMIT` Isolation**: [`sqlite.py`](../../../../../src/py/vertebra/extensions/sqlalchemy/dialects/sqlite.py) subclasses SQLAlchemy's `BaseSQLiteDialect`, which allows only `READ UNCOMMITTED` and `SERIALIZABLE`. Passing `isolation_level="AUTOCOMMIT"` raises `ArgumentError`; enable autocommit via `connect_args={"autocommit": True}`.
+- **SQLite Queue Store & `QueueService` Contracts**: [`queue.py`](../../../../../src/py/vertebra/db/adapters/sqlite/queue.py)[^sqlite-queue] emits schema-qualified `CREATE INDEX IF NOT EXISTS schema.idx ON bare_table` DDL and retries contended `reserve_identity` calls up to `5` attempts. [`QueueService`](../../../../../src/py/vertebra/framework/queues/service.py)[^queue-service] rolls back identity reservations if enqueue fails, resolves existing owner `task_id` across processes on dedup conflict, accepts an `envelope=` fallback in `_release_terminal_identity`, binds DI positional arguments cleanly, and guards synchronous `enqueue` paths against coroutine functions.
 
 [^sqlite-worker]: `src/rs/vertebra-sqlite/src/worker.rs::SqlitePool` — WAL multi-reader single-writer connection pool.
 [^sqlite-py-client]: `src/rs/vertebra-sqlite/src/client.rs::SyncSQLiteClient` — Native `SyncSQLiteClient` and `AsyncSQLiteClient` wrappers.
@@ -87,3 +97,5 @@ sources:
 [^sqlite-arrow]: `src/rs/vertebra-sqlite/src/arrow_bridge.rs::select_to_arrow` — SQLite `ArrowCursor` streaming and dynamic schema inference.
 [^sqlite-sync]: `src/py/vertebra/db/adapters/sqlite/_sync.py::SyncSQLiteDriver` — Sync/async SQLite adapter layout, autocommit `execute_tuples`, and native-cursor query path.
 [^sqlite-driver]: `src/py/vertebra/db/adapters/sqlite/driver.py` — Python SQLite driver barrel exporting `SyncSQLiteDriver` and `AsyncSQLiteDriver`.
+[^sqlite-queue]: `src/py/vertebra/db/adapters/sqlite/queue.py` — `SQLiteQueueStore` schema-qualified index DDL and `5`-attempt `reserve_identity` retry loop.
+[^queue-service]: `src/py/vertebra/framework/queues/service.py` — `QueueService` reservation rollback, cross-process dedup lookup, and DI arg binding.

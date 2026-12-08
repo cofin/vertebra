@@ -12,8 +12,11 @@ tags:
 generated:
   by: flow/0.30.1
   at: "2026-11-17T02:30:00Z"
-last_reviewed_commit: 8f9a6a68
+last_reviewed_commit: 8be11953
 verified:
+  - by: agent:coordinator
+    at: "2026-12-08T02:15:00Z"
+    commit: 8be11953
   - by: agent:flow-executor
     at: "2026-11-22T04:55:00Z"
     commit: 8f9a6a68
@@ -60,6 +63,9 @@ sources:
   - id: src-extensions-sqlalchemy-mssql-py
     resource: src/py/vertebra/extensions/sqlalchemy/dialects/mssql.py
     title: SQL Server +vtb dialect version lookup, OUTPUT nextset, and disconnect checks
+  - id: src-extensions-alchemy-native-py
+    resource: src/py/vertebra/extensions/alchemy/native.py
+    title: Native AlchemyPlugin same-thread sync before_send and after_exception hooks
 ---
 
 # Advanced Alchemy & Cache Limitations
@@ -88,6 +94,7 @@ sources:
 - **`PgVector` `__slots__` Adaptation Caveat**: Because [`PgVector`](../../../../../src/py/vertebra/extensions/sqlalchemy/types.py)[^src-extensions-sqlalchemy-types-py] declares `__slots__ = ("column_name", "dimensions")` without overriding `UserDefinedType.adapt()`, SQLAlchemy's `util.constructor_copy` reads `__dict__` when adapting `PgVector(dim)` to [`_PGVectorCast`](../../../../../src/py/vertebra/extensions/sqlalchemy/dialects/postgresql.py)[^src-extensions-sqlalchemy-pg-py] and drops `dimensions` (`None`) on adapted instances until `types.py` sets `render_bind_cast = True` directly or overrides `adapt()`.
 - **`duckdb_engine` DBAPI & `:memory:` Adaptation Caveat**: [`duckdb.py`](../../../../../src/py/vertebra/extensions/sqlalchemy/dialects/duckdb.py)[^src-extensions-sqlalchemy-duckdb-py] requires `duckdb_engine` via `ensure_module` and overrides `connect()`, `do_begin()`, `do_rollback()`, `do_ping()`, `create_connect_args()`, and `DuckDBExecutionContext._log_notices()` because `duckdb_engine.Dialect` hardcodes `duckdb.connect`, `dbapi_connection.closed` / `.begin()`, and `PGExecutionContext_psycopg2` notice inspection, while SQLAlchemy `URL.render_as_string()` percent-encodes `:memory:` into `/%3Amemory%3A` which would otherwise open an on-disk database file.
 - **SQL Server & MySQL Dialect Hooks**: [`mssql.py`](../../../../../src/py/vertebra/extensions/sqlalchemy/dialects/mssql.py)[^src-extensions-sqlalchemy-mssql-py] bounds `nextset()` retries in `MSExecutionContext_vtb.post_exec()` to 16 iterations and falls back from `SERVERPROPERTY('ProductVersion')` to `@@VERSION`; [`mysql.py`](../../../../../src/py/vertebra/extensions/sqlalchemy/dialects/mysql.py)[^src-extensions-sqlalchemy-mysql-py] implements `_detect_charset()` defaulting to `utf8mb4` when a driver does not expose `character_set_name()`.
+- **Native `AlchemyPlugin` Sync Hook Thread Affinity**: [`native.py`](../../../../../src/py/vertebra/extensions/alchemy/native.py)[^src-extensions-alchemy-native-py] runs synchronous `before_send` and `after_exception` lifecycle hooks on the calling thread rather than hopping across worker threads so thread-affine SQLAlchemy sessions commit and roll back safely.
 
 [^src-pyproject]: `pyproject.toml` — Advanced Alchemy `>=1.13.0b5` PyPI dependency floor without upstream git pins.
 [^src-rs-broker]: `src/rs/vertebra-core/src/broker/cache.rs` — Native `SHM_CACHE_MAX_KEY_BYTES` (`128`), inline `856`-byte slots, and overflow ring arena bounds.
@@ -102,3 +109,4 @@ sources:
 [^src-extensions-sqlalchemy-duckdb-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/duckdb.py` — DuckDB `+vtb` dialect bridging `duckdb_engine` onto Vertebra DBAPI.
 [^src-extensions-sqlalchemy-mysql-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/mysql.py` — MySQL `+vtb` dialect error extraction, charset detection, and disconnect checks.
 [^src-extensions-sqlalchemy-mssql-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/mssql.py` — SQL Server `+vtb` dialect version lookup, `OUTPUT` `nextset`, and disconnect checks.
+[^src-extensions-alchemy-native-py]: `src/py/vertebra/extensions/alchemy/native.py` — Native `AlchemyPlugin` same-thread sync `before_send` and `after_exception` hooks.
