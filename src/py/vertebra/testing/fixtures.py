@@ -26,7 +26,6 @@ __all__ = (
     "FixtureFormat",
     "load_fixture",
     "load_fixture_async",
-    "open_fixture",
     "open_fixture_async",
     "open_fixture_sync",
 )
@@ -103,9 +102,6 @@ async def open_fixture_async(
     """
     loader = functools.partial(open_fixture_sync, fixtures_path, fixture_name, encoding=encoding)
     return await anyio.to_thread.run_sync(loader)
-
-
-open_fixture = open_fixture_sync
 
 
 def load_fixture[T](

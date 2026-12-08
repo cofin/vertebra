@@ -12,7 +12,6 @@ from vertebra.testing import (
     FixtureError,
     load_fixture,
     load_fixture_async,
-    open_fixture,
     open_fixture_async,
     open_fixture_sync,
 )
@@ -27,9 +26,8 @@ class UserFixture(msgspec.Struct, frozen=True, gc=False):
     active: bool = True
 
 
-def test_open_fixture_alias_and_format_type() -> None:
-    """Verify ``open_fixture`` aliases ``open_fixture_sync`` and exports ``FixtureFormat``."""
-    assert open_fixture is open_fixture_sync
+def test_fixture_format_type() -> None:
+    """Verify ``FixtureFormat`` exports the supported literal values."""
     fmt: FixtureFormat = "jsonl"
     assert fmt == "jsonl"
 

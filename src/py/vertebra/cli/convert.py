@@ -105,7 +105,7 @@ def litestar(
             include_diff=show_diff,
             exclude=exclude,
         )
-    except (ValueError, FileNotFoundError, OSError) as exc:
+    except (ValueError, FileNotFoundError, OSError, SyntaxError, UnicodeDecodeError) as exc:
         raise CLIError(str(exc), exit_code=EXIT_USER_ERROR) from exc
 
     if json_output:

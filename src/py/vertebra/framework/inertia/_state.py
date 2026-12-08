@@ -34,7 +34,7 @@ MAX_SESSION_FLASH_MESSAGES: Final[int] = 20
 logger = logging.getLogger("vertebra.inertia.state")
 
 
-class InertiaTransientState(msgspec.Struct, gc=False):
+class InertiaTransientState(msgspec.Struct):
     """Per-request Inertia state accumulated via ``share``, ``flash``, ``error``, and ``clear_history``."""
 
     shared: dict[str, Any] = msgspec.field(default_factory=dict)

@@ -103,7 +103,7 @@ class InertiaTypeGenConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional filesystem path where generated Inertia TypeScript definitions are written."""
 
 
-class InertiaConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class InertiaConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Configuration for the Inertia.js v3 middleware, PRG transport, and SSR integration."""
 
     enabled: bool = False
@@ -199,7 +199,7 @@ class InertiaConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         )
 
 
-class DeferredProp(msgspec.Struct, frozen=True, gc=False):
+class DeferredProp(msgspec.Struct, frozen=True):
     """A prop whose value is deferred until a subsequent partial reload."""
 
     resolver: Callable[[], Any]
@@ -212,7 +212,7 @@ class DeferredProp(msgspec.Struct, frozen=True, gc=False):
     """Optional client-side cache expiration timestamp or duration for ``once`` deferred props."""
 
 
-class MergeProp(msgspec.Struct, frozen=True, gc=False):
+class MergeProp(msgspec.Struct, frozen=True):
     """A prop whose value is merged during partial reloads."""
 
     resolver: Callable[[], Any]
@@ -221,14 +221,14 @@ class MergeProp(msgspec.Struct, frozen=True, gc=False):
     """Prepend new items instead of appending when True."""
 
 
-class DeepMergeProp(msgspec.Struct, frozen=True, gc=False):
+class DeepMergeProp(msgspec.Struct, frozen=True):
     """A prop whose value is deep-merged during partial reloads."""
 
     resolver: Callable[[], Any]
     """Callable producing the nested mapping payload to deep-merge."""
 
 
-class OnceProp(msgspec.Struct, frozen=True, gc=False):
+class OnceProp(msgspec.Struct, frozen=True):
     """A prop resolved only once; subsequent requests skip it if cached."""
 
     resolver: Callable[[], Any]
@@ -237,7 +237,7 @@ class OnceProp(msgspec.Struct, frozen=True, gc=False):
     """Optional cache expiration timestamp or duration emitted in ``onceProps`` metadata."""
 
 
-class ScrollProp(msgspec.Struct, frozen=True, gc=False):
+class ScrollProp(msgspec.Struct, frozen=True):
     """A prop carrying infinite-scroll pagination metadata."""
 
     resolver: Callable[[], Any]
@@ -252,14 +252,14 @@ class ScrollProp(msgspec.Struct, frozen=True, gc=False):
     """Previous page number, or None when on the first page."""
 
 
-class OptionalProp(msgspec.Struct, frozen=True, gc=False):
+class OptionalProp(msgspec.Struct, frozen=True):
     """A prop resolved only during partial reloads that explicitly request it."""
 
     resolver: Callable[[], Any]
     """Callable producing the lazily evaluated prop value."""
 
 
-class InertiaResponse(msgspec.Struct, frozen=True, gc=False):
+class InertiaResponse(msgspec.Struct, frozen=True):
     """Value returned by an Inertia page handler."""
 
     component: str
@@ -283,7 +283,7 @@ class InertiaResponse(msgspec.Struct, frozen=True, gc=False):
             msgspec.structs.force_setattr(self, "props", dict(self.props))
 
 
-class InertiaHttpResponse(msgspec.Struct, frozen=True, gc=False):
+class InertiaHttpResponse(msgspec.Struct, frozen=True):
     """HTTP response produced by Inertia middleware."""
 
     status: int = 200

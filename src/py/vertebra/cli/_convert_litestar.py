@@ -6,6 +6,8 @@ import ast
 import difflib
 import fnmatch
 import os
+import tempfile
+import tokenize
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Final, Literal
@@ -130,7 +132,26 @@ def convert_source(
 
     changed = new_source != source
     if changed:
-        ast.parse(new_source, filename=path, type_comments=True)
+        try:
+            ast.parse(new_source, filename=path, type_comments=True)
+        except SyntaxError as exc:
+            diag = ConversionDiagnostic(
+                path=path,
+                line=exc.lineno or 1,
+                column=max((exc.offset or 1) - 1, 0),
+                code="VTB001",
+                severity="unconvertible",
+                message=f"Converted source failed syntax verification: {exc.msg}",
+                suggestion="Inspect the source construct near the reported line and migrate it manually.",
+            )
+            return source, FileConversionResult(
+                path=path,
+                changed=False,
+                written=False,
+                transforms_applied=0,
+                diff="",
+                diagnostics=(*diagnostics, diag),
+            )
 
     diff = _build_diff(source, new_source, path) if include_diff and changed else ""
     result = FileConversionResult(
@@ -167,22 +188,27 @@ def convert_path(
     file_paths = _collect_python_files(target, exclude_patterns)
     results: list[FileConversionResult] = []
 
+    staged: list[tuple[Path, str, str, FileConversionResult]] = []
     for file_path in file_paths:
-        source = file_path.read_text(encoding="utf-8")
+        with file_path.open("rb") as raw_fh:
+            encoding, _ = tokenize.detect_encoding(raw_fh.readline)
+        source = file_path.read_text(encoding=encoding)
         display_path = str(file_path)
         new_source, base_result = convert_source(source, path=display_path, include_diff=include_diff)
+        staged.append((file_path, encoding, new_source, base_result))
 
+    for file_path, encoding, new_source, base_result in staged:
         written = False
         resolved_output: str | None = None
 
         if mode == "in-place" and base_result.changed:
-            file_path.write_text(new_source, encoding="utf-8")
+            _write_text_atomic(file_path, new_source, encoding=encoding)
             written = True
             resolved_output = str(file_path)
         elif mode == "output" and output_dir is not None:
             dest = _resolve_output_destination(target, file_path, output_dir)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(new_source, encoding="utf-8")
+            _write_text_atomic(dest, new_source, encoding=encoding)
             written = True
             resolved_output = str(dest)
 
@@ -202,6 +228,20 @@ def convert_path(
             results.append(base_result)
 
     return _summarize_report(target=target, mode=mode, results=results)
+
+
+def _write_text_atomic(path: Path, content: str, *, encoding: str) -> None:
+    """Write ``content`` to a sibling temporary file and replace ``path`` atomically."""
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as handle:
+            handle.write(content)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
 
 
 class _TextEdit(msgspec.Struct, frozen=True, gc=False):
@@ -1038,8 +1078,7 @@ class _LitestarConverter:
             inner = annotation.value.strip()
             if _string_annotation_skips_request_body(inner):
                 return
-            quote = original[0] if original and original[0] in ("'", '"') else '"'
-            replacement = f"{quote}RequestBody[{inner}]{quote}"
+            replacement = repr(f"RequestBody[{inner}]")
         else:
             replacement = f"RequestBody[{original}]"
 

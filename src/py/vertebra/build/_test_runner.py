@@ -28,7 +28,7 @@ _SKIP_DIRS: frozenset[str] = frozenset({"node_modules", "dist", ".vertebra", ".g
 _TEST_SUFFIXES: tuple[str, ...] = (".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx")
 
 
-class JsTestSuiteOutcome(msgspec.Struct, frozen=True, gc=False):
+class JsTestSuiteOutcome(msgspec.Struct, frozen=True):
     """Structured result from executing a JavaScript/TypeScript test suite."""
 
     runner: _ResolvedRunner

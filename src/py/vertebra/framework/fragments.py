@@ -35,7 +35,7 @@ type FragmentMode = Literal["static", "island"]
 logger = logging.getLogger("vertebra.fragments")
 
 
-class ComponentResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ComponentResponse(msgspec.Struct, frozen=True, kw_only=True):
     """Buffered HTML fragment HTTP response produced by a component or island route handler."""
 
     html: str

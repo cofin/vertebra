@@ -22,6 +22,7 @@ from vertebra.build._typecheck import DEFAULT_TSGO_VERSION, TypecheckConfig, run
 from vertebra.build.tauri import TauriConfig, export_tauri_spa
 from vertebra.cli.errors import CLIError
 from vertebra.cli.theme import console
+from vertebra.utils.serializers import encode_json
 
 __all__ = ("js",)
 
@@ -543,7 +544,7 @@ def _write_pyproject_js(
     for key in ("dependencies", "dev-dependencies"):
         deps = js_data.get(key, [])
         if deps:
-            items = ", ".join(f'"{d}"' for d in deps)
+            items = ", ".join(encode_json(d) for d in deps)
             lines.append(f"{key} = [{items}]")
     lines.extend(preserved_extra)
 

@@ -905,8 +905,16 @@ fn transpile_for_test_runner(path: &Path, source: &str) -> Result<String> {
         ..JsxOptions::default()
     };
 
-    let _transform_result = Transformer::new(&allocator, path, &transform_options)
+    let transform_result = Transformer::new(&allocator, path, &transform_options)
         .build_with_scoping(scoping, &mut ret.program);
+    if !transform_result.diagnostics.is_empty() {
+        let msgs: Vec<String> = transform_result
+            .diagnostics
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        return Err(BundlerError::Transform(msgs.join("; ")));
+    }
 
     let codegen = Codegen::new().build(&ret.program);
     Ok(codegen.code)
@@ -1240,6 +1248,9 @@ fn run_single_test_file(
     let source = match fs::read_to_string(&canonical_file) {
         Ok(s) => s,
         Err(e) => {
+            if bail {
+                bailed.store(true, Ordering::Release);
+            }
             return JsTestFileResult {
                 file: file.to_string(),
                 cases: Vec::new(),
@@ -1255,6 +1266,9 @@ fn run_single_test_file(
     let transpiled = match transpile_for_test_runner(&canonical_file, &source) {
         Ok(code) => code,
         Err(e) => {
+            if bail {
+                bailed.store(true, Ordering::Release);
+            }
             return JsTestFileResult {
                 file: file.to_string(),
                 cases: Vec::new(),
@@ -1267,100 +1281,80 @@ fn run_single_test_file(
         }
     };
 
-    let runtime = match Runtime::new() {
-        Ok(rt) => rt,
-        Err(e) => {
-            return JsTestFileResult {
-                file: file.to_string(),
-                cases: Vec::new(),
-                passed: 0,
-                failed: 0,
-                skipped: 0,
-                duration_ms: file_start.elapsed().as_secs_f64() * 1000.0,
-                file_error: Some(format!("Failed to create QuickJS runtime: {e}")),
-            };
-        }
-    };
-    runtime.set_memory_limit(256 * 1024 * 1024);
-    runtime.set_loader(
-        TestModuleResolver::new(project_root.to_path_buf(), aliases),
-        TestModuleLoader,
-    );
-
-    let ctx = match Context::full(&runtime) {
-        Ok(c) => c,
-        Err(e) => {
-            return JsTestFileResult {
-                file: file.to_string(),
-                cases: Vec::new(),
-                passed: 0,
-                failed: 0,
-                skipped: 0,
-                duration_ms: file_start.elapsed().as_secs_f64() * 1000.0,
-                file_error: Some(format!("Failed to create QuickJS context: {e}")),
-            };
-        }
-    };
-
     let timeout_duration = Duration::from_millis(timeout_ms.max(1));
+    let build_fresh_runtime =
+        || -> std::result::Result<(Runtime, Context, Vec<PlannedTestMeta>), String> {
+            let rt =
+                Runtime::new().map_err(|e| format!("Failed to create QuickJS runtime: {e}"))?;
+            rt.set_memory_limit(256 * 1024 * 1024);
+            rt.set_loader(
+                TestModuleResolver::new(project_root.to_path_buf(), aliases),
+                TestModuleLoader,
+            );
+            let c =
+                Context::full(&rt).map_err(|e| format!("Failed to create QuickJS context: {e}"))?;
+            let load_deadline = Instant::now() + timeout_duration;
+            rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= load_deadline)));
+            let planned_inner: std::result::Result<Vec<PlannedTestMeta>, String> = c.with(|ctx| {
+                ctx.eval::<(), _>(TEST_HARNESS_JS.as_bytes())
+                    .catch(&ctx)
+                    .map_err(|e| {
+                        format!(
+                            "Failed to initialize test harness: {}",
+                            format_caught_error(e)
+                        )
+                    })?;
 
-    // Inject harness and evaluate test file module under an interrupt deadline.
-    let load_deadline = Instant::now() + timeout_duration;
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= load_deadline)));
+                let (_module, promise) =
+                    Module::declare(ctx.clone(), module_name.as_str(), transpiled.as_bytes())
+                        .catch(&ctx)
+                        .map_err(|e| format!("Module declare failed: {}", format_caught_error(e)))?
+                        .eval()
+                        .catch(&ctx)
+                        .map_err(|e| format!("Module eval failed: {}", format_caught_error(e)))?;
 
-    let planned_res: std::result::Result<Vec<PlannedTestMeta>, String> = ctx.with(|ctx| {
-        ctx.eval::<(), _>(TEST_HARNESS_JS.as_bytes())
-            .catch(&ctx)
-            .map_err(|e| {
-                format!(
-                    "Failed to initialize test harness: {}",
-                    format_caught_error(e)
-                )
-            })?;
+                promise.finish::<Value<'_>>().catch(&ctx).map_err(|e| {
+                    format!(
+                        "Module top-level execution failed: {}",
+                        format_caught_error(e)
+                    )
+                })?;
 
-        let (_module, promise) =
-            Module::declare(ctx.clone(), module_name.as_str(), transpiled.as_bytes())
-                .catch(&ctx)
-                .map_err(|e| format!("Module declare failed: {}", format_caught_error(e)))?
-                .eval()
-                .catch(&ctx)
-                .map_err(|e| format!("Module eval failed: {}", format_caught_error(e)))?;
+                let globals: Object<'_> = ctx.globals();
+                let plan_fn: Function<'_> = globals
+                    .get("__vertebra_plan")
+                    .catch(&ctx)
+                    .map_err(|e| format!("Missing __vertebra_plan: {}", format_caught_error(e)))?;
+                let filter_arg = filter.unwrap_or("");
+                let plan_json: String = plan_fn
+                    .call((filter_arg,))
+                    .catch(&ctx)
+                    .map_err(|e| format!("Test planning failed: {}", format_caught_error(e)))?;
 
-        promise.finish::<Value<'_>>().catch(&ctx).map_err(|e| {
-            format!(
-                "Module top-level execution failed: {}",
-                format_caught_error(e)
-            )
-        })?;
+                serde_json::from_str::<Vec<PlannedTestMeta>>(&plan_json)
+                    .map_err(|e| format!("Invalid test plan JSON: {e}"))
+            });
+            rt.set_interrupt_handler(None);
+            match planned_inner {
+                Ok(p) => Ok((rt, c, p)),
+                Err(err_msg) => {
+                    if Instant::now() >= load_deadline {
+                        Err(format!(
+                            "Test file evaluation timed out after {timeout_ms}ms: {err_msg}"
+                        ))
+                    } else {
+                        Err(err_msg)
+                    }
+                }
+            }
+        };
 
-        let globals: Object<'_> = ctx.globals();
-        let plan_fn: Function<'_> = globals
-            .get("__vertebra_plan")
-            .catch(&ctx)
-            .map_err(|e| format!("Missing __vertebra_plan: {}", format_caught_error(e)))?;
-        let filter_arg = filter.unwrap_or("");
-        let plan_json: String = plan_fn
-            .call((filter_arg,))
-            .catch(&ctx)
-            .map_err(|e| format!("Test planning failed: {}", format_caught_error(e)))?;
-
-        serde_json::from_str::<Vec<PlannedTestMeta>>(&plan_json)
-            .map_err(|e| format!("Invalid test plan JSON: {e}"))
-    });
-
-    runtime.set_interrupt_handler(None);
-
-    let planned = match planned_res {
-        Ok(p) => p,
-        Err(err_msg) => {
+    let (mut runtime, mut ctx, planned) = match build_fresh_runtime() {
+        Ok(triple) => triple,
+        Err(message) => {
             if bail {
                 bailed.store(true, Ordering::Release);
             }
-            let message = if Instant::now() >= load_deadline {
-                format!("Test file evaluation timed out after {timeout_ms}ms: {err_msg}")
-            } else {
-                err_msg
-            };
             return JsTestFileResult {
                 file: file.to_string(),
                 cases: Vec::new(),
@@ -1451,6 +1445,7 @@ fn run_single_test_file(
         runtime.set_interrupt_handler(None);
         let case_duration_ms = case_start.elapsed().as_secs_f64() * 1000.0;
 
+        let mut poisoned = runtime.is_job_pending();
         match run_res {
             Ok(outcome) => {
                 if outcome.skipped {
@@ -1474,6 +1469,7 @@ fn run_single_test_file(
                 });
             }
             Err((timed_out, err_msg)) => {
+                poisoned = true;
                 failed_count += 1;
                 if bail {
                     bailed.store(true, Ordering::Release);
@@ -1493,6 +1489,15 @@ fn run_single_test_file(
                     logs: Vec::new(),
                 });
             }
+        }
+        if poisoned
+            && !(bail && bailed.load(Ordering::Acquire))
+            && let Ok((fresh_rt, fresh_ctx, _)) = build_fresh_runtime()
+        {
+            drop(ctx);
+            drop(runtime);
+            runtime = fresh_rt;
+            ctx = fresh_ctx;
         }
     }
 

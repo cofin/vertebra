@@ -20,7 +20,6 @@ from vertebra.testing.fixtures import (
     FixtureFormat,
     load_fixture,
     load_fixture_async,
-    open_fixture,
     open_fixture_async,
     open_fixture_sync,
 )
@@ -35,7 +34,6 @@ __all__ = (
     "create_test_client",
     "load_fixture",
     "load_fixture_async",
-    "open_fixture",
     "open_fixture_async",
     "open_fixture_sync",
 )

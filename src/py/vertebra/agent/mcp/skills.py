@@ -920,7 +920,7 @@ class SkillCatalog:
                         )
                         continue
                     by_name[skill.name] = (skill, async_src)
-                    wire[skill.resource_path or skill.name] = (skill, async_src)
+                    wire.setdefault(skill.resource_path or skill.name, (skill, async_src))
             else:
                 static_skills = self._per_source_static.get(id(src), ())
                 for skill in static_skills:
@@ -1000,7 +1000,7 @@ class SkillCatalog:
                         skill.name,
                         src,
                     )
-                wire[skill.resource_path or skill.name] = skill
+                wire.setdefault(skill.resource_path or skill.name, skill)
         self._per_source_static = per_source
         self._wire_source_changed = wire != self._wire_source_skills
         self._wire_source_skills = wire

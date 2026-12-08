@@ -17,7 +17,7 @@ from vertebra.cache._keys import parse_url_scheme
 __all__ = ("A2AConfig",)
 
 
-class A2AConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class A2AConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Configuration options for the A2A 1.0 service."""
 
     path: str = "/a2a"

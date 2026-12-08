@@ -23,6 +23,8 @@ use tar::{Archive, EntryType};
 
 const DEFAULT_REGISTRY_URL: &str = "https://registry.npmjs.org";
 const MAX_EXTRACT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_EXTRACT_ENTRIES: usize = 50_000;
+const MAX_TARBALL_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Configuration for native npm dependency installation.
@@ -285,30 +287,35 @@ struct RegistryDist {
     integrity: Option<String>,
 }
 
-/// Validate an npm package name to prevent path traversal inside `node_modules/`.
+fn is_valid_npm_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.starts_with('.')
+        && !seg.starts_with('_')
+        && seg != "."
+        && seg != ".."
+        && !seg.contains("..")
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
+/// Validate an npm package name against strict URL-safe segment rules to prevent traversal and URL injection.
 fn validate_package_name(name: &str) -> Result<()> {
-    if name.is_empty() || name.contains('\\') || name.starts_with('/') || name.ends_with('/') {
+    if name.is_empty() || name.len() > 214 {
         return Err(BundlerError::Npm(format!(
             "Invalid npm package name: '{name}'"
         )));
     }
-    if name.starts_with('@') {
-        let mut parts = name.split('/');
+    if let Some(rest) = name.strip_prefix('@') {
+        let mut parts = rest.split('/');
         let scope = parts.next().unwrap_or("");
         let pkg = parts.next().unwrap_or("");
-        if parts.next().is_some()
-            || scope.len() <= 1
-            || pkg.is_empty()
-            || scope.contains("..")
-            || pkg == "."
-            || pkg == ".."
-            || pkg.contains("..")
-        {
+        if parts.next().is_some() || !is_valid_npm_segment(scope) || !is_valid_npm_segment(pkg) {
             return Err(BundlerError::Npm(format!(
                 "Invalid scoped npm package name: '{name}'"
             )));
         }
-    } else if name.contains('/') || name == "." || name == ".." || name.contains("..") {
+    } else if !is_valid_npm_segment(name) {
         return Err(BundlerError::Npm(format!(
             "Invalid npm package name: '{name}'"
         )));
@@ -537,13 +544,24 @@ fn npm_comparator_to_semver_clauses(token: &str) -> Result<Vec<String>> {
     } = parse_partial_version(rest)?;
     let suffix_ref = suffix.as_deref();
 
+    let checked_inc = |val: u64, label: &str| -> Result<u64> {
+        val.checked_add(1)
+            .ok_or_else(|| BundlerError::Npm(format!("Semver {label} component overflow: {val}")))
+    };
+
     let clauses = match op {
         "" | "=" => match (minor, patch) {
             (Some(m), Some(p)) => {
                 vec![format!("={}", format_full_version(major, m, p, suffix_ref))]
             }
-            (Some(m), None) => vec![format!(">={major}.{m}.0"), format!("<{major}.{}.0", m + 1)],
-            (None, _) => vec![format!(">={major}.0.0"), format!("<{}.0.0", major + 1)],
+            (Some(m), None) => vec![
+                format!(">={major}.{m}.0"),
+                format!("<{major}.{}.0", checked_inc(m, "minor")?),
+            ],
+            (None, _) => vec![
+                format!(">={major}.0.0"),
+                format!("<{}.0.0", checked_inc(major, "major")?),
+            ],
         },
         "^" => match (minor, patch) {
             (Some(m), Some(p)) => {
@@ -551,19 +569,34 @@ fn npm_comparator_to_semver_clauses(token: &str) -> Result<Vec<String>> {
             }
             (Some(m), None) => {
                 if major == 0 {
-                    vec![format!(">=0.{m}.0"), format!("<0.{}.0", m + 1)]
+                    vec![
+                        format!(">=0.{m}.0"),
+                        format!("<0.{}.0", checked_inc(m, "minor")?),
+                    ]
                 } else {
-                    vec![format!(">={major}.{m}.0"), format!("<{}.0.0", major + 1)]
+                    vec![
+                        format!(">={major}.{m}.0"),
+                        format!("<{}.0.0", checked_inc(major, "major")?),
+                    ]
                 }
             }
-            (None, _) => vec![format!(">={major}.0.0"), format!("<{}.0.0", major + 1)],
+            (None, _) => vec![
+                format!(">={major}.0.0"),
+                format!("<{}.0.0", checked_inc(major, "major")?),
+            ],
         },
         "~" => match (minor, patch) {
             (Some(m), Some(p)) => {
                 vec![format!("~{}", format_full_version(major, m, p, suffix_ref))]
             }
-            (Some(m), None) => vec![format!(">={major}.{m}.0"), format!("<{major}.{}.0", m + 1)],
-            (None, _) => vec![format!(">={major}.0.0"), format!("<{}.0.0", major + 1)],
+            (Some(m), None) => vec![
+                format!(">={major}.{m}.0"),
+                format!("<{major}.{}.0", checked_inc(m, "minor")?),
+            ],
+            (None, _) => vec![
+                format!(">={major}.0.0"),
+                format!("<{}.0.0", checked_inc(major, "major")?),
+            ],
         },
         ">=" => match (minor, patch) {
             (Some(m), Some(p)) => vec![format!(
@@ -578,15 +611,15 @@ fn npm_comparator_to_semver_clauses(token: &str) -> Result<Vec<String>> {
                 "<={}",
                 format_full_version(major, m, p, suffix_ref)
             )],
-            (Some(m), None) => vec![format!("<{major}.{}.0", m + 1)],
-            (None, _) => vec![format!("<{}.0.0", major + 1)],
+            (Some(m), None) => vec![format!("<{major}.{}.0", checked_inc(m, "minor")?)],
+            (None, _) => vec![format!("<{}.0.0", checked_inc(major, "major")?)],
         },
         ">" => match (minor, patch) {
             (Some(m), Some(p)) => {
                 vec![format!(">{}", format_full_version(major, m, p, suffix_ref))]
             }
-            (Some(m), None) => vec![format!(">={major}.{}.0", m + 1)],
-            (None, _) => vec![format!(">={}.0.0", major + 1)],
+            (Some(m), None) => vec![format!(">={major}.{}.0", checked_inc(m, "minor")?)],
+            (None, _) => vec![format!(">={}.0.0", checked_inc(major, "major")?)],
         },
         "<" => match (minor, patch) {
             (Some(m), Some(p)) => {
@@ -636,8 +669,18 @@ pub(crate) fn matches_npm_range(version: &Version, range: &str) -> Result<bool> 
                     "<={}",
                     format_full_version(r.major, m, p, r.suffix.as_deref())
                 )),
-                (Some(m), None) => clauses.push(format!("<{}.{}.0", r.major, m + 1)),
-                (None, _) => clauses.push(format!("<{}.0.0", r.major + 1)),
+                (Some(m), None) => {
+                    let next_m = m.checked_add(1).ok_or_else(|| {
+                        BundlerError::Npm(format!("Semver minor component overflow: {m}"))
+                    })?;
+                    clauses.push(format!("<{}.{next_m}.0", r.major));
+                }
+                (None, _) => {
+                    let next_maj = r.major.checked_add(1).ok_or_else(|| {
+                        BundlerError::Npm(format!("Semver major component overflow: {}", r.major))
+                    })?;
+                    clauses.push(format!("<{next_maj}.0.0"));
+                }
             }
         } else {
             let raw_tokens: Vec<&str> = branch.split_whitespace().collect();
@@ -704,20 +747,59 @@ fn extract_tarball_safely_with_limit(
     target_dir: &Path,
     max_extract_bytes: u64,
 ) -> Result<()> {
+    let parent_dir = target_dir.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent_dir)?;
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_name = target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pkg");
+    let staging_dir = parent_dir.join(format!(".{base_name}.{}.{seq}.tmp", std::process::id()));
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    fs::create_dir_all(&staging_dir)?;
+
+    let extract_res = extract_tarball_into_dir(tarball_bytes, &staging_dir, max_extract_bytes);
+    if let Err(err) = extract_res {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
     if target_dir.exists() {
         fs::remove_dir_all(target_dir)?;
     }
-    fs::create_dir_all(target_dir)?;
+    if let Err(err) = fs::rename(&staging_dir, target_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err.into());
+    }
+    Ok(())
+}
 
-    let gz = GzDecoder::new(tarball_bytes);
+fn extract_tarball_into_dir(
+    tarball_bytes: &[u8],
+    target_dir: &Path,
+    max_extract_bytes: u64,
+) -> Result<()> {
+    let stream_cap = max_extract_bytes
+        .saturating_mul(2)
+        .saturating_add(4 * 1024 * 1024);
+    let gz = GzDecoder::new(tarball_bytes).take(stream_cap);
     let mut archive = Archive::new(gz);
     let entries = archive
         .entries()
         .map_err(|e| BundlerError::Npm(format!("Failed to read tarball entries: {e}")))?;
 
     let mut extracted_bytes: u64 = 0;
+    let mut entry_count: usize = 0;
 
     for entry_res in entries {
+        entry_count += 1;
+        if entry_count > MAX_EXTRACT_ENTRIES {
+            return Err(BundlerError::Npm(format!(
+                "Tarball entry count limit exceeded ({MAX_EXTRACT_ENTRIES} entries)"
+            )));
+        }
         let entry =
             entry_res.map_err(|e| BundlerError::Npm(format!("Corrupt tarball entry: {e}")))?;
         let entry_type = entry.header().entry_type();
@@ -1293,26 +1375,37 @@ async fn resolve_dependency_graph(
 ) -> Result<BTreeMap<String, NpmResolvedPackage>> {
     let mut resolved: BTreeMap<String, NpmResolvedPackage> = BTreeMap::new();
     let mut packument_cache: BTreeMap<String, RegistryPackument> = BTreeMap::new();
-    let mut constraints: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut visited: HashSet<(String, String)> = HashSet::new();
-    let mut queue: VecDeque<(String, String)> = root_deps
+    let mut constraints: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut queue: VecDeque<(String, String, String)> = root_deps
         .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
+        .map(|(k, v)| (String::new(), k.clone(), v.clone()))
         .collect();
 
-    while let Some((name, range)) = queue.pop_front() {
+    while let Some((source, name, range)) = queue.pop_front() {
         validate_package_name(&name)?;
-        if !visited.insert((name.clone(), range.clone())) {
+        if !source.is_empty() && !resolved.contains_key(&source) {
+            continue;
+        }
+        if let Some(src_pkg) = resolved.get(&source)
+            && src_pkg.dependencies.get(&name) != Some(&range)
+        {
             continue;
         }
 
         let pkg_constraints = constraints.entry(name.clone()).or_default();
-        if !pkg_constraints.contains(&range) {
-            pkg_constraints.push(range.clone());
+        let inserted_or_changed = pkg_constraints.get(&source) != Some(&range);
+        pkg_constraints.insert(source, range);
+        let mut active_constraints: Vec<String> = Vec::new();
+        for c in pkg_constraints.values() {
+            if !active_constraints.contains(c) {
+                active_constraints.push(c.clone());
+            }
         }
-        let active_constraints = pkg_constraints.clone();
 
         if let Some(already) = resolved.get(&name) {
+            if !inserted_or_changed {
+                continue;
+            }
             let ver = Version::parse(&already.version).map_err(|e| {
                 BundlerError::Npm(format!("Invalid version '{}': {e}", already.version))
             })?;
@@ -1326,7 +1419,7 @@ async fn resolve_dependency_graph(
         }
 
         // Reuse locked entry if it satisfies all active constraints and has valid sha512 integrity.
-        if let Some(locked_pkg) = existing_locked.get(&name)
+        let selected_pkg = if let Some(locked_pkg) = existing_locked.get(&name)
             && let Ok(ver) = Version::parse(&locked_pkg.version)
             && version_satisfies_all(
                 &ver,
@@ -1337,39 +1430,46 @@ async fn resolve_dependency_graph(
             .unwrap_or(false)
             && locked_pkg.integrity.starts_with("sha512-")
         {
-            for (dep_name, dep_range) in &locked_pkg.dependencies {
-                queue.push_back((dep_name.clone(), dep_range.clone()));
+            locked_pkg.clone()
+        } else {
+            if !packument_cache.contains_key(&name) {
+                let pack = fetch_packument(client, registry_url, &name).await?;
+                packument_cache.insert(name.clone(), pack);
             }
-            resolved.insert(name, locked_pkg.clone());
-            continue;
-        }
 
-        if !packument_cache.contains_key(&name) {
-            let pack = fetch_packument(client, registry_url, &name).await?;
-            packument_cache.insert(name.clone(), pack);
-        }
+            let packument = &packument_cache[&name];
+            let meta = select_version_from_packument(&name, &active_constraints, packument)?;
+            let integrity = meta.dist.integrity.clone().unwrap_or_default();
+            if !integrity.starts_with("sha512-") {
+                return Err(BundlerError::Npm(format!(
+                    "Package '{}@{}' is missing a sha512 SRI integrity digest",
+                    name, meta.version
+                )));
+            }
 
-        let packument = &packument_cache[&name];
-        let meta = select_version_from_packument(&name, &active_constraints, packument)?;
-        let integrity = meta.dist.integrity.clone().unwrap_or_default();
-        if !integrity.starts_with("sha512-") {
-            return Err(BundlerError::Npm(format!(
-                "Package '{}@{}' is missing a sha512 SRI integrity digest",
-                name, meta.version
-            )));
-        }
-
-        let pkg = NpmResolvedPackage {
-            name: name.clone(),
-            version: meta.version.clone(),
-            integrity,
-            resolved_url: meta.dist.tarball.clone(),
-            dependencies: meta.dependencies.clone(),
+            NpmResolvedPackage {
+                name: name.clone(),
+                version: meta.version.clone(),
+                integrity,
+                resolved_url: meta.dist.tarball.clone(),
+                dependencies: meta.dependencies.clone(),
+            }
         };
-        for (dep_name, dep_range) in &pkg.dependencies {
-            queue.push_back((dep_name.clone(), dep_range.clone()));
+
+        if let Some(prev_pkg) = resolved.get(&name)
+            && prev_pkg.version != selected_pkg.version
+        {
+            for old_dep in prev_pkg.dependencies.keys() {
+                if let Some(dep_map) = constraints.get_mut(old_dep) {
+                    dep_map.remove(&name);
+                }
+            }
         }
-        resolved.insert(name, pkg);
+
+        for (dep_name, dep_range) in &selected_pkg.dependencies {
+            queue.push_back((name.clone(), dep_name.clone(), dep_range.clone()));
+        }
+        resolved.insert(name, selected_pkg);
     }
 
     // Retain only packages reachable from root_deps so re-resolved versions do not leave orphans.
@@ -1392,7 +1492,21 @@ async fn resolve_dependency_graph(
 
 async fn download_tarball(client: &reqwest::Client, pkg: &NpmResolvedPackage) -> Result<Vec<u8>> {
     let safe_url = redact_url(&pkg.resolved_url);
-    let resp = client.get(&pkg.resolved_url).send().await.map_err(|e| {
+    let parsed_url = reqwest::Url::parse(&pkg.resolved_url).map_err(|e| {
+        BundlerError::Npm(format!(
+            "Invalid tarball URL '{safe_url}' for '{}@{}': {e}",
+            pkg.name, pkg.version
+        ))
+    })?;
+    if !matches!(parsed_url.scheme(), "http" | "https") {
+        return Err(BundlerError::Npm(format!(
+            "Refusing tarball URL with unsupported scheme '{}' for '{}@{}'",
+            parsed_url.scheme(),
+            pkg.name,
+            pkg.version
+        )));
+    }
+    let mut resp = client.get(parsed_url).send().await.map_err(|e| {
         BundlerError::Npm(format!(
             "Failed to download tarball for '{}@{}' from '{safe_url}': {}",
             pkg.name,
@@ -1407,15 +1521,32 @@ async fn download_tarball(client: &reqwest::Client, pkg: &NpmResolvedPackage) ->
             pkg.name, pkg.version
         )));
     }
-    let bytes = resp.bytes().await.map_err(|e| {
+    if let Some(len) = resp.content_length()
+        && len > MAX_TARBALL_DOWNLOAD_BYTES
+    {
+        return Err(BundlerError::Npm(format!(
+            "Tarball for '{}@{}' exceeds download limit ({MAX_TARBALL_DOWNLOAD_BYTES} bytes)",
+            pkg.name, pkg.version
+        )));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
         BundlerError::Npm(format!(
             "Failed reading tarball body for '{}@{}': {}",
             pkg.name,
             pkg.version,
             e.without_url()
         ))
-    })?;
-    Ok(bytes.to_vec())
+    })? {
+        if (out.len() as u64).saturating_add(chunk.len() as u64) > MAX_TARBALL_DOWNLOAD_BYTES {
+            return Err(BundlerError::Npm(format!(
+                "Tarball for '{}@{}' exceeds download limit ({MAX_TARBALL_DOWNLOAD_BYTES} bytes)",
+                pkg.name, pkg.version
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 fn write_cache_atomic(cache_path: &Path, bytes: &[u8]) -> Result<()> {

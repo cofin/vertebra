@@ -26,7 +26,7 @@ __all__ = (
 )
 
 
-class InertiaRedirect(msgspec.Struct, frozen=True, gc=False):
+class InertiaRedirect(msgspec.Struct, frozen=True):
     """Same-origin Inertia redirect emitting 307/303 or 409 ``X-Inertia-Redirect`` for fragment targets."""
 
     request: Any
@@ -83,7 +83,7 @@ class InertiaRedirect(msgspec.Struct, frozen=True, gc=False):
         return Response(status=self.status, body=b"", headers=pairs)
 
 
-class InertiaBack(msgspec.Struct, frozen=True, gc=False):
+class InertiaBack(msgspec.Struct, frozen=True):
     """Inertia redirect navigating back to the request ``Referer`` with safe same-origin fallback."""
 
     request: Any
@@ -145,7 +145,7 @@ class InertiaBack(msgspec.Struct, frozen=True, gc=False):
         return Response(status=self.status, body=b"", headers=pairs)
 
 
-class InertiaExternalRedirect(msgspec.Struct, frozen=True, gc=False):
+class InertiaExternalRedirect(msgspec.Struct, frozen=True):
     """External redirect emitting 409 ``X-Inertia-Location`` for Inertia XHRs or 307/303 ``Location`` otherwise."""
 
     request: Any
@@ -401,11 +401,18 @@ def _header_dict_to_str_pairs(headers: Mapping[str, str], extra_set_cookie: str 
     return pairs
 
 
+def _encode_header_value_latin1(value: str) -> bytes:
+    """Encode an HTTP header value into latin-1, percent-encoding non-ASCII characters first."""
+    if value.isascii():
+        return value.encode("ascii")
+    return urllib.parse.quote(value, safe="!#$&'()*+,/:;=?@[]~-._% ;\"<>").encode("ascii")
+
+
 def _header_dict_to_bytes_pairs(headers: Mapping[str, str], extra_set_cookie: str | None) -> list[tuple[bytes, bytes]]:
     """Convert header mapping and optional extra Set-Cookie into latin-1 byte pairs."""
-    pairs = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()]
+    pairs = [(k.encode("latin-1"), _encode_header_value_latin1(v)) for k, v in headers.items()]
     if extra_set_cookie is not None:
-        pairs.append((b"Set-Cookie", extra_set_cookie.encode("latin-1")))
+        pairs.append((b"Set-Cookie", _encode_header_value_latin1(extra_set_cookie)))
     return pairs
 
 
@@ -422,8 +429,8 @@ def _is_inertia_409_redirect(response: Response) -> bool:
 
 def _append_set_cookie_if_missing(response: Response, cookie_header: str) -> None:
     """Append ``Set-Cookie`` onto ``response`` unless an identical header value is already present."""
-    encoded = cookie_header.encode("latin-1")
+    encoded = _encode_header_value_latin1(cookie_header)
     for name_bytes, val_bytes in response.headers:
         if name_bytes.lower() == b"set-cookie" and val_bytes == encoded:
             return
-    response.append_header("Set-Cookie", cookie_header)
+    response.append_header("Set-Cookie", encoded.decode("ascii"))

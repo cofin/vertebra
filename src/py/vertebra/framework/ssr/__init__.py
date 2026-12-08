@@ -81,7 +81,7 @@ class SSRRenderTimeoutError(TimeoutError):
     """Raised when a native QuickJS or sidecar SSR render exceeds its configured deadline."""
 
 
-class SSRFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class SSRFrame(msgspec.Struct, frozen=True, kw_only=True):
     """Length-prefixed binary frame for SSR IPC communication."""
 
     component: str
@@ -137,7 +137,7 @@ class SSRConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Cooldown in seconds before an open circuit allows a half-open probe."""
 
 
-class SSRResult(msgspec.Struct, frozen=True, gc=False):
+class SSRResult(msgspec.Struct, frozen=True):
     """Result of an SSR render operation."""
 
     html: str = ""

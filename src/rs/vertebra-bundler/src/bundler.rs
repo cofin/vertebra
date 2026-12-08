@@ -402,8 +402,16 @@ fn transform_internal(
     // Run the OXC transformer using configured target
     let transform_options =
         TransformOptions::from_target(target).map_err(BundlerError::Transform)?;
-    let _transform_result = Transformer::new(&allocator, Path::new(path), &transform_options)
+    let transform_result = Transformer::new(&allocator, Path::new(path), &transform_options)
         .build_with_scoping(scoping, &mut ret.program);
+    if !transform_result.diagnostics.is_empty() {
+        let msgs: Vec<String> = transform_result
+            .diagnostics
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        return Err(BundlerError::Transform(msgs.join("; ")));
+    }
 
     // Generate output code
     let source_map_path = if sourcemap {

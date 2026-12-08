@@ -385,7 +385,7 @@ _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 type _Path = tuple[str, ...]
 
 
-class _Package(msgspec.Struct, frozen=True, gc=False):
+class _Package(msgspec.Struct, frozen=True):
     skill: Skill
     root: _Path
     frontmatter: dict[str, Any]
@@ -394,7 +394,7 @@ class _Package(msgspec.Struct, frozen=True, gc=False):
     source: AsyncSkillSource | None = None
 
 
-class _PackageIndex(msgspec.Struct, frozen=True, gc=False):
+class _PackageIndex(msgspec.Struct, frozen=True):
     """Packages and derived maps built once per catalog generation."""
 
     generation: int
@@ -406,7 +406,7 @@ class _PackageIndex(msgspec.Struct, frozen=True, gc=False):
     resources: tuple[ResourceEntry, ...]
 
 
-class _Visible(msgspec.Struct, frozen=True, gc=False):
+class _Visible(msgspec.Struct, frozen=True):
     """Packages and file map visible to one caller."""
 
     packages: tuple[_Package, ...]

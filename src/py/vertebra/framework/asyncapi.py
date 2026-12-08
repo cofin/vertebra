@@ -73,7 +73,7 @@ class AsyncOperationDef(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional message keys inside the target channel referenced by this operation."""
 
 
-class AsyncChannelDef(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class AsyncChannelDef(msgspec.Struct, frozen=True, kw_only=True):
     """AsyncAPI 3.0.0 channel definition for WebSocket, SSE, or pub/sub topics."""
 
     address: str

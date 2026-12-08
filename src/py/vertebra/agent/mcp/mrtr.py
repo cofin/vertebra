@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import hashlib
 import hmac
@@ -13,14 +12,16 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from datetime import date, datetime
 from threading import Lock
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, TypeGuard, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, TypeGuard, cast, runtime_checkable
 from urllib.parse import urlsplit
 
+import anyio
 import msgspec
 
 from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext, current_agent_context
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -45,7 +46,7 @@ CONTINUATION_CONTEXT_KEY: Final = "mcp.continuation"
 CONFIRMED_ACTION_CONTEXT_KEY: Final = "mcp.confirmed_action"
 
 
-class MCPInputRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
+class MCPInputRequest(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     """One MCP server-to-client request carried in a continuation result."""
 
     method: Literal["elicitation/create", "roots/list", "sampling/createMessage"]
@@ -54,7 +55,7 @@ class MCPInputRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_
     """Optional JSON-RPC parameter mapping for the input request."""
 
 
-class MCPInputRequired(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class MCPInputRequired(msgspec.Struct, frozen=True, kw_only=True):
     """Describe a follow-up round returned by an MCP action."""
 
     input_requests: dict[str, MCPInputRequest] = msgspec.field(default_factory=dict)
@@ -65,7 +66,7 @@ class MCPInputRequired(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Validated client responses already collected across earlier rounds."""
 
 
-class MCPStepContinuation(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class MCPStepContinuation(msgspec.Struct, frozen=True, kw_only=True):
     """Validated application state and input available for a resumed action."""
 
     input_responses: dict[str, dict[str, Any]]
@@ -176,10 +177,18 @@ class CacheMRTRStore:
         key_prefix: str = "vtb:mcp:mrtr:",
         clock: Callable[[], float] = time.time,
     ) -> None:
+        if getattr(store, "_l1", None) is not None:
+            msg = "CacheMRTRStore does not support tiered L1+L2 AsyncCacheStore; use a single-level atomic store"
+            raise ImproperConfigurationError(msg)
         self._store = store
         self._key_prefix = key_prefix
         self._clock = clock
-        self._lock = asyncio.Lock()
+        self._lock: anyio.Lock | None = None
+
+    def _get_lock(self) -> anyio.Lock:
+        if self._lock is None:
+            self._lock = anyio.Lock()
+        return self._lock
 
     async def issue(self, identifier: str, record: MCPContinuationRecord, ttl_seconds: float) -> bool:
         """Insert a continuation record only if absent with the requested TTL."""
@@ -190,14 +199,21 @@ class CacheMRTRStore:
     async def consume(self, identifier: str) -> MCPContinuationRecord | None:
         """Atomically remove and return an unexpired continuation record, or None."""
         key = f"{self._key_prefix}{identifier}"
-        async with self._lock:
-            raw = await maybe_await(self._store.get(key))
+        getdel_fn = getattr(self._store, "getdel", None) or getattr(self._store, "pop", None)
+        if callable(getdel_fn):
+            raw = await maybe_await(getdel_fn(key))
             if raw is None:
                 return None
-            removed = await maybe_await(self._store.delete(key))
-            if not removed:
-                return None
-        record = decode_json(raw, type=MCPContinuationRecord)
+        else:
+            async with self._get_lock():
+                raw = await maybe_await(self._store.get(key))
+                if raw is None:
+                    return None
+                removed = await maybe_await(self._store.delete(key))
+                if not removed:
+                    return None
+        payload_raw = raw if isinstance(raw, (bytes, str)) else bytes(cast("Any", raw))
+        record = decode_json(payload_raw, type=MCPContinuationRecord)
         return record if record.expires_at > self._clock() else None
 
 

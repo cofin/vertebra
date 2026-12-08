@@ -185,14 +185,15 @@ class StdioIPCTransport:
         future: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[req_id] = future
 
-        frame_dict = {"id": req_id, **payload}
+        frame_dict = {**payload, "id": req_id}
         frame_bytes = encode_json_bytes(frame_dict) + b"\n"
         effective_timeout = self._default_timeout if timeout is None else float(timeout)
+        deadline = loop.time() + effective_timeout
 
-        try:
+        async def _write_frame() -> None:
             write_lock = self._get_write_lock()
             async with write_lock:
-                if process.stdin.is_closing():
+                if process.stdin is None or process.stdin.is_closing():
                     raise IPCWorkerCrashError(
                         "SSR stdio worker stdin is closed",
                         returncode=process.returncode,
@@ -208,8 +209,18 @@ class StdioIPCTransport:
                         stderr_tail=tuple(self._stderr_lines),
                     ) from exc
 
+        try:
             try:
-                return await asyncio.wait_for(future, timeout=effective_timeout)
+                await asyncio.wait_for(_write_frame(), timeout=max(0.0, deadline - loop.time()))
+            except TimeoutError as exc:
+                msg = f"SSR IPC request {req_id} timed out after {effective_timeout:.3f}s"
+                raise IPCTimeoutError(msg) from exc
+            remaining = deadline - loop.time()
+            if remaining <= 0.0:
+                msg = f"SSR IPC request {req_id} timed out after {effective_timeout:.3f}s"
+                raise IPCTimeoutError(msg)
+            try:
+                return await asyncio.wait_for(future, timeout=remaining)
             except TimeoutError as exc:
                 msg = f"SSR IPC request {req_id} timed out after {effective_timeout:.3f}s"
                 raise IPCTimeoutError(msg) from exc
@@ -240,6 +251,13 @@ class StdioIPCTransport:
                         await process.wait()
 
         await self._cancel_reader_tasks()
+        start_lock = self._start_lock
+        if start_lock is not None:
+            async with start_lock:
+                straggler = self._process
+                self._process = None
+                await self._terminate_process_if_alive(straggler)
+                await self._cancel_reader_tasks()
 
     def terminate_sync(self) -> None:
         """Synchronously terminate the active worker subprocess during non-async teardown."""
@@ -323,6 +341,10 @@ class StdioIPCTransport:
             env=merged_env,
             limit=self._max_line_bytes,
         )
+        if self._closed:
+            await self._terminate_process_if_alive(process)
+            msg = "StdioIPCTransport has been closed"
+            raise IPCError(msg)
         self._process = process
         self._stdout_task = asyncio.create_task(self._read_stdout_loop(process))
         self._stderr_task = asyncio.create_task(self._drain_stderr_loop(process))
@@ -347,7 +369,7 @@ class StdioIPCTransport:
                 if not isinstance(message, dict):
                     continue
                 req_id = message.get("id")
-                if not isinstance(req_id, int):
+                if type(req_id) is not int:
                     continue
                 future = self._pending.pop(req_id, None)
                 if future is None or future.done():
@@ -385,13 +407,43 @@ class StdioIPCTransport:
         stderr = process.stderr
         if stderr is None:
             return
+        max_len = min(self._max_line_bytes, 16384)
+        buf = bytearray()
+        truncated = False
         try:
             while True:
-                line = await stderr.readline()
-                if not line:
+                chunk = await stderr.read(4096)
+                if not chunk:
+                    if buf:
+                        decoded = bytes(buf).decode("utf-8", errors="replace").rstrip("\r")
+                        self._stderr_lines.append(decoded)
                     break
-                decoded = line.decode("utf-8", errors="replace").rstrip("\r\n")
-                self._stderr_lines.append(decoded)
+                start = 0
+                while True:
+                    nl = chunk.find(b"\n", start)
+                    if nl == -1:
+                        tail = chunk[start:]
+                        if len(buf) < max_len:
+                            room = max_len - len(buf)
+                            buf.extend(tail[:room])
+                            if len(tail) > room:
+                                truncated = True
+                        else:
+                            truncated = True
+                        break
+                    part = chunk[start:nl]
+                    if len(buf) < max_len:
+                        room = max_len - len(buf)
+                        buf.extend(part[:room])
+                        if len(part) > room:
+                            truncated = True
+                    decoded = bytes(buf).decode("utf-8", errors="replace").rstrip("\r")
+                    if truncated:
+                        decoded = f"{decoded}... [truncated]"
+                    self._stderr_lines.append(decoded)
+                    buf.clear()
+                    truncated = False
+                    start = nl + 1
         except asyncio.CancelledError:
             raise
         except Exception:

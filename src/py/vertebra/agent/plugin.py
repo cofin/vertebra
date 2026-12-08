@@ -59,7 +59,7 @@ __all__ = [
 ]
 
 
-class AgentPluginConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class AgentPluginConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Configuration options for mounting the agentic harness."""
 
     mcp: MCPConfig | None = msgspec.field(default_factory=MCPConfig)
