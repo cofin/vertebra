@@ -435,7 +435,7 @@ class SseStreamBroker:
         on_detach: Callable[[str], None] | None = None,
         evict_on_detach: bool = False,
         end_on_pause: bool = False,
-    ) -> SseAttachStream:
+    ) -> StreamBody:
         """Hand a stream to its HTTP response as an encoded SSE byte iterator.
 
         The iterator yields each ``prelude`` frame, then the replay for ``replay``,

@@ -11,6 +11,7 @@ from anyio.streams.memory import MemoryObjectSendStream
 
 from tests.unit.agent.core._sse_doubles import _drain, _run_threads, _take
 from vertebra.agent.core.sse import (
+    SseAttachStream,
     SseByteStream,
     SseEventIdSequence,
     SseFrame,
@@ -635,13 +636,20 @@ async def test_sse_broker_open_stream_replay_keepalive_limits_and_cleanup() -> N
     assert broker.owner_stream_count("owner-a") == 0
 
 
+def _attach_stream(broker: SseStreamBroker, *args: Any, **kwargs: Any) -> SseAttachStream:
+    """Attach to an in-memory broker and verify it returns an ``SseAttachStream``."""
+    stream = broker.attach(*args, **kwargs)
+    assert isinstance(stream, SseAttachStream)
+    return stream
+
+
 @pytest.mark.anyio
 async def test_attach_yields_prelude_replay_then_live() -> None:
     """``attach`` sends the prelude, the retained replay, then live frames."""
     broker = SseStreamBroker()
     broker.open_topic("s")
     broker.publish("s", SseFrame(id="1", data=b"old"))
-    stream = broker.attach("s", replay="retained", prelude=[SseFrame(data=b"hello")])
+    stream = _attach_stream(broker, "s", replay="retained", prelude=[SseFrame(data=b"hello")])
     broker.publish("s", SseFrame(id="2", data=b"new"))
     assert await _take(stream, 3) == [b"data: hello\n\n", b"id: 1\ndata: old\n\n", b"id: 2\ndata: new\n\n"]
     await stream.aclose()
@@ -655,7 +663,7 @@ async def test_attach_outside_window_yields_exceeded_frame_and_stops(replay: Any
     for n in range(1, 5):
         broker.publish("s", SseFrame(id=str(n), data=b"x"))
     exceeded = SseFrame(event="gone", data=b"{}")
-    stream = broker.attach("s", replay=replay, cursor=cursor, exceeded_frame=exceeded)
+    stream = _attach_stream(broker, "s", replay=replay, cursor=cursor, exceeded_frame=exceeded)
     assert await _drain(stream) == [exceeded.encode()]
 
 
@@ -664,7 +672,7 @@ async def test_attach_envelope_wraps_each_event() -> None:
     """The envelope wraps replayed and live data; the prelude passes through unchanged."""
     broker = SseStreamBroker()
     broker.publish("s", SseFrame(id="1", data=b'{"a":1}'))
-    stream = broker.attach("s", replay="retained", prelude=[SseFrame(data=b"p")], envelope=(b"[", b"]"))
+    stream = _attach_stream(broker, "s", replay="retained", prelude=[SseFrame(data=b"p")], envelope=(b"[", b"]"))
     broker.publish("s", SseFrame(id="2", data=b"line1\nline2"))
     assert await _take(stream, 3) == [
         b"data: p\n\n",
@@ -678,20 +686,23 @@ async def test_attach_envelope_wraps_each_event() -> None:
 async def test_terminal_publish_ends_stream_and_keeps_replay() -> None:
     """A terminal frame ends live readers; a later attach replays it and ends; a cursor at it ends at once."""
     broker = SseStreamBroker()
-    live = broker.attach("s")
+    live = _attach_stream(broker, "s")
     broker.publish("s", SseFrame(id="1", data=b"a"))
     broker.publish("s", SseFrame(id="2", data=b"done"), terminal=True)
     assert await _drain(live) == [b"id: 1\ndata: a\n\n", b"id: 2\ndata: done\n\n"]
-    assert await _drain(broker.attach("s", replay="retained")) == [b"id: 1\ndata: a\n\n", b"id: 2\ndata: done\n\n"]
-    assert await _drain(broker.attach("s", replay="cursor", cursor="2")) == []
+    assert await _drain(_attach_stream(broker, "s", replay="retained")) == [
+        b"id: 1\ndata: a\n\n",
+        b"id: 2\ndata: done\n\n",
+    ]
+    assert await _drain(_attach_stream(broker, "s", replay="cursor", cursor="2")) == []
 
 
 @pytest.mark.anyio
 async def test_pause_publish_ends_only_end_on_pause_iterators() -> None:
     """A pause frame ends iterators attached with ``end_on_pause`` and leaves the others open."""
     broker = SseStreamBroker()
-    pausing = broker.attach("s", end_on_pause=True)
-    steady = broker.attach("s")
+    pausing = _attach_stream(broker, "s", end_on_pause=True)
+    steady = _attach_stream(broker, "s")
     broker.publish("s", SseFrame(id="1", data=b"input-required"), pause=True)
     broker.publish("s", SseFrame(id="2", data=b"more"))
     assert await _drain(pausing) == [b"id: 1\ndata: input-required\n\n"]
@@ -703,11 +714,11 @@ async def test_pause_publish_ends_only_end_on_pause_iterators() -> None:
 async def test_attach_owner_limit_raises_stream_limit_error() -> None:
     """The Python transport refuses an attach over the owner limit and frees the slot on close."""
     broker = SseStreamBroker()
-    first = broker.attach("s", owner_id="o", max_streams_per_owner=1, rejection=(503, b"{}"))
+    first = _attach_stream(broker, "s", owner_id="o", max_streams_per_owner=1, rejection=(503, b"{}"))
     with pytest.raises(StreamLimitExceededError):
         broker.attach("t", owner_id="o", max_streams_per_owner=1)
     await first.aclose()
-    second = broker.attach("t", owner_id="o", max_streams_per_owner=1)
+    second = _attach_stream(broker, "t", owner_id="o", max_streams_per_owner=1)
     assert broker.owner_stream_count("o") == 1
     await second.aclose()
 
@@ -717,7 +728,7 @@ async def test_attach_on_detach_runs_once_and_evicts() -> None:
     """``on_detach`` runs once when the iterator closes, and ``evict_on_detach`` drops the stream's buffer."""
     broker = SseStreamBroker()
     detached: list[str] = []
-    stream = broker.attach("s", on_detach=detached.append, evict_on_detach=True)
+    stream = _attach_stream(broker, "s", on_detach=detached.append, evict_on_detach=True)
     broker.publish("s", SseFrame(id="1", data=b"x"))
     await _take(stream, 1)
     await stream.aclose()

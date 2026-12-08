@@ -552,7 +552,7 @@ async def test_starlette_alchemy_factory_routing_and_engine_instance() -> None:
     assert ext.config == [async_cfg]
     assert async_cfg.app is app
 
-    routing_cfg = RoutingConfig(primary_connection_string="sqlite+vtb:///:memory:")
+    routing_cfg = RoutingConfig(engines={"default": ["sqlite+vtb:///:memory:"]})
     routed_sync = create_sync_alchemy_config(framework="starlette", routing_config=routing_cfg)
     assert isinstance(routed_sync, StarletteSQLAlchemySyncConfig)
     assert routed_sync.routing_config is routing_cfg

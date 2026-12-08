@@ -297,6 +297,8 @@ def test_sync_socketpair_hello3_client_tracking_and_iam_refresh() -> None:
                                     sock.sendall(b"+PONG\r\n")
                                 else:
                                     sock.sendall(b"+OK\r\n")
+                except OSError:
+                    pass
                 finally:
                     sock.close()
 
@@ -397,6 +399,8 @@ def test_bounded_lru_client_cache_and_live_socket_push_invalidation() -> None:
                                     sock.sendall(b">2\r\n$10\r\ninvalidate\r\n*1\r\n$6\r\nuser:1\r\n+PONG\r\n")
                                 elif cmd == "ECHO":
                                     sock.sendall(b">2\r\n$10\r\ninvalidate\r\n_\r\n$5\r\nflush\r\n")
+                except OSError:
+                    pass
                 finally:
                     sock.close()
 

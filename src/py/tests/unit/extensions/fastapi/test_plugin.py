@@ -678,7 +678,7 @@ def test_alchemy_config_rejects_missing_or_conflicting_sources(
     use_engine: bool,
 ) -> None:
     """Verify Alchemy config factories require exactly one source among URL, routing_config, or engine_instance."""
-    routing_cfg = RoutingConfig(primary_connection_string="sqlite+vtb:///:memory:") if use_routing else None
+    routing_cfg = RoutingConfig(engines={"default": ["sqlite+vtb:///:memory:"]}) if use_routing else None
     engine = (
         (create_async_engine("sqlite+vtb_async:///:memory:") if is_async else create_engine("sqlite+vtb:///:memory:"))
         if use_engine

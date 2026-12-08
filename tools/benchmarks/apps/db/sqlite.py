@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import sqlite3
 import threading
 import weakref
@@ -166,7 +167,7 @@ class SQLiteWorldDriver:
             self._async_drivers.clear()
         for drv in drivers:
             close_fn = getattr(drv, "close", None)
-            if callable(close_fn) and not asyncio.iscoroutinefunction(close_fn):
+            if callable(close_fn) and not inspect.iscoroutinefunction(close_fn):
                 close_fn()
 
     async def aclose(self) -> None:

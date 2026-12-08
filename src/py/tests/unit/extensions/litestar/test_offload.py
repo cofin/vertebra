@@ -573,10 +573,12 @@ def test_static_and_openapi_offload_skip_hooks_disabled_endpoints_and_guards(
     def ping() -> str:
         return "pong"
 
-    app_no_json = Litestar(
-        route_handlers=[ping],
-        openapi_config=OpenAPIConfig(title="T", version="1", enabled_endpoints={"swagger"}),
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r".*enabled_endpoints.*", category=DeprecationWarning)
+        app_no_json = Litestar(
+            route_handlers=[ping],
+            openapi_config=OpenAPIConfig(title="T", version="1", enabled_endpoints={"swagger"}),
+        )
     assert offload_middlewares(app_no_json).openapi is None
 
     monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "1")
