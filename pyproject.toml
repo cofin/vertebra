@@ -197,7 +197,7 @@ test = [
     "pytest-databases>=0.20.0",
     "pytest-xdist>=3.6.1",
     "anyio",
-    "sqlspec>=0.75.0",
+    "sqlspec>=0.75.1",
     "google-adk>=2.14.1",
     "advanced-alchemy>=1.13.0b5",
     "sqlalchemy>=2.1.0",

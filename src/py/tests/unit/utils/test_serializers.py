@@ -40,6 +40,7 @@ from vertebra.utils.serializers import (
     encode_json,
     encode_json_bytes,
     encode_json_sorted,
+    encode_jsonl,
     encode_msgpack_bytes,
     encode_msgpack_into,
     get_default_json_serializer,
@@ -417,3 +418,37 @@ def test_zero_copy_grpc_lpm_framing_and_codec_registry() -> None:
     assert (
         decode_grpc_frame(encode_grpc_frame_bytes(dc_val, format="json"), target_type=MyData, format="json") == dc_val
     )
+
+
+@pytest.mark.parametrize(
+    ("items", "as_bytes", "expected"),
+    [
+        ([], False, ""),
+        ([], True, b""),
+        (
+            [{"a": 1}, MyStruct(id=2, data="two")],
+            False,
+            '{"a":1}\n{"id":2,"data":"two"}',
+        ),
+        (
+            [{"a": 1}, MyStruct(id=2, data="two")],
+            True,
+            b'{"a":1}\n{"id":2,"data":"two"}',
+        ),
+        (
+            [{"ts": datetime.datetime(2026, 3, 20, 10, 30, tzinfo=datetime.UTC), "d": datetime.date(2026, 3, 20)}],
+            False,
+            '{"ts":"2026-03-20T10:30:00Z","d":"2026-03-20"}',
+        ),
+    ],
+    ids=["empty-str", "empty-bytes", "mixed-str", "mixed-bytes", "temporal-str"],
+)
+def test_encode_jsonl_streams_into_single_buffer(
+    items: list[Any],
+    as_bytes: bool,
+    expected: str | bytes,
+) -> None:
+    """encode_jsonl serializes iterables of dicts, structs, and temporal values into newline-delimited JSON."""
+    result = encode_jsonl(items, as_bytes=as_bytes)
+    assert type(result) is type(expected)
+    assert result == expected

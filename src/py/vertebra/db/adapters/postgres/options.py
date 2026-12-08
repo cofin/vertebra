@@ -7,7 +7,7 @@ import os
 import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
 
@@ -47,6 +47,8 @@ __all__ = (
     "parse_query_pairs_strict",
     "validate_cockroach_cluster",
 )
+
+_CLUSTER_OPT_RE: Final[re.Pattern[str]] = re.compile(r"(?:^|\s)--cluster=\S+")
 
 
 class PostgresTarget(msgspec.Struct, frozen=True, gc=False):
@@ -185,7 +187,7 @@ def merge_postgres_options(*raw_options: str | None, cockroach_cluster: str | No
         if not cleaned:
             continue
         if validated_cluster is not None:
-            cleaned = re.sub(r"(?:^|\s)--cluster=\S+", " ", cleaned).strip()
+            cleaned = _CLUSTER_OPT_RE.sub(" ", cleaned).strip()
         if cleaned:
             chunks.append(cleaned)
     if validated_cluster is not None:

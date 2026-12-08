@@ -34,20 +34,25 @@ _SCHEMA_CACHE_MAX_SIZE = 1024
 _NULLABLE_UNION_ARG_COUNT = 2
 _MAPPING_TYPE_ARG_COUNT = 2
 _SEQUENCE_ORIGINS: frozenset[Any] = frozenset({list, tuple, set, frozenset, Sequence, Collection, Iterable})
+_SCALAR_PASSTHROUGH_TYPES: frozenset[type[Any]] = frozenset({str, int, float, bool, bytes, type(None)})
 
-type _MsgspecFieldPlan = tuple[tuple[tuple[str, str, Any], ...], frozenset[str], frozenset[str], bool]
+type _MsgspecFieldPlan = tuple[
+    tuple[tuple[str, str, Any], ...],
+    frozenset[str],
+    frozenset[str],
+    bool,
+    bool,
+    bool,
+    Any,
+]
 _MSGSPEC_FIELD_CACHE: dict[type[Any], _MsgspecFieldPlan] = {}
 
 
 def transform_dict_keys(data: Any, converter: Callable[[str], str]) -> Any:
     """Recursively transform dictionary keys across nested mappings, lists, and tuples."""
-    if isinstance(data, Mapping):
-        return {(converter(k) if isinstance(k, str) else k): transform_dict_keys(v, converter) for k, v in data.items()}
-    if isinstance(data, list):
-        return [transform_dict_keys(item, converter) for item in data]
-    if isinstance(data, tuple):
-        return tuple(transform_dict_keys(item, converter) for item in data)
-    return data
+    if type(data) in _SCALAR_PASSTHROUGH_TYPES:
+        return data
+    return _transform_dict_keys_cached(data, converter, {})
 
 
 @overload
@@ -97,8 +102,7 @@ def can_vectorcall_hydrate_schema(schema_type: Any) -> bool:
         return False
     if not is_msgspec_struct_type(schema_type):
         return True
-    _, _, _, vectorcall_safe = _msgspec_field_plan(schema_type)
-    return vectorcall_safe
+    return _msgspec_field_plan(schema_type)[3]
 
 
 def to_value_type[T](value: Any, value_type: type[T]) -> T:
@@ -161,8 +165,51 @@ def to_value_type[T](value: Any, value_type: type[T]) -> T:
     return msgspec.convert(value, type=value_type, strict=False)
 
 
+def _transform_dict_keys_cached(
+    data: Any,
+    converter: Callable[[str], str],
+    key_cache: dict[str, str],
+) -> Any:
+    """Transform dictionary keys recursively while skipping scalar recursion and caching converted keys."""
+    data_type = type(data)
+    if data_type in _SCALAR_PASSTHROUGH_TYPES:
+        return data
+    if data_type is dict or isinstance(data, Mapping):
+        out: dict[Any, Any] = {}
+        for k, v in data.items():
+            if type(k) is str:
+                new_key: Any = key_cache.get(k)
+                if new_key is None:
+                    new_key = converter(k)
+                    key_cache[k] = new_key
+            elif isinstance(k, str):
+                new_key = converter(k)
+            else:
+                new_key = k
+            out[new_key] = (
+                v if type(v) in _SCALAR_PASSTHROUGH_TYPES else _transform_dict_keys_cached(v, converter, key_cache)
+            )
+        return out
+    if data_type is list:
+        return [
+            item if type(item) in _SCALAR_PASSTHROUGH_TYPES else _transform_dict_keys_cached(item, converter, key_cache)
+            for item in data
+        ]
+    if data_type is tuple:
+        return tuple(
+            item if type(item) in _SCALAR_PASSTHROUGH_TYPES else _transform_dict_keys_cached(item, converter, key_cache)
+            for item in data
+        )
+    return data
+
+
 def _is_sequence_input(value: Any) -> bool:
     """Return True for non-string, non-bytes, non-mapping sequences."""
+    value_type = type(value)
+    if value_type is list or value_type is tuple:
+        return True
+    if value_type is dict or value_type is str or value_type is bytes:
+        return False
     return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray, memoryview, Mapping))
 
 
@@ -174,21 +221,35 @@ def _convert_msgspec(
     normalize_nested: bool,
 ) -> Any:
     """Normalize declared ``msgspec.Struct`` field names and convert with ``msgspec.convert``."""
+    plan = _msgspec_field_plan(schema_type)
+    has_renames = plan[4]
+    has_nested_struct = plan[5]
+    target_type: Any = plan[6] if is_batch else schema_type
+    if not has_renames and (not normalize_nested or not has_nested_struct):
+        try:
+            return msgspec.convert(data, type=target_type, strict=False, from_attributes=True)
+        except msgspec.ValidationError:
+            pass
     transformed = (
-        [_normalize_msgspec_struct(item, schema_type, normalize_nested=normalize_nested) for item in data]
+        [_normalize_msgspec_struct(item, schema_type, normalize_nested=normalize_nested, plan=plan) for item in data]
         if is_batch
-        else _normalize_msgspec_struct(data, schema_type, normalize_nested=normalize_nested)
+        else _normalize_msgspec_struct(data, schema_type, normalize_nested=normalize_nested, plan=plan)
     )
-    target_type: Any = GenericAlias(list, (schema_type,)) if is_batch else schema_type
     return msgspec.convert(transformed, type=target_type, strict=False, from_attributes=True)
 
 
-def _normalize_msgspec_struct(data: Any, schema_type: type[Any], *, normalize_nested: bool) -> Any:
+def _normalize_msgspec_struct(
+    data: Any,
+    schema_type: type[Any],
+    *,
+    normalize_nested: bool,
+    plan: _MsgspecFieldPlan | None = None,
+) -> Any:
     """Map top-level Python field names onto encoded Struct field names with optional nested recursion."""
-    if isinstance(data, schema_type) or not isinstance(data, Mapping):
+    if type(data) is not dict and (isinstance(data, schema_type) or not isinstance(data, Mapping)):
         return data
 
-    fields, python_names, encoded_names, _ = _msgspec_field_plan(schema_type)
+    fields, python_names, encoded_names, _, _, _, _ = plan if plan is not None else _msgspec_field_plan(schema_type)
     normalized: dict[Any, Any] = {
         key: value for key, value in data.items() if key not in python_names and key not in encoded_names
     }
@@ -278,7 +339,7 @@ def _contains_msgspec_struct(target_type: Any) -> bool:
 
 
 def _msgspec_field_plan(schema_type: type[Any]) -> _MsgspecFieldPlan:
-    """Compile and cache ``(fields, python_names, encoded_names, vectorcall_safe)`` for ``schema_type``."""
+    """Compile and cache field metadata and batch conversion type for ``schema_type``."""
     cached = _MSGSPEC_FIELD_CACHE.get(schema_type)
     if cached is not None:
         return cached
@@ -287,18 +348,29 @@ def _msgspec_field_plan(schema_type: type[Any]) -> _MsgspecFieldPlan:
         fields = tuple(
             (field.name, field.encode_name, field.type) for field in msgspec.structs.fields(cast("Any", schema_type))
         )
-        vectorcall_safe = all(
-            name == encode_name and not _contains_msgspec_struct(field_type) for name, encode_name, field_type in fields
-        )
+        has_renames = any(name != encode_name for name, encode_name, _ in fields)
+        has_nested_struct = any(_contains_msgspec_struct(field_type) for _, _, field_type in fields)
+        vectorcall_safe = not has_renames and not has_nested_struct
     except (NameError, TypeError):
         raw_names = tuple(getattr(schema_type, "__struct_fields__", ()))
         raw_encoded = tuple(getattr(schema_type, "__struct_encode_fields__", ()))
         fields = tuple((name, encoded, Any) for name, encoded in zip(raw_names, raw_encoded, strict=False))
+        has_renames = any(name != encode_name for name, encode_name, _ in fields)
+        has_nested_struct = True
         vectorcall_safe = False
 
     python_names = frozenset(field[0] for field in fields)
     encoded_names = frozenset(field[1] for field in fields)
-    plan: _MsgspecFieldPlan = (fields, python_names, encoded_names, vectorcall_safe)
+    list_type: Any = GenericAlias(list, (schema_type,))
+    plan: _MsgspecFieldPlan = (
+        fields,
+        python_names,
+        encoded_names,
+        vectorcall_safe,
+        has_renames,
+        has_nested_struct,
+        list_type,
+    )
     if len(_MSGSPEC_FIELD_CACHE) >= _SCHEMA_CACHE_MAX_SIZE:
         _MSGSPEC_FIELD_CACHE.pop(next(iter(_MSGSPEC_FIELD_CACHE)), None)
     _MSGSPEC_FIELD_CACHE[schema_type] = plan

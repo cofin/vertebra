@@ -105,6 +105,9 @@ ORACLE_ALREADY_EXISTS_ERROR: Final[int] = 955
 ORACLE_INDEX_NOT_FOUND_ERROR: Final[int] = 1418
 ORACLE_SESSIONLESS_TXN_ID_MAX_BYTES: Final[int] = 64
 
+_ORACLE_INDEX_SANITIZE_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_]")
+_ORACLE_WORD_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_]+")
+
 
 class OracleVersionCache:
     """Thread-safe cache holding detected Oracle server version and compatibility metadata."""
@@ -176,7 +179,7 @@ def oracle_index_name(prefix: str, table_name: str, suffix: str) -> str:
     """Construct a bounded 30-character Oracle identifier for compatibility across releases."""
     parts = validate_oracle_table_name(table_name)
     bare = parts[-1].lower().replace(".", "_")
-    clean = re.sub(r"[^A-Za-z0-9_]", "_", f"{prefix}_{bare}_{suffix}")
+    clean = _ORACLE_INDEX_SANITIZE_RE.sub("_", f"{prefix}_{bare}_{suffix}")
     return clean[:30]
 
 
@@ -474,7 +477,7 @@ def oracle_table_feature_clause(settings: Mapping[str, Any] | None) -> str:
 
 def sanitize_oracle_text_query(query: str, *, operator: str = "ACCUM") -> str:
     """Sanitize raw user text into safe Oracle Text `CONTAINS` search expressions."""
-    tokens = [token for token in re.findall(r"[A-Za-z0-9_]+", query) if token]
+    tokens = [token for token in _ORACLE_WORD_TOKEN_RE.findall(query) if token]
     if not tokens:
         return ""
     joiner = f" {operator.upper()} "

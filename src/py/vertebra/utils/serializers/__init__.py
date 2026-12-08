@@ -11,6 +11,7 @@ from vertebra.utils.serializers._json import (
     encode_json_bytes_with_encoders,
     encode_json_into,
     encode_json_sorted,
+    encode_jsonl,
     format_json,
     get_default_json_serializer,
 )
@@ -66,6 +67,7 @@ __all__ = (
     "encode_json_into",
     "encode_json_into_arena",
     "encode_json_sorted",
+    "encode_jsonl",
     "encode_msgpack_bytes",
     "encode_msgpack_into",
     "encode_msgpack_into_arena",

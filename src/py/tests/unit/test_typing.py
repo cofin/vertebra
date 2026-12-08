@@ -7,6 +7,7 @@ from typing import Any
 import msgspec
 import pytest
 
+import vertebra._typing as vertebra_internal_typing
 import vertebra.db as vertebra_db
 import vertebra.storage as vertebra_storage
 from vertebra import typing as vertebra_typing
@@ -251,3 +252,35 @@ def test_storage_integrity_error_hierarchy_and_separation_from_db() -> None:
     assert isinstance(err, VertebraError)
     assert isinstance(err, OSError)
     assert not isinstance(err, vertebra_db.IntegrityError)
+
+
+def test_optional_dependency_generation_cache_and_monkeypatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OptionalDependency caches availability across checks and resets on cache invalidation or monkeypatching."""
+    flag = OptionalDependency("json")
+    reset_dependency_cache()
+    try:
+        assert bool(flag) is True
+        gen_before = flag._cached_generation
+        assert bool(flag) is True
+        assert flag._cached_generation == gen_before
+
+        monkeypatch.setitem(sys.modules, "json", None)
+        reset_dependency_cache("json")
+        assert bool(flag) is False
+        assert flag._cached_generation > gen_before
+
+        monkeypatch.undo()
+        reset_dependency_cache("json")
+        assert bool(flag) is True
+
+        calls: list[str] = []
+
+        def _fake_available(name: str) -> bool:
+            calls.append(name)
+            return False
+
+        monkeypatch.setattr(vertebra_internal_typing, "module_available", _fake_available)
+        assert bool(flag) is False
+        assert calls == ["json"]
+    finally:
+        reset_dependency_cache()

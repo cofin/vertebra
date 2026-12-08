@@ -135,18 +135,28 @@ class UnsupportedBackendError(VertebraError):
 
 
 class OptionalDependency:
-    """Boolean-like wrapper that evaluates module availability lazily."""
+    """Boolean-like wrapper that evaluates module availability lazily with generation-cached lookups."""
 
-    __slots__ = ("module_name",)
+    __slots__ = ("_cached_generation", "_cached_value", "module_name")
 
     def __init__(self, module_name: str) -> None:
         self.module_name = module_name
+        self._cached_generation: int = -1
+        self._cached_value: bool = False
 
     def __bool__(self) -> bool:
+        if module_available is _default_module_available:
+            gen = _DEPENDENCY_CACHE_GENERATION
+            if self._cached_generation == gen:
+                return self._cached_value
+            value = _default_module_available(self.module_name)
+            self._cached_value = value
+            self._cached_generation = gen
+            return value
         return module_available(self.module_name)
 
     def __repr__(self) -> str:
-        status = "available" if module_available(self.module_name) else "missing"
+        status = "available" if bool(self) else "missing"
         return f"OptionalDependency(module='{self.module_name}', status='{status}')"
 
 
@@ -198,6 +208,7 @@ class BaseModelStub:
 
 
 _MISSING_MODULE: Final = object()
+_DEPENDENCY_CACHE_GENERATION: int = 0
 
 
 def module_available(module_name: str) -> bool:
@@ -221,8 +232,13 @@ def module_available(module_name: str) -> bool:
     return is_available
 
 
+_default_module_available = module_available
+
+
 def reset_dependency_cache(module_name: str | None = None) -> None:
     """Clear cached availability flags for one module or the entire cache."""
+    global _DEPENDENCY_CACHE_GENERATION
+    _DEPENDENCY_CACHE_GENERATION += 1
     if module_name is None:
         _dependency_cache.clear()
         return

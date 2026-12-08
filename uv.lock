@@ -5156,7 +5156,7 @@ wheels = [
 
 [[package]]
 name = "sqlspec"
-version = "0.75.0"
+version = "0.75.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "mypy-extensions" },
@@ -5164,25 +5164,25 @@ dependencies = [
     { name = "sqlglot" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/aa/8d/9f6dc05dd6540c54fdc38c4faf62457a84ce1458f359bfd4ab6ad6971aff/sqlspec-0.75.0.tar.gz", hash = "sha256:483e6340d7c1dc3283cb9c17617fce8205e5f28efff6f53e55ea83f717a33b54", size = 3124675, upload-time = "2026-12-07T01:49:36.468Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/76/d2/4b8e15cdda9cf7912e1a811f9d8100df6bef7777ebe1494546dfa68653fd/sqlspec-0.75.1.tar.gz", hash = "sha256:0c75b93f0d2c8c72626c1902f5e4ec953f94409909df77a92ab43ee8d7e06356", size = 3154665, upload-time = "2026-12-08T06:54:24.751Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c9/a9/3076f8250c9339bac09529fd4fbcd44fd345b75864fe17e18d0d7c1ebcd9/sqlspec-0.75.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:89dcc006a01c2e448f9d11515518d1edbfd9138b68ef3618a54afb60f65ba4b1", size = 19892800, upload-time = "2026-12-07T01:48:50.243Z" },
-    { url = "https://files.pythonhosted.org/packages/1e/6e/fab06d4df242fdcfb8ded799fe506da638e61a669dc20ddec7c3ef7865b8/sqlspec-0.75.0-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:5efe1aaf428c5de4bf99566721c687ff3f7ab72c0a4b94eb98aec89f7e8e0714", size = 21495270, upload-time = "2026-12-07T01:48:58.965Z" },
-    { url = "https://files.pythonhosted.org/packages/19/2a/137b4afa0367f094e6c395df2295bdddabff8f7c47e5fe49f248f6843c06/sqlspec-0.75.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:2e6d76b760a17304486ce80653933ab66a6d9554d58e13b01d502c15eb6e99df", size = 19938388, upload-time = "2026-12-07T01:49:01.655Z" },
-    { url = "https://files.pythonhosted.org/packages/2c/ee/c4ad10eb02661de23b169fa057233c09ce0fb0cf5fd2d23f1d190f02e70c/sqlspec-0.75.0-cp312-cp312-win_amd64.whl", hash = "sha256:c1a63f35af7f834d7938ac5af1754b5786dc2bc9d0d239f96a441301596e70d2", size = 16517390, upload-time = "2026-12-07T01:49:04.003Z" },
-    { url = "https://files.pythonhosted.org/packages/ba/fa/08f635bd4e8037b8da558d74172e8c8b1f47b73ceb6ae1da274bc71208d0/sqlspec-0.75.0-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:21cdc2031bcbdc1a602fc804851126e385f04a7eacf711ff07675ecbb6d7fee1", size = 19882063, upload-time = "2026-12-07T01:49:06.307Z" },
-    { url = "https://files.pythonhosted.org/packages/22/dd/bb8044c8ee377fcd172a1e01de03af419fd9a4d1234e0899175d9877fe78/sqlspec-0.75.0-cp313-cp313-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:074de50fb8ed47fb538334a70d25c6d5bb029ffc1053f7aa56d1974ef500ee50", size = 21490603, upload-time = "2026-12-07T01:49:08.55Z" },
-    { url = "https://files.pythonhosted.org/packages/91/9e/f4a7a06a76609bf96bf65d1231c7572d5d0d104df59193abc7de6d41280f/sqlspec-0.75.0-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b07e09448627083f7df3f2d446da11d9be3a45ecc0697742c622c4acd6d802c1", size = 19946116, upload-time = "2026-12-07T01:49:11.104Z" },
-    { url = "https://files.pythonhosted.org/packages/8f/a6/588dbaa8ba9eec33789f2a4b8ffd10b45d5d30abb2cccc4082895cd96346/sqlspec-0.75.0-cp313-cp313-win_amd64.whl", hash = "sha256:9353ba6728e3f85d2814b333444d39c61eb2f678e4ba33f5dc3a1859e57b86b8", size = 16513799, upload-time = "2026-12-07T01:49:13.748Z" },
-    { url = "https://files.pythonhosted.org/packages/c4/0f/ca1024b85a2d276116b83ed6fde2345dd2bbb585586ff2d2950f623872bb/sqlspec-0.75.0-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:ca801ea4b39e87cac32a18441251cea9226a191f19d22747f7a8b18a06efa8d0", size = 19840036, upload-time = "2026-12-07T01:49:16.242Z" },
-    { url = "https://files.pythonhosted.org/packages/93/f6/f0a63ccaf7a8ff9d029a456027cbaf9ad2bf06434d9e92ffff290f5e9bbd/sqlspec-0.75.0-cp314-cp314-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:b4320e39c70d857d4359553fc5c79cbe7b3c86488db13f1a9c97dc68235be07e", size = 21398347, upload-time = "2026-12-07T01:49:18.522Z" },
-    { url = "https://files.pythonhosted.org/packages/72/a9/1acb4c3b071e89beb622a41260b59ac42090c62401859a09ebe127c56e36/sqlspec-0.75.0-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:d20845065516703ae1b69159bb0f87959183e156e25c788c74c71ca5d159ee47", size = 19973555, upload-time = "2026-12-07T01:49:21.456Z" },
-    { url = "https://files.pythonhosted.org/packages/f7/39/a5895031fa55b6eb1a5126e170bc0895baaa84f8ef787da09431983d7b01/sqlspec-0.75.0-cp314-cp314-win_amd64.whl", hash = "sha256:bb08dd84cb21fbc574615f1be6e3bf6834e020a66261a5db9cc4169ecfe1369c", size = 16840471, upload-time = "2026-12-07T01:49:23.693Z" },
-    { url = "https://files.pythonhosted.org/packages/82/09/245636111f920366e526a0d0f27a68784d2426c8554359ce171ca14bea15/sqlspec-0.75.0-cp315-cp315-macosx_11_0_arm64.whl", hash = "sha256:60fabcad1668d439c56635fa2e547da5ccb184a4c90bc2eac70bf5a6137f95c6", size = 19818786, upload-time = "2026-12-07T01:49:25.853Z" },
-    { url = "https://files.pythonhosted.org/packages/6a/17/b2bd8cc8be63c2c8c3d362393b1e285cf7e6acbf94d5591803316d70caf1/sqlspec-0.75.0-cp315-cp315-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:964c71c523f7689cd2f82db4193cefc4ae39d8158c63cd4dd1d784e3011760d4", size = 21402230, upload-time = "2026-12-07T01:49:28.205Z" },
-    { url = "https://files.pythonhosted.org/packages/05/e7/f23e1440fb158f6dc3da429aeb8ef8f2c1936637ab190b175694ac45a6f4/sqlspec-0.75.0-cp315-cp315-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:2082828cb6a5cd5a2ced46533a5a389d2cbf01bd3056c3bf6d08fb7c3796cd91", size = 19978466, upload-time = "2026-12-07T01:49:30.537Z" },
-    { url = "https://files.pythonhosted.org/packages/f3/0a/9434e3fdb1d9fcaad19ede3932ec19022dc5f42a0902713495be5281be9f/sqlspec-0.75.0-cp315-cp315-win_amd64.whl", hash = "sha256:ec4abd269ab73ffeea6620d3555a0fe1e53ff59c88cd3dccc26ef4778cbf1e44", size = 16843318, upload-time = "2026-12-07T01:49:32.674Z" },
-    { url = "https://files.pythonhosted.org/packages/60/e3/06863fc2fed50813c377bb544e08d1d7119a71679f4b4b1b4ae265d36f99/sqlspec-0.75.0-py3-none-any.whl", hash = "sha256:35801ccca841c56e3f0dbf37af1a785f69f70377ea220320bfdc8833581f6499", size = 2992134, upload-time = "2026-12-07T01:49:34.651Z" },
+    { url = "https://files.pythonhosted.org/packages/fc/c9/4fda0d63749b570361bc3a80310afd98d76ffdf73c7313c02a26374c9ad1/sqlspec-0.75.1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:b0c64ebec0691343138eb626d606a0c3dd2635bc475ffaf5c3f114b2480e731f", size = 19005904, upload-time = "2026-12-08T06:53:43.696Z" },
+    { url = "https://files.pythonhosted.org/packages/10/2f/6247ae3967a4aea05684f51c2c32041d056fa10d83eb367c4230837a69e9/sqlspec-0.75.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:deac54c85033d4821078c627346bcdcee8f525b4739935e176a35dced639b05c", size = 26292620, upload-time = "2026-12-08T06:53:46.262Z" },
+    { url = "https://files.pythonhosted.org/packages/5e/67/1fac1c9b30871d7e764924f1267c9e151561a3bd521f80b4aff793055d68/sqlspec-0.75.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:678551a308e886dd789e71dbb665c64dffe2565b38d7854a005701ffcb0330f4", size = 27904215, upload-time = "2026-12-08T06:53:48.769Z" },
+    { url = "https://files.pythonhosted.org/packages/b2/5e/8af18d2bf1dbde7d0dc7b4d5f2975951a08598d649dae8e32bd352f89599/sqlspec-0.75.1-cp312-cp312-win_amd64.whl", hash = "sha256:1a2e2a4cf6a75c87e5d58f65431ae530097240ed8d27a16f8c5b9d43062bd30e", size = 17073761, upload-time = "2026-12-08T06:53:50.986Z" },
+    { url = "https://files.pythonhosted.org/packages/9e/b5/872a466f286a2b41f1ea081e9ef7f46b1c3f04f692aa20a12b801c806b96/sqlspec-0.75.1-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:e515b4639de11ca32e36e6ae70d98b2c9085be26fdc69332a573c3ad8fd2fb50", size = 18851424, upload-time = "2026-12-08T06:53:53.248Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/22/5bde2dfae717bbf55a2c3799adfd23a411d1dd553fbfb050329eaf6e66e7/sqlspec-0.75.1-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:efd241d1b674b44c79dc250d56a43cf6b44b8023fd9d873a214ca207e3d6dbbb", size = 26085440, upload-time = "2026-12-08T06:53:55.669Z" },
+    { url = "https://files.pythonhosted.org/packages/a7/46/48d8f77f8fedcea52a799937ac4d025d3e2e463a455bbe1a4d9f456100e8/sqlspec-0.75.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d89450cbec6916dab022a0c6b243147a3bf578e21d26ca74a004954bca274725", size = 27584872, upload-time = "2026-12-08T06:53:58.459Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/63/ef0a93cd37e006673b0f772549776ad3436d74e185dda3bdadd3902737b8/sqlspec-0.75.1-cp313-cp313-win_amd64.whl", hash = "sha256:8fba1bb5a23adf0d9efc2370abebc8ee4c157b8f6f32997e887672775f8ee229", size = 17071223, upload-time = "2026-12-08T06:54:00.884Z" },
+    { url = "https://files.pythonhosted.org/packages/77/dc/eddc32138c4a5c2df0bc8b14745e9372d2fd7e945e526d41d03dbb8bb9de/sqlspec-0.75.1-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:5d44a055571de3ad8362cce7ecfc41df4eb0ba9fe8986edb3550003c652ea867", size = 18853703, upload-time = "2026-12-08T06:54:03.073Z" },
+    { url = "https://files.pythonhosted.org/packages/6e/43/35537e535038668ac63b23f0c549243f5b409774b9c8e00e344df15ba420/sqlspec-0.75.1-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:df55e3fe4631d70b7a36c09f57b3ff995335e84c0145285441905de0f0958190", size = 26252838, upload-time = "2026-12-08T06:54:05.372Z" },
+    { url = "https://files.pythonhosted.org/packages/af/ee/a87c2065bf4e95ed61badc008e1794db9671c65a8f43613d476878495718/sqlspec-0.75.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:aa239b0fd5c6972c3bef5f84080d44ed27650f1b45b3f4955e69b1ba27e78f73", size = 27517958, upload-time = "2026-12-08T06:54:07.776Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/aa/e2c7a60e85f3c9ddca66635556777eabe623fe51882ef5a5575cfa2c02f9/sqlspec-0.75.1-cp314-cp314-win_amd64.whl", hash = "sha256:4e20af4ac425159fcdfac9f88c93fdf43eab07d172e5ac645c89800e714d6d29", size = 17409915, upload-time = "2026-12-08T06:54:10.382Z" },
+    { url = "https://files.pythonhosted.org/packages/03/f1/080503ddda2176d7d81e1546b5ec866feffb38a4d57f24cfcac4fa50cbce/sqlspec-0.75.1-cp315-cp315-macosx_11_0_arm64.whl", hash = "sha256:69bcc2b10f6205b0ffa5e3d1502827f10a25df3b1d5a061b6fde9e27e0313b64", size = 18855079, upload-time = "2026-12-08T06:54:12.581Z" },
+    { url = "https://files.pythonhosted.org/packages/15/83/3f22d22f3928858cb3626b13f3425daa0de4c07c039e3f78f91aea90b89d/sqlspec-0.75.1-cp315-cp315-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:26afa17c793806d46a9292d0f55e49c4f427088b2daecb018ecd0e4903ec9f94", size = 26254157, upload-time = "2026-12-08T06:54:14.864Z" },
+    { url = "https://files.pythonhosted.org/packages/3a/0d/184dbb61fe2f279c131bdcae9d7dbffe9a75599d97e59d238942c6c949d4/sqlspec-0.75.1-cp315-cp315-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:184f79c0374f0b4167f4e043b83fa5151b80168f7d69a0298e848595527924c7", size = 27521131, upload-time = "2026-12-08T06:54:17.666Z" },
+    { url = "https://files.pythonhosted.org/packages/7d/0f/05d6377df37def243bc860eb81b8e1a01151958a8ee88a2279eec60b4ff7/sqlspec-0.75.1-cp315-cp315-win_amd64.whl", hash = "sha256:0460960b758ff5776f26ba456a86b99207294ede522c9f851d3c9014c06cc7ca", size = 17412674, upload-time = "2026-12-08T06:54:20.583Z" },
+    { url = "https://files.pythonhosted.org/packages/a2/9f/e24fce7f818633a52022852d4888db489d59a9a053d619c16811c4d19bac/sqlspec-0.75.1-py3-none-any.whl", hash = "sha256:f644ef7178a2afbf8e6e6f39f1e242aef3d4c67b2914b86916211f1bc6633b6b", size = 3023159, upload-time = "2026-12-08T06:54:22.766Z" },
 ]
 
 [[package]]
@@ -5897,7 +5897,7 @@ dev = [
     { name = "sqlalchemy", specifier = ">=2.1.0" },
     { name = "sqlalchemy-bigquery", marker = "python_full_version < '3.14'" },
     { name = "sqlalchemy-spanner", marker = "python_full_version < '3.14'" },
-    { name = "sqlspec", specifier = ">=0.75.0" },
+    { name = "sqlspec", specifier = ">=0.75.1" },
     { name = "starlette", specifier = ">=0.40.0" },
     { name = "uvloop", marker = "sys_platform != 'win32'", specifier = ">=0.23.0" },
     { name = "webauthn", specifier = ">=3.0.1" },
@@ -5961,7 +5961,7 @@ test = [
     { name = "sqlalchemy", specifier = ">=2.1.0" },
     { name = "sqlalchemy-bigquery", marker = "python_full_version < '3.14'" },
     { name = "sqlalchemy-spanner", marker = "python_full_version < '3.14'" },
-    { name = "sqlspec", specifier = ">=0.75.0" },
+    { name = "sqlspec", specifier = ">=0.75.1" },
     { name = "starlette", specifier = ">=0.40.0" },
     { name = "uvloop", marker = "sys_platform != 'win32'", specifier = ">=0.23.0" },
     { name = "webauthn", specifier = ">=3.0.1" },

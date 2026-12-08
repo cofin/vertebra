@@ -669,3 +669,43 @@ def test_row_hydrators_convert_nested_msgspec_structs(hydrator: str) -> None:
     assert isinstance(res_default[0].child, _CamelNestedChild)
     assert res_default[0].child == _CamelNestedChild(item_name="notebook", item_count=4)
     assert res_encoded[0].child == _CamelNestedChild(item_name="notebook", item_count=4)
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"user_id": 1, "user_name": "ada"}, _SampleStruct(user_id=1, user_name="ada")),
+        (
+            [{"user_id": 1, "user_name": "ada"}, {"user_id": 2, "user_name": "grace"}],
+            [_SampleStruct(user_id=1, user_name="ada"), _SampleStruct(user_id=2, user_name="grace")],
+        ),
+        (
+            ({"user_id": 3, "user_name": "linus"},),
+            [_SampleStruct(user_id=3, user_name="linus")],
+        ),
+    ],
+    ids=["single-dict", "list-of-dicts", "tuple-of-dicts"],
+)
+def test_to_schema_fast_path_plain_msgspec_struct(payload: Any, expected: Any) -> None:
+    """Plain msgspec structs without renames or nested structs convert directly via the fast path."""
+    assert to_schema(payload, schema_type=_SampleStruct) == expected
+
+
+def test_transform_dict_keys_caches_repeated_keys_and_skips_scalars() -> None:
+    """transform_dict_keys converts each unique key once per call and preserves scalar values."""
+    calls: list[str] = []
+
+    def _counting_camelize(key: str) -> str:
+        calls.append(key)
+        return camelize(key)
+
+    payload = [
+        {"user_id": 1, "display_name": "ada", "is_active": True, "score": 9.5, "meta": None},
+        {"user_id": 2, "display_name": "grace", "is_active": False, "score": 8.0, "meta": b"ok"},
+    ]
+    result = transform_dict_keys(payload, _counting_camelize)
+    assert result == [
+        {"userId": 1, "displayName": "ada", "isActive": True, "score": 9.5, "meta": None},
+        {"userId": 2, "displayName": "grace", "isActive": False, "score": 8.0, "meta": b"ok"},
+    ]
+    assert len(calls) == 5

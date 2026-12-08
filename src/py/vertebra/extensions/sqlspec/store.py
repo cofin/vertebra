@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
@@ -713,8 +714,22 @@ def _accepts_session_kwargs(config: Any) -> bool:
     provide_session = getattr(config, "provide_session", None)
     if not callable(provide_session):
         return False
+    key = getattr(provide_session, "__func__", provide_session)
     try:
-        params = inspect.signature(provide_session).parameters
+        return _fn_accepts_session_kwargs(key)
+    except TypeError:
+        try:
+            params = inspect.signature(provide_session).parameters
+        except (TypeError, ValueError):
+            return False
+        return "transaction" in params and "read_only" in params
+
+
+@functools.lru_cache(maxsize=128)
+def _fn_accepts_session_kwargs(func: Any) -> bool:
+    """Cached signature probe for Spanner ``transaction`` and ``read_only`` session kwargs."""
+    try:
+        params = inspect.signature(func).parameters
     except (TypeError, ValueError):
         return False
     return "transaction" in params and "read_only" in params
