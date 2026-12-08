@@ -11,6 +11,7 @@ members = [
     "vertebra-bigquery",
     "vertebra-mssql",
     "vertebra-spanner",
+    "vertebra-databricks",
     "vertebra-duckdb",
     "vertebra-oracle",
     "vertebra-postgres",

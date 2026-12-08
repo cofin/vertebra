@@ -48,6 +48,7 @@ def test_pyproject_sqlalchemy_dialect_entry_points_resolve(engine: str, suffix: 
     [
         ("bigquery", "vertebra._bigquery"),
         ("bundler", "vertebra._bundler"),
+        ("databricks", "vertebra._databricks"),
         ("duckdb", "vertebra._duckdb"),
         ("mssql", "vertebra._mssql"),
         ("mysql", "vertebra._mysql"),
@@ -81,6 +82,7 @@ def test_optional_extension_pyproject_isolation_and_bundler_extra(
         for other in (
             "bigquery",
             "bundler",
+            "databricks",
             "duckdb",
             "mssql",
             "mysql",

@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 from vertebra._vertebra import LeaseBroker
 from vertebra.db.adapters.bigquery.config import BigQueryConfig
+from vertebra.db.adapters.databricks.config import DatabricksConfig
 from vertebra.db.adapters.datafusion.config import DataFusionConfig
 from vertebra.db.adapters.duckdb.config import DuckDBConfig
 from vertebra.db.adapters.mssql.config import MSSQLConfig
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from vertebra.db.adapters.bigquery.driver import AsyncBigQueryDriver, SyncBigQueryDriver
+    from vertebra.db.adapters.databricks.driver import AsyncDatabricksDriver, SyncDatabricksDriver
     from vertebra.db.adapters.datafusion.driver import DataFusionEngine
     from vertebra.db.adapters.duckdb.driver import AsyncDuckDBDriver, SyncDuckDBDriver
     from vertebra.db.adapters.mssql.driver import AsyncMSSQLDriver, SyncMSSQLDriver
@@ -72,6 +74,7 @@ type AnyDatabaseConfig = (
     | MSSQLConfig
     | DuckDBConfig
     | BigQueryConfig
+    | DatabricksConfig
     | SpannerConfig
     | RedisConfig
     | ValkeyConfig
@@ -88,6 +91,7 @@ type AnyDatabaseDriver = (
     | AsyncMSSQLDriver
     | AsyncDuckDBDriver
     | AsyncBigQueryDriver
+    | AsyncDatabricksDriver
     | AsyncSpannerDriver
     | AsyncRedisDriver
     | AsyncValkeyDriver
@@ -104,6 +108,7 @@ type AnySyncDatabaseDriver = (
     | SyncMSSQLDriver
     | SyncDuckDBDriver
     | SyncBigQueryDriver
+    | SyncDatabricksDriver
     | SyncSpannerDriver
     | SyncRedisDriver
     | SyncValkeyDriver
@@ -120,6 +125,7 @@ REGISTERED_CONFIG_TYPES: tuple[type[AnyDatabaseConfig], ...] = (
     MSSQLConfig,
     DuckDBConfig,
     BigQueryConfig,
+    DatabricksConfig,
     SpannerConfig,
     RedisConfig,
     ValkeyConfig,

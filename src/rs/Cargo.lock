@@ -6688,6 +6688,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "vertebra-databricks"
+version = "0.10.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-ipc",
+ "arrow-schema",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "lz4_flex",
+ "pyo3",
+ "pyo3-build-config",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "vertebra-core",
+ "vertebra-db",
+]
+
+[[package]]
 name = "vertebra-db"
 version = "0.10.0"
 dependencies = [

@@ -5562,6 +5562,9 @@ bundler = [
 cryptography = [
     { name = "cryptography" },
 ]
+databricks = [
+    { name = "vertebra-databricks" },
+]
 datafusion = [
     { name = "datafusion" },
 ]
@@ -5803,6 +5806,7 @@ requires-dist = [
     { name = "uvloop", marker = "sys_platform != 'win32' and extra == 'uvloop'", specifier = ">=0.23.0" },
     { name = "vertebra-bigquery", marker = "extra == 'bigquery'", editable = "src/rs/vertebra-bigquery" },
     { name = "vertebra-bundler", marker = "extra == 'bundler'", editable = "src/rs/vertebra-bundler" },
+    { name = "vertebra-databricks", marker = "extra == 'databricks'", editable = "src/rs/vertebra-databricks" },
     { name = "vertebra-duckdb", marker = "extra == 'duckdb'", editable = "src/rs/vertebra-duckdb" },
     { name = "vertebra-mssql", marker = "extra == 'mssql'", editable = "src/rs/vertebra-mssql" },
     { name = "vertebra-mysql", marker = "extra == 'mysql'", editable = "src/rs/vertebra-mysql" },
@@ -5819,7 +5823,7 @@ requires-dist = [
     { name = "zstandard", marker = "extra == 'zstandard'", specifier = ">=0.23" },
     { name = "zuvloop", marker = "python_full_version >= '3.14' and extra == 'zuvloop'", specifier = ">=0.0.17" },
 ]
-provides-extras = ["arrow", "aws", "a2a", "embeddings", "iap", "passkeys", "cryptography", "datafusion", "numpy", "opentelemetry", "uuid-utils", "wasmtime", "zstandard", "bigquery", "bundler", "duckdb", "mssql", "mysql", "oracle", "postgres", "redis", "spanner", "sqlite", "storage", "valkey", "uvloop", "winloop", "rloop", "zuvloop"]
+provides-extras = ["arrow", "aws", "a2a", "embeddings", "iap", "passkeys", "cryptography", "datafusion", "numpy", "opentelemetry", "uuid-utils", "wasmtime", "zstandard", "bigquery", "bundler", "databricks", "duckdb", "mssql", "mysql", "oracle", "postgres", "redis", "spanner", "sqlite", "storage", "valkey", "uvloop", "winloop", "rloop", "zuvloop"]
 
 [package.metadata.requires-dev]
 bench = [
@@ -5964,6 +5968,17 @@ test = [
     { name = "websockets", specifier = ">=15.0" },
     { name = "winloop", marker = "sys_platform == 'win32'", specifier = ">=0.8.1" },
 ]
+
+[[package]]
+name = "vertebra-databricks"
+version = "0.10.0"
+source = { editable = "src/rs/vertebra-databricks" }
+dependencies = [
+    { name = "vertebra-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.10.0" }]
 
 [[package]]
 name = "vertebra-duckdb"

@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 
 use pyo3::ffi;
 use pyo3::prelude::*;
+use vertebra_core::notify::SyncCompletionQueue;
 pub use vertebra_core::py_async::{
     CompletedTask as CompletedDbTask, CompletionDrainer as DbCompletionDrainer,
     OutcomeProducer as DbOutcomeProducer, ReadyAwaitable, TaskAwaitable,
@@ -21,6 +22,24 @@ pub use vertebra_core::py_async::{
     spawn_rust_task_with_attr_and_future as spawn_rust_db_task_with_attr_and_future,
 };
 use vertebra_core::shm::{ShmCapsule, ShmRegion};
+
+/// Drive a Rust future synchronously while releasing the Python GIL and signaling completion
+/// through a [`SyncCompletionQueue`].
+pub fn run_sync_with_completion_queue<F, T>(py: Python<'_>, fut: F) -> T
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    py.detach(|| {
+        let queue = Arc::new(SyncCompletionQueue::<T>::new());
+        let q_producer = Arc::clone(&queue);
+        db_runtime_handle().spawn(async move {
+            let out = fut.await;
+            q_producer.push(out);
+        });
+        queue.pop_blocking()
+    })
+}
 
 /// Canonical `PyCapsule` name used for cross-extension [`ShmCapsule`] transfers.
 pub const SHM_CAPSULE_NAME: &CStr = c"vertebra.ShmCapsule";
@@ -121,8 +140,9 @@ mod tests {
     use vertebra_core::shm::ShmRegion;
 
     use super::{
-        block_on_db, spawn_rust_db_task_with_attr, spawn_rust_db_task_with_attr_and_cancel,
-        spawn_rust_db_task_with_attr_and_future, wrap_shm_region_capsule,
+        block_on_db, run_sync_with_completion_queue, spawn_rust_db_task_with_attr,
+        spawn_rust_db_task_with_attr_and_cancel, spawn_rust_db_task_with_attr_and_future,
+        wrap_shm_region_capsule,
     };
 
     struct DropFlag(Arc<AtomicBool>);
@@ -665,5 +685,34 @@ mod tests {
         assert!(observed_future_match.load(Ordering::SeqCst));
         assert!(dropped_after_cancel.load(Ordering::SeqCst));
         assert!(!observed_cancelled_in_mapper.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn run_sync_with_completion_queue_resolves_future_while_detaching_gil() {
+        Python::initialize();
+        let gil_acquired_on_worker = Arc::new(AtomicBool::new(false));
+        let gil_flag = Arc::clone(&gil_acquired_on_worker);
+
+        let value = Python::attach(|py| {
+            run_sync_with_completion_queue(py, async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::task::spawn_blocking(move || {
+                    Python::attach(|inner_py| {
+                        let res: i64 = inner_py
+                            .eval(c"40 + 2", None, None)
+                            .expect("eval with detached caller GIL")
+                            .extract()
+                            .expect("extract i64");
+                        gil_flag.store(true, Ordering::SeqCst);
+                        res
+                    })
+                })
+                .await
+                .expect("spawn_blocking join")
+            })
+        });
+
+        assert_eq!(value, 42);
+        assert!(gil_acquired_on_worker.load(Ordering::SeqCst));
     }
 }

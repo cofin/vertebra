@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     )
     from vertebra.db.driver._common import (
         BIGQUERY_DIALECT_TAG,
+        DATABRICKS_DIALECT_TAG,
         DATAFUSION_DIALECT_TAG,
         DUCKDB_DIALECT_TAG,
         MSSQL_DIALECT_TAG,
@@ -90,6 +91,7 @@ __all__ = (
     "AZURE_POSTGRES_SCOPE",
     "AZURE_REDIS_SCOPE",
     "BIGQUERY_DIALECT_TAG",
+    "DATABRICKS_DIALECT_TAG",
     "DATAFUSION_DIALECT_TAG",
     "DUCKDB_DIALECT_TAG",
     "HASH_SLOT_COUNT",
@@ -167,6 +169,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "AZURE_POSTGRES_SCOPE": ("vertebra.db.driver._cloud_auth", "AZURE_POSTGRES_SCOPE"),
     "AZURE_REDIS_SCOPE": ("vertebra.db.driver._cloud_auth", "AZURE_REDIS_SCOPE"),
     "BIGQUERY_DIALECT_TAG": ("vertebra.db.driver._common", "BIGQUERY_DIALECT_TAG"),
+    "DATABRICKS_DIALECT_TAG": ("vertebra.db.driver._common", "DATABRICKS_DIALECT_TAG"),
     "DATAFUSION_DIALECT_TAG": ("vertebra.db.driver._common", "DATAFUSION_DIALECT_TAG"),
     "DUCKDB_DIALECT_TAG": ("vertebra.db.driver._common", "DUCKDB_DIALECT_TAG"),
     "HASH_SLOT_COUNT": ("vertebra.db.driver._resp", "HASH_SLOT_COUNT"),

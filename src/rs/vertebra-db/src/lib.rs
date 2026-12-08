@@ -102,7 +102,7 @@ pub use gcp::{
     official_credentials,
 };
 #[cfg(feature = "pyo3")]
-pub use lease_guard::LeaseGuard;
+pub use lease_guard::{LeaseGuard, LeaseSlot};
 #[cfg(feature = "codecs-mssql")]
 pub use mssql::rewrite_mssql_placeholders;
 #[cfg(feature = "codecs-oracle")]

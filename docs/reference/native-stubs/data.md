@@ -65,6 +65,38 @@ these through [`vertebra.storage`](../storage.md) and [`vertebra.db`](../db.md).
       summary: false
       show_signature: false
 
+## Databricks SQL
+
+`vertebra._databricks` exposes synchronous and asynchronous Databricks SQL clients and cursors over Statement Execution REST v2.0 and HiveServer2 Thrift over HTTP with shared-memory Arrow output.
+
+::: vertebra._databricks.SyncDatabricksClient
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
+::: vertebra._databricks.AsyncDatabricksClient
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
+::: vertebra._databricks.SyncDatabricksCursor
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
+::: vertebra._databricks.AsyncDatabricksCursor
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
 ## DuckDB
 
 ::: vertebra._duckdb.SyncDuckDBClient
