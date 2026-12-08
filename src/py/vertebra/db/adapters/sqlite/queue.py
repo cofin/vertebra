@@ -1113,16 +1113,22 @@ class SyncSQLiteQueueStore(
         expires_at_ms: int | None = None,
     ) -> QueueReservation | None:
         """Acquire a single-winner reservation, returning None on success or the existing owner."""
-        rows = self._driver.select(
-            *self._reserve_identity_sql(
-                key,
-                job_id=job_id,
-                task_name=task_name,
-                ttl_seconds=ttl_seconds,
-                expires_at_ms=expires_at_ms,
+        for _ in range(5):
+            rows = self._driver.select(
+                *self._reserve_identity_sql(
+                    key,
+                    job_id=job_id,
+                    task_name=task_name,
+                    ttl_seconds=ttl_seconds,
+                    expires_at_ms=expires_at_ms,
+                )
             )
-        )
-        return None if rows else self.get_reservation(key)
+            if rows:
+                return None
+            existing = self.get_reservation(key)
+            if existing is not None:
+                return existing
+        return self.get_reservation(key)
 
     def get_reservation(self, key: str) -> QueueReservation | None:
         """Retrieve an active identity reservation for key, or None."""
@@ -1581,16 +1587,22 @@ class AsyncSQLiteQueueStore(
         expires_at_ms: int | None = None,
     ) -> QueueReservation | None:
         """Acquire a single-winner reservation, returning None on success or the existing owner."""
-        rows = await self._driver.select(
-            *self._reserve_identity_sql(
-                key,
-                job_id=job_id,
-                task_name=task_name,
-                ttl_seconds=ttl_seconds,
-                expires_at_ms=expires_at_ms,
+        for _ in range(5):
+            rows = await self._driver.select(
+                *self._reserve_identity_sql(
+                    key,
+                    job_id=job_id,
+                    task_name=task_name,
+                    ttl_seconds=ttl_seconds,
+                    expires_at_ms=expires_at_ms,
+                )
             )
-        )
-        return None if rows else await self.get_reservation(key)
+            if rows:
+                return None
+            existing = await self.get_reservation(key)
+            if existing is not None:
+                return existing
+        return await self.get_reservation(key)
 
     async def get_reservation(self, key: str) -> QueueReservation | None:
         """Retrieve an active identity reservation for key, or None."""
@@ -1976,9 +1988,12 @@ def _build_schema_ddl(
     busy_timeout_ms: int,
 ) -> str:
     """Build idempotent SQLite PRAGMAs, queue tables, and indexes."""
-    _, bare_jobs = parse_table_identifier(table_name, "table_name")
-    _, bare_dlq = parse_table_identifier(dlq_table_name, "dlq_table_name")
-    _, bare_events = parse_table_identifier(events_table_name, "events_table_name")
+    schema_jobs, bare_jobs = parse_table_identifier(table_name, "table_name")
+    schema_dlq, bare_dlq = parse_table_identifier(dlq_table_name, "dlq_table_name")
+    schema_events, bare_events = parse_table_identifier(events_table_name, "events_table_name")
+    idx_prefix_jobs = f"{schema_jobs}." if schema_jobs else ""
+    idx_prefix_dlq = f"{schema_dlq}." if schema_dlq else ""
+    idx_prefix_events = f"{schema_events}." if schema_events else ""
     pragmas = [f"PRAGMA busy_timeout = {busy_timeout_ms};"]
     if wal_mode:
         pragmas.append("PRAGMA journal_mode = WAL;")
@@ -2009,16 +2024,16 @@ def _build_schema_ddl(
         updated_at_ms INTEGER NOT NULL,
         completed_at_ms INTEGER
     );
-    CREATE INDEX IF NOT EXISTS idx_{bare_jobs}_lane_status_prio
-        ON {table_name} (lane, status, priority DESC, created_at_ms ASC);
-    CREATE INDEX IF NOT EXISTS idx_{bare_jobs}_queue_status_sched
-        ON {table_name} (queue, status, scheduled_at_ms);
-    CREATE INDEX IF NOT EXISTS idx_{bare_jobs}_idempotency_key
-        ON {table_name} (idempotency_key);
-    CREATE INDEX IF NOT EXISTS idx_{bare_jobs}_status_lease
-        ON {table_name} (status, lease_until_ms);
-    CREATE INDEX IF NOT EXISTS idx_{bare_jobs}_status_completed
-        ON {table_name} (status, completed_at_ms);
+    CREATE INDEX IF NOT EXISTS {idx_prefix_jobs}idx_{bare_jobs}_lane_status_prio
+        ON {bare_jobs} (lane, status, priority DESC, created_at_ms ASC);
+    CREATE INDEX IF NOT EXISTS {idx_prefix_jobs}idx_{bare_jobs}_queue_status_sched
+        ON {bare_jobs} (queue, status, scheduled_at_ms);
+    CREATE INDEX IF NOT EXISTS {idx_prefix_jobs}idx_{bare_jobs}_idempotency_key
+        ON {bare_jobs} (idempotency_key);
+    CREATE INDEX IF NOT EXISTS {idx_prefix_jobs}idx_{bare_jobs}_status_lease
+        ON {bare_jobs} (status, lease_until_ms);
+    CREATE INDEX IF NOT EXISTS {idx_prefix_jobs}idx_{bare_jobs}_status_completed
+        ON {bare_jobs} (status, completed_at_ms);
     CREATE TABLE IF NOT EXISTS {dlq_table_name} (
         dlq_id TEXT PRIMARY KEY,
         task_id TEXT NOT NULL,
@@ -2030,10 +2045,10 @@ def _build_schema_ddl(
         error TEXT NOT NULL,
         failed_at_ms INTEGER NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS idx_{bare_dlq}_task_id
-        ON {dlq_table_name} (task_id);
-    CREATE INDEX IF NOT EXISTS idx_{bare_dlq}_failed_at
-        ON {dlq_table_name} (failed_at_ms DESC);
+    CREATE INDEX IF NOT EXISTS {idx_prefix_dlq}idx_{bare_dlq}_task_id
+        ON {bare_dlq} (task_id);
+    CREATE INDEX IF NOT EXISTS {idx_prefix_dlq}idx_{bare_dlq}_failed_at
+        ON {bare_dlq} (failed_at_ms DESC);
     CREATE TABLE IF NOT EXISTS {lease_table_name} (
         lease_name TEXT PRIMARY KEY,
         holder_id TEXT NOT NULL,
@@ -2054,10 +2069,10 @@ def _build_schema_ddl(
         payload BLOB NOT NULL,
         created_at_ms INTEGER NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS idx_{bare_events}_task_seq
-        ON {events_table_name} (task_id, sequence ASC);
-    CREATE INDEX IF NOT EXISTS idx_{bare_events}_seq
-        ON {events_table_name} (sequence ASC);
+    CREATE INDEX IF NOT EXISTS {idx_prefix_events}idx_{bare_events}_task_seq
+        ON {bare_events} (task_id, sequence ASC);
+    CREATE INDEX IF NOT EXISTS {idx_prefix_events}idx_{bare_events}_seq
+        ON {bare_events} (sequence ASC);
     """
 
 

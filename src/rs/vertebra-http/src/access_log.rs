@@ -94,6 +94,9 @@ fn default_obfuscate_cookies() -> Vec<String> {
         "session".to_string(),
         "__host-session".to_string(),
         "csrf_token".to_string(),
+        "vtb_csrf".to_string(),
+        "__host-vtb-session-binding".to_string(),
+        "inertia_flash".to_string(),
     ]
 }
 
@@ -1641,6 +1644,9 @@ mod tests {
                 "session".to_string(),
                 "__host-session".to_string(),
                 "csrf_token".to_string(),
+                "vtb_csrf".to_string(),
+                "__host-vtb-session-binding".to_string(),
+                "inertia_flash".to_string(),
             ]
         );
 

@@ -76,9 +76,11 @@ class SQLSpecStore:
         table = self._table_name
         idx = self._index_name()
         if self._dialect == "sqlite":
+            qualified_idx = self._qualified_index_name()
+            bare_table = table.rpartition(".")[2] if "." in table else table
             return (
                 f'CREATE TABLE IF NOT EXISTS {table} ("key" TEXT PRIMARY KEY, value BLOB NOT NULL, expires_at REAL)',
-                f"CREATE INDEX IF NOT EXISTS {idx} ON {table} (expires_at) WHERE expires_at IS NOT NULL",
+                f"CREATE INDEX IF NOT EXISTS {qualified_idx} ON {bare_table} (expires_at) WHERE expires_at IS NOT NULL",
             )
         if self._dialect == "postgres":
             return (

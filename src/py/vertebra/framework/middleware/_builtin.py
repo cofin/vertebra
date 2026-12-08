@@ -60,8 +60,8 @@ class AllowedHostsMiddleware:
     def __init__(self, config: AllowedHostsConfig) -> None:
         """Compile host patterns, exclusions, and redirect domains once."""
         allow_all = False
-        exact_hosts: list[str] = []
-        wildcard_suffixes: list[str] = []
+        exact_hosts: list[tuple[str, str | None]] = []
+        wildcard_suffixes: list[tuple[str, str | None]] = []
         for raw in config.allowed_hosts:
             trimmed = raw.strip()
             if not trimmed:
@@ -69,18 +69,23 @@ class AllowedHostsMiddleware:
             if trimmed == "*":
                 allow_all = True
             elif trimmed.startswith("*"):
-                suffix = trimmed[1:]
-                if suffix.startswith(".") and len(suffix) > 1:
-                    wildcard_suffixes.append(suffix.lower())
+                suffix_raw = trimmed[1:]
+                parsed_suffix = _split_host_and_port(suffix_raw) if ":" in suffix_raw else (suffix_raw, None)
+                if parsed_suffix is not None:
+                    suffix_host, suffix_port = parsed_suffix
+                    if suffix_host.startswith(".") and len(suffix_host) > 1:
+                        wildcard_suffixes.append((suffix_host.lower(), suffix_port))
             else:
-                normalized = trimmed[1:-1] if trimmed.startswith("[") and trimmed.endswith("]") else trimmed
-                lowered = normalized.lower()
-                if lowered:
-                    exact_hosts.append(lowered)
+                parsed_entry = _split_host_and_port(trimmed)
+                if parsed_entry is not None:
+                    entry_host, entry_port = parsed_entry
+                    lowered = entry_host.lower()
+                    if lowered:
+                        exact_hosts.append((lowered, entry_port))
 
         self._allow_all: bool = allow_all
-        self._exact_hosts: frozenset[str] = frozenset(exact_hosts)
-        self._wildcard_suffixes: tuple[str, ...] = tuple(wildcard_suffixes)
+        self._exact_hosts: frozenset[tuple[str, str | None]] = frozenset(exact_hosts)
+        self._wildcard_suffixes: tuple[tuple[str, str | None], ...] = tuple(wildcard_suffixes)
         self._exclude_paths: _PathMatcher = _PathMatcher(config.exclude_paths)
         self._www_redirect: bool = config.www_redirect
         self._redirect_domains: frozenset[str] = frozenset(
@@ -109,26 +114,32 @@ class AllowedHostsMiddleware:
             if (
                 bare
                 and (host_lower in self._redirect_domains or bare.lower() in self._redirect_domains)
-                and self._is_host_allowed(bare.lower())
+                and self._is_host_allowed(bare.lower(), port)
             ):
                 return _www_redirect_response(request, bare, port)
 
-        if self._is_host_allowed(host_lower):
+        if self._is_host_allowed(host_lower, port):
             return await call_next(request)
 
         if self._www_redirect and not self._redirect_domains:
             bare = _strip_www_prefix(host)
-            if bare and self._is_host_allowed(bare.lower()):
+            if bare and self._is_host_allowed(bare.lower(), port):
                 return _www_redirect_response(request, bare, port)
 
         return _bad_host_response(request.request_id)
 
-    def _is_host_allowed(self, host_lower: str) -> bool:
-        if self._allow_all or host_lower in self._exact_hosts:
+    def _is_host_allowed(self, host_lower: str, port: str | None) -> bool:
+        if (
+            self._allow_all
+            or (host_lower, None) in self._exact_hosts
+            or (port is not None and (host_lower, port) in self._exact_hosts)
+        ):
             return True
         if host_lower.startswith(".") or host_lower.endswith("."):
             return False
-        for suffix in self._wildcard_suffixes:
+        for suffix, suffix_port in self._wildcard_suffixes:
+            if suffix_port is not None and suffix_port != port:
+                continue
             if len(host_lower) > len(suffix) and host_lower.endswith(suffix):
                 prefix_end = len(host_lower) - len(suffix)
                 if host_lower[prefix_end - 1] != ".":
@@ -187,27 +198,31 @@ class ProxyHeadersMiddleware:
         xff_entries = _collect_csv_header_values(request, "x-forwarded-for")
         xfp_entries = _collect_csv_header_values(request, "x-forwarded-proto")
         xfh_entries = _collect_csv_header_values(request, "x-forwarded-host")
-        forwarded_elements = (
-            _parse_rfc7239_forwarded(request) if (not xff_entries or not xfp_entries or not xfh_entries) else []
-        )
+        forwarded_elements = _parse_rfc7239_forwarded(request) if not xff_entries else []
 
         skipped = 0
+        forwarded_target_idx: int | None = None
         if xff_entries:
             resolved_ip, skipped = _walk_forwarded_ip_chain(xff_entries, self._trusted_networks, max_skips)
             if resolved_ip is not None:
                 effective_client = (str(resolved_ip), 0)
         elif forwarded_elements:
-            for_entries = [elem["for"] for elem in forwarded_elements if "for" in elem]
+            for_indexed = [(i, elem["for"]) for i, elem in enumerate(forwarded_elements) if "for" in elem]
+            for_entries = [val for _, val in for_indexed]
             resolved_ip, skipped = _walk_forwarded_ip_chain(for_entries, self._trusted_networks, max_skips)
             if resolved_ip is not None:
                 effective_client = (str(resolved_ip), 0)
+            if for_indexed:
+                forwarded_target_idx = for_indexed[max(0, len(for_indexed) - 1 - skipped)][0]
+            else:
+                forwarded_target_idx = len(forwarded_elements) - 1
 
         resolved_proto: str | None = None
         if xfp_entries:
             idx = max(0, len(xfp_entries) - 1 - skipped)
             resolved_proto = xfp_entries[idx]
         else:
-            resolved_proto = _resolve_forwarded_param(forwarded_elements, skipped, "proto")
+            resolved_proto = _resolve_forwarded_param(forwarded_elements, forwarded_target_idx, "proto")
         if resolved_proto is not None:
             proto_lower = resolved_proto.lower()
             if proto_lower in {"https", "wss"}:
@@ -220,7 +235,7 @@ class ProxyHeadersMiddleware:
             idx = max(0, len(xfh_entries) - 1 - skipped)
             resolved_host = xfh_entries[idx]
         else:
-            resolved_host = _resolve_forwarded_param(forwarded_elements, skipped, "host")
+            resolved_host = _resolve_forwarded_param(forwarded_elements, forwarded_target_idx, "host")
 
         new_headers = list(raw_headers)
         host_changed = False
@@ -529,6 +544,12 @@ class RequestLoggingMiddleware:
                 record["response_cookies"] = _redact_response_cookies(
                     _get_resp_headers(),
                     obfuscate_cookies=self._obfuscate_cookies,
+                    redacted_value=self._config.redacted_value,
+                )
+            elif field in {"body", "response_body"}:
+                record["response_body"] = _redact_request_body(
+                    response.body,
+                    obfuscate_body_fields=self._obfuscate_body_fields,
                     redacted_value=self._config.redacted_value,
                 )
 
@@ -853,16 +874,14 @@ def _parse_rfc7239_forwarded(request: Request) -> list[dict[str, str]]:
     return elements
 
 
-def _resolve_forwarded_param(elements: list[dict[str, str]], skipped: int, key: str) -> str | None:
-    if not elements:
+def _resolve_forwarded_param(
+    elements: list[dict[str, str]],
+    target_idx: int | None,
+    key: str,
+) -> str | None:
+    if target_idx is None or not (0 <= target_idx < len(elements)):
         return None
-    idx = max(0, len(elements) - 1 - skipped)
-    if key in elements[idx]:
-        return elements[idx][key]
-    for pos in range(idx - 1, -1, -1):
-        if key in elements[pos]:
-            return elements[pos][key]
-    return None
+    return elements[target_idx].get(key)
 
 
 def _walk_forwarded_ip_chain(

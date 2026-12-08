@@ -187,12 +187,17 @@ pub struct ProxyForwardingOutcome {
 #[derive(Debug, Clone)]
 pub struct CompiledProxyHeaders {
     pub trusted: TrustedProxyConfig,
+    pub identity_trusted: TrustedProxyConfig,
     pub trusted_proxy_hops: Option<usize>,
     pub strip_untrusted: bool,
 }
 
 impl CompiledProxyHeaders {
     /// Compile a [`ProxyHeadersOffloadConfig`] merged with any extra trusted CIDRs.
+    ///
+    /// Proxy identity header trust (`identity_trusted`) is populated strictly from
+    /// `extra_trusted` (`ServerConfig.trusted_proxies`) so wildcard forwarding configs
+    /// such as `trusted_hosts = ["*"]` cannot bypass IAP, XFCC, or mTLS stripping.
     pub fn from_config(
         cfg: &ProxyHeadersOffloadConfig,
         extra_trusted: &TrustedProxyConfig,
@@ -205,6 +210,7 @@ impl CompiledProxyHeaders {
         }
         Self {
             trusted: TrustedProxyConfig { trusted_cidrs },
+            identity_trusted: extra_trusted.clone(),
             trusted_proxy_hops: cfg.trusted_proxy_hops,
             strip_untrusted: cfg.strip_untrusted,
         }
@@ -217,12 +223,13 @@ impl CompiledProxyHeaders {
         peer: SocketAddr,
         secure: bool,
     ) -> ProxyForwardingOutcome {
+        if !headers.is_empty() && !self.identity_trusted.is_trusted(peer) {
+            remove_proxy_identity_headers(headers);
+        }
+
         if !self.trusted.is_trusted(peer) {
-            if !headers.is_empty() {
-                remove_proxy_identity_headers(headers);
-                if self.strip_untrusted {
-                    remove_proxy_forwarding_headers(headers);
-                }
+            if !headers.is_empty() && self.strip_untrusted {
+                remove_proxy_forwarding_headers(headers);
             }
             return ProxyForwardingOutcome {
                 effective_peer: peer,
@@ -242,15 +249,13 @@ impl CompiledProxyHeaders {
         let mut effective_secure = secure;
 
         let xff_entries = collect_csv_header_values(headers, &PROXY_HDR_X_FORWARDED_FOR);
-        let forwarded_elements = if xff_entries.is_empty()
-            || !headers.contains_key(&PROXY_HDR_X_FORWARDED_PROTO)
-            || !headers.contains_key(&PROXY_HDR_X_FORWARDED_HOST)
-        {
+        let forwarded_elements = if xff_entries.is_empty() {
             parse_rfc7239_forwarded_headers(headers)
         } else {
             Vec::new()
         };
 
+        let mut forwarded_target_idx: Option<usize> = None;
         let skipped = if !xff_entries.is_empty() {
             let (resolved_ip, hops_skipped) =
                 walk_forwarded_ip_chain(&xff_entries, &self.trusted, max_skips);
@@ -259,15 +264,21 @@ impl CompiledProxyHeaders {
             }
             hops_skipped
         } else if !forwarded_elements.is_empty() {
-            let for_entries: Vec<&str> = forwarded_elements
+            let (for_indices, for_entries): (Vec<usize>, Vec<&str>) = forwarded_elements
                 .iter()
-                .filter_map(|elem| elem.for_param.as_deref())
-                .collect();
+                .enumerate()
+                .filter_map(|(i, elem)| elem.for_param.as_deref().map(|v| (i, v)))
+                .unzip();
             let (resolved_ip, hops_skipped) =
                 walk_forwarded_ip_chain(&for_entries, &self.trusted, max_skips);
             if let Some(ip) = resolved_ip {
                 effective_peer = SocketAddr::new(ip, 0);
             }
+            forwarded_target_idx = if for_indices.is_empty() {
+                forwarded_elements.len().checked_sub(1)
+            } else {
+                Some(for_indices[for_indices.len().saturating_sub(1 + hops_skipped)])
+            };
             hops_skipped
         } else {
             0
@@ -278,7 +289,9 @@ impl CompiledProxyHeaders {
             let idx = xfp_entries.len().saturating_sub(1 + skipped);
             Some(xfp_entries[idx])
         } else {
-            resolve_forwarded_param(&forwarded_elements, skipped, |e| e.proto.as_deref())
+            resolve_forwarded_param(&forwarded_elements, forwarded_target_idx, |e| {
+                e.proto.as_deref()
+            })
         };
         if let Some(proto) = resolved_proto {
             if proto.eq_ignore_ascii_case("https") || proto.eq_ignore_ascii_case("wss") {
@@ -293,8 +306,10 @@ impl CompiledProxyHeaders {
             let idx = xfh_entries.len().saturating_sub(1 + skipped);
             Some(xfh_entries[idx].to_owned())
         } else {
-            resolve_forwarded_param(&forwarded_elements, skipped, |e| e.host.as_deref())
-                .map(str::to_owned)
+            resolve_forwarded_param(&forwarded_elements, forwarded_target_idx, |e| {
+                e.host.as_deref()
+            })
+            .map(str::to_owned)
         };
         if let Some(host) = resolved_host {
             let trimmed = host.trim();
@@ -451,20 +466,14 @@ fn parse_rfc7239_forwarded_headers(headers: &HeaderMap) -> Vec<ForwardedElement>
 
 fn resolve_forwarded_param<'a, F>(
     elements: &'a [ForwardedElement],
-    skipped: usize,
+    target_idx: Option<usize>,
     extract: F,
 ) -> Option<&'a str>
 where
     F: Fn(&'a ForwardedElement) -> Option<&'a str>,
 {
-    if elements.is_empty() {
-        return None;
-    }
-    let idx = elements.len().saturating_sub(1 + skipped);
-    if let Some(val) = extract(&elements[idx]) {
-        return Some(val);
-    }
-    elements[..idx].iter().rev().find_map(&extract)
+    let idx = target_idx?;
+    elements.get(idx).and_then(extract)
 }
 
 fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {

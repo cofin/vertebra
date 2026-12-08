@@ -40,8 +40,7 @@ __all__ = (
 def queues(app_path: str | None) -> None:
     """Inspect, control, replay, purge, and run background task queues."""
     ctx = click.get_current_context()
-    ctx.ensure_object(dict)
-    if app_path:
+    if app_path and isinstance(ctx.obj, dict):
         ctx.obj["queues_app_path"] = app_path
 
 
@@ -335,6 +334,8 @@ def queues_run(
 
 def _resolve_app_spec(ctx: click.Context, explicit_app: str | None) -> str:
     candidate = explicit_app
+    if not candidate and ctx.parent is not None:
+        candidate = ctx.parent.params.get("app_path")
     if not candidate and isinstance(ctx.obj, dict):
         candidate = ctx.obj.get("queues_app_path")
     if not candidate:

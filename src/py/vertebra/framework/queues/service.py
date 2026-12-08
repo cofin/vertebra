@@ -332,7 +332,7 @@ class QueueService:
                         completed_at=time.time(),
                     )
                 )
-                await self._release_terminal_identity(envelope.task_id)
+                await self._release_terminal_identity(envelope.task_id, envelope=envelope)
                 await self._event_log.emit(
                     envelope.task_id,
                     "completed",
@@ -369,7 +369,7 @@ class QueueService:
                     completed_at=time.time(),
                 )
             )
-            await self._release_terminal_identity(envelope.task_id)
+            await self._release_terminal_identity(envelope.task_id, envelope=envelope)
             await self._event_log.emit(
                 envelope.task_id,
                 "dead_lettered",
@@ -434,7 +434,7 @@ class QueueService:
                         completed_at=time.time(),
                     )
                 )
-                await self._release_terminal_identity(envelope.task_id)
+                await self._release_terminal_identity(envelope.task_id, envelope=envelope)
                 await self._event_log.emit(
                     envelope.task_id,
                     "dead_lettered",
@@ -799,7 +799,20 @@ class QueueService:
         if di_params:
             payload_sig = _build_payload_signature(tdef.fn, di_params)
             if args:
-                payload_sig.bind(*args, **kwargs)
+                bound = payload_sig.bind(*args, **kwargs)
+                has_positional_special = any(
+                    p.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.POSITIONAL_ONLY}
+                    for p in payload_sig.parameters.values()
+                )
+                if not has_positional_special:
+                    converted_kwargs: dict[str, Any] = {}
+                    for pname, pval in bound.arguments.items():
+                        if payload_sig.parameters[pname].kind is inspect.Parameter.VAR_KEYWORD:
+                            converted_kwargs.update(pval)
+                        else:
+                            converted_kwargs[pname] = pval
+                    args = ()
+                    kwargs = converted_kwargs
 
         effective_unique_by: UniqueBy | None = (
             options["unique_by"] if options.get("unique_by") is not None else tdef.unique_by
@@ -862,14 +875,22 @@ class QueueService:
         options: Mapping[str, Any],
     ) -> TaskEnvelope:
         envelope, unique_by, unique_until = self._prepare_envelope(task_name, args, kwargs, options=options)
+        reserved_key: str | None = None
         if envelope.idempotency_key is not None:
-            existing = self._reserve_identity_sync(envelope, unique_by=unique_by, unique_until=unique_until)
+            existing, acquired = self._reserve_identity_sync(envelope, unique_by=unique_by, unique_until=unique_until)
             if existing is not None:
                 return existing
+            if acquired:
+                reserved_key = envelope.idempotency_key
 
         sync_fn = getattr(self._backend, "enqueue_sync", None)
         if callable(sync_fn):
-            enqueued = cast("TaskEnvelope", sync_fn(envelope))
+            try:
+                enqueued = cast("TaskEnvelope", sync_fn(envelope))
+            except BaseException:
+                if reserved_key is not None:
+                    self._rollback_reservation_sync(reserved_key, envelope.task_id)
+                raise
             self._record_identity_sync(enqueued, unique_by=unique_by, unique_until=unique_until)
             self._event_log.emit_sync(
                 enqueued.task_id,
@@ -882,7 +903,8 @@ class QueueService:
             )
             return enqueued
         store = getattr(self._backend, "sync_store", None) or getattr(self._backend, "store", None)
-        if store is not None and hasattr(store, "enqueue") and callable(store.enqueue):
+        store_enqueue = getattr(store, "enqueue", None) if store is not None else None
+        if callable(store_enqueue) and not inspect.iscoroutinefunction(store_enqueue):
             sched_ms = int(envelope.scheduled_at * 1000) if envelope.scheduled_at is not None else None
             exp_ms = int(envelope.expires_at * 1000) if envelope.expires_at is not None else None
             headers_dict: dict[str, str] = {}
@@ -903,7 +925,12 @@ class QueueService:
                 priority=envelope.priority,
                 expires_at_ms=exp_ms,
             )
-            store.enqueue(entry)
+            try:
+                store_enqueue(entry)
+            except BaseException:
+                if reserved_key is not None:
+                    self._rollback_reservation_sync(reserved_key, envelope.task_id)
+                raise
             self._record_identity_sync(envelope, unique_by=unique_by, unique_until=unique_until)
             self._event_log.emit_sync(
                 envelope.task_id,
@@ -915,6 +942,8 @@ class QueueService:
                 attempt=envelope.attempt,
             )
             return envelope
+        if reserved_key is not None:
+            self._rollback_reservation_sync(reserved_key, envelope.task_id)
         msg = f"Queue backend {type(self._backend).__name__} does not support synchronous enqueue"
         raise UnsupportedBackendError(msg)
 
@@ -927,12 +956,22 @@ class QueueService:
         options: Mapping[str, Any],
     ) -> TaskEnvelope:
         envelope, unique_by, unique_until = self._prepare_envelope(task_name, args, kwargs, options=options)
+        reserved_key: str | None = None
         if envelope.idempotency_key is not None:
-            existing = await self._reserve_identity_async(envelope, unique_by=unique_by, unique_until=unique_until)
+            existing, acquired = await self._reserve_identity_async(
+                envelope, unique_by=unique_by, unique_until=unique_until
+            )
             if existing is not None:
                 return existing
+            if acquired:
+                reserved_key = envelope.idempotency_key
 
-        enqueued = await self._backend.enqueue(envelope)
+        try:
+            enqueued = await self._backend.enqueue(envelope)
+        except BaseException:
+            if reserved_key is not None:
+                await self._rollback_reservation_async(reserved_key, envelope.task_id)
+            raise
         self._record_identity_sync(enqueued, unique_by=unique_by, unique_until=unique_until)
         await self._event_log.emit(
             enqueued.task_id,
@@ -967,25 +1006,25 @@ class QueueService:
         *,
         unique_by: UniqueBy | None,
         unique_until: UniqueUntil,
-    ) -> TaskEnvelope | None:
+    ) -> tuple[TaskEnvelope | None, bool]:
         existing = self._check_local_identity_sync(envelope, unique_by=unique_by, unique_until=unique_until)
         if existing is not None:
-            return existing
+            return existing, False
         key = envelope.idempotency_key
         if key is None or (unique_by is None and unique_until != "forever"):
-            return None
+            return None, False
         reserve_sync_fn: Callable[..., Any] | None = getattr(self._backend, "reserve_identity_sync", None)
         if callable(reserve_sync_fn):
             acquired = bool(reserve_sync_fn(key, envelope.task_id, ttl_seconds=None))
             if not acquired:
-                return self._forever_identities.get(key) or self._active_identities.get(key) or envelope
-            return None
+                return self._resolve_existing_owner_sync(key, envelope), False
+            return None, True
         reserve_fn: Callable[..., Any] | None = getattr(self._backend, "reserve_identity", None)
         if callable(reserve_fn) and not inspect.iscoroutinefunction(reserve_fn):
             acquired = bool(reserve_fn(key, envelope.task_id, ttl_seconds=None))
             if not acquired:
-                return self._forever_identities.get(key) or self._active_identities.get(key) or envelope
-            return None
+                return self._resolve_existing_owner_sync(key, envelope), False
+            return None, True
         store = getattr(self._backend, "sync_store", None) or getattr(self._backend, "store", None)
         store_reserve: Callable[..., Any] | None = (
             getattr(store, "reserve_identity", None) if store is not None else None
@@ -994,8 +1033,12 @@ class QueueService:
             existing_res = store_reserve(key, job_id=envelope.task_id, ttl_seconds=None)
             acquired = existing_res is None or existing_res is True
             if not acquired:
-                return self._forever_identities.get(key) or self._active_identities.get(key) or envelope
-        return None
+                owner_id = getattr(existing_res, "job_id", None)
+                if isinstance(owner_id, str) and owner_id:
+                    return msgspec.structs.replace(envelope, task_id=owner_id), False
+                return self._resolve_existing_owner_sync(key, envelope), False
+            return None, True
+        return None, False
 
     async def _reserve_identity_async(
         self,
@@ -1003,19 +1046,77 @@ class QueueService:
         *,
         unique_by: UniqueBy | None,
         unique_until: UniqueUntil,
-    ) -> TaskEnvelope | None:
+    ) -> tuple[TaskEnvelope | None, bool]:
         existing = self._check_local_identity_sync(envelope, unique_by=unique_by, unique_until=unique_until)
         if existing is not None:
-            return existing
+            return existing, False
         key = envelope.idempotency_key
         if key is None or (unique_by is None and unique_until != "forever"):
-            return None
+            return None, False
         reserve_fn: Callable[..., Any] | None = getattr(self._backend, "reserve_identity", None)
         if callable(reserve_fn):
             acquired = await reserve_fn(key, envelope.task_id, ttl_seconds=None)
             if not acquired:
-                return self._forever_identities.get(key) or self._active_identities.get(key) or envelope
-        return None
+                return await self._resolve_existing_owner_async(key, envelope), False
+            return None, True
+        return None, False
+
+    def _resolve_existing_owner_sync(self, key: str, envelope: TaskEnvelope) -> TaskEnvelope:
+        cached = self._forever_identities.get(key) or self._active_identities.get(key)
+        if cached is not None:
+            return cached
+        store = getattr(self._backend, "sync_store", None) or getattr(self._backend, "store", None)
+        get_res = getattr(store, "get_reservation", None) if store is not None else None
+        if callable(get_res) and not inspect.iscoroutinefunction(get_res):
+            owner_id = getattr(get_res(key), "job_id", None)
+            if isinstance(owner_id, str) and owner_id:
+                return msgspec.structs.replace(envelope, task_id=owner_id)
+        return envelope
+
+    async def _resolve_existing_owner_async(self, key: str, envelope: TaskEnvelope) -> TaskEnvelope:
+        cached = self._forever_identities.get(key) or self._active_identities.get(key)
+        if cached is not None:
+            return cached
+        store = getattr(self._backend, "store", None)
+        get_res = getattr(self._backend, "get_reservation", None) or (
+            getattr(store, "get_reservation", None) if store is not None else None
+        )
+        if callable(get_res):
+            res = get_res(key)
+            if inspect.isawaitable(res):
+                res = await res
+            owner_id = getattr(res, "job_id", None)
+            if isinstance(owner_id, str) and owner_id:
+                return msgspec.structs.replace(envelope, task_id=owner_id)
+        return envelope
+
+    def _rollback_reservation_sync(self, key: str, task_id: str) -> None:
+        self._active_identities.pop(key, None)
+        reset_sync = getattr(self._backend, "reset_identity_sync", None)
+        if callable(reset_sync):
+            try:
+                reset_sync(key, expected_task_id=task_id)
+            except Exception:
+                _logger.exception("Failed to roll back identity %r for task %r", key, task_id)
+            return
+        release_sync = getattr(self._backend, "release_identity_sync", None)
+        if callable(release_sync):
+            try:
+                release_sync(key, owner_id=task_id)
+            except Exception:
+                _logger.exception("Failed to roll back identity %r for task %r", key, task_id)
+            return
+        store = getattr(self._backend, "sync_store", None) or getattr(self._backend, "store", None)
+        store_release = getattr(store, "release_identity", None) if store is not None else None
+        if callable(store_release) and not inspect.iscoroutinefunction(store_release):
+            try:
+                store_release(key, job_id=task_id)
+            except Exception:
+                _logger.exception("Failed to roll back identity %r for task %r", key, task_id)
+
+    async def _rollback_reservation_async(self, key: str, task_id: str) -> None:
+        self._active_identities.pop(key, None)
+        await self._reset_backend_identity_async(key, task_id)
 
     def _record_identity_sync(
         self,
@@ -1033,14 +1134,27 @@ class QueueService:
             self._active_identities[key] = envelope
         self._unique_policies[envelope.task_id] = (key, unique_until)
 
-    async def _release_terminal_identity(self, task_id: str) -> None:
+    async def _release_terminal_identity(
+        self,
+        task_id: str,
+        *,
+        envelope: TaskEnvelope | None = None,
+    ) -> None:
         policy = self._unique_policies.pop(task_id, None)
-        if policy is None:
+        if policy is not None:
+            key, unique_until = policy
+        elif envelope is not None and envelope.idempotency_key is not None:
+            tdef = self._tasks.get(envelope.task_name)
+            unique_until = tdef.unique_until if tdef is not None else "terminal"
+            key = envelope.idempotency_key
+        else:
             return
-        key, unique_until = policy
         if unique_until == "forever":
             return
         self._active_identities.pop(key, None)
+        await self._reset_backend_identity_async(key, task_id)
+
+    async def _reset_backend_identity_async(self, key: str, task_id: str) -> None:
         reset_fn: Callable[..., Any] | None = getattr(self._backend, "reset_identity", None)
         if callable(reset_fn):
             try:
@@ -1213,7 +1327,7 @@ class QueueService:
                 completed_at=time.time(),
             )
         )
-        await self._release_terminal_identity(envelope.task_id)
+        await self._release_terminal_identity(envelope.task_id, envelope=envelope)
         await self._event_log.emit(
             envelope.task_id,
             "cancelled",

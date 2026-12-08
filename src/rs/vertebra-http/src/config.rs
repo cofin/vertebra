@@ -19,9 +19,7 @@ use crate::http3::Http3Config;
 use crate::multipart::MultipartLimits;
 use crate::payload::PayloadLimits;
 use crate::profile::ProfileConfig;
-use crate::tls::{
-    MtlsConfig, ProxyHeadersOffloadConfig, TrustedProxyConfig, parse_trusted_host_cidrs,
-};
+use crate::tls::{MtlsConfig, ProxyHeadersOffloadConfig, TrustedProxyConfig};
 pub use crate::zpages::ZPagesConfig;
 
 /// Static asset mount specification offloaded from Python frameworks.
@@ -178,8 +176,8 @@ pub enum AllowedHostDecision<'a> {
 #[derive(Debug, Clone)]
 pub struct CompiledAllowedHosts {
     allow_all: bool,
-    exact_hosts: Vec<String>,
-    wildcard_suffixes: Vec<String>,
+    exact_hosts: Vec<(String, Option<String>)>,
+    wildcard_suffixes: Vec<(String, Option<String>)>,
     exclude_paths: CompiledPathMatcher,
     www_redirect: bool,
     redirect_domains: Vec<String>,
@@ -199,19 +197,28 @@ impl CompiledAllowedHosts {
             }
             if trimmed == "*" {
                 allow_all = true;
-            } else if let Some(suffix) = trimmed.strip_prefix('*') {
-                if suffix.starts_with('.') && suffix.len() > 1 {
-                    wildcard_suffixes.push(suffix.to_ascii_lowercase());
+            } else if let Some(suffix_raw) = trimmed.strip_prefix('*') {
+                let parsed_suffix = if suffix_raw.contains(':') {
+                    split_host_and_port(suffix_raw)
+                } else {
+                    Some((suffix_raw, None))
+                };
+                if let Some((suffix_host, suffix_port)) = parsed_suffix
+                    && suffix_host.starts_with('.')
+                    && suffix_host.len() > 1
+                {
+                    wildcard_suffixes.push((
+                        suffix_host.to_ascii_lowercase(),
+                        suffix_port.map(str::to_owned),
+                    ));
                 }
-            } else {
-                let normalized = trimmed
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .unwrap_or(trimmed)
-                    .to_ascii_lowercase();
-                if !normalized.is_empty() {
-                    exact_hosts.push(normalized);
-                }
+            } else if let Some((entry_host, entry_port)) = split_host_and_port(trimmed)
+                && !entry_host.is_empty()
+            {
+                exact_hosts.push((
+                    entry_host.to_ascii_lowercase(),
+                    entry_port.map(str::to_owned),
+                ));
             }
         }
 
@@ -233,22 +240,23 @@ impl CompiledAllowedHosts {
     }
 
     #[inline]
-    fn is_host_allowed(&self, host: &str) -> bool {
+    fn is_host_allowed(&self, host: &str, port: Option<&str>) -> bool {
         if self.allow_all {
             return true;
         }
-        if self
-            .exact_hosts
-            .iter()
-            .any(|h| h.eq_ignore_ascii_case(host))
-        {
+        if self.exact_hosts.iter().any(|(h, entry_port)| {
+            h.eq_ignore_ascii_case(host) && (entry_port.is_none() || entry_port.as_deref() == port)
+        }) {
             return true;
         }
         if host.starts_with('.') || host.ends_with('.') {
             return false;
         }
         let host_bytes = host.as_bytes();
-        for suffix in &self.wildcard_suffixes {
+        for (suffix, suffix_port) in &self.wildcard_suffixes {
+            if suffix_port.is_some() && suffix_port.as_deref() != port {
+                continue;
+            }
             let suffix_bytes = suffix.as_bytes();
             if host_bytes.len() > suffix_bytes.len() {
                 let prefix_len = host_bytes.len() - suffix_bytes.len();
@@ -292,21 +300,21 @@ impl CompiledAllowedHosts {
             && let Some(bare) = strip_www_prefix_ascii(host)
             && !bare.is_empty()
             && (self.matches_redirect_domain(host) || self.matches_redirect_domain(bare))
-            && self.is_host_allowed(bare)
+            && self.is_host_allowed(bare, port)
         {
             return AllowedHostDecision::RedirectWww {
                 bare_host: bare,
                 port,
             };
         }
-        if self.is_host_allowed(host) {
+        if self.is_host_allowed(host, port) {
             return AllowedHostDecision::Allow;
         }
         if self.www_redirect
             && self.redirect_domains.is_empty()
             && let Some(bare) = strip_www_prefix_ascii(host)
             && !bare.is_empty()
-            && self.is_host_allowed(bare)
+            && self.is_host_allowed(bare, port)
         {
             return AllowedHostDecision::RedirectWww {
                 bare_host: bare,
@@ -613,11 +621,6 @@ impl ServerConfig {
             self.cors = Some(cors);
         }
         if let Some(proxy_headers) = parsed.proxy_headers {
-            for cidr in parse_trusted_host_cidrs(&proxy_headers.trusted_hosts) {
-                if !self.trusted_proxies.trusted_cidrs.contains(&cidr) {
-                    self.trusted_proxies.trusted_cidrs.push(cidr);
-                }
-            }
             self.proxy_headers = Some(proxy_headers);
         }
         if let Some(allowed_hosts) = parsed.allowed_hosts {
@@ -1894,12 +1897,25 @@ mod tests {
         assert_eq!(proxy.trusted_proxy_hops, Some(2));
         assert!(proxy.strip_untrusted);
         assert!(
-            cfg.trusted_proxies
+            !cfg.trusted_proxies
+                .is_trusted("10.1.2.3:8080".parse().unwrap())
+        );
+        let compiled_proxy =
+            crate::tls::CompiledProxyHeaders::from_config(&proxy, &cfg.trusted_proxies);
+        assert!(
+            compiled_proxy
+                .trusted
                 .is_trusted("10.1.2.3:8080".parse().unwrap())
         );
         assert!(
-            cfg.trusted_proxies
+            compiled_proxy
+                .trusted
                 .is_trusted("127.0.0.1:8080".parse().unwrap())
+        );
+        assert!(
+            !compiled_proxy
+                .identity_trusted
+                .is_trusted("10.1.2.3:8080".parse().unwrap())
         );
 
         let hosts = cfg.allowed_hosts.expect("allowed_hosts populated");
@@ -1914,7 +1930,14 @@ mod tests {
         assert!(logging.enabled);
         assert_eq!(
             logging.obfuscate_cookies,
-            vec!["session", "__host-session", "csrf_token"]
+            vec![
+                "session",
+                "__host-session",
+                "csrf_token",
+                "vtb_csrf",
+                "__host-vtb-session-binding",
+                "inertia_flash",
+            ]
         );
         assert_eq!(logging.redacted_value, "[MASKED]");
         assert_eq!(logging.exclude_paths, vec!["/healthz"]);

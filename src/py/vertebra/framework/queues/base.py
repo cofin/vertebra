@@ -195,7 +195,7 @@ class CronSchedule(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
     timezone: str = "UTC"
 
 
-class TaskDef(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class TaskDef(msgspec.Struct, frozen=True, kw_only=True):
     """Registered background task definition bound to a worker execution lane."""
 
     name: str

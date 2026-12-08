@@ -266,24 +266,20 @@ impl Response {
 
     /// Append a header pair, permitting duplicate header names such as `set-cookie`.
     ///
-    /// Rejects empty or malformed header names and CR/LF/NUL bytes in names or values.
+    /// Validates header names against RFC 9110 `tchar` tokens and rejects control bytes in values.
     #[pyo3(signature = (name, value))]
     pub fn append_header(&mut self, name: &str, value: &str) -> PyResult<()> {
         let name_bytes = name.as_bytes();
         let value_bytes = value.as_bytes();
-        if name_bytes.is_empty()
-            || name_bytes
-                .iter()
-                .any(|&b| !(0x21..=0x7e).contains(&b) || b == b':')
-        {
+        if name_bytes.is_empty() || name_bytes.iter().any(|&b| !is_http_tchar(b)) {
             return Err(PyValueError::new_err("invalid header name"));
         }
         if value_bytes
             .iter()
-            .any(|&b| matches!(b, b'\r' | b'\n' | b'\0'))
+            .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
         {
             return Err(PyValueError::new_err(
-                "header value must not contain CR, LF, or NUL bytes",
+                "header value must not contain control bytes",
             ));
         }
         self.headers
@@ -331,6 +327,28 @@ impl Response {
             self.request_id,
         )
     }
+}
+
+#[inline]
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 #[cfg(test)]

@@ -37,7 +37,7 @@ CRON_ALIASES: Final[dict[str, str]] = {
 }
 
 
-class CronExpression(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_hash=True):
+class CronExpression(msgspec.Struct, frozen=True, kw_only=True, cache_hash=True):
     """Parsed 5-field cron expression representation supporting aliases and ``?`` wildcards."""
 
     minutes: frozenset[int]
@@ -408,7 +408,7 @@ class CronScheduler:
         return 1
 
 
-class _RegisteredSchedule(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class _RegisteredSchedule(msgspec.Struct, frozen=True, kw_only=True):
     """Internal registration model for named cron and interval schedules."""
 
     name: str

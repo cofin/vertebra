@@ -63,7 +63,10 @@ from vertebra.server._responses import (
     _apply_background_overrides,
     _build_route_exception_context,
     _extract_unary_tuple_response,
+    _is_async_storage_response,
     _is_background_response,
+    _make_special_middleware_sentinel,
+    _merge_special_response_headers,
     _to_str_header_pairs,
     get_worker_executor,
 )
@@ -966,6 +969,44 @@ _ROUTE_MW_BG_TASKS: contextvars.ContextVar[list[Any] | None] = contextvars.Conte
     "_vertebra_route_mw_bg_tasks",
     default=None,
 )
+_ROUTE_MW_SPECIAL: contextvars.ContextVar[list[tuple[Response, Any, int]] | None] = contextvars.ContextVar(
+    "_vertebra_route_mw_special",
+    default=None,
+)
+
+
+async def _resolve_async_storage_for_middleware(
+    raw: Any,
+    request_id: int,
+    *,
+    background_tasks: list[Any] | None = None,
+) -> Any:
+    """Resolve an async StreamingStorageResponse (or BackgroundResponse wrapping one) into a Response."""
+    if _is_background_response(raw):
+        if not _is_async_storage_response(raw.content):
+            return raw
+        if background_tasks is not None:
+            background_tasks.extend(raw.iter_tasks())
+        sp_status, sp_headers, sp_body = await raw.content.to_async_fastpath_tuple()
+        sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
+        inner = (
+            Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
+            if isinstance(sp_body, memoryview)
+            else Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
+        )
+        return _apply_background_overrides(
+            inner,
+            status_code=raw.status_code,
+            headers=raw.headers,
+            request_id=request_id,
+        )
+    if _is_async_storage_response(raw):
+        sp_status, sp_headers, sp_body = await raw.to_async_fastpath_tuple()
+        sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
+        if isinstance(sp_body, memoryview):
+            return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
+        return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
+    return raw
 
 
 def _coerce_middleware_response(
@@ -1071,6 +1112,30 @@ def _wrap_route_middleware_spec(
                     run_before_send=False,
                 ),
             )
+        raw = await _resolve_async_storage_for_middleware(raw, request.request_id, background_tasks=collected)
+        special_slot = _ROUTE_MW_SPECIAL.get()
+        if special_slot is not None:
+            candidate = raw
+            eff_status = status_code
+            bg_headers: Any = None
+            if _is_background_response(raw):
+                candidate = raw.content
+                if raw.status_code is not None:
+                    eff_status = raw.status_code
+                bg_headers = raw.headers
+            sentinel = _make_special_middleware_sentinel(candidate, request.request_id, status_code=eff_status)
+            if sentinel is not None:
+                if _is_background_response(raw) and collected is not None:
+                    collected.extend(raw.iter_tasks())
+                if bg_headers:
+                    sentinel = _apply_background_overrides(
+                        sentinel,
+                        status_code=eff_status,
+                        headers=bg_headers,
+                        request_id=request.request_id,
+                    )
+                special_slot.append((sentinel, candidate, eff_status))
+                return sentinel
         return _coerce_middleware_response(
             raw,
             request.request_id,
@@ -1083,10 +1148,19 @@ def _wrap_route_middleware_spec(
 
     async def _invoke_route_middleware(request: Request) -> Any:
         collected: list[Any] = []
+        special_slot: list[tuple[Response, Any, int]] = []
         token = _ROUTE_MW_BG_TASKS.set(collected)
+        special_token = _ROUTE_MW_SPECIAL.set(special_slot)
         try:
             response: Any = await compiled_chain(request)
-            if _is_background_response(response):
+            if special_slot and response is special_slot[-1][0]:
+                sentinel_resp, special_raw, _ = special_slot[-1]
+                response = _merge_special_response_headers(
+                    special_raw,
+                    status_code=sentinel_resp.status,
+                    extra_headers=list(sentinel_resp.headers),
+                )
+            elif _is_background_response(response):
                 response = _coerce_middleware_response(
                     response,
                     request.request_id,
@@ -1095,6 +1169,7 @@ def _wrap_route_middleware_spec(
                     background_tasks=collected,
                 )
         finally:
+            _ROUTE_MW_SPECIAL.reset(special_token)
             _ROUTE_MW_BG_TASKS.reset(token)
         if collected:
             bg_cls = ensure_module("vertebra.framework.queues.background").BackgroundResponse

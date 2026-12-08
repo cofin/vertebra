@@ -154,7 +154,14 @@ class RequestLoggingConfig(msgspec.Struct, frozen=True, kw_only=True):
         "x-api-key",
         "proxy-authorization",
     )
-    obfuscate_cookies: tuple[str, ...] = ("session", "__host-session", "csrf_token")
+    obfuscate_cookies: tuple[str, ...] = (
+        "session",
+        "__host-session",
+        "csrf_token",
+        "vtb_csrf",
+        "__host-vtb-session-binding",
+        "inertia_flash",
+    )
     obfuscate_body_fields: tuple[str, ...] = (
         "password",
         "secret",

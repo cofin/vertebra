@@ -536,30 +536,21 @@ def _make_before_send_hook(
     active_sessions: dict[int, Any],
     lock: threading.Lock,
 ) -> Callable[[Response, Request | _AsyncErrorStub], Any]:
-    """Create an async before_send hook with an ``on_direct_submit`` completion callback."""
+    """Create a before_send hook preserving same-thread finalization for sync sessions."""
     is_async = isinstance(cfg, AlchemyAsyncConfig)
 
-    async def _before_send(response: Response, request: Request | _AsyncErrorStub) -> Response:
-        req_id = request.request_id
-        with lock:
-            session = active_sessions.pop(req_id, None)
-        if session is None:
-            return response
-        status = int(getattr(response, "status", 200))
-        should_commit = cfg.should_commit(status)
-        if is_async:
-            await finalize_async_session(session, should_commit=should_commit, logger=logger, close=True)
-        else:
-            await finalize_sync_session_async(
-                session,
-                should_commit=should_commit,
-                logger=logger,
-                run_sync=anyio.to_thread.run_sync,
-                close=True,
-            )
-        return response
-
     if is_async:
+
+        async def _before_send_async(response: Response, request: Request | _AsyncErrorStub) -> Response:
+            req_id = request.request_id
+            with lock:
+                session = active_sessions.pop(req_id, None)
+            if session is None:
+                return response
+            status = int(getattr(response, "status", 200))
+            should_commit = cfg.should_commit(status)
+            await finalize_async_session(session, should_commit=should_commit, logger=logger, close=True)
+            return response
 
         async def _on_direct_submit_async(request: Request | _AsyncErrorStub, status_code: int) -> None:
             req_id = request.request_id
@@ -570,21 +561,31 @@ def _make_before_send_hook(
             should_commit = cfg.should_commit(status_code)
             await finalize_async_session(session, should_commit=should_commit, logger=logger, close=True)
 
-        cast("Any", _before_send).on_direct_submit = _on_direct_submit_async
-    else:
+        cast("Any", _before_send_async).on_direct_submit = _on_direct_submit_async
+        return _before_send_async
 
-        def _on_direct_submit_sync(request: Request | _AsyncErrorStub, status_code: int) -> None:
-            req_id = request.request_id
-            with lock:
-                session = active_sessions.pop(req_id, None)
-            if session is None:
-                return
-            should_commit = cfg.should_commit(status_code)
-            finalize_sync_session(session, should_commit=should_commit, logger=logger, close=True)
+    def _before_send_sync(response: Response, request: Request | _AsyncErrorStub) -> Response:
+        req_id = request.request_id
+        with lock:
+            session = active_sessions.pop(req_id, None)
+        if session is None:
+            return response
+        status = int(getattr(response, "status", 200))
+        should_commit = cfg.should_commit(status)
+        finalize_sync_session(session, should_commit=should_commit, logger=logger, close=True)
+        return response
 
-        cast("Any", _before_send).on_direct_submit = _on_direct_submit_sync
+    def _on_direct_submit_sync(request: Request | _AsyncErrorStub, status_code: int) -> None:
+        req_id = request.request_id
+        with lock:
+            session = active_sessions.pop(req_id, None)
+        if session is None:
+            return
+        should_commit = cfg.should_commit(status_code)
+        finalize_sync_session(session, should_commit=should_commit, logger=logger, close=True)
 
-    return _before_send
+    cast("Any", _before_send_sync).on_direct_submit = _on_direct_submit_sync
+    return _before_send_sync
 
 
 def _make_after_exception_hook(
@@ -593,28 +594,32 @@ def _make_after_exception_hook(
     active_sessions: dict[int, Any],
     lock: threading.Lock,
 ) -> Callable[[Exception, Request | _AsyncErrorStub], Any]:
-    """Create an async after_exception hook rolling back and closing any un-finalized request session."""
+    """Create an after_exception hook rolling back and closing any un-finalized request session."""
     is_async = isinstance(cfg, AlchemyAsyncConfig)
 
-    async def _after_exception(exc: Exception, request: Request | _AsyncErrorStub) -> None:
+    if is_async:
+
+        async def _after_exception_async(exc: Exception, request: Request | _AsyncErrorStub) -> None:
+            _ = exc
+            req_id = request.request_id
+            with lock:
+                session = active_sessions.pop(req_id, None)
+            if session is None:
+                return
+            await finalize_async_session(session, should_commit=False, logger=logger, close=True)
+
+        return _after_exception_async
+
+    def _after_exception_sync(exc: Exception, request: Request | _AsyncErrorStub) -> None:
         _ = exc
         req_id = request.request_id
         with lock:
             session = active_sessions.pop(req_id, None)
         if session is None:
             return
-        if is_async:
-            await finalize_async_session(session, should_commit=False, logger=logger, close=True)
-        else:
-            await finalize_sync_session_async(
-                session,
-                should_commit=False,
-                logger=logger,
-                run_sync=anyio.to_thread.run_sync,
-                close=True,
-            )
+        finalize_sync_session(session, should_commit=False, logger=logger, close=True)
 
-    return _after_exception
+    return _after_exception_sync
 
 
 def _unwrap_field_type(field_definition: Any) -> Any:

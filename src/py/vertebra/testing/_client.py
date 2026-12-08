@@ -563,6 +563,17 @@ class _BaseTestClient:
                             coerce_response=coercer,
                         ),
                     )
+                if _is_background_response(mw_response):
+                    extra_tasks = mw_response.iter_tasks()
+                    if extra_tasks:
+                        existing = self._pending_background.get(req_key)
+                        self._pending_background[req_key] = (*existing, *extra_tasks) if existing else extra_tasks
+                    mw_response = await self._materialize_background_native_async(
+                        mw_response,
+                        request=request,
+                        status_code=200,
+                        effective_ctx=self._exception_context,
+                    )
                 test_response = self._finalize_native_response(mw_response, method=method_upper)
                 bg_tasks = self._pending_background.pop(req_key, ())
             finally:

@@ -30,12 +30,17 @@ from vertebra.server._exception_policy import (
     handle_exception_async,
     handle_exception_sync,
 )
-from vertebra.server._handler_spec import HandlerSpec, _coerce_middleware_response
+from vertebra.server._handler_spec import (
+    HandlerSpec,
+    _coerce_middleware_response,
+    _resolve_async_storage_for_middleware,
+)
 from vertebra.server._responses import (
     _DEFAULT_EXCEPTION_CONTEXT,
     _DIRECT_SUBMIT_TYPES,
     _JSON_CONTENT_TYPE_COMPACT,
     _RAW_BUFFER_TYPES,
+    _apply_background_overrides,
     _AsyncErrorStub,
     _await_async_item,
     _coerce_response,
@@ -45,6 +50,8 @@ from vertebra.server._responses import (
     _has_custom_not_found,
     _is_background_response,
     _is_potential_special_return,
+    _make_special_middleware_sentinel,
+    _merge_special_response_headers,
     _notify_direct_submit,
     _run_background_tasks_async,
     _runs_before_send,
@@ -77,6 +84,10 @@ _MOUNT_INDEX_MASK = 0xFFFF
 _ZPAGES_HANDLER_ID: int = 0xFFFE_0000_0000_0001
 _REALTIME_HANDLER_ID: int = 0xFFFE_0000_0000_0002
 _WEBSOCKET_HANDLER_ID: int = 0xFFFE_0000_0000_0003
+_WORKER_MW_SPECIAL: contextvars.ContextVar[list[tuple[Response, Any, int]] | None] = contextvars.ContextVar(
+    "_vertebra_worker_mw_special",
+    default=None,
+)
 
 
 class BatchDispatchPlan(msgspec.Struct, frozen=True, gc=False):
@@ -580,13 +591,40 @@ def _compile_worker_middleware_pipeline(
                 raw = spec.invoker(request)
             if inspect.isawaitable(raw):
                 raw = await raw
-            response = _coerce_middleware_response(
-                raw,
-                request.request_id,
-                status_code=spec.status_code,
-                type_encoders=effective_ctx.type_encoders,
-                background_tasks=bg_tasks,
-            )
+            raw = await _resolve_async_storage_for_middleware(raw, request.request_id, background_tasks=bg_tasks)
+            special_slot = _WORKER_MW_SPECIAL.get()
+            sentinel: Response | None = None
+            if special_slot is not None:
+                candidate = raw
+                eff_status = spec.status_code
+                bg_headers: Any = None
+                if _is_background_response(raw):
+                    candidate = raw.content
+                    if raw.status_code is not None:
+                        eff_status = raw.status_code
+                    bg_headers = raw.headers
+                sentinel = _make_special_middleware_sentinel(candidate, request.request_id, status_code=eff_status)
+                if sentinel is not None:
+                    if _is_background_response(raw) and bg_tasks is not None:
+                        bg_tasks.extend(raw.iter_tasks())
+                    if bg_headers:
+                        sentinel = _apply_background_overrides(
+                            sentinel,
+                            status_code=eff_status,
+                            headers=bg_headers,
+                            request_id=request.request_id,
+                        )
+                    special_slot.append((sentinel, candidate, eff_status))
+            if sentinel is not None:
+                response = sentinel
+            else:
+                response = _coerce_middleware_response(
+                    raw,
+                    request.request_id,
+                    status_code=spec.status_code,
+                    type_encoders=effective_ctx.type_encoders,
+                    background_tasks=bg_tasks,
+                )
         except Exception as exc:
             response = cast(
                 "Response",
@@ -613,17 +651,20 @@ async def _run_worker_middleware_request(
 ) -> None:
     """Execute one request through the compiled worker middleware pipeline, submit, then run background tasks."""
     bg_tasks: list[Any] = []
+    special_slot: list[tuple[Response, Any, int]] = []
     base_coercer = functools.partial(
         _coerce_middleware_response,
         type_encoders=base_ctx.type_encoders,
         background_tasks=bg_tasks,
     )
     token = _WORKER_MW_BG_TASKS.set(bg_tasks)
+    special_token = _WORKER_MW_SPECIAL.set(special_slot)
     try:
         try:
             response: Any = await pipeline(request)
         except Exception as exc:
             bg_tasks.clear()
+            special_slot.clear()
             response = cast(
                 "Response",
                 await handle_exception_async(
@@ -634,6 +675,26 @@ async def _run_worker_middleware_request(
                     run_before_send=False,
                 ),
             )
+            if base_ctx.before_send:
+                response = cast("Response", await apply_before_send_async(response, request, base_ctx.before_send))
+        if special_slot and response is special_slot[-1][0]:
+            sentinel_resp, special_raw, _ = special_slot[-1]
+            merged = _merge_special_response_headers(
+                special_raw,
+                status_code=sentinel_resp.status,
+                extra_headers=list(sentinel_resp.headers),
+            )
+            dispatched = _dispatch_special_return(
+                merged,
+                request.request_id,
+                submit,
+                status_code=sentinel_resp.status,
+            )
+            if inspect.iscoroutine(dispatched):
+                await dispatched
+            if bg_tasks:
+                await _run_background_tasks_async(bg_tasks)
+            return
         if _is_background_response(response):
             response = _coerce_middleware_response(
                 response,
@@ -642,6 +703,7 @@ async def _run_worker_middleware_request(
                 background_tasks=bg_tasks,
             )
     finally:
+        _WORKER_MW_SPECIAL.reset(special_token)
         _WORKER_MW_BG_TASKS.reset(token)
     if response.request_id == 0:
         response.request_id = request.request_id

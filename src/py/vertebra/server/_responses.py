@@ -1183,6 +1183,66 @@ async def _submit_async_storage_response(
     _submit_fastpath_tuple(sp_status, sp_headers, sp_body, request_id, submit)
 
 
+async def _run_after_special_dispatch(
+    coro: Coroutine[Any, Any, None],
+    bg_tasks: Sequence[Any],
+) -> None:
+    """Await a special response coroutine and execute trailing background tasks."""
+    await coro
+    if bg_tasks:
+        await _run_background_tasks_async(bg_tasks)
+
+
+def _merge_special_response_headers(
+    raw: Any,
+    *,
+    status_code: int,
+    extra_headers: list[tuple[bytes, bytes]],
+) -> Any:
+    """Attach status and header overrides onto a streaming or topic special return."""
+    if type(raw) is GrpcResponseStream:
+        return raw
+    if type(raw) is TopicSubscription:
+        return (status_code, extra_headers, raw) if extra_headers else raw
+    if type(raw) is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription:
+        _, orig_hdrs, subscription = raw
+        merged = extra_headers or _normalize_header_pairs(orig_hdrs)
+        return (status_code, merged, subscription)
+    stream_match = _extract_streaming_response(raw, default_status=status_code)
+    if stream_match is not None:
+        _, orig_stream_hdrs, stream_body = stream_match
+        merged_stream = extra_headers or orig_stream_hdrs
+        return (status_code, merged_stream, stream_body)
+    return raw
+
+
+def _make_special_middleware_sentinel(
+    raw: Any,
+    request_id: int,
+    *,
+    status_code: int = 200,
+) -> Response | None:
+    """Return a lightweight Response placeholder when raw is a non-buffered special return."""
+    if type(raw) is GrpcResponseStream or type(raw) is TopicSubscription:
+        return Response(status=status_code, body=b"", request_id=request_id)
+    if type(raw) is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription:
+        hub_status, hub_headers, _ = raw
+        if (
+            isinstance(hub_status, int)
+            and not isinstance(hub_status, bool)
+            and 100 <= hub_status <= 599
+            and _is_valid_response_headers(hub_headers)
+        ):
+            hdrs = _to_str_header_pairs(_normalize_header_pairs(hub_headers))
+            return Response(status=hub_status, body=b"", headers=hdrs or None, request_id=request_id)
+    stream_match = _extract_streaming_response(raw, default_status=status_code)
+    if stream_match is not None:
+        st_status, st_headers, _ = stream_match
+        stream_hdrs = _to_str_header_pairs(st_headers) if st_headers else None
+        return Response(status=st_status, body=b"", headers=stream_hdrs, request_id=request_id)
+    return None
+
+
 def _dispatch_special_return(
     raw: Any,
     request_id: int,
@@ -1194,8 +1254,26 @@ def _dispatch_special_return(
     """Handle gRPC streams, Arrow, StreamingStorageResponse, BackgroundResponse, unary tuples, or sync/async streaming returns."""
     if _is_background_response(raw):
         bg_tasks = raw.iter_tasks()
-        response = _materialize_background_response(raw, request_id, status_code)
-        submit(response)
+        inner = raw.content
+        eff_status = raw.status_code if raw.status_code is not None else status_code
+        inner_sentinel = _make_special_middleware_sentinel(inner, request_id, status_code=eff_status)
+        if inner_sentinel is not None or _is_async_storage_response(inner):
+            if inner_sentinel is not None and raw.headers:
+                base_hdrs = list(inner_sentinel.headers)
+                base_hdrs.extend(_normalize_header_pairs(raw.headers))
+                inner = _merge_special_response_headers(inner, status_code=eff_status, extra_headers=base_hdrs)
+            dispatched = _dispatch_special_return(
+                inner,
+                request_id,
+                submit,
+                status_code=eff_status,
+                stream_submitter=stream_submitter,
+            )
+            if inspect.iscoroutine(dispatched):
+                return _run_after_special_dispatch(dispatched, bg_tasks)
+        else:
+            response = _materialize_background_response(raw, request_id, status_code)
+            submit(response)
         if not bg_tasks:
             return True
         if any(

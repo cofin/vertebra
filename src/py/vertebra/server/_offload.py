@@ -56,7 +56,7 @@ class CorsOffloadSpec(msgspec.Struct, frozen=True, gc=False):
     allow_origin_regex: str | None = None
 
 
-class StaticMountOffloadSpec(msgspec.Struct, frozen=True, gc=False):
+class StaticMountOffloadSpec(msgspec.Struct, frozen=True):
     """Framework-neutral static file mount specification for Rust asset serving."""
 
     path_prefix: str
