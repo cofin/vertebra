@@ -1,6 +1,6 @@
-# Migration Guide (0.6 to 0.11)
+# Migration Guide (0.6 to 0.10)
 
-This guide covers the breaking changes between Vertebra `0.6` and `0.11`, organized by release window, with before-and-after code examples and a verification checklist.
+This guide covers the breaking changes between Vertebra `0.6` and `0.10`, organized by release window, with before-and-after code examples and a verification checklist.
 
 ## Upgrading from 0.6 to 0.8
 
@@ -30,7 +30,7 @@ This guide covers the breaking changes between Vertebra `0.6` and `0.11`, organi
     async def create_item(body: dict[str, object]) -> dict[str, object]:
         return body
     ```
-=== "After (0.11)"
+=== "After (0.10)"
     ```python
     from typing import Annotated
 
@@ -115,7 +115,7 @@ Additional application and routing changes from `0.6` to `0.8`:
 
     app = App(route_handlers=[read_env], container=container)
     ```
-=== "After (0.11)"
+=== "After (0.10)"
     ```python
     from vertebra import (
         NamedDependency,
@@ -182,13 +182,11 @@ Additional application and routing changes from `0.6` to `0.8`:
 - **Stricter JWKS and TLS validation**: `JWKSConfig.algorithms` prioritizes `ES384`, `ES512`, `RS384`, `RS512`, `PS384`, and `PS512` ahead of `RS256`, `ES256`, and `EdDSA` by default. `ServerConfig` and `--tls-profile` validate TLS configuration strictly at startup (for example, `strict` without both certificate and key fails instead of falling back to `compatible`). See [TLS Profile](configuration.md#tls-profile).
 - **Oracle and MSSQL config validation**: Oracle and MSSQL SQLSpec adapters reject unrecognized or unsupported pool and connection options with `ImproperConfigurationError`. `OracleConnectionParams` and `OraclePoolParams` match `OracleSyncConfig` / `OracleAsyncConfig` exactly, `MSSQLPoolParams` removes unsupported `pool_recycle`, and `SyncOracleCursor.callfunc` / `AsyncOracleCursor.callfunc` reject unknown `return_type` values with `ProgrammingError` or `TypeError`.
 
-## Upgrading to 0.11
-
 ### Litestar 3.0 DI, Parameters, and Guards
 
-Vertebra `0.11` aligns `vertebra.framework.di` and `vertebra.framework.params` with Litestar 3.0 conventions:
+Vertebra `0.10` aligns `vertebra.framework.di` and `vertebra.framework.params` with Litestar 3.0 conventions:
 
-| Previous (0.8–0.10) | Current (0.11) |
+| Previous (0.8–0.9) | Current (0.10) |
 | --- | --- |
 | `Provider(dependency=fn)` | `Provider(fn=fn)` |
 | `Provider(fn, use_cache=False)` | `Provider(fn, scope="handler")` |
@@ -198,7 +196,7 @@ Vertebra `0.11` aligns `vertebra.framework.di` and `vertebra.framework.params` w
 | `BodyMarker(...)` | `BodyKwarg(...)` (or `Body(...)`) |
 | `Parameter(...)` / `ParameterMarker(...)` | `QueryParameter`, `HeaderParameter`, `CookieParameter`, `PathParameter`, `LayerParameters` |
 
-=== "Before (0.10)"
+=== "Before (0.9)"
     ```py
     from typing import Annotated
 
@@ -233,7 +231,7 @@ Vertebra `0.11` aligns `vertebra.framework.di` and `vertebra.framework.params` w
     app = Vertebra(route_handlers=[router])
     registry = app.di_registry
     ```
-=== "After (0.11)"
+=== "After (0.10)"
     ```python
     from typing import Annotated
 
@@ -281,9 +279,9 @@ Vertebra `0.11` aligns `vertebra.framework.di` and `vertebra.framework.params` w
 
 Route guards now execute before full handler parameter and body extraction using lazy DI seeds (`allow_lazy_seeds=True`). Unauthorized requests fail fast without decoding request bodies, and any multipart uploads are closed in `finally` blocks when guards reject or handlers raise.
 
-### Hardened Ingress and Framework Defaults
+### Stricter Ingress and Framework Defaults
 
-Review these default behavior changes before deploying `0.11`:
+Review these default behavior changes before deploying `0.10`:
 
 - **Public realtime endpoints disabled by default**: `/__vertebra/sse/{topic}` and `/__vertebra/ws/{topic}` are gated behind `VERTEBRA_PUBLIC_REALTIME=false` (`ServerConfig::enable_public_realtime`). Set `VERTEBRA_PUBLIC_REALTIME=true` only when exposing those public topics intentionally.
 - **WebSocket per-message deflate off by default**: Per-message compression defaults to `false` to avoid compressed-frame memory amplification and CRIME-style side channels.
