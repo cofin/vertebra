@@ -71,6 +71,7 @@ __all__ = (
 )
 
 POSTGRES_JSON_FALLBACK: Final[str] = "JSONB"
+_PG_INDEX_SANITIZE_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_]")
 
 
 def pg_identifier(name: str, label: str = "identifier") -> str:
@@ -105,7 +106,7 @@ def pg_index_name(prefix: str, table_name: str, suffix: str) -> str:
     parts = validate_pg_table_name(table_name)
     bare = parts[-1].lower()
     raw = f"{prefix}_{bare}_{suffix}"
-    clean = re.sub(r"[^A-Za-z0-9_]", "_", raw)
+    clean = _PG_INDEX_SANITIZE_RE.sub("_", raw)
     return clean[:63]
 
 

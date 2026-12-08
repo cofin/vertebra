@@ -583,7 +583,7 @@ class _AdapterLifecycleMixin:
             "observability_config": overrides.get("observability_config", adapter.observability_config),
         }
 
-        init_params = inspect.signature(type(adapter).__init__).parameters
+        init_params = _adapter_init_param_names(type(adapter))
         if "is_replica" in init_params:
             adapter_kwargs["is_replica"] = bool(overrides.get("is_replica", False))
         if "replicas" in init_params:
@@ -1166,3 +1166,19 @@ def _build_companion_index(*, name: str, table: str, schema: str | None, ddl: st
     if companion_cls is not None:
         return companion_cls(name=name, table=table, schema=schema, ddl=ddl)
     return _FallbackCompanionIndex(name=name, table=table, schema=schema, ddl=ddl)
+
+
+_ADAPTER_INIT_PARAMS_CACHE: dict[type[Any], frozenset[str]] = {}
+
+
+def _adapter_init_param_names(adapter_cls: type[Any]) -> frozenset[str]:
+    """Return cached ``__init__`` parameter names for an adapter class."""
+    cached = _ADAPTER_INIT_PARAMS_CACHE.get(adapter_cls)
+    if cached is not None:
+        return cached
+    try:
+        params = frozenset(inspect.signature(adapter_cls.__init__).parameters)
+    except (TypeError, ValueError):
+        params = frozenset()
+    _ADAPTER_INIT_PARAMS_CACHE[adapter_cls] = params
+    return params

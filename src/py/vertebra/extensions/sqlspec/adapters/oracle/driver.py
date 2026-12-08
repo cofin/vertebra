@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
@@ -780,11 +781,23 @@ def _execute_accepts_suspend_on_success(connection: Any) -> bool:
     execute_fn = getattr(connection, "execute", None)
     if not callable(execute_fn):
         return False
+    key = getattr(execute_fn, "__func__", execute_fn)
     try:
-        params = inspect.signature(execute_fn).parameters
+        return _fn_has_suspend_on_success(key)
+    except TypeError:
+        try:
+            return "suspend_on_success" in inspect.signature(execute_fn).parameters
+        except (TypeError, ValueError):
+            return False
+
+
+@functools.lru_cache(maxsize=128)
+def _fn_has_suspend_on_success(func: Any) -> bool:
+    """Cached signature probe for ``suspend_on_success`` parameter support."""
+    try:
+        return "suspend_on_success" in inspect.signature(func).parameters
     except (TypeError, ValueError):
         return False
-    return "suspend_on_success" in params
 
 
 def _normalize_sessionless_txid(txid: Any, fallback: bytes | None = None) -> bytes:

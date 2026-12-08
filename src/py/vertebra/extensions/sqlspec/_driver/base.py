@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
+from types import GenericAlias
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 import msgspec
@@ -510,16 +512,14 @@ class BaseSyncDriver(SyncDriverAdapterBase):
             exec_styles = all_styles
 
         caching = get_cache_config().compiled_cache_enabled if enable_caching is None else enable_caching
-        return StatementConfig(
-            dialect=dialect,
-            enable_caching=caching,
-            parameter_config=ParameterStyleConfig(
-                default_parameter_style=default_style,
-                supported_parameter_styles=set(input_styles),
-                default_execution_parameter_style=execution_style,
-                supported_execution_parameter_styles=set(exec_styles),
-                preserve_parameter_format=preserve_parameter_format,
-            ),
+        return _cached_statement_config(
+            dialect,
+            default_style,
+            frozenset(input_styles),
+            execution_style,
+            frozenset(exec_styles),
+            preserve_parameter_format,
+            caching,
         )
 
     @staticmethod
@@ -687,11 +687,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
         """
         if batch_size is None:
             return {}
-        try:
-            accepted = inspect.signature(arrow_fn).parameters
-        except (TypeError, ValueError):
-            return {}
-        return {"batch_size": batch_size} if "batch_size" in accepted else {}
+        return {"batch_size": batch_size} if _callable_accepts_param(arrow_fn, "batch_size") else {}
 
     @staticmethod
     def _table_row_count(table: Any) -> int:
@@ -830,14 +826,15 @@ class BaseSyncDriver(SyncDriverAdapterBase):
         """Optionally convert hydrated dict rows into a target `schema_type`."""
         if not rows or schema_type is None or schema_type is dict:
             return rows
-        if isinstance(rows[0], schema_type):
+        first = rows[0]
+        if isinstance(first, schema_type):
             return rows
         plan = ZeroCopyCodecRegistry.compile(schema_type)
-        if isinstance(rows[0], dict):
-            cols = tuple(rows[0].keys())
+        if type(first) is dict or isinstance(first, dict):
+            cols = tuple(first.keys())
             tuple_rows = [tuple(row.get(col) for col in cols) for row in rows]
             return plan.hydrate_rows(tuple_rows, cols)
-        return [msgspec.convert(row, type=schema_type) for row in rows]
+        return cast("list[Any]", msgspec.convert(rows, type=GenericAlias(list, (schema_type,))))
 
 
 class BaseAsyncDriver(AsyncDriverAdapterBase):
@@ -1460,3 +1457,48 @@ def _arrow_cursor_to_pyarrow(arrow_cursor: Any, return_format: str) -> tuple[Any
         batches = table.to_batches()
         return batches[0] if batches else table.slice(0, 0), num_rows
     return table, num_rows
+
+
+@functools.lru_cache(maxsize=128)
+def _cached_statement_config(
+    dialect: str,
+    default_style: ParameterStyle,
+    input_styles: frozenset[ParameterStyle],
+    execution_style: ParameterStyle | None,
+    exec_styles: frozenset[ParameterStyle],
+    preserve_parameter_format: bool,
+    caching: bool,
+) -> StatementConfig:
+    """Build and cache immutable default ``StatementConfig`` instances by dialect and style."""
+    return StatementConfig(
+        dialect=dialect,
+        enable_caching=caching,
+        parameter_config=ParameterStyleConfig(
+            default_parameter_style=default_style,
+            supported_parameter_styles=set(input_styles),
+            default_execution_parameter_style=execution_style,
+            supported_execution_parameter_styles=set(exec_styles),
+            preserve_parameter_format=preserve_parameter_format,
+        ),
+    )
+
+
+def _callable_accepts_param(fn: Callable[..., Any], param_name: str) -> bool:
+    """Return True when ``fn`` declares ``param_name`` in its signature using a cached lookup."""
+    key = getattr(fn, "__func__", fn)
+    try:
+        return _fn_accepts_param(key, param_name)
+    except TypeError:
+        try:
+            return param_name in inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+
+
+@functools.lru_cache(maxsize=128)
+def _fn_accepts_param(func: Any, param_name: str) -> bool:
+    """Cached signature parameter check for hashable functions and unbound methods."""
+    try:
+        return param_name in inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False

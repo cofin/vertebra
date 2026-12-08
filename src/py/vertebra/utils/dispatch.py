@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import Any, Final, cast
+from typing import Any, Final, cast, final
 
 __all__ = ("TypeDispatcher",)
 
 _MISS: Final[object] = object()
 
 
+@final
 class TypeDispatcher[T]:
     """Dictionary-like type-to-value dispatcher with O(1) cached MRO fallback lookup."""
 
@@ -41,9 +42,10 @@ class TypeDispatcher[T]:
         if cached is not _MISS:
             return None if cached is None else cast("T", cached)
 
-        for base in getattr(target_type, "__mro__", ())[1:]:
-            if base in self._exact_map:
-                resolved = self._exact_map[base]
+        exact_map = self._exact_map
+        for base in target_type.__mro__[1:]:
+            resolved = exact_map.get(base)
+            if resolved is not None:
                 self._cache[target_type] = resolved
                 return resolved
 

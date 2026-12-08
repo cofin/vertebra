@@ -16,7 +16,7 @@ from msgspec.json import Decoder, Encoder
 from vertebra.utils.serializers._schema import normalize_fallback_value
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
 __all__ = (
     "JSONSerializer",
@@ -28,6 +28,7 @@ __all__ = (
     "encode_json_bytes_with_encoders",
     "encode_json_into",
     "encode_json_sorted",
+    "encode_jsonl",
     "format_json",
     "get_default_json_serializer",
 )
@@ -75,6 +76,18 @@ class JSONSerializer:
     def encode_into(self, data: Any, buffer: bytearray, offset: int = 0) -> None:
         """Encode Python data directly into a pre-allocated ``bytearray`` at ``offset`` with zero allocation."""
         self._encoder.encode_into(data, buffer, offset)
+
+    def encode_jsonl(self, items: Iterable[Any], *, as_bytes: bool = False) -> str | bytes:
+        """Encode an iterable of records into newline-delimited JSON using a single reusable buffer."""
+        buf = bytearray()
+        encode_into = self._encoder.encode_into
+        first = True
+        for item in items:
+            if not first:
+                buf.append(10)
+            encode_into(item, buf, len(buf))
+            first = False
+        return bytes(buf) if as_bytes else buf.decode("utf-8")
 
     def decode(self, data: str | bytes, *, decode_bytes: bool = True, type: Any = Any) -> Any:
         """Decode JSON string or bytes into Python data, optionally into a typed schema."""
@@ -170,6 +183,23 @@ def encode_json(data: Any, *, as_bytes: bool = False) -> str | bytes:
     return encoded if as_bytes else encoded.decode("utf-8")
 
 
+@overload
+def encode_jsonl(items: Iterable[Any], *, as_bytes: Literal[False] = ...) -> str: ...
+
+
+@overload
+def encode_jsonl(items: Iterable[Any], *, as_bytes: Literal[True]) -> bytes: ...
+
+
+@overload
+def encode_jsonl(items: Iterable[Any], *, as_bytes: bool = ...) -> str | bytes: ...
+
+
+def encode_jsonl(items: Iterable[Any], *, as_bytes: bool = False) -> str | bytes:
+    """Encode an iterable of records into newline-delimited JSON."""
+    return get_default_json_serializer().encode_jsonl(items, as_bytes=as_bytes)
+
+
 def decode_json(data: str | bytes, *, decode_bytes: bool = True, type: Any = Any) -> Any:
     """Decode JSON input into Python data, optionally into a typed schema."""
     return get_default_json_serializer().decode(data, decode_bytes=decode_bytes, type=type)
@@ -182,8 +212,9 @@ def format_json(value: Any, *, indent: int = 2) -> str:
 
 def _normalize_supported_value(value: Any) -> Any:
     """Convert supported non-native values into JSON-compatible objects."""
-    if isinstance(value, datetime.datetime):
+    value_type = type(value)
+    if value_type is datetime.datetime or isinstance(value, datetime.datetime):
         return convert_datetime_to_gmt_iso(value)
-    if isinstance(value, datetime.date):
+    if value_type is datetime.date or isinstance(value, datetime.date):
         return convert_date_to_iso(value)
     return normalize_fallback_value(value, format_name="JSON")

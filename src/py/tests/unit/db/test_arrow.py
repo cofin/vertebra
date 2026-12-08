@@ -30,6 +30,7 @@ from vertebra.db import (
     ArrowCursor,
 )
 from vertebra.db import arrow as arrow_module
+from vertebra.db._rows import _hydrate_rows_with_schema, _rows_to_dicts
 from vertebra.db.adapters.duckdb import (
     AsyncDuckDBDriver,
     SyncDuckDBDriver,
@@ -586,3 +587,30 @@ def test_arrow_cursor_and_shm_helpers_fail_loud(
             ArrowCursor(payload).to_arrow_table()
         else:
             ArrowCursor(payload).to_polars()
+
+
+@pytest.mark.parametrize(
+    ("columns", "rows", "expected"),
+    [
+        (("c0",), [(1,), (2,)], [{"c0": 1}, {"c0": 2}]),
+        (("c0", "c1"), [(1, "a"), (2, "b")], [{"c0": 1, "c1": "a"}, {"c0": 2, "c1": "b"}]),
+        (("c0", "c1", "c2"), [(1, "a", True)], [{"c0": 1, "c1": "a", "c2": True}]),
+        (("c0", "c1", "c2", "c3"), [(1, 2, 3, 4)], [{"c0": 1, "c1": 2, "c2": 3, "c3": 4}]),
+        (("c0", "c1", "c2", "c3", "c4"), [(1, 2, 3, 4, 5)], [{"c0": 1, "c1": 2, "c2": 3, "c3": 4, "c4": 5}]),
+        (
+            ("c0", "c1", "c2", "c3", "c4", "c5"),
+            [(1, 2, 3, 4, 5, 6)],
+            [{"c0": 1, "c1": 2, "c2": 3, "c3": 4, "c4": 5, "c5": 6}],
+        ),
+        (("c0", "c1", "c2"), [(1,)], [{"c0": 1, "c1": None, "c2": None}]),
+    ],
+    ids=["1-col", "2-col", "3-col", "4-col", "5-col", "6-col", "ragged-row"],
+)
+def test_rows_to_dicts_unrolled_and_ragged_fallback(
+    columns: tuple[str, ...],
+    rows: list[tuple[Any, ...]],
+    expected: list[dict[str, Any]],
+) -> None:
+    """_rows_to_dicts handles 1- to 5-column fast paths, wider rows, and ragged-row padding."""
+    assert _rows_to_dicts(rows, columns) == expected
+    assert _hydrate_rows_with_schema(rows, columns, dict) == expected

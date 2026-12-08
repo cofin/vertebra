@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Any, ClassVar, Literal, Self
+from typing import Any, ClassVar, Final, Literal, Self
 
 import msgspec
 
@@ -39,6 +39,8 @@ __all__ = (
 )
 
 type PoolerMode = Literal["direct", "transaction", "session", "statement", "auto"]
+
+_DSN_PASSWORD_RE: Final[re.Pattern[str]] = re.compile(r"(?i)(password\s*=\s*)('[^']*'|\"[^\"]*\"|\S+)")
 
 
 class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
@@ -400,4 +402,4 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
                 if ":" in userinfo:
                     user, _ = userinfo.split(":", 1)
                     redacted = f"{scheme}://{user}:***@{tail}"
-        return re.sub(r"(?i)(password\s*=\s*)('[^']*'|\"[^\"]*\"|\S+)", r"\1***", redacted)
+        return _DSN_PASSWORD_RE.sub(r"\1***", redacted)
