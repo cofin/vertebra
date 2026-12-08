@@ -1,0 +1,64 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "vertebra-sybase"
+version = "0.11.0"
+description = "Native pure-Rust Sybase (TDS 5.0) client extension for Vertebra."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = ["vertebra-core==0.11.0"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Database",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://cofin.github.io/vertebra/"
+Documentation = "https://cofin.github.io/vertebra/"
+Source = "https://github.com/cofin/vertebra/tree/main/src/rs/vertebra-sybase"
+Issues = "https://github.com/cofin/vertebra/issues"
+Changelog = "https://cofin.github.io/vertebra/changelog/"
+
+[tool.maturin]
+python-source = "../../py"
+module-name = "vertebra._sybase"
+features = ["extension-module"]
+include = [
+    { path = "vertebra/_sybase.pyi", format = ["sdist", "wheel"] },
+]
+exclude = [
+    "**/py/vertebra/**/*.py",
+    "**/py/vertebra/**/*.so",
+    "**/py/vertebra/py.typed",
+    "**/py/vertebra/_bigquery.pyi",
+    "**/py/vertebra/_bundler.pyi",
+    "**/py/vertebra/_databricks.pyi",
+    "**/py/vertebra/_db2.pyi",
+    "**/py/vertebra/_duckdb.pyi",
+    "**/py/vertebra/_mongodb.pyi",
+    "**/py/vertebra/_mssql.pyi",
+    "**/py/vertebra/_mysql.pyi",
+    "**/py/vertebra/_oracle.pyi",
+    "**/py/vertebra/_postgres.pyi",
+    "**/py/vertebra/_redis.pyi",
+    "**/py/vertebra/_spanner.pyi",
+    "**/py/vertebra/_sqlite.pyi",
+    "**/py/vertebra/_storage.pyi",
+    "**/py/vertebra/_valkey.pyi",
+    "**/py/vertebra/_vertebra.pyi",
+]

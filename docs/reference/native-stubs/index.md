@@ -25,5 +25,6 @@ Low-level Rust classes and functions declared in PEP 561 `.pyi` stub files acros
 | **`vertebra._postgres`** | `vertebra-postgres` | PostgreSQL Protocol 3.0 client, pools, `COPY`, `pgoutput` replication, and Arrow output. |
 | **`vertebra._spanner`** | `vertebra-spanner` | Cloud Spanner data and admin client. |
 | **`vertebra._sqlite`** | `vertebra-sqlite` | Bundled SQLite 3.45+ client with WAL pooling and Arrow output. |
+| **`vertebra._sybase`** | `vertebra-sybase` | Pure-Rust Sybase TDS 5.0 client with ENCRYPT4 login, dynamic SQL, and Arrow output. |
 | **`vertebra._redis`** | `vertebra-redis` | RESP3 Redis client with client-side caching, Sentinel, and Cluster support. |
 | **`vertebra._valkey`** | `vertebra-valkey` | RESP3 Valkey client with hash-field expiration, client-side caching, Sentinel, and Cluster support. |

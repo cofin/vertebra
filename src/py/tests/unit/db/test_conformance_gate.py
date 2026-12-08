@@ -98,6 +98,11 @@ def _make_report(
             frozenset({"valkey"}),
         ),
         (
+            {"VERTEBRA_CONFORMANCE_ENGINES": "sybase"},
+            True,
+            frozenset({"sybase"}),
+        ),
+        (
             {
                 "VERTEBRA_CONFORMANCE_ENGINES": "postgres",
                 "VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS": "1",
@@ -139,7 +144,7 @@ def test_conformance_gate_from_environ_valid_inputs(
         ),
         (
             {"VERTEBRA_CONFORMANCE_ENGINES": "mysql, informix"},
-            r"Allowed engines: db2, duckdb, mariadb, mongodb, mssql, mysql, oracle, redis, sqlite, valkey",
+            r"Allowed engines: db2, duckdb, mariadb, mongodb, mssql, mysql, oracle, redis, sqlite, sybase, valkey",
         ),
     ],
 )
@@ -292,6 +297,7 @@ def test_service_version_matrix_rejects_unknown_family_or_version(
         ("db/test_mssql_native.py", ("mssql",)),
         ("db/test_oracle_native.py", ("oracle",)),
         ("db/test_db2_native.py", ("db2",)),
+        ("db/test_sybase_native.py", ("sybase",)),
     ],
 )
 def test_native_integration_suites_declare_driver_engine_markers_and_no_for_loops_in_tests(
@@ -304,7 +310,12 @@ def test_native_integration_suites_declare_driver_engine_markers_and_no_for_loop
     for token in expected_engine_tokens:
         assert f'driver_engine("{token}")' in source
 
-    if rel_path in {"db/test_duckdb_native.py", "db/test_mysql_native.py", "db/test_mssql_native.py"}:
+    if rel_path in {
+        "db/test_duckdb_native.py",
+        "db/test_mysql_native.py",
+        "db/test_mssql_native.py",
+        "db/test_sybase_native.py",
+    }:
         tree = ast.parse(source, filename=str(suite_path))
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):

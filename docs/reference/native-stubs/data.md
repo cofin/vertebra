@@ -244,6 +244,34 @@ Each SQL database extension exports `GIL_USED = False` and `FREE_THREADED` along
       summary: false
       show_signature: false
 
+::: vertebra._sybase.SyncSybaseClient
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
+::: vertebra._sybase.AsyncSybaseClient
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
+::: vertebra._sybase.SyncSybaseCursor
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
+::: vertebra._sybase.AsyncSybaseCursor
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_signature: false
+
 ## Redis & Valkey Drivers
 
 `vertebra._redis` and `vertebra._valkey` expose sync and async clients, pub/sub listeners, and pipelines with RESP3 framing, client-side caching invalidations, Sentinel, and Cluster routing. `vertebra._valkey` adds Valkey 9.0 hash-field expiration and `CLIENT CAPA redirect`.

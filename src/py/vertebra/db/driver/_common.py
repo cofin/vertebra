@@ -38,6 +38,7 @@ __all__ = (
     "SPANGRES_DIALECT_TAG",
     "SPANNER_GOOGLESQL_DIALECT_TAG",
     "SQLITE_DIALECT_TAG",
+    "SYBASE_DIALECT_TAG",
     "VALKEY_DIALECT_TAG",
     "BaseDatabaseConfig",
     "CommonDriverMixin",
@@ -64,6 +65,7 @@ DATAFUSION_DIALECT_TAG: Final[int] = 12
 DATABRICKS_DIALECT_TAG: Final[int] = 13
 MONGODB_DIALECT_TAG: Final[int] = 14
 DB2_DIALECT_TAG: Final[int] = 15
+SYBASE_DIALECT_TAG: Final[int] = 16
 
 
 class BaseDatabaseConfig(FrozenBaseStruct, frozen=True, gc=False):

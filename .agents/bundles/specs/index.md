@@ -1,3 +1,3 @@
 # Specifications
 
-- [Native Sybase Driver Wheel](native-driver-sybase/spec.md) (`planned`)
+No active specifications. Completed specifications are archived into [`../knowledge/`](../knowledge/index.md).

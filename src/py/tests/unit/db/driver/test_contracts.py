@@ -67,7 +67,7 @@ from vertebra.db.dbapi import (
     InterfaceError,
     SyncDBAPIConnection,
 )
-from vertebra.db.driver import DATABRICKS_DIALECT_TAG, DB2_DIALECT_TAG, MONGODB_DIALECT_TAG
+from vertebra.db.driver import DATABRICKS_DIALECT_TAG, DB2_DIALECT_TAG, MONGODB_DIALECT_TAG, SYBASE_DIALECT_TAG
 from vertebra.db.driver._common import (
     SPANGRES_DIALECT_TAG,
 )
@@ -1206,9 +1206,10 @@ async def test_dialect_tag_uniqueness_deterministic_file_urls_and_spanner_cdc_pr
     assert DATABRICKS_DIALECT_TAG in tags
     assert MONGODB_DIALECT_TAG in tags
     assert DB2_DIALECT_TAG in tags
-    assert len(tags) == 15
-    assert len(set(tags)) == 15
-    assert set(tags) == set(range(1, 16))
+    assert SYBASE_DIALECT_TAG in tags
+    assert len(tags) == 16
+    assert len(set(tags)) == 16
+    assert set(tags) == set(range(1, 17))
 
     assert SQLiteConfig.from_url("sqlite:///tmp.db").path == "tmp.db"
     assert SQLiteConfig.from_url("sqlite:////tmp/abs.db").path == "/tmp/abs.db"

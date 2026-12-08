@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "vertebra-core"
-version = "0.10.0"
+version = "0.11.0"
 description = "One runtime for Python and TypeScript — backend, frontend, web, gRPC, workers, and standalone apps."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -124,49 +124,52 @@ zstandard = [
     "zstandard>=0.23",
 ]
 bigquery = [
-    "vertebra-bigquery==0.10.0",
+    "vertebra-bigquery==0.11.0",
 ]
 bundler = [
-    "vertebra-bundler==0.10.0",
+    "vertebra-bundler==0.11.0",
 ]
 databricks = [
-    "vertebra-databricks==0.10.0",
+    "vertebra-databricks==0.11.0",
 ]
 db2 = [
-    "vertebra-db2==0.10.0",
+    "vertebra-db2==0.11.0",
 ]
 duckdb = [
-    "vertebra-duckdb==0.10.0",
+    "vertebra-duckdb==0.11.0",
 ]
 mongodb = [
-    "vertebra-mongodb==0.10.0",
+    "vertebra-mongodb==0.11.0",
 ]
 mssql = [
-    "vertebra-mssql==0.10.0",
+    "vertebra-mssql==0.11.0",
 ]
 mysql = [
-    "vertebra-mysql==0.10.0",
+    "vertebra-mysql==0.11.0",
 ]
 oracle = [
-    "vertebra-oracle==0.10.0",
+    "vertebra-oracle==0.11.0",
 ]
 postgres = [
-    "vertebra-postgres==0.10.0",
+    "vertebra-postgres==0.11.0",
 ]
 redis = [
-    "vertebra-redis==0.10.0",
+    "vertebra-redis==0.11.0",
 ]
 spanner = [
-    "vertebra-spanner==0.10.0",
+    "vertebra-spanner==0.11.0",
 ]
 sqlite = [
-    "vertebra-sqlite==0.10.0",
+    "vertebra-sqlite==0.11.0",
 ]
 storage = [
-    "vertebra-storage==0.10.0",
+    "vertebra-storage==0.11.0",
+]
+sybase = [
+    "vertebra-sybase==0.11.0",
 ]
 valkey = [
-    "vertebra-valkey==0.10.0",
+    "vertebra-valkey==0.11.0",
 ]
 uvloop = [
     "uvloop>=0.23.0; sys_platform != 'win32'",
@@ -301,6 +304,7 @@ vertebra-redis = { path = "src/rs/vertebra-redis", editable = true }
 vertebra-spanner = { path = "src/rs/vertebra-spanner", editable = true }
 vertebra-sqlite = { path = "src/rs/vertebra-sqlite", editable = true }
 vertebra-storage = { path = "src/rs/vertebra-storage", editable = true }
+vertebra-sybase = { path = "src/rs/vertebra-sybase", editable = true }
 vertebra-valkey = { path = "src/rs/vertebra-valkey", editable = true }
 
 [tool.maturin]
@@ -335,6 +339,7 @@ exclude = [
     { path = "src/py/vertebra/_spanner.pyi", format = "wheel" },
     { path = "src/py/vertebra/_sqlite.pyi", format = "wheel" },
     { path = "src/py/vertebra/_storage.pyi", format = "wheel" },
+    { path = "src/py/vertebra/_sybase.pyi", format = "wheel" },
     { path = "src/py/vertebra/_valkey.pyi", format = "wheel" },
 ]
 
@@ -505,7 +510,7 @@ ignore_missing_imports = true
 allow_dirty = true
 commit = false
 commit_args = "--no-verify"
-current_version = "0.10.0"
+current_version = "0.11.0"
 ignore_missing_files = false
 ignore_missing_version = false
 message = "chore(release): bump to v{new_version}"
@@ -607,6 +612,11 @@ replace = 'vertebra-storage=={new_version}'
 
 [[tool.bumpversion.files]]
 filename = "pyproject.toml"
+search = 'vertebra-sybase=={current_version}'
+replace = 'vertebra-sybase=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "pyproject.toml"
 search = 'vertebra-valkey=={current_version}'
 replace = 'vertebra-valkey=={new_version}'
 
@@ -691,6 +701,11 @@ search = 'version = "{current_version}"'
 replace = 'version = "{new_version}"'
 
 [[tool.bumpversion.files]]
+filename = "src/rs/vertebra-sybase/pyproject.toml"
+search = 'version = "{current_version}"'
+replace = 'version = "{new_version}"'
+
+[[tool.bumpversion.files]]
 filename = "src/rs/vertebra-valkey/pyproject.toml"
 search = 'version = "{current_version}"'
 replace = 'version = "{new_version}"'
@@ -767,6 +782,11 @@ replace = 'vertebra-core=={new_version}'
 
 [[tool.bumpversion.files]]
 filename = "src/rs/vertebra-storage/pyproject.toml"
+search = 'vertebra-core=={current_version}'
+replace = 'vertebra-core=={new_version}'
+
+[[tool.bumpversion.files]]
+filename = "src/rs/vertebra-sybase/pyproject.toml"
 search = 'vertebra-core=={current_version}'
 replace = 'vertebra-core=={new_version}'
 

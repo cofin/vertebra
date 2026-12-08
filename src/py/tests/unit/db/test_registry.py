@@ -41,6 +41,7 @@ from vertebra.db.adapters.spanner import (
     SpannerConfig,
 )
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
+from vertebra.db.adapters.sybase import SybaseConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver, ValkeyConfig
 from vertebra.db.registry import BROKER_NAME_ENV, SCHEME_REGISTRY, DatabaseRegistry
 from vertebra.typing import reset_dependency_cache
@@ -58,6 +59,8 @@ from vertebra.typing import reset_dependency_cache
         ("oracle://scott:tiger@localhost:1521/FREEPDB1", OracleConfig),
         ("mssql://sa:secret@localhost:1433/master", MSSQLConfig),
         ("sqlserver://sa:secret@localhost:1433/master", MSSQLConfig),
+        ("sybase://sa:secret@localhost:5000/master", SybaseConfig),
+        ("sybases://sa:secret@localhost:5000/master", SybaseConfig),
         ("duckdb:///tmp.duckdb", DuckDBConfig),
         ("bigquery://proj/ds", BigQueryConfig),
         ("bq://proj/ds", BigQueryConfig),
@@ -104,6 +107,7 @@ def test_registry_parse_url_executes_zero_eager_driver_imports() -> None:
         "sqlite:///tmp.db",
         "oracle://scott:tiger@localhost:1521/FREEPDB1",
         "mssql://sa:secret@localhost:1433/master",
+        "sybase://sa:secret@localhost:5000/master",
         "duckdb:///tmp.duckdb",
         "bigquery://proj/ds",
         "databricks://tok@adb-1.azuredatabricks.net?http_path=/sql/1.0/warehouses/wh1",
@@ -323,6 +327,7 @@ _ADAPTER_ENGINES: tuple[str, ...] = (
     "sqlite",
     "oracle",
     "mssql",
+    "sybase",
     "duckdb",
     "bigquery",
     "databricks",
@@ -675,3 +680,39 @@ def test_db2_registry_url_dispatch(
         assert isinstance(async_drv, async_cls)
     finally:
         reset_dependency_cache("vertebra._db2")
+
+
+def test_sybase_adapter_scheme_dispatch_and_tls_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCHEME_REGISTRY dispatches sybase:// and sybases:// to SybaseConfig with distinct TLS defaults."""
+    monkeypatch.setitem(sys.modules, "vertebra._sybase", None)
+    reset_dependency_cache("vertebra._sybase")
+    try:
+        assert SCHEME_REGISTRY["sybase"] is SybaseConfig
+        assert SCHEME_REGISTRY["sybases"] is SybaseConfig
+
+        plain = DatabaseRegistry.parse_url("sybase://sa:pw@h/db")
+        assert isinstance(plain, SybaseConfig)
+        assert plain.host == "h"
+        assert plain.port == 5000
+        assert plain.database == "db"
+        assert plain.tls_mode == "disable"
+
+        secure = DatabaseRegistry.parse_url("sybases://sa:pw@h/db")
+        assert isinstance(secure, SybaseConfig)
+        assert secure.host == "h"
+        assert secure.port == 5000
+        assert secure.database == "db"
+        assert secure.tls_mode == "verify-full"
+
+        sync_cls, async_cls = plain.resolve_driver_classes()
+        assert sync_cls.__name__ == "SyncSybaseDriver"
+        assert async_cls.__name__ == "AsyncSybaseDriver"
+
+        reg = DatabaseRegistry()
+        reg.register("ase", "sybase://sa:pw@h/db")
+        assert isinstance(reg.get_sync_driver("ase"), sync_cls)
+        assert isinstance(reg.get_driver("ase"), async_cls)
+    finally:
+        reset_dependency_cache("vertebra._sybase")

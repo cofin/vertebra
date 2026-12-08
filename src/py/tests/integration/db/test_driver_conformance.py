@@ -19,7 +19,7 @@ import pytest
 from msgspec import structs
 
 import vertebra.db.adapters.datafusion.driver as datafusion_driver_mod
-from vertebra._vertebra import BigQueryError, SpannerError
+from vertebra._vertebra import BigQueryError, NotSupportedError, SpannerError
 from vertebra.db import (
     ArrowCursor,
     AsyncDatabaseDriver,
@@ -105,6 +105,11 @@ from vertebra.db.adapters.sqlite import (
     AsyncSQLiteDriver,
     SQLiteConfig,
     SyncSQLiteDriver,
+)
+from vertebra.db.adapters.sybase import (
+    AsyncSybaseDriver,
+    SybaseConfig,
+    SyncSybaseDriver,
 )
 from vertebra.db.adapters.valkey import (
     AsyncValkeyDriver,
@@ -265,6 +270,24 @@ _MSSQL_TYPES_DDL = (
     "val_bytes VARBINARY(MAX), "
     "val_ts DATETIMEOFFSET, "
     "val_json NVARCHAR(MAX)"
+    ")"
+)
+
+_SYBASE_ITEMS_DDL = (
+    "CREATE TABLE vtb_conformance_items (id BIGINT PRIMARY KEY, label UNIVARCHAR(255) NOT NULL, amount BIGINT NULL)"
+)
+
+_SYBASE_TYPES_DDL = (
+    "CREATE TABLE vtb_conformance_types ("
+    "id BIGINT PRIMARY KEY, "
+    "val_int BIGINT NULL, "
+    "val_float FLOAT NULL, "
+    "val_decimal NUMERIC(18, 4) NULL, "
+    "val_bool BIT DEFAULT 0 NOT NULL, "
+    "val_text UNIVARCHAR(255) NULL, "
+    "val_bytes VARBINARY(255) NULL, "
+    "val_ts BIGDATETIME NULL, "
+    "val_json VARCHAR(1000) NULL"
     ")"
 )
 
@@ -587,6 +610,20 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         container_fixture="vtb_db2_config",
     ),
     EngineConformanceSpec(
+        engine="sybase",
+        config_cls=SybaseConfig,
+        sync_driver_cls=SyncSybaseDriver,
+        async_driver_cls=AsyncSybaseDriver,
+        sample_url="sybase://sa:secret@127.0.0.1:5000/master",
+        placeholder_style="qmark",
+        items_ddl=_SYBASE_ITEMS_DDL,
+        types_ddl=_SYBASE_TYPES_DDL,
+        supports_pipeline=False,
+        native_extension_module="vertebra._sybase",
+        env_dsn_vars=("VERTEBRA_CONFORMANCE_SYBASE_DSN",),
+        container_fixture="vtb_sybase_config",
+    ),
+    EngineConformanceSpec(
         engine="duckdb",
         config_cls=DuckDBConfig,
         sync_driver_cls=SyncDuckDBDriver,
@@ -899,6 +936,8 @@ def _resolve_live_config(
         pytest.skip("MariaDB conformance requires VERTEBRA_CONFORMANCE_MARIADB_DSN or VERTEBRA_CONFORMANCE_DOCKER=1")
     if spec.engine == "mssql":
         pytest.skip("MSSQL conformance requires VERTEBRA_CONFORMANCE_MSSQL_DSN or VERTEBRA_CONFORMANCE_DOCKER=1")
+    if spec.engine == "sybase":
+        pytest.skip("Sybase conformance requires VERTEBRA_CONFORMANCE_SYBASE_DSN or VERTEBRA_CONFORMANCE_DOCKER=1")
     if spec.engine == "oracle":
         pytest.skip("Oracle conformance requires VERTEBRA_CONFORMANCE_ORACLE_DSN or VERTEBRA_CONFORMANCE_DOCKER=1")
     if spec.engine == "db2":
@@ -981,6 +1020,11 @@ def sync_sql_driver(
             driver.execute("DROP TABLE IF EXISTS vtb_conformance_types PURGE")
             driver.execute(spec.items_ddl)
             driver.execute(spec.types_ddl)
+        elif isinstance(driver, SyncSybaseDriver):
+            driver.execute("IF OBJECT_ID('vtb_conformance_items') IS NOT NULL DROP TABLE vtb_conformance_items")
+            driver.execute("IF OBJECT_ID('vtb_conformance_types') IS NOT NULL DROP TABLE vtb_conformance_types")
+            driver.execute(spec.items_ddl)
+            driver.execute(spec.types_ddl)
         else:
             driver.execute("DROP TABLE IF EXISTS vtb_conformance_items")
             driver.execute("DROP TABLE IF EXISTS vtb_conformance_types")
@@ -1017,6 +1061,11 @@ async def async_sql_driver(
         elif isinstance(driver, AsyncOracleDriver):
             await driver.execute("DROP TABLE IF EXISTS vtb_conformance_items PURGE")
             await driver.execute("DROP TABLE IF EXISTS vtb_conformance_types PURGE")
+            await driver.execute(spec.items_ddl)
+            await driver.execute(spec.types_ddl)
+        elif isinstance(driver, AsyncSybaseDriver):
+            await driver.execute("IF OBJECT_ID('vtb_conformance_items') IS NOT NULL DROP TABLE vtb_conformance_items")
+            await driver.execute("IF OBJECT_ID('vtb_conformance_types') IS NOT NULL DROP TABLE vtb_conformance_types")
             await driver.execute(spec.items_ddl)
             await driver.execute(spec.types_ddl)
         else:
@@ -1381,7 +1430,7 @@ def test_sync_arrow_data_plane_roundtrip(
     sync_sql_driver: tuple[EngineConformanceSpec, SyncDatabaseDriver[Any]],
 ) -> None:
     """Synchronous drivers support `load_from_arrow`, `select_to_arrow`, and `stream_arrow_batches`."""
-    _, driver = sync_sql_driver
+    spec, driver = sync_sql_driver
     source = pa.Table.from_pylist(
         [
             {"id": 1, "label": "arrow_a", "amount": 11},
@@ -1389,8 +1438,16 @@ def test_sync_arrow_data_plane_roundtrip(
             {"id": 3, "label": "arrow_c", "amount": 33},
         ]
     )
-    loaded = driver.load_from_arrow("vtb_conformance_items", source)
-    assert loaded == 3
+    if spec.engine == "sybase":
+        with pytest.raises(NotSupportedError):
+            driver.load_from_arrow("vtb_conformance_items", source)
+        driver.execute_many(
+            spec.format_sql("INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)"),
+            [(1, "arrow_a", 11), (2, "arrow_b", 22), (3, "arrow_c", 33)],
+        )
+    else:
+        loaded = driver.load_from_arrow("vtb_conformance_items", source)
+        assert loaded == 3
 
     with driver.select_to_arrow(
         "SELECT id, label, amount FROM vtb_conformance_items ORDER BY id",
@@ -1403,9 +1460,10 @@ def test_sync_arrow_data_plane_roundtrip(
             {"id": 2, "label": "arrow_b", "amount": 22},
             {"id": 3, "label": "arrow_c", "amount": 33},
         ]
-        driver.execute("DELETE FROM vtb_conformance_items WHERE 1=1")
-        reloaded = driver.load_from_arrow("vtb_conformance_items", cursor)
-        assert reloaded == 3
+        if spec.engine != "sybase":
+            driver.execute("DELETE FROM vtb_conformance_items WHERE 1=1")
+            reloaded = driver.load_from_arrow("vtb_conformance_items", cursor)
+            assert reloaded == 3
 
     batches = list(
         driver.stream_arrow_batches(
@@ -1422,7 +1480,7 @@ async def test_async_arrow_data_plane_roundtrip(
     async_sql_driver: tuple[EngineConformanceSpec, AsyncDatabaseDriver[Any]],
 ) -> None:
     """Asynchronous drivers support `load_from_arrow`, `select_to_arrow`, and `stream_arrow_batches`."""
-    _, driver = async_sql_driver
+    spec, driver = async_sql_driver
     source = pa.Table.from_pylist(
         [
             {"id": 1, "label": "arrow_a", "amount": 11},
@@ -1430,8 +1488,16 @@ async def test_async_arrow_data_plane_roundtrip(
             {"id": 3, "label": "arrow_c", "amount": 33},
         ]
     )
-    loaded = await driver.load_from_arrow("vtb_conformance_items", source)
-    assert loaded == 3
+    if spec.engine == "sybase":
+        with pytest.raises(NotSupportedError):
+            await driver.load_from_arrow("vtb_conformance_items", source)
+        await driver.execute_many(
+            spec.format_sql("INSERT INTO vtb_conformance_items (id, label, amount) VALUES (?, ?, ?)"),
+            [(1, "arrow_a", 11), (2, "arrow_b", 22), (3, "arrow_c", 33)],
+        )
+    else:
+        loaded = await driver.load_from_arrow("vtb_conformance_items", source)
+        assert loaded == 3
 
     with await driver.select_to_arrow(
         "SELECT id, label, amount FROM vtb_conformance_items ORDER BY id",
@@ -1444,9 +1510,10 @@ async def test_async_arrow_data_plane_roundtrip(
             {"id": 2, "label": "arrow_b", "amount": 22},
             {"id": 3, "label": "arrow_c", "amount": 33},
         ]
-        await driver.execute("DELETE FROM vtb_conformance_items WHERE 1=1")
-        reloaded = await driver.load_from_arrow("vtb_conformance_items", cursor)
-        assert reloaded == 3
+        if spec.engine != "sybase":
+            await driver.execute("DELETE FROM vtb_conformance_items WHERE 1=1")
+            reloaded = await driver.load_from_arrow("vtb_conformance_items", cursor)
+            assert reloaded == 3
 
     batches = await _collect_async_batches(
         driver.stream_arrow_batches(
@@ -2235,6 +2302,22 @@ def test_mssql_driver_raises_missing_dependency_when_wheel_absent(
             AsyncMSSQLDriver()
     finally:
         reset_dependency_cache("vertebra._mssql")
+
+
+@pytest.mark.anyio
+async def test_sybase_driver_raises_missing_dependency_when_wheel_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SyncSybaseDriver and AsyncSybaseDriver fail loud with MissingDependencyError when vertebra._sybase is absent."""
+    monkeypatch.setitem(sys.modules, "vertebra._sybase", None)
+    reset_dependency_cache("vertebra._sybase")
+    try:
+        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[sybase\]"):
+            SyncSybaseDriver().connect()
+        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[sybase\]"):
+            await AsyncSybaseDriver().connect()
+    finally:
+        reset_dependency_cache("vertebra._sybase")
 
 
 def test_redis_driver_raises_missing_dependency_when_wheel_absent(

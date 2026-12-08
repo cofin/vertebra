@@ -30,6 +30,7 @@ _GIL_EXEMPT_MODULES: tuple[str, ...] = (
     "vertebra._spanner",
     "vertebra._duckdb",
     "vertebra._sqlite",
+    "vertebra._sybase",
     "vertebra._redis",
     "vertebra._valkey",
 )
@@ -154,6 +155,15 @@ _IMMUTABLE_PYCLASSES: tuple[tuple[str, str], ...] = (
     *(("vertebra._spanner", cls_name) for cls_name in ("SyncSpannerClient", "AsyncSpannerClient")),
     *(("vertebra._duckdb", cls_name) for cls_name in ("SyncDuckDBClient", "AsyncDuckDBClient")),
     *(("vertebra._sqlite", cls_name) for cls_name in ("SyncSQLiteClient", "AsyncSQLiteClient")),
+    *(
+        ("vertebra._sybase", cls_name)
+        for cls_name in (
+            "SyncSybaseClient",
+            "AsyncSybaseClient",
+            "SyncSybaseCursor",
+            "AsyncSybaseCursor",
+        )
+    ),
     *(("vertebra._redis", cls_name) for cls_name in _REDIS_CLASSES),
     *(("vertebra._valkey", cls_name) for cls_name in _VALKEY_CLASSES),
 )

@@ -1,0 +1,47 @@
+[package]
+name = "vertebra-sybase"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native pure-Rust Sybase (TDS 5.0) client extension for Vertebra"
+
+[lib]
+name = "_sybase"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+getrandom = { workspace = true }
+pyo3 = { workspace = true }
+rsa = { version = "0.9", features = ["pem"] }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+sha1 = "0.10"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+url = { workspace = true }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["rustls-provider"] }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "pyo3", "rustls-provider"] }
+webpki-root-certs = { workspace = true }
+
+[build-dependencies]
+pyo3-build-config = { workspace = true }
+
+[dev-dependencies]
+pyo3 = { workspace = true, features = ["auto-initialize"] }
+rcgen = { workspace = true }
+
+[lints]
+workspace = true
