@@ -132,7 +132,7 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
                 msg = PubSubMessage(kind=kind, channel=ch, payload=payload, pattern=pat)
                 messages.append(msg)
                 if self._broker is not None:
-                    cast("Any", self._broker).publish(ch, payload)
+                    self._broker.publish(ch, payload)
         return messages
 
     def reconnect(self, password: str | None = None) -> None:

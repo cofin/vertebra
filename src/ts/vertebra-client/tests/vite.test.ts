@@ -63,17 +63,24 @@ describe("Vite plugin adapter", () => {
 
     const resolved = callPluginHook(plugin.resolveId as Plugin["resolveId"], {}, "virtual:custom-routes", undefined, {
       attributes: {},
+      importerAttributes: {},
+      importerRawId: undefined,
       isEntry: false,
     });
     expect(resolved).toBe("\0virtual:custom-routes");
     expect(
       callPluginHook(plugin.resolveId as Plugin["resolveId"], {}, "./src/main.ts", undefined, {
         attributes: {},
+        importerAttributes: {},
+        importerRawId: undefined,
         isEntry: false,
       }),
     ).toBeNull();
 
-    const code = await callPluginHook(plugin.load as Plugin["load"], {}, "\0virtual:custom-routes");
+    const code = await callPluginHook(plugin.load as Plugin["load"], {}, "\0virtual:custom-routes", {
+      attributes: {},
+      rawId: "\0virtual:custom-routes",
+    });
     expect(typeof code).toBe("string");
     expect(mockFetch).toHaveBeenCalledWith("http://localhost:8000/__vertebra/manifest.json");
 
@@ -89,7 +96,12 @@ describe("Vite plugin adapter", () => {
       "wss://api.test/ws/chat/lobby",
     );
 
-    expect(await callPluginHook(plugin.load as Plugin["load"], {}, "./src/main.ts")).toBeNull();
+    expect(
+      await callPluginHook(plugin.load as Plugin["load"], {}, "./src/main.ts", {
+        attributes: {},
+        rawId: "./src/main.ts",
+      }),
+    ).toBeNull();
   });
 
   it("falls back to frozen empty route exports when manifest server is unreachable", async () => {
@@ -98,7 +110,10 @@ describe("Vite plugin adapter", () => {
     mockFetch.mockRejectedValueOnce(new TypeError("connect ECONNREFUSED"));
 
     const plugin = vitePlugin({ serverUrl: "http://localhost:9999" });
-    const code = await callPluginHook(plugin.load as Plugin["load"], {}, "\0virtual:vertebra-types");
+    const code = await callPluginHook(plugin.load as Plugin["load"], {}, "\0virtual:vertebra-types", {
+      attributes: {},
+      rawId: "\0virtual:vertebra-types",
+    });
 
     expect(warnSpy).toHaveBeenCalledWith(
       "[vertebra] Failed to fetch manifest, using empty stubs:",

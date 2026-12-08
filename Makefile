@@ -314,7 +314,7 @@ postgres-test:                                      ## Run vertebra-postgres Rus
 .PHONY: redis-test
 redis-test:                                         ## Run vertebra-redis Rust unit tests, stubtest, and Python tests
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-redis --locked
+	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-resp -p vertebra-redis --locked
 	@uv run --no-sync python -m mypy.stubtest vertebra._redis
 	@uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/unit/db/adapters/redis_valkey src/py/tests/unit/framework/test_queue_backends_and_channels.py src/py/tests/integration/db/test_driver_conformance.py -k "redis and not docker" -v
 	@echo "${OK} Redis tests passed"
@@ -322,7 +322,7 @@ redis-test:                                         ## Run vertebra-redis Rust u
 .PHONY: valkey-test
 valkey-test:                                         ## Run vertebra-valkey Rust unit tests, stubtest, and Python tests
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-valkey --locked
+	@cargo test --manifest-path src/rs/Cargo.toml -p vertebra-resp -p vertebra-valkey --locked
 	@uv run --no-sync python -m mypy.stubtest vertebra._valkey
 	@uv run --no-sync pytest src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/unit/db/adapters/redis_valkey src/py/tests/unit/framework/test_queue_backends_and_channels.py src/py/tests/integration/db/test_driver_conformance.py -k "valkey and not docker" -v
 	@echo "${OK} Valkey tests passed"
