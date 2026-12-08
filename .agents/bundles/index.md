@@ -51,6 +51,6 @@ Root index for **Vertebra** — a Rust-backed Python and TypeScript web runtime 
 
 ## 3. Specifications, Research & Activity Log
 
-- **[`specs/`](specs/index.md)** — Active standalone specification (`planned`, 45 tasks total): [Native Sybase Driver Wheel](specs/native-driver-sybase/spec.md). Completed specs are archived into the knowledge chapters above.
+- **[`specs/`](specs/index.md)** — Active specifications (currently empty; completed specs are archived into the knowledge chapters above).
 - **[`research/`](research/index.md)** — Open technical research briefs (currently empty; shipped SQLSpec `DirectStreamWriteProtocol` findings are folded into `knowledge/`).
 - **[Bundle Activity Log](log.md)** — Chronological log of bundle initialization, syntheses, and archived flows.
