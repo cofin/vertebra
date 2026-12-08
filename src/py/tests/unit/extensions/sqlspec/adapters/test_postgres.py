@@ -942,3 +942,20 @@ async def test_postgres_adk_memory_delete_by_session_owner_scoping_and_ddl(is_as
     assert await missing_async_art.get_artifact("app-a", "u1", "f.txt") is None
     assert await missing_async_art.list_artifact_keys("app-a", "u1") == []
     assert await missing_async_art.list_artifact_versions("app-a", "u1", "f.txt") == []
+
+
+@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
+def test_postgres_adk_memory_ilike_wildcard_escaping(is_async_mode: bool) -> None:
+    """Postgres non-FTS ADK memory ILIKE escapes %, _, and \\ with ESCAPE '\\'."""
+    state = _InMemoryPostgresADKState()
+    adk_cfg: PostgresADKConfig = {"memory_use_fts": False}
+    store: Any = (
+        PostgresAsyncADKMemoryStore(cast("PostgresAsyncConfig", _InMemoryPgADKAsyncConfig(state, adk_cfg)))
+        if is_async_mode
+        else PostgresSyncADKMemoryStore(cast("PostgresSyncConfig", _InMemoryPgADKSyncConfig(state, adk_cfg)))
+    )
+    built = store._build_search_sql_and_params("100%_a\\b", "app-a", "u1", 10, "user", None)
+    assert built is not None
+    sql, params = built
+    assert "content_text ILIKE $3 ESCAPE '\\'" in sql
+    assert params == ("app-a", "u1", "%100\\%\\_a\\\\b%", 10)

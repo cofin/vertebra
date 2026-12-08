@@ -496,7 +496,7 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
     is_async_generator: bool = False
     """True when ``fn`` is an asynchronous generator function."""
     resolved_key: DependencyKey = ""
-    """Canonical registry key computed during initialization."""
+    """Canonical registry key computed during initialization, or ``""`` when deferred to mapping registration."""
     resolved_kind: ProviderKind = ProviderKind.NAMED
     """Canonical ``ProviderKind`` computed during initialization."""
 
@@ -618,7 +618,11 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
         kind: ProviderKind | None,
         return_type: type[Any] | None,
     ) -> tuple[DependencyKey, ProviderKind]:
-        """Resolve the canonical registry key and kind for a non-seed provider."""
+        """Resolve the canonical registry key and kind for a non-seed provider.
+
+        Anonymous callables without an explicit ``key`` resolve to ``("", ProviderKind.NAMED)`` so
+        mapping-based declarations can bind the key at registration time.
+        """
         if key is not None:
             resolved_kind = ProviderKind.TYPE if isinstance(key, type) else ProviderKind.NAMED
             return key, resolved_kind
@@ -639,12 +643,13 @@ class Provider(msgspec.Struct, frozen=True, gc=False):
 
     @staticmethod
     def _infer_provider_name(dep: Callable[..., Any]) -> str:
-        """Infer a named dependency key from a callable name, rejecting anonymous lambdas."""
-        base_dep: Any = dep.func if isinstance(dep, functools.partial) else dep
+        """Infer a named dependency key from a callable name, returning ``""`` for anonymous callables."""
+        base_dep: Any = dep
+        while isinstance(base_dep, functools.partial):
+            base_dep = base_dep.func
         name = getattr(base_dep, "__name__", None)
         if not isinstance(name, str) or not name or name == "<lambda>":
-            msg = f"Cannot infer named key for anonymous provider {dep!r}; pass key= explicitly"
-            raise DIRegistrationError(msg)
+            return ""
         return name
 
     @staticmethod

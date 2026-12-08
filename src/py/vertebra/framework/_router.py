@@ -10,7 +10,7 @@ from uuid import UUID
 
 import msgspec
 
-from vertebra.framework._exceptions import ExceptionHandler
+from vertebra.framework._exceptions import ExceptionHandler, NotFoundException
 from vertebra.framework.di import (
     Dependency,
     DependencyKey,
@@ -888,7 +888,8 @@ def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> Callable[[
     A request from the native router carries its matched values on `Request.path_params`; the
     extractor converts those without splitting the path. Requests that lack any of the
     template's names, such as synthetic or ASGI-built requests, are parsed from `path` with
-    `_extract_params_from_segments`. Both give the same values and raise the same errors.
+    `_extract_params_from_segments`. Both give the same values and raise `NotFoundException`
+    when a segment fails path converter coercion.
     """
     specs = tuple(
         (segment.name, _param_converter(segment.param_type)) for segment in segments if isinstance(segment, ParamSpec)
@@ -902,10 +903,19 @@ def _compile_path_extractor(segments: tuple[str | ParamSpec, ...]) -> Callable[[
                 raw = matched.get(name)
                 if raw is None:
                     break
-                params[name] = raw if convert is None else convert(raw)
+                if convert is None:
+                    params[name] = raw
+                else:
+                    try:
+                        params[name] = convert(raw)
+                    except ValueError as exc:
+                        raise NotFoundException(detail="Not Found") from exc
             else:
                 return params
-        return _extract_params_from_segments(segments, request.path)
+        try:
+            return _extract_params_from_segments(segments, request.path)
+        except ValueError as exc:
+            raise NotFoundException(detail="Not Found") from exc
 
     return extract
 

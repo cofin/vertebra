@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import re
 import types
 import typing
 from collections.abc import Sequence
@@ -111,19 +112,35 @@ class RouteCollector:
         """Discover all HTTP and WebSocket routes in the given application object."""
         allocator = ChannelKeyAllocator()
         if isinstance(app, Vertebra):
-            return self._collect_vertebra(app, allocator)
-
-        cls_name = type(app).__name__
-        mod_name = type(app).__module__
-        if cls_name == "Litestar" or mod_name.startswith("litestar"):
-            return self._collect_litestar(app, allocator)
-        if cls_name in ("FastAPI", "Starlette") or mod_name.startswith(("fastapi", "starlette")):
-            return self._collect_asgi_routes(app, allocator)
-        if cls_name == "Flask" or mod_name.startswith("flask"):
-            return self._collect_flask(app, allocator)
-        return []
+            collected = self._collect_vertebra(app, allocator)
+        else:
+            cls_name = type(app).__name__
+            mod_name = type(app).__module__
+            if cls_name == "Litestar" or mod_name.startswith("litestar"):
+                collected = self._collect_litestar(app, allocator)
+            elif cls_name in ("FastAPI", "Starlette") or mod_name.startswith(("fastapi", "starlette")):
+                collected = self._collect_asgi_routes(app, allocator)
+            elif cls_name == "Flask" or mod_name.startswith("flask"):
+                collected = self._collect_flask(app, allocator)
+            else:
+                collected = []
+        return _deduplicate_collected(collected)
 
     def _collect_vertebra(self, app: Vertebra, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:
+        selected_routes: list[Route] = []
+        seen_paths: dict[tuple[str, str], int] = {}
+        for route in app.routes:
+            if route.opt.get("exclude_from_schema"):
+                continue
+            key = (route.method.upper(), _normalize_route_path(route.path))
+            existing_idx = seen_paths.get(key)
+            if existing_idx is None:
+                seen_paths[key] = len(selected_routes)
+                selected_routes.append(route)
+            elif _is_trailing_slash_path(selected_routes[existing_idx].path) and not _is_trailing_slash_path(
+                route.path
+            ):
+                selected_routes[existing_idx] = route
         collected: list[RouteMetadata] = [
             self._from_route(
                 route,
@@ -131,10 +148,13 @@ class RouteCollector:
                 di_plugins=app.plugins.di,
                 allocator=allocator,
             )
-            for route in app.routes
+            for route in selected_routes
         ]
         ws_routes = getattr(app, "ws_routes", None) or getattr(app, "_ws_routes", None) or ()
         for ws_route in ws_routes:
+            opt = getattr(ws_route, "opt", None)
+            if isinstance(opt, dict) and opt.get("exclude_from_schema"):
+                continue
             handler = getattr(ws_route, "handler", ws_route)
             handler_name = getattr(handler, "__name__", getattr(handler, "__qualname__", "ws_handler"))
             if handler_name in _INTERNAL_WS_HANDLER_NAMES:
@@ -339,17 +359,86 @@ class RouteCollector:
             if not segment:
                 continue
             if segment.startswith("{") and segment.endswith("}"):
-                name = segment[1:-1].split(":", 1)[0].strip()
-                parts.append(f"by_{name}")
+                raw_name = segment[1:-1].split(":", 1)[0].strip()
+                cleaned = _sanitize_param_name(raw_name)
+                if cleaned:
+                    parts.append(f"by_{cleaned}")
                 continue
             if segment.startswith("<") and segment.endswith(">"):
-                name = segment[1:-1].split(":", 1)[-1].strip()
-                parts.append(f"by_{name}")
+                raw_name = segment[1:-1].split(":", 1)[-1].strip()
+                cleaned = _sanitize_param_name(raw_name)
+                if cleaned:
+                    parts.append(f"by_{cleaned}")
                 continue
-            parts.append(segment.replace("-", "_"))
+            cleaned = _sanitize_identifier_segment(segment)
+            if cleaned:
+                parts.append(cleaned)
         if len(parts) == 1:
             parts.append("root")
         return ".".join(parts)
+
+
+_NON_IDENT_RE = re.compile(r"[^A-Za-z0-9_]+")
+
+
+def _normalize_route_path(path: str) -> str:
+    """Strip trailing slashes from non-root route paths."""
+    return path.rstrip("/") or "/"
+
+
+def _is_trailing_slash_path(path: str) -> bool:
+    """Return True when ``path`` is a non-root path ending with ``/``."""
+    return len(path) > 1 and path.endswith("/")
+
+
+def _sanitize_param_name(name: str) -> str:
+    """Normalize a path parameter name into a dot-free identifier suffix."""
+    stripped = name.strip(".")
+    if not stripped:
+        return ""
+    cleaned = _NON_IDENT_RE.sub("_", stripped)
+    return "" if cleaned.strip("_") == "" else cleaned
+
+
+def _sanitize_identifier_segment(segment: str) -> str:
+    """Normalize a URL path segment into a valid dot-free identifier part."""
+    stripped = segment.strip(".")
+    if not stripped:
+        return ""
+    cleaned = _NON_IDENT_RE.sub("_", stripped)
+    if not cleaned or cleaned.strip("_") == "":
+        return ""
+    if cleaned[0].isdigit():
+        return f"_{cleaned}"
+    return cleaned
+
+
+def _deduplicate_collected(routes: list[RouteMetadata]) -> list[RouteMetadata]:
+    """Drop trailing-slash duplicate routes (preferring canonical paths) and ensure unique operation IDs."""
+    deduped: list[RouteMetadata] = []
+    index_by_route: dict[tuple[str, str, str], int] = {}
+    for route in routes:
+        key = (route.protocol, route.method.upper(), _normalize_route_path(route.path))
+        existing_idx = index_by_route.get(key)
+        if existing_idx is None:
+            index_by_route[key] = len(deduped)
+            deduped.append(route)
+        elif _is_trailing_slash_path(deduped[existing_idx].path) and not _is_trailing_slash_path(route.path):
+            deduped[existing_idx] = route
+
+    result: list[RouteMetadata] = []
+    used_ids: set[str] = set()
+    for route in deduped:
+        candidate = route.operation_id
+        if candidate in used_ids:
+            suffix = 2
+            while f"{route.operation_id}_{suffix}" in used_ids:
+                suffix += 1
+            candidate = f"{route.operation_id}_{suffix}"
+            route = msgspec.structs.replace(route, operation_id=candidate)
+        used_ids.add(candidate)
+        result.append(route)
+    return result
 
 
 def _is_seed_type(annotation: Any, seed_types: tuple[type[Any], ...]) -> bool:

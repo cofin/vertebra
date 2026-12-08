@@ -207,12 +207,9 @@ async fn execute_select_to_arrow_on_conn(
         .collect();
     let param_formats: Vec<Format> = effective_param_oids
         .iter()
-        .map(|&oid| {
-            if oid != 0 {
-                format_for_oid_with_catalog(oid, &conn.type_catalog)
-            } else {
-                Format::Text
-            }
+        .zip(resolved.parameters.iter())
+        .map(|(&oid, param)| {
+            crate::metadata::param_bind_format(oid, &param.value, &conn.type_catalog)
         })
         .collect();
     let result_formats: Vec<Format> = description

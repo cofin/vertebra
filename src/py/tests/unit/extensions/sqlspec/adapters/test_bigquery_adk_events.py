@@ -983,3 +983,102 @@ def test_bigquery_add_extension_migrations_runner_discovery_and_errors(tmp_path:
     )
     assert any("CREATE TABLE IF NOT EXISTS `test-proj`.`app_ds`.`vtb_events`" in s for s in executed)
     assert any("CREATE TABLE IF NOT EXISTS `test-proj`.`app_ds`.`vertebra_adk_sessions`" in s for s in executed)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
+async def test_bigquery_adk_memory_like_wildcard_escaping(is_async_mode: bool) -> None:
+    """BigQuery non-FTS ADK memory LIKE queries escape %, _, and \\ without an ESCAPE clause."""
+    engine = InMemoryBigQueryEngine()
+    adk_ext: BigQueryADKConfig = {
+        "memory_table": "vertebra_adk_memories",
+        "memory_use_fts": False,
+    }
+    if is_async_mode:
+        cfg: Any = BigQueryAsyncConfig(
+            project_id="test-proj",
+            dataset_id="app_ds",
+            connection_instance=SimulatedAsyncCoreDriver(engine),
+            share_pool=False,
+            extension_config={"adk": adk_ext},
+        )
+        mem_store: Any = BigQueryAsyncADKMemoryStore(cfg)
+    else:
+        cfg = BigQuerySyncConfig(
+            project_id="test-proj",
+            dataset_id="app_ds",
+            connection_instance=SimulatedSyncCoreDriver(engine),
+            share_pool=False,
+            extension_config={"adk": adk_ext},
+        )
+        mem_store = BigQuerySyncADKMemoryStore(cfg)
+
+    sql, params = mem_store.build_text_search_sql(app_name="agent-app", user_id="u1", query="100%_a\\b")
+    assert "LOWER(content_text) LIKE LOWER(@pattern)" in sql
+    assert "ESCAPE" not in sql.upper()
+    assert params["pattern"] == "%100\\%\\_a\\\\b%"
+
+    _, blank_params = mem_store.build_text_search_sql(app_name="agent-app", user_id="u1", query="   ")
+    assert blank_params["pattern"] == "%"
+
+    now = datetime.now(UTC)
+    entries: list[Any] = [
+        {
+            "id": "bq-pct-lit",
+            "session_id": "s1",
+            "app_name": "agent-app",
+            "user_id": "u1",
+            "scope": "user",
+            "event_id": "e1",
+            "author": "user",
+            "timestamp": now,
+            "content_json": {"text": "discount 100% applied"},
+            "content_text": "discount 100% applied",
+            "metadata_json": None,
+            "inserted_at": now,
+            "embedding": None,
+        },
+        {
+            "id": "bq-pct-other",
+            "session_id": "s1",
+            "app_name": "agent-app",
+            "user_id": "u1",
+            "scope": "user",
+            "event_id": "e2",
+            "author": "user",
+            "timestamp": now,
+            "content_json": {"text": "discount 1000 applied"},
+            "content_text": "discount 1000 applied",
+            "metadata_json": None,
+            "inserted_at": now,
+            "embedding": None,
+        },
+        {
+            "id": "bq-combo",
+            "session_id": "s1",
+            "app_name": "agent-app",
+            "user_id": "u1",
+            "scope": "user",
+            "event_id": "e3",
+            "author": "user",
+            "timestamp": now,
+            "content_json": {"text": "token 100%_A\\b literal"},
+            "content_text": "token 100%_A\\b literal",
+            "metadata_json": None,
+            "inserted_at": now,
+            "embedding": None,
+        },
+    ]
+    if is_async_mode:
+        await mem_store.create_tables()
+        await mem_store.insert_memory_entries(entries)
+        pct_hits = await mem_store.search_entries("100%", "agent-app", "u1")
+        combo_hits = await mem_store.search_entries("100%_a\\b", "agent-app", "u1")
+    else:
+        mem_store.create_tables()
+        mem_store.insert_memory_entries(entries)
+        pct_hits = mem_store.search_entries("100%", "agent-app", "u1")
+        combo_hits = mem_store.search_entries("100%_a\\b", "agent-app", "u1")
+
+    assert {hit["id"] for hit in pct_hits} == {"bq-pct-lit", "bq-combo"}
+    assert [hit["id"] for hit in combo_hits] == ["bq-combo"]

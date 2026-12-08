@@ -38,6 +38,7 @@ __all__ = (
     "adk_settings",
     "decode_json_dict",
     "ensure_utc",
+    "escape_like_pattern",
     "explicit_write_tx_async",
     "explicit_write_tx_sync",
     "implicit_write_tx_async",
@@ -154,6 +155,11 @@ def ensure_utc(value: Any) -> datetime:
         return datetime.now(UTC)
     parsed = datetime.fromisoformat(str(value))
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def escape_like_pattern(value: str) -> str:
+    """Escape SQL ``LIKE``/``ILIKE`` wildcard characters using backslash escapes."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def adk_bind_args(params: Any = None, *, unpack: bool = True) -> tuple[Any, ...]:

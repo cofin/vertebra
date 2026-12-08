@@ -183,8 +183,9 @@ async fn builtin_params_and_results_emit_zero_queries_and_pre_parse_vector_resol
     )
     .await
     .unwrap();
-    assert_eq!(builtin_res.parameter_oids, vec![23, 25]);
-    assert!(builtin_res.all_formats_known);
+    assert_eq!(builtin_res.parameter_oids, vec![23, 0]);
+    assert_eq!(builtin_res.parameters[1].type_oid, None);
+    assert!(!builtin_res.all_formats_known);
 
     let half_res = resolve_parameter_metadata(
         conn,
@@ -390,6 +391,57 @@ async fn post_completion_enrichment_guc_snapshot_ambient_savepoint_and_after_com
         }
         other => panic!("expected AfterCompletion, got {other:?}"),
     }
+
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn text_parameter_infers_unknown_oid_zero_unless_explicitly_typed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_startup(&mut sock).await;
+        sock.write_all(&auth_ok_and_ready()).await.unwrap();
+    });
+
+    let mut handle = loopback_handle(port);
+    let conn = handle.connect().await.unwrap();
+
+    let text_only = resolve_parameter_metadata(
+        conn,
+        &[
+            Parameter::new(PgValue::Text(
+                "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            )),
+            Parameter::new(PgValue::Text("{\"a\":1}".to_string())),
+        ],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(text_only.parameter_oids, vec![0, 0]);
+    assert_eq!(text_only.parameters[0].type_oid, None);
+    assert_eq!(text_only.parameters[1].type_oid, None);
+    assert!(!text_only.all_formats_known);
+
+    let int_only = resolve_parameter_metadata(conn, &[Parameter::new(PgValue::Int4(7))], None)
+        .await
+        .unwrap();
+    assert_eq!(int_only.parameter_oids, vec![23]);
+    assert!(int_only.all_formats_known);
+
+    let explicit_text = resolve_parameter_metadata(
+        conn,
+        &[Parameter::with_oid(PgValue::Text("raw".to_string()), 25).unwrap()],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(explicit_text.parameter_oids, vec![25]);
+    assert_eq!(explicit_text.parameters[0].type_oid, Some(25));
+    assert!(explicit_text.all_formats_known);
 
     srv.await.unwrap();
 }

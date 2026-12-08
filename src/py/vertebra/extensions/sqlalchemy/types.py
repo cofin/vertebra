@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
-from sqlalchemy import Float, literal
+from sqlalchemy import Float, cast, literal
 from sqlalchemy.dialects import mssql, oracle, postgresql, sqlite
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.expression import ColumnElement
@@ -122,6 +122,9 @@ class Vector(UserDefinedType[Any]):
     ) -> None:
         """Initialize dense vector column type with dimensions, precision, and column name."""
         resolved_dim = dim if dim is not None else dimensions
+        if resolved_dim is not None and (isinstance(resolved_dim, bool) or resolved_dim <= 0):
+            msg = f"Vector dimensions must be a positive integer, got {resolved_dim!r}"
+            raise ValueError(msg)
         resolved_prec = storage_format if storage_format is not None else precision
         self.dimensions = resolved_dim
         self.precision: VectorStorageFormat = resolved_prec
@@ -166,7 +169,9 @@ class Vector(UserDefinedType[Any]):
             if self.dimensions is None:
                 return f"VECTOR(*, {ora_fmt})"
             return f"VECTOR({self.dimensions}, {ora_fmt})"
-        if base in ("postgres", "postgresql", "mysql", "mariadb", "duckdb", "mssql"):
+        if base == "duckdb":
+            return f"FLOAT[{self.dimensions}]" if self.dimensions is not None else "FLOAT[]"
+        if base in ("postgres", "postgresql", "mysql", "mariadb", "mssql"):
             return f"VECTOR({self.dimensions})" if self.dimensions is not None else "VECTOR"
         if base == "sqlite":
             return "BLOB"
@@ -203,7 +208,7 @@ class Vector(UserDefinedType[Any]):
         typecode = "d" if self.precision == "float64" else "f"
 
         if isinstance(value, _vertebra.VectorView):
-            if base in ("bigquery", "spanner"):
+            if base in ("bigquery", "duckdb", "spanner"):
                 return [float(x) for x in value.to_list()]
             if base == "oracle":
                 if self.binary_format:
@@ -215,7 +220,7 @@ class Vector(UserDefinedType[Any]):
                 return value.to_pgvector_bytes()
             return "[" + ",".join(str(float(x)) for x in value.to_list()) + "]"
 
-        if base in ("bigquery", "spanner"):
+        if base in ("bigquery", "duckdb", "spanner"):
             return [float(x) for x in value]
         if base == "oracle":
             if self.binary_format:
@@ -244,7 +249,7 @@ class Vector(UserDefinedType[Any]):
             return value.to_list()
         if isinstance(value, array.array):
             return list(value)
-        if isinstance(value, list):
+        if isinstance(value, (list, tuple)):
             return [float(x) for x in value]
         if isinstance(value, (bytes, bytearray, memoryview)):
             raw = bytes(value)
@@ -704,6 +709,18 @@ _SPANNER_APPROX_FUNCTIONS: dict[str, str] = {
     "inner_product": "APPROX_DOT_PRODUCT",
 }
 
+_DUCKDB_ARRAY_FUNCTIONS: dict[str, str] = {
+    "cosine": "array_cosine_distance",
+    "l2": "array_distance",
+    "inner_product": "array_negative_inner_product",
+}
+
+_DUCKDB_LIST_FUNCTIONS: dict[str, str] = {
+    "cosine": "list_cosine_distance",
+    "l2": "list_distance",
+    "inner_product": "list_negative_inner_product",
+}
+
 
 class _VectorDistance(ColumnElement[float]):
     """Dialect-deferred vector distance expression returning a float column element."""
@@ -835,16 +852,46 @@ def _compile_vector_distance_spanner(element: _VectorDistance, compiler: SQLComp
     return f"{fn}({left_sql}, {right_sql})"
 
 
+@compiles(_VectorDistance, "duckdb")
+def _compile_vector_distance_duckdb(element: _VectorDistance, compiler: SQLCompiler, **kw: Any) -> str:
+    if element.approximate:
+        msg = f"Unsupported approximate vector distance metric for DuckDB: {element.metric!r}"
+        raise NotImplementedError(msg)
+    left_dim = getattr(element.left.type, "dimensions", None)
+    right_dim = getattr(element.right.type, "dimensions", None)
+    dim = left_dim if left_dim is not None else right_dim
+    functions = _DUCKDB_LIST_FUNCTIONS if dim is None else _DUCKDB_ARRAY_FUNCTIONS
+    fn = functions.get(element.metric)
+    if fn is None:
+        msg = f"Unsupported vector distance metric for DuckDB: {element.metric!r}"
+        raise NotImplementedError(msg)
+    if dim is not None:
+        target_type: Any = Vector(dim)
+        left_expr = cast(element.left, target_type) if left_dim is None else element.left
+        right_expr = cast(element.right, target_type)
+    else:
+        left_expr = element.left
+        right_expr = cast(element.right, element.right.type)
+    left_sql = compiler.process(left_expr, **kw)
+    right_sql = compiler.process(right_expr, **kw)
+    return f"{fn}({left_sql}, {right_sql})"
+
+
 @compiles(Vector, "bigquery")
 def _compile_vector_bigquery(element: Vector, compiler: Any, **kw: Any) -> str:
     _ = (element, compiler, kw)
     return "ARRAY<FLOAT64>"
 
 
+@compiles(Vector, "duckdb")
+def _compile_vector_duckdb(element: Vector, compiler: Any, **kw: Any) -> str:
+    _ = (compiler, kw)
+    return f"FLOAT[{element.dimensions}]" if element.dimensions is not None else "FLOAT[]"
+
+
 @compiles(Vector, "postgresql")
 @compiles(Vector, "spangres")
 @compiles(Vector, "mysql")
-@compiles(Vector, "duckdb")
 @compiles(Vector, "mssql")
 @compiles(PgVector, "postgresql")
 @compiles(PgVector, "spangres")

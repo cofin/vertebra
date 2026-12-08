@@ -10,9 +10,11 @@ from alembic.autogenerate import produce_migrations, render_python_code
 from alembic.ddl import impl as alembic_ddl_impl
 from alembic.ddl.impl import DefaultImpl
 from alembic.operations import Operations
-from alembic.operations.ops import ModifyTableOps, UpgradeOps
+from alembic.operations.ops import AlterColumnOp, ModifyTableOps, UpgradeOps
 from alembic.runtime.migration import MigrationContext as AlembicMigrationContext
+from alembic.util import PriorityDispatchResult
 from sqlalchemy import Column, Integer, MetaData, Table, create_engine, text
+from sqlalchemy.types import UserDefinedType
 
 from vertebra.db.adapters.postgres import (
     PostgreSQLConfig,
@@ -36,6 +38,7 @@ from vertebra.extensions.sqlalchemy.alembic import (
     DuckDBAlembicImpl,
     SpangresAlembicImpl,
     SpannerAlembicImpl,
+    compare_column_types,
     render_item,
 )
 from vertebra.extensions.sqlalchemy.dialects import (
@@ -226,6 +229,107 @@ def test_alembic_operations_and_render_python_code() -> None:
 def test_alembic_impl_dialect_resolution_duckdb() -> None:
     """Verify DefaultImpl.get_by_dialect resolves the custom DuckDB Alembic impl."""
     assert DefaultImpl.get_by_dialect(SyncDuckDBDialect()) is DuckDBAlembicImpl
+
+
+def test_alembic_duckdb_vector_reflection_comparison() -> None:
+    """Verify Alembic column comparison handles reflected DuckDB FLOAT[N] and FLOAT[] vectors."""
+
+    class _ReflectedDuckDBType(UserDefinedType[Any]):
+        cache_ok = True
+
+        def __init__(self, spec: str) -> None:
+            self._spec = spec
+
+        def get_col_spec(self, **kw: Any) -> str:
+            _ = kw
+            return self._spec
+
+    class _DuckDBDialectStub:
+        name = "duckdb"
+
+    class _AutogenContextStub:
+        dialect = SyncDuckDBDialect() if _HAS_DUCKDB_ENGINE else _DuckDBDialectStub()
+
+    autogen_ctx = cast("Any", _AutogenContextStub())
+
+    fixed_match_op = AlterColumnOp("docs", "embedding")
+    fixed_match_res = compare_column_types(
+        autogen_ctx,
+        fixed_match_op,
+        None,
+        "docs",
+        "embedding",
+        Column("embedding", _ReflectedDuckDBType("FLOAT[3]")),
+        Column("embedding", Vector(3)),
+    )
+    assert fixed_match_res is PriorityDispatchResult.STOP
+    assert fixed_match_op.modify_type is None
+
+    unbounded_match_op = AlterColumnOp("docs", "embedding")
+    unbounded_match_res = compare_column_types(
+        autogen_ctx,
+        unbounded_match_op,
+        None,
+        "docs",
+        "embedding",
+        Column("embedding", _ReflectedDuckDBType("FLOAT[]")),
+        Column("embedding", Vector()),
+    )
+    assert unbounded_match_res is PriorityDispatchResult.STOP
+    assert unbounded_match_op.modify_type is None
+
+    dim_mismatch_meta = Vector(4)
+    dim_mismatch_op = AlterColumnOp("docs", "embedding")
+    dim_mismatch_res = compare_column_types(
+        autogen_ctx,
+        dim_mismatch_op,
+        None,
+        "docs",
+        "embedding",
+        Column("embedding", _ReflectedDuckDBType("FLOAT[3]")),
+        Column("embedding", dim_mismatch_meta),
+    )
+    assert dim_mismatch_res is PriorityDispatchResult.STOP
+    assert dim_mismatch_op.modify_type is dim_mismatch_meta
+
+    fixed_to_unbounded_meta = Vector()
+    fixed_to_unbounded_op = AlterColumnOp("docs", "embedding")
+    compare_column_types(
+        autogen_ctx,
+        fixed_to_unbounded_op,
+        None,
+        "docs",
+        "embedding",
+        Column("embedding", _ReflectedDuckDBType("FLOAT[3]")),
+        Column("embedding", fixed_to_unbounded_meta),
+    )
+    assert fixed_to_unbounded_op.modify_type is fixed_to_unbounded_meta
+
+    unbounded_to_fixed_meta = Vector(3)
+    unbounded_to_fixed_op = AlterColumnOp("docs", "embedding")
+    compare_column_types(
+        autogen_ctx,
+        unbounded_to_fixed_op,
+        None,
+        "docs",
+        "embedding",
+        Column("embedding", _ReflectedDuckDBType("FLOAT[]")),
+        Column("embedding", unbounded_to_fixed_meta),
+    )
+    assert unbounded_to_fixed_op.modify_type is unbounded_to_fixed_meta
+
+    non_vector_meta = Vector(3)
+    non_vector_op = AlterColumnOp("docs", "embedding")
+    compare_column_types(
+        autogen_ctx,
+        non_vector_op,
+        None,
+        "docs",
+        "embedding",
+        Column("embedding", Integer()),
+        Column("embedding", non_vector_meta),
+    )
+    assert non_vector_op.modify_type is non_vector_meta
 
 
 @pytest.mark.skipif(

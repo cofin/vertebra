@@ -212,7 +212,13 @@ class A2AHttpHandler:
         if self.request_handler is not None and self._rpc_path != "/":
             for method in ("POST", "OPTIONS"):
                 app.add_route(
-                    Route(method=method, path=self._rpc_path + "/", handler=endpoint, preserve_trailing_slash=True)
+                    Route(
+                        method=method,
+                        path=self._rpc_path + "/",
+                        handler=endpoint,
+                        preserve_trailing_slash=True,
+                        opt={"exclude_from_schema": True},
+                    )
                 )
         if (document := self.discovery_document()) is not None:
             app.publish_discovery_document(document)

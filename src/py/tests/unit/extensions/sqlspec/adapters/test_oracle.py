@@ -1892,3 +1892,30 @@ def test_oracle_event_queue_store_native_backend_targets() -> None:
     old_oracle_cfg._oracle_version_cache.set(VersionInfo(19, 3, 0))
     with pytest.raises(MigrationError, match="Oracle 21c"):
         OracleEventQueueStore(old_oracle_cfg).native_backend_targets("aq")
+
+
+@pytest.mark.parametrize(
+    ("config_cls", "store_cls"),
+    [
+        pytest.param(OracleSyncConfig, OracleSyncADKMemoryStore, id="sync"),
+        pytest.param(OracleAsyncConfig, OracleAsyncADKMemoryStore, id="async"),
+    ],
+)
+def test_oracle_adk_memory_like_wildcard_escaping(
+    config_cls: type[OracleSyncConfig] | type[OracleAsyncConfig],
+    store_cls: type[OracleSyncADKMemoryStore] | type[OracleAsyncADKMemoryStore],
+) -> None:
+    """Oracle non-FTS ADK memory LIKE escapes %, _, and \\ with ESCAPE '\\'."""
+    cfg = config_cls(
+        dsn="oracle://scott:tiger@localhost:1521/FREEPDB1",
+        share_pool=False,
+        extension_config={"adk": {"memory_use_fts": False}},
+    )
+    store = store_cls(cast("Any", cfg))
+    built = store._build_search_sql_and_params("100%_A\\b", "app-a", "u1", 10, "user", None)
+    assert built is not None
+    sql, params, post_sort, effective_limit = built
+    assert "LOWER(content_text) LIKE :pattern ESCAPE '\\'" in sql
+    assert params["pattern"] == "%100\\%\\_a\\\\b%"
+    assert post_sort is False
+    assert effective_limit == 10

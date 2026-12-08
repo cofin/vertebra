@@ -1,5 +1,6 @@
 """Public static SPA build tests using the browser asset graph."""
 
+import errno
 import gzip
 import hashlib
 import os
@@ -10,6 +11,7 @@ import threading
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -17,9 +19,9 @@ from click.testing import CliRunner
 
 from vertebra.build._config import BuildConfig
 from vertebra.build._import_map import ImportMapGenerator
-from vertebra.build.spa import export_static_spa
+from vertebra.build.spa import _OWNERSHIP_FILE, _output_ownership, _publish, export_static_spa
 from vertebra.cli.js import js
-from vertebra.utils.serializers import decode_json
+from vertebra.utils.serializers import decode_json, encode_json
 
 
 def _project(path: Path, config: str = 'entry = "src/main.ts"') -> None:
@@ -423,3 +425,256 @@ if (!sessionStorage.getItem(key)) {
                 thread.join(timeout=5)
     route = "/#/details" if asset_base == "./" else "/portal/details"
     assert values == [f'["rgb(16, 32, 48)",3,true,"loaded",true,{int(bool(font))},"{route}"]']
+
+
+def _write_owned_spa_tree(directory: Path, marker: str, extra_files: dict[str, str] | None = None) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "index.html").write_text(f"<html>{marker}</html>\n", encoding="utf-8")
+    (directory / "manifest.json").write_text(f'{{"marker":"{marker}"}}\n', encoding="utf-8")
+    (directory / "vertebra-config.js").write_text(f'window.__MARKER__ = "{marker}";\n', encoding="utf-8")
+    for relative, content in (extra_files or {}).items():
+        target = directory / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    owner = directory / _OWNERSHIP_FILE
+    owner.parent.mkdir(parents=True, exist_ok=True)
+    owner.write_text(encode_json(_output_ownership(directory)) + "\n", encoding="utf-8")
+
+
+def _snapshot_tree(directory: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(directory).as_posix(): path.read_bytes()
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_publish_exdev_fresh_output_copies_cleanly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stage = tmp_path / "stage"
+    output = tmp_path / "dist"
+    previous = tmp_path / "previous"
+    _write_owned_spa_tree(stage, "v1", {"assets/app-1234.js": "console.log('v1');\n"})
+    expected = _snapshot_tree(stage)
+
+    def fail_exdev(self: Path, target: str | os.PathLike[str]) -> Path:
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(self), str(target))
+
+    monkeypatch.setattr(Path, "rename", fail_exdev)
+    _publish(stage, output, previous)
+
+    assert output.is_dir()
+    assert _snapshot_tree(output) == expected
+    assert not previous.exists()
+
+
+@pytest.mark.parametrize("err_no", [errno.EXDEV, errno.EBUSY])
+def test_publish_cross_device_replaces_existing_owned_output_and_removes_stale_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err_no: int
+) -> None:
+    stage = tmp_path / "stage"
+    output = tmp_path / "dist"
+    previous = tmp_path / "previous"
+    _write_owned_spa_tree(output, "old", {"assets/stale-0000.js": "old\n", "legacy.txt": "remove me\n"})
+    _write_owned_spa_tree(stage, "new", {"assets/fresh-9999.js": "new\n"})
+    expected = _snapshot_tree(stage)
+
+    def fail_rename(self: Path, target: str | os.PathLike[str]) -> Path:
+        raise OSError(err_no, os.strerror(err_no), str(self), str(target))
+
+    monkeypatch.setattr(Path, "rename", fail_rename)
+    _publish(stage, output, previous)
+
+    assert _snapshot_tree(output) == expected
+    assert not (output / "assets" / "stale-0000.js").exists()
+    assert not (output / "legacy.txt").exists()
+
+
+def test_publish_mountpoint_ebusy_replaces_children_in_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stage = tmp_path / "stage"
+    output = tmp_path / "dist"
+    previous = tmp_path / "previous"
+    _write_owned_spa_tree(output, "old", {"assets/stale.js": "old\n"})
+    _write_owned_spa_tree(stage, "new", {"assets/fresh.js": "new\n"})
+    expected = _snapshot_tree(stage)
+    original_inode = output.stat().st_ino
+    real_rmdir = Path.rmdir
+
+    def fail_rename(self: Path, target: str | os.PathLike[str]) -> Path:
+        raise OSError(errno.EBUSY, "Device or resource busy", str(self), str(target))
+
+    def fail_mountpoint_rmdir(self: Path) -> None:
+        if self == output:
+            raise OSError(errno.EBUSY, "Device or resource busy", str(self))
+        real_rmdir(self)
+
+    monkeypatch.setattr(Path, "rename", fail_rename)
+    monkeypatch.setattr(Path, "rmdir", fail_mountpoint_rmdir)
+    _publish(stage, output, previous)
+
+    assert output.stat().st_ino == original_inode
+    assert _snapshot_tree(output) == expected
+    assert not (output / "assets" / "stale.js").exists()
+
+
+def test_publish_exdev_mid_copy_failure_rolls_back_previous_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stage = tmp_path / "stage"
+    output = tmp_path / "dist"
+    previous = tmp_path / "previous"
+    _write_owned_spa_tree(output, "original", {"assets/keep.js": "keep\n"})
+    _write_owned_spa_tree(stage, "broken", {"assets/partial.js": "partial\n"})
+    original_snapshot = _snapshot_tree(output)
+    real_copytree = shutil.copytree
+
+    def fail_exdev(self: Path, target: str | os.PathLike[str]) -> Path:
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(self), str(target))
+
+    def failing_copytree(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(src) == stage:
+            Path(dst).mkdir(parents=True, exist_ok=True)
+            (Path(dst) / "partial.js").write_text("corrupt", encoding="utf-8")
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_copytree(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "rename", fail_exdev)
+    monkeypatch.setattr(shutil, "copytree", failing_copytree)
+
+    with pytest.raises(OSError) as exc_info:
+        _publish(stage, output, previous)
+
+    assert exc_info.value.errno == errno.ENOSPC
+    assert _snapshot_tree(output) == original_snapshot
+
+
+def test_publish_mountpoint_mid_copy_failure_rolls_back_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stage = tmp_path / "stage"
+    output = tmp_path / "dist"
+    previous = tmp_path / "previous"
+    _write_owned_spa_tree(output, "original", {"assets/keep.js": "keep\n"})
+    _write_owned_spa_tree(stage, "broken", {"assets/partial.js": "partial\n"})
+    original_snapshot = _snapshot_tree(output)
+    real_rmdir = Path.rmdir
+    real_copy2 = shutil.copy2
+
+    def fail_ebusy(self: Path, target: str | os.PathLike[str]) -> Path:
+        raise OSError(errno.EBUSY, "Device or resource busy", str(self), str(target))
+
+    def fail_mountpoint_rmdir(self: Path) -> None:
+        if self == output:
+            raise OSError(errno.EBUSY, "Device or resource busy", str(self))
+        real_rmdir(self)
+
+    def failing_copy2(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        src_path = Path(src)
+        if src_path.is_relative_to(stage) and src_path.name == "manifest.json":
+            raise OSError(errno.EIO, "Input/output error")
+        return real_copy2(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "rename", fail_ebusy)
+    monkeypatch.setattr(Path, "rmdir", fail_mountpoint_rmdir)
+    monkeypatch.setattr(shutil, "copy2", failing_copy2)
+
+    with pytest.raises(OSError) as exc_info:
+        _publish(stage, output, previous)
+
+    assert exc_info.value.errno == errno.EIO
+    assert _snapshot_tree(output) == original_snapshot
+
+
+def test_publish_exdev_fresh_output_mid_copy_failure_cleans_partial_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stage = tmp_path / "stage"
+    output = tmp_path / "dist"
+    previous = tmp_path / "previous"
+    _write_owned_spa_tree(stage, "broken")
+
+    def fail_exdev(self: Path, target: str | os.PathLike[str]) -> Path:
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(self), str(target))
+
+    def failing_copytree(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        Path(dst).mkdir(parents=True, exist_ok=True)
+        (Path(dst) / "index.html").write_text("partial", encoding="utf-8")
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(Path, "rename", fail_exdev)
+    monkeypatch.setattr(shutil, "copytree", failing_copytree)
+
+    with pytest.raises(OSError) as exc_info:
+        _publish(stage, output, previous)
+
+    assert exc_info.value.errno == errno.ENOSPC
+    assert not output.exists()
+
+
+def test_publish_non_exdev_rename_error_rolls_back_and_reraises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stage = tmp_path / "stage"
+    output = tmp_path / "dist"
+    previous = tmp_path / "previous"
+    _write_owned_spa_tree(output, "original")
+    _write_owned_spa_tree(stage, "next")
+    original_snapshot = _snapshot_tree(output)
+    real_rename = Path.rename
+
+    def fail_stage_rename(self: Path, target: str | os.PathLike[str]) -> Path:
+        if self == stage:
+            raise OSError(errno.EACCES, "Permission denied", str(self), str(target))
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", fail_stage_rename)
+
+    with pytest.raises(OSError) as exc_info:
+        _publish(stage, output, previous)
+
+    assert exc_info.value.errno == errno.EACCES
+    assert _snapshot_tree(output) == original_snapshot
+
+
+def test_publish_rejects_unowned_output_before_exdev_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stage = tmp_path / "stage"
+    output = tmp_path / "dist"
+    previous = tmp_path / "previous"
+    _write_owned_spa_tree(stage, "v1")
+    output.mkdir()
+    user_file = output / "notes.md"
+    user_file.write_text("do not delete\n", encoding="utf-8")
+
+    def fail_exdev(self: Path, target: str | os.PathLike[str]) -> Path:
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(self), str(target))
+
+    monkeypatch.setattr(Path, "rename", fail_exdev)
+
+    with pytest.raises(ValueError, match="generated static SPA output"):
+        _publish(stage, output, previous)
+
+    assert user_file.read_text(encoding="utf-8") == "do not delete\n"
+    assert not (output / "index.html").exists()
+    assert not previous.exists()
+
+
+def test_publish_rejects_symlink_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stage = tmp_path / "stage"
+    real_dir = tmp_path / "real-dist"
+    output = tmp_path / "dist-link"
+    previous = tmp_path / "previous"
+    _write_owned_spa_tree(stage, "v1")
+    _write_owned_spa_tree(real_dir, "keep")
+    output.symlink_to(real_dir, target_is_directory=True)
+    expected = _snapshot_tree(real_dir)
+
+    def fail_exdev(self: Path, target: str | os.PathLike[str]) -> Path:
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(self), str(target))
+
+    monkeypatch.setattr(Path, "rename", fail_exdev)
+
+    with pytest.raises(ValueError, match="cannot be a symlink"):
+        _publish(stage, output, previous)
+
+    assert output.is_symlink()
+    assert _snapshot_tree(real_dir) == expected
+    assert not previous.exists()

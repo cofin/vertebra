@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, NotRequired
+from typing import Any, ClassVar, Literal, NotRequired
 from uuid import uuid4
 
 from sqlspec.config import EventsConfig
@@ -19,6 +19,7 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
     parse_utc_timestamp,
     validate_spanner_identifier,
 )
+from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
     "SpannerEventQueueStore",
@@ -26,19 +27,28 @@ __all__ = (
 )
 
 
-class SpannerEventsConfig(EventsConfig):
+class SpannerEventsConfig(EventsConfig, total=False):
     """Typed extension configuration keys supported by ``SpannerEventQueueStore``."""
 
     cleanup_on_ack: NotRequired[bool]
     """Delete acknowledged event rows immediately on acknowledgement."""
 
+    table_options: NotRequired[str]
+    """Raw GoogleSQL ``OPTIONS (...)`` clause contents appended to ``CREATE TABLE``."""
+
+    index_options: NotRequired[str]
+    """Raw GoogleSQL ``OPTIONS (...)`` clause contents appended to ``CREATE INDEX``."""
+
 
 class SpannerEventQueueStore(BaseEventQueueStore[Any]):
     """Cloud Spanner event queue store using ``FARM_FINGERPRINT`` sharding, ``BYTES``, and TTL."""
 
-    __slots__ = ("_cleanup_on_ack", "_retention_days", "_shard_count")
+    __slots__ = ("_cleanup_on_ack", "_index_options", "_retention_days", "_shard_count", "_table_options")
 
     adapter_name = "vertebra_spanner"
+    extension_config_options: ClassVar[frozenset[str]] = BaseEventQueueStore.extension_config_options | frozenset(
+        {"index_options", "table_options"}
+    )
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
@@ -47,6 +57,8 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
         self._shard_count = max(1, int(settings.get("shard_count", 16) or 16))
         retention_seconds = int(settings.get("retention_seconds", 7 * 86400) or (7 * 86400))
         self._retention_days = max(1, retention_seconds // 86400)
+        self._table_options = self._normalize_ddl_options(settings.get("table_options"), "table_options")
+        self._index_options = self._normalize_ddl_options(settings.get("index_options"), "index_options")
 
     def get_schema_targets(self) -> list[SchemaTarget]:
         """Return ordered ``SchemaTarget`` definitions for the Cloud Spanner event queue table."""
@@ -349,6 +361,7 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
                 "PRIMARY KEY (shard_id, event_id)"
                 f") TTL INTERVAL '{self._retention_days} days' ON expires_at"
             )
+        options_clause = f", OPTIONS ({self._table_options})" if self._table_options else ""
         return (
             f"CREATE TABLE {table} ("
             f"shard_id INT64 NOT NULL DEFAULT (MOD(ABS(FARM_FINGERPRINT(event_id)), {self._shard_count})), "
@@ -364,7 +377,7 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
             f"expires_at {timestamp_type} NOT NULL, "
             f"acknowledged_at {timestamp_type}"
             ") PRIMARY KEY (shard_id, event_id), "
-            "ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))"
+            f"ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY)){options_clause}"
         )
 
     def _index_ddl(self) -> str | None:
@@ -375,10 +388,38 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
                 f"CREATE INDEX {index_name} ON {table}(channel, status, available_at) "
                 "INCLUDE (payload_json, metadata_json, created_at, expires_at)"
             )
+        options_clause = f" OPTIONS ({self._index_options})" if self._index_options else ""
         return (
             f"CREATE INDEX {index_name} ON {table}(channel, status, available_at) "
-            "STORING (payload_json, metadata_json, created_at, expires_at)"
+            f"STORING (payload_json, metadata_json, created_at, expires_at){options_clause}"
         )
+
+    @staticmethod
+    def _normalize_ddl_options(value: Any, key: str) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            msg = f"Spanner events extension config '{key}' must be a string"
+            raise ImproperConfigurationError(msg)
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if any(token in cleaned for token in (";", "--", "/*", "*/")) or "\x00" in cleaned:
+            msg = f"Spanner events extension config '{key}' contains forbidden SQL tokens"
+            raise ImproperConfigurationError(msg)
+        depth = 0
+        for ch in cleaned:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    msg = f"Spanner events extension config '{key}' has unbalanced parentheses"
+                    raise ImproperConfigurationError(msg)
+        if depth != 0:
+            msg = f"Spanner events extension config '{key}' has unbalanced parentheses"
+            raise ImproperConfigurationError(msg)
+        return cleaned
 
     @staticmethod
     def _encode_payload_bytes(payload: Any) -> bytes:

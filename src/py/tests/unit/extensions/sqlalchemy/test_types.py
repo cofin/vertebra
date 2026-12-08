@@ -103,6 +103,8 @@ def test_vector_and_msgspec_json_types_across_dialects() -> None:
     assert vec_type.get_col_spec("postgresql+vtb") == "VECTOR(768)"
     assert vec_type.get_col_spec("oracle+vtb") == "VECTOR(768, FLOAT32)"
     assert vec_type.get_col_spec("mysql+vtb") == "VECTOR(768)"
+    assert vec_type.get_col_spec("duckdb+vtb") == "FLOAT[768]"
+    assert Vector().get_col_spec("duckdb+vtb") == "FLOAT[]"
     assert vec_type.get_col_spec("sqlite+vtb") == "BLOB"
 
     ora_bind = vec_type.process_bind_param([0.25, 0.5], "oracle+vtb")
@@ -110,6 +112,10 @@ def test_vector_and_msgspec_json_types_across_dialects() -> None:
     pg_bind = vec_type.process_bind_param([0.25, 0.5], "postgresql+vtb")
     assert pg_bind == "[0.25,0.5]"
     assert vec_type.process_result_value(pg_bind, "postgresql+vtb") == [0.25, 0.5]
+    duck_bind = vec_type.process_bind_param([0.25, 0.5], "duckdb+vtb")
+    assert duck_bind == [0.25, 0.5]
+    assert vec_type.process_result_value((0.25, 0.5), "duckdb+vtb") == [0.25, 0.5]
+    assert vec_type.process_result_value([0.25, 0.5], "duckdb+vtb") == [0.25, 0.5]
 
     tbl = Table("items", MetaData(), Column("embedding", vec_type))
     ora_sql = str(
@@ -143,6 +149,7 @@ def test_vector_and_msgspec_json_types_across_dialects() -> None:
         (SyncMySQLDialect, "DISTANCE_COSINE", "DISTANCE_EUCLIDEAN"),
         (SyncSpannerDialect, "COSINE_DISTANCE", "EUCLIDEAN_DISTANCE"),
         (SyncBigQueryDialect, "COSINE_DISTANCE", "EUCLIDEAN_DISTANCE"),
+        (SyncDuckDBDialect, "array_cosine_distance", "array_distance"),
     ],
 )
 def test_vector_comparator_compiles_in_select_where_and_order_by(
@@ -178,12 +185,164 @@ def test_vector_comparator_compiles_in_select_where_and_order_by(
 
     unsupported_tbl = Table("docs", MetaData(), Column("embedding", Vector(3)))
     unsupported_stmt = select(unsupported_tbl).order_by(unsupported_tbl.c.embedding.cosine_distance([0.1, 0.2, 0.3]))
-    unsupported_dialects: tuple[Any, ...] = (
-        (SyncDuckDBDialect, SyncSQLiteDialect) if _HAS_DUCKDB_ENGINE else (SyncSQLiteDialect,)
-    )
+    unsupported_dialects: tuple[Any, ...] = (SyncSQLiteDialect,)
     for unsupported_cls in unsupported_dialects:
         with pytest.raises(NotImplementedError):
             unsupported_stmt.compile(dialect=unsupported_cls())
+
+
+@pytest.mark.skipif(
+    not _HAS_DUCKDB_ENGINE, reason="optional DuckDB SQLAlchemy dialect (duckdb_engine) is not installed"
+)
+def test_vector_duckdb_ddl_distance_and_live_execution() -> None:
+    """Verify DuckDB Vector FLOAT[N]/FLOAT[] DDL, distance SQL compilation, and live in-memory queries."""
+    meta = MetaData()
+    tbl_dim = Table("docs_dim", meta, Column("embedding", Vector(768)))
+    tbl_fixed = Table("docs_fixed", meta, Column("embedding", Vector(3)))
+    tbl_unbounded = Table("docs_unbounded", meta, Column("embedding", Vector()))
+    duck_dialect = SyncDuckDBDialect()
+
+    assert "FLOAT[768]" in str(CreateTable(tbl_dim).compile(dialect=duck_dialect))
+    assert "FLOAT[]" in str(CreateTable(tbl_unbounded).compile(dialect=duck_dialect))
+
+    fixed_cos = str(
+        select(tbl_fixed).order_by(tbl_fixed.c.embedding.cosine_distance([1.0, 0.0, 0.0])).compile(dialect=duck_dialect)
+    )
+    assert "array_cosine_distance(docs_fixed.embedding, CAST(" in fixed_cos
+    assert "AS FLOAT[3])" in fixed_cos
+
+    fixed_l2 = str(
+        select(tbl_fixed).order_by(tbl_fixed.c.embedding.l2_distance([1.0, 0.0, 0.0])).compile(dialect=duck_dialect)
+    )
+    assert "array_distance(docs_fixed.embedding, CAST(" in fixed_l2
+    assert "AS FLOAT[3])" in fixed_l2
+
+    fixed_ip = str(
+        select(tbl_fixed).order_by(tbl_fixed.c.embedding.inner_product([1.0, 0.0, 0.0])).compile(dialect=duck_dialect)
+    )
+    assert "array_negative_inner_product(docs_fixed.embedding, CAST(" in fixed_ip
+    assert "AS FLOAT[3])" in fixed_ip
+
+    unbounded_cos = str(
+        select(tbl_unbounded)
+        .order_by(tbl_unbounded.c.embedding.cosine_distance([1.0, 0.0, 0.0]))
+        .compile(dialect=duck_dialect)
+    )
+    assert "list_cosine_distance(docs_unbounded.embedding, CAST(" in unbounded_cos
+    assert "AS FLOAT[])" in unbounded_cos
+
+    unbounded_l2 = str(
+        select(tbl_unbounded)
+        .order_by(tbl_unbounded.c.embedding.l2_distance([1.0, 0.0, 0.0]))
+        .compile(dialect=duck_dialect)
+    )
+    assert "list_distance(docs_unbounded.embedding, CAST(" in unbounded_l2
+    assert "AS FLOAT[])" in unbounded_l2
+
+    unbounded_ip = str(
+        select(tbl_unbounded)
+        .order_by(tbl_unbounded.c.embedding.max_inner_product([1.0, 0.0, 0.0]))
+        .compile(dialect=duck_dialect)
+    )
+    assert "list_negative_inner_product(docs_unbounded.embedding, CAST(" in unbounded_ip
+    assert "AS FLOAT[])" in unbounded_ip
+
+    with pytest.raises(NotImplementedError):
+        select(tbl_fixed).order_by(tbl_fixed.c.embedding.l1_distance([1.0, 0.0, 0.0])).compile(dialect=duck_dialect)
+    with pytest.raises(NotImplementedError):
+        select(tbl_fixed).order_by(tbl_fixed.c.embedding.approx_cosine_distance([1.0, 0.0, 0.0])).compile(
+            dialect=duck_dialect
+        )
+    with pytest.raises(NotImplementedError):
+        select(tbl_unbounded).order_by(tbl_unbounded.c.embedding.l1_distance([1.0, 0.0, 0.0])).compile(
+            dialect=duck_dialect
+        )
+    with pytest.raises(NotImplementedError):
+        select(tbl_unbounded).order_by(tbl_unbounded.c.embedding.approx_cosine_distance([1.0, 0.0, 0.0])).compile(
+            dialect=duck_dialect
+        )
+
+    engine = create_engine("duckdb:///:memory:")
+    live_meta = MetaData()
+    items = Table(
+        "duck_vectors",
+        live_meta,
+        Column("id", Integer, primary_key=True, autoincrement=False),
+        Column("fixed", Vector(3)),
+        Column("var", Vector()),
+    )
+    try:
+        with engine.begin() as conn:
+            live_meta.create_all(conn)
+            conn.execute(
+                insert(items),
+                [
+                    {"id": 1, "fixed": [1.0, 0.0, 0.0], "var": [1.0, 0.0, 0.0]},
+                    {"id": 2, "fixed": [0.0, 1.0, 0.0], "var": [0.0, 1.0, 0.0]},
+                ],
+            )
+            fetched = conn.execute(select(items.c.id, items.c.fixed, items.c.var).order_by(items.c.id)).fetchall()
+            assert fetched == [
+                (1, [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                (2, [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+            ]
+            assert type(fetched[0][1]) is list
+            assert type(fetched[0][2]) is list
+
+            fixed_rows = conn.execute(
+                select(
+                    items.c.id,
+                    items.c.fixed.cosine_distance([1.0, 0.0, 0.0]).label("cos"),
+                    items.c.fixed.l2_distance([1.0, 0.0, 0.0]).label("l2"),
+                    items.c.fixed.inner_product([1.0, 0.0, 0.0]).label("ip"),
+                ).order_by(items.c.fixed.cosine_distance([1.0, 0.0, 0.0]))
+            ).fetchall()
+            assert fixed_rows[0][0] == 1
+            assert fixed_rows[0][1] == pytest.approx(0.0)
+            assert fixed_rows[0][2] == pytest.approx(0.0)
+            assert fixed_rows[0][3] == pytest.approx(-1.0)
+            assert fixed_rows[1][0] == 2
+            assert fixed_rows[1][1] == pytest.approx(1.0)
+
+            var_rows = conn.execute(
+                select(
+                    items.c.id,
+                    items.c.var.cosine_distance([1.0, 0.0, 0.0]).label("cos"),
+                    items.c.var.l2_distance([1.0, 0.0, 0.0]).label("l2"),
+                    items.c.var.inner_product([1.0, 0.0, 0.0]).label("ip"),
+                ).order_by(items.c.var.cosine_distance([1.0, 0.0, 0.0]))
+            ).fetchall()
+            assert var_rows[0][0] == 1
+            assert var_rows[0][1] == pytest.approx(0.0)
+            assert var_rows[0][2] == pytest.approx(0.0)
+            assert var_rows[0][3] == pytest.approx(-1.0)
+            assert var_rows[1][0] == 2
+            assert var_rows[1][1] == pytest.approx(1.0)
+
+            fixed_vs_var_sql = str(select(items.c.fixed.cosine_distance(items.c.var)).compile(dialect=duck_dialect))
+            assert "array_cosine_distance(duck_vectors.fixed, CAST(duck_vectors.var AS FLOAT[3]))" in fixed_vs_var_sql
+
+            var_vs_fixed_sql = str(select(items.c.var.cosine_distance(items.c.fixed)).compile(dialect=duck_dialect))
+            assert (
+                "array_cosine_distance(CAST(duck_vectors.var AS FLOAT[3]), CAST(duck_vectors.fixed AS FLOAT[3]))"
+                in var_vs_fixed_sql
+            )
+
+            mixed_rows = conn.execute(
+                select(
+                    items.c.id,
+                    items.c.fixed.cosine_distance(items.c.var).label("fv"),
+                    items.c.var.cosine_distance(items.c.fixed).label("vf"),
+                ).order_by(items.c.id)
+            ).fetchall()
+            assert mixed_rows[0][0] == 1
+            assert mixed_rows[0][1] == pytest.approx(0.0)
+            assert mixed_rows[0][2] == pytest.approx(0.0)
+            assert mixed_rows[1][0] == 2
+            assert mixed_rows[1][1] == pytest.approx(0.0)
+            assert mixed_rows[1][2] == pytest.approx(0.0)
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.skipif(not _HAS_SQLALCHEMY_GCP, reason="sqlalchemy GCP dialects require Python < 3.14")

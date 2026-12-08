@@ -20,7 +20,7 @@ from vertebra.cli._logging import configure_logging
 from vertebra.cli.banner.renderer import render_banner
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
 from vertebra.cli.plugin_registry import enter_app_server_lifespan, resolve_cli_app_path
-from vertebra.cli.run import build_startup_summary, resolve_logging_options
+from vertebra.cli.run import build_startup_summary, preflight_colocated_workers, resolve_logging_options
 from vertebra.server._loops import LOOP_BACKEND_CHOICES
 from vertebra.supervisor._supervisor import build_server_command, run_supervisor
 from vertebra.utils.serializers import decode_json
@@ -178,6 +178,8 @@ def dev(
             on_app_resolved=resolved_holder.append,
         ) as offload_json:
             lifespan_entered = True
+            if effective_with_workers and resolved_holder:
+                preflight_colocated_workers(resolved_holder[0])
             if offload_json:
                 env["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
             if not no_banner:

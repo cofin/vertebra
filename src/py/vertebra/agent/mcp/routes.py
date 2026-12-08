@@ -291,7 +291,16 @@ class MCPHttpHandler:
             raise ValueError("MCP discovery and transport routes must have separate paths")
         for method in ("POST", "GET", "DELETE", "OPTIONS"):
             for path in transport_paths:
-                app.add_route(Route(method=method, path=path, handler=transport, preserve_trailing_slash=True))
+                route_opt = {"exclude_from_schema": True} if path != self._path else {}
+                app.add_route(
+                    Route(
+                        method=method,
+                        path=path,
+                        handler=transport,
+                        preserve_trailing_slash=True,
+                        opt=route_opt,
+                    )
+                )
         for path in self._discovery:
             for method in ("GET", "HEAD", "OPTIONS"):
                 app.add_route(Route(method=method, path=path, handler=discovery, preserve_trailing_slash=True))

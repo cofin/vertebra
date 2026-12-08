@@ -14,6 +14,7 @@ from vertebra.extensions.sqlspec._adk import (
     StoredMemory,
     adk_settings,
     decode_json_dict,
+    escape_like_pattern,
     returns_when_table_missing,
     returns_when_table_missing_async,
 )
@@ -159,7 +160,7 @@ class _SpannerADKMemoryMixin:
         table = validate_spanner_identifier(store._memory_table, "memory_table")
         where, params = self._scope_sql_and_params(app_name, user_id, scope_filter)
         stripped = query.strip()
-        params["pattern"] = f"%{stripped.lower()}%" if stripped else "%"
+        params["pattern"] = f"%{escape_like_pattern(stripped.lower())}%" if stripped else "%"
         params["top_k"] = int(top_k)
         sql = (
             "SELECT id, session_id, app_name, user_id, scope, event_id, author, timestamp, "
@@ -201,7 +202,8 @@ class _SpannerADKMemoryMixin:
                     "LIMIT @candidate_limit"
                 )
             else:
-                params["pattern"] = f"%{query.strip().lower()}%"
+                stripped = query.strip()
+                params["pattern"] = f"%{escape_like_pattern(stripped.lower())}%" if stripped else "%"
                 text_cte = (
                     "SELECT id, RANK() OVER (ORDER BY timestamp DESC) AS rank_txt "
                     f"FROM {table} "

@@ -13,6 +13,7 @@ from vertebra.extensions.sqlspec._adk import (
     AdapterSyncADKMemoryStore,
     StoredMemory,
     adk_settings,
+    escape_like_pattern,
     resolve_json_codecs,
     returns_when_table_missing,
     returns_when_table_missing_async,
@@ -218,15 +219,16 @@ class _OracleADKMemorySQLMixin:
                 effective_limit,
             )
 
+        escaped = escape_like_pattern(query.lower())
         sql = (
             f"SELECT id, session_id, app_name, user_id, scope, event_id, author, "
             f"timestamp, content_json, content_text, metadata_json, inserted_at, {emb_col} "
-            f"FROM {table_ref} WHERE {where_scope} AND LOWER(content_text) LIKE :pattern "
+            f"FROM {table_ref} WHERE {where_scope} AND LOWER(content_text) LIKE :pattern ESCAPE '\\' "
             f"ORDER BY timestamp DESC FETCH FIRST :limit_val ROWS ONLY"
         )
         return (
             sql,
-            {**scope_params, "pattern": f"%{query.lower()}%", "limit_val": effective_limit},
+            {**scope_params, "pattern": f"%{escaped}%", "limit_val": effective_limit},
             embedding is not None,
             effective_limit,
         )

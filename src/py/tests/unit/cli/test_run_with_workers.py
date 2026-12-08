@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import sys
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,8 @@ from vertebra.cli import run as cli_run_mod
 from vertebra.cli import workers as cli_workers_mod
 from vertebra.cli._launch import ServerLaunchEnv, load_workers_pyproject_config
 from vertebra.cli.errors import EXIT_CONFIG_ERROR
+from vertebra.framework import Vertebra
+from vertebra.framework.di import Provider
 from vertebra.framework.queues import QueueConfig, QueueService, task
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, WorkerRunner
 from vertebra.server.platform import HealthProbeServer, LameDuckController, ZPagesRegistry
@@ -862,3 +866,166 @@ def test_execute_worker_cli_and_colocated_worker_wire_queue_config_on_drain(
 
     Worker({}, app_obj=app_double, max_batches=1).run()
     assert drain_calls == ["drained", "drained"]
+
+
+def test_worker_resolves_app_di_queue_service_even_with_stateful_mount_lacking_queue() -> None:
+    """A mounted sub-app with an empty state dict does not hide a DI-registered QueueService on the root app."""
+    qs = QueueService(QueueConfig(backend_url="memory://"))
+    root_app = Vertebra(
+        dependencies={QueueService: Provider.value(qs, key=QueueService, scope="app")},
+    )
+    sub_app = type("MountedSubApp", (), {"state": {}})()
+    worker = Worker({}, mounts=[("/sub", sub_app, "asgi")], app_obj=root_app, max_batches=1)
+
+    assert worker._resolve_colocated_queue_service(lifespan_states={}) is qs
+
+
+def test_vtb_run_with_workers_preflight_rejects_app_without_queue_before_supervisor(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """vtb run --with-workers fails with EXIT_CONFIG_ERROR before run_supervisor when no QueueService is configured."""
+    mod_name = "_vtb_test_run_no_queue"
+    mod = types.ModuleType(mod_name)
+    mod.__dict__["app"] = Vertebra()
+    monkeypatch.setitem(sys.modules, mod_name, mod)
+    monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
+
+    supervisor_called = False
+
+    def fail_if_called(**_kwargs: Any) -> int:
+        nonlocal supervisor_called
+        supervisor_called = True
+        return 0
+
+    monkeypatch.setattr(cli_run_mod, "run_supervisor", fail_if_called)
+
+    res = runner.invoke(cli, ["run", f"{mod_name}:app", "--with-workers", "--no-banner"])
+    assert res.exit_code == EXIT_CONFIG_ERROR, res.output
+    assert supervisor_called is False
+    assert "QueuePlugin" in res.output
+
+
+def test_vtb_run_with_workers_preflight_accepts_di_registered_queue_service(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """vtb run --with-workers passes preflight and invokes run_supervisor for DI-registered QueueService."""
+    qs = QueueService(QueueConfig(backend_url="memory://"))
+    mod_name = "_vtb_test_run_di_queue"
+    mod = types.ModuleType(mod_name)
+    mod.__dict__["app"] = Vertebra(
+        dependencies={QueueService: Provider.value(qs, key=QueueService, scope="app")},
+    )
+    monkeypatch.setitem(sys.modules, mod_name, mod)
+    monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
+
+    called: list[dict[str, str]] = []
+
+    def fake_supervisor(*, env: dict[str, str], **_kwargs: Any) -> int:
+        called.append(dict(env))
+        return 0
+
+    monkeypatch.setattr(cli_run_mod, "run_supervisor", fake_supervisor)
+
+    res = runner.invoke(cli, ["run", f"{mod_name}:app", "--with-workers", "--no-banner"])
+    assert res.exit_code == 0, res.output
+    assert len(called) == 1
+    assert called[0]["VERTEBRA_WITH_WORKERS"] == "1"
+
+
+def test_vtb_run_with_workers_preflight_checks_mounted_apps(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """vtb run --with-workers --mount passes when a mount provides QueueService and fails when none do."""
+    base_mod_name = "_vtb_test_run_mount_base"
+    base_mod = types.ModuleType(base_mod_name)
+    base_mod.__dict__["app"] = Vertebra()
+
+    qs = QueueService(QueueConfig(backend_url="memory://"))
+    sub_with_q_name = "_vtb_test_run_mount_with_queue"
+    sub_with_q = types.ModuleType(sub_with_q_name)
+    sub_with_q.__dict__["app"] = Vertebra(
+        dependencies={QueueService: Provider.value(qs, key=QueueService, scope="app")},
+    )
+
+    sub_no_q_name = "_vtb_test_run_mount_no_queue"
+    sub_no_q = types.ModuleType(sub_no_q_name)
+    sub_no_q.__dict__["app"] = Vertebra()
+
+    monkeypatch.setitem(sys.modules, base_mod_name, base_mod)
+    monkeypatch.setitem(sys.modules, sub_with_q_name, sub_with_q)
+    monkeypatch.setitem(sys.modules, sub_no_q_name, sub_no_q)
+    monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
+
+    supervisor_calls = 0
+
+    def fake_supervisor(**_kwargs: Any) -> int:
+        nonlocal supervisor_calls
+        supervisor_calls += 1
+        return 0
+
+    monkeypatch.setattr(cli_run_mod, "run_supervisor", fake_supervisor)
+
+    ok_res = runner.invoke(
+        cli,
+        ["run", f"{base_mod_name}:app", "--mount", f"/sub={sub_with_q_name}:app", "--with-workers", "--no-banner"],
+    )
+    assert ok_res.exit_code == 0, ok_res.output
+    assert supervisor_calls == 1
+
+    fail_res = runner.invoke(
+        cli,
+        ["run", f"{base_mod_name}:app", "--mount", f"/sub={sub_no_q_name}:app", "--with-workers", "--no-banner"],
+    )
+    assert fail_res.exit_code == EXIT_CONFIG_ERROR, fail_res.output
+    assert supervisor_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("mount_target", "expected_fragment"),
+    [
+        pytest.param("not_a_valid_mount_target", "module:attr", id="malformed-in-app-mount"),
+        pytest.param("_vtb_test_run_broken_mount:broken_factory()", "boom-factory", id="broken-factory-mount"),
+    ],
+)
+def test_vtb_run_with_workers_preflight_fails_closed_on_malformed_or_broken_mount(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    mount_target: str,
+    expected_fragment: str,
+) -> None:
+    """vtb run --with-workers fails closed with EXIT_CONFIG_ERROR on malformed or failing mount targets."""
+    broken_mod_name = "_vtb_test_run_broken_mount"
+    broken_mod = types.ModuleType(broken_mod_name)
+
+    def broken_factory() -> Any:
+        msg = "boom-factory"
+        raise RuntimeError(msg)
+
+    broken_mod.__dict__["broken_factory"] = broken_factory
+
+    base_mod_name = "_vtb_test_run_bad_mount_base"
+    base_mod = types.ModuleType(base_mod_name)
+    base_app = Vertebra()
+    base_app._mounts.append(("/sub", mount_target, "auto"))
+    base_mod.__dict__["app"] = base_app
+
+    monkeypatch.setitem(sys.modules, broken_mod_name, broken_mod)
+    monkeypatch.setitem(sys.modules, base_mod_name, base_mod)
+    monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
+
+    supervisor_called = False
+
+    def fail_if_called(**_kwargs: Any) -> int:
+        nonlocal supervisor_called
+        supervisor_called = True
+        return 0
+
+    monkeypatch.setattr(cli_run_mod, "run_supervisor", fail_if_called)
+
+    res = runner.invoke(cli, ["run", f"{base_mod_name}:app", "--with-workers", "--no-banner"])
+    assert res.exit_code == EXIT_CONFIG_ERROR, res.output
+    assert supervisor_called is False
+    assert expected_fragment in res.output

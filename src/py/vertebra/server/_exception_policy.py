@@ -26,6 +26,7 @@ from vertebra.framework._exceptions import (
     create_exception_response,
     get_exception_handler,
 )
+from vertebra.framework.params._markers import ParamValidationError, _parse_msgspec_error
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
 
@@ -463,7 +464,7 @@ def _prepare_exception_dispatch(
     collapsed = _collapse_exception_group(exc)
     if not isinstance(collapsed, Exception):
         raise collapsed
-    effective_exc = _normalize_validation_error(collapsed, resolved_ctx.exception_handlers)
+    effective_exc = _normalize_validation_error(collapsed, resolved_ctx.exception_handlers, request=request)
     default_status = effective_exc.status_code if isinstance(effective_exc, HTTPException) else 500
     matched_handler = get_exception_handler(resolved_ctx.exception_handlers, effective_exc)
     if matched_handler is not None:
@@ -527,23 +528,35 @@ def _finalize_exception_response(
 def _normalize_validation_error(
     exc: Exception,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler],
+    *,
+    request: Request | _AsyncErrorStub | None = None,
 ) -> Exception:
     """Wrap unmapped ParamValidationError and msgspec.ValidationError into ValidationException."""
     if not isinstance(exc, msgspec.ValidationError):
         return exc
     if get_exception_handler(exception_handlers, exc) is not None:
         return exc
-    params_mod = sys.modules.get("vertebra.framework.params")
-    param_err_cls = getattr(params_mod, "ParamValidationError", None) if params_mod is not None else None
-    if isinstance(param_err_cls, type) and isinstance(exc, param_err_cls):
-        raw_errors = getattr(exc, "errors", ())
-        raw_status = getattr(exc, "status_code", 400)
+    detail = (
+        f"Validation failed for {request.method} {request.path}"
+        if request is not None and request.method and request.path
+        else "Validation failed"
+    )
+    if isinstance(exc, ParamValidationError):
+        raw_errors = list(exc.errors)
+        if not raw_errors:
+            raw_message = str(exc)
+            if raw_message:
+                raw_errors = [{"message": raw_message}]
         return ValidationException(
-            detail=str(exc),
-            status_code=int(raw_status),
-            extra=list(raw_errors),
+            detail=detail,
+            status_code=int(exc.status_code),
+            extra=raw_errors,
         )
-    return ValidationException(detail=str(exc))
+    clean_message, key = _parse_msgspec_error(str(exc))
+    entry: dict[str, Any] = {"message": clean_message}
+    if key is not None:
+        entry["key"] = key
+    return ValidationException(detail=detail, extra=[entry])
 
 
 async def _await_any(awaitable: Any) -> Any:

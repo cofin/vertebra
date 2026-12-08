@@ -17,7 +17,7 @@ use crate::codecs::{
 };
 use crate::errors::{PostgresError, ServerError};
 use crate::extended::{Parameter, PreparedDescription, encode_bind, parse_parameter_description};
-use crate::metadata::resolve_parameter_metadata_from_catalog;
+use crate::metadata::{param_bind_format, resolve_parameter_metadata_from_catalog};
 use crate::pipeline_guard::validate_pipeline_commands;
 use crate::protocol::MAX_BACKEND_FRAME_LENGTH;
 use crate::query::{parse_command_tag_affected_rows, parse_error_response, parse_row_description};
@@ -520,13 +520,8 @@ impl PostgresConnection {
                     .collect();
                 let param_formats: Vec<Format> = effective_param_oids
                     .iter()
-                    .map(|&oid| {
-                        if oid != 0 {
-                            format_for_oid_with_catalog(oid, &catalog_snapshot)
-                        } else {
-                            Format::Text
-                        }
-                    })
+                    .zip(resolved.parameters.iter())
+                    .map(|(&oid, param)| param_bind_format(oid, &param.value, &catalog_snapshot))
                     .collect();
                 let result_formats: Vec<Format> = cached
                     .description
@@ -592,13 +587,8 @@ impl PostgresConnection {
                     .collect();
                 let param_formats: Vec<Format> = effective_param_oids
                     .iter()
-                    .map(|&oid| {
-                        if oid != 0 {
-                            format_for_oid_with_catalog(oid, &catalog_snapshot)
-                        } else {
-                            Format::Text
-                        }
-                    })
+                    .zip(resolved.parameters.iter())
+                    .map(|(&oid, param)| param_bind_format(oid, &param.value, &catalog_snapshot))
                     .collect();
                 let result_formats: Vec<Format> = desc
                     .result_columns

@@ -15,6 +15,7 @@ from vertebra.extensions.sqlspec._adk import (
     AdapterSyncADKMemoryStore,
     StoredMemory,
     adk_settings,
+    escape_like_pattern,
     item_embedding,
 )
 from vertebra.extensions.sqlspec.adapters.sqlite.adk._common import (
@@ -233,11 +234,12 @@ class _SQLiteADKMemorySQLMixin(_SQLiteADKCommonMixin):
     ) -> tuple[str, tuple[Any, ...]]:
         where_scope, scope_params = build_sqlite_scope_clause("", app_name, user_id, scope_filter)
         if has_query:
+            escaped = escape_like_pattern(query)
             sql = (
-                f"SELECT * FROM {self._memory_table} WHERE {where_scope} AND content_text LIKE ? "
+                f"SELECT * FROM {self._memory_table} WHERE {where_scope} AND content_text LIKE ? ESCAPE '\\' "
                 "ORDER BY timestamp DESC LIMIT ?"
             )
-            return sql, (*scope_params, f"%{query}%", fetch_limit)
+            return sql, (*scope_params, f"%{escaped}%", fetch_limit)
         sql = (
             f"SELECT * FROM {self._memory_table} WHERE {where_scope} AND embedding IS NOT NULL "
             "ORDER BY timestamp DESC LIMIT ?"

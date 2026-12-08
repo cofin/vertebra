@@ -14,6 +14,7 @@ from vertebra.extensions.sqlspec._adk import (
     StoredMemory,
     adk_settings,
     ensure_utc,
+    escape_like_pattern,
     item_embedding,
     returns_when_table_missing,
     returns_when_table_missing_async,
@@ -251,13 +252,14 @@ class _MySQLADKMemorySQLMixin:
                         "ORDER BY vector_distance ASC LIMIT ?"
                     )
                     return sql, (vec_literal, *scope_params, query, limit_value)
+                escaped = escape_like_pattern(query)
                 sql = (
                     f"SELECT {base_cols}, NULL AS embedding, {dist_expr} AS vector_distance "
                     f"FROM {self._memory_table} WHERE {where_scope} AND embedding IS NOT NULL "
-                    "AND content_text LIKE ? "
+                    "AND content_text LIKE ? ESCAPE '\\\\' "
                     "ORDER BY vector_distance ASC LIMIT ?"
                 )
-                return sql, (vec_literal, *scope_params, f"%{query}%", limit_value)
+                return sql, (vec_literal, *scope_params, f"%{escaped}%", limit_value)
             sql = (
                 f"SELECT {base_cols}, NULL AS embedding, {dist_expr} AS vector_distance "
                 f"FROM {self._memory_table} WHERE {where_scope} AND embedding IS NOT NULL "
@@ -275,12 +277,13 @@ class _MySQLADKMemorySQLMixin:
                     "ORDER BY MATCH(content_text) AGAINST (? IN NATURAL LANGUAGE MODE) DESC, timestamp DESC LIMIT ?"
                 )
                 return sql, (*scope_params, query, query, fetch_limit)
+            escaped = escape_like_pattern(query)
             sql = (
                 f"SELECT {base_cols}, embedding "
-                f"FROM {self._memory_table} WHERE {where_scope} AND content_text LIKE ? "
-                "ORDER BY CASE WHEN content_text LIKE ? THEN 0 ELSE 1 END, timestamp DESC LIMIT ?"
+                f"FROM {self._memory_table} WHERE {where_scope} AND content_text LIKE ? ESCAPE '\\\\' "
+                "ORDER BY CASE WHEN content_text LIKE ? ESCAPE '\\\\' THEN 0 ELSE 1 END, timestamp DESC LIMIT ?"
             )
-            return sql, (*scope_params, f"%{query}%", f"{query}%", fetch_limit)
+            return sql, (*scope_params, f"%{escaped}%", f"{escaped}%", fetch_limit)
 
         sql = (
             f"SELECT {base_cols}, embedding "

@@ -16,10 +16,13 @@ from vertebra.framework._plugins import InitPlugin
 from vertebra.framework._router import Controller, Router, get
 from vertebra.framework.di import (
     DIContext,
+    DIRegistrationError,
     DIRegistry,
     DivergenceError,
     DivergenceWarning,
+    NamedDependency,
     Provider,
+    ProviderKind,
     TypeDependency,
     provide,
 )
@@ -516,5 +519,116 @@ def test_rpc_http_handler_typed_request_and_di_v3_resolution() -> None:
 
         await app.shutdown()
         assert exits == 1
+
+    asyncio.run(_run())
+
+
+def test_vertebra_mapping_keyed_anonymous_providers_resolve_end_to_end() -> None:
+    """Vertebra resolves mapping-keyed anonymous lambda and callable-object Providers across scopes end-to-end."""
+
+    class RequestFactory:
+        """Callable object without ``__name__`` producing per-request string tags."""
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __call__(self) -> str:
+            self.calls += 1
+            return f"req-{self.calls}"
+
+    store_builds = 0
+    store: dict[str, list[str]] = {"items": ["alpha"]}
+    shared_resource = _AppResource("lambda-resource")
+    request_factory = RequestFactory()
+
+    def _get_store() -> dict[str, list[str]]:
+        nonlocal store_builds
+        store_builds += 1
+        return store
+
+    @get("/items")
+    async def list_items(
+        store: NamedDependency[dict[str, list[str]]],
+        tenant: NamedDependency[str],
+        decorated: NamedDependency[str],
+        resource: TypeDependency[_AppResource],
+    ) -> dict[str, Any]:
+        return {
+            "items": store["items"],
+            "tenant": tenant,
+            "decorated": decorated,
+            "resource": resource.label,
+        }
+
+    @query()
+    async def read_store(
+        store: NamedDependency[dict[str, list[str]]],
+        tenant: NamedDependency[str],
+    ) -> dict[str, Any]:
+        return {"items": store["items"], "tenant": tenant}
+
+    tenant_provider = Provider(request_factory, scope="request")
+    assert tenant_provider.resolved_key == ""
+
+    app = Vertebra(
+        route_handlers=[list_items, read_store],
+        dependencies={
+            "store": Provider(lambda: _get_store(), scope="app"),
+            "tenant": tenant_provider,
+            "decorated": provide(scope="app")(lambda: "dec-app"),
+            _AppResource: Provider(lambda: shared_resource, scope="app"),
+        },
+    )
+
+    assert app.dependency_registry.providers["store"].resolved_key == "store"
+    assert app.dependency_registry.providers["store"].resolved_kind is ProviderKind.NAMED
+    assert app.dependency_registry.providers["store"].scope == "app"
+    assert app.dependency_registry.providers["tenant"].resolved_key == "tenant"
+    assert app.dependency_registry.providers["tenant"].scope == "request"
+    assert app.dependency_registry.providers["decorated"].resolved_key == "decorated"
+    assert app.dependency_registry.providers[_AppResource].resolved_key is _AppResource
+    assert app.dependency_registry.providers[_AppResource].resolved_kind is ProviderKind.TYPE
+
+    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
+        Vertebra(dependencies=[Provider(lambda: store, scope="app")])
+
+    async def _run() -> None:
+        assert app.dependency_context is not None
+        assert app.dependency_context.solve_sync("store") is store
+        assert app.dependency_context.solve_sync(_AppResource) is shared_resource
+        assert store_builds == 1
+
+        route_handler = next(fn for hid, fn in app._handlers.items() if app._handler_index[hid].path == "/items")
+        wrapped = cast("Any", route_handler)
+        route_registry: DIRegistry = wrapped.__vertebra_di_registry__
+        req_idx: int = wrapped.__vertebra_request_scope_index__
+        handler_idx: int = wrapped.__vertebra_handler_scope_index__
+
+        async with (
+            DIContext(
+                route_registry,
+                "request",
+                parent=app.dependency_context,
+                scope_index=req_idx,
+                allow_lazy_seeds=True,
+            ) as req_ctx,
+            DIContext(
+                route_registry,
+                "handler",
+                parent=req_ctx,
+                scope_index=handler_idx,
+                allow_lazy_seeds=True,
+            ) as handler_ctx,
+        ):
+            assert await handler_ctx.solve("store") is store
+            assert await handler_ctx.solve("tenant") == "req-1"
+            assert await handler_ctx.solve("decorated") == "dec-app"
+            assert await handler_ctx.solve(_AppResource) is shared_resource
+
+        rpc_result = await app.call_procedure("read_store")
+        assert rpc_result == {"items": ["alpha"], "tenant": "req-2"}
+        assert store_builds == 1
+
+        await app.shutdown()
 
     asyncio.run(_run())

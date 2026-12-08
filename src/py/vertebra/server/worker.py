@@ -434,7 +434,10 @@ class Worker:
                 lane_env,
                 drain_timeout_s=runtime.colocated_drain_s,
             )
-            resolved_qs = self._resolve_colocated_queue_service(lifespan_states=lifespan_states)
+            resolved_qs = self._resolve_colocated_queue_service(
+                lifespan_states=lifespan_states,
+                resolved_mounts=runtime.resolved_mounts,
+            )
             colocated_runner = WorkerRunner(
                 lanes,
                 queue_service=resolved_qs,
@@ -612,8 +615,9 @@ class Worker:
         self,
         *,
         lifespan_states: Mapping[str, Mapping[str, Any]],
+        resolved_mounts: Sequence[tuple[str, Any, str]] | None = None,
     ) -> QueueService | None:
-        """Resolve QueueService for co-located worker lanes from explicit arg, mounts, lifespan state, or VERTEBRA_APP."""
+        """Resolve QueueService for co-located worker lanes from explicit arg, mounts, lifespan state, app, or VERTEBRA_APP."""
         if self._queue_service is not None:
             return WorkerRunner.resolve_queue_service(self._queue_service)
 
@@ -621,29 +625,26 @@ class Worker:
             if QUEUE_SERVICE_STATE_KEY in state:
                 return WorkerRunner.resolve_queue_service(type("_StateHost", (), {"state": state})())
 
+        mounts = self._mounts if resolved_mounts is None else resolved_mounts
         first_stateful_target: Any = None
-        for _prefix, mount_app, _protocol in self._mounts:
+        for _prefix, mount_app, _protocol in mounts:
             mount_state = getattr(mount_app, "state", None)
-            if mount_state is None:
-                continue
-            if first_stateful_target is None:
-                first_stateful_target = mount_app
-            has_key = (
-                QUEUE_SERVICE_STATE_KEY in mount_state
-                if isinstance(mount_state, Mapping)
-                else hasattr(mount_state, QUEUE_SERVICE_STATE_KEY)
-            )
-            if has_key:
+            if mount_state is not None:
+                if first_stateful_target is None:
+                    first_stateful_target = mount_app
+                has_key = (
+                    QUEUE_SERVICE_STATE_KEY in mount_state
+                    if isinstance(mount_state, Mapping)
+                    else hasattr(mount_state, QUEUE_SERVICE_STATE_KEY)
+                )
+                if has_key:
+                    return WorkerRunner.resolve_queue_service(mount_app)
+            if self._has_queue_service_dependency(mount_app):
                 return WorkerRunner.resolve_queue_service(mount_app)
 
-        if self._app_obj is not None and getattr(self._app_obj, "state", None) is not None:
-            app_state = self._app_obj.state
-            has_key = (
-                QUEUE_SERVICE_STATE_KEY in app_state
-                if isinstance(app_state, Mapping)
-                else hasattr(app_state, QUEUE_SERVICE_STATE_KEY)
-            )
-            if has_key or first_stateful_target is None:
+        if self._app_obj is not None:
+            app_state = getattr(self._app_obj, "state", None)
+            if app_state is not None or self._has_queue_service_dependency(self._app_obj):
                 return WorkerRunner.resolve_queue_service(self._app_obj)
 
         if first_stateful_target is not None:
@@ -656,6 +657,19 @@ class Worker:
                 return WorkerRunner.resolve_queue_service(target_app)
 
         return None
+
+    @staticmethod
+    def _has_queue_service_dependency(target: Any) -> bool:
+        """Return whether ``target`` declares a ``QueueService`` or ``'queue_service'`` DI provider."""
+        registry = getattr(target, "dependency_registry", None)
+        context = getattr(target, "dependency_context", None)
+        if registry is None or context is None:
+            return False
+        get_provider = getattr(registry, "get_provider", None)
+        if not callable(get_provider):
+            return False
+        queue_service_cls = ensure_module("vertebra.framework.queues.service").QueueService
+        return get_provider(queue_service_cls) is not None or get_provider("queue_service") is not None
 
     def _should_stop(self, batches_processed: int) -> bool:
         if self._stop_event is not None and self._stop_event.is_set():

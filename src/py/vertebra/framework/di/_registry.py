@@ -198,7 +198,7 @@ class DIRegistry:
 
     def register(
         self,
-        key_or_provider: DependencyKey | Provider,
+        key_or_provider: DependencyKey | Provider | Callable[..., Any],
         provider: Provider | Callable[..., Any] | None = None,
         *,
         scope: str | None = None,
@@ -230,6 +230,7 @@ class DIRegistry:
             sync_to_thread=sync_to_thread,
             signature=signature,
         )
+        _require_resolved_provider_key(resolved)
         self._validate_provider_scope(resolved.resolved_key, resolved)
         self._providers[resolved.resolved_key] = resolved
         return resolved
@@ -699,7 +700,7 @@ class DIRegistry:
 
     @staticmethod
     def _coerce_single_registration(
-        key_or_provider: DependencyKey | Provider,
+        key_or_provider: DependencyKey | Provider | Callable[..., Any],
         provider: Provider | Callable[..., Any] | None,
         *,
         scope: str | None,
@@ -709,27 +710,30 @@ class DIRegistry:
             if provider is not None:
                 msg = "Cannot pass both a Provider instance and a second provider argument to register()"
                 raise DIRegistrationError(msg)
+            _require_resolved_provider_key(key_or_provider)
             if scope is not None and scope != key_or_provider.scope:
                 return _rekey_provider(key_or_provider.resolved_key, key_or_provider, scope=scope)
             return key_or_provider
 
         if provider is None:
             if callable(key_or_provider):
-                return Provider(fn=key_or_provider, scope=scope if scope is not None else "handler")
+                resolved = Provider(fn=key_or_provider, scope=scope if scope is not None else "handler")
+                _require_resolved_provider_key(resolved)
+                return resolved
             msg = f"register() requires a provider callable or Provider instance for key {key_or_provider!r}"
             raise DIRegistrationError(msg)
 
-        _validate_dependency_key(key_or_provider)
+        validated_key = _validate_dependency_key(key_or_provider)
         raw_provider: object = provider
         if isinstance(raw_provider, Provider):
-            return _rekey_provider(key_or_provider, raw_provider, scope=scope)
+            return _rekey_provider(validated_key, raw_provider, scope=scope)
         if callable(raw_provider):
             return Provider(
                 fn=raw_provider,
-                key=key_or_provider,
+                key=validated_key,
                 scope=scope if scope is not None else "handler",
             )
-        msg = f"Provider for key {format_dependency_key(key_or_provider)} must be a Provider or callable, got {raw_provider!r}"
+        msg = f"Provider for key {format_dependency_key(validated_key)} must be a Provider or callable, got {raw_provider!r}"
         raise DIRegistrationError(msg)
 
     @staticmethod
@@ -829,13 +833,16 @@ def coerce_dependencies(
     result: dict[DependencyKey, Provider] = {}
     if isinstance(raw_dependencies, Mapping):
         for key, value in raw_dependencies.items():
-            _validate_dependency_key(key)
+            validated_key = _validate_dependency_key(key)
             if isinstance(value, Provider):
-                resolved = _rekey_provider(key, value)
+                resolved = _rekey_provider(validated_key, value)
             elif callable(value):
-                resolved = Provider(fn=value, key=key)
+                resolved = Provider(fn=value, key=validated_key)
             else:
-                msg = f"Provider for key {format_dependency_key(key)} must be a Provider or callable, got {value!r}"
+                msg = (
+                    f"Provider for key {format_dependency_key(validated_key)} "
+                    f"must be a Provider or callable, got {value!r}"
+                )
                 raise DIRegistrationError(msg)
             result[resolved.resolved_key] = resolved
         return result
@@ -845,6 +852,7 @@ def coerce_dependencies(
             if not isinstance(item, Provider):
                 msg = f"Sequence dependency entries must be Provider instances, got {item!r}"
                 raise DIRegistrationError(msg)
+            _require_resolved_provider_key(item)
             result[item.resolved_key] = item
         return result
 
@@ -855,14 +863,21 @@ def coerce_dependencies(
 _EMPTY_SEED_SET: frozenset[DependencyKey] = frozenset()
 
 
-def _validate_dependency_key(key: Any) -> None:
-    """Validate that ``key`` is a non-empty string or Python type."""
+def _validate_dependency_key(key: Any) -> DependencyKey:
+    """Validate that ``key`` is a non-empty string or Python type and return it."""
     if isinstance(key, type):
-        return
+        return key
     if isinstance(key, str) and key:
-        return
+        return key
     msg = f"Dependency key must be a non-empty str or type, got {key!r}"
     raise DIRegistrationError(msg)
+
+
+def _require_resolved_provider_key(provider: Provider) -> None:
+    """Reject a provider whose key was deferred because its callable is anonymous."""
+    if provider.resolved_key == "":
+        msg = f"Cannot infer named key for anonymous provider {provider.fn!r}; pass key= explicitly"
+        raise DIRegistrationError(msg)
 
 
 def _rekey_provider(

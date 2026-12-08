@@ -1,6 +1,8 @@
 """Export a complete browser build as a standalone static application."""
 
 import base64
+import contextlib
+import errno
 import hashlib
 import html
 import os
@@ -40,6 +42,7 @@ function connect() {
 connect();
 """
 _JAVASCRIPT = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"})
+_CROSS_DEVICE_ERRNOS = frozenset({errno.EXDEV, errno.EBUSY})
 _BUN_DRIVER = """
 import { relative } from "node:path";
 const { entry, outdir, assetBase, sdk, minify } = await Bun.stdin.json();
@@ -356,16 +359,81 @@ def _write_document(stage: Path, manifest: AssetManifest, asset_base: str, api_b
 def _publish(stage: Path, output: Path, previous: Path) -> None:
     if output.is_symlink():
         raise ValueError("The static output directory cannot be a symlink")
-    if output.exists():
+    had_output = output.exists()
+    if had_output:
         if any(output.iterdir()):
             _validate_output_ownership(output)
-        output.rename(previous)
+        _backup_output(output, previous)
     try:
-        stage.rename(output)
-    except OSError:
-        if previous.exists() and not output.exists():
-            previous.rename(output)
+        _remove_tree_if_present(output)
+        _place_tree(stage, output)
+    except BaseException:
+        if had_output:
+            with contextlib.suppress(OSError):
+                _restore_output(previous, output)
+        else:
+            with contextlib.suppress(OSError):
+                _remove_tree_if_present(output)
         raise
+
+
+def _backup_output(output: Path, previous: Path) -> None:
+    try:
+        output.rename(previous)
+    except OSError as exc:
+        if exc.errno not in _CROSS_DEVICE_ERRNOS:
+            raise
+        try:
+            shutil.copytree(output, previous, symlinks=True)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                _remove_tree_if_present(previous)
+            raise
+
+
+def _place_tree(source: Path, output: Path) -> None:
+    if output.exists():
+        _copy_directory_children(source, output)
+        return
+    try:
+        source.rename(output)
+    except OSError as exc:
+        if exc.errno not in _CROSS_DEVICE_ERRNOS:
+            raise
+        shutil.copytree(source, output, symlinks=True)
+
+
+def _restore_output(previous: Path, output: Path) -> None:
+    _remove_tree_if_present(output)
+    _place_tree(previous, output)
+
+
+def _clear_directory_children(directory: Path) -> None:
+    for child in directory.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+
+def _copy_directory_children(source: Path, destination: Path) -> None:
+    for child in source.iterdir():
+        target = destination / child.name
+        if child.is_dir() and not child.is_symlink():
+            shutil.copytree(child, target, symlinks=True)
+        else:
+            shutil.copy2(child, target, follow_symlinks=False)
+
+
+def _remove_tree_if_present(path: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_dir() and not path.is_symlink():
+        _clear_directory_children(path)
+        with contextlib.suppress(OSError):
+            path.rmdir()
+    else:
+        path.unlink()
 
 
 def _output_ownership(directory: Path) -> dict[str, object]:

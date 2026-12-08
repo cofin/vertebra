@@ -1,9 +1,11 @@
 """Run command."""
 
+import contextlib
 import logging
 import os
 import sys
 import tomllib
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -31,12 +33,21 @@ from vertebra.server._mounts import (
     load_mounts_pyproject_config,
     merge_mount_specs,
     parse_mount_spec,
+    resolve_mount_target,
 )
+from vertebra.server.lanes import WorkerRunner
 from vertebra.supervisor._supervisor import build_server_command, resolve_shutdown_timeout_ms, run_supervisor
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.config_tools import get_env
 from vertebra.utils.serializers import decode_json
 
-__all__ = ("build_startup_summary", "load_config", "resolve_logging_options", "run")
+__all__ = (
+    "build_startup_summary",
+    "load_config",
+    "preflight_colocated_workers",
+    "resolve_logging_options",
+    "run",
+)
 
 logger = logging.getLogger("vertebra.cli.run")
 
@@ -351,6 +362,8 @@ def run(
             on_app_resolved=resolved_holder.append,
         ) as offload_json:
             lifespan_entered = True
+            if effective_with_workers and resolved_holder:
+                preflight_colocated_workers(resolved_holder[0], mounts=effective_mounts)
             if offload_json:
                 env["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
             if not no_banner:
@@ -470,6 +483,28 @@ def load_config(path: Path) -> dict[str, Any]:
     raise ValueError(msg)
 
 
+def preflight_colocated_workers(app: Any, *, mounts: Sequence[MountSpec] = ()) -> None:
+    """Validate that a QueueService is resolvable before binding the TCP listener for co-located workers."""
+    try:
+        WorkerRunner.resolve_queue_service(app)
+    except ImproperConfigurationError as exc:
+        try:
+            has_mount_queue = _mounts_provide_queue_service(app, mounts)
+        except (ValueError, RuntimeError, OSError) as mount_exc:
+            raise CLIError(
+                f"Failed to resolve mounted application during worker preflight: {mount_exc}",
+                hint="Fix the mount specification or application factory, or pass --no-workers.",
+                exit_code=EXIT_CONFIG_ERROR,
+            ) from mount_exc
+        if has_mount_queue:
+            return
+        raise CLIError(
+            str(exc),
+            hint="Register QueuePlugin() or an app-scoped QueueService dependency, or pass --no-workers.",
+            exit_code=EXIT_CONFIG_ERROR,
+        ) from exc
+
+
 def _resolve_jit_setting(jit_flag: bool | None) -> bool | None:
     """Resolve the requested JIT setting from CLI flag or VERTEBRA_JIT, skipping free-threaded builds."""
     requested = jit_flag
@@ -514,3 +549,33 @@ def _resolve_static_dir(project_dir: Path) -> Path | None:
             return candidate
 
     return None
+
+
+def _mounts_provide_queue_service(app: Any, mounts: Sequence[MountSpec]) -> bool:
+    """Return whether any in-app or CLI mount provides a resolvable QueueService."""
+    candidates: list[tuple[str, Any]] = []
+    app_mounts = getattr(app, "mounts", None)
+    if isinstance(app_mounts, (list, tuple)):
+        candidates.extend(
+            (str(entry[0]), entry[1]) for entry in app_mounts if isinstance(entry, tuple) and len(entry) >= 2
+        )
+    candidates.extend((mount_spec.prefix, mount_spec.target) for mount_spec in mounts)
+
+    for prefix, target in candidates:
+        mount_target = target
+        if isinstance(mount_target, str):
+            try:
+                mount_target = resolve_mount_target(mount_target, prefix=prefix)
+            except (ImportError, AttributeError):
+                logger.debug(
+                    "Deferring unimportable mount %r (%s) during worker preflight",
+                    prefix,
+                    target,
+                    exc_info=True,
+                )
+                return True
+        with contextlib.suppress(ImproperConfigurationError):
+            WorkerRunner.resolve_queue_service(mount_target)
+            return True
+
+    return False

@@ -1,6 +1,7 @@
 """Tests for route-driven TypeScript and bidirectional Protobuf v3 generation."""
 
 import asyncio
+import re
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,11 +10,14 @@ from typing import Any
 import msgspec
 import pytest
 
+from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, A2AHttpHandler, A2AService
+from vertebra.agent.mcp import MCPConfig, MCPCore, MCPHttpHandler
 from vertebra.build._config import BuildConfig
 from vertebra.build._orchestrator import BuildOrchestrator
+from vertebra.build.codegen._ir import PrimitiveType
 from vertebra.build.codegen._manifest import ManifestGenerator
-from vertebra.build.codegen._metadata import RouteCollector
-from vertebra.build.codegen._typescript import TypeScriptGenerator, format_typescript
+from vertebra.build.codegen._metadata import RouteCollector, RouteMetadata
+from vertebra.build.codegen._typescript import TypeScriptGenerator, format_typescript, render_routes_ts
 from vertebra.build.codegen.openapi import OpenAPIGenerator
 from vertebra.build.codegen.protobuf import ProtobufGenerator, ProtobufParser
 from vertebra.build.codegen.valibot import ValibotGenerator
@@ -236,3 +240,220 @@ def test_websocket_route_extraction_and_ws_url_codegen(tmp_path: Path, monkeypat
     assert "export const websocketRoutes = {" in generated_routes
     assert '"ws_rooms_by_room_id": { method: "WS", path: "/ws/rooms/{room_id:str}" }' in generated_routes
     assert "export function wsUrl<K extends WebSocketRouteName>(" in generated_routes
+
+
+def test_mcp_and_a2a_mount_deduplicate_trailing_slash_and_sanitize_well_known() -> None:
+    """Mounted MCP and A2A routes emit unique routes.ts keys and valid types.d.ts namespaces."""
+    app = Vertebra()
+    MCPHttpHandler(MCPCore(MCPConfig(path="/mcp"))).mount(app)
+    a2a_service = A2AService(A2AConfig(path="/a2a"))
+    A2AHttpHandler(a2a_service, bindings=A2ABindingsConfig(http_json_path="/a2a/rest")).mount(app)
+
+    mcp_slash_routes = [route for route in app.routes if route.path == "/mcp/"]
+    assert len(mcp_slash_routes) == 4
+    assert all(
+        route.preserve_trailing_slash and route.opt.get("exclude_from_schema") is True for route in mcp_slash_routes
+    )
+    mcp_canonical_routes = [route for route in app.routes if route.path == "/mcp"]
+    assert len(mcp_canonical_routes) == 4
+    assert all(not route.opt.get("exclude_from_schema") for route in mcp_canonical_routes)
+
+    a2a_slash_routes = [route for route in app.routes if route.path == "/a2a/"]
+    assert len(a2a_slash_routes) == 2
+    assert all(
+        route.preserve_trailing_slash and route.opt.get("exclude_from_schema") is True for route in a2a_slash_routes
+    )
+
+    routes = RouteCollector().collect(app)
+    routes_ts = render_routes_ts(routes)
+    types_dts = TypeScriptGenerator().generate(routes)
+
+    entries = _extract_routes_object_entries(routes_ts)
+    keys = [key for key, _ in entries]
+    assert len(keys) == len(set(keys))
+
+    entry_map = dict(entries)
+    for mcp_key in ("post.mcp", "get.mcp", "delete.mcp", "options.mcp"):
+        assert keys.count(mcp_key) == 1
+        assert entry_map[mcp_key] == "/mcp"
+
+    for a2a_key in ("post.a2a", "options.a2a"):
+        assert keys.count(a2a_key) == 1
+        assert entry_map[a2a_key] == "/a2a"
+
+    assert entry_map["get.well_known.mcp_json"] == "/.well-known/mcp.json"
+    assert entry_map["get.well_known.agent_card_json"] == "/.well-known/agent-card.json"
+    assert "export namespace  {" not in types_dts
+    _assert_no_duplicate_namespace_types(types_dts)
+
+
+def test_manual_duplicate_trailing_slash_routes_emit_single_canonical_entry() -> None:
+    """Manually registered canonical and trailing-slash routes collapse to one canonical entry regardless of order."""
+    app = Vertebra()
+
+    def list_items() -> list[str]:
+        return []
+
+    def list_items_slash() -> list[str]:
+        return []
+
+    def list_orders_slash() -> list[str]:
+        return []
+
+    def list_orders() -> list[str]:
+        return []
+
+    app.add_route(Route(method="GET", path="/items", handler=list_items, preserve_trailing_slash=True))
+    app.add_route(Route(method="GET", path="/items/", handler=list_items_slash, preserve_trailing_slash=True))
+    app.add_route(Route(method="GET", path="/orders/", handler=list_orders_slash, preserve_trailing_slash=True))
+    app.add_route(Route(method="GET", path="/orders", handler=list_orders, preserve_trailing_slash=True))
+
+    routes = RouteCollector().collect(app)
+    routes_ts = render_routes_ts(routes)
+    types_dts = TypeScriptGenerator().generate(routes)
+
+    entries = _extract_routes_object_entries(routes_ts)
+    keys = [key for key, _ in entries]
+    assert keys == ["get.items", "get.orders"]
+    assert dict(entries) == {"get.items": "/items", "get.orders": "/orders"}
+    assert types_dts.count("export type items =") == 1
+    assert types_dts.count("export type orders =") == 1
+    _assert_no_duplicate_namespace_types(types_dts)
+
+
+def test_typescript_generators_defend_against_duplicate_operation_ids_and_empty_segments() -> None:
+    """Direct calls to render_routes_ts and TypeScriptGenerator deduplicate keys and skip empty namespace segments."""
+
+    def dummy() -> str:
+        return "ok"
+
+    slash_route = RouteMetadata(
+        operation_id="get.items",
+        handler_fn=dummy,
+        source_file=Path("items.py"),
+        params={},
+        return_type=PrimitiveType("string"),
+        path="/items/",
+        method="GET",
+        handler_name="dummy",
+    )
+    canonical_route = RouteMetadata(
+        operation_id="get.items",
+        handler_fn=dummy,
+        source_file=Path("items.py"),
+        params={},
+        return_type=PrimitiveType("string"),
+        path="/items",
+        method="GET",
+        handler_name="dummy",
+    )
+    malformed_dots_route = RouteMetadata(
+        operation_id="get..well_known.mcp",
+        handler_fn=dummy,
+        source_file=Path("items.py"),
+        params={},
+        return_type=PrimitiveType("string"),
+        path="/.well-known/mcp",
+        method="GET",
+        handler_name="dummy",
+    )
+
+    routes_ts = render_routes_ts([slash_route, canonical_route, malformed_dots_route])
+    entries = _extract_routes_object_entries(routes_ts)
+    keys = [key for key, _ in entries]
+    assert keys.count("get.items") == 1
+    assert dict(entries)["get.items"] == "/items"
+
+    types_dts = TypeScriptGenerator().generate([slash_route, canonical_route, malformed_dots_route])
+    assert types_dts.count("export type items =") == 1
+    assert "export namespace  {" not in types_dts
+    _assert_no_duplicate_namespace_types(types_dts)
+
+
+def test_typescript_generator_deduplicates_duplicate_websocket_channel_keys() -> None:
+    """Direct TypeScriptGenerator.generate deduplicates duplicate WebSocket channel keys preferring canonical paths."""
+
+    async def ws_handler(room_id: str) -> str:
+        return room_id
+
+    ws_slash = RouteMetadata(
+        operation_id="ws.rooms_slash",
+        handler_fn=ws_handler,
+        source_file=Path("rooms.py"),
+        params={"room_id": PrimitiveType("number")},
+        return_type=PrimitiveType("string"),
+        path="/ws/rooms/{room_id}/",
+        method="WEBSOCKET",
+        handler_name="ws_handler",
+        protocol="websocket",
+        channel_key="ws_rooms",
+        receive_schema=PrimitiveType("number"),
+        send_schema=PrimitiveType("boolean"),
+    )
+    ws_canonical = RouteMetadata(
+        operation_id="ws.rooms",
+        handler_fn=ws_handler,
+        source_file=Path("rooms.py"),
+        params={"room_id": PrimitiveType("string")},
+        return_type=PrimitiveType("string"),
+        path="/ws/rooms/{room_id}",
+        method="WEBSOCKET",
+        handler_name="ws_handler",
+        protocol="websocket",
+        channel_key="ws_rooms",
+        receive_schema=PrimitiveType("string"),
+        send_schema=PrimitiveType("string"),
+    )
+
+    types_dts = TypeScriptGenerator().generate([ws_slash, ws_canonical])
+    assert 'export type WebSocketRouteName = "ws_rooms";' in types_dts
+
+    path_params_match = re.search(
+        r"export interface WebSocketRoutePathParams \{(.*?)\n\}",
+        types_dts,
+        flags=re.DOTALL,
+    )
+    assert path_params_match is not None
+    assert path_params_match.group(1).count('"ws_rooms":') == 1
+    assert '"ws_rooms": { room_id: string; };' in path_params_match.group(1)
+
+    payloads_match = re.search(
+        r"export interface WebSocketChannelPayloads \{(.*?)\n\}",
+        types_dts,
+        flags=re.DOTALL,
+    )
+    assert payloads_match is not None
+    assert payloads_match.group(1).count('"ws_rooms":') == 1
+    assert '"ws_rooms": { receive: string; send: string };' in payloads_match.group(1)
+
+    routes_ts = render_routes_ts([ws_slash, ws_canonical])
+    assert routes_ts.count('"ws_rooms":') == 1
+    assert '"ws_rooms": { method: "WS", path: "/ws/rooms/{room_id}" }' in routes_ts
+
+
+def _extract_routes_object_entries(routes_ts: str) -> list[tuple[str, str]]:
+    """Return ``(operation_id, path)`` pairs from the ``export const routes`` block."""
+    match = re.search(r"export const routes = \{(.*?)\} as const;", routes_ts, flags=re.DOTALL)
+    assert match is not None
+    return re.findall(r'^\s*"([^"]+)":\s*\{[^}]*path:\s*"([^"]+)"', match.group(1), flags=re.MULTILINE)
+
+
+def _assert_no_duplicate_namespace_types(types_dts: str) -> None:
+    """Assert that no namespace scope declares duplicate ``export type`` identifiers or empty names."""
+    assert re.search(r"export namespace\s*\{", types_dts) is None
+    stack: list[tuple[str, set[str]]] = []
+    for raw_line in types_dts.splitlines():
+        line = raw_line.strip()
+        ns_match = re.match(r"^export namespace\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\{$", line)
+        if ns_match is not None:
+            stack.append((ns_match.group(1), set()))
+            continue
+        type_match = re.match(r"^export type\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=", line)
+        if type_match is not None and stack:
+            type_name = type_match.group(1)
+            scope_name, seen = stack[-1]
+            assert type_name not in seen, f"Duplicate export type {type_name!r} in namespace {scope_name!r}"
+            seen.add(type_name)
+            continue
+        if line == "}" and stack:
+            stack.pop()

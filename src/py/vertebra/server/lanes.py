@@ -452,7 +452,7 @@ class WorkerRunner:
 
     @staticmethod
     def resolve_queue_service(target: Any) -> QueueService:
-        """Resolve a configured QueueService directly or from ``target.state['vertebra_queue_service']``."""
+        """Resolve a configured QueueService directly, from state, or from app-scoped DI."""
         queue_service_cls: type[QueueService] = ensure_module("vertebra.framework.queues.service").QueueService
         if isinstance(target, queue_service_cls):
             return target
@@ -469,19 +469,33 @@ class WorkerRunner:
             if candidate is None:
                 candidate = getattr(state, QUEUE_SERVICE_STATE_KEY, None)
 
-        if candidate is None:
-            msg = (
-                f"No QueueService configured on {type(target).__name__}; "
-                f"expected a QueueService or app.state[{QUEUE_SERVICE_STATE_KEY!r}]"
+        if candidate is not None:
+            if not isinstance(candidate, queue_service_cls):
+                msg = (
+                    f"Invalid {QUEUE_SERVICE_STATE_KEY!r} on {type(target).__name__}: "
+                    f"expected QueueService, got {type(candidate).__name__}"
+                )
+                raise ImproperConfigurationError(msg)
+            return candidate
+
+        dependency_registry = getattr(target, "dependency_registry", None)
+        dependency_context = getattr(target, "dependency_context", None)
+        if dependency_registry is not None and dependency_context is not None:
+            resolved_di = WorkerRunner._resolve_queue_service_from_di(
+                target,
+                dependency_registry,
+                dependency_context,
+                queue_service_cls,
             )
-            raise ImproperConfigurationError(msg)
-        if not isinstance(candidate, queue_service_cls):
-            msg = (
-                f"Invalid {QUEUE_SERVICE_STATE_KEY!r} on {type(target).__name__}: "
-                f"expected QueueService, got {type(candidate).__name__}"
-            )
-            raise ImproperConfigurationError(msg)
-        return candidate
+            if resolved_di is not None:
+                return resolved_di
+
+        msg = (
+            f"No QueueService configured on {type(target).__name__}; "
+            f"expected a QueueService, app.state[{QUEUE_SERVICE_STATE_KEY!r}], or an app-scoped "
+            "QueueService dependency. Register QueuePlugin() or an app-scoped QueueService dependency."
+        )
+        raise ImproperConfigurationError(msg)
 
     @classmethod
     async def run_oneshot(cls, app: Any, job_name: str, *, payload: Any = None) -> int:
@@ -516,6 +530,57 @@ class WorkerRunner:
             log.exception("Oneshot job %r failed with unhandled exception", job_name)
             return 1
         return 0
+
+    @staticmethod
+    def _resolve_queue_service_from_di(
+        target: Any,
+        dependency_registry: Any,
+        dependency_context: Any,
+        queue_service_cls: type[QueueService],
+    ) -> QueueService | None:
+        """Resolve an app-scoped synchronous QueueService provider from ``dependency_registry``."""
+        get_provider = getattr(dependency_registry, "get_provider", None)
+        if not callable(get_provider):
+            return None
+
+        target_name = type(target).__name__
+        for key in (queue_service_cls, "queue_service"):
+            provider = get_provider(key)
+            if provider is None:
+                continue
+
+            key_label = key.__name__ if isinstance(key, type) else repr(key)
+            provider_scope = getattr(provider, "scope", None)
+            if provider_scope != "app":
+                msg = (
+                    f"QueueService dependency {key_label} on {target_name} must be app-scoped "
+                    f"(got scope {provider_scope!r}); register it with scope='app' or use QueuePlugin()"
+                )
+                raise ImproperConfigurationError(msg)
+
+            is_async = bool(getattr(provider, "is_async", False))
+            if getattr(dependency_registry, "is_frozen", False):
+                get_plan = getattr(dependency_registry, "get_plan", None)
+                if callable(get_plan):
+                    plan = get_plan(key)
+                    is_async = bool(getattr(plan, "is_subgraph_async", is_async))
+            if is_async:
+                msg = (
+                    f"QueueService dependency {key_label} on {target_name} is async and cannot be "
+                    "resolved synchronously; register a synchronous app-scoped provider or use QueuePlugin()"
+                )
+                raise ImproperConfigurationError(msg)
+
+            resolved = dependency_context.solve_sync(key)
+            if not isinstance(resolved, queue_service_cls):
+                msg = (
+                    f"Invalid QueueService dependency {key_label} on {target_name}: "
+                    f"expected QueueService, got {type(resolved).__name__}"
+                )
+                raise ImproperConfigurationError(msg)
+            return resolved
+
+        return None
 
     def _resolve_lane_key(self, lane_or_queue: str) -> str:
         """Resolve a configured queue_name key from either queue_name or TaskLane kind."""

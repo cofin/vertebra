@@ -30,6 +30,7 @@ from vertebra.extensions.sqlspec.adapters.spanner import (
     SpannerAsyncADKStore,
     SpannerAsyncConfig,
     SpannerEventQueueStore,
+    SpannerEventsConfig,
     SpannerLitestarStore,
     SpannerSyncADKArtifactStore,
     SpannerSyncADKMemoryStore,
@@ -37,6 +38,7 @@ from vertebra.extensions.sqlspec.adapters.spanner import (
     SpannerSyncConfig,
 )
 from vertebra.extensions.sqlspec.adapters.spanner import reconcile as spanner_reconcile
+from vertebra.typing import ImproperConfigurationError
 
 
 def test_spanner_sync_stores_adk_memory_artifact_kv_and_event_queue() -> None:
@@ -1030,3 +1032,168 @@ def test_spanner_add_extension_migrations_runner_discovery_and_errors(tmp_path: 
             assert any("CREATE TABLE IF NOT EXISTS vertebra_adk_sessions" in s for s in client.ddl_history)
     finally:
         core.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
+async def test_spanner_adk_memory_like_wildcard_escaping(dialect: Literal["googlesql", "spangres"]) -> None:
+    """Spanner ADK memory LIKE queries escape %, _, and \\ without an ESCAPE clause on GoogleSQL and Spangres."""
+    client = StoreFakeSpannerClient()
+    core = SyncSpannerDriver(
+        SpannerConfig(project_id="test-proj", instance_id="test-inst", database_id="like-escape-db", dialect=dialect),
+        client=client,
+    )
+    try:
+        cfg_cls = SpangresSyncConfig if dialect == "spangres" else SpannerSyncConfig
+        cfg = cfg_cls(
+            project_id="test-proj",
+            instance_id="test-inst",
+            database_id="like-escape-db",
+            connection_instance=core,
+            share_pool=False,
+            extension_config={"adk": {"memory_use_fts": False, "vector_dimensions": 4}},
+        )
+        mem = SpannerSyncADKMemoryStore(cfg)
+
+        text_sql, text_params = mem.build_text_search_sql(app_name="app", user_id="u1", query="100%_A\\b")
+        assert "LOWER(content_text) LIKE @pattern" in text_sql
+        assert "ESCAPE" not in text_sql.upper()
+        assert text_params["pattern"] == "%100\\%\\_a\\\\b%"
+
+        _, blank_params = mem.build_text_search_sql(app_name="app", user_id="u1", query="   ")
+        assert blank_params["pattern"] == "%"
+
+        if dialect == "spangres":
+            rrf_sql, rrf_params = mem.build_hybrid_rrf_search_sql(app_name="app", user_id="u1", query="100%_A\\b")
+            assert "LOWER(content_text) LIKE @pattern" in rrf_sql
+            assert "ESCAPE" not in rrf_sql.upper()
+            assert rrf_params["pattern"] == "%100\\%\\_a\\\\b%"
+        else:
+            mem.create_tables()
+            now = datetime.now(UTC)
+            mem.insert_memory_entries(
+                [
+                    {
+                        "id": "sp-1",
+                        "session_id": "s1",
+                        "app_name": "app",
+                        "user_id": "u1",
+                        "scope": "user",
+                        "event_id": "e1",
+                        "author": "user",
+                        "timestamp": now,
+                        "content_json": {"text": "discount 100% ok"},
+                        "content_text": "discount 100% ok",
+                        "metadata_json": None,
+                        "inserted_at": now,
+                        "embedding": None,
+                    },
+                    {
+                        "id": "sp-2",
+                        "session_id": "s1",
+                        "app_name": "app",
+                        "user_id": "u1",
+                        "scope": "user",
+                        "event_id": "e2",
+                        "author": "user",
+                        "timestamp": now,
+                        "content_json": {"text": "discount 1000 ok"},
+                        "content_text": "discount 1000 ok",
+                        "metadata_json": None,
+                        "inserted_at": now,
+                        "embedding": None,
+                    },
+                ]
+            )
+            hits = mem.search_entries("100%", "app", "u1")
+            assert [hit["id"] for hit in hits] == ["sp-1"]
+    finally:
+        core.close()
+
+
+def test_spanner_event_queue_table_and_index_options() -> None:
+    """SpannerEventQueueStore renders GoogleSQL table/index OPTIONS, omits on Spangres, and validates types."""
+    assert {"table_options", "index_options"} <= set(SpannerEventsConfig.__optional_keys__)
+    assert {"table_options", "index_options"} <= SpannerEventQueueStore.extension_config_options
+
+    gsql_cfg = SpannerSyncConfig(
+        project_id="test-proj",
+        instance_id="test-inst",
+        database_id="events-opts-db",
+        share_pool=False,
+        extension_config={
+            "events": {
+                "queue_table": "vtb_events",
+                "table_options": "  version_retention_period = '1d'  ",
+                "index_options": "  null_filtered = true  ",
+            }
+        },
+    )
+    gsql_store = SpannerEventQueueStore(gsql_cfg)
+    gsql_ddl = gsql_store.ddl_statements()
+    assert len(gsql_ddl) == 2
+    assert gsql_ddl[0].endswith(
+        "ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY)), OPTIONS (version_retention_period = '1d')"
+    )
+    assert gsql_ddl[1].endswith(
+        "STORING (payload_json, metadata_json, created_at, expires_at) OPTIONS (null_filtered = true)"
+    )
+
+    spangres_cfg = SpangresSyncConfig(
+        project_id="test-proj",
+        instance_id="test-inst",
+        database_id="events-opts-pg",
+        share_pool=False,
+        extension_config={
+            "events": {
+                "queue_table": "vtb_events",
+                "table_options": "version_retention_period = '1d'",
+                "index_options": "null_filtered = true",
+            }
+        },
+    )
+    spangres_store = SpannerEventQueueStore(spangres_cfg)
+    spangres_ddl = spangres_store.ddl_statements()
+    assert len(spangres_ddl) == 2
+    assert "OPTIONS" not in spangres_ddl[0]
+    assert "OPTIONS" not in spangres_ddl[1]
+
+    blank_cfg = SpannerSyncConfig(
+        project_id="test-proj",
+        instance_id="test-inst",
+        database_id="events-blank-db",
+        share_pool=False,
+        extension_config={
+            "events": {
+                "queue_table": "vtb_events",
+                "table_options": "   ",
+                "index_options": "\t\n ",
+            }
+        },
+    )
+    blank_store = SpannerEventQueueStore(blank_cfg)
+    blank_ddl = blank_store.ddl_statements()
+    assert len(blank_ddl) == 2
+    assert blank_ddl[0].endswith("ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))")
+    assert blank_ddl[1].endswith("STORING (payload_json, metadata_json, created_at, expires_at)")
+
+
+@pytest.mark.parametrize(
+    ("key", "bad_val"),
+    [
+        ("table_options", 123),
+        ("index_options", True),
+        ("table_options", ["opt"]),
+    ],
+)
+def test_spanner_event_queue_rejects_invalid_ddl_option_types(key: str, bad_val: Any) -> None:
+    """SpannerEventQueueStore rejects non-string table_options and index_options values."""
+    bad_cfg = SpannerSyncConfig(
+        project_id="test-proj",
+        instance_id="test-inst",
+        database_id="events-bad-db",
+        share_pool=False,
+        extension_config={"events": {key: bad_val}},
+    )
+    with pytest.raises(ImproperConfigurationError, match=key):
+        SpannerEventQueueStore(bad_cfg)
