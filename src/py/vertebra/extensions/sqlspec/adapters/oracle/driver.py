@@ -37,41 +37,6 @@ if TYPE_CHECKING:
 
 __all__ = ("OracleAsyncDriver", "OracleSyncDriver")
 
-_SESSIONLESS_UNSUPPORTED_MSG = (
-    "Oracle 26ai sessionless transactions are not supported by the underlying native Oracle driver"
-)
-
-
-def _extract_tenant_context_args(connection: Any) -> tuple[str, str | None]:
-    """Resolve Oracle namespace and package setter procedure name from native config."""
-    cfg = getattr(connection, "config", None)
-    namespace = getattr(cfg, "context_namespace", "USERENV") if cfg is not None else "USERENV"
-    proc = getattr(cfg, "context_package_proc", None) if cfg is not None else None
-    return str(namespace), str(proc) if proc is not None else None
-
-
-def _execute_accepts_suspend_on_success(connection: Any) -> bool:
-    """Return True when `connection.execute` explicitly declares a `suspend_on_success` parameter."""
-    execute_fn = getattr(connection, "execute", None)
-    if not callable(execute_fn):
-        return False
-    try:
-        params = inspect.signature(execute_fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return "suspend_on_success" in params
-
-
-def _normalize_sessionless_txid(txid: Any, fallback: bytes | None = None) -> bytes:
-    """Coerce a native sessionless transaction identifier into `bytes`."""
-    if isinstance(txid, (bytes, bytearray)):
-        return bytes(txid)
-    if isinstance(txid, str):
-        return txid.encode("utf-8")
-    if fallback is not None:
-        return fallback
-    return b""
-
 
 class _OracleDriverMixin:
     """Shared dialect helpers inherited by synchronous and asynchronous drivers."""
@@ -81,6 +46,15 @@ class _OracleDriverMixin:
     if TYPE_CHECKING:
         connection: Any
         _sessionless_transaction_id: bytes | None
+
+    @property
+    def sessionless_transaction_id(self) -> bytes | None:
+        """Return the active Oracle 26ai sessionless transaction identifier, if any."""
+        return self._sessionless_transaction_id
+
+    def set_transaction_priority(self, priority: Any) -> None:
+        """Set Oracle 26ai transaction priority (`DEFAULT`, `LOW`, `MEDIUM`, `HIGH`)."""
+        apply_oracle_transaction_priority(self.connection, priority)
 
     @classmethod
     def _default_statement_config(cls) -> StatementConfig:
@@ -94,15 +68,6 @@ class _OracleDriverMixin:
         """Copy the cursor's out-bind values to the connection when it tracks them."""
         if hasattr(self.connection, "_last_out_binds"):
             self.connection._last_out_binds = cursor.out_binds
-
-    @property
-    def sessionless_transaction_id(self) -> bytes | None:
-        """Return the active Oracle 26ai sessionless transaction identifier, if any."""
-        return self._sessionless_transaction_id
-
-    def set_transaction_priority(self, priority: Any) -> None:
-        """Set Oracle 26ai transaction priority (`DEFAULT`, `LOW`, `MEDIUM`, `HIGH`)."""
-        apply_oracle_transaction_priority(self.connection, priority)
 
 
 class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
@@ -337,37 +302,6 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
             last_inserted_id=BaseSyncDriver._normalize_last_inserted_id(cursor.lastrowid),
         )
 
-    def _cache_hit_owner(self) -> type[BaseSyncDriver]:
-        """Return `OracleSyncDriver` because it overrides `with_cursor` for `checkout_cursor()`."""
-        return OracleSyncDriver
-
-    def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
-        """Return the cursor-checkout callables the cache-hit executor calls, or `None` to register no executor."""
-        if self.statement_config.execution_args:
-            return None
-        if not callable(getattr(self.native_driver, "checkout_cursor", None)):
-            return None
-        return self._cached_fetch_rows, self._cached_run_dml
-
-    def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Run a cached row-returning statement on one checked-out cursor and return `(rows, names)`."""
-        with self.connection.checkout_cursor() as cursor:
-            cursor.execute(sql, params)
-            self._record_out_binds(cursor)
-            description = cursor.description
-            if description is None:
-                return [], ()
-            return cursor.fetchall(), tuple(column[0] for column in description)
-
-    def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
-        """Run a cached statement without rows on one checked-out cursor and return `(rowcount, lastrowid)`."""
-        with self.connection.checkout_cursor() as cursor:
-            cursor.execute(sql, params)
-            self._record_out_binds(cursor)
-            return BaseSyncDriver._normalize_rowcount(cursor.rowcount), BaseSyncDriver._normalize_last_inserted_id(
-                cursor.lastrowid
-            )
-
     def load_from_arrow(
         self,
         table: str,
@@ -389,18 +323,6 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
         **kwargs: Any,
     ) -> StorageBridgeJob:
         """Bulk-load an Arrow payload into Oracle via direct-path array binding."""
-        _ = (
-            partitioner,
-            overwrite,
-            stage_table,
-            conflict_keys,
-            on_conflict,
-            exclude_update_columns,
-            drop_stage_table,
-            drop_indexes,
-            concurrent_indexes,
-            type_casts,
-        )
         rows_processed = 0
         with self.handle_database_exceptions() as exc_handler:
             rows_processed = int(
@@ -448,19 +370,6 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
             return
         self.connection.execute(f"ROLLBACK TO SAVEPOINT {valid}")
 
-    def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
-        """Execute batched Oracle DML directly on the native cursor."""
-        effective_config = getattr(statement, "statement_config", None) or self.statement_config
-        sql, prepared = self._compiled_sql(statement, effective_config)
-        if not prepared:
-            return self.create_execution_result(cursor, rowcount_override=0, is_many_result=True)
-        cursor.executemany(sql, prepared)
-        return self.create_execution_result(
-            cursor,
-            rowcount_override=BaseSyncDriver._normalize_rowcount(cursor.rowcount),
-            is_many_result=True,
-        )
-
     def apply_tenant_predicate(self, predicate: TenantPredicate) -> str:
         """Bind Oracle session VPD context via `DBMS_SESSION` or package proc and return predicate SQL."""
         namespace, proc = _extract_tenant_context_args(self.connection)
@@ -472,6 +381,37 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
         )
         self.connection.execute(sql, params)
         return predicate.to_sql_fragment(":tenant_id")
+
+    def _cache_hit_owner(self) -> type[BaseSyncDriver]:
+        """Return `OracleSyncDriver` because it overrides `with_cursor` for `checkout_cursor()`."""
+        return OracleSyncDriver
+
+    def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
+        """Return the cursor-checkout callables the cache-hit executor calls, or `None` to register no executor."""
+        if self.statement_config.execution_args:
+            return None
+        if not callable(getattr(self.native_driver, "checkout_cursor", None)):
+            return None
+        return self._cached_fetch_rows, self._cached_run_dml
+
+    def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        """Run a cached row-returning statement on one checked-out cursor and return `(rows, names)`."""
+        with self.connection.checkout_cursor() as cursor:
+            cursor.execute(sql, params)
+            self._record_out_binds(cursor)
+            description = cursor.description
+            if description is None:
+                return [], ()
+            return cursor.fetchall(), tuple(column[0] for column in description)
+
+    def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
+        """Run a cached statement without rows on one checked-out cursor and return `(rowcount, lastrowid)`."""
+        with self.connection.checkout_cursor() as cursor:
+            cursor.execute(sql, params)
+            self._record_out_binds(cursor)
+            return BaseSyncDriver._normalize_rowcount(cursor.rowcount), BaseSyncDriver._normalize_last_inserted_id(
+                cursor.lastrowid
+            )
 
 
 class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
@@ -710,37 +650,6 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
             last_inserted_id=BaseSyncDriver._normalize_last_inserted_id(cursor.lastrowid),
         )
 
-    def _cache_hit_owner(self) -> type[BaseAsyncDriver]:
-        """Return `OracleAsyncDriver` because it overrides `with_cursor` for async `checkout_cursor()`."""
-        return OracleAsyncDriver
-
-    def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
-        """Return the cursor-checkout callables the cache-hit executor awaits, or `None` to register no executor."""
-        if self.statement_config.execution_args:
-            return None
-        if not callable(getattr(self.native_driver, "checkout_cursor", None)):
-            return None
-        return self._cached_fetch_rows, self._cached_run_dml
-
-    async def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Run a cached row-returning statement on one checked-out async cursor and return `(rows, names)`."""
-        async with self.connection.checkout_cursor() as cursor:
-            await cursor.execute(sql, params)
-            self._record_out_binds(cursor)
-            description = cursor.description
-            if description is None:
-                return [], ()
-            return await cursor.fetchall(), tuple(column[0] for column in description)
-
-    async def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
-        """Run a cached statement without rows on one checked-out async cursor and return `(rowcount, lastrowid)`."""
-        async with self.connection.checkout_cursor() as cursor:
-            await cursor.execute(sql, params)
-            self._record_out_binds(cursor)
-            return BaseSyncDriver._normalize_rowcount(cursor.rowcount), BaseSyncDriver._normalize_last_inserted_id(
-                cursor.lastrowid
-            )
-
     async def load_from_arrow(
         self,
         table: str,
@@ -762,18 +671,6 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
         **kwargs: Any,
     ) -> StorageBridgeJob:
         """Asynchronously bulk-load an Arrow payload into Oracle."""
-        _ = (
-            partitioner,
-            overwrite,
-            stage_table,
-            conflict_keys,
-            on_conflict,
-            exclude_update_columns,
-            drop_stage_table,
-            drop_indexes,
-            concurrent_indexes,
-            type_casts,
-        )
         rows_processed = 0
         async with self.handle_database_exceptions() as exc_handler:
             rows_processed = int(
@@ -821,19 +718,6 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
             return
         await self.connection.execute(f"ROLLBACK TO SAVEPOINT {valid}")
 
-    async def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
-        """Asynchronously execute batched Oracle DML directly on the native cursor."""
-        effective_config = getattr(statement, "statement_config", None) or self.statement_config
-        sql, prepared = self._compiled_sql(statement, effective_config)
-        if not prepared:
-            return self.create_execution_result(cursor, rowcount_override=0, is_many_result=True)
-        await cursor.executemany(sql, prepared)
-        return self.create_execution_result(
-            cursor,
-            rowcount_override=BaseSyncDriver._normalize_rowcount(cursor.rowcount),
-            is_many_result=True,
-        )
-
     async def apply_tenant_predicate(self, predicate: TenantPredicate) -> str:
         """Asynchronously bind Oracle VPD context and return tenant predicate SQL."""
         namespace, proc = _extract_tenant_context_args(self.connection)
@@ -845,3 +729,70 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
         )
         await self.connection.execute(sql, params)
         return predicate.to_sql_fragment(":tenant_id")
+
+    def _cache_hit_owner(self) -> type[BaseAsyncDriver]:
+        """Return `OracleAsyncDriver` because it overrides `with_cursor` for async `checkout_cursor()`."""
+        return OracleAsyncDriver
+
+    def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
+        """Return the cursor-checkout callables the cache-hit executor awaits, or `None` to register no executor."""
+        if self.statement_config.execution_args:
+            return None
+        if not callable(getattr(self.native_driver, "checkout_cursor", None)):
+            return None
+        return self._cached_fetch_rows, self._cached_run_dml
+
+    async def _cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        """Run a cached row-returning statement on one checked-out async cursor and return `(rows, names)`."""
+        async with self.connection.checkout_cursor() as cursor:
+            await cursor.execute(sql, params)
+            self._record_out_binds(cursor)
+            description = cursor.description
+            if description is None:
+                return [], ()
+            return await cursor.fetchall(), tuple(column[0] for column in description)
+
+    async def _cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, Any]:
+        """Run a cached statement without rows on one checked-out async cursor and return `(rowcount, lastrowid)`."""
+        async with self.connection.checkout_cursor() as cursor:
+            await cursor.execute(sql, params)
+            self._record_out_binds(cursor)
+            return BaseSyncDriver._normalize_rowcount(cursor.rowcount), BaseSyncDriver._normalize_last_inserted_id(
+                cursor.lastrowid
+            )
+
+
+_SESSIONLESS_UNSUPPORTED_MSG = (
+    "Oracle 26ai sessionless transactions are not supported by the underlying native Oracle driver"
+)
+
+
+def _extract_tenant_context_args(connection: Any) -> tuple[str, str | None]:
+    """Resolve Oracle namespace and package setter procedure name from native config."""
+    cfg = getattr(connection, "config", None)
+    namespace = getattr(cfg, "context_namespace", "USERENV") if cfg is not None else "USERENV"
+    proc = getattr(cfg, "context_package_proc", None) if cfg is not None else None
+    return str(namespace), str(proc) if proc is not None else None
+
+
+def _execute_accepts_suspend_on_success(connection: Any) -> bool:
+    """Return True when `connection.execute` explicitly declares a `suspend_on_success` parameter."""
+    execute_fn = getattr(connection, "execute", None)
+    if not callable(execute_fn):
+        return False
+    try:
+        params = inspect.signature(execute_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "suspend_on_success" in params
+
+
+def _normalize_sessionless_txid(txid: Any, fallback: bytes | None = None) -> bytes:
+    """Coerce a native sessionless transaction identifier into `bytes`."""
+    if isinstance(txid, (bytes, bytearray)):
+        return bytes(txid)
+    if isinstance(txid, str):
+        return txid.encode("utf-8")
+    if fallback is not None:
+        return fallback
+    return b""

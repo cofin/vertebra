@@ -39,238 +39,6 @@ __all__ = (
     "SpannerSyncDataDictionary",
 )
 
-_GOOGLE_SQL_DOMAINS: Final[tuple[str, ...]] = (
-    "version",
-    "tables",
-    "columns",
-    "indexes",
-    "foreign_keys",
-    "constraints",
-    "objects",
-    "sequences",
-    "views",
-    "routines",
-    "privileges",
-    "change_streams",
-    "property_graphs",
-    "placements",
-    "system",
-)
-
-_SPANGRES_DOMAINS: Final[tuple[str, ...]] = (
-    "version",
-    "tables",
-    "columns",
-    "indexes",
-    "foreign_keys",
-    "constraints",
-    "objects",
-    "sequences",
-    "change_streams",
-    "system",
-)
-
-_SPANGRES_TYPE_OVERRIDES: Final[dict[str, str]] = {
-    "json": "JSONB",
-    "uuid": "BYTEA",
-    "boolean": "BOOLEAN",
-    "timestamp": "TIMESTAMPTZ",
-    "text": "TEXT",
-    "blob": "BYTEA",
-    "numeric": "NUMERIC",
-    "bignumeric": "NUMERIC",
-    "integer": "BIGINT",
-    "bigint": "BIGINT",
-    "float": "DOUBLE PRECISION",
-    "float32": "REAL",
-    "varchar": "TEXT",
-}
-
-
-def _resolve_driver_mode(driver: Any, configured: str | None) -> Literal["googlesql", "postgresql"]:
-    if configured is not None:
-        return "postgresql" if normalize_spanner_dialect(configured) == "spangres" else "googlesql"
-    for candidate in (
-        getattr(driver, "dialect", None),
-        getattr(driver, "spanner_dialect", None),
-        getattr(getattr(driver, "statement_config", None), "dialect", None),
-        getattr(getattr(getattr(driver, "connection", None), "config", None), "dialect", None),
-    ):
-        if candidate and normalize_spanner_dialect(candidate) == "spangres":
-            return "postgresql"
-    return "googlesql"
-
-
-def _table_metadata_from_rows(
-    rows: list[dict[str, Any]],
-    default_schema: str,
-) -> list[TableMetadata]:
-    result: list[TableMetadata] = []
-    for row in rows:
-        schema_val = str(row.get("schema_name") or row.get("table_schema") or default_schema)
-        result.append(
-            cast(
-                TableMetadata,
-                {
-                    "schema_name": schema_val,
-                    "table_schema": schema_val,
-                    "table_catalog": str(row.get("table_catalog") or ""),
-                    "table_name": str(row.get("table_name") or ""),
-                    "table_type": str(row.get("table_type") or "BASE TABLE"),
-                    "dependency_level": int(row.get("dependency_level", 0) or 0),
-                    "level": int(row.get("level", row.get("dependency_level", 0)) or 0),
-                },
-            )
-        )
-    return result
-
-
-def _column_metadata_from_rows(
-    rows: list[dict[str, Any]],
-    table: str | None,
-    default_schema: str,
-) -> list[ColumnMetadata]:
-    result: list[ColumnMetadata] = []
-    for row in rows:
-        row_table = str(row.get("table_name") or table or "")
-        if table is not None and row_table and row_table != table:
-            continue
-        is_nullable_raw = row.get("is_nullable", "YES")
-        is_nullable = (
-            str(is_nullable_raw).upper() == "YES" if isinstance(is_nullable_raw, str) else bool(is_nullable_raw)
-        )
-        is_generated_raw = row.get("is_generated", "NO")
-        is_generated = (
-            str(is_generated_raw).upper() in {"ALWAYS", "YES", "TRUE", "1"}
-            if isinstance(is_generated_raw, str)
-            else bool(is_generated_raw)
-        )
-        data_type = str(row.get("data_type") or row.get("spanner_type") or "STRING")
-        result.append(
-            cast(
-                ColumnMetadata,
-                {
-                    "schema_name": str(row.get("schema_name") or row.get("table_schema") or default_schema),
-                    "table_name": row_table,
-                    "column_name": str(row.get("column_name") or ""),
-                    "data_type": data_type,
-                    "column_type": data_type,
-                    "is_nullable": is_nullable,
-                    "column_default": row.get("column_default"),
-                    "ordinal_position": int(row.get("ordinal_position", 0) or 0),
-                    "max_length": None,
-                    "numeric_precision": None,
-                    "numeric_scale": None,
-                    "is_primary": bool(row.get("is_primary", False)),
-                    "is_unique": bool(row.get("is_unique", False)),
-                    "extra": "",
-                    "column_key": "PRI" if row.get("is_primary") else "",
-                    "identity_generation": None,
-                    "is_identity": bool(row.get("is_identity", False)),
-                    "sequence_name": None,
-                    "is_generated": is_generated,
-                    "generation_expression": row.get("generation_expression"),
-                    "is_hidden": False,
-                    "column_comment": None,
-                },
-            )
-        )
-    return result
-
-
-def _index_metadata_from_rows(
-    rows: list[dict[str, Any]],
-    default_schema: str,
-) -> list[IndexMetadata]:
-    result: list[IndexMetadata] = []
-    for row in rows:
-        cols_raw = row.get("columns")
-        columns = (
-            [str(c) for c in cols_raw if c]
-            if isinstance(cols_raw, Sequence) and not isinstance(cols_raw, (str, bytes))
-            else []
-        )
-        index_name = row.get("index_name")
-        if not index_name:
-            continue
-        result.append(
-            cast(
-                IndexMetadata,
-                {
-                    "schema_name": str(row.get("schema_name") or row.get("table_schema") or default_schema),
-                    "table_name": str(row.get("table_name") or ""),
-                    "index_name": str(index_name),
-                    "columns": columns,
-                    "is_unique": bool(row.get("is_unique", False)),
-                    "is_primary": bool(row.get("is_primary", str(index_name) == "PRIMARY_KEY")),
-                    "expression": None,
-                    "expressions": None,
-                },
-            )
-        )
-    return result
-
-
-def _foreign_key_metadata_from_rows(
-    rows: list[dict[str, Any]],
-    default_schema: str,
-) -> list[ForeignKeyMetadata]:
-    result: list[ForeignKeyMetadata] = []
-    for row in rows:
-        result.append(
-            cast(
-                ForeignKeyMetadata,
-                {
-                    "table_name": str(row.get("table_name") or ""),
-                    "column_name": str(row.get("column_name") or ""),
-                    "referenced_table_name": str(row.get("referenced_table_name") or ""),
-                    "referenced_column_name": str(row.get("referenced_column_name") or ""),
-                    "constraint_name": str(row.get("constraint_name") or ""),
-                    "table_schema": str(row.get("table_schema") or row.get("schema_name") or default_schema),
-                    "referenced_table_schema": str(row.get("referenced_table_schema") or default_schema),
-                },
-            )
-        )
-    return result
-
-
-def _spanner_capabilities(
-    domains: Sequence[str] | None,
-    mode: Literal["googlesql", "postgresql"],
-    adapter_cls_name: str,
-) -> MetadataCapabilityProfile:
-    supported = _SPANGRES_DOMAINS if mode == "postgresql" else _GOOGLE_SQL_DOMAINS
-    requested = tuple(domains) if domains is not None else supported
-    capabilities: list[MetadataCapability] = []
-    for domain in requested:
-        if domain == "system":
-            capabilities.append(
-                MetadataCapability(
-                    domain=domain,
-                    support=MetadataSupport.SUPPORTED,
-                    fidelity=MetadataFidelity.PARTIAL,
-                    source=MetadataSource.SYSTEM_VIEW,
-                    risks=(MetadataRisk.EXPENSIVE, MetadataRisk.PRIVILEGED),
-                )
-            )
-        elif domain in supported:
-            capabilities.append(
-                MetadataCapability(
-                    domain=domain,
-                    support=MetadataSupport.SUPPORTED,
-                    fidelity=MetadataFidelity.NATIVE,
-                    source=MetadataSource.INFORMATION_SCHEMA,
-                )
-            )
-        else:
-            capabilities.append(MetadataCapability.unsupported(domain))
-    dialect_name = "spangres" if mode == "postgresql" else "spanner"
-    return MetadataCapabilityProfile(
-        dialect=dialect_name,
-        adapter=adapter_cls_name,
-        capabilities=tuple(capabilities),
-    )
-
 
 class _SpannerDialectDescriptor:
     """Expose class-level ``'spanner'`` for loader lookups and instance dialect for runtime checks."""
@@ -528,3 +296,234 @@ class SpannerAsyncDataDictionary(_SpannerDataDictionaryMixin, _UpstreamSpannerAs
             dict(row)
             for row in await driver.select(sql, {"schema_name": schema, "property_graph_name": property_graph_name})
         ]
+
+
+_GOOGLE_SQL_DOMAINS: Final[tuple[str, ...]] = (
+    "version",
+    "tables",
+    "columns",
+    "indexes",
+    "foreign_keys",
+    "constraints",
+    "objects",
+    "sequences",
+    "views",
+    "routines",
+    "privileges",
+    "change_streams",
+    "property_graphs",
+    "placements",
+    "system",
+)
+_SPANGRES_DOMAINS: Final[tuple[str, ...]] = (
+    "version",
+    "tables",
+    "columns",
+    "indexes",
+    "foreign_keys",
+    "constraints",
+    "objects",
+    "sequences",
+    "change_streams",
+    "system",
+)
+_SPANGRES_TYPE_OVERRIDES: Final[dict[str, str]] = {
+    "json": "JSONB",
+    "uuid": "BYTEA",
+    "boolean": "BOOLEAN",
+    "timestamp": "TIMESTAMPTZ",
+    "text": "TEXT",
+    "blob": "BYTEA",
+    "numeric": "NUMERIC",
+    "bignumeric": "NUMERIC",
+    "integer": "BIGINT",
+    "bigint": "BIGINT",
+    "float": "DOUBLE PRECISION",
+    "float32": "REAL",
+    "varchar": "TEXT",
+}
+
+
+def _resolve_driver_mode(driver: Any, configured: str | None) -> Literal["googlesql", "postgresql"]:
+    if configured is not None:
+        return "postgresql" if normalize_spanner_dialect(configured) == "spangres" else "googlesql"
+    for candidate in (
+        getattr(driver, "dialect", None),
+        getattr(driver, "spanner_dialect", None),
+        getattr(getattr(driver, "statement_config", None), "dialect", None),
+        getattr(getattr(getattr(driver, "connection", None), "config", None), "dialect", None),
+    ):
+        if candidate and normalize_spanner_dialect(candidate) == "spangres":
+            return "postgresql"
+    return "googlesql"
+
+
+def _table_metadata_from_rows(
+    rows: list[dict[str, Any]],
+    default_schema: str,
+) -> list[TableMetadata]:
+    result: list[TableMetadata] = []
+    for row in rows:
+        schema_val = str(row.get("schema_name") or row.get("table_schema") or default_schema)
+        result.append(
+            cast(
+                TableMetadata,
+                {
+                    "schema_name": schema_val,
+                    "table_schema": schema_val,
+                    "table_catalog": str(row.get("table_catalog") or ""),
+                    "table_name": str(row.get("table_name") or ""),
+                    "table_type": str(row.get("table_type") or "BASE TABLE"),
+                    "dependency_level": int(row.get("dependency_level", 0) or 0),
+                    "level": int(row.get("level", row.get("dependency_level", 0)) or 0),
+                },
+            )
+        )
+    return result
+
+
+def _column_metadata_from_rows(
+    rows: list[dict[str, Any]],
+    table: str | None,
+    default_schema: str,
+) -> list[ColumnMetadata]:
+    result: list[ColumnMetadata] = []
+    for row in rows:
+        row_table = str(row.get("table_name") or table or "")
+        if table is not None and row_table and row_table != table:
+            continue
+        is_nullable_raw = row.get("is_nullable", "YES")
+        is_nullable = (
+            str(is_nullable_raw).upper() == "YES" if isinstance(is_nullable_raw, str) else bool(is_nullable_raw)
+        )
+        is_generated_raw = row.get("is_generated", "NO")
+        is_generated = (
+            str(is_generated_raw).upper() in {"ALWAYS", "YES", "TRUE", "1"}
+            if isinstance(is_generated_raw, str)
+            else bool(is_generated_raw)
+        )
+        data_type = str(row.get("data_type") or row.get("spanner_type") or "STRING")
+        result.append(
+            cast(
+                ColumnMetadata,
+                {
+                    "schema_name": str(row.get("schema_name") or row.get("table_schema") or default_schema),
+                    "table_name": row_table,
+                    "column_name": str(row.get("column_name") or ""),
+                    "data_type": data_type,
+                    "column_type": data_type,
+                    "is_nullable": is_nullable,
+                    "column_default": row.get("column_default"),
+                    "ordinal_position": int(row.get("ordinal_position", 0) or 0),
+                    "max_length": None,
+                    "numeric_precision": None,
+                    "numeric_scale": None,
+                    "is_primary": bool(row.get("is_primary", False)),
+                    "is_unique": bool(row.get("is_unique", False)),
+                    "extra": "",
+                    "column_key": "PRI" if row.get("is_primary") else "",
+                    "identity_generation": None,
+                    "is_identity": bool(row.get("is_identity", False)),
+                    "sequence_name": None,
+                    "is_generated": is_generated,
+                    "generation_expression": row.get("generation_expression"),
+                    "is_hidden": False,
+                    "column_comment": None,
+                },
+            )
+        )
+    return result
+
+
+def _index_metadata_from_rows(
+    rows: list[dict[str, Any]],
+    default_schema: str,
+) -> list[IndexMetadata]:
+    result: list[IndexMetadata] = []
+    for row in rows:
+        cols_raw = row.get("columns")
+        columns = (
+            [str(c) for c in cols_raw if c]
+            if isinstance(cols_raw, Sequence) and not isinstance(cols_raw, (str, bytes))
+            else []
+        )
+        index_name = row.get("index_name")
+        if not index_name:
+            continue
+        result.append(
+            cast(
+                IndexMetadata,
+                {
+                    "schema_name": str(row.get("schema_name") or row.get("table_schema") or default_schema),
+                    "table_name": str(row.get("table_name") or ""),
+                    "index_name": str(index_name),
+                    "columns": columns,
+                    "is_unique": bool(row.get("is_unique", False)),
+                    "is_primary": bool(row.get("is_primary", str(index_name) == "PRIMARY_KEY")),
+                    "expression": None,
+                    "expressions": None,
+                },
+            )
+        )
+    return result
+
+
+def _foreign_key_metadata_from_rows(
+    rows: list[dict[str, Any]],
+    default_schema: str,
+) -> list[ForeignKeyMetadata]:
+    result: list[ForeignKeyMetadata] = []
+    for row in rows:
+        result.append(
+            cast(
+                ForeignKeyMetadata,
+                {
+                    "table_name": str(row.get("table_name") or ""),
+                    "column_name": str(row.get("column_name") or ""),
+                    "referenced_table_name": str(row.get("referenced_table_name") or ""),
+                    "referenced_column_name": str(row.get("referenced_column_name") or ""),
+                    "constraint_name": str(row.get("constraint_name") or ""),
+                    "table_schema": str(row.get("table_schema") or row.get("schema_name") or default_schema),
+                    "referenced_table_schema": str(row.get("referenced_table_schema") or default_schema),
+                },
+            )
+        )
+    return result
+
+
+def _spanner_capabilities(
+    domains: Sequence[str] | None,
+    mode: Literal["googlesql", "postgresql"],
+    adapter_cls_name: str,
+) -> MetadataCapabilityProfile:
+    supported = _SPANGRES_DOMAINS if mode == "postgresql" else _GOOGLE_SQL_DOMAINS
+    requested = tuple(domains) if domains is not None else supported
+    capabilities: list[MetadataCapability] = []
+    for domain in requested:
+        if domain == "system":
+            capabilities.append(
+                MetadataCapability(
+                    domain=domain,
+                    support=MetadataSupport.SUPPORTED,
+                    fidelity=MetadataFidelity.PARTIAL,
+                    source=MetadataSource.SYSTEM_VIEW,
+                    risks=(MetadataRisk.EXPENSIVE, MetadataRisk.PRIVILEGED),
+                )
+            )
+        elif domain in supported:
+            capabilities.append(
+                MetadataCapability(
+                    domain=domain,
+                    support=MetadataSupport.SUPPORTED,
+                    fidelity=MetadataFidelity.NATIVE,
+                    source=MetadataSource.INFORMATION_SCHEMA,
+                )
+            )
+        else:
+            capabilities.append(MetadataCapability.unsupported(domain))
+    dialect_name = "spangres" if mode == "postgresql" else "spanner"
+    return MetadataCapabilityProfile(
+        dialect=dialect_name,
+        adapter=adapter_cls_name,
+        capabilities=tuple(capabilities),
+    )

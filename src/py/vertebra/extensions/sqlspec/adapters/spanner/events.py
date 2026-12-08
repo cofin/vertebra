@@ -33,31 +33,6 @@ class SpannerEventsConfig(EventsConfig):
     """Delete acknowledged event rows immediately on acknowledgement."""
 
 
-def _encode_payload_bytes(payload: Any) -> bytes:
-    if isinstance(payload, (bytes, bytearray, memoryview)):
-        return bytes(payload)
-    if isinstance(payload, str):
-        return payload.encode("utf-8")
-    return to_json(payload).encode("utf-8")
-
-
-def _decode_payload_value(raw: Any) -> Any:
-    if raw is None:
-        return {}
-    text = bytes(raw).decode("utf-8") if isinstance(raw, (bytes, bytearray, memoryview)) else str(raw)
-    stripped = text.strip()
-    if not stripped:
-        return {}
-    try:
-        return from_json(stripped)
-    except Exception:
-        return text
-
-
-def _metadata_expr(dialect: Literal["googlesql", "spangres"]) -> str:
-    return "CAST(@metadata_json AS JSONB)" if dialect == "spangres" else "PARSE_JSON(@metadata_json)"
-
-
 class SpannerEventQueueStore(BaseEventQueueStore[Any]):
     """Cloud Spanner event queue store using ``FARM_FINGERPRINT`` sharding, ``BYTES``, and TTL."""
 
@@ -72,6 +47,245 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
         self._shard_count = max(1, int(settings.get("shard_count", 16) or 16))
         retention_seconds = int(settings.get("retention_seconds", 7 * 86400) or (7 * 86400))
         self._retention_days = max(1, retention_seconds // 86400)
+
+    def get_schema_targets(self) -> list[SchemaTarget]:
+        """Return ordered ``SchemaTarget`` definitions for the Cloud Spanner event queue table."""
+        schema_name, bare_table = self._split_table_name()
+        parse_dialect = "postgres" if self._dialect() == "spangres" else "spanner"
+        return [
+            SchemaTarget.from_ddl(bare_table, self.create_statements()[0], schema=schema_name, dialect=parse_dialect)
+        ]
+
+    def ddl_statements(self) -> tuple[str, ...]:
+        """Return idempotent Cloud Spanner queue table and covering index DDL statements."""
+        return tuple(self.create_statements())
+
+    def drop_statements(self) -> list[str]:
+        """Return idempotent Cloud Spanner ``DROP INDEX`` and ``DROP TABLE`` statements."""
+        table = validate_spanner_identifier(self.table_name, "queue_table")
+        index_name = validate_spanner_identifier(self._index_name(), "queue_index")
+        schema_name, _ = self._split_table_name()
+        qualified_index = f"{schema_name}.{index_name}" if schema_name else index_name
+        return [
+            f"DROP INDEX IF EXISTS {qualified_index}",
+            f"DROP TABLE IF EXISTS {table}",
+        ]
+
+    def downgrade_drops(self) -> list[DropStatement]:
+        """Return index-before-table downgrade drop statements for the Spanner event queue."""
+        return [DropStatement(statement) for statement in self.drop_statements()]
+
+    def compute_shard_id(self, event_id: str) -> int:
+        """Return the deterministic hash shard prefix for ``event_id``."""
+        return farm_fingerprint_shard(event_id, self._shard_count)
+
+    def create_tables_sync(self) -> None:
+        """Create the Spanner event queue table and covering index synchronously."""
+        with self._config.provide_session(transaction=False) as driver:
+            for stmt in self.create_statements():
+                driver.execute(stmt)
+
+    async def create_tables(self) -> None:
+        """Create the Spanner event queue table and covering index asynchronously."""
+        statements = self.create_statements()
+        if self._is_async_config():
+            async with self._config.provide_session(transaction=False) as driver:
+                for stmt in statements:
+                    await driver.execute(stmt)
+            return
+        await async_(self.create_tables_sync)()
+
+    def publish_sync(
+        self,
+        channel: str,
+        payload: Mapping[str, Any] | bytes | str,
+        *,
+        event_id: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Publish an event record synchronously into a hash-sharded row."""
+        eid = event_id or uuid4().hex
+        shard_id = self.compute_shard_id(eid)
+        now = datetime.now(UTC)
+        expires_at = now + timedelta(days=self._retention_days)
+        table = validate_spanner_identifier(self.table_name, "queue_table")
+        dialect = self._dialect()
+        payload_bytes = self._encode_payload_bytes(payload)
+        metadata_json = to_json(dict(metadata)) if metadata is not None else None
+        sql = (
+            f"INSERT INTO {table} "
+            "(shard_id, event_id, channel, payload_json, metadata_json, status, available_at, created_at, expires_at) "
+            f"VALUES (@shard_id, @event_id, @channel, @payload_json, {self._metadata_expr(dialect)}, "
+            "@status, @available_at, @created_at, @expires_at)"
+        )
+        params = {
+            "shard_id": shard_id,
+            "event_id": eid,
+            "channel": channel,
+            "payload_json": payload_bytes,
+            "metadata_json": metadata_json,
+            "status": "PENDING",
+            "available_at": now.isoformat(),
+            "created_at": now.isoformat(),
+            "expires_at": expires_at.isoformat(),
+        }
+        with self._config.provide_session(transaction=True) as driver:
+            driver.execute(sql, params)
+        return {
+            "shard_id": shard_id,
+            "event_id": eid,
+            "channel": channel,
+            "payload": self._decode_payload_value(payload_bytes),
+            "metadata": dict(metadata) if metadata is not None else None,
+            "status": "PENDING",
+            "created_at": now,
+            "expires_at": expires_at,
+        }
+
+    async def publish(
+        self,
+        channel: str,
+        payload: Mapping[str, Any] | bytes | str,
+        *,
+        event_id: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Publish an event record asynchronously into a hash-sharded row."""
+        if not self._is_async_config():
+            return await async_(self.publish_sync)(channel, payload, event_id=event_id, metadata=metadata)
+        eid = event_id or uuid4().hex
+        shard_id = self.compute_shard_id(eid)
+        now = datetime.now(UTC)
+        expires_at = now + timedelta(days=self._retention_days)
+        table = validate_spanner_identifier(self.table_name, "queue_table")
+        dialect = self._dialect()
+        payload_bytes = self._encode_payload_bytes(payload)
+        metadata_json = to_json(dict(metadata)) if metadata is not None else None
+        sql = (
+            f"INSERT INTO {table} "
+            "(shard_id, event_id, channel, payload_json, metadata_json, status, available_at, created_at, expires_at) "
+            f"VALUES (@shard_id, @event_id, @channel, @payload_json, {self._metadata_expr(dialect)}, "
+            "@status, @available_at, @created_at, @expires_at)"
+        )
+        params = {
+            "shard_id": shard_id,
+            "event_id": eid,
+            "channel": channel,
+            "payload_json": payload_bytes,
+            "metadata_json": metadata_json,
+            "status": "PENDING",
+            "available_at": now.isoformat(),
+            "created_at": now.isoformat(),
+            "expires_at": expires_at.isoformat(),
+        }
+        async with self._config.provide_session(transaction=True) as driver:
+            await driver.execute(sql, params)
+        return {
+            "shard_id": shard_id,
+            "event_id": eid,
+            "channel": channel,
+            "payload": self._decode_payload_value(payload_bytes),
+            "metadata": dict(metadata) if metadata is not None else None,
+            "status": "PENDING",
+            "created_at": now,
+            "expires_at": expires_at,
+        }
+
+    def consume_sync(self, channel: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        """Consume pending events via a lock-free ``ReadOnly`` snapshot."""
+        table = validate_spanner_identifier(self.table_name, "queue_table")
+        sql = (
+            "SELECT shard_id, event_id, channel, payload_json, metadata_json, status, created_at, expires_at "
+            f"FROM {table} WHERE channel = @channel AND status = @status "
+            "ORDER BY available_at ASC LIMIT @limit"
+        )
+        with self._config.provide_session(transaction=False, read_only=True) as driver:
+            rows = driver.select(sql, {"channel": channel, "status": "PENDING", "limit": int(limit)})
+        return [
+            {
+                "shard_id": int(row["shard_id"]),
+                "event_id": str(row["event_id"]),
+                "channel": str(row["channel"]),
+                "payload": self._decode_payload_value(row.get("payload_json")),
+                "metadata": self._decode_payload_value(row.get("metadata_json"))
+                if row.get("metadata_json") is not None
+                else None,
+                "status": str(row["status"]),
+                "created_at": parse_utc_timestamp(row["created_at"]) if row.get("created_at") is not None else None,
+                "expires_at": parse_utc_timestamp(row["expires_at"]) if row.get("expires_at") is not None else None,
+            }
+            for row in rows
+        ]
+
+    async def consume(self, channel: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        """Consume pending events asynchronously via a lock-free ``ReadOnly`` snapshot."""
+        if not self._is_async_config():
+            return await async_(self.consume_sync)(channel, limit=limit)
+        table = validate_spanner_identifier(self.table_name, "queue_table")
+        sql = (
+            "SELECT shard_id, event_id, channel, payload_json, metadata_json, status, created_at, expires_at "
+            f"FROM {table} WHERE channel = @channel AND status = @status "
+            "ORDER BY available_at ASC LIMIT @limit"
+        )
+        async with self._config.provide_session(transaction=False, read_only=True) as driver:
+            rows = await driver.select(sql, {"channel": channel, "status": "PENDING", "limit": int(limit)})
+        return [
+            {
+                "shard_id": int(row["shard_id"]),
+                "event_id": str(row["event_id"]),
+                "channel": str(row["channel"]),
+                "payload": self._decode_payload_value(row.get("payload_json")),
+                "metadata": self._decode_payload_value(row.get("metadata_json"))
+                if row.get("metadata_json") is not None
+                else None,
+                "status": str(row["status"]),
+                "created_at": parse_utc_timestamp(row["created_at"]) if row.get("created_at") is not None else None,
+                "expires_at": parse_utc_timestamp(row["expires_at"]) if row.get("expires_at") is not None else None,
+            }
+            for row in rows
+        ]
+
+    def ack_sync(self, event_id: str) -> bool:
+        """Acknowledge or delete ``event_id`` by point key ``(shard_id, event_id)``."""
+        table = validate_spanner_identifier(self.table_name, "queue_table")
+        shard_id = self.compute_shard_id(event_id)
+        now_iso = datetime.now(UTC).isoformat()
+        with self._config.provide_session(transaction=True) as driver:
+            if self._cleanup_on_ack:
+                res = driver.execute(
+                    f"DELETE FROM {table} WHERE shard_id = @shard_id AND event_id = @event_id",
+                    {"shard_id": shard_id, "event_id": event_id},
+                )
+            else:
+                res = driver.execute(
+                    f"UPDATE {table} SET status = @status, acknowledged_at = @acknowledged_at "
+                    "WHERE shard_id = @shard_id AND event_id = @event_id",
+                    {"status": "ACKED", "acknowledged_at": now_iso, "shard_id": shard_id, "event_id": event_id},
+                )
+        affected = int(getattr(res, "rows_affected", 0) or getattr(res, "num_rows", 0) or 0)
+        return affected > 0
+
+    async def ack(self, event_id: str) -> bool:
+        """Acknowledge or delete ``event_id`` asynchronously by point key ``(shard_id, event_id)``."""
+        if not self._is_async_config():
+            return await async_(self.ack_sync)(event_id)
+        table = validate_spanner_identifier(self.table_name, "queue_table")
+        shard_id = self.compute_shard_id(event_id)
+        now_iso = datetime.now(UTC).isoformat()
+        async with self._config.provide_session(transaction=True) as driver:
+            if self._cleanup_on_ack:
+                res = await driver.execute(
+                    f"DELETE FROM {table} WHERE shard_id = @shard_id AND event_id = @event_id",
+                    {"shard_id": shard_id, "event_id": event_id},
+                )
+            else:
+                res = await driver.execute(
+                    f"UPDATE {table} SET status = @status, acknowledged_at = @acknowledged_at "
+                    "WHERE shard_id = @shard_id AND event_id = @event_id",
+                    {"status": "ACKED", "acknowledged_at": now_iso, "shard_id": shard_id, "event_id": event_id},
+                )
+        affected = int(getattr(res, "rows_affected", 0) or getattr(res, "num_rows", 0) or 0)
+        return affected > 0
 
     def _dialect(self) -> Literal["googlesql", "spangres"]:
         return normalize_spanner_dialect(
@@ -90,22 +304,6 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
 
     def _index_existence_target(self) -> tuple[str | None, str]:
         return self._split_table_name()
-
-    def get_schema_targets(self) -> list[SchemaTarget]:
-        """Return ordered ``SchemaTarget`` definitions for the Cloud Spanner event queue table."""
-        schema_name, bare_table = self._split_table_name()
-        parse_dialect = "postgres" if self._dialect() == "spangres" else "spanner"
-        return [
-            SchemaTarget.from_ddl(bare_table, self.create_statements()[0], schema=schema_name, dialect=parse_dialect)
-        ]
-
-    def reconcile_companion_objects_sync(self, driver: Any) -> None:
-        """Create missing companion queue index on a synchronous driver without committing."""
-        super().reconcile_companion_objects_sync(driver)
-
-    async def reconcile_companion_objects_async(self, driver: Any) -> None:
-        """Create missing companion queue index on an asynchronous driver without committing."""
-        await super().reconcile_companion_objects_async(driver)
 
     def _column_types(self) -> tuple[str, str, str]:
         """Return ``(payload_type, metadata_type, timestamp_type)`` for Spanner queue DDL."""
@@ -182,233 +380,27 @@ class SpannerEventQueueStore(BaseEventQueueStore[Any]):
             "STORING (payload_json, metadata_json, created_at, expires_at)"
         )
 
-    def ddl_statements(self) -> tuple[str, ...]:
-        """Return idempotent Cloud Spanner queue table and covering index DDL statements."""
-        return tuple(self.create_statements())
+    @staticmethod
+    def _encode_payload_bytes(payload: Any) -> bytes:
+        if isinstance(payload, (bytes, bytearray, memoryview)):
+            return bytes(payload)
+        if isinstance(payload, str):
+            return payload.encode("utf-8")
+        return to_json(payload).encode("utf-8")
 
-    def drop_statements(self) -> list[str]:
-        """Return idempotent Cloud Spanner ``DROP INDEX`` and ``DROP TABLE`` statements."""
-        table = validate_spanner_identifier(self.table_name, "queue_table")
-        index_name = validate_spanner_identifier(self._index_name(), "queue_index")
-        schema_name, _ = self._split_table_name()
-        qualified_index = f"{schema_name}.{index_name}" if schema_name else index_name
-        return [
-            f"DROP INDEX IF EXISTS {qualified_index}",
-            f"DROP TABLE IF EXISTS {table}",
-        ]
+    @staticmethod
+    def _decode_payload_value(raw: Any) -> Any:
+        if raw is None:
+            return {}
+        text = bytes(raw).decode("utf-8") if isinstance(raw, (bytes, bytearray, memoryview)) else str(raw)
+        stripped = text.strip()
+        if not stripped:
+            return {}
+        try:
+            return from_json(stripped)
+        except (ValueError, TypeError):
+            return text
 
-    def downgrade_drops(self) -> list[DropStatement]:
-        """Return index-before-table downgrade drop statements for the Spanner event queue."""
-        return [DropStatement(statement) for statement in self.drop_statements()]
-
-    def compute_shard_id(self, event_id: str) -> int:
-        """Return the deterministic hash shard prefix for ``event_id``."""
-        return farm_fingerprint_shard(event_id, self._shard_count)
-
-    def create_tables_sync(self) -> None:
-        """Create the Spanner event queue table and covering index synchronously."""
-        with self._config.provide_session(transaction=False) as driver:
-            for stmt in self.create_statements():
-                driver.execute(stmt)
-
-    async def create_tables(self) -> None:
-        """Create the Spanner event queue table and covering index asynchronously."""
-        statements = self.create_statements()
-        if self._is_async_config():
-            async with self._config.provide_session(transaction=False) as driver:
-                for stmt in statements:
-                    await driver.execute(stmt)
-            return
-        await async_(self.create_tables_sync)()
-
-    def publish_sync(
-        self,
-        channel: str,
-        payload: Mapping[str, Any] | bytes | str,
-        *,
-        event_id: str | None = None,
-        metadata: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Publish an event record synchronously into a hash-sharded row."""
-        eid = event_id or uuid4().hex
-        shard_id = self.compute_shard_id(eid)
-        now = datetime.now(UTC)
-        expires_at = now + timedelta(days=self._retention_days)
-        table = validate_spanner_identifier(self.table_name, "queue_table")
-        dialect = self._dialect()
-        payload_bytes = _encode_payload_bytes(payload)
-        metadata_json = to_json(dict(metadata)) if metadata is not None else None
-        sql = (
-            f"INSERT INTO {table} "
-            "(shard_id, event_id, channel, payload_json, metadata_json, status, available_at, created_at, expires_at) "
-            f"VALUES (@shard_id, @event_id, @channel, @payload_json, {_metadata_expr(dialect)}, "
-            "@status, @available_at, @created_at, @expires_at)"
-        )
-        params = {
-            "shard_id": shard_id,
-            "event_id": eid,
-            "channel": channel,
-            "payload_json": payload_bytes,
-            "metadata_json": metadata_json,
-            "status": "PENDING",
-            "available_at": now.isoformat(),
-            "created_at": now.isoformat(),
-            "expires_at": expires_at.isoformat(),
-        }
-        with self._config.provide_session(transaction=True) as driver:
-            driver.execute(sql, params)
-        return {
-            "shard_id": shard_id,
-            "event_id": eid,
-            "channel": channel,
-            "payload": _decode_payload_value(payload_bytes),
-            "metadata": dict(metadata) if metadata is not None else None,
-            "status": "PENDING",
-            "created_at": now,
-            "expires_at": expires_at,
-        }
-
-    async def publish(
-        self,
-        channel: str,
-        payload: Mapping[str, Any] | bytes | str,
-        *,
-        event_id: str | None = None,
-        metadata: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Publish an event record asynchronously into a hash-sharded row."""
-        if not self._is_async_config():
-            return await async_(self.publish_sync)(channel, payload, event_id=event_id, metadata=metadata)
-        eid = event_id or uuid4().hex
-        shard_id = self.compute_shard_id(eid)
-        now = datetime.now(UTC)
-        expires_at = now + timedelta(days=self._retention_days)
-        table = validate_spanner_identifier(self.table_name, "queue_table")
-        dialect = self._dialect()
-        payload_bytes = _encode_payload_bytes(payload)
-        metadata_json = to_json(dict(metadata)) if metadata is not None else None
-        sql = (
-            f"INSERT INTO {table} "
-            "(shard_id, event_id, channel, payload_json, metadata_json, status, available_at, created_at, expires_at) "
-            f"VALUES (@shard_id, @event_id, @channel, @payload_json, {_metadata_expr(dialect)}, "
-            "@status, @available_at, @created_at, @expires_at)"
-        )
-        params = {
-            "shard_id": shard_id,
-            "event_id": eid,
-            "channel": channel,
-            "payload_json": payload_bytes,
-            "metadata_json": metadata_json,
-            "status": "PENDING",
-            "available_at": now.isoformat(),
-            "created_at": now.isoformat(),
-            "expires_at": expires_at.isoformat(),
-        }
-        async with self._config.provide_session(transaction=True) as driver:
-            await driver.execute(sql, params)
-        return {
-            "shard_id": shard_id,
-            "event_id": eid,
-            "channel": channel,
-            "payload": _decode_payload_value(payload_bytes),
-            "metadata": dict(metadata) if metadata is not None else None,
-            "status": "PENDING",
-            "created_at": now,
-            "expires_at": expires_at,
-        }
-
-    def consume_sync(self, channel: str, *, limit: int = 50) -> list[dict[str, Any]]:
-        """Consume pending events via a lock-free ``ReadOnly`` snapshot."""
-        table = validate_spanner_identifier(self.table_name, "queue_table")
-        sql = (
-            "SELECT shard_id, event_id, channel, payload_json, metadata_json, status, created_at, expires_at "
-            f"FROM {table} WHERE channel = @channel AND status = @status "
-            "ORDER BY available_at ASC LIMIT @limit"
-        )
-        with self._config.provide_session(transaction=False, read_only=True) as driver:
-            rows = driver.select(sql, {"channel": channel, "status": "PENDING", "limit": int(limit)})
-        return [
-            {
-                "shard_id": int(row["shard_id"]),
-                "event_id": str(row["event_id"]),
-                "channel": str(row["channel"]),
-                "payload": _decode_payload_value(row.get("payload_json")),
-                "metadata": _decode_payload_value(row.get("metadata_json"))
-                if row.get("metadata_json") is not None
-                else None,
-                "status": str(row["status"]),
-                "created_at": parse_utc_timestamp(row["created_at"]) if row.get("created_at") is not None else None,
-                "expires_at": parse_utc_timestamp(row["expires_at"]) if row.get("expires_at") is not None else None,
-            }
-            for row in rows
-        ]
-
-    async def consume(self, channel: str, *, limit: int = 50) -> list[dict[str, Any]]:
-        """Consume pending events asynchronously via a lock-free ``ReadOnly`` snapshot."""
-        if not self._is_async_config():
-            return await async_(self.consume_sync)(channel, limit=limit)
-        table = validate_spanner_identifier(self.table_name, "queue_table")
-        sql = (
-            "SELECT shard_id, event_id, channel, payload_json, metadata_json, status, created_at, expires_at "
-            f"FROM {table} WHERE channel = @channel AND status = @status "
-            "ORDER BY available_at ASC LIMIT @limit"
-        )
-        async with self._config.provide_session(transaction=False, read_only=True) as driver:
-            rows = await driver.select(sql, {"channel": channel, "status": "PENDING", "limit": int(limit)})
-        return [
-            {
-                "shard_id": int(row["shard_id"]),
-                "event_id": str(row["event_id"]),
-                "channel": str(row["channel"]),
-                "payload": _decode_payload_value(row.get("payload_json")),
-                "metadata": _decode_payload_value(row.get("metadata_json"))
-                if row.get("metadata_json") is not None
-                else None,
-                "status": str(row["status"]),
-                "created_at": parse_utc_timestamp(row["created_at"]) if row.get("created_at") is not None else None,
-                "expires_at": parse_utc_timestamp(row["expires_at"]) if row.get("expires_at") is not None else None,
-            }
-            for row in rows
-        ]
-
-    def ack_sync(self, event_id: str) -> bool:
-        """Acknowledge or delete ``event_id`` by point key ``(shard_id, event_id)``."""
-        table = validate_spanner_identifier(self.table_name, "queue_table")
-        shard_id = self.compute_shard_id(event_id)
-        now_iso = datetime.now(UTC).isoformat()
-        with self._config.provide_session(transaction=True) as driver:
-            if self._cleanup_on_ack:
-                res = driver.execute(
-                    f"DELETE FROM {table} WHERE shard_id = @shard_id AND event_id = @event_id",
-                    {"shard_id": shard_id, "event_id": event_id},
-                )
-            else:
-                res = driver.execute(
-                    f"UPDATE {table} SET status = @status, acknowledged_at = @acknowledged_at "
-                    "WHERE shard_id = @shard_id AND event_id = @event_id",
-                    {"status": "ACKED", "acknowledged_at": now_iso, "shard_id": shard_id, "event_id": event_id},
-                )
-        affected = int(getattr(res, "rows_affected", 0) or getattr(res, "num_rows", 0) or 0)
-        return affected > 0
-
-    async def ack(self, event_id: str) -> bool:
-        """Acknowledge or delete ``event_id`` asynchronously by point key ``(shard_id, event_id)``."""
-        if not self._is_async_config():
-            return await async_(self.ack_sync)(event_id)
-        table = validate_spanner_identifier(self.table_name, "queue_table")
-        shard_id = self.compute_shard_id(event_id)
-        now_iso = datetime.now(UTC).isoformat()
-        async with self._config.provide_session(transaction=True) as driver:
-            if self._cleanup_on_ack:
-                res = await driver.execute(
-                    f"DELETE FROM {table} WHERE shard_id = @shard_id AND event_id = @event_id",
-                    {"shard_id": shard_id, "event_id": event_id},
-                )
-            else:
-                res = await driver.execute(
-                    f"UPDATE {table} SET status = @status, acknowledged_at = @acknowledged_at "
-                    "WHERE shard_id = @shard_id AND event_id = @event_id",
-                    {"status": "ACKED", "acknowledged_at": now_iso, "shard_id": shard_id, "event_id": event_id},
-                )
-        affected = int(getattr(res, "rows_affected", 0) or getattr(res, "num_rows", 0) or 0)
-        return affected > 0
+    @staticmethod
+    def _metadata_expr(dialect: Literal["googlesql", "spangres"]) -> str:
+        return "CAST(@metadata_json AS JSONB)" if dialect == "spangres" else "PARSE_JSON(@metadata_json)"

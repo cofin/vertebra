@@ -107,10 +107,6 @@ ORACLE_ALREADY_EXISTS_ERROR: Final[int] = 955
 ORACLE_INDEX_NOT_FOUND_ERROR: Final[int] = 1418
 ORACLE_SESSIONLESS_TXN_ID_MAX_BYTES: Final[int] = 64
 
-_ORACLE_IDENT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_$#]*$")
-_ORA_CODE_RE: Final[re.Pattern[str]] = re.compile(r"ORA-(\d{5})")
-_VALID_TRANSACTION_PRIORITIES: Final[frozenset[str]] = frozenset({"DEFAULT", "LOW", "MEDIUM", "HIGH"})
-
 
 class OracleVersionCache:
     """Thread-safe cache holding detected Oracle server version and compatibility metadata."""
@@ -189,14 +185,6 @@ def oracle_index_name(prefix: str, table_name: str, suffix: str) -> str:
 def escape_oracle_literal(value: str) -> str:
     """Escape single quotes for PL/SQL string embedding."""
     return value.replace("'", "''")
-
-
-def _unwrap_typed_parameter(value: TypedParameter) -> Any:
-    """Unwrap nested `TypedParameter` wrappers during SQLSpec parameter coercion."""
-    unwrapped: Any = value
-    while isinstance(unwrapped, TypedParameter):
-        unwrapped = unwrapped.value
-    return unwrapped
 
 
 def native_statement_config(
@@ -351,18 +339,6 @@ def build_oracle_statement_config(statement_config: StatementConfig | None = Non
             allow_mixed_parameter_styles=True,
         )
     )
-
-
-def _extract_ora_code(exc: BaseException) -> int | None:
-    """Extract numeric Oracle `ORA-XXXXX` code from exception attributes or text."""
-    for candidate in (exc, *(exc.args if isinstance(exc.args, tuple) else ())):
-        code = getattr(candidate, "code", None)
-        if isinstance(code, int):
-            return code
-    match = _ORA_CODE_RE.search(str(exc))
-    if match:
-        return int(match.group(1))
-    return None
 
 
 def map_oracle_exception(exc: BaseException) -> Exception | None:
@@ -805,18 +781,6 @@ def build_duality_etag_update_sql(
     )
 
 
-def _hook_field(hook: Any, name: str, default: Any = None) -> Any:
-    """Read a field from either a mapping or an `OracleSessionContextConfig` instance."""
-    if isinstance(hook, Mapping):
-        return hook.get(name, default)
-    return getattr(hook, name, default)
-
-
-def _resolve_hook_value(raw: Any) -> Any:
-    """Invoke callable hook values lazily while passing static values through unchanged."""
-    return raw() if callable(raw) else raw
-
-
 def build_oracle_checkout_operations(
     hook: Any,
 ) -> tuple[dict[str, Any], list[tuple[str, dict[str, str] | None]]]:
@@ -943,3 +907,40 @@ def apply_oracle_session_attrs(connection: Any, attrs: Mapping[str, Any]) -> Non
     for key, val in tracing.items():
         with contextlib.suppress(AttributeError):
             setattr(connection, key, val)
+
+
+_ORACLE_IDENT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_$#]*$")
+_ORA_CODE_RE: Final[re.Pattern[str]] = re.compile(r"ORA-(\d{5})")
+_VALID_TRANSACTION_PRIORITIES: Final[frozenset[str]] = frozenset({"DEFAULT", "LOW", "MEDIUM", "HIGH"})
+
+
+def _unwrap_typed_parameter(value: TypedParameter) -> Any:
+    """Unwrap nested `TypedParameter` wrappers during SQLSpec parameter coercion."""
+    unwrapped: Any = value
+    while isinstance(unwrapped, TypedParameter):
+        unwrapped = unwrapped.value
+    return unwrapped
+
+
+def _extract_ora_code(exc: BaseException) -> int | None:
+    """Extract numeric Oracle `ORA-XXXXX` code from exception attributes or text."""
+    for candidate in (exc, *(exc.args if isinstance(exc.args, tuple) else ())):
+        code = getattr(candidate, "code", None)
+        if isinstance(code, int):
+            return code
+    match = _ORA_CODE_RE.search(str(exc))
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def _hook_field(hook: Any, name: str, default: Any = None) -> Any:
+    """Read a field from either a mapping or an `OracleSessionContextConfig` instance."""
+    if isinstance(hook, Mapping):
+        return hook.get(name, default)
+    return getattr(hook, name, default)
+
+
+def _resolve_hook_value(raw: Any) -> Any:
+    """Invoke callable hook values lazily while passing static values through unchanged."""
+    return raw() if callable(raw) else raw

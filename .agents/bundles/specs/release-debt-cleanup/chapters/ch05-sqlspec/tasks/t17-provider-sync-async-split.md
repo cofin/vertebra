@@ -6,7 +6,7 @@ title: "Move provider I/O methods onto Sync and Async classes"
 description: "Move the 49 _x_sync/_x_async method pairs from _BaseSQLSpecProvider onto SQLSpecSyncProvider and SQLSpecAsyncProvider, keep no-I/O members in the base, and split the two 140-line request handlers."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -24,19 +24,19 @@ tests:
 estimated_loc: 600
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 3
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-06T23:05:00Z"
+last_verified_commit: 234bd468
+last_reviewed_commit: 234bd468
+verification_evidence: "Dual review remediated at 234bd468: ruff/mypy/pyright 0 errors across 136 files; 1,965 passed in 43.95s; provider/_sync.py and provider/_async.py aligned; review_setup validate exit 0"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T23:05:00Z"
+commit: 7e1c81fb
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md
@@ -45,7 +45,7 @@ sources:
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-sqlspec.md
     title: "Scout audit: SQLSpec Extension"
   - id: provider
-    resource: src/py/vertebra/extensions/sqlspec/provider.py
+    resource: src/py/vertebra/extensions/sqlspec/provider/__init__.py
     title: "Broker-side SQLSpec provider"
 tags:
   - sqlspec
@@ -100,4 +100,4 @@ Provenance: [^root-spec], [^provider].
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec: requirements, classification, and Owner Approval Register.
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-sqlspec.md` — Scout audit: SQLSpec Extension.
-[^provider]: `src/py/vertebra/extensions/sqlspec/provider.py` — Broker-side SQLSpec provider.
+[^provider]: `src/py/vertebra/extensions/sqlspec/provider/__init__.py` — Broker-side SQLSpec provider.

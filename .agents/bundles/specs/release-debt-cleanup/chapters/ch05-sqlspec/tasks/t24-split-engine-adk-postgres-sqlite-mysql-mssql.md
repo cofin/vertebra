@@ -6,7 +6,7 @@ title: "Split engine adk.py: Postgres, SQLite, MySQL, MSSQL"
 description: "Pure move of adapters/<engine>/adk.py into adk/{__init__,session,memory,artifact}.py for postgres, sqlite, mysql, mssql."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P3
 verification_strategy: characterization
 depends_on:
@@ -48,19 +48,19 @@ tests:
 estimated_loc: 2000
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 3
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-06T23:05:00Z"
+last_verified_commit: 234bd468
+last_reviewed_commit: 234bd468
+verification_evidence: "Dual review remediated at 234bd468: ruff/mypy/pyright 0 errors across 136 files; 1,965 passed in 43.95s; provider/_sync.py and provider/_async.py aligned; review_setup validate exit 0"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T23:05:00Z"
+commit: 87ce09e5
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md

@@ -7,6 +7,8 @@ import asyncio
 import os
 import threading
 import warnings
+from collections.abc import AsyncGenerator, Generator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -54,6 +56,12 @@ from vertebra.extensions.sqlalchemy.dialects import (
     AsyncPostgreSQLDialect,
 )
 from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool, broker_creator
+from vertebra.extensions.sqlspec.adapters.sqlite import (
+    SQLiteAsyncConfig,
+    SQLiteAsyncDriver,
+    SQLiteSyncConfig,
+    SQLiteSyncDriver,
+)
 from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig, ProxySyncConfig
 from vertebra.extensions.sqlspec.provider import (
     AsyncBrokerLeaseSource,
@@ -215,47 +223,48 @@ async def test_sqlspec_provider_quarantines_without_release_on_sync_and_async_fa
             if failure_mode == "quarantine_error":
                 raise OSError("quarantine backend unreachable")
 
-    class SyncFailingSession:
-        def __init__(self) -> None:
-            self.exit_called = False
-
-        def __enter__(self) -> SyncFailingSession:
-            return self
-
-        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-            self.exit_called = True
-            if failure_mode == "exit_error":
-                raise RuntimeError("session context exit failure")
-
-        def execute(self, sql: str, *parameters: Any) -> int:
-            _ = (sql, parameters)
-            return 1
-
+    class _FailingSyncDriver(SQLiteSyncDriver):
         def rollback(self) -> None:
             if failure_mode in ("rollback_error", "quarantine_error"):
                 raise ValueError("dirty rollback failure")
+            super().rollback()
+
+    class _FailingSyncConfig(SQLiteSyncConfig):
+        def __init__(self) -> None:
+            super().__init__(path=":memory:", share_pool=False)
+            self.exit_called = False
+
+        @contextmanager
+        def provide_session(self, *args: Any, **kwargs: Any) -> Generator[SQLiteSyncDriver]:
+            with super().provide_session(*args, **kwargs) as driver:
+                failing = _FailingSyncDriver(driver.connection, statement_config=driver.statement_config)
+                try:
+                    yield failing
+                finally:
+                    self.exit_called = True
+                    if failure_mode == "exit_error":
+                        raise RuntimeError("session context exit failure")
 
     sync_broker = SyncBrokerDouble()
     assert isinstance(sync_broker, SyncBrokerLeaseSource)
-    sync_sessions: list[SyncFailingSession] = []
-
-    def _build_sync_session() -> SyncFailingSession:
-        sess = SyncFailingSession()
-        sync_sessions.append(sess)
-        return sess
-
-    sync_provider = SQLSpecSyncProvider(_build_sync_session, broker=sync_broker)
+    sync_cfg = _FailingSyncConfig()
+    sync_provider = SQLSpecSyncProvider(sync_cfg, broker=sync_broker)
     sync_driver = ProxySyncDriver(sync_provider, broker=sync_broker)
-    sync_driver.begin()
+    try:
+        sync_driver.begin()
 
-    with pytest.raises(LeaseQuarantinedError) as exc_info:
-        sync_driver.release_lease()
-    assert sync_sessions[0].exit_called is True
-    if failure_mode == "quarantine_error":
-        assert "quarantine backend unreachable" in str(exc_info.value.__cause__)
-        assert "dirty rollback failure" in str(exc_info.value.__cause__)
-    assert sync_broker.quarantined_calls == 1
-    assert sync_broker.leases[0].released == 0
+        with pytest.raises(LeaseQuarantinedError) as exc_info:
+            sync_driver.release_lease()
+        assert sync_cfg.exit_called is True
+        if failure_mode == "quarantine_error":
+            assert "quarantine backend unreachable" in str(exc_info.value.__cause__)
+            assert "dirty rollback failure" in str(exc_info.value.__cause__)
+        assert sync_broker.quarantined_calls == 1
+        assert sync_broker.leases[0].released == 0
+    finally:
+        sync_driver.close()
+        sync_provider.close()
+        sync_cfg.close_pool()
 
     class AsyncBrokerDouble:
         def __init__(self) -> None:
@@ -274,47 +283,48 @@ async def test_sqlspec_provider_quarantines_without_release_on_sync_and_async_fa
             if failure_mode == "quarantine_error":
                 raise OSError("async quarantine failure")
 
-    class AsyncFailingSession:
-        def __init__(self) -> None:
-            self.exit_called = False
-
-        async def __aenter__(self) -> AsyncFailingSession:
-            return self
-
-        async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-            self.exit_called = True
-            if failure_mode == "exit_error":
-                raise RuntimeError("async context exit failure")
-
-        async def execute(self, sql: str, *parameters: Any) -> int:
-            _ = (sql, parameters)
-            return 1
-
+    class _FailingAsyncDriver(SQLiteAsyncDriver):
         async def rollback(self) -> None:
             if failure_mode in ("rollback_error", "quarantine_error"):
                 raise ValueError("async rollback failure")
+            await super().rollback()
+
+    class _FailingAsyncConfig(SQLiteAsyncConfig):
+        def __init__(self) -> None:
+            super().__init__(path=":memory:", share_pool=False)
+            self.exit_called = False
+
+        @asynccontextmanager
+        async def provide_session(self, *args: Any, **kwargs: Any) -> AsyncGenerator[SQLiteAsyncDriver]:
+            async with super().provide_session(*args, **kwargs) as driver:
+                failing = _FailingAsyncDriver(driver.connection, statement_config=driver.statement_config)
+                try:
+                    yield failing
+                finally:
+                    self.exit_called = True
+                    if failure_mode == "exit_error":
+                        raise RuntimeError("async context exit failure")
 
     async_broker = AsyncBrokerDouble()
     assert isinstance(async_broker, AsyncBrokerLeaseSource)
-    async_sessions: list[AsyncFailingSession] = []
-
-    def _build_async_session() -> AsyncFailingSession:
-        sess = AsyncFailingSession()
-        async_sessions.append(sess)
-        return sess
-
-    async_provider = SQLSpecAsyncProvider(_build_async_session, broker=async_broker)
+    async_cfg = _FailingAsyncConfig()
+    async_provider = SQLSpecAsyncProvider(async_cfg, broker=async_broker)
     async_driver = ProxyAsyncDriver(async_provider, broker=async_broker)
-    await async_driver.begin()
+    try:
+        await async_driver.begin()
 
-    with pytest.raises(LeaseQuarantinedError) as a_exc_info:
-        await async_driver.release_lease()
-    assert async_sessions[0].exit_called is True
-    if failure_mode == "quarantine_error":
-        assert "async quarantine failure" in str(a_exc_info.value.__cause__)
-        assert "async rollback failure" in str(a_exc_info.value.__cause__)
-    assert async_broker.quarantined_calls == 1
-    assert async_broker.leases[0].released == 0
+        with pytest.raises(LeaseQuarantinedError) as a_exc_info:
+            await async_driver.release_lease()
+        assert async_cfg.exit_called is True
+        if failure_mode == "quarantine_error":
+            assert "async quarantine failure" in str(a_exc_info.value.__cause__)
+            assert "async rollback failure" in str(a_exc_info.value.__cause__)
+        assert async_broker.quarantined_calls == 1
+        assert async_broker.leases[0].released == 0
+    finally:
+        await async_driver.close()
+        await async_provider.close()
+        await async_cfg.close_pool()
 
 
 @pytest.mark.parametrize(
@@ -508,7 +518,8 @@ async def test_proxy_drivers_compile_sql_filters_stacks_and_common_driver_params
             supported_parameter_styles={ParameterStyle.NUMERIC},
         ),
     )
-    pg_provider = SQLSpecSyncProvider(SyncSQLiteDriver())
+    pg_upstream_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
+    pg_provider = SQLSpecSyncProvider(pg_upstream_cfg)
     pg_proxy = ProxySyncDriver(pg_provider, statement_config=pg_cfg)
     try:
         compiled_sql, compiled_params, _ = pg_proxy.compile_with_broker(
@@ -522,6 +533,7 @@ async def test_proxy_drivers_compile_sql_filters_stacks_and_common_driver_params
     finally:
         pg_proxy.close()
         pg_provider.close()
+        pg_upstream_cfg.close_pool()
 
     sqlite_cfg = StatementConfig(
         dialect="sqlite",
@@ -530,10 +542,10 @@ async def test_proxy_drivers_compile_sql_filters_stacks_and_common_driver_params
             supported_parameter_styles={ParameterStyle.QMARK},
         ),
     )
-    sync_driver = SyncSQLiteDriver()
-    sync_provider = SQLSpecSyncProvider(sync_driver)
-    async_driver = AsyncSQLiteDriver()
-    async_provider = SQLSpecAsyncProvider(async_driver)
+    sync_upstream_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False, statement_config=sqlite_cfg)
+    sync_provider = SQLSpecSyncProvider(sync_upstream_cfg)
+    async_upstream_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False, statement_config=sqlite_cfg)
+    async_provider = SQLSpecAsyncProvider(async_upstream_cfg)
     try:
         proxy_sync = ProxySyncDriver(sync_provider, statement_config=sqlite_cfg)
         try:
@@ -635,17 +647,8 @@ async def test_proxy_drivers_compile_sql_filters_stacks_and_common_driver_params
         finally:
             await proxy_async.close()
 
-        class WrappedCfg:
-            dialect = "sqlite"
-            bind_key = "primary"
-            statement_config = sqlite_cfg
-            driver_features: dict[str, Any] = {}
-
-            def provide_session(self) -> Any:
-                return self
-
-        proxy_sync_cfg = ProxySyncConfig(WrappedCfg(), provider=sync_provider)
-        proxy_async_cfg = ProxyAsyncConfig(WrappedCfg(), provider=async_provider)
+        proxy_sync_cfg = ProxySyncConfig(sync_upstream_cfg, provider=sync_provider)
+        proxy_async_cfg = ProxyAsyncConfig(async_upstream_cfg, provider=async_provider)
         with proxy_sync_cfg.provide_proxied_session() as sess:
             assert isinstance(sess, ProxySyncDriver)
             assert sess.select_value("SELECT ?", 11) == 11
@@ -654,9 +657,9 @@ async def test_proxy_drivers_compile_sql_filters_stacks_and_common_driver_params
             assert await asess.select_value("SELECT ?", 12) == 12
     finally:
         sync_provider.close()
-        sync_driver.close()
+        sync_upstream_cfg.close_pool()
         await async_provider.close()
-        await async_driver.close()
+        await async_upstream_cfg.close_pool()
 
 
 @pytest.mark.anyio
@@ -816,11 +819,15 @@ def _assert_no_inspect_signature(source_path: Path) -> None:
             raise AssertionError(f"Unexpected inspect.signature in {source_path}")
 
 
-@pytest.mark.parametrize("filename", ["provider.py", "proxy.py"])
-def test_sqlspec_proxy_and_provider_have_no_inspect_signature(filename: str) -> None:
+@pytest.mark.parametrize("target_name", ["provider", "proxy.py"])
+def test_sqlspec_proxy_and_provider_have_no_inspect_signature(target_name: str) -> None:
     """Verify extensions/sqlspec provider and proxy modules avoid runtime inspect.signature calls."""
     sqlspec_dir = Path(__file__).resolve().parents[3] / "vertebra" / "extensions" / "sqlspec"
-    _assert_no_inspect_signature(sqlspec_dir / filename)
+    target = sqlspec_dir / target_name
+    paths = sorted(target.glob("*.py")) if target.is_dir() else [target]
+    assert paths
+    for source_path in paths:
+        _assert_no_inspect_signature(source_path)
 
 
 def test_broker_pool_shared_contention_dispose_creator_failure_bind_class_and_non_sqlite_url(
@@ -1080,8 +1087,8 @@ async def test_proxy_drivers_streams_arrow_formats_stacks_nested_tx_and_rpc_type
             supported_parameter_styles={ParameterStyle.QMARK, ParameterStyle.NAMED_COLON},
         ),
     )
-    sync_driver = SyncSQLiteDriver()
-    sync_provider = SQLSpecSyncProvider(sync_driver, arrow_threshold_rows=1)
+    sync_upstream_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False, statement_config=sqlite_cfg)
+    sync_provider = SQLSpecSyncProvider(sync_upstream_cfg, arrow_threshold_rows=1)
     proxy_sync = ProxySyncDriver(sync_provider, statement_config=sqlite_cfg)
     try:
         proxy_sync.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
@@ -1152,7 +1159,6 @@ async def test_proxy_drivers_streams_arrow_formats_stacks_nested_tx_and_rpc_type
         elif return_format == "batches":
             assert isinstance(arrow_payload, list)
             assert sum(batch.num_rows for batch in arrow_payload) == 6
-            assert sum(batch.num_rows for batch in arrow_payload) == 6
         else:
             assert isinstance(arrow_payload, pa.RecordBatchReader)
             assert arrow_payload.read_all().num_rows == 6
@@ -1162,7 +1168,7 @@ async def test_proxy_drivers_streams_arrow_formats_stacks_nested_tx_and_rpc_type
     finally:
         proxy_sync.close()
         sync_provider.close()
-        sync_driver.close()
+        sync_upstream_cfg.close_pool()
 
     non_shm_proxy = ProxySyncDriver(
         lambda req: BrokerRpcResponse(
@@ -1229,8 +1235,8 @@ async def test_proxy_drivers_streams_arrow_formats_stacks_nested_tx_and_rpc_type
     finally:
         err_driver.close()
 
-    async_upstream = AsyncSQLiteDriver()
-    async_provider = SQLSpecAsyncProvider(async_upstream, arrow_threshold_rows=1)
+    async_upstream_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False, statement_config=sqlite_cfg)
+    async_provider = SQLSpecAsyncProvider(async_upstream_cfg, arrow_threshold_rows=1)
     proxy_async = ProxyAsyncDriver(async_provider, statement_config=sqlite_cfg)
     try:
         await proxy_async.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
@@ -1274,22 +1280,21 @@ async def test_proxy_drivers_streams_arrow_formats_stacks_nested_tx_and_rpc_type
         elif return_format == "batches":
             assert isinstance(async_payload, list)
             assert sum(batch.num_rows for batch in async_payload) == 2
-            assert sum(batch.num_rows for batch in async_payload) == 2
         else:
             assert isinstance(async_payload, pa.RecordBatchReader)
             assert async_payload.read_all().num_rows == 2
     finally:
         await proxy_async.close()
         await async_provider.close()
-        await async_upstream.close()
+        await async_upstream_cfg.close_pool()
 
 
 @pytest.mark.anyio
 async def test_proxy_async_driver_contended_sync_shm_broker_does_not_block_event_loop() -> None:
     """Verify ProxyAsyncDriver offloads contended SyncSHMBrokerTransport and SyncBrokerLeaseSource without blocking."""
     transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
-    async_upstream = AsyncSQLiteDriver()
-    async_provider = SQLSpecAsyncProvider(async_upstream)
+    async_upstream_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False)
+    async_provider = SQLSpecAsyncProvider(async_upstream_cfg)
     proxy_async = ProxyAsyncDriver(async_provider, broker=transport, pool_name="shared")
     held_lease: Any = None
     try:
@@ -1312,7 +1317,7 @@ async def test_proxy_async_driver_contended_sync_shm_broker_does_not_block_event
             held_lease.release()
         await proxy_async.close()
         await async_provider.close()
-        await async_upstream.close()
+        await async_upstream_cfg.close_pool()
         transport.close()
 
     started = threading.Event()
@@ -1334,8 +1339,8 @@ async def test_proxy_async_driver_contended_sync_shm_broker_does_not_block_event
 
     blocking_double = _BlockingSyncLeaseSource()
     assert isinstance(blocking_double, SyncBrokerLeaseSource)
-    double_upstream = AsyncSQLiteDriver()
-    double_provider = SQLSpecAsyncProvider(double_upstream)
+    double_upstream_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False)
+    double_provider = SQLSpecAsyncProvider(double_upstream_cfg)
     double_proxy = ProxyAsyncDriver(double_provider, broker=blocking_double, pool_name="shared")
     try:
         double_task = asyncio.create_task(double_proxy.select_value("SELECT 7"))
@@ -1351,7 +1356,7 @@ async def test_proxy_async_driver_contended_sync_shm_broker_does_not_block_event
         release_gate.set()
         await double_proxy.close()
         await double_provider.close()
-        await double_upstream.close()
+        await double_upstream_cfg.close_pool()
 
 
 @pytest.mark.anyio
@@ -1364,8 +1369,8 @@ async def test_proxy_and_provider_post_failed_commit_transaction_release_and_rol
         )
     )
 
-    sync_upstream = SyncSQLiteDriver()
-    sync_provider = SQLSpecSyncProvider(sync_upstream)
+    sync_upstream_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False, statement_config=sqlite_cfg)
+    sync_provider = SQLSpecSyncProvider(sync_upstream_cfg)
 
     def sync_failing_commit(req: BrokerRpcRequest) -> BrokerRpcResponse:
         if req.op == "commit":
@@ -1391,10 +1396,10 @@ async def test_proxy_and_provider_post_failed_commit_transaction_release_and_rol
     finally:
         sync_proxy.close()
         sync_provider.close()
-        sync_upstream.close()
+        sync_upstream_cfg.close_pool()
 
-    async_upstream = AsyncSQLiteDriver()
-    async_provider = SQLSpecAsyncProvider(async_upstream)
+    async_upstream_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False, statement_config=sqlite_cfg)
+    async_provider = SQLSpecAsyncProvider(async_upstream_cfg)
 
     async def async_failing_commit(req: BrokerRpcRequest) -> BrokerRpcResponse:
         if req.op == "commit":
@@ -1421,7 +1426,7 @@ async def test_proxy_and_provider_post_failed_commit_transaction_release_and_rol
     finally:
         await async_proxy.close()
         await async_provider.close()
-        await async_upstream.close()
+        await async_upstream_cfg.close_pool()
 
 
 @pytest.mark.anyio
@@ -1455,18 +1460,13 @@ async def test_cancelled_error_propagates_unwrapped_from_release_lease_and_provi
     finally:
         await proxy_driver.close()
 
-    class _CancellingRollbackUpstream:
-        async def begin(self) -> None:
-            return None
-
+    class _CancellingRollbackDriver(SQLiteAsyncDriver):
         async def rollback(self) -> None:
             raise asyncio.CancelledError("upstream rollback cancelled")
 
-        async def close(self) -> None:
-            return None
-
     provider_broker = _CancelBrokerDouble()
-    upstream = _CancellingRollbackUpstream()
+    cancel_conn = AsyncSQLiteDriver()
+    upstream = _CancellingRollbackDriver(cancel_conn)
     provider = SQLSpecAsyncProvider(upstream, broker=provider_broker)
     try:
         acq_resp = await provider.handle_request(
@@ -1500,6 +1500,7 @@ async def test_cancelled_error_propagates_unwrapped_from_release_lease_and_provi
         assert provider.active_leases == 0
     finally:
         await provider.close()
+        await cancel_conn.close()
 
 
 def test_sync_shm_broker_across_pool_proxy_and_async_transport_rejects_sync() -> None:
@@ -1509,6 +1510,7 @@ def test_sync_shm_broker_across_pool_proxy_and_async_transport_rejects_sync() ->
     pool: SyncBrokerPool | None = None
     async_pool: SyncBrokerPool | None = None
     sqlite_driver = SyncSQLiteDriver(broker=sync_transport)
+    sqlspec_sqlite_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
     sync_provider: SQLSpecSyncProvider | None = None
     proxy_sync: ProxySyncDriver | None = None
     try:
@@ -1534,7 +1536,7 @@ def test_sync_shm_broker_across_pool_proxy_and_async_transport_rejects_sync() ->
         assert rows == [(99,)]
         assert sync_transport.metrics().active_leases == 0
 
-        sync_provider = SQLSpecSyncProvider(sqlite_driver, broker=sync_transport)
+        sync_provider = SQLSpecSyncProvider(sqlspec_sqlite_cfg, broker=sync_transport)
         proxy_sync = ProxySyncDriver(sync_provider, broker=sync_transport, pool_name="sync_via_shm")
         assert proxy_sync.select_value("SELECT 55") == 55
         assert sync_transport.metrics().active_leases == 0
@@ -1571,6 +1573,7 @@ def test_sync_shm_broker_across_pool_proxy_and_async_transport_rejects_sync() ->
             proxy_sync.close()
         if sync_provider is not None:
             sync_provider.close()
+        sqlspec_sqlite_cfg.close_pool()
         sqlite_driver.close()
         if pool is not None:
             pool.dispose()
@@ -1583,7 +1586,8 @@ def test_sync_shm_broker_across_pool_proxy_and_async_transport_rejects_sync() ->
 @pytest.mark.anyio
 async def test_sqlspec_provider_idle_commit_cancelled_quarantine_and_stack_cancel() -> None:
     """Verify idle commit fails clearly, quarantine cancellation unwraps, and execute_stack rolls back on BaseException."""
-    sync_provider = SQLSpecSyncProvider(SyncSQLiteDriver())
+    sync_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
+    sync_provider = SQLSpecSyncProvider(sync_cfg)
     try:
         sync_commit = sync_provider.handle_request(
             BrokerRpcRequest(request_id=1, op="commit", pool_name="default", worker_pid=os.getpid())
@@ -1592,6 +1596,7 @@ async def test_sqlspec_provider_idle_commit_cancelled_quarantine_and_stack_cance
         assert "Cannot commit without an active leased session" in sync_commit.error_message
     finally:
         sync_provider.close()
+        sync_cfg.close_pool()
 
     class _CancelQuarantineBroker:
         def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> tuple[int, int]:
@@ -1602,17 +1607,12 @@ async def test_sqlspec_provider_idle_commit_cancelled_quarantine_and_stack_cance
             _ = lease
             raise asyncio.CancelledError("quarantine cancelled")
 
-    class _BoomRollbackUpstream:
-        async def begin(self) -> None:
-            return None
-
+    class _BoomRollbackDriver(SQLiteAsyncDriver):
         async def rollback(self) -> None:
             raise ValueError("rollback exploded")
 
-        async def close(self) -> None:
-            return None
-
-    async_provider = SQLSpecAsyncProvider(_BoomRollbackUpstream(), broker=_CancelQuarantineBroker())
+    boom_conn = AsyncSQLiteDriver()
+    async_provider = SQLSpecAsyncProvider(_BoomRollbackDriver(boom_conn), broker=_CancelQuarantineBroker())
     try:
         idle_resp = await async_provider.handle_request(
             BrokerRpcRequest(request_id=2, op="commit", pool_name="default", worker_pid=os.getpid())
@@ -1649,6 +1649,7 @@ async def test_sqlspec_provider_idle_commit_cancelled_quarantine_and_stack_cance
             )
     finally:
         await async_provider.close()
+        await boom_conn.close()
 
     sync_ops: list[str] = []
 

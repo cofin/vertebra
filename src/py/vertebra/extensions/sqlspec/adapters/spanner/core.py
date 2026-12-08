@@ -59,6 +59,7 @@ from vertebra.db.adapters.spanner import (
     SyncSpannerDriver,
     SyncSpannerSnapshot,
 )
+from vertebra.db.adapters.spanner._farmhash import farm_fingerprint64 as farmhash_fingerprint64
 from vertebra.db.adapters.spanner.core import SpannerCore
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.storage import ArtifactReference
@@ -90,15 +91,11 @@ __all__ = (
 )
 
 ADAPTER_NAME: Final[str] = "vertebra_spanner"
-
 DEFAULT_SPANNER_SCOPES: Final[tuple[str, ...]] = (
     "https://www.googleapis.com/auth/spanner.data",
     "https://www.googleapis.com/auth/spanner.admin",
     "https://www.googleapis.com/auth/cloud-platform",
 )
-
-_SAFE_TABLE_IDENT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
-_SPANNER_SCHEMES: Final[tuple[str, ...]] = ("spanner", "spangres")
 
 
 def normalize_spanner_dialect(value: Any) -> Literal["googlesql", "spangres"]:
@@ -185,19 +182,6 @@ def default_statement_config(dialect: str = "googlesql") -> StatementConfig:
     )
 
 
-def _format_typed_element(value: Any) -> Any:
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return base64.b64encode(bytes(value)).decode("ascii")
-    if isinstance(value, Decimal):
-        return str(value)
-    if isinstance(value, datetime):
-        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-        return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
-    if isinstance(value, date):
-        return value.isoformat()
-    return value
-
-
 def encode_typed_spanner_value(value: Any) -> Any:
     """Convert SQLSpec ``TypedParameter`` or native Python values into Rust Spanner JSON descriptors."""
     if isinstance(value, TypedParameter):
@@ -235,15 +219,6 @@ def encode_typed_spanner_value(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [encode_typed_spanner_value(item) for item in value]
     return value
-
-
-def _normalize_spangres_key(key: Any) -> str:
-    text = str(key).lstrip("@")
-    if text.startswith("$") and text[1:].isdigit():
-        return f"p{text[1:]}"
-    if text.isdigit():
-        return f"p{text}"
-    return text
 
 
 def encode_spanner_parameters(
@@ -294,11 +269,6 @@ def compile_spanner_statement(statement: SQL, *, dialect: str) -> tuple[str, str
     if encoded is None:
         return sql, None
     return sql, SpannerCore.encode_parameters_json(encoded, dialect=norm_dialect)
-
-
-def _is_google_api_exception(exc: BaseException) -> bool:
-    """Check whether ``exc`` originates from ``google.api_core`` or ``google.cloud`` without importing them."""
-    return any(cls.__module__.startswith(("google.api_core", "google.cloud")) for cls in type(exc).__mro__)
 
 
 def map_native_database_exception(exc: BaseException) -> Exception | None:
@@ -424,190 +394,6 @@ def map_spanner_exception(exc: BaseException) -> Exception | None:
     return map_native_database_exception(exc) or OperationalError(message)
 
 
-_FARMHASH_MASK64: Final[int] = 0xFFFFFFFFFFFFFFFF
-_FARMHASH_K0: Final[int] = 0xC3A5C85C97CB3127
-_FARMHASH_K1: Final[int] = 0xB492B66FBE98F273
-_FARMHASH_K2: Final[int] = 0x9AE16A3B2F90404F
-
-
-def _farmhash_rot64(val: int, shift: int) -> int:
-    val &= _FARMHASH_MASK64
-    return val if shift == 0 else (((val >> shift) | (val << (64 - shift))) & _FARMHASH_MASK64)
-
-
-def _farmhash_shift_mix(val: int) -> int:
-    val &= _FARMHASH_MASK64
-    return (val ^ (val >> 47)) & _FARMHASH_MASK64
-
-
-def _farmhash_len_16(u: int, v: int, mul: int) -> int:
-    a = ((u ^ v) * mul) & _FARMHASH_MASK64
-    a ^= a >> 47
-    b = ((v ^ a) * mul) & _FARMHASH_MASK64
-    b ^= b >> 47
-    return (b * mul) & _FARMHASH_MASK64
-
-
-def _farmhash_fetch64(buf: bytes, offset: int) -> int:
-    return int.from_bytes(buf[offset : offset + 8], "little", signed=False)
-
-
-def _farmhash_fetch32(buf: bytes, offset: int) -> int:
-    return int.from_bytes(buf[offset : offset + 4], "little", signed=False)
-
-
-def _farmhash_weak_len_32(buf: bytes, offset: int, a: int, b: int) -> tuple[int, int]:
-    w = _farmhash_fetch64(buf, offset)
-    x = _farmhash_fetch64(buf, offset + 8)
-    y = _farmhash_fetch64(buf, offset + 16)
-    z = _farmhash_fetch64(buf, offset + 24)
-    a = (a + w) & _FARMHASH_MASK64
-    b = _farmhash_rot64((b + a + z) & _FARMHASH_MASK64, 21)
-    c = a
-    a = (a + x) & _FARMHASH_MASK64
-    a = (a + y) & _FARMHASH_MASK64
-    b = (b + _farmhash_rot64(a, 44)) & _FARMHASH_MASK64
-    return (a + z) & _FARMHASH_MASK64, (b + c) & _FARMHASH_MASK64
-
-
-def _farmhash_len_0_to_16(buf: bytes) -> int:
-    length = len(buf)
-    if length >= 8:
-        mul = (_FARMHASH_K2 + length * 2) & _FARMHASH_MASK64
-        a = (_farmhash_fetch64(buf, 0) + _FARMHASH_K2) & _FARMHASH_MASK64
-        b = _farmhash_fetch64(buf, length - 8)
-        c = (_farmhash_rot64(b, 37) * mul + a) & _FARMHASH_MASK64
-        d = ((_farmhash_rot64(a, 25) + b) * mul) & _FARMHASH_MASK64
-        return _farmhash_len_16(c, d, mul)
-    if length >= 4:
-        mul = (_FARMHASH_K2 + length * 2) & _FARMHASH_MASK64
-        a = _farmhash_fetch32(buf, 0)
-        return _farmhash_len_16((length + (a << 3)) & _FARMHASH_MASK64, _farmhash_fetch32(buf, length - 4), mul)
-    if length > 0:
-        a = buf[0]
-        b = buf[length >> 1]
-        c = buf[length - 1]
-        y = (a + (b << 8)) & 0xFFFFFFFF
-        z = (length + (c << 2)) & 0xFFFFFFFF
-        return (_farmhash_shift_mix(((y * _FARMHASH_K2) ^ (z * _FARMHASH_K0)) & _FARMHASH_MASK64) * _FARMHASH_K2) & (
-            _FARMHASH_MASK64
-        )
-    return _FARMHASH_K2
-
-
-def _farmhash_len_17_to_32(buf: bytes) -> int:
-    length = len(buf)
-    mul = (_FARMHASH_K2 + length * 2) & _FARMHASH_MASK64
-    a = (_farmhash_fetch64(buf, 0) * _FARMHASH_K1) & _FARMHASH_MASK64
-    b = _farmhash_fetch64(buf, 8)
-    c = (_farmhash_fetch64(buf, length - 8) * mul) & _FARMHASH_MASK64
-    d = (_farmhash_fetch64(buf, length - 16) * _FARMHASH_K2) & _FARMHASH_MASK64
-    return _farmhash_len_16(
-        (_farmhash_rot64((a + b) & _FARMHASH_MASK64, 43) + _farmhash_rot64(c, 30) + d) & _FARMHASH_MASK64,
-        (a + _farmhash_rot64((b + _FARMHASH_K2) & _FARMHASH_MASK64, 18) + c) & _FARMHASH_MASK64,
-        mul,
-    )
-
-
-def _farmhash_len_33_to_64(buf: bytes) -> int:
-    length = len(buf)
-    mul = (_FARMHASH_K2 + length * 2) & _FARMHASH_MASK64
-    a = (_farmhash_fetch64(buf, 0) * _FARMHASH_K2) & _FARMHASH_MASK64
-    b = _farmhash_fetch64(buf, 8)
-    c = (_farmhash_fetch64(buf, length - 8) * mul) & _FARMHASH_MASK64
-    d = (_farmhash_fetch64(buf, length - 16) * _FARMHASH_K2) & _FARMHASH_MASK64
-    y = (_farmhash_rot64((a + b) & _FARMHASH_MASK64, 43) + _farmhash_rot64(c, 30) + d) & _FARMHASH_MASK64
-    z = _farmhash_len_16(
-        y, (a + _farmhash_rot64((b + _FARMHASH_K2) & _FARMHASH_MASK64, 18) + c) & _FARMHASH_MASK64, mul
-    )
-    e = (_farmhash_fetch64(buf, 16) * mul) & _FARMHASH_MASK64
-    f = _farmhash_fetch64(buf, 24)
-    g = ((y + _farmhash_fetch64(buf, length - 32)) * mul) & _FARMHASH_MASK64
-    h = ((z + _farmhash_fetch64(buf, length - 24)) * mul) & _FARMHASH_MASK64
-    return _farmhash_len_16(
-        (_farmhash_rot64((e + f) & _FARMHASH_MASK64, 43) + _farmhash_rot64(g, 30) + h) & _FARMHASH_MASK64,
-        (e + _farmhash_rot64((f + a) & _FARMHASH_MASK64, 18) + g) & _FARMHASH_MASK64,
-        mul,
-    )
-
-
-def farmhash_fingerprint64(value: bytes | str) -> int:
-    """Compute Google's FarmHash ``Fingerprint64`` as a signed 64-bit integer matching ``FARM_FINGERPRINT``."""
-    buf = value.encode("utf-8") if isinstance(value, str) else bytes(value)
-    length = len(buf)
-    if length <= 16:
-        u64 = _farmhash_len_0_to_16(buf)
-    elif length <= 32:
-        u64 = _farmhash_len_17_to_32(buf)
-    elif length <= 64:
-        u64 = _farmhash_len_33_to_64(buf)
-    else:
-        seed = 81
-        x = seed
-        y = (seed * _FARMHASH_K1 + 113) & _FARMHASH_MASK64
-        z = (_farmhash_shift_mix((y * _FARMHASH_K2 + 113) & _FARMHASH_MASK64) * _FARMHASH_K2) & _FARMHASH_MASK64
-        v0, v1 = 0, 0
-        w0, w1 = 0, 0
-        x = (x * _FARMHASH_K2 + _farmhash_fetch64(buf, 0)) & _FARMHASH_MASK64
-        end = ((length - 1) // 64) * 64
-        last64 = end + ((length - 1) & 63) - 63
-        offset = 0
-        while True:
-            x = (
-                _farmhash_rot64((x + y + v0 + _farmhash_fetch64(buf, offset + 8)) & _FARMHASH_MASK64, 37) * _FARMHASH_K1
-            ) & _FARMHASH_MASK64
-            y = (
-                _farmhash_rot64((y + v1 + _farmhash_fetch64(buf, offset + 48)) & _FARMHASH_MASK64, 42) * _FARMHASH_K1
-            ) & _FARMHASH_MASK64
-            x ^= w1
-            y = (y + v0 + _farmhash_fetch64(buf, offset + 40)) & _FARMHASH_MASK64
-            z = (_farmhash_rot64((z + w0) & _FARMHASH_MASK64, 33) * _FARMHASH_K1) & _FARMHASH_MASK64
-            v0, v1 = _farmhash_weak_len_32(
-                buf,
-                offset,
-                (v1 * _FARMHASH_K1) & _FARMHASH_MASK64,
-                (x + w0) & _FARMHASH_MASK64,
-            )
-            w0, w1 = _farmhash_weak_len_32(
-                buf,
-                offset + 32,
-                (z + w1) & _FARMHASH_MASK64,
-                (y + _farmhash_fetch64(buf, offset + 16)) & _FARMHASH_MASK64,
-            )
-            z, x = x, z
-            offset += 64
-            if offset == end:
-                break
-        mul = (_FARMHASH_K1 + ((z & 0xFF) << 1)) & _FARMHASH_MASK64
-        offset = last64
-        w0 = (w0 + ((length - 1) & 63)) & _FARMHASH_MASK64
-        v0 = (v0 + w0) & _FARMHASH_MASK64
-        w0 = (w0 + v0) & _FARMHASH_MASK64
-        x = (
-            _farmhash_rot64((x + y + v0 + _farmhash_fetch64(buf, offset + 8)) & _FARMHASH_MASK64, 37) * mul
-        ) & _FARMHASH_MASK64
-        y = (
-            _farmhash_rot64((y + v1 + _farmhash_fetch64(buf, offset + 48)) & _FARMHASH_MASK64, 42) * mul
-        ) & _FARMHASH_MASK64
-        x ^= w1
-        y = (y + v0 + _farmhash_fetch64(buf, offset + 40)) & _FARMHASH_MASK64
-        z = (_farmhash_rot64((z + w0) & _FARMHASH_MASK64, 33) * mul) & _FARMHASH_MASK64
-        v0, v1 = _farmhash_weak_len_32(buf, offset, (v1 * mul) & _FARMHASH_MASK64, (x + w0) & _FARMHASH_MASK64)
-        w0, w1 = _farmhash_weak_len_32(
-            buf,
-            offset + 32,
-            (z + w1) & _FARMHASH_MASK64,
-            (y + _farmhash_fetch64(buf, offset + 16)) & _FARMHASH_MASK64,
-        )
-        z, x = x, z
-        u64 = _farmhash_len_16(
-            (_farmhash_len_16(v0, w0, mul) + _farmhash_shift_mix(y) * _FARMHASH_K0 + z) & _FARMHASH_MASK64,
-            (_farmhash_len_16(v1, w1, mul) + x) & _FARMHASH_MASK64,
-            mul,
-        )
-    return u64 - 0x10000000000000000 if u64 >= 0x8000000000000000 else u64
-
-
 def farm_fingerprint_shard(value: str, shard_count: int = 16) -> int:
     """Compute a deterministic non-negative shard index matching ``MOD(ABS(FARM_FINGERPRINT(...)), N)``."""
     return abs(farmhash_fingerprint64(value)) % max(1, int(shard_count))
@@ -692,6 +478,8 @@ def object_to_artifact_reference(
 class SpannerConnectionBatch:
     """Buffered mutation context matching Spanner ``database.batch()`` semantics without third-party SDKs."""
 
+    __slots__ = ("_driver", "_mutations")
+
     def __init__(self, driver: SyncSpannerDriver) -> None:
         self._driver = driver
         self._mutations: list[Mutation] = []
@@ -730,6 +518,8 @@ class SpannerConnectionBatch:
 
 class SpannerConnectionShim:
     """Connection protocol shim backed by ``SyncSpannerDriver`` with zero third-party SDK imports."""
+
+    __slots__ = ("_driver",)
 
     def __init__(self, driver: SyncSpannerDriver) -> None:
         self._driver = driver
@@ -803,7 +593,6 @@ class SpannerConnectionShim:
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         """Execute a SQL query or DML statement over ``SyncSpannerDriver``."""
-        _ = kwargs
         stripped = sql.strip().upper()
         if stripped.startswith(("SELECT", "WITH", "GRAPH")):
             return list(self._driver.select(sql, params))
@@ -821,17 +610,6 @@ class SpannerConnectionShim:
     def close(self) -> None:
         """Close the wrapped ``SyncSpannerDriver``."""
         self._driver.close()
-
-
-def _validate_dsn_scheme(dsn: str) -> None:
-    if "://" not in dsn:
-        msg = f"Invalid Spanner DSN {dsn!r}: expected spanner:// or spangres://"
-        raise ImproperConfigurationError(msg)
-    scheme = dsn.partition("://")[0].lower()
-    base = scheme.split("+", 1)[0]
-    if base not in _SPANNER_SCHEMES:
-        msg = f"Unsupported Spanner DSN scheme {scheme!r}; expected 'spanner://' or 'spangres://'"
-        raise ImproperConfigurationError(msg)
 
 
 def resolve_spanner_config(
@@ -864,77 +642,39 @@ def resolve_spanner_config(
     broker: Any = None,
 ) -> SpannerConfig:
     """Resolve explicit configuration arguments, mappings, or URIs into a canonical ``SpannerConfig``."""
-    overrides: dict[str, Any] = {}
-    if project_id:
-        overrides["project_id"] = project_id
-    if instance_id:
-        overrides["instance_id"] = instance_id
-    if database_id:
-        overrides["database_id"] = database_id
-    if database_role is not None:
-        overrides["database_role"] = database_role
-    if endpoint is not None:
-        overrides["endpoint"] = endpoint
-    if admin_endpoint is not None:
-        overrides["admin_endpoint"] = admin_endpoint
-    if pool_size != 4:
-        overrides["pool_size"] = max(1, int(pool_size))
-    if not route_to_leader_enabled:
-        overrides["route_to_leader_enabled"] = False
-    if max_commit_delay_ms is not None and int(max_commit_delay_ms) > 0:
-        overrides["max_commit_delay_ms"] = int(max_commit_delay_ms)
-    if not data_boost_enabled:
-        overrides["data_boost_enabled"] = False
-    if max_partitions != 4:
-        overrides["max_partitions"] = max(1, int(max_partitions))
-    if credentials_path is not None:
-        overrides["credentials_path"] = credentials_path
-    if service_account_key is not None:
-        overrides["service_account_key"] = service_account_key
-    if quota_project_id is not None:
-        overrides["quota_project_id"] = quota_project_id
-    if impersonate_service_account is not None:
-        overrides["impersonate_service_account"] = impersonate_service_account
-    if use_gcloud_cli:
-        overrides["use_gcloud_cli"] = True
-    if scopes is not None:
-        overrides["scopes"] = tuple(scopes)
-    if access_token is not None:
-        overrides["access_token"] = access_token
-    if token_cache is not None:
-        overrides["token_cache"] = token_cache
-    if not use_shm_cache:
-        overrides["use_shm_cache"] = False
-    if statement_cache_capacity != 512:
-        overrides["statement_cache_capacity"] = max(16, int(statement_cache_capacity))
-    if ca_pem is not None:
-        overrides["ca_pem"] = ca_pem
-    if broker is not None:
-        overrides["broker"] = broker
-
-    if isinstance(config, SpannerConfig):
-        return msgspec.structs.replace(config, **overrides) if overrides else config
-    if isinstance(config, str):
-        _validate_dsn_scheme(config)
-        return SpannerConfig.from_dsn(config, **overrides)
-    if isinstance(config, Mapping):
-        merged = dict(config)
-        merged_dsn = merged.pop("dsn", None) or merged.pop("url", None) or dsn
-        if "dialect" in merged:
-            merged["dialect"] = normalize_spanner_dialect(merged["dialect"])
-        elif dialect != "googlesql":
-            merged["dialect"] = normalize_spanner_dialect(dialect)
-        merged.update(overrides)
-        if merged_dsn:
-            _validate_dsn_scheme(str(merged_dsn))
-            return SpannerConfig.from_dsn(str(merged_dsn), **merged)
-        return SpannerConfig(**merged)
-    if dsn is not None:
-        _validate_dsn_scheme(dsn)
-        return SpannerConfig.from_dsn(dsn, **overrides)
-    if dialect:
-        overrides["dialect"] = normalize_spanner_dialect(dialect)
-    return SpannerConfig(**overrides)
+    delay = int(max_commit_delay_ms) if max_commit_delay_ms is not None else 0
+    overrides: dict[str, Any] = {
+        key: value
+        for key, value in {
+            "project_id": project_id or None,
+            "instance_id": instance_id or None,
+            "database_id": database_id or None,
+            "database_role": database_role,
+            "endpoint": endpoint,
+            "admin_endpoint": admin_endpoint,
+            "pool_size": max(1, int(pool_size)) if pool_size != 4 else None,
+            "route_to_leader_enabled": None if route_to_leader_enabled else False,
+            "max_commit_delay_ms": delay if delay > 0 else None,
+            "data_boost_enabled": None if data_boost_enabled else False,
+            "max_partitions": max(1, int(max_partitions)) if max_partitions != 4 else None,
+            "credentials_path": credentials_path,
+            "service_account_key": service_account_key,
+            "quota_project_id": quota_project_id,
+            "impersonate_service_account": impersonate_service_account,
+            "use_gcloud_cli": True if use_gcloud_cli else None,
+            "scopes": tuple(scopes) if scopes is not None else None,
+            "access_token": access_token,
+            "token_cache": token_cache,
+            "use_shm_cache": None if use_shm_cache else False,
+            "statement_cache_capacity": max(16, int(statement_cache_capacity))
+            if statement_cache_capacity != 512
+            else None,
+            "ca_pem": ca_pem,
+            "broker": broker,
+        }.items()
+        if value is not None
+    }
+    return _apply_spanner_overrides(config, dsn, dialect, overrides)
 
 
 def resolve_storage_backend(backend: ObjectStoreBackend | str | None) -> ObjectStoreBackend | None:
@@ -947,3 +687,75 @@ def resolve_storage_backend(backend: ObjectStoreBackend | str | None) -> ObjectS
         return ObjectStoreBackend(backend)
     msg = f"Unsupported Spanner storage_backend: {backend!r}"
     raise ImproperConfigurationError(msg)
+
+
+_SAFE_TABLE_IDENT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+_SPANNER_SCHEMES: Final[tuple[str, ...]] = ("spanner", "spangres")
+
+
+def _format_typed_element(value: Any) -> Any:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return base64.b64encode(bytes(value)).decode("ascii")
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    if isinstance(value, date):
+        return value.isoformat()
+    return value
+
+
+def _normalize_spangres_key(key: Any) -> str:
+    text = str(key).lstrip("@")
+    if text.startswith("$") and text[1:].isdigit():
+        return f"p{text[1:]}"
+    if text.isdigit():
+        return f"p{text}"
+    return text
+
+
+def _is_google_api_exception(exc: BaseException) -> bool:
+    """Check whether ``exc`` originates from ``google.api_core`` or ``google.cloud`` without importing them."""
+    return any(cls.__module__.startswith(("google.api_core", "google.cloud")) for cls in type(exc).__mro__)
+
+
+def _validate_dsn_scheme(dsn: str) -> None:
+    if "://" not in dsn:
+        msg = f"Invalid Spanner DSN {dsn!r}: expected spanner:// or spangres://"
+        raise ImproperConfigurationError(msg)
+    scheme = dsn.partition("://")[0].lower()
+    base = scheme.split("+", 1)[0]
+    if base not in _SPANNER_SCHEMES:
+        msg = f"Unsupported Spanner DSN scheme {scheme!r}; expected 'spanner://' or 'spangres://'"
+        raise ImproperConfigurationError(msg)
+
+
+def _apply_spanner_overrides(
+    config: SpannerConfig | Mapping[str, Any] | str | None,
+    dsn: str | None,
+    dialect: str,
+    overrides: dict[str, Any],
+) -> SpannerConfig:
+    """Apply resolved keyword overrides onto a Spanner config, DSN string, or mapping."""
+    if isinstance(config, SpannerConfig):
+        return msgspec.structs.replace(config, **overrides) if overrides else config
+    if isinstance(config, Mapping):
+        merged = dict(config)
+        merged_dsn = merged.pop("dsn", None) or merged.pop("url", None) or dsn
+        if "dialect" in merged:
+            merged["dialect"] = normalize_spanner_dialect(merged["dialect"])
+        elif dialect != "googlesql":
+            merged["dialect"] = normalize_spanner_dialect(dialect)
+        merged.update(overrides)
+        if merged_dsn:
+            _validate_dsn_scheme(str(merged_dsn))
+            return SpannerConfig.from_dsn(str(merged_dsn), **merged)
+        return SpannerConfig(**merged)
+    resolved_dsn = config if isinstance(config, str) else dsn
+    if resolved_dsn is not None:
+        _validate_dsn_scheme(resolved_dsn)
+        return SpannerConfig.from_dsn(resolved_dsn, **overrides)
+    if dialect:
+        overrides["dialect"] = normalize_spanner_dialect(dialect)
+    return SpannerConfig(**overrides)

@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import mmap
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
@@ -49,20 +47,23 @@ from sqlspec.exceptions import (
 )
 from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
 
-from vertebra.db.arrow import ArrowCursor, read_arrow_shm
-from vertebra.db.driver import InterfaceError
-from vertebra.extensions.broker import (
-    AsyncSHMBrokerTransport,
-    SyncBrokerLeaseSource,
-    SyncSHMBrokerTransport,
-)
+from vertebra._vertebra import ArrowCursor as NativeArrowCursor
+from vertebra.db.arrow import ArrowCursor
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
+from vertebra.extensions.sqlspec._leases import (
+    acquire_lease,
+    acquire_lease_async,
+    extract_lease_coords,
+    quarantine_lease,
+    quarantine_lease_async,
+    release_lease,
+    release_lease_async,
+)
 from vertebra.extensions.sqlspec.provider import (
     BrokerRpcRequest,
     BrokerRpcResponse,
     SQLSpecAsyncProvider,
     SQLSpecSyncProvider,
-    _BaseSQLSpecProvider,
     _coerce_pyarrow_table,
     _unlink_arrow_shm,
 )
@@ -73,7 +74,6 @@ from vertebra.utils.serializers import (
     encode_msgpack_bytes,
 )
 from vertebra.utils.sync_tools import SyncPool
-from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -90,67 +90,26 @@ __all__ = (
     "ProxySyncSessionContext",
 )
 
-_SQLSPEC_ERROR_MAP: dict[str, type[SQLSpecError]] = {
-    "CheckViolationError": CheckViolationError,
-    "ConnectionTimeoutError": ConnectionTimeoutError,
-    "DataError": DataError,
-    "DatabaseConnectionError": DatabaseConnectionError,
-    "DeadlockError": DeadlockError,
-    "DialectNotSupportedError": DialectNotSupportedError,
-    "ForeignKeyViolationError": ForeignKeyViolationError,
-    "ImproperConfigurationError": SQLSpecImproperConfigurationError,
-    "IntegrityError": IntegrityError,
-    "MultipleResultsFoundError": MultipleResultsFoundError,
-    "NotFoundError": NotFoundError,
-    "NotNullViolationError": NotNullViolationError,
-    "OperationCancelledError": OperationCancelledError,
-    "OperationalError": OperationalError,
-    "PermissionDeniedError": PermissionDeniedError,
-    "QueryTimeoutError": QueryTimeoutError,
-    "ReadOnlyTransactionError": ReadOnlyTransactionError,
-    "ReplicaUnavailableError": ReplicaUnavailableError,
-    "RoutingContextError": RoutingContextError,
-    "SQLParsingError": SQLParsingError,
-    "SerializationConflictError": SerializationConflictError,
-    "TransactionError": TransactionError,
-    "UniqueViolationError": UniqueViolationError,
-}
-
-
-def _raise_for_error(response: BrokerRpcResponse) -> None:
-    """Raise a broker quarantine or typed SQLSpec exception when response.ok is False."""
-    if response.ok:
-        return
-    if response.error_type == "LeaseQuarantinedError":
-        raise LeaseQuarantinedError(response.slot_idx, response.generation, response.error_message)
-    if response.error_type == "StackExecutionError":
-        msg = response.error_message or "StackExecutionError"
-        raise StackExecutionError(0, "", SQLSpecError(msg))
-    err_cls = _SQLSPEC_ERROR_MAP.get(response.error_type)
-    if err_cls is not None:
-        raise err_cls(response.error_message or response.error_type)
-    err_type = response.error_type or "BrokerRpcError"
-    msg = f"{err_type}: {response.error_message}" if response.error_message else err_type
-    raise SQLSpecError(msg)
-
-
-def _unwrap_typed_value(bound: Any) -> Any:
-    """Recursively unwrap `TypedParameter` wrappers for proxy RPC serialization."""
-    if isinstance(bound, dict):
-        return {key: _unwrap_typed_value(value) for key, value in bound.items()}
-    if isinstance(bound, tuple):
-        return tuple(_unwrap_typed_value(value) for value in bound)
-    if isinstance(bound, list):
-        return [_unwrap_typed_value(value) for value in bound]
-    if isinstance(bound, TypedParameter):
-        return bound.value
-    return bound
-
 
 class _BaseProxyDriverMixin:
     """Shared broker RPC framing and response helpers for sync and async proxy drivers."""
 
     __slots__ = ()
+
+    @property
+    def in_transaction(self) -> bool:
+        """Return True when the driver has an active transaction pinned to its lease."""
+        return bool(cast("Any", self)._in_tx)
+
+    @property
+    def is_leased(self) -> bool:
+        """Return True when the driver holds an active broker lease."""
+        return bool(cast("Any", self)._leased)
+
+    @property
+    def data_dictionary(self) -> Any:
+        """Return optional metadata dictionary (not exposed over RPC proxy)."""
+        return None
 
     def _build_rpc_request(
         self,
@@ -172,21 +131,6 @@ class _BaseProxyDriverMixin:
             in_tx=driver._in_tx if in_tx is None else in_tx,
             **extra,
         )
-
-    @property
-    def in_transaction(self) -> bool:
-        """Return True when the driver has an active transaction pinned to its lease."""
-        return bool(cast("Any", self)._in_tx)
-
-    @property
-    def is_leased(self) -> bool:
-        """Return True when the driver holds an active broker lease."""
-        return bool(cast("Any", self)._leased)
-
-    @property
-    def data_dictionary(self) -> Any:
-        """Return optional metadata dictionary (not exposed over RPC proxy)."""
-        return None
 
     @staticmethod
     def _raise_for_error(response: BrokerRpcResponse) -> None:
@@ -283,7 +227,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         if self.broker is not None:
             lease = self._acquire_broker_lease()
             self._broker_lease = lease
-            slot_idx, generation = self._extract_lease_coords(lease)
+            slot_idx, generation = extract_lease_coords(lease)
 
         try:
             resp = self._send_rpc(
@@ -295,7 +239,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
             failed_lease = self._broker_lease
             self._broker_lease = None
             if failed_lease is not None:
-                failed_slot, failed_gen = self._extract_lease_coords(failed_lease)
+                failed_slot, failed_gen = extract_lease_coords(failed_lease)
                 self._release_broker_lease(failed_lease, slot_idx=failed_slot, generation=failed_gen)
             raise
         self.slot_idx = resp.slot_idx
@@ -458,7 +402,6 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
 
     def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
         """Return `None` so cached `INSERT` paths stay aligned with broker `dispatch_execute`."""
-        _ = cursor
         return None
 
     def execute_stack(
@@ -591,7 +534,6 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         kwargs: dict[str, Any] | None = None,
     ) -> tuple[str, list[Any] | dict[str, Any], SQL]:
         """Compile a SQL statement, QueryBuilder, filters, and kwargs via SQLSpec."""
-        _ = (broker, dialect)
         effective_cfg = statement_config or driver.statement_config
         prepared = driver.prepare_statement(
             statement,
@@ -622,7 +564,6 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         exc_tb: TracebackType | None,
     ) -> None:
         """Exit context manager, closing open streams and releasing the lease."""
-        _ = (exc_val, exc_tb)
         self._context_entered = False
         try:
             self._close_open_streams(error=exc_type is not None)
@@ -687,21 +628,8 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         columns: Sequence[str],
     ) -> ArrowCursor:
         """Open a VTBARROW SHM segment as an ArrowCursor without eager row materialization."""
-        native_mod = import_optional("vertebra._vertebra")
-        native_cls = getattr(native_mod, "ArrowCursor", None) if native_mod is not None else None
-        if native_cls is not None:
-            native_cur = native_cls(shm_name, byte_len, row_count)
-            return ArrowCursor(native_cur, columns=columns, used_shm=True, row_count=row_count)
-        shm_path = Path("/dev/shm") / shm_name.lstrip("/")
-        if not shm_path.exists():
-            msg = f"Shared Arrow buffer {shm_name!r} does not exist at {shm_path}"
-            raise FileNotFoundError(msg)
-        fd = os.open(shm_path, os.O_RDONLY)
-        try:
-            mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
-        finally:
-            os.close(fd)
-        return read_arrow_shm(mm)
+        native_cur = NativeArrowCursor(shm_name, byte_len, row_count)
+        return ArrowCursor(native_cur, columns=columns, used_shm=True, row_count=row_count)
 
     @classmethod
     def _read_arrow_shm_table(
@@ -888,41 +816,14 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
             _unlink_arrow_shm(shm_name)
 
     def _acquire_broker_lease(self) -> Any:
-        """Acquire a lease from self.broker via typed broker contracts."""
-        if self.provider is not None and self.broker is self.provider.broker:
+        """Acquire a lease from self.broker via shared lease helpers unless shared with provider."""
+        if self.broker is None or (self.provider is not None and self.broker is self.provider.broker):
             return None
-        target = getattr(self.broker, "transport", self.broker)
-        if isinstance(target, SyncSHMBrokerTransport):
-            return target.acquire(bind_key=self.pool_name, worker_id=self.worker_pid)
-        if isinstance(target, AsyncSHMBrokerTransport):
-            raise InterfaceError(
-                "AsyncSHMBrokerTransport cannot acquire leases synchronously; use SyncSHMBrokerTransport"
-            )
-        acquire_lease_fn = getattr(self.broker, "acquire_lease", None)
-        if callable(acquire_lease_fn):
-            return acquire_lease_fn(pool_name=self.pool_name, worker_pid=self.worker_pid)
-        if isinstance(target, SyncBrokerLeaseSource):
-            return target.acquire(bind_key=self.pool_name, worker_id=self.worker_pid)
-        return None
+        return acquire_lease(self.broker, self.pool_name, self.worker_pid)
 
     def _quarantine_broker_lease(self, lease: Any) -> None:
-        """Quarantine a directly held broker lease if not already quarantined."""
-        if lease is None or getattr(lease, "quarantined", False):
-            return
-        if self.broker is None:
-            return
-        target = getattr(self.broker, "transport", self.broker)
-        if isinstance(target, AsyncSHMBrokerTransport):
-            raise InterfaceError(
-                "AsyncSHMBrokerTransport cannot quarantine leases synchronously; use SyncSHMBrokerTransport"
-            )
-        quarantine_fn = getattr(self.broker, "quarantine", None) or getattr(target, "quarantine", None)
-        if callable(quarantine_fn) and not is_coroutine_callable(quarantine_fn):
-            try:
-                quarantine_fn(lease)
-            except RuntimeError as exc:
-                if "invalid lease state for operation" not in str(exc):
-                    raise
+        """Quarantine a directly held broker lease via shared lease helpers."""
+        quarantine_lease(self.broker, lease, ignore_invalid_state=True)
 
     def _release_broker_lease(
         self,
@@ -931,43 +832,13 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         slot_idx: int | None = None,
         generation: int | None = None,
     ) -> None:
-        """Release a directly acquired broker lease."""
-        if lease is None or getattr(lease, "quarantined", False):
-            return
-        lease_release_sync = getattr(lease, "release_sync", None)
-        if callable(lease_release_sync):
-            lease_release_sync()
-            return
-        if hasattr(lease, "release") and callable(lease.release) and not is_coroutine_callable(lease.release):
-            lease.release()
-            return
-        if self.broker is None:
-            return
-        resolved_slot = self.slot_idx if slot_idx is None else slot_idx
-        resolved_gen = self.generation if generation is None else generation
-        release_lease_fn = getattr(self.broker, "release_lease", None)
-        if callable(release_lease_fn):
-            release_lease_fn(resolved_slot, resolved_gen, in_tx=False)
-            return
-        target = getattr(self.broker, "transport", self.broker)
-        if isinstance(target, AsyncSHMBrokerTransport):
-            raise InterfaceError(
-                "AsyncSHMBrokerTransport cannot release leases synchronously without a lease.release_sync() handle"
-            )
-        release_fn = getattr(target, "release", None)
-        if callable(release_fn) and not is_coroutine_callable(release_fn):
-            release_fn(f"{resolved_slot}:{resolved_gen}")
-
-    @staticmethod
-    def _extract_lease_coords(lease: Any) -> tuple[int, int]:
-        """Extract (slot_idx, generation) from a lease object or tuple."""
-        if lease is None:
-            return 0, 0
-        if isinstance(lease, tuple) and len(lease) >= 2:
-            return int(lease[0]), int(lease[1])
-        slot_idx = int(getattr(lease, "slot_idx", getattr(lease, "slot_index", 0)))
-        generation = int(getattr(lease, "generation", 1))
-        return slot_idx, max(1, generation)
+        """Release a directly acquired broker lease via shared lease helpers."""
+        release_lease(
+            self.broker,
+            lease,
+            slot_idx=self.slot_idx if slot_idx is None else slot_idx,
+            generation=self.generation if generation is None else generation,
+        )
 
     @staticmethod
     def _rows_to_dicts(
@@ -1073,20 +944,21 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         if self.broker is not None:
             lease = await self._acquire_broker_lease()
             self._broker_lease = lease
-            slot_idx, generation = ProxySyncDriver._extract_lease_coords(lease)
+            slot_idx, generation = extract_lease_coords(lease)
 
         try:
             resp = await self._send_rpc(
                 self._build_rpc_request("acquire", slot_idx=slot_idx, generation=generation, in_tx=False),
                 record_last=False,
             )
-            ProxySyncDriver._raise_for_error(resp)
+            self._raise_for_error(resp)
         except BaseException:
             failed_lease = self._broker_lease
             self._broker_lease = None
             if failed_lease is not None:
-                failed_slot, failed_gen = ProxySyncDriver._extract_lease_coords(failed_lease)
-                await self._release_broker_lease_async(
+                failed_slot, failed_gen = extract_lease_coords(failed_lease)
+                await release_lease_async(
+                    self.broker,
                     failed_lease,
                     slot_idx=failed_slot,
                     generation=failed_gen,
@@ -1113,13 +985,18 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
                 self._build_rpc_request("release", in_tx=was_in_tx),
                 record_last=False,
             )
-            ProxySyncDriver._raise_for_error(rel_resp)
+            self._raise_for_error(rel_resp)
         except BaseException as exc:
-            await self._quarantine_broker_lease_async(lease)
+            await quarantine_lease_async(self.broker, lease, ignore_invalid_state=True)
             if isinstance(exc, Exception) and not isinstance(exc, LeaseQuarantinedError):
                 raise LeaseQuarantinedError(self.slot_idx, self.generation, str(exc)) from exc
             raise
-        await self._release_broker_lease_async(lease)
+        await release_lease_async(
+            self.broker,
+            lease,
+            slot_idx=self.slot_idx,
+            generation=self.generation,
+        )
 
     async def close(self) -> None:
         """Close open streams and release the held async proxy lease."""
@@ -1133,7 +1010,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         """Begin a transaction pinned to the current connection lease."""
         await self.acquire_lease()
         resp = await self._send_rpc(self._build_rpc_request("begin"))
-        ProxySyncDriver._raise_for_error(resp)
+        self._raise_for_error(resp)
         self._in_tx = True
         if self._transaction_depth == 0:
             self._transaction_depth = 1
@@ -1142,7 +1019,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         """Commit the active pinned transaction."""
         try:
             resp = await self._send_rpc(self._build_rpc_request("commit"))
-            ProxySyncDriver._raise_for_error(resp)
+            self._raise_for_error(resp)
             self._in_tx = False
             self._transaction_depth = 0
         finally:
@@ -1156,7 +1033,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
             return
         try:
             resp = await self._send_rpc(self._build_rpc_request("rollback"))
-            ProxySyncDriver._raise_for_error(resp)
+            self._raise_for_error(resp)
             self._in_tx = False
             self._transaction_depth = 0
         finally:
@@ -1169,7 +1046,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
             compiled_sql, compiled_params, prepared = self._compile_statement(statement)
             if prepared.returns_rows():
                 resp = await self._send_rpc(self._build_rpc_request("select", sql=compiled_sql, params=compiled_params))
-                ProxySyncDriver._raise_for_error(resp)
+                self._raise_for_error(resp)
                 dict_rows, columns = await self._unpack_select_rows(resp)
                 return self.create_execution_result(
                     cursor,
@@ -1179,7 +1056,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
                     is_select_result=True,
                 )
             resp = await self._send_rpc(self._build_rpc_request("execute", sql=compiled_sql, params=compiled_params))
-            ProxySyncDriver._raise_for_error(resp)
+            self._raise_for_error(resp)
             return self.create_execution_result(cursor, rowcount_override=int(resp.rowcount))
 
     async def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
@@ -1252,7 +1129,6 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
 
     def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
         """Return `None` so cached `INSERT` paths stay aligned with async broker `dispatch_execute`."""
-        _ = cursor
         return None
 
     async def execute_stack(
@@ -1348,7 +1224,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
             resp = await self._send_rpc(
                 self._build_rpc_request("select_to_arrow", sql=compiled_sql, params=compiled_params)
             )
-            ProxySyncDriver._raise_for_error(resp)
+            self._raise_for_error(resp)
             if native_only and not resp.is_arrow_shm:
                 msg = f"Adapter '{type(self).__name__}' did not return native SHM Arrow results when native_only=True."
                 raise SQLSpecImproperConfigurationError(msg)
@@ -1391,7 +1267,6 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         exc_tb: TracebackType | None,
     ) -> None:
         """Exit async context manager, closing open streams and releasing the lease."""
-        _ = (exc_val, exc_tb)
         self._context_entered = False
         try:
             await self._close_open_streams(error=exc_type is not None)
@@ -1482,7 +1357,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
             resp = await self._send_rpc(
                 self._build_rpc_request("select" if is_query else "execute", sql=compiled_sql, params=compiled_params)
             )
-            ProxySyncDriver._raise_for_error(resp)
+            self._raise_for_error(resp)
             if is_query:
                 dict_rows, columns = await self._unpack_select_rows(resp)
                 return SQLResult(
@@ -1550,7 +1425,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
 
     async def _send_tx_rpc_async(self, op: str, *, next_in_tx: bool) -> None:
         resp = await self._send_rpc(self._build_rpc_request(op))
-        ProxySyncDriver._raise_for_error(resp)
+        self._raise_for_error(resp)
         self._in_tx = next_in_tx
         self._transaction_depth = 1 if next_in_tx else 0
 
@@ -1567,67 +1442,10 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
             await SyncPool.default().submit_async(_unlink_arrow_shm, shm_name)
 
     async def _acquire_broker_lease(self) -> Any:
-        """Acquire a lease asynchronously from self.broker via typed broker contracts."""
-        if self.provider is not None and self.broker is self.provider.broker:
+        """Acquire a lease asynchronously via shared lease helpers unless shared with provider."""
+        if self.broker is None or (self.provider is not None and self.broker is self.provider.broker):
             return None
-        target = getattr(self.broker, "transport", self.broker)
-        if isinstance(target, AsyncSHMBrokerTransport):
-            return await target.acquire(bind_key=self.pool_name, worker_id=self.worker_pid)
-        if isinstance(target, SyncSHMBrokerTransport):
-            return await SyncPool.default().submit_async(
-                target.acquire,
-                bind_key=self.pool_name,
-                worker_id=self.worker_pid,
-            )
-        acquire_kwargs = (
-            (getattr(self.broker, "acquire_lease", None), {"pool_name": self.pool_name, "worker_pid": self.worker_pid}),
-            (getattr(target, "acquire", None), {"bind_key": self.pool_name, "worker_id": self.worker_pid}),
-        )
-        for fn, call_kwargs in acquire_kwargs:
-            if callable(fn):
-                return await _BaseSQLSpecProvider._invoke_async_or_offload(fn, **call_kwargs)
-        return None
-
-    async def _quarantine_broker_lease_async(self, lease: Any) -> None:
-        """Quarantine a directly held async broker lease if not already quarantined."""
-        if lease is None or getattr(lease, "quarantined", False):
-            return
-        if self.broker is None:
-            return
-        target = getattr(self.broker, "transport", self.broker)
-        quarantine_fn = getattr(self.broker, "quarantine", None) or getattr(target, "quarantine", None)
-        if callable(quarantine_fn):
-            try:
-                await _BaseSQLSpecProvider._invoke_async_or_offload(quarantine_fn, lease)
-            except RuntimeError as exc:
-                if "invalid lease state for operation" not in str(exc):
-                    raise
-
-    async def _release_broker_lease_async(
-        self,
-        lease: Any,
-        *,
-        slot_idx: int | None = None,
-        generation: int | None = None,
-    ) -> None:
-        """Release a directly acquired broker lease asynchronously."""
-        if lease is None or getattr(lease, "quarantined", False):
-            return
-        if hasattr(lease, "release") and callable(lease.release):
-            await _BaseSQLSpecProvider._invoke_async_or_offload(lease.release)
-            return
-        resolved_slot = self.slot_idx if slot_idx is None else slot_idx
-        resolved_gen = self.generation if generation is None else generation
-        release_lease_fn = getattr(self.broker, "release_lease", None)
-        if callable(release_lease_fn):
-            await _BaseSQLSpecProvider._invoke_async_or_offload(
-                release_lease_fn, resolved_slot, resolved_gen, in_tx=False
-            )
-            return
-        target = getattr(self.broker, "transport", self.broker)
-        release_fn = getattr(target, "release", None)
-        if callable(release_fn):
-            await _BaseSQLSpecProvider._invoke_async_or_offload(release_fn, f"{resolved_slot}:{resolved_gen}")
+        return await acquire_lease_async(self.broker, self.pool_name, self.worker_pid)
 
 
 class ProxySyncSessionContext:
@@ -1726,6 +1544,63 @@ class ProxyAsyncSessionContext:
         return getattr(self._driver, name)
 
 
+_SQLSPEC_ERROR_MAP: dict[str, type[SQLSpecError]] = {
+    "CheckViolationError": CheckViolationError,
+    "ConnectionTimeoutError": ConnectionTimeoutError,
+    "DataError": DataError,
+    "DatabaseConnectionError": DatabaseConnectionError,
+    "DeadlockError": DeadlockError,
+    "DialectNotSupportedError": DialectNotSupportedError,
+    "ForeignKeyViolationError": ForeignKeyViolationError,
+    "ImproperConfigurationError": SQLSpecImproperConfigurationError,
+    "IntegrityError": IntegrityError,
+    "MultipleResultsFoundError": MultipleResultsFoundError,
+    "NotFoundError": NotFoundError,
+    "NotNullViolationError": NotNullViolationError,
+    "OperationCancelledError": OperationCancelledError,
+    "OperationalError": OperationalError,
+    "PermissionDeniedError": PermissionDeniedError,
+    "QueryTimeoutError": QueryTimeoutError,
+    "ReadOnlyTransactionError": ReadOnlyTransactionError,
+    "ReplicaUnavailableError": ReplicaUnavailableError,
+    "RoutingContextError": RoutingContextError,
+    "SQLParsingError": SQLParsingError,
+    "SerializationConflictError": SerializationConflictError,
+    "TransactionError": TransactionError,
+    "UniqueViolationError": UniqueViolationError,
+}
+
+
+def _raise_for_error(response: BrokerRpcResponse) -> None:
+    """Raise a broker quarantine or typed SQLSpec exception when response.ok is False."""
+    if response.ok:
+        return
+    if response.error_type == "LeaseQuarantinedError":
+        raise LeaseQuarantinedError(response.slot_idx, response.generation, response.error_message)
+    if response.error_type == "StackExecutionError":
+        msg = response.error_message or "StackExecutionError"
+        raise StackExecutionError(0, "", SQLSpecError(msg))
+    err_cls = _SQLSPEC_ERROR_MAP.get(response.error_type)
+    if err_cls is not None:
+        raise err_cls(response.error_message or response.error_type)
+    err_type = response.error_type or "BrokerRpcError"
+    msg = f"{err_type}: {response.error_message}" if response.error_message else err_type
+    raise SQLSpecError(msg)
+
+
+def _unwrap_typed_value(bound: Any) -> Any:
+    """Recursively unwrap `TypedParameter` wrappers for proxy RPC serialization."""
+    if isinstance(bound, dict):
+        return {key: _unwrap_typed_value(value) for key, value in bound.items()}
+    if isinstance(bound, tuple):
+        return tuple(_unwrap_typed_value(value) for value in bound)
+    if isinstance(bound, list):
+        return [_unwrap_typed_value(value) for value in bound]
+    if isinstance(bound, TypedParameter):
+        return bound.value
+    return bound
+
+
 class _BrokerChunkSyncRowSource:
     """Chunked sync row source streaming pages via stream_open, stream_fetch, and stream_close RPC ops."""
 
@@ -1787,7 +1662,6 @@ class _BrokerChunkSyncRowSource:
 
     def close(self, error: bool = False) -> None:
         """Close the active provider stream via stream_close and release any auto-acquired lease."""
-        _ = error
         if self._closed:
             return
         self._closed = True
@@ -1869,7 +1743,6 @@ class _BrokerChunkAsyncRowSource:
 
     async def close(self, error: bool = False) -> None:
         """Close the active async provider stream via stream_close and release any auto-acquired lease."""
-        _ = error
         if self._closed:
             return
         self._closed = True

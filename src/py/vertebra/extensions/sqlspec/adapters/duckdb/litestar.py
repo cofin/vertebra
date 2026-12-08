@@ -14,8 +14,6 @@ from vertebra.extensions.sqlspec.adapters.duckdb.core import format_duckdb_ident
 
 __all__ = ("DuckDBLitestarStore",)
 
-_MAX_TABLE_NAME_PARTS: Final[int] = 2
-
 
 class DuckDBLitestarStore(AdapterLitestarStore):
     """DuckDB Litestar session store using `ON CONFLICT DO UPDATE` and `provide_session()`."""
@@ -112,5 +110,7 @@ class DuckDBLitestarStore(AdapterLitestarStore):
         return f"SELECT expires_at FROM {self._table_ref()} WHERE session_id = ?", (key,)
 
     def _delete_expired_query(self, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        _ = now
         return f"DELETE FROM {self._table_ref()} WHERE expires_at <= CURRENT_TIMESTAMP RETURNING 1 AS deleted", ()
+
+
+_MAX_TABLE_NAME_PARTS: Final[int] = 2

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import logging
 from collections.abc import AsyncGenerator, Awaitable, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -15,6 +14,7 @@ from vertebra.extensions.broker import (
     ChannelMessage,
     SyncSHMBrokerTransport,
 )
+from vertebra.extensions.sqlspec._leases import validate_broker_lease_source
 from vertebra.extensions.sqlspec.provider import (
     AsyncBrokerLeaseSource,
     SQLSpecAsyncProvider,
@@ -31,15 +31,15 @@ from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 
-if TYPE_CHECKING:
-    from sqlspec.extensions.litestar import SQLSpecPlugin
-
 try:
     from sqlspec import SQLSpec
     from sqlspec.config import AsyncDatabaseConfig, SyncDatabaseConfig
     from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
 except ImportError as exc:
     raise MissingDependencyError("sqlspec", install_package="sqlspec") from exc
+
+if TYPE_CHECKING:
+    from sqlspec.extensions.litestar import SQLSpecPlugin
 
 __all__ = (
     "SQLSPEC_PLUGIN_PRIORITY",
@@ -57,8 +57,6 @@ __all__ = (
 type SyncBrokerTransport = SyncSHMBrokerTransport | SyncBrokerLeaseSource
 type AsyncBrokerTransport = AsyncSHMBrokerTransport | AsyncBrokerLeaseSource
 
-logger = logging.getLogger(__name__)
-
 SQLSPEC_PLUGIN_PRIORITY: int = -5800
 SQLSPEC_STATE_KEY: str = "sqlspec"
 
@@ -72,7 +70,6 @@ class _ForwardedConfigTypeAttr:
         self._attr = attr
 
     def __get__(self, instance: Any, owner: type[Any] | None = None) -> type[Any]:
-        _ = owner
         if instance is None:
             return cast("type[Any]", Any)
         return cast("type[Any]", getattr(instance.config, self._attr, Any))
@@ -82,19 +79,6 @@ class _ForwardedConfigTypeAttr:
             setattr(instance.config, self._attr, value)
 
 
-def _deep_merge_dicts(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
-    """Recursively deep-merge two mappings without mutating either input."""
-    merged: dict[str, Any] = {}
-    for key, value in base.items():
-        merged[key] = copy.deepcopy(value)
-    for key, value in override.items():
-        if isinstance(value, Mapping) and isinstance(merged.get(key), Mapping):
-            merged[key] = _deep_merge_dicts(merged[key], value)
-        else:
-            merged[key] = copy.deepcopy(value)
-    return merged
-
-
 class _BaseProxyConfig:
     """Shared Litestar extension key normalization and forwarding properties for SQLSpec proxy configurations."""
 
@@ -102,6 +86,17 @@ class _BaseProxyConfig:
     _DEFAULT_DSN: ClassVar[str] = "sqlite:///:memory:"
     config: Any
     extension_config: dict[str, Any]
+    broker: Any
+    provider: Any
+    bind_key: str | None
+    statement_config: Any
+    connection_type = _ForwardedConfigTypeAttr("connection_type")
+    driver_type = _ForwardedConfigTypeAttr("driver_type")
+
+    if TYPE_CHECKING:
+
+        @property
+        def is_replica(self) -> bool: ...
 
     @property
     def dsn(self) -> str:
@@ -137,9 +132,6 @@ class _BaseProxyConfig:
                 getattr(self.config, "pool_key", "db_pool"),
             )
         )
-
-    connection_type = _ForwardedConfigTypeAttr("connection_type")
-    driver_type = _ForwardedConfigTypeAttr("driver_type")
 
     @property
     def pool_config(self) -> dict[str, Any]:
@@ -230,11 +222,7 @@ class _BaseProxyConfig:
         **kwargs: Any,
     ) -> Any:
         """Provide a read/write routing session using proxied replica groups or wrapped configuration."""
-        if (
-            getattr(self, "_replica_groups", None)
-            or getattr(self, "provider", None) is not None
-            or getattr(self, "broker", None) is not None
-        ):
+        if getattr(self, "_replica_groups", None) or self.provider is not None or self.broker is not None:
             return cast("Any", super()).provide_routing_session(
                 *args,
                 replica_group=replica_group,
@@ -271,8 +259,22 @@ class _BaseProxyConfig:
         """Forward attribute lookups to the underlying configuration instance."""
         return getattr(self.config, name)
 
-    @staticmethod
+    @classmethod
+    def _deep_merge_dicts(cls, base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
+        """Recursively deep-merge two mappings without mutating either input."""
+        merged: dict[str, Any] = {}
+        for key, value in base.items():
+            merged[key] = copy.deepcopy(value)
+        for key, value in override.items():
+            if isinstance(value, Mapping) and isinstance(merged.get(key), Mapping):
+                merged[key] = cls._deep_merge_dicts(merged[key], value)
+            else:
+                merged[key] = copy.deepcopy(value)
+        return merged
+
+    @classmethod
     def _build_merged_extension_config(
+        cls,
         config: Any,
         caller_extension_config: Mapping[str, Any] | None,
         resolved_bind_key: str | None,
@@ -281,7 +283,7 @@ class _BaseProxyConfig:
         base_raw = getattr(config, "extension_config", None)
         base_cfg: Mapping[str, Any] = base_raw if isinstance(base_raw, Mapping) else {}
         caller_cfg: Mapping[str, Any] = caller_extension_config if isinstance(caller_extension_config, Mapping) else {}
-        ext_cfg = _deep_merge_dicts(base_cfg, caller_cfg)
+        ext_cfg = cls._deep_merge_dicts(base_cfg, caller_cfg)
         litestar_raw = ext_cfg.get("litestar")
         litestar_cfg: dict[str, Any] = dict(litestar_raw) if isinstance(litestar_raw, Mapping) else {}
         for key, suffix in (("connection_key", "connection"), ("session_key", "session"), ("pool_key", "pool")):
@@ -295,6 +297,11 @@ class _BaseProxyConfig:
                     litestar_cfg[key] = f"db_{suffix}"
         ext_cfg["litestar"] = litestar_cfg
         return ext_cfg
+
+    @staticmethod
+    def _validate_broker(broker: object) -> SyncBrokerTransport | AsyncBrokerTransport:
+        """Validate that a configured proxy broker satisfies the broker lease protocols."""
+        return validate_broker_lease_source(broker)
 
     def _create_pool(self) -> Any:
         """Delegate pool creation to wrapped configuration."""
@@ -314,14 +321,14 @@ class _BaseProxyConfig:
         is_replica: bool | None = None,
         extra_kwargs: dict[str, Any],
     ) -> dict[str, Any]:
-        target = cast("Any", self)
-        target.config = config
+        self.config = config
         if isinstance(broker, _BaseSQLSpecProvider):
-            target.provider = provider or broker
-            target.broker = broker.broker
+            self.provider = provider or broker
+            resolved_broker = broker.broker
         else:
-            target.provider = provider
-            target.broker = broker
+            self.provider = provider
+            resolved_broker = broker
+        self.broker = self._validate_broker(resolved_broker) if resolved_broker is not None else None
         resolved_bind_key = bind_key or getattr(config, "bind_key", "default")
         stmt_cfg = statement_config or getattr(config, "statement_config", None)
         driver_feats = extra_kwargs.pop("driver_features", None)
@@ -341,28 +348,27 @@ class _BaseProxyConfig:
 
     def _make_proxied_session_context(
         self,
-        provider_cls: type[Any],
-        context_cls: type[Any],
+        provider_cls: type[SQLSpecSyncProvider] | type[SQLSpecAsyncProvider],
+        context_cls: type[ProxySyncSessionContext] | type[ProxyAsyncSessionContext],
         *,
         worker_pid: int | None = None,
         statement_config: Any = None,
-    ) -> Any:
-        target = cast("Any", self)
-        resolved_bind_key = getattr(self, "bind_key", None) or "default"
-        if target.provider is None:
-            target.provider = provider_cls(target.config, broker=target.broker, pool_name=resolved_bind_key)
+    ) -> ProxySyncSessionContext | ProxyAsyncSessionContext:
+        resolved_bind_key = self.bind_key or "default"
+        if self.provider is None:
+            self.provider = provider_cls(self.config, broker=self.broker, pool_name=resolved_bind_key)
         return context_cls(
-            target.provider,
-            broker=target.broker,
+            self.provider,
+            broker=self.broker,
             pool_name=resolved_bind_key,
             worker_pid=worker_pid,
-            statement_config=statement_config or getattr(self, "statement_config", None),
-            dialect=getattr(target.config, "dialect", None),
+            statement_config=statement_config or self.statement_config,
+            dialect=getattr(self.config, "dialect", None),
         )
 
     def _derive_proxy_pool(self, overrides: dict[str, Any]) -> Any:
         cls: Any = type(self)
-        ext_cfg = getattr(self, "extension_config", None)
+        ext_cfg = self.extension_config
         fn = getattr(self.config, "derive_pool", None)
         if callable(fn):
             derived = fn(**overrides)
@@ -378,9 +384,9 @@ class _BaseProxyConfig:
                 self.config,
                 broker=self.broker,
                 provider=self.provider,
-                bind_key=overrides.get("bind_key", getattr(self, "bind_key", None)),
+                bind_key=overrides.get("bind_key", self.bind_key),
                 extension_config=overrides.get("extension_config", ext_cfg),
-                is_replica=bool(overrides.get("is_replica", getattr(self, "is_replica", False))),
+                is_replica=bool(overrides.get("is_replica", self.is_replica)),
             )
         return self
 
@@ -392,7 +398,7 @@ class _BaseProxyConfig:
                 fn(),
                 broker=self.broker,
                 provider=self.provider,
-                extension_config=getattr(self, "extension_config", None),
+                extension_config=self.extension_config,
             )
         return self
 
@@ -401,7 +407,6 @@ class ProxySyncConfig[SyncConfigT](_BaseProxyConfig, SyncDatabaseConfig[Any, Any
     """Generic synchronous SQLSpec proxy configuration preserving inner SyncConfigT types."""
 
     __slots__ = ("broker", "config", "provider")
-    _DEFAULT_DSN: ClassVar[str] = "sqlite:///:memory:"
     is_async: ClassVar[bool] = False
     supports_connection_pooling: ClassVar[bool] = True
 
@@ -580,7 +585,6 @@ def create_sqlspec_plugin(
     **kwargs: Any,
 ) -> SQLSpecPlugin:
     """Create a real sqlspec.extensions.litestar.SQLSpecPlugin instance with registered configs."""
-    _ = kwargs
     if store is not None:
         register_storage_alias(storage_alias, store, base_path=storage_base_path)
     sqlspec_instance = SQLSpec(

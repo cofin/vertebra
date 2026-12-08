@@ -22,9 +22,6 @@ from vertebra.extensions.sqlspec.adapters.mssql.core import (
 
 __all__ = ("MSSQLLitestarStore",)
 
-_MAX_TABLE_NAME_PARTS: Final[int] = 2
-_MIN_QUOTED_SEGMENT_LENGTH: Final[int] = 2
-
 
 class MSSQLLitestarStore(AdapterLitestarStore):
     """SQL Server Litestar session store supporting both sync and async Vertebra TDS drivers."""
@@ -34,6 +31,23 @@ class MSSQLLitestarStore(AdapterLitestarStore):
     adapter_name = "vertebra_mssql"
     _dialect: ClassVar[str] = "tsql"
     _reconcile_after_create_table: ClassVar[bool] = True
+
+    def get_companion_indexes(self) -> list[CompanionIndex]:
+        """Return the filtered SQL Server session expiry index metadata and `IF NOT EXISTS` T-SQL DDL."""
+        schema_name, bare_table = split_schema_and_table(self._table_name)
+        table_ref = mssql_table_ref(self._table_name)
+        raw_index_name = f"IX_{bare_table}_expires_at"
+        quoted_index_name = quote_bracket_identifier(raw_index_name)
+        ddl = (
+            "IF NOT EXISTS ("
+            "SELECT 1 FROM sys.indexes "
+            f"WHERE name = N'{escape_sql_literal(raw_index_name)}' "
+            f"AND object_id = OBJECT_ID(N'{escape_sql_literal(table_ref)}')"
+            ") BEGIN "
+            f"CREATE INDEX {quoted_index_name} ON {table_ref}(expires_at) WHERE expires_at IS NOT NULL; "
+            "END;"
+        )
+        return [CompanionIndex(name=raw_index_name, table=bare_table, schema=schema_name, ddl=ddl)]
 
     @staticmethod
     def _ensure_table_name(table_name: str) -> None:
@@ -49,7 +63,7 @@ class MSSQLLitestarStore(AdapterLitestarStore):
             raise ValueError(msg)
         unwrapped: list[str] = []
         for raw_segment in raw_segments:
-            segment = _unwrap_tsql_segment(raw_segment)
+            segment = MSSQLLitestarStore._unwrap_tsql_segment(raw_segment)
             if (
                 segment is None
                 or len(segment) > MAX_TABLE_NAME_LENGTH
@@ -91,23 +105,6 @@ class MSSQLLitestarStore(AdapterLitestarStore):
     def _schema_target(self) -> SchemaTarget:
         schema_name, bare_table = split_schema_and_table(self._table_name)
         return SchemaTarget.from_ddl(bare_table, self._table_ddl(), schema=schema_name, dialect="tsql")
-
-    def get_companion_indexes(self) -> list[CompanionIndex]:
-        """Return the filtered SQL Server session expiry index metadata and `IF NOT EXISTS` T-SQL DDL."""
-        schema_name, bare_table = split_schema_and_table(self._table_name)
-        table_ref = mssql_table_ref(self._table_name)
-        raw_index_name = f"IX_{bare_table}_expires_at"
-        quoted_index_name = quote_bracket_identifier(raw_index_name)
-        ddl = (
-            "IF NOT EXISTS ("
-            "SELECT 1 FROM sys.indexes "
-            f"WHERE name = N'{escape_sql_literal(raw_index_name)}' "
-            f"AND object_id = OBJECT_ID(N'{escape_sql_literal(table_ref)}')"
-            ") BEGIN "
-            f"CREATE INDEX {quoted_index_name} ON {table_ref}(expires_at) WHERE expires_at IS NOT NULL; "
-            "END;"
-        )
-        return [CompanionIndex(name=raw_index_name, table=bare_table, schema=schema_name, ddl=ddl)]
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_mssql_table_missing(exc)
@@ -165,26 +162,29 @@ class MSSQLLitestarStore(AdapterLitestarStore):
         return f"SELECT TOP (1) expires_at FROM {mssql_table_ref(self._table_name)} WHERE session_id = ?", (key,)
 
     def _delete_expired_query(self, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        _ = now
         table_ref = mssql_table_ref(self._table_name)
         return f"DELETE FROM {table_ref} WHERE expires_at IS NOT NULL AND expires_at <= SYSDATETIMEOFFSET()", ()
 
+    @staticmethod
+    def _unwrap_tsql_segment(segment: str) -> str | None:
+        if not segment or segment != segment.strip():
+            return None
+        if segment.startswith("["):
+            if len(segment) < _MIN_QUOTED_SEGMENT_LENGTH or not segment.endswith("]"):
+                return None
+            inner = segment[1:-1]
+            if "[" in inner or "]" in inner.replace("]]", ""):
+                return None
+            return inner.replace("]]", "]")
+        if segment.startswith('"'):
+            if len(segment) < _MIN_QUOTED_SEGMENT_LENGTH or not segment.endswith('"'):
+                return None
+            inner = segment[1:-1]
+            if '"' in inner.replace('""', ""):
+                return None
+            return inner.replace('""', '"')
+        return segment
 
-def _unwrap_tsql_segment(segment: str) -> str | None:
-    if not segment or segment != segment.strip():
-        return None
-    if segment.startswith("["):
-        if len(segment) < _MIN_QUOTED_SEGMENT_LENGTH or not segment.endswith("]"):
-            return None
-        inner = segment[1:-1]
-        if "[" in inner or "]" in inner.replace("]]", ""):
-            return None
-        return inner.replace("]]", "]")
-    if segment.startswith('"'):
-        if len(segment) < _MIN_QUOTED_SEGMENT_LENGTH or not segment.endswith('"'):
-            return None
-        inner = segment[1:-1]
-        if '"' in inner.replace('""', ""):
-            return None
-        return inner.replace('""', '"')
-    return segment
+
+_MAX_TABLE_NAME_PARTS: Final[int] = 2
+_MIN_QUOTED_SEGMENT_LENGTH: Final[int] = 2

@@ -14,7 +14,6 @@ from sqlspec.core import (
     ParameterStyle,
     ParameterStyleConfig,
     StatementConfig,
-    build_statement_config_from_profile,
 )
 from sqlspec.core.cache import get_cache_config
 from sqlspec.data_dictionary.dialects.sqlite import list_sqlite_available_features, resolve_sqlite_json_type
@@ -82,18 +81,6 @@ __all__ = (
 JULIAN_EPOCH = 2440587.5
 SECONDS_PER_DAY = 86400.0
 SQLITE_TABLE_NOT_FOUND_TEXT = "no such table"
-
-_PRAGMA_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_PRAGMA_VALUE_PATTERN = re.compile(r"^[A-Za-z0-9_.\-]+$")
-_FTS_DETAIL_VALUES = frozenset({"full", "column", "none"})
-_FTS_TOKENIZE_PATTERN = re.compile(r"^[A-Za-z0-9_ -]+$")
-_EXTENSION_PRAGMA_PROFILE: tuple[tuple[str, str], ...] = (
-    ("foreign_keys", "ON"),
-    ("cache_size", "-64000"),
-    ("mmap_size", "30000000"),
-    ("journal_size_limit", "67108864"),
-)
-_EPOCH_UNIX = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def native_statement_config(
@@ -163,7 +150,6 @@ def driver_profile() -> DriverParameterProfile:
 
 def default_statement_config() -> StatementConfig:
     """Return the default SQLite `StatementConfig` accepting `?` and `:name` input and executing as `?`."""
-    _ = build_statement_config_from_profile
     return native_statement_config(
         "sqlite",
         ParameterStyle.QMARK,
@@ -454,3 +440,16 @@ def map_sqlite_exception(exc: BaseException) -> Exception | None:
     if "deadlock" in lower:
         return DeadlockError(msg)
     return None
+
+
+_PRAGMA_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PRAGMA_VALUE_PATTERN = re.compile(r"^[A-Za-z0-9_.\-]+$")
+_FTS_DETAIL_VALUES = frozenset({"full", "column", "none"})
+_FTS_TOKENIZE_PATTERN = re.compile(r"^[A-Za-z0-9_ -]+$")
+_EXTENSION_PRAGMA_PROFILE: tuple[tuple[str, str], ...] = (
+    ("foreign_keys", "ON"),
+    ("cache_size", "-64000"),
+    ("mmap_size", "30000000"),
+    ("journal_size_limit", "67108864"),
+)
+_EPOCH_UNIX = datetime(1970, 1, 1, tzinfo=UTC)

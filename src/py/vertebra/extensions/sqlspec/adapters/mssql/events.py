@@ -18,8 +18,6 @@ if TYPE_CHECKING:
 
 __all__ = ("MSSQLEventQueueStore",)
 
-_NVARCHAR_MAX_THRESHOLD: Final[int] = 4000
-
 
 class MSSQLEventQueueStore(BaseEventQueueStore[Any]):
     """T-SQL event queue store guarded by `IF OBJECT_ID` and `sys.indexes` checks."""
@@ -28,15 +26,6 @@ class MSSQLEventQueueStore(BaseEventQueueStore[Any]):
 
     adapter_name = "vertebra_mssql"
     dialect: ClassVar[str] = "tsql"
-
-    def _schema_target(self) -> SchemaTarget:
-        """Build a T-SQL `SchemaTarget` from the canonical event queue table DDL."""
-        schema_name, bare_table = split_schema_and_table(self.table_name)
-        return SchemaTarget.from_ddl(bare_table, self.create_statements()[0], schema=schema_name, dialect="tsql")
-
-    def _index_existence_target(self) -> tuple[str | None, str] | None:
-        """Return `(schema, table)` target tuple for `data_dictionary.get_indexes()` inspection."""
-        return split_schema_and_table(self.table_name)
 
     def get_schema_targets(self) -> list[SchemaTarget]:
         """Return ordered `SchemaTarget` definitions for the SQL Server event queue table."""
@@ -53,6 +42,15 @@ class MSSQLEventQueueStore(BaseEventQueueStore[Any]):
     def downgrade_drops(self) -> list[DropStatement]:
         """Return guarded T-SQL downgrade drop statements for the event queue table."""
         return super().downgrade_drops()
+
+    def _schema_target(self) -> SchemaTarget:
+        """Build a T-SQL `SchemaTarget` from the canonical event queue table DDL."""
+        schema_name, bare_table = split_schema_and_table(self.table_name)
+        return SchemaTarget.from_ddl(bare_table, self.create_statements()[0], schema=schema_name, dialect="tsql")
+
+    def _index_existence_target(self) -> tuple[str | None, str] | None:
+        """Return `(schema, table)` target tuple for `data_dictionary.get_indexes()` inspection."""
+        return split_schema_and_table(self.table_name)
 
     def _column_types(self) -> tuple[str, str, str]:
         """Return `(payload_type, metadata_type, timestamp_type)` for SQL Server DDL."""
@@ -89,3 +87,6 @@ class MSSQLEventQueueStore(BaseEventQueueStore[Any]):
         """Wrap T-SQL `DROP TABLE` inside `IF OBJECT_ID` existence checks."""
         object_name = escape_sql_literal(mssql_table_ref(self.table_name))
         return f"IF OBJECT_ID(N'{object_name}', N'U') IS NOT NULL {statement};"
+
+
+_NVARCHAR_MAX_THRESHOLD: Final[int] = 4000

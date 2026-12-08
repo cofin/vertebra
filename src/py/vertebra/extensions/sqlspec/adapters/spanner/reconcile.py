@@ -17,20 +17,6 @@ from vertebra.utils.module_loader import import_optional
 
 __all__ = ("down", "downgrade", "reconcile")
 
-_VECTOR_LENGTH_PARAM_RE: Final[re.Pattern[str]] = re.compile(r"\(\s*vector_length\s*=>\s*\d+\s*\)")
-
-
-def _build_memory_schema_targets(config: Any, table_name: str, raw_ddl: str | list[str]) -> list[SchemaTarget]:
-    ddl_str = raw_ddl if isinstance(raw_ddl, str) else ";\n".join(raw_ddl)
-    parse_ddl = _VECTOR_LENGTH_PARAM_RE.sub("", ddl_str)
-    dialect = normalize_spanner_dialect(
-        getattr(config, "spanner_dialect", None) or getattr(config, "dialect", "googlesql")
-    )
-    parse_dialect = "postgres" if dialect == "spangres" else "spanner"
-    target = SchemaTarget.from_ddl(table_name, parse_ddl, dialect=parse_dialect)
-    target.create_statement = ddl_str
-    return [target]
-
 
 def _adk_targets_sync(driver: Any, config: Any, store: Any) -> list[SchemaTarget]:
     try:
@@ -95,18 +81,33 @@ def _adk_store_drops(config: Any, store: Any) -> list[DropStatement]:
     return list(cast("list[DropStatement]", store.downgrade_drops()))
 
 
-_SPEC = AdapterReconcilerSpec(
-    label="Spanner",
-    supported_adapters=frozenset({"spanner", "spangres", "vertebra_spanner"}),
-    litestar_module="vertebra.extensions.sqlspec.adapters.spanner.litestar",
-    litestar_class="SpannerLitestarStore",
-    events_module="vertebra.extensions.sqlspec.adapters.spanner.events",
-    events_class="SpannerEventQueueStore",
-    fallback_extension_name="spanner",
-    adk_targets_sync=_adk_targets_sync,
-    adk_targets_async=_adk_targets_async,
-    adk_store_drops=_adk_store_drops,
+reconcile, downgrade = make_adapter_reconciler(
+    AdapterReconcilerSpec(
+        label="Spanner",
+        supported_adapters=frozenset({"spanner", "spangres", "vertebra_spanner"}),
+        litestar_module="vertebra.extensions.sqlspec.adapters.spanner.litestar",
+        litestar_class="SpannerLitestarStore",
+        events_module="vertebra.extensions.sqlspec.adapters.spanner.events",
+        events_class="SpannerEventQueueStore",
+        fallback_extension_name="spanner",
+        adk_targets_sync=_adk_targets_sync,
+        adk_targets_async=_adk_targets_async,
+        adk_store_drops=_adk_store_drops,
+    ),
+    module_name=__name__,
 )
-
-reconcile, downgrade = make_adapter_reconciler(_SPEC, module_name=__name__)
 down = downgrade
+
+_VECTOR_LENGTH_PARAM_RE: Final[re.Pattern[str]] = re.compile(r"\(\s*vector_length\s*=>\s*\d+\s*\)")
+
+
+def _build_memory_schema_targets(config: Any, table_name: str, raw_ddl: str | list[str]) -> list[SchemaTarget]:
+    ddl_str = raw_ddl if isinstance(raw_ddl, str) else ";\n".join(raw_ddl)
+    parse_ddl = _VECTOR_LENGTH_PARAM_RE.sub("", ddl_str)
+    dialect = normalize_spanner_dialect(
+        getattr(config, "spanner_dialect", None) or getattr(config, "dialect", "googlesql")
+    )
+    parse_dialect = "postgres" if dialect == "spangres" else "spanner"
+    target = SchemaTarget.from_ddl(table_name, parse_ddl, dialect=parse_dialect)
+    target.create_statement = ddl_str
+    return [target]

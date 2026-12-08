@@ -2,24 +2,34 @@
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
-
-from anyio import CancelScope
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
 from vertebra.extensions.sqlspec._driver import (
     _AdapterAsyncConnectionContext,
     _AdapterAsyncSessionContext,
     _AdapterSyncConnectionContext,
     _AdapterSyncSessionContext,
+    _reset_connection_async,
+    _reset_connection_sync,
+    _rollback_connection_async,
+    _rollback_connection_sync,
 )
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.mysql import AsyncMySQLDriver, SyncMySQLDriver
     from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
-    from vertebra.extensions.sqlspec.adapters.mysql.config import MySQLAsyncConfig, MySQLSyncConfig
     from vertebra.extensions.sqlspec.adapters.mysql.driver import MySQLAsyncDriver, MySQLSyncDriver
+
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncMySQLDriver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncMySQLDriver]
+    _SyncSessionBase = _AdapterSyncSessionContext[MySQLSyncDriver]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[MySQLAsyncDriver]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
 
 __all__ = (
     "MySQLAsyncConnectionContext",
@@ -30,8 +40,6 @@ __all__ = (
     "MySQLSyncConnectionContext",
     "MySQLSyncSessionContext",
 )
-
-_MISSING = object()
 
 
 class MySQLConnectionParams(TypedDict, total=False):
@@ -135,136 +143,43 @@ class MySQLDriverFeatures(TypedDict, total=False):
     """Multi-tenant schema or row isolation strategy."""
 
 
-def _is_unopened_native_driver(conn: Any) -> bool:
-    """Return whether `conn` is a lazy native MySQL driver with no open client socket."""
-    return getattr(conn, "_client", _MISSING) is None
-
-
-def _rollback_mysql_connection_sync(conn: Any) -> None:
-    """Roll back any active synchronous transaction on `conn`."""
-    in_tx = getattr(conn, "in_transaction", False)
-    if callable(in_tx):
-        in_tx = in_tx()
-    if not in_tx:
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        rollback_fn()
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn) and not _is_unopened_native_driver(conn):
-        execute_fn("ROLLBACK")
-
-
-def _reset_mysql_connection_sync(conn: Any) -> None:
-    """Reset MySQL session state synchronously via driver reset hook or `RESET CONNECTION`."""
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        reset_fn()
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn) and not _is_unopened_native_driver(conn):
-        execute_fn("RESET CONNECTION")
-
-
-async def _rollback_mysql_connection_async(conn: Any) -> None:
-    """Roll back any active asynchronous transaction on `conn`."""
-    in_tx = getattr(conn, "in_transaction", False)
-    if callable(in_tx):
-        in_tx = in_tx()
-    if not in_tx:
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        with CancelScope(shield=True):
-            res = rollback_fn()
-            if inspect.isawaitable(res):
-                await res
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn) and not _is_unopened_native_driver(conn):
-        with CancelScope(shield=True):
-            res = execute_fn("ROLLBACK")
-            if inspect.isawaitable(res):
-                await res
-
-
-async def _reset_mysql_connection_async(conn: Any) -> None:
-    """Reset MySQL session state asynchronously via driver reset hook or `RESET CONNECTION`."""
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        with CancelScope(shield=True):
-            res = reset_fn()
-            if inspect.isawaitable(res):
-                await res
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn) and not _is_unopened_native_driver(conn):
-        with CancelScope(shield=True):
-            res = execute_fn("RESET CONNECTION")
-            if inspect.isawaitable(res):
-                await res
-
-
-class MySQLSyncConnectionContext(_AdapterSyncConnectionContext):
+class MySQLSyncConnectionContext(_SyncConnectionBase):
     """Synchronous connection context manager acquiring native MySQL drivers/leases and running hooks."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "MySQL"
-    _strict_cleanup: ClassVar[bool] = True
-
-    def __init__(self, config: MySQLSyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     def _rollback_conn(self, conn: Any) -> None:
-        _rollback_mysql_connection_sync(conn)
+        _rollback_connection_sync(conn)
 
     def _reset_conn(self, conn: Any) -> None:
-        _reset_mysql_connection_sync(conn)
-
-    def __enter__(self) -> SyncMySQLDriver:
-        return cast("SyncMySQLDriver", super().__enter__())
+        _reset_connection_sync(conn, "RESET CONNECTION")
 
 
-class MySQLAsyncConnectionContext(_AdapterAsyncConnectionContext):
+class MySQLAsyncConnectionContext(_AsyncConnectionBase):
     """Asynchronous connection context manager acquiring native MySQL drivers/leases and running hooks."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "MySQL"
-    _strict_cleanup: ClassVar[bool] = True
-
-    def __init__(self, config: MySQLAsyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     async def _rollback_conn(self, conn: Any) -> None:
-        await _rollback_mysql_connection_async(conn)
+        await _rollback_connection_async(conn)
 
     async def _reset_conn(self, conn: Any) -> None:
-        await _reset_mysql_connection_async(conn)
-
-    async def __aenter__(self) -> AsyncMySQLDriver:
-        return cast("AsyncMySQLDriver", await super().__aenter__())
+        await _reset_connection_async(conn, "RESET CONNECTION")
 
 
-class MySQLSyncSessionContext(_AdapterSyncSessionContext):
+class MySQLSyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager building a fresh `MySQLSyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext]] = MySQLSyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = MySQLSyncConnectionContext
     _engine_label: ClassVar[str] = "MySQL"
-    _strict_cleanup: ClassVar[bool] = True
-
-    def __enter__(self) -> MySQLSyncDriver:
-        return cast("MySQLSyncDriver", super().__enter__())
 
 
-class MySQLAsyncSessionContext(_AdapterAsyncSessionContext):
+class MySQLAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager building a fresh `MySQLAsyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext]] = MySQLAsyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = MySQLAsyncConnectionContext
     _engine_label: ClassVar[str] = "MySQL"
-    _strict_cleanup: ClassVar[bool] = True
-
-    async def __aenter__(self) -> MySQLAsyncDriver:
-        return cast("MySQLAsyncDriver", await super().__aenter__())

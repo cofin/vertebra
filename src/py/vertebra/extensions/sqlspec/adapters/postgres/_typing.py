@@ -2,24 +2,34 @@
 
 from __future__ import annotations
 
-import contextlib
-import inspect
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
-
-from anyio import CancelScope
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
 from vertebra.extensions.sqlspec._driver import (
     _AdapterAsyncConnectionContext,
     _AdapterAsyncSessionContext,
     _AdapterSyncConnectionContext,
     _AdapterSyncSessionContext,
+    _reset_connection_async,
+    _reset_connection_sync,
+    _rollback_connection_async,
+    _rollback_connection_sync,
 )
 
 if TYPE_CHECKING:
+    from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
     from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
-    from vertebra.extensions.sqlspec.adapters.postgres.config import PostgresAsyncConfig, PostgresSyncConfig
     from vertebra.extensions.sqlspec.adapters.postgres.driver import PostgresAsyncDriver, PostgresSyncDriver
+
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncPostgreSQLDriver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncPostgreSQLDriver]
+    _SyncSessionBase = _AdapterSyncSessionContext[PostgresSyncDriver]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[PostgresAsyncDriver]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
 
 __all__ = (
     "PostgresAsyncConnectionContext",
@@ -119,117 +129,45 @@ class PostgresDriverFeatures(TypedDict):
     """Hook invoked with each newly established connection."""
 
 
-def _rollback_connection_sync(conn: Any) -> None:
-    if not getattr(conn, "in_transaction", False):
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        with contextlib.suppress(Exception):
-            rollback_fn()
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn):
-        with contextlib.suppress(Exception):
-            execute_fn("ROLLBACK")
-
-
-def _reset_connection_sync(conn: Any) -> None:
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        with contextlib.suppress(Exception):
-            reset_fn()
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn):
-        with contextlib.suppress(Exception):
-            execute_fn("RESET ALL")
-
-
-async def _rollback_connection_async(conn: Any) -> None:
-    if not getattr(conn, "in_transaction", False):
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res: Any = rollback_fn()
-            if inspect.isawaitable(res):
-                await res
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res = execute_fn("ROLLBACK")
-            if inspect.isawaitable(res):
-                await res
-
-
-async def _reset_connection_async(conn: Any) -> None:
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res: Any = reset_fn()
-            if inspect.isawaitable(res):
-                await res
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res = execute_fn("RESET ALL")
-            if inspect.isawaitable(res):
-                await res
-
-
-class PostgresSyncConnectionContext(_AdapterSyncConnectionContext):
+class PostgresSyncConnectionContext(_SyncConnectionBase):
     """Synchronous connection context manager acquiring and releasing PostgreSQL leases."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "PostgreSQL"
     _run_on_connection_create: ClassVar[bool] = False
 
-    def __init__(self, config: PostgresSyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
-
     def _rollback_conn(self, conn: Any) -> None:
         _rollback_connection_sync(conn)
 
     def _reset_conn(self, conn: Any) -> None:
-        _reset_connection_sync(conn)
+        _reset_connection_sync(conn, "RESET ALL")
 
 
-class PostgresAsyncConnectionContext(_AdapterAsyncConnectionContext):
+class PostgresAsyncConnectionContext(_AsyncConnectionBase):
     """Asynchronous connection context manager acquiring and releasing PostgreSQL leases."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "PostgreSQL"
     _run_on_connection_create: ClassVar[bool] = False
 
-    def __init__(self, config: PostgresAsyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
-
     async def _rollback_conn(self, conn: Any) -> None:
         await _rollback_connection_async(conn)
 
     async def _reset_conn(self, conn: Any) -> None:
-        await _reset_connection_async(conn)
+        await _reset_connection_async(conn, "RESET ALL")
 
 
-class PostgresSyncSessionContext(_AdapterSyncSessionContext):
+class PostgresSyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager yielding a fresh `PostgresSyncDriver` per entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext]] = PostgresSyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = PostgresSyncConnectionContext
     _engine_label: ClassVar[str] = "PostgreSQL"
 
-    def __enter__(self) -> PostgresSyncDriver:
-        return cast("PostgresSyncDriver", super().__enter__())
 
-
-class PostgresAsyncSessionContext(_AdapterAsyncSessionContext):
+class PostgresAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager yielding a fresh `PostgresAsyncDriver` per entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext]] = PostgresAsyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = PostgresAsyncConnectionContext
     _engine_label: ClassVar[str] = "PostgreSQL"
-
-    async def __aenter__(self) -> PostgresAsyncDriver:
-        return cast("PostgresAsyncDriver", await super().__aenter__())

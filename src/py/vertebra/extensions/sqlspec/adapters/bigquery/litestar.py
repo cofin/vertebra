@@ -53,6 +53,20 @@ class BigQueryLitestarStore(AdapterLitestarStore):
         {"partition_expiration_days", "require_partition_filter", "with_partitioning"}
     )
 
+    def get_schema_targets(self) -> list[SchemaTarget]:
+        """Return dataset-qualified ``SchemaTarget`` definitions for the BigQuery session table."""
+        return [SchemaTarget.from_ddl(self._qualified_table(), self._table_ddl(), dialect=self._dialect)]
+
+    def get_companion_indexes(self) -> list[CompanionIndex]:
+        """Return ``[]`` because BigQuery clusters sessions inline instead of using secondary B-tree indexes."""
+        return []
+
+    def reconcile_companion_objects_sync(self, driver: Any) -> None:
+        """No-op companion reconciliation because BigQuery declares clustering in table DDL."""
+
+    async def reconcile_companion_objects_async(self, driver: Any) -> None:
+        """No-op async companion reconciliation because BigQuery declares clustering in table DDL."""
+
     @staticmethod
     def _ensure_table_name(table_name: str) -> None:
         quote_bigquery_table(table_name)
@@ -67,22 +81,6 @@ class BigQueryLitestarStore(AdapterLitestarStore):
             if isinstance(litestar_cfg, dict):
                 return dict(litestar_cfg)
         return {}
-
-    def get_schema_targets(self) -> list[SchemaTarget]:
-        """Return dataset-qualified ``SchemaTarget`` definitions for the BigQuery session table."""
-        return [SchemaTarget.from_ddl(self._qualified_table(), self._table_ddl(), dialect=self._dialect)]
-
-    def get_companion_indexes(self) -> list[CompanionIndex]:
-        """Return ``[]`` because BigQuery clusters sessions inline instead of using secondary B-tree indexes."""
-        return []
-
-    def reconcile_companion_objects_sync(self, driver: Any) -> None:
-        """No-op companion reconciliation because BigQuery declares clustering in table DDL."""
-        _ = driver
-
-    async def reconcile_companion_objects_async(self, driver: Any) -> None:
-        """No-op async companion reconciliation because BigQuery declares clustering in table DDL."""
-        _ = driver
 
     def _table_ddl(self) -> str:
         cfg = self._litestar_extension_config()

@@ -2,23 +2,33 @@
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict, cast
-
-from anyio import CancelScope
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypedDict
 
 from vertebra.extensions.sqlspec._driver import (
     _AdapterAsyncConnectionContext,
     _AdapterAsyncSessionContext,
     _AdapterSyncConnectionContext,
     _AdapterSyncSessionContext,
+    _reset_connection_async,
+    _reset_connection_sync,
+    _rollback_connection_async,
+    _rollback_connection_sync,
 )
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.mssql import AsyncMSSQLDriver, SyncMSSQLDriver
-    from vertebra.extensions.sqlspec.adapters.mssql.config import MSSQLAsyncConfig, MSSQLSyncConfig
     from vertebra.extensions.sqlspec.adapters.mssql.driver import MSSQLAsyncDriver, MSSQLSyncDriver
+
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncMSSQLDriver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncMSSQLDriver]
+    _SyncSessionBase = _AdapterSyncSessionContext[MSSQLSyncDriver]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[MSSQLAsyncDriver]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
 
 __all__ = (
     "MSSQLAsyncConnectionContext",
@@ -29,8 +39,6 @@ __all__ = (
     "MSSQLSyncConnectionContext",
     "MSSQLSyncSessionContext",
 )
-
-_MISSING = object()
 
 
 class MSSQLConnectionParams(TypedDict, total=False):
@@ -172,136 +180,43 @@ class MSSQLDriverFeatures(TypedDict, total=False):
     """Multi-tenant schema or row isolation strategy."""
 
 
-def _is_unopened_native_driver(conn: Any) -> bool:
-    """Return whether `conn` is an unopened or closed native MSSQL driver."""
-    return getattr(conn, "_client", _MISSING) is None or bool(getattr(conn, "closed", False))
-
-
-def _rollback_mssql_connection_sync(conn: Any) -> None:
-    """Roll back any active synchronous transaction on `conn`."""
-    in_tx = getattr(conn, "in_transaction", False)
-    if callable(in_tx):
-        in_tx = in_tx()
-    if not in_tx:
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        rollback_fn()
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn) and not _is_unopened_native_driver(conn):
-        execute_fn("ROLLBACK TRANSACTION")
-
-
-def _reset_mssql_connection_sync(conn: Any) -> None:
-    """Reset SQL Server session state synchronously via driver reset hook or `EXEC sp_reset_connection`."""
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        reset_fn()
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn) and not _is_unopened_native_driver(conn):
-        execute_fn("EXEC sp_reset_connection")
-
-
-async def _rollback_mssql_connection_async(conn: Any) -> None:
-    """Roll back any active asynchronous transaction on `conn`."""
-    in_tx = getattr(conn, "in_transaction", False)
-    if callable(in_tx):
-        in_tx = in_tx()
-    if not in_tx:
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        with CancelScope(shield=True):
-            res = rollback_fn()
-            if inspect.isawaitable(res):
-                await res
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn) and not _is_unopened_native_driver(conn):
-        with CancelScope(shield=True):
-            res = execute_fn("ROLLBACK TRANSACTION")
-            if inspect.isawaitable(res):
-                await res
-
-
-async def _reset_mssql_connection_async(conn: Any) -> None:
-    """Reset SQL Server session state asynchronously via driver reset hook or `EXEC sp_reset_connection`."""
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        with CancelScope(shield=True):
-            res = reset_fn()
-            if inspect.isawaitable(res):
-                await res
-        return
-    execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn) and not _is_unopened_native_driver(conn):
-        with CancelScope(shield=True):
-            res = execute_fn("EXEC sp_reset_connection")
-            if inspect.isawaitable(res):
-                await res
-
-
-class MSSQLSyncConnectionContext(_AdapterSyncConnectionContext):
+class MSSQLSyncConnectionContext(_SyncConnectionBase):
     """Synchronous connection context manager acquiring native MSSQL drivers/leases and running hooks."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "MSSQL"
-    _strict_cleanup: ClassVar[bool] = True
-
-    def __init__(self, config: MSSQLSyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     def _rollback_conn(self, conn: Any) -> None:
-        _rollback_mssql_connection_sync(conn)
+        _rollback_connection_sync(conn, rollback_sql="ROLLBACK TRANSACTION", check_closed=True)
 
     def _reset_conn(self, conn: Any) -> None:
-        _reset_mssql_connection_sync(conn)
-
-    def __enter__(self) -> SyncMSSQLDriver:
-        return cast("SyncMSSQLDriver", super().__enter__())
+        _reset_connection_sync(conn, "EXEC sp_reset_connection", check_closed=True)
 
 
-class MSSQLAsyncConnectionContext(_AdapterAsyncConnectionContext):
+class MSSQLAsyncConnectionContext(_AsyncConnectionBase):
     """Asynchronous connection context manager acquiring native MSSQL drivers/leases and running hooks."""
 
     __slots__ = ()
     _engine_label: ClassVar[str] = "MSSQL"
-    _strict_cleanup: ClassVar[bool] = True
-
-    def __init__(self, config: MSSQLAsyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
 
     async def _rollback_conn(self, conn: Any) -> None:
-        await _rollback_mssql_connection_async(conn)
+        await _rollback_connection_async(conn, rollback_sql="ROLLBACK TRANSACTION", check_closed=True)
 
     async def _reset_conn(self, conn: Any) -> None:
-        await _reset_mssql_connection_async(conn)
-
-    async def __aenter__(self) -> AsyncMSSQLDriver:
-        return cast("AsyncMSSQLDriver", await super().__aenter__())
+        await _reset_connection_async(conn, "EXEC sp_reset_connection", check_closed=True)
 
 
-class MSSQLSyncSessionContext(_AdapterSyncSessionContext):
+class MSSQLSyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager building a fresh `MSSQLSyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext]] = MSSQLSyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = MSSQLSyncConnectionContext
     _engine_label: ClassVar[str] = "MSSQL"
-    _strict_cleanup: ClassVar[bool] = True
-
-    def __enter__(self) -> MSSQLSyncDriver:
-        return cast("MSSQLSyncDriver", super().__enter__())
 
 
-class MSSQLAsyncSessionContext(_AdapterAsyncSessionContext):
+class MSSQLAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager building a fresh `MSSQLAsyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext]] = MSSQLAsyncConnectionContext
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = MSSQLAsyncConnectionContext
     _engine_label: ClassVar[str] = "MSSQL"
-    _strict_cleanup: ClassVar[bool] = True
-
-    async def __aenter__(self) -> MSSQLAsyncDriver:
-        return cast("MSSQLAsyncDriver", await super().__aenter__())

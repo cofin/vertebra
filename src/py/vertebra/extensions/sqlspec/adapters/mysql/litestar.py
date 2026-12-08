@@ -110,5 +110,4 @@ class MySQLLitestarStore(AdapterLitestarStore):
         return f"SELECT expires_at FROM {self._table_name} WHERE session_id = ?", (key,)
 
     def _delete_expired_query(self, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        _ = now
         return f"DELETE FROM {self._table_name} WHERE expires_at <= UTC_TIMESTAMP(6)", ()

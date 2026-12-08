@@ -31,6 +31,7 @@ from sqlspec.migrations.runner import SyncMigrationRunner
 from tests.unit.db.test_spanner import FakeAsyncSpannerClient, FakeSpannerClient
 from vertebra.db import NotSupportedError
 from vertebra.db.adapters.spanner import AsyncSpannerDriver, SpannerConfig, StalenessBound, SyncSpannerDriver
+from vertebra.db.adapters.spanner._farmhash import farm_fingerprint64
 from vertebra.db.rls import TenantPredicate
 from vertebra.extensions.sqlspec._driver import (
     AsyncAdapterConfig,
@@ -178,7 +179,7 @@ def test_spanner_sync_config_sessions_connection_shim_and_data_dictionary() -> N
 
         dd = rw_session.data_dictionary
         tables = dd.get_tables(rw_session)
-        assert any(t["table_name"] == "parent_users" for t in tables)
+        assert any(t.get("table_name") == "parent_users" for t in tables)
         interleaved = dd.get_interleaved_tables(rw_session, "parent_users")
         assert len(interleaved) == 1
         assert interleaved[0]["table_name"] == "child_orders"
@@ -186,9 +187,9 @@ def test_spanner_sync_config_sessions_connection_shim_and_data_dictionary() -> N
         assert interleaved[0]["on_delete_action"] == "CASCADE"
 
         cols = dd.get_columns(rw_session, "child_orders")
-        assert any(c["column_name"] == "total" for c in cols)
+        assert any(c.get("column_name") == "total" for c in cols)
         idxs = dd.get_indexes(rw_session, "child_orders")
-        assert any(i["index_name"] == "idx_child_orders_total" for i in idxs)
+        assert any(i.get("index_name") == "idx_child_orders_total" for i in idxs)
 
         export_arrow = rw_session.select_to_arrow(
             "SELECT user_id, order_id, total FROM child_orders ORDER BY order_id ASC"
@@ -930,14 +931,12 @@ async def test_spanner_provide_session_rw_transactions_autocommit_and_snapshot_p
 
 @pytest.mark.anyio
 async def test_spanner_farmhash_fingerprint_cached_core_close_and_adk_error_propagation() -> None:
-    """farmhash_fingerprint64 matches Google reference vectors, close() cleans cached cores, and ADK search propagates errors."""
-    assert farmhash_fingerprint64("") == -7286425919675154353
-    assert farmhash_fingerprint64("abc") == 2640714258260161385
-    assert farmhash_fingerprint64("alphabet") == -2427165924636348523
+    """farmhash_fingerprint64 re-exports farm_fingerprint64, farm_fingerprint_shard delegates to it, close() cleans cached cores, and ADK search propagates errors."""
+    assert farmhash_fingerprint64 is farm_fingerprint64
     medium_key = "user-session-identifier-with-forty-bytes"
     long_key = "x" * 96
-    assert farm_fingerprint_shard(medium_key, 16) == abs(farmhash_fingerprint64(medium_key)) % 16
-    assert farm_fingerprint_shard(long_key, 32) == abs(farmhash_fingerprint64(long_key)) % 32
+    assert farm_fingerprint_shard(medium_key, 16) == abs(farm_fingerprint64(medium_key)) % 16
+    assert farm_fingerprint_shard(long_key, 32) == abs(farm_fingerprint64(long_key)) % 32
 
     class _ClosableCoreStub:
         def __init__(self) -> None:
@@ -1017,6 +1016,12 @@ def test_spanner_adk_upstream_bases_slots_config_and_missing_dependency() -> Non
     assert issubclass(SpannerAsyncADKMemoryStore, BaseAsyncADKMemoryStore)
     assert issubclass(SpannerSyncADKArtifactStore, BaseSyncADKArtifactStore)
     assert issubclass(SpannerAsyncADKArtifactStore, BaseAsyncADKArtifactStore)
+
+    for store_cls in (SpannerSyncADKStore, SpannerAsyncADKStore):
+        for hoisted_method in ("create_session", "get_app_state", "get_user_state"):
+            assert hoisted_method not in store_cls.__dict__
+        for kept_method in ("get_session", "append_event_and_update_state"):
+            assert kept_method in store_cls.__dict__
 
     expected_keys = {
         "shard_count",
@@ -1151,7 +1156,10 @@ async def test_spanner_adk_state_deltas_sql_ranking_and_owner_scoped_delete(is_a
             }
             assert await adk_store.get_app_state("agent-app") == {"app:theme": "dark", "app:tier": "pro"}
             assert await adk_store.get_user_state("agent-app", "user-a") == {"user:lang": "en", "user:tz": "UTC"}
-            with pytest.raises(ValueError, match="does not match"):
+            renewed_async = await adk_store.get_session("agent-app", "user-a", "sess-delta", renew_for=60)
+            assert renewed_async is not None
+            assert renewed_async["state"] == {"local": "v2"}
+            with pytest.raises(ValueError, match="does not match") as async_scope_exc:
                 await adk_store.append_event_and_update_state(
                     {
                         "id": "ev-bad",
@@ -1167,6 +1175,24 @@ async def test_spanner_adk_state_deltas_sql_ranking_and_owner_scoped_delete(is_a
                     "sess-delta",
                     state={},
                 )
+            assert str(async_scope_exc.value) == "event_record scope does not match target session arguments."
+            with pytest.raises(ValueError, match="not found during append_event_and_update_state") as async_miss_exc:
+                await adk_store.append_event_and_update_state(
+                    {
+                        "id": "ev-miss",
+                        "app_name": "agent-app",
+                        "user_id": "user-a",
+                        "session_id": "missing-sess",
+                        "invocation_id": "inv-miss",
+                        "timestamp": datetime.now(UTC),
+                        "event_data": {},
+                    },
+                    "agent-app",
+                    "user-a",
+                    "missing-sess",
+                    state={},
+                )
+            assert str(async_miss_exc.value) == "Session missing-sess not found during append_event_and_update_state."
         else:
             cfg = SpannerSyncConfig(
                 project_id="test-proj",
@@ -1215,7 +1241,10 @@ async def test_spanner_adk_state_deltas_sql_ranking_and_owner_scoped_delete(is_a
             }
             assert adk_store.get_app_state("agent-app") == {"app:theme": "dark", "app:tier": "pro"}
             assert adk_store.get_user_state("agent-app", "user-a") == {"user:lang": "en", "user:tz": "UTC"}
-            with pytest.raises(ValueError, match="does not match"):
+            renewed_sync = adk_store.get_session("agent-app", "user-a", "sess-delta", renew_for=60)
+            assert renewed_sync is not None
+            assert renewed_sync["state"] == {"local": "v2"}
+            with pytest.raises(ValueError, match="does not match") as sync_scope_exc:
                 adk_store.append_event_and_update_state(
                     {
                         "id": "ev-bad",
@@ -1231,6 +1260,24 @@ async def test_spanner_adk_state_deltas_sql_ranking_and_owner_scoped_delete(is_a
                     "sess-delta",
                     state={},
                 )
+            assert str(sync_scope_exc.value) == "event_record scope does not match target session arguments."
+            with pytest.raises(ValueError, match="not found during append_event_and_update_state") as sync_miss_exc:
+                adk_store.append_event_and_update_state(
+                    {
+                        "id": "ev-miss",
+                        "app_name": "agent-app",
+                        "user_id": "user-a",
+                        "session_id": "missing-sess",
+                        "invocation_id": "inv-miss",
+                        "timestamp": datetime.now(UTC),
+                        "event_data": {},
+                    },
+                    "agent-app",
+                    "user-a",
+                    "missing-sess",
+                    state={},
+                )
+            assert str(sync_miss_exc.value) == "Session missing-sess not found during append_event_and_update_state."
 
         t0 = datetime(2026, 11, 17, 1, 0, tzinfo=UTC)
         t1 = datetime(2026, 11, 17, 2, 0, tzinfo=UTC)

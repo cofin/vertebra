@@ -23,14 +23,6 @@ class DuckDBEventQueueStore(BaseEventQueueStore[Any]):
     adapter_name = "vertebra_duckdb"
     dialect: ClassVar[str] = "duckdb"
 
-    def _schema_target(self) -> SchemaTarget:
-        """Build a DuckDB `SchemaTarget` from the canonical queue table DDL."""
-        if "." in self.table_name:
-            schema_name, bare_table = split_schema_and_table(self.table_name)
-            return SchemaTarget.from_ddl(bare_table, self.create_statements()[0], schema=schema_name, dialect="duckdb")
-        bare_table = self.table_name.strip('"')
-        return SchemaTarget.from_ddl(bare_table, self.create_statements()[0], dialect="duckdb")
-
     def get_schema_targets(self) -> list[SchemaTarget]:
         """Return ordered `SchemaTarget` definitions for the DuckDB event queue table."""
         return super().get_schema_targets()
@@ -46,6 +38,14 @@ class DuckDBEventQueueStore(BaseEventQueueStore[Any]):
     def downgrade_drops(self) -> list[DropStatement]:
         """Return DuckDB downgrade drop statements for the event queue table."""
         return super().downgrade_drops()
+
+    def _schema_target(self) -> SchemaTarget:
+        """Build a DuckDB `SchemaTarget` from the canonical queue table DDL."""
+        if "." in self.table_name:
+            schema_name, bare_table = split_schema_and_table(self.table_name)
+            return SchemaTarget.from_ddl(bare_table, self.create_statements()[0], schema=schema_name, dialect="duckdb")
+        bare_table = self.table_name.strip('"')
+        return SchemaTarget.from_ddl(bare_table, self.create_statements()[0], dialect="duckdb")
 
     def _column_types(self) -> tuple[str, str, str]:
         """Return `(payload_type, metadata_type, timestamp_type)` for DuckDB DDL."""

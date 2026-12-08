@@ -13,17 +13,6 @@ from vertebra.utils.module_loader import import_optional
 __all__ = ("down", "downgrade", "reconcile")
 
 
-def _qualify_schema_target(config: Any, driver: Any, target: SchemaTarget) -> SchemaTarget:
-    if target.schema is not None or not isinstance(target.create_statement, str):
-        return target
-    qualified = qualify_store_table(config, target.table_name)
-    if "." not in qualified:
-        qualified = qualify_store_table(driver, target.table_name)
-    if "." not in qualified:
-        return target
-    return SchemaTarget.from_ddl(qualified, target.create_statement, dialect="bigquery")
-
-
 def _adk_targets_sync(driver: Any, config: Any, store: Any) -> list[SchemaTarget]:
     return [_qualify_schema_target(config, driver, t) for t in store.get_schema_targets_sync(driver)]
 
@@ -46,18 +35,30 @@ def _adk_store_drops(config: Any, store: Any) -> list[DropStatement]:
     return list(cast("list[DropStatement]", store.downgrade_drops()))
 
 
-_SPEC = AdapterReconcilerSpec(
-    label="BigQuery",
-    supported_adapters=frozenset({"bigquery", "vertebra_bigquery"}),
-    litestar_module="vertebra.extensions.sqlspec.adapters.bigquery.litestar",
-    litestar_class="BigQueryLitestarStore",
-    events_module="vertebra.extensions.sqlspec.adapters.bigquery.events",
-    events_class="BigQueryEventQueueStore",
-    fallback_extension_name="bigquery",
-    adk_targets_sync=_adk_targets_sync,
-    adk_targets_async=_adk_targets_async,
-    adk_store_drops=_adk_store_drops,
+reconcile, downgrade = make_adapter_reconciler(
+    AdapterReconcilerSpec(
+        label="BigQuery",
+        supported_adapters=frozenset({"bigquery", "vertebra_bigquery"}),
+        litestar_module="vertebra.extensions.sqlspec.adapters.bigquery.litestar",
+        litestar_class="BigQueryLitestarStore",
+        events_module="vertebra.extensions.sqlspec.adapters.bigquery.events",
+        events_class="BigQueryEventQueueStore",
+        fallback_extension_name="bigquery",
+        adk_targets_sync=_adk_targets_sync,
+        adk_targets_async=_adk_targets_async,
+        adk_store_drops=_adk_store_drops,
+    ),
+    module_name=__name__,
 )
-
-reconcile, downgrade = make_adapter_reconciler(_SPEC, module_name=__name__)
 down = downgrade
+
+
+def _qualify_schema_target(config: Any, driver: Any, target: SchemaTarget) -> SchemaTarget:
+    if target.schema is not None or not isinstance(target.create_statement, str):
+        return target
+    qualified = qualify_store_table(config, target.table_name)
+    if "." not in qualified:
+        qualified = qualify_store_table(driver, target.table_name)
+    if "." not in qualified:
+        return target
+    return SchemaTarget.from_ddl(qualified, target.create_statement, dialect="bigquery")

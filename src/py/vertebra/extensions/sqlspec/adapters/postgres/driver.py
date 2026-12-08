@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
-from sqlspec.core import SQL, ParameterStyle, StatementConfig
+from sqlspec.core import ParameterStyle, StatementConfig
 from sqlspec.driver import validate_savepoint_name
 from sqlspec.storage import StorageBridgeJob
 
@@ -30,14 +30,6 @@ class _PostgresDriverMixin:
 
     __slots__ = ()
 
-    @classmethod
-    def _default_statement_config(cls) -> StatementConfig:
-        """Build default PostgreSQL `StatementConfig` targeting `postgres` `$1..$N` binds."""
-        return build_postgres_statement_config()
-
-    def _map_exception(self, exc: BaseException) -> Exception | None:
-        return map_postgres_exception(exc)
-
     def compile_numeric_transport(
         self,
         statement: Any,
@@ -53,6 +45,14 @@ class _PostgresDriverMixin:
             statement_config=statement_config,
             kwargs=kwargs,
         )
+
+    @classmethod
+    def _default_statement_config(cls) -> StatementConfig:
+        """Build default PostgreSQL `StatementConfig` targeting `postgres` `$1..$N` binds."""
+        return build_postgres_statement_config()
+
+    def _map_exception(self, exc: BaseException) -> Exception | None:
+        return map_postgres_exception(exc)
 
 
 class PostgresSyncDriver(_PostgresDriverMixin, BaseSyncDriver):
@@ -111,18 +111,6 @@ class PostgresSyncDriver(_PostgresDriverMixin, BaseSyncDriver):
         **kwargs: Any,
     ) -> StorageBridgeJob:
         """Bulk-load an Arrow Table, RecordBatch, or IPC stream via PostgreSQL `COPY BINARY`."""
-        _ = (
-            partitioner,
-            overwrite,
-            stage_table,
-            conflict_keys,
-            on_conflict,
-            exclude_update_columns,
-            drop_stage_table,
-            drop_indexes,
-            concurrent_indexes,
-            type_casts,
-        )
         rows_processed = 0
         with self.handle_database_exceptions() as exc_handler:
             rows_processed = int(
@@ -175,19 +163,6 @@ class PostgresSyncDriver(_PostgresDriverMixin, BaseSyncDriver):
             rollback_fn(token)
             return
         self.connection.execute(f"ROLLBACK TO SAVEPOINT {valid}")
-
-    def dispatch_execute_many(self, cursor: Any, statement: SQL) -> Any:
-        """Execute batched `$1..$N` statements directly on the native cursor."""
-        effective_config = getattr(statement, "statement_config", None) or self.statement_config
-        sql, prepared = self._compiled_sql(statement, effective_config)
-        if not prepared:
-            return self.create_execution_result(cursor, rowcount_override=0, is_many_result=True)
-        cursor.executemany(sql, prepared)
-        return self.create_execution_result(
-            cursor,
-            rowcount_override=BaseSyncDriver._normalize_rowcount(cursor.rowcount),
-            is_many_result=True,
-        )
 
     def apply_tenant_predicate(self, predicate: TenantPredicate) -> str:
         """Bind PostgreSQL session tenant GUC via `set_config($1, $2, $3)` and return predicate SQL."""
@@ -252,18 +227,6 @@ class PostgresAsyncDriver(_PostgresDriverMixin, BaseAsyncDriver):
         **kwargs: Any,
     ) -> StorageBridgeJob:
         """Asynchronously bulk-load an Arrow payload via PostgreSQL `COPY BINARY`."""
-        _ = (
-            partitioner,
-            overwrite,
-            stage_table,
-            conflict_keys,
-            on_conflict,
-            exclude_update_columns,
-            drop_stage_table,
-            drop_indexes,
-            concurrent_indexes,
-            type_casts,
-        )
         rows_processed = 0
         async with self.handle_database_exceptions() as exc_handler:
             rows_processed = int(
@@ -316,19 +279,6 @@ class PostgresAsyncDriver(_PostgresDriverMixin, BaseAsyncDriver):
             await cast("Any", rollback_fn)(token)
             return
         await self.connection.execute(f"ROLLBACK TO SAVEPOINT {valid}")
-
-    async def dispatch_execute_many(self, cursor: Any, statement: SQL) -> Any:
-        """Asynchronously execute batched `$1..$N` statements directly on the native cursor."""
-        effective_config = getattr(statement, "statement_config", None) or self.statement_config
-        sql, prepared = self._compiled_sql(statement, effective_config)
-        if not prepared:
-            return self.create_execution_result(cursor, rowcount_override=0, is_many_result=True)
-        await cursor.executemany(sql, prepared)
-        return self.create_execution_result(
-            cursor,
-            rowcount_override=BaseSyncDriver._normalize_rowcount(cursor.rowcount),
-            is_many_result=True,
-        )
 
     async def apply_tenant_predicate(self, predicate: TenantPredicate) -> str:
         """Asynchronously bind PostgreSQL session tenant GUC via `set_config` and return predicate SQL."""

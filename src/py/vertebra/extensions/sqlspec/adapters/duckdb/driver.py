@@ -33,20 +33,8 @@ class _DuckDBDriverMixin:
 
     __slots__ = ()
 
-    @classmethod
-    def _default_statement_config(cls) -> StatementConfig:
-        """Build default DuckDB `StatementConfig` supporting `?` and `$1` placeholders."""
-        return default_statement_config()
-
-    def _map_exception(self, exc: BaseException) -> Exception | None:
-        return map_duckdb_exception(exc)
-
-    def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
-        """Return the client-bound callables the native driver holds, or `None` to register no executor."""
-        native = getattr(self, "native_driver", None)
-        if getattr(native, "_dynamic_secrets", ()):
-            return BaseSyncDriver._single_call_pair(native, "execute_with_description", "execute_dml")
-        return BaseSyncDriver._single_call_pair(native, "_fetch_rows", "_run_dml")
+    if TYPE_CHECKING:
+        native_driver: Any
 
     def prepare_copy_to_query(
         self,
@@ -88,6 +76,21 @@ class _DuckDBDriverMixin:
     def should_bypass_arrow_materialization(self, description: Sequence[Any] | None) -> bool:
         """Return True when DuckDB's Arrow export diverges from native Python `fetchall()` fidelity."""
         return description_has_arrow_divergent_types(description)
+
+    @classmethod
+    def _default_statement_config(cls) -> StatementConfig:
+        """Build default DuckDB `StatementConfig` supporting `?` and `$1` placeholders."""
+        return default_statement_config()
+
+    def _map_exception(self, exc: BaseException) -> Exception | None:
+        return map_duckdb_exception(exc)
+
+    def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
+        """Return the client-bound callables the native driver holds, or `None` to register no executor."""
+        native = self.native_driver
+        if getattr(native, "_dynamic_secrets", ()):
+            return BaseSyncDriver._single_call_pair(native, "execute_with_description", "execute_dml")
+        return BaseSyncDriver._single_call_pair(native, "_fetch_rows", "_run_dml")
 
 
 class DuckDBSyncDriver(_DuckDBDriverMixin, BaseSyncDriver):
@@ -133,24 +136,6 @@ class DuckDBSyncDriver(_DuckDBDriverMixin, BaseSyncDriver):
             return
         self.connection.execute(f"SAVEPOINT {valid}")
 
-    def release_savepoint(self, name: str) -> None:
-        """Release a DuckDB transactional savepoint."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "release_savepoint", None)
-        if callable(fn):
-            fn(valid)
-            return
-        self.connection.execute(f"RELEASE SAVEPOINT {valid}")
-
-    def rollback_to_savepoint(self, name: str) -> None:
-        """Roll back to a DuckDB transactional savepoint."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "rollback_to_savepoint", None)
-        if callable(fn):
-            fn(valid)
-            return
-        self.connection.execute(f"ROLLBACK TO SAVEPOINT {valid}")
-
 
 class DuckDBAsyncDriver(_DuckDBDriverMixin, BaseAsyncDriver):
     """Asynchronous DuckDB SQLSpec driver backed by Vertebra `AsyncDuckDBDriver`."""
@@ -194,21 +179,3 @@ class DuckDBAsyncDriver(_DuckDBDriverMixin, BaseAsyncDriver):
             await cast("Any", fn)(valid)
             return
         await self.connection.execute(f"SAVEPOINT {valid}")
-
-    async def release_savepoint(self, name: str) -> None:
-        """Release a DuckDB transactional savepoint asynchronously."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "release_savepoint", None)
-        if callable(fn):
-            await cast("Any", fn)(valid)
-            return
-        await self.connection.execute(f"RELEASE SAVEPOINT {valid}")
-
-    async def rollback_to_savepoint(self, name: str) -> None:
-        """Roll back to a DuckDB transactional savepoint asynchronously."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "rollback_to_savepoint", None)
-        if callable(fn):
-            await cast("Any", fn)(valid)
-            return
-        await self.connection.execute(f"ROLLBACK TO SAVEPOINT {valid}")

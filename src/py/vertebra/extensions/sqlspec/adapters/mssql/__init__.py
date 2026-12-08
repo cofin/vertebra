@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Final
 
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
@@ -75,7 +75,7 @@ __all__ = (
     "rewrite_mssql_placeholders",
 )
 
-_LAZY_ATTRS: dict[str, tuple[str, str]] = {
+_EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
     "AzureEntraTokenProvider": ("vertebra.db.driver._entra_auth", "AzureEntraTokenProvider"),
     "MSSQLADKConfig": ("vertebra.extensions.sqlspec.adapters.mssql.adk", "MSSQLADKConfig"),
     "MSSQLAsyncADKArtifactStore": ("vertebra.extensions.sqlspec.adapters.mssql.adk", "MSSQLAsyncADKArtifactStore"),
@@ -126,18 +126,4 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
 }
 
 
-def __getattr__(name: str) -> Any:
-    """Resolve exported SQL Server SQLSpec symbols lazily via PEP 562."""
-    target = _LAZY_ATTRS.get(name)
-    if target is None:
-        msg = f"module {__name__!r} has no attribute {name!r}"
-        raise AttributeError(msg)
-    module_path, attr_name = target
-    value = getattr(ensure_module(module_path), attr_name)
-    globals()[name] = value
-    return value
-
-
-def __dir__() -> list[str]:
-    """Return sorted exported module attributes."""
-    return sorted(__all__)
+__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)

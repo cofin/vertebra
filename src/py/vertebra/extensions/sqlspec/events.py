@@ -44,150 +44,6 @@ __all__ = (
     "ChangeFeedSyncEventBackend",
 )
 
-_CHECKPOINT_STATUS: Final[str] = "checkpoint"
-_CHECKPOINT_CHANNEL_PREFIX: Final[str] = "__vtb_checkpoint__:"
-_CHECKPOINT_EVENT_PREFIX: Final[str] = "ckpt:"
-
-
-def _checkpoint_event_id(checkpoint_key: str, channel: str) -> str:
-    """Return a bounded primary-key identifier for a durable stream checkpoint."""
-    digest = hashlib.sha256(f"{checkpoint_key}:{channel}".encode()).hexdigest()[:48]
-    return f"{_CHECKPOINT_EVENT_PREFIX}{digest}"
-
-
-def _checkpoint_channel(channel: str) -> str:
-    """Return the internal queue channel marker isolating checkpoint rows."""
-    return f"{_CHECKPOINT_CHANNEL_PREFIX}{channel}"[:128]
-
-
-def _extract_row_field(row: Any, key: str, index: int = 0) -> Any:
-    """Extract a scalar column value from a mapping or sequence driver row."""
-    if isinstance(row, dict):
-        return row.get(key)
-    if isinstance(row, (list, tuple)) and len(row) > index:
-        return row[index]
-    return getattr(row, key, None)
-
-
-def _exceeds_notify_ceiling(
-    event_id: str,
-    payload: dict[str, Any],
-    metadata: dict[str, Any] | None,
-    ceiling_bytes: int,
-) -> bool:
-    """Return True when the serialized NOTIFY envelope exceeds ``ceiling_bytes``."""
-    measured = measure_notify_payload(payload, metadata, event_id=event_id)
-    if measured > ceiling_bytes:
-        return True
-    if ceiling_bytes == MAX_NOTIFY_BYTES:
-        return not fits_notify_payload(payload, metadata, event_id=event_id)
-    return False
-
-
-def _decode_wakeup_event_id(raw_payload: bytes | str) -> str | None:
-    """Extract the spilled EventQueueStore event_id when a notify frame is a wakeup marker."""
-    text = raw_payload.decode("utf-8") if isinstance(raw_payload, (bytes, bytearray, memoryview)) else raw_payload
-    try:
-        decoded = from_json(text)
-    except Exception:
-        return None
-    if isinstance(decoded, dict) and decoded.get("spilled_to_queue") is True:
-        event_id = decoded.get("event_id")
-        if event_id is not None:
-            return str(event_id)
-    return None
-
-
-def _encode_notify_frame(event_id: str, payload: dict[str, Any], metadata: dict[str, Any] | None) -> str:
-    """Encode an inline notification envelope for NotificationSource delivery."""
-    return encode_notify_payload(event_id, payload, metadata)
-
-
-def _encode_wakeup_frame(event_id: str, channel: str) -> str:
-    """Encode a compact wakeup envelope referencing a spilled EventQueueStore row."""
-    return to_json(
-        {
-            "event_id": event_id,
-            "channel": channel,
-            "wakeup": True,
-            "spilled_to_queue": True,
-        }
-    )
-
-
-def _decode_inline_notify(channel: str, raw_payload: bytes | str) -> EventMessage:
-    """Decode an inline NotificationSource payload into an EventMessage."""
-    text = raw_payload.decode("utf-8") if isinstance(raw_payload, (bytes, bytearray, memoryview)) else raw_payload
-    return decode_notify_payload(channel, text)
-
-
-def _checkpoint_row_params(checkpoint_key: str, channel: str, token: str) -> tuple[str, dict[str, Any]]:
-    """Build the checkpoint event ID and parameter mapping for EventQueueStore persistence."""
-    now = datetime.now(UTC)
-    event_id = _checkpoint_event_id(checkpoint_key, channel)
-    payload_json = to_json(
-        {
-            "checkpoint_key": checkpoint_key,
-            "channel": channel,
-            "resume_token": token,
-            "updated_at": now.isoformat(),
-        }
-    )
-    return event_id, {
-        "event_id": event_id,
-        "channel": _checkpoint_channel(channel),
-        "payload_json": payload_json,
-        "metadata_json": None,
-        "status": _CHECKPOINT_STATUS,
-        "available_at": now,
-        "lease_expires_at": None,
-        "attempts": 0,
-        "created_at": now,
-    }
-
-
-def _decode_checkpoint_rows(rows: Sequence[Any]) -> str | None:
-    """Extract a persisted resume token from EventQueueStore query rows."""
-    if not rows:
-        return None
-    raw = _extract_row_field(rows[0], "payload_json", 0)
-    if raw is None:
-        return None
-    decoded = (
-        from_json(bytes(raw) if isinstance(raw, bytearray) else raw)
-        if isinstance(raw, (str, bytes, bytearray))
-        else raw
-    )
-    if isinstance(decoded, dict) and decoded.get("resume_token") is not None:
-        return str(decoded["resume_token"])
-    return None
-
-
-def _plan_notify_batch(
-    events: Sequence[tuple[str, dict[str, Any], dict[str, Any] | None]],
-    ceiling_bytes: int,
-    *,
-    has_table_queue: bool,
-) -> tuple[list[str], list[tuple[str, str]], list[tuple[int, str, dict[str, Any], dict[str, Any] | None]]]:
-    """Partition batch events into inline notification frames and durable queue spills."""
-    event_ids: list[str] = [""] * len(events)
-    frames: list[tuple[str, str]] = [("", "")] * len(events)
-    spilled: list[tuple[int, str, dict[str, Any], dict[str, Any] | None]] = []
-    for idx, (channel, payload, metadata) in enumerate(events):
-        candidate_id = uuid4().hex
-        if _exceeds_notify_ceiling(candidate_id, payload, metadata, ceiling_bytes):
-            if not has_table_queue:
-                msg = (
-                    "Notification payload exceeds notify_ceiling_bytes and requires "
-                    "a configured BaseEventQueueStore for durable spill"
-                )
-                raise ImproperConfigurationError(msg)
-            spilled.append((idx, channel, payload, metadata))
-        else:
-            event_ids[idx] = candidate_id
-            frames[idx] = (channel, _encode_notify_frame(candidate_id, payload, metadata))
-    return event_ids, frames, spilled
-
 
 class ChangeFeedSyncEventBackend:
     """Synchronous SQLSpec event backend wrapping ``vertebra.db.cdc.ChangeFeed``.
@@ -197,9 +53,6 @@ class ChangeFeedSyncEventBackend:
     for notification payloads exceeding ``notify_ceiling_bytes`` (default ``7999``).
     """
 
-    supports_sync: ClassVar[bool] = True
-    supports_async: ClassVar[bool] = False
-    backend_name: ClassVar[str] = "changefeed"
     __slots__ = (
         "_checkpoint_key",
         "_checkpoints",
@@ -222,6 +75,10 @@ class ChangeFeedSyncEventBackend:
         "_table_queue",
         "_unacked",
     )
+
+    supports_sync: ClassVar[bool] = True
+    supports_async: ClassVar[bool] = False
+    backend_name: ClassVar[str] = "changefeed"
 
     def __init__(
         self,
@@ -270,35 +127,6 @@ class ChangeFeedSyncEventBackend:
     def feed(self) -> ChangeFeed:
         """Return the underlying ChangeFeed instance."""
         return self._feed
-
-    def _ensure_queue_schema(self) -> None:
-        """Create and reconcile the backing EventQueueStore schema idempotently if configured."""
-        if self._schema_ready or self._queue_store is None:
-            return
-        manage_schema, create_schema = self._queue_store._schema_management_flags()
-        if not manage_schema:
-            self._schema_ready = True
-            return
-        with self._queue_store._config.provide_session() as driver:
-            self._queue_store.prepare_schema_sync(driver)
-            targets = self._queue_store.native_backend_targets(type(self).backend_name)
-            ensure_schema_sync(
-                driver,
-                self._queue_store.get_schema_targets(),
-                manage_schema=True,
-                create_schema=create_schema,
-                commit=False,
-                strict=True,
-            )
-            self._queue_store.reconcile_companion_objects_sync(driver)
-            self._queue_store.reconcile_native_backend_sync(
-                driver,
-                type(self).backend_name,
-                targets,
-                create_schema=create_schema,
-            )
-            driver.commit()
-        self._schema_ready = True
 
     def save_checkpoint(self, channel: str, resume_token: str | int) -> str:
         """Persist a resume token for ``channel`` via the configured BaseEventQueueStore."""
@@ -386,7 +214,6 @@ class ChangeFeedSyncEventBackend:
             self._event_channels[event_id] = channel
             return event_id
 
-        _ = metadata
         wire_envelope, event = self._feed.publish_event(operation="publish", payload=payload)
         event_id_str = str(event.event_id)
         with self._cond:
@@ -445,23 +272,6 @@ class ChangeFeedSyncEventBackend:
                 self._event_channels[event_id_str] = ch
             self._cond.notify_all()
         return event_ids
-
-    def _pump_notify_sync(self, source: SyncNotificationSource) -> None:
-        try:
-            for frame in source.listen():
-                if self._notify_stop:
-                    break
-                with self._cond:
-                    self._notify_buffer.setdefault(frame.channel, collections.deque()).append(frame.payload)
-                    self._cond.notify_all()
-        except BaseException as exc:
-            with self._cond:
-                self._notify_error = exc
-                self._cond.notify_all()
-        finally:
-            with self._cond:
-                self._notify_done = True
-                self._cond.notify_all()
 
     def dequeue(self, channel: str, poll_interval: float) -> EventMessage | None:
         """Dequeue the next event for ``channel``, hydrating durable or ObjectStore spills."""
@@ -602,6 +412,52 @@ class ChangeFeedSyncEventBackend:
             self._notify_buffer.clear()
             self._subscribed_channels.clear()
 
+    def _ensure_queue_schema(self) -> None:
+        """Create and reconcile the backing EventQueueStore schema idempotently if configured."""
+        if self._schema_ready or self._queue_store is None:
+            return
+        manage_schema, create_schema = self._queue_store._schema_management_flags()
+        if not manage_schema:
+            self._schema_ready = True
+            return
+        with self._queue_store._config.provide_session() as driver:
+            self._queue_store.prepare_schema_sync(driver)
+            targets = self._queue_store.native_backend_targets(type(self).backend_name)
+            ensure_schema_sync(
+                driver,
+                self._queue_store.get_schema_targets(),
+                manage_schema=True,
+                create_schema=create_schema,
+                commit=False,
+                strict=True,
+            )
+            self._queue_store.reconcile_companion_objects_sync(driver)
+            self._queue_store.reconcile_native_backend_sync(
+                driver,
+                type(self).backend_name,
+                targets,
+                create_schema=create_schema,
+            )
+            driver.commit()
+        self._schema_ready = True
+
+    def _pump_notify_sync(self, source: SyncNotificationSource) -> None:
+        try:
+            for frame in source.listen():
+                if self._notify_stop:
+                    break
+                with self._cond:
+                    self._notify_buffer.setdefault(frame.channel, collections.deque()).append(frame.payload)
+                    self._cond.notify_all()
+        except BaseException as exc:
+            with self._cond:
+                self._notify_error = exc
+                self._cond.notify_all()
+        finally:
+            with self._cond:
+                self._notify_done = True
+                self._cond.notify_all()
+
 
 class ChangeFeedAsyncEventBackend:
     """Asynchronous SQLSpec event backend wrapping ``vertebra.db.cdc.ChangeFeed``.
@@ -611,9 +467,6 @@ class ChangeFeedAsyncEventBackend:
     for notification payloads exceeding ``notify_ceiling_bytes`` (default ``7999``).
     """
 
-    supports_sync: ClassVar[bool] = False
-    supports_async: ClassVar[bool] = True
-    backend_name: ClassVar[str] = "changefeed"
     __slots__ = (
         "_checkpoint_key",
         "_checkpoints",
@@ -635,6 +488,10 @@ class ChangeFeedAsyncEventBackend:
         "_table_queue",
         "_unacked",
     )
+
+    supports_sync: ClassVar[bool] = False
+    supports_async: ClassVar[bool] = True
+    backend_name: ClassVar[str] = "changefeed"
 
     def __init__(
         self,
@@ -683,35 +540,6 @@ class ChangeFeedAsyncEventBackend:
     def feed(self) -> ChangeFeed:
         """Return the underlying ChangeFeed instance."""
         return self._feed
-
-    async def _ensure_queue_schema(self) -> None:
-        """Create and reconcile the backing EventQueueStore schema idempotently if configured."""
-        if self._schema_ready or self._queue_store is None:
-            return
-        manage_schema, create_schema = self._queue_store._schema_management_flags()
-        if not manage_schema:
-            self._schema_ready = True
-            return
-        async with self._queue_store._config.provide_session() as driver:
-            await self._queue_store.prepare_schema_async(driver)
-            targets = self._queue_store.native_backend_targets(type(self).backend_name)
-            await ensure_schema_async(
-                driver,
-                self._queue_store.get_schema_targets(),
-                manage_schema=True,
-                create_schema=create_schema,
-                commit=False,
-                strict=True,
-            )
-            await self._queue_store.reconcile_companion_objects_async(driver)
-            await self._queue_store.reconcile_native_backend_async(
-                driver,
-                type(self).backend_name,
-                targets,
-                create_schema=create_schema,
-            )
-            await driver.commit()
-        self._schema_ready = True
 
     async def save_checkpoint(self, channel: str, resume_token: str | int) -> str:
         """Persist a resume token for ``channel`` via the configured BaseEventQueueStore."""
@@ -803,7 +631,6 @@ class ChangeFeedAsyncEventBackend:
             self._event_channels[event_id] = channel
             return event_id
 
-        _ = metadata
         wire_envelope, event = self._feed.publish_event(operation="publish", payload=payload)
         if channel not in self._queues:
             self._queues[channel] = collections.deque()
@@ -857,18 +684,6 @@ class ChangeFeedAsyncEventBackend:
             self._event_channels[event_id_str] = ch
             event_ids.append(event_id_str)
         return event_ids
-
-    async def _pump_notify_async(self, source: AsyncNotificationSource) -> None:
-        try:
-            async for frame in source.listen():
-                if self._notify_stop:
-                    break
-                q = self._notify_queues.setdefault(frame.channel, asyncio.Queue())
-                q.put_nowait(frame.payload)
-        except asyncio.CancelledError:
-            raise
-        except BaseException as exc:
-            self._notify_error = exc
 
     async def dequeue(self, channel: str, poll_interval: float) -> EventMessage | None:
         """Dequeue the next event asynchronously, hydrating durable or ObjectStore spills."""
@@ -1009,3 +824,189 @@ class ChangeFeedAsyncEventBackend:
         self._event_channels.clear()
         self._notify_queues.clear()
         self._subscribed_channels.clear()
+
+    async def _ensure_queue_schema(self) -> None:
+        """Create and reconcile the backing EventQueueStore schema idempotently if configured."""
+        if self._schema_ready or self._queue_store is None:
+            return
+        manage_schema, create_schema = self._queue_store._schema_management_flags()
+        if not manage_schema:
+            self._schema_ready = True
+            return
+        async with self._queue_store._config.provide_session() as driver:
+            await self._queue_store.prepare_schema_async(driver)
+            targets = self._queue_store.native_backend_targets(type(self).backend_name)
+            await ensure_schema_async(
+                driver,
+                self._queue_store.get_schema_targets(),
+                manage_schema=True,
+                create_schema=create_schema,
+                commit=False,
+                strict=True,
+            )
+            await self._queue_store.reconcile_companion_objects_async(driver)
+            await self._queue_store.reconcile_native_backend_async(
+                driver,
+                type(self).backend_name,
+                targets,
+                create_schema=create_schema,
+            )
+            await driver.commit()
+        self._schema_ready = True
+
+    async def _pump_notify_async(self, source: AsyncNotificationSource) -> None:
+        try:
+            async for frame in source.listen():
+                if self._notify_stop:
+                    break
+                q = self._notify_queues.setdefault(frame.channel, asyncio.Queue())
+                q.put_nowait(frame.payload)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            self._notify_error = exc
+
+
+_CHECKPOINT_STATUS: Final[str] = "checkpoint"
+_CHECKPOINT_CHANNEL_PREFIX: Final[str] = "__vtb_checkpoint__:"
+_CHECKPOINT_EVENT_PREFIX: Final[str] = "ckpt:"
+
+
+def _checkpoint_event_id(checkpoint_key: str, channel: str) -> str:
+    """Return a bounded primary-key identifier for a durable stream checkpoint."""
+    digest = hashlib.sha256(f"{checkpoint_key}:{channel}".encode()).hexdigest()[:48]
+    return f"{_CHECKPOINT_EVENT_PREFIX}{digest}"
+
+
+def _checkpoint_channel(channel: str) -> str:
+    """Return the internal queue channel marker isolating checkpoint rows."""
+    return f"{_CHECKPOINT_CHANNEL_PREFIX}{channel}"[:128]
+
+
+def _extract_row_field(row: Any, key: str, index: int = 0) -> Any:
+    """Extract a scalar column value from a mapping or sequence driver row."""
+    if isinstance(row, dict):
+        return row.get(key)
+    if isinstance(row, (list, tuple)) and len(row) > index:
+        return row[index]
+    return getattr(row, key, None)
+
+
+def _exceeds_notify_ceiling(
+    event_id: str,
+    payload: dict[str, Any],
+    metadata: dict[str, Any] | None,
+    ceiling_bytes: int,
+) -> bool:
+    """Return True when the serialized NOTIFY envelope exceeds ``ceiling_bytes``."""
+    measured = measure_notify_payload(payload, metadata, event_id=event_id)
+    if measured > ceiling_bytes:
+        return True
+    if ceiling_bytes == MAX_NOTIFY_BYTES:
+        return not fits_notify_payload(payload, metadata, event_id=event_id)
+    return False
+
+
+def _decode_wakeup_event_id(raw_payload: bytes | str) -> str | None:
+    """Extract the spilled EventQueueStore event_id when a notify frame is a wakeup marker."""
+    text = raw_payload.decode("utf-8") if isinstance(raw_payload, (bytes, bytearray, memoryview)) else raw_payload
+    try:
+        decoded = from_json(text)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(decoded, dict) and decoded.get("spilled_to_queue") is True:
+        event_id = decoded.get("event_id")
+        if event_id is not None:
+            return str(event_id)
+    return None
+
+
+def _encode_notify_frame(event_id: str, payload: dict[str, Any], metadata: dict[str, Any] | None) -> str:
+    """Encode an inline notification envelope for NotificationSource delivery."""
+    return encode_notify_payload(event_id, payload, metadata)
+
+
+def _encode_wakeup_frame(event_id: str, channel: str) -> str:
+    """Encode a compact wakeup envelope referencing a spilled EventQueueStore row."""
+    return to_json(
+        {
+            "event_id": event_id,
+            "channel": channel,
+            "wakeup": True,
+            "spilled_to_queue": True,
+        }
+    )
+
+
+def _decode_inline_notify(channel: str, raw_payload: bytes | str) -> EventMessage:
+    """Decode an inline NotificationSource payload into an EventMessage."""
+    text = raw_payload.decode("utf-8") if isinstance(raw_payload, (bytes, bytearray, memoryview)) else raw_payload
+    return decode_notify_payload(channel, text)
+
+
+def _checkpoint_row_params(checkpoint_key: str, channel: str, token: str) -> tuple[str, dict[str, Any]]:
+    """Build the checkpoint event ID and parameter mapping for EventQueueStore persistence."""
+    now = datetime.now(UTC)
+    event_id = _checkpoint_event_id(checkpoint_key, channel)
+    payload_json = to_json(
+        {
+            "checkpoint_key": checkpoint_key,
+            "channel": channel,
+            "resume_token": token,
+            "updated_at": now.isoformat(),
+        }
+    )
+    return event_id, {
+        "event_id": event_id,
+        "channel": _checkpoint_channel(channel),
+        "payload_json": payload_json,
+        "metadata_json": None,
+        "status": _CHECKPOINT_STATUS,
+        "available_at": now,
+        "lease_expires_at": None,
+        "attempts": 0,
+        "created_at": now,
+    }
+
+
+def _decode_checkpoint_rows(rows: Sequence[Any]) -> str | None:
+    """Extract a persisted resume token from EventQueueStore query rows."""
+    if not rows:
+        return None
+    raw = _extract_row_field(rows[0], "payload_json", 0)
+    if raw is None:
+        return None
+    decoded = (
+        from_json(bytes(raw) if isinstance(raw, bytearray) else raw)
+        if isinstance(raw, (str, bytes, bytearray))
+        else raw
+    )
+    if isinstance(decoded, dict) and decoded.get("resume_token") is not None:
+        return str(decoded["resume_token"])
+    return None
+
+
+def _plan_notify_batch(
+    events: Sequence[tuple[str, dict[str, Any], dict[str, Any] | None]],
+    ceiling_bytes: int,
+    *,
+    has_table_queue: bool,
+) -> tuple[list[str], list[tuple[str, str]], list[tuple[int, str, dict[str, Any], dict[str, Any] | None]]]:
+    """Partition batch events into inline notification frames and durable queue spills."""
+    event_ids: list[str] = [""] * len(events)
+    frames: list[tuple[str, str]] = [("", "")] * len(events)
+    spilled: list[tuple[int, str, dict[str, Any], dict[str, Any] | None]] = []
+    for idx, (channel, payload, metadata) in enumerate(events):
+        candidate_id = uuid4().hex
+        if _exceeds_notify_ceiling(candidate_id, payload, metadata, ceiling_bytes):
+            if not has_table_queue:
+                msg = (
+                    "Notification payload exceeds notify_ceiling_bytes and requires "
+                    "a configured BaseEventQueueStore for durable spill"
+                )
+                raise ImproperConfigurationError(msg)
+            spilled.append((idx, channel, payload, metadata))
+        else:
+            event_ids[idx] = candidate_id
+            frames[idx] = (channel, _encode_notify_frame(candidate_id, payload, metadata))
+    return event_ids, frames, spilled

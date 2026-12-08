@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import inspect
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, NotRequired, TypedDict
 
 from anyio import CancelScope
 
@@ -18,8 +17,17 @@ from vertebra.extensions.sqlspec._driver import (
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.bigquery import AsyncBigQueryDriver, SyncBigQueryDriver
-    from vertebra.extensions.sqlspec.adapters.bigquery.config import BigQueryAsyncConfig, BigQuerySyncConfig
     from vertebra.extensions.sqlspec.adapters.bigquery.driver import BigQueryAsyncDriver, BigQuerySyncDriver
+
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncBigQueryDriver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncBigQueryDriver]
+    _SyncSessionBase = _AdapterSyncSessionContext[BigQuerySyncDriver]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[BigQueryAsyncDriver]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
 
 __all__ = (
     "BigQueryAsyncConnectionContext",
@@ -121,6 +129,114 @@ class BigQueryDriverFeatures(TypedDict):
     """Pre-constructed driver or pool instance override."""
 
 
+class BigQuerySyncConnectionContext(_SyncConnectionBase):
+    """Synchronous connection context manager acquiring native BigQuery drivers or tenant leases."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "BigQuery"
+
+    def _on_acquire(self, conn: Any) -> Any:
+        self._ensure_connected_sync(conn)
+        return super()._on_acquire(conn)
+
+    def _reset_conn(self, conn: Any) -> None:
+        self._reset_session_sync(conn)
+
+    @staticmethod
+    def _ensure_connected_sync(conn: Any) -> None:
+        """Connect a synchronous BigQuery native driver if not yet connected."""
+        if conn is None:
+            return
+        connect_fn = getattr(conn, "connect", None)
+        if callable(connect_fn) and _needs_connect(conn):
+            connect_fn()
+
+    @staticmethod
+    def _reset_session_sync(conn: Any) -> None:
+        """Reset active BigQuery session state; no-op on stateless REST connections without a session."""
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if callable(reset_fn):
+            reset_fn()
+            return
+        session_id = getattr(conn, "session_id", None) or getattr(conn, "_session_id", None)
+        if not session_id:
+            return
+        try:
+            if getattr(conn, "_client", None) is not None and callable(getattr(conn, "execute", None)):
+                conn.execute("CALL BQ.ABORT_SESSION(@session_id)", {"session_id": str(session_id)})
+        finally:
+            if hasattr(conn, "_session_id"):
+                conn._session_id = None
+            if hasattr(conn, "_in_transaction"):
+                conn._in_transaction = False
+
+
+class BigQueryAsyncConnectionContext(_AsyncConnectionBase):
+    """Asynchronous connection context manager acquiring native BigQuery drivers or tenant leases."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "BigQuery"
+
+    async def _on_acquire(self, conn: Any) -> Any:
+        await self._ensure_connected_async(conn)
+        return await super()._on_acquire(conn)
+
+    async def _reset_conn(self, conn: Any) -> None:
+        await self._reset_session_async(conn)
+
+    @staticmethod
+    async def _ensure_connected_async(conn: Any) -> None:
+        """Connect an asynchronous BigQuery native driver if not yet connected."""
+        if conn is None:
+            return
+        connect_fn = getattr(conn, "connect", None)
+        if callable(connect_fn) and _needs_connect(conn):
+            res = connect_fn()
+            if inspect.isawaitable(res):
+                await res
+
+    @staticmethod
+    async def _reset_session_async(conn: Any) -> None:
+        """Asynchronously reset active BigQuery session state; no-op on stateless REST connections."""
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if callable(reset_fn):
+            with CancelScope(shield=True):
+                res = reset_fn()
+                if inspect.isawaitable(res):
+                    await res
+            return
+        session_id = getattr(conn, "session_id", None) or getattr(conn, "_session_id", None)
+        if not session_id:
+            return
+        try:
+            if getattr(conn, "_client", None) is not None and callable(getattr(conn, "execute", None)):
+                with CancelScope(shield=True):
+                    res = conn.execute("CALL BQ.ABORT_SESSION(@session_id)", {"session_id": str(session_id)})
+                    if inspect.isawaitable(res):
+                        await res
+        finally:
+            if hasattr(conn, "_session_id"):
+                conn._session_id = None
+            if hasattr(conn, "_in_transaction"):
+                conn._in_transaction = False
+
+
+class BigQuerySyncSessionContext(_SyncSessionBase):
+    """Synchronous session context manager building a fresh `BigQuerySyncDriver` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = BigQuerySyncConnectionContext
+    _engine_label: ClassVar[str] = "BigQuery"
+
+
+class BigQueryAsyncSessionContext(_AsyncSessionBase):
+    """Asynchronous session context manager building a fresh `BigQueryAsyncDriver` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = BigQueryAsyncConnectionContext
+    _engine_label: ClassVar[str] = "BigQuery"
+
+
 def _needs_connect(conn: Any) -> bool:
     """Return whether a native BigQuery driver or shim requires connection initialization."""
     is_connected = getattr(conn, "is_connected", None)
@@ -129,159 +245,3 @@ def _needs_connect(conn: Any) -> bool:
     if getattr(conn, "closed", False):
         return True
     return hasattr(conn, "_client") and getattr(conn, "_client", None) is None
-
-
-def _ensure_connected_sync(conn: Any) -> None:
-    """Connect a synchronous BigQuery native driver if not yet connected."""
-    if conn is None:
-        return
-    connect_fn = getattr(conn, "connect", None)
-    if callable(connect_fn) and _needs_connect(conn):
-        connect_fn()
-
-
-async def _ensure_connected_async(conn: Any) -> None:
-    """Connect an asynchronous BigQuery native driver if not yet connected."""
-    if conn is None:
-        return
-    connect_fn = getattr(conn, "connect", None)
-    if callable(connect_fn) and _needs_connect(conn):
-        res = connect_fn()
-        if inspect.isawaitable(res):
-            await res
-
-
-def _rollback_connection_sync(conn: Any) -> None:
-    """Roll back any active BigQuery session transaction synchronously."""
-    if not getattr(conn, "in_transaction", False):
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        with contextlib.suppress(Exception):
-            rollback_fn()
-
-
-async def _rollback_connection_async(conn: Any) -> None:
-    """Roll back any active BigQuery session transaction asynchronously under cancellation shielding."""
-    if not getattr(conn, "in_transaction", False):
-        return
-    rollback_fn = getattr(conn, "rollback", None)
-    if callable(rollback_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res = rollback_fn()
-            if inspect.isawaitable(res):
-                await res
-
-
-def _reset_session_sync(conn: Any) -> None:
-    """Reset active BigQuery session state safely; no-op on stateless REST connections without a session."""
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        with contextlib.suppress(Exception):
-            reset_fn()
-        return
-    session_id = getattr(conn, "session_id", None) or getattr(conn, "_session_id", None)
-    if not session_id:
-        return
-    try:
-        if getattr(conn, "_client", None) is not None and callable(getattr(conn, "execute", None)):
-            with contextlib.suppress(Exception):
-                conn.execute("CALL BQ.ABORT_SESSION(@session_id)", {"session_id": str(session_id)})
-    finally:
-        if hasattr(conn, "_session_id"):
-            conn._session_id = None
-        if hasattr(conn, "_in_transaction"):
-            conn._in_transaction = False
-
-
-async def _reset_session_async(conn: Any) -> None:
-    """Asynchronously reset active BigQuery session state safely; no-op on stateless REST connections."""
-    reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
-    if callable(reset_fn):
-        with CancelScope(shield=True), contextlib.suppress(Exception):
-            res = reset_fn()
-            if inspect.isawaitable(res):
-                await res
-        return
-    session_id = getattr(conn, "session_id", None) or getattr(conn, "_session_id", None)
-    if not session_id:
-        return
-    try:
-        if getattr(conn, "_client", None) is not None and callable(getattr(conn, "execute", None)):
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                res = conn.execute("CALL BQ.ABORT_SESSION(@session_id)", {"session_id": str(session_id)})
-                if inspect.isawaitable(res):
-                    await res
-    finally:
-        if hasattr(conn, "_session_id"):
-            conn._session_id = None
-        if hasattr(conn, "_in_transaction"):
-            conn._in_transaction = False
-
-
-class BigQuerySyncConnectionContext(_AdapterSyncConnectionContext):
-    """Synchronous connection context manager acquiring native BigQuery drivers or tenant leases."""
-
-    __slots__ = ()
-    _engine_label: ClassVar[str] = "BigQuery"
-
-    def __init__(self, config: BigQuerySyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
-
-    def _on_acquire(self, conn: Any) -> Any:
-        _ensure_connected_sync(conn)
-        return super()._on_acquire(conn)
-
-    def _rollback_conn(self, conn: Any) -> None:
-        _rollback_connection_sync(conn)
-
-    def _reset_conn(self, conn: Any) -> None:
-        _reset_session_sync(conn)
-
-    def __enter__(self) -> SyncBigQueryDriver:
-        return cast("SyncBigQueryDriver", super().__enter__())
-
-
-class BigQueryAsyncConnectionContext(_AdapterAsyncConnectionContext):
-    """Asynchronous connection context manager acquiring native BigQuery drivers or tenant leases."""
-
-    __slots__ = ()
-    _engine_label: ClassVar[str] = "BigQuery"
-
-    def __init__(self, config: BigQueryAsyncConfig, *args: Any, **kwargs: Any) -> None:
-        super().__init__(config, *args, **kwargs)
-
-    async def _on_acquire(self, conn: Any) -> Any:
-        await _ensure_connected_async(conn)
-        return await super()._on_acquire(conn)
-
-    async def _rollback_conn(self, conn: Any) -> None:
-        await _rollback_connection_async(conn)
-
-    async def _reset_conn(self, conn: Any) -> None:
-        await _reset_session_async(conn)
-
-    async def __aenter__(self) -> AsyncBigQueryDriver:
-        return cast("AsyncBigQueryDriver", await super().__aenter__())
-
-
-class BigQuerySyncSessionContext(_AdapterSyncSessionContext):
-    """Synchronous session context manager building a fresh `BigQuerySyncDriver` per session entry."""
-
-    __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext]] = BigQuerySyncConnectionContext
-    _engine_label: ClassVar[str] = "BigQuery"
-
-    def __enter__(self) -> BigQuerySyncDriver:
-        return cast("BigQuerySyncDriver", super().__enter__())
-
-
-class BigQueryAsyncSessionContext(_AdapterAsyncSessionContext):
-    """Asynchronous session context manager building a fresh `BigQueryAsyncDriver` per session entry."""
-
-    __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext]] = BigQueryAsyncConnectionContext
-    _engine_label: ClassVar[str] = "BigQuery"
-
-    async def __aenter__(self) -> BigQueryAsyncDriver:
-        return cast("BigQueryAsyncDriver", await super().__aenter__())

@@ -7,7 +7,7 @@ import importlib
 import sqlite3
 import subprocess
 import sys
-from collections.abc import AsyncGenerator, Callable, Generator, Mapping
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from typing import Any, ClassVar, cast
 
 import pyarrow as pa
@@ -32,14 +32,23 @@ from vertebra._vertebra import IntegrityError as NativeIntegrityError
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
 from vertebra.db.adapters.oracle import AsyncOracleDriver, OracleConfig, SyncOracleDriver
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig, SyncPostgreSQLDriver
+from vertebra.db.adapters.postgres.types import PostgresQueryResult
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.extensions.sqlspec._driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.adapters import (
+    BigQueryAsyncConfig,
+    BigQuerySyncConfig,
+    DuckDBAsyncConfig,
+    DuckDBSyncConfig,
     MySQLAsyncConfig,
     MySQLSyncConfig,
     PostgresAsyncConfig,
     PostgresSyncConfig,
+    SpannerAsyncConfig,
+    SpannerSyncConfig,
+    SQLiteAsyncConfig,
     SQLiteAsyncDriver,
+    SQLiteSyncConfig,
     SQLiteSyncDriver,
 )
 from vertebra.extensions.sqlspec.adapters import (
@@ -1111,6 +1120,43 @@ def test_postgres_config_lazy_adk_store_attr_defers_google_adk_import() -> None:
     subprocess.run([sys.executable, "-c", script], check=True)
 
 
+class _ResettableFakePostgresCluster(FakePostgresCluster):
+    """FakePostgresCluster subclass handling PostgreSQL ``RESET`` control statements in memory."""
+
+    def execute_sql(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | None,
+        *,
+        session_vars: dict[str, str],
+        tx_vars: dict[str, str] | None,
+        in_tx: bool,
+        pid: int,
+        timeout: float | None = None,
+    ) -> PostgresQueryResult:
+        """Record ``RESET ...`` statements and clear session state without passing them to SQLite."""
+        if sql.strip().upper().startswith("RESET "):
+            with self._lock:
+                self.recorded_queries.append((sql, tuple(parameters or ()), timeout))
+                session_vars.clear()
+            return PostgresQueryResult(
+                columns=(),
+                rows=(),
+                affected_rows=0,
+                command_tag="RESET",
+                transaction_status="T" if in_tx else "I",
+            )
+        return super().execute_sql(
+            sql,
+            parameters,
+            session_vars=session_vars,
+            tx_vars=tx_vars,
+            in_tx=in_tx,
+            pid=pid,
+            timeout=timeout,
+        )
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("raise_on_exit", [False, True], ids=["clean-exit", "error-exit"])
@@ -1119,7 +1165,7 @@ async def test_postgres_configs_distinct_sessions_stream_close_and_reset_on_rele
     raise_on_exit: bool,
 ) -> None:
     """PostgresSyncConfig and PostgresAsyncConfig create distinct drivers, close streams, rollback, reset, and mark closed."""
-    cluster = FakePostgresCluster()
+    cluster = _ResettableFakePostgresCluster()
     cluster._conn.execute("CREATE TABLE pg_items (id INTEGER)")
     features: PostgresDriverFeatures = {"reset_session_on_release": True, "pooler_mode": "session"}
     conn_params: PostgresConnectionParams = {
@@ -1227,8 +1273,8 @@ async def test_postgres_provide_session_and_connection_forward_args_and_route_re
     is_async_mode: bool,
 ) -> None:
     """PostgresSyncConfig and PostgresAsyncConfig forward session/connection kwargs, route replicas, and preserve direct state."""
-    primary_cluster = FakePostgresCluster()
-    replica_cluster = FakePostgresCluster()
+    primary_cluster = _ResettableFakePostgresCluster()
+    replica_cluster = _ResettableFakePostgresCluster()
     primary_cluster._conn.execute("CREATE TABLE pg_routes (id INTEGER)")
     replica_cluster._conn.execute("CREATE TABLE pg_routes (id INTEGER)")
     replica_cluster._conn.execute("INSERT INTO pg_routes VALUES (99)")
@@ -1251,7 +1297,7 @@ async def test_postgres_provide_session_and_connection_forward_args_and_route_re
         with spy_sync.provide_session("read-only", timeout=12) as sess_val:
             assert str(sess_val) == "forwarded-sync"
         with spy_sync.provide_connection("direct", isolation="REPEATABLE READ") as conn_val:
-            assert conn_val == "forwarded-sync"
+            assert str(conn_val) == "forwarded-sync"
         assert _PostgresForwardingSpySyncContext.recorded[0][0] == ("read-only",)
         assert _PostgresForwardingSpySyncContext.recorded[0][1]["timeout"] == 12
         assert _PostgresForwardingSpySyncContext.recorded[1][0] == ("direct",)
@@ -1323,7 +1369,7 @@ async def test_postgres_provide_session_and_connection_forward_args_and_route_re
     async with spy_async.provide_session("read-only", timeout=12) as async_sess_val:
         assert str(async_sess_val) == "forwarded-async"
     async with spy_async.provide_connection("direct", isolation="SERIALIZABLE") as async_conn_val:
-        assert async_conn_val == "forwarded-async"
+        assert str(async_conn_val) == "forwarded-async"
     assert _PostgresForwardingSpyAsyncContext.recorded[0][0] == ("read-only",)
     assert _PostgresForwardingSpyAsyncContext.recorded[0][1]["timeout"] == 12
     assert _PostgresForwardingSpyAsyncContext.recorded[1][0] == ("direct",)
@@ -1805,7 +1851,7 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
         assert any("DBMS_SESSION.RESET_PACKAGE" in sql for sql in sql_log)
 
         with cfg.provide_connection() as leased:
-            assert leased is conn
+            assert cast("Any", leased) is conn
             leased.begin()
         assert conn.in_transaction is False
         assert conn.client_identifier is None
@@ -1851,7 +1897,7 @@ async def test_oracle_session_isolation_cleanup_hook_and_reset_on_release(
     assert any("DBMS_SESSION.RESET_PACKAGE" in sql for sql in async_sql_log)
 
     async with async_cfg.provide_connection() as async_leased:
-        assert async_leased is async_conn
+        assert cast("Any", async_leased) is async_conn
         await async_leased.begin()
     assert async_conn.in_transaction is False
     assert async_conn.client_identifier is None
@@ -2628,3 +2674,529 @@ def test_oracle_subclass_overriding_watched_hook_declines_executor(mode: str, ho
     adapter = sub_cls(proxy)
     assert adapter._cache_hit_executor is None
     assert adapter._cache_hit_state is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", ["postgres", "oracle"])
+@pytest.mark.parametrize("is_async_mode", [False, True])
+async def test_postgres_and_oracle_session_cleanup_surfaces_rollback_and_chains_notes(
+    engine: str,
+    is_async_mode: bool,
+) -> None:
+    """Postgres and Oracle session contexts surface rollback failures with engine labels and keep body errors primary."""
+    expected_label = "PostgreSQL" if engine == "postgres" else "Oracle"
+
+    class _SyncRollbackConn:
+        def __init__(self, *, fail_rollback: bool) -> None:
+            self.in_transaction = False
+            self._fail_rollback = fail_rollback
+            self.rollbacks = 0
+
+        def begin(self) -> None:
+            self.in_transaction = True
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+            if self._fail_rollback:
+                raise RuntimeError(f"{engine} sync rollback boom")
+            self.in_transaction = False
+
+        def close(self) -> None:
+            return None
+
+    class _AsyncRollbackConn:
+        def __init__(self, *, fail_rollback: bool) -> None:
+            self.in_transaction = False
+            self._fail_rollback = fail_rollback
+            self.rollbacks = 0
+
+        async def begin(self) -> None:
+            self.in_transaction = True
+
+        async def rollback(self) -> None:
+            self.rollbacks += 1
+            if self._fail_rollback:
+                raise RuntimeError(f"{engine} async rollback boom")
+            self.in_transaction = False
+
+        async def close(self) -> None:
+            return None
+
+    def _build_config(conn: Any) -> Any:
+        if engine == "postgres":
+            pg_params: PostgresConnectionParams = {"dsn": "postgresql://localhost:5432/app"}
+            pg_features: PostgresDriverFeatures = {"reset_session_on_release": True}
+            if is_async_mode:
+                return PostgresAsyncConfig(
+                    pg_params,
+                    connection_instance=conn,
+                    share_pool=False,
+                    driver_features=pg_features,
+                )
+            return PostgresSyncConfig(
+                pg_params,
+                connection_instance=conn,
+                share_pool=False,
+                driver_features=pg_features,
+            )
+        ora_params: OracleConnectionParams = {
+            "host": "ora.internal",
+            "port": 1521,
+            "service_name": "FREEPDB1",
+            "user": "app_user",
+            "password": "test-token-placeholder",
+        }
+        ora_features: OracleDriverFeatures = {"reset_session_on_release": True}
+        if is_async_mode:
+            return OracleAsyncConfig(
+                ora_params,
+                connection_instance=conn,
+                share_pool=False,
+                driver_features=ora_features,
+            )
+        return OracleSyncConfig(
+            ora_params,
+            connection_instance=conn,
+            share_pool=False,
+            driver_features=ora_features,
+        )
+
+    if not is_async_mode:
+        clean_conn = _SyncRollbackConn(fail_rollback=False)
+        clean_cfg = _build_config(clean_conn)
+        with clean_cfg.provide_session() as clean_drv:
+            clean_drv.begin()
+        assert clean_conn.rollbacks == 1
+        assert clean_conn.in_transaction is False
+
+        fail_only_conn = _SyncRollbackConn(fail_rollback=True)
+        fail_only_cfg = _build_config(fail_only_conn)
+        with (
+            pytest.raises(RuntimeError, match=f"{engine} sync rollback boom") as rb_exc_info,
+            fail_only_cfg.provide_session() as fail_drv,
+        ):
+            fail_drv.begin()
+        assert any(expected_label in note for note in (rb_exc_info.value.__notes__ or []))
+
+        body_and_rb_conn = _SyncRollbackConn(fail_rollback=True)
+        body_and_rb_cfg = _build_config(body_and_rb_conn)
+        with (
+            pytest.raises(ValueError, match="body boom") as body_exc_info,
+            body_and_rb_cfg.provide_session() as body_drv,
+        ):
+            body_drv.begin()
+            raise ValueError("body boom")
+        notes = body_exc_info.value.__notes__ or []
+        assert any(expected_label in note and f"{engine} sync rollback boom" in note for note in notes)
+        return
+
+    clean_async_conn = _AsyncRollbackConn(fail_rollback=False)
+    clean_async_cfg = _build_config(clean_async_conn)
+    async with clean_async_cfg.provide_session() as clean_async_drv:
+        await clean_async_drv.begin()
+    assert clean_async_conn.rollbacks == 1
+    assert clean_async_conn.in_transaction is False
+
+    fail_async_conn = _AsyncRollbackConn(fail_rollback=True)
+    fail_async_cfg = _build_config(fail_async_conn)
+    with pytest.raises(RuntimeError, match=f"{engine} async rollback boom") as async_rb_exc_info:
+        async with fail_async_cfg.provide_session() as fail_async_drv:
+            await fail_async_drv.begin()
+    assert any(expected_label in note for note in (async_rb_exc_info.value.__notes__ or []))
+
+    body_async_conn = _AsyncRollbackConn(fail_rollback=True)
+    body_async_cfg = _build_config(body_async_conn)
+    with pytest.raises(ValueError, match="async body boom") as async_body_exc_info:
+        async with body_async_cfg.provide_session() as body_async_drv:
+            await body_async_drv.begin()
+            raise ValueError("async body boom")
+    async_notes = async_body_exc_info.value.__notes__ or []
+    assert any(expected_label in note and f"{engine} async rollback boom" in note for note in async_notes)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", ["postgres", "oracle", "sqlite", "duckdb", "bigquery", "spanner"])
+@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
+async def test_five_engines_connection_and_spanner_session_strict_cleanup_never_swallows_errors(
+    engine: str,
+    is_async_mode: bool,
+) -> None:
+    """Postgres, Oracle, SQLite, DuckDB, BigQuery, and Spanner surface rollback/reset failures and chain body errors."""
+    label_map = {
+        "postgres": "PostgreSQL",
+        "oracle": "Oracle",
+        "sqlite": "SQLite",
+        "duckdb": "DuckDB",
+        "bigquery": "BigQuery",
+        "spanner": "Spanner",
+    }
+    expected_label = label_map[engine]
+
+    class _SyncFailingCleanupConn:
+        def __init__(self, *, fail_rollback: bool = False, fail_reset: bool = False) -> None:
+            self.in_transaction = False
+            self.is_connected = True
+            self._fail_rollback = fail_rollback
+            self._fail_reset = fail_reset
+
+        def begin(self) -> None:
+            self.in_transaction = True
+
+        def rollback(self) -> None:
+            if self._fail_rollback:
+                raise RuntimeError(f"{engine} sync conn rollback boom")
+            self.in_transaction = False
+
+        def reset_session(self) -> None:
+            if self._fail_reset:
+                raise RuntimeError(f"{engine} sync conn reset boom")
+
+        def close(self) -> None:
+            return None
+
+    class _AsyncFailingCleanupConn:
+        def __init__(self, *, fail_rollback: bool = False, fail_reset: bool = False) -> None:
+            self.in_transaction = False
+            self.is_connected = True
+            self._fail_rollback = fail_rollback
+            self._fail_reset = fail_reset
+
+        async def begin(self) -> None:
+            self.in_transaction = True
+
+        async def rollback(self) -> None:
+            if self._fail_rollback:
+                raise RuntimeError(f"{engine} async conn rollback boom")
+            self.in_transaction = False
+
+        async def reset_session(self) -> None:
+            if self._fail_reset:
+                raise RuntimeError(f"{engine} async conn reset boom")
+
+        async def close(self) -> None:
+            return None
+
+    def _make_config(conn: Any) -> Any:
+        if engine == "postgres":
+            pg_params: PostgresConnectionParams = {"dsn": "postgresql://localhost:5432/app"}
+            pg_features: PostgresDriverFeatures = {"reset_session_on_release": True}
+            if is_async_mode:
+                return PostgresAsyncConfig(
+                    pg_params, connection_instance=conn, share_pool=False, driver_features=pg_features
+                )
+            return PostgresSyncConfig(
+                pg_params, connection_instance=conn, share_pool=False, driver_features=pg_features
+            )
+        if engine == "oracle":
+            ora_params: OracleConnectionParams = {
+                "host": "ora.internal",
+                "port": 1521,
+                "service_name": "FREEPDB1",
+                "user": "app_user",
+                "password": "test-token-placeholder",
+            }
+            ora_features: OracleDriverFeatures = {"reset_session_on_release": True}
+            if is_async_mode:
+                return OracleAsyncConfig(
+                    ora_params, connection_instance=conn, share_pool=False, driver_features=ora_features
+                )
+            return OracleSyncConfig(
+                ora_params, connection_instance=conn, share_pool=False, driver_features=ora_features
+            )
+        if engine == "sqlite":
+            if is_async_mode:
+                async_sqlite_cfg = SQLiteAsyncConfig(
+                    database=":memory:",
+                    share_pool=False,
+                    reset_session_on_release=True,
+                )
+                async_sqlite_cfg.connection_instance = conn
+                return async_sqlite_cfg
+            sync_sqlite_cfg = SQLiteSyncConfig(
+                database=":memory:",
+                share_pool=False,
+                reset_session_on_release=True,
+            )
+            sync_sqlite_cfg.connection_instance = conn
+            return sync_sqlite_cfg
+        if engine == "duckdb":
+            if is_async_mode:
+                return DuckDBAsyncConfig(
+                    database=":memory:duck_strict_async",
+                    connection_instance=conn,
+                    share_pool=False,
+                    reset_session_on_release=True,
+                )
+            return DuckDBSyncConfig(
+                database=":memory:duck_strict_sync",
+                connection_instance=conn,
+                share_pool=False,
+                reset_session_on_release=True,
+            )
+        if engine == "bigquery":
+            if is_async_mode:
+                return BigQueryAsyncConfig(
+                    project_id="proj-bq",
+                    dataset_id="ds_bq",
+                    connection_instance=conn,
+                    share_pool=False,
+                    reset_session_on_release=True,
+                )
+            return BigQuerySyncConfig(
+                project_id="proj-bq",
+                dataset_id="ds_bq",
+                connection_instance=conn,
+                share_pool=False,
+                reset_session_on_release=True,
+            )
+        if is_async_mode:
+            return SpannerAsyncConfig(
+                project_id="proj-sp",
+                instance_id="inst-sp",
+                database_id="db-sp",
+                connection_instance=conn,
+                share_pool=False,
+                reset_session_on_release=True,
+            )
+        return SpannerSyncConfig(
+            project_id="proj-sp",
+            instance_id="inst-sp",
+            database_id="db-sp",
+            connection_instance=conn,
+            share_pool=False,
+            reset_session_on_release=True,
+        )
+
+    if not is_async_mode:
+        rb_conn = _SyncFailingCleanupConn(fail_rollback=True)
+        with (
+            pytest.raises(RuntimeError, match=f"{engine} sync conn rollback boom") as rb_info,
+            _make_config(rb_conn).provide_connection() as leased,
+        ):
+            leased.begin()
+        assert any(expected_label in note for note in (rb_info.value.__notes__ or []))
+
+        reset_conn = _SyncFailingCleanupConn(fail_reset=True)
+        with (
+            pytest.raises(RuntimeError, match=f"{engine} sync conn reset boom") as reset_info,
+            _make_config(reset_conn).provide_connection(),
+        ):
+            pass
+        assert any(expected_label in note for note in (reset_info.value.__notes__ or []))
+
+        body_conn = _SyncFailingCleanupConn(fail_rollback=True, fail_reset=True)
+        with (
+            pytest.raises(ValueError, match="body boom") as body_info,
+            _make_config(body_conn).provide_connection() as leased,
+        ):
+            leased.begin()
+            raise ValueError("body boom")
+        body_notes = body_info.value.__notes__ or []
+        assert any(expected_label in note and "rollback boom" in note for note in body_notes)
+        assert any(expected_label in note and "reset boom" in note for note in body_notes)
+
+        if engine == "spanner":
+            sp_sess_conn = _SyncFailingCleanupConn(fail_rollback=True)
+            with (
+                pytest.raises(RuntimeError, match="spanner sync conn rollback boom") as sp_info,
+                _make_config(sp_sess_conn).provide_session() as sp_drv,
+            ):
+                sp_drv.begin()
+            assert any("Spanner" in note for note in (sp_info.value.__notes__ or []))
+
+            sp_tx_conn = _SyncFailingCleanupConn(fail_rollback=True)
+            with (
+                pytest.raises(ValueError, match="spanner tx body boom") as sp_body_info,
+                _make_config(sp_tx_conn).provide_session(transaction=True),
+            ):
+                raise ValueError("spanner tx body boom")
+            assert any("Spanner" in note and "rollback boom" in note for note in (sp_body_info.value.__notes__ or []))
+        return
+
+    async_rb_conn = _AsyncFailingCleanupConn(fail_rollback=True)
+    with pytest.raises(RuntimeError, match=f"{engine} async conn rollback boom") as async_rb_info:
+        async with _make_config(async_rb_conn).provide_connection() as async_leased:
+            await async_leased.begin()
+    assert any(expected_label in note for note in (async_rb_info.value.__notes__ or []))
+
+    async_reset_conn = _AsyncFailingCleanupConn(fail_reset=True)
+    with pytest.raises(RuntimeError, match=f"{engine} async conn reset boom") as async_reset_info:
+        async with _make_config(async_reset_conn).provide_connection():
+            pass
+    assert any(expected_label in note for note in (async_reset_info.value.__notes__ or []))
+
+    async_body_conn = _AsyncFailingCleanupConn(fail_rollback=True, fail_reset=True)
+    with pytest.raises(ValueError, match="async body boom") as async_body_info:
+        async with _make_config(async_body_conn).provide_connection() as async_leased:
+            await async_leased.begin()
+            raise ValueError("async body boom")
+    async_body_notes = async_body_info.value.__notes__ or []
+    assert any(expected_label in note and "rollback boom" in note for note in async_body_notes)
+    assert any(expected_label in note and "reset boom" in note for note in async_body_notes)
+
+    if engine == "spanner":
+        sp_async_conn = _AsyncFailingCleanupConn(fail_rollback=True)
+        with pytest.raises(RuntimeError, match="spanner async conn rollback boom") as sp_async_info:
+            async with _make_config(sp_async_conn).provide_session() as sp_async_drv:
+                await sp_async_drv.begin()
+        assert any("Spanner" in note for note in (sp_async_info.value.__notes__ or []))
+
+        sp_async_tx_conn = _AsyncFailingCleanupConn(fail_rollback=True)
+        with pytest.raises(ValueError, match="spanner async tx body boom") as sp_async_body_info:
+            async with _make_config(sp_async_tx_conn).provide_session(transaction=True):
+                raise ValueError("spanner async tx body boom")
+        assert any("Spanner" in note and "rollback boom" in note for note in (sp_async_body_info.value.__notes__ or []))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async_mode", [False, True], ids=["sync", "async"])
+async def test_duckdb_connection_sql_reset_stages_surface_and_chain_errors(is_async_mode: bool) -> None:
+    """DuckDB sync and async SQL reset stages run completely, surface cleanup errors, and attach notes on body failure."""
+
+    class _SyncDuckResetConn:
+        def __init__(self, *, fail_baseline: bool = False) -> None:
+            self.closed = False
+            self.in_transaction = False
+            self.executed: list[str] = []
+            self._fail_baseline = fail_baseline
+            self._baseline_captured = False
+
+        def select(self, sql: str) -> list[dict[str, Any]]:
+            if "duckdb_databases()" in sql:
+                if self._fail_baseline:
+                    raise RuntimeError("duckdb sync baseline boom")
+                if not self._baseline_captured:
+                    self._baseline_captured = True
+                    return [{"database_name": "memory"}]
+                return [{"database_name": "memory"}, {"database_name": "extra_db"}]
+            if "current_database()" in sql:
+                return [{"db": "memory"}]
+            if "duckdb_tables()" in sql:
+                return [{"table_name": "tmp_tbl"}]
+            return []
+
+        def execute(self, sql: str) -> None:
+            self.executed.append(sql)
+            if "DROP TABLE" in sql:
+                raise RuntimeError("duckdb sync temp table drop boom")
+            if "DETACH DATABASE" in sql:
+                raise RuntimeError("duckdb sync detach boom")
+
+    class _AsyncDuckResetConn:
+        def __init__(self, *, fail_baseline: bool = False) -> None:
+            self.closed = False
+            self.in_transaction = False
+            self.executed: list[str] = []
+            self._fail_baseline = fail_baseline
+            self._baseline_captured = False
+
+        async def select(self, sql: str) -> list[dict[str, Any]]:
+            if "duckdb_databases()" in sql:
+                if self._fail_baseline:
+                    raise RuntimeError("duckdb async baseline boom")
+                if not self._baseline_captured:
+                    self._baseline_captured = True
+                    return [{"database_name": "memory"}]
+                return [{"database_name": "memory"}, {"database_name": "extra_db"}]
+            if "current_database()" in sql:
+                return [{"db": "memory"}]
+            if "duckdb_tables()" in sql:
+                return [{"table_name": "tmp_tbl"}]
+            return []
+
+        async def execute(self, sql: str) -> None:
+            self.executed.append(sql)
+            if "DROP TABLE" in sql:
+                raise RuntimeError("duckdb async temp table drop boom")
+            if "DETACH DATABASE" in sql:
+                raise RuntimeError("duckdb async detach boom")
+
+    if not is_async_mode:
+        conn = _SyncDuckResetConn()
+        cfg = DuckDBSyncConfig(
+            database=":memory:duck_sql_reset_sync",
+            connection_instance=conn,
+            share_pool=False,
+            reset_session_on_release=True,
+        )
+        with (
+            pytest.raises(RuntimeError, match="duckdb sync temp table drop boom") as clean_exit_info,
+            cfg.provide_connection(),
+        ):
+            pass
+        assert "RESET search_path" in conn.executed
+        assert any("DETACH DATABASE" in stmt for stmt in conn.executed)
+        clean_notes = clean_exit_info.value.__notes__ or []
+        assert any("temp table cleanup failed" in note for note in clean_notes)
+        assert any("duckdb sync detach boom" in note for note in clean_notes)
+
+        conn_body = _SyncDuckResetConn()
+        cfg_body = DuckDBSyncConfig(
+            database=":memory:duck_sql_reset_body_sync",
+            connection_instance=conn_body,
+            share_pool=False,
+            reset_session_on_release=True,
+        )
+        with (
+            pytest.raises(ValueError, match="duckdb sync body boom") as body_info,
+            cfg_body.provide_connection(),
+        ):
+            raise ValueError("duckdb sync body boom")
+        assert "RESET search_path" in conn_body.executed
+        body_notes = body_info.value.__notes__ or []
+        assert any("DuckDB session reset failed" in note and "temp table drop boom" in note for note in body_notes)
+
+        bad_baseline_cfg = DuckDBSyncConfig(
+            database=":memory:duck_bad_baseline_sync",
+            connection_instance=_SyncDuckResetConn(fail_baseline=True),
+            share_pool=False,
+            reset_session_on_release=True,
+        )
+        with (
+            pytest.raises(RuntimeError, match="duckdb sync baseline boom"),
+            bad_baseline_cfg.provide_connection(),
+        ):
+            pass
+        return
+
+    aconn = _AsyncDuckResetConn()
+    acfg = DuckDBAsyncConfig(
+        database=":memory:duck_sql_reset_async",
+        connection_instance=aconn,
+        share_pool=False,
+        reset_session_on_release=True,
+    )
+    with pytest.raises(RuntimeError, match="duckdb async temp table drop boom") as async_clean_info:
+        async with acfg.provide_connection():
+            pass
+    assert "RESET search_path" in aconn.executed
+    assert any("DETACH DATABASE" in stmt for stmt in aconn.executed)
+    async_clean_notes = async_clean_info.value.__notes__ or []
+    assert any("async temp table cleanup failed" in note for note in async_clean_notes)
+    assert any("duckdb async detach boom" in note for note in async_clean_notes)
+
+    aconn_body = _AsyncDuckResetConn()
+    acfg_body = DuckDBAsyncConfig(
+        database=":memory:duck_sql_reset_body_async",
+        connection_instance=aconn_body,
+        share_pool=False,
+        reset_session_on_release=True,
+    )
+    with pytest.raises(ValueError, match="duckdb async body boom") as async_body_info:
+        async with acfg_body.provide_connection():
+            raise ValueError("duckdb async body boom")
+    assert "RESET search_path" in aconn_body.executed
+    async_body_notes = async_body_info.value.__notes__ or []
+    assert any(
+        "DuckDB async session reset failed" in note and "temp table drop boom" in note for note in async_body_notes
+    )
+
+    bad_async_baseline_cfg = DuckDBAsyncConfig(
+        database=":memory:duck_bad_baseline_async",
+        connection_instance=_AsyncDuckResetConn(fail_baseline=True),
+        share_pool=False,
+        reset_session_on_release=True,
+    )
+    with pytest.raises(RuntimeError, match="duckdb async baseline boom"):
+        async with bad_async_baseline_cfg.provide_connection():
+            pass

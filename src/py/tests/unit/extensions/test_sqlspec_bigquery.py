@@ -121,7 +121,8 @@ class _InMemoryBigQueryEngine:
             if upper.startswith("UPDATE "):
                 sid = str(params["id"])
                 if sid in self.sessions:
-                    self.sessions[sid]["state"] = params["state"]
+                    if "state" in params:
+                        self.sessions[sid]["state"] = params["state"]
                     self.sessions[sid]["update_time"] = params["update_time"]
                     return 1
                 return 0
@@ -1736,6 +1737,16 @@ def test_bigquery_adk_stores_subclass_upstream_no_python_ranking_and_require_goo
     ):
         assert "__slots__" in store_cls.__dict__
 
+    for store_cls in (BigQuerySyncADKStore, BigQueryAsyncADKStore):
+        for hoisted_method in (
+            "create_session",
+            "get_session",
+            "append_event_and_update_state",
+            "get_app_state",
+            "get_user_state",
+        ):
+            assert hoisted_method not in store_cls.__dict__
+
     expected_keys = {
         "retention",
         "enable_memory",
@@ -1832,6 +1843,46 @@ async def test_bigquery_adk_state_deltas_sql_ranking_partition_filter_and_owner_
         }
         assert await adk_store.get_app_state("agent-app") == {"app:theme": "dark", "app:tier": "pro"}
         assert await adk_store.get_user_state("agent-app", "user-a") == {"user:lang": "en", "user:tz": "UTC"}
+        renewed_async = await adk_store.get_session("agent-app", "user-a", "sess-delta", renew_for=60)
+        assert renewed_async is not None
+        assert renewed_async["state"] == {"local": "v2"}
+        with pytest.raises(ValueError, match="event_record scope") as bq_async_scope_exc:
+            await adk_store.append_event_and_update_state(
+                {
+                    "id": "ev-bad",
+                    "app_name": "other-app",
+                    "user_id": "user-a",
+                    "session_id": "sess-delta",
+                    "invocation_id": "inv-bad",
+                    "timestamp": datetime.now(UTC),
+                    "event_data": {},
+                },
+                "agent-app",
+                "user-a",
+                "sess-delta",
+                state={},
+            )
+        assert str(bq_async_scope_exc.value) == (
+            "event_record scope ('other-app', 'user-a', 'sess-delta') "
+            "does not match ('agent-app', 'user-a', 'sess-delta')"
+        )
+        with pytest.raises(ValueError, match="not found during append_event_and_update_state") as bq_async_missing_exc:
+            await adk_store.append_event_and_update_state(
+                {
+                    "id": "ev-miss",
+                    "app_name": "agent-app",
+                    "user_id": "user-a",
+                    "session_id": "missing-sess",
+                    "invocation_id": "inv-miss",
+                    "timestamp": datetime.now(UTC),
+                    "event_data": {},
+                },
+                "agent-app",
+                "user-a",
+                "missing-sess",
+                state={},
+            )
+        assert str(bq_async_missing_exc.value) == "Session missing-sess not found during append_event_and_update_state."
     else:
         cfg = BigQuerySyncConfig(
             project_id="test-proj",
@@ -1879,6 +1930,46 @@ async def test_bigquery_adk_state_deltas_sql_ranking_partition_filter_and_owner_
         }
         assert adk_store.get_app_state("agent-app") == {"app:theme": "dark", "app:tier": "pro"}
         assert adk_store.get_user_state("agent-app", "user-a") == {"user:lang": "en", "user:tz": "UTC"}
+        renewed_sync = adk_store.get_session("agent-app", "user-a", "sess-delta", renew_for=60)
+        assert renewed_sync is not None
+        assert renewed_sync["state"] == {"local": "v2"}
+        with pytest.raises(ValueError, match="event_record scope") as bq_sync_scope_exc:
+            adk_store.append_event_and_update_state(
+                {
+                    "id": "ev-bad",
+                    "app_name": "other-app",
+                    "user_id": "user-a",
+                    "session_id": "sess-delta",
+                    "invocation_id": "inv-bad",
+                    "timestamp": datetime.now(UTC),
+                    "event_data": {},
+                },
+                "agent-app",
+                "user-a",
+                "sess-delta",
+                state={},
+            )
+        assert str(bq_sync_scope_exc.value) == (
+            "event_record scope ('other-app', 'user-a', 'sess-delta') "
+            "does not match ('agent-app', 'user-a', 'sess-delta')"
+        )
+        with pytest.raises(ValueError, match="not found during append_event_and_update_state") as bq_sync_missing_exc:
+            adk_store.append_event_and_update_state(
+                {
+                    "id": "ev-miss",
+                    "app_name": "agent-app",
+                    "user_id": "user-a",
+                    "session_id": "missing-sess",
+                    "invocation_id": "inv-miss",
+                    "timestamp": datetime.now(UTC),
+                    "event_data": {},
+                },
+                "agent-app",
+                "user-a",
+                "missing-sess",
+                state={},
+            )
+        assert str(bq_sync_missing_exc.value) == "Session missing-sess not found during append_event_and_update_state."
 
     t0 = datetime(2026, 11, 17, 1, 0, tzinfo=UTC)
     t1 = datetime(2026, 11, 17, 2, 0, tzinfo=UTC)

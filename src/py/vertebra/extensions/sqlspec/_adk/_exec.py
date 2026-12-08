@@ -1,0 +1,329 @@
+"""Shared SQL execution plans, helper functions, transaction contexts, and hook mixin for ADK stores."""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any, ClassVar, cast
+
+from sqlspec.utils.serializers import from_json
+
+if TYPE_CHECKING:
+    from typing import Protocol
+
+    from sqlspec.config import DatabaseConfigProtocol
+    from sqlspec.extensions.adk import StoredEvent
+
+    class _SyncMissingTableDecorator(Protocol):
+        def __call__[F: Callable[..., Any]](self, func: F) -> F: ...
+
+    class _AsyncMissingTableDecorator(Protocol):
+        def __call__[F: Callable[..., Awaitable[Any]]](self, func: F) -> F: ...
+
+
+__all__ = (
+    "ADKCreateSessionPlan",
+    "ADKParams",
+    "ADKRowWritePlan",
+    "ReturningStatement",
+    "WriteStatement",
+    "WriteThenSelectStatements",
+    "adk_bind_args",
+    "adk_settings",
+    "decode_json_dict",
+    "ensure_utc",
+    "explicit_write_tx_async",
+    "explicit_write_tx_sync",
+    "implicit_write_tx_async",
+    "implicit_write_tx_sync",
+    "is_renewal_requested",
+    "item_embedding",
+    "resolve_json_codecs",
+    "returns_when_table_missing",
+    "returns_when_table_missing_async",
+    "rows_affected",
+    "validate_event_scope",
+)
+
+type ADKParams = Sequence[Any] | Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ReturningStatement:
+    """Single SQL write statement returning the affected row via ``RETURNING``."""
+
+    sql: str
+    params: ADKParams
+
+
+@dataclass(frozen=True, slots=True)
+class WriteThenSelectStatements:
+    """Two-step SQL plan executing a write statement followed by a row re-select."""
+
+    write_sql: str
+    write_params: ADKParams
+    select_sql: str
+    select_params: ADKParams
+
+
+@dataclass(frozen=True, slots=True)
+class WriteStatement:
+    """Single SQL write statement without an inline ``RETURNING`` or re-select row."""
+
+    sql: str
+    params: ADKParams
+
+
+type ADKRowWritePlan = ReturningStatement | WriteThenSelectStatements
+type ADKCreateSessionPlan = ReturningStatement | WriteThenSelectStatements | WriteStatement
+
+
+def adk_settings(config: DatabaseConfigProtocol[Any, Any, Any]) -> dict[str, Any]:
+    """Extract ``extension_config['adk']`` as a mutable dictionary."""
+    adk = config.extension_config.get("adk")
+    return dict(adk) if adk else {}
+
+
+def resolve_json_codecs(
+    config: DatabaseConfigProtocol[Any, Any, Any],
+    *,
+    default_serializer: Any = None,
+    default_deserializer: Any = None,
+) -> tuple[Any, Any]:
+    """Resolve optional JSON serializer and deserializer hooks from driver features."""
+    features = getattr(config, "driver_features", None)
+    if not isinstance(features, Mapping):
+        return default_serializer, default_deserializer
+    serializer = features.get("json_serializer")
+    deserializer = features.get("json_deserializer")
+    return (
+        serializer if callable(serializer) else default_serializer,
+        deserializer if callable(deserializer) else default_deserializer,
+    )
+
+
+def decode_json_dict(value: Any, *, deserializer: Any = None) -> dict[str, Any]:
+    """Decode a JSON string, bytes, or mapping payload into a mutable dictionary."""
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, bytes | bytearray | memoryview):
+        value = bytes(value).decode("utf-8")
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return {}
+        loader = deserializer if callable(deserializer) else from_json
+        parsed = loader(stripped)
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    return dict(value) if hasattr(value, "items") else {}
+
+
+def item_embedding(item: Mapping[str, Any]) -> Sequence[float] | None:
+    """Extract an embedding sequence from a decoded memory entry when present."""
+    raw = item.get("embedding")
+    if isinstance(raw, Sequence) and not isinstance(raw, str | bytes | bytearray):
+        return raw
+    return None
+
+
+def ensure_utc(value: Any) -> datetime:
+    """Normalize a database datetime or ISO string into an aware UTC datetime."""
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    if value is None:
+        return datetime.now(UTC)
+    parsed = datetime.fromisoformat(str(value))
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def adk_bind_args(params: Any = None, *, unpack: bool = True) -> tuple[Any, ...]:
+    """Normalize ADK SQL parameters into positional arguments for driver calls."""
+    if params is None:
+        return ()
+    if unpack and isinstance(params, tuple | list):
+        return tuple(params)
+    return (params,)
+
+
+def is_renewal_requested(renew_for: int | timedelta | None) -> bool:
+    """Return whether a ``renew_for`` argument specifies a positive sliding-expiration renewal."""
+    if renew_for is None:
+        return False
+    if isinstance(renew_for, timedelta):
+        return renew_for.total_seconds() > 0
+    return renew_for > 0
+
+
+def validate_event_scope(event_record: StoredEvent, app_name: str, user_id: str, session_id: str) -> None:
+    """Validate that an ADK event record matches the target session identifiers."""
+    if (event_record["app_name"], event_record["user_id"], event_record["session_id"]) != (
+        app_name,
+        user_id,
+        session_id,
+    ):
+        msg = "event_record scope does not match target session arguments."
+        raise ValueError(msg)
+
+
+def rows_affected(result: Any) -> int:
+    """Extract normalized non-negative integer row count from a driver execution result."""
+    return int(getattr(result, "rows_affected", 0) or 0)
+
+
+@contextlib.contextmanager
+def implicit_write_tx_sync(driver: Any, commit: Callable[[Any], None]) -> Generator[None, None, None]:
+    """Commit a synchronous driver transaction after the block succeeds without explicit ``begin``."""
+    yield
+    commit(driver)
+
+
+@contextlib.asynccontextmanager
+async def implicit_write_tx_async(driver: Any, commit: Callable[[Any], Awaitable[None]]) -> AsyncGenerator[None, None]:
+    """Commit an asynchronous driver transaction after the block succeeds without explicit ``begin``."""
+    yield
+    await commit(driver)
+
+
+@contextlib.contextmanager
+def explicit_write_tx_sync(driver: Any, commit: Callable[[Any], None]) -> Generator[None, None, None]:
+    """Run synchronous statements inside an explicit ``begin`` / ``commit`` / ``rollback`` boundary."""
+    driver.begin()
+    try:
+        yield
+        commit(driver)
+    except BaseException as exc:
+        try:
+            driver.rollback()
+        except Exception as rb_exc:
+            exc.add_note(f"rollback failed: {rb_exc!r}")
+        raise
+
+
+@contextlib.asynccontextmanager
+async def explicit_write_tx_async(driver: Any, commit: Callable[[Any], Awaitable[None]]) -> AsyncGenerator[None, None]:
+    """Run asynchronous statements inside an explicit ``begin`` / ``commit`` / ``rollback`` boundary."""
+    await driver.begin()
+    try:
+        yield
+        await commit(driver)
+    except BaseException as exc:
+        try:
+            await driver.rollback()
+        except Exception as rb_exc:
+            exc.add_note(f"rollback failed: {rb_exc!r}")
+        raise
+
+
+def returns_when_table_missing(default: Any) -> _SyncMissingTableDecorator:
+    """Decorate a sync ADK store method to return ``default`` when its table is missing.
+
+    If ``default`` is callable, it is invoked per missing-table error so mutable
+    defaults such as ``list`` or ``dict`` are never shared across calls. Mutable
+    ``list``, ``dict``, and ``set`` instances are shallow-copied for the same reason.
+    """
+
+    def decorator[F: Callable[..., Any]](func: F) -> F:
+        @functools.wraps(func)
+        def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return func(self, *args, **kwargs)
+            except Exception as exc:
+                if self._is_table_missing(exc):
+                    return _resolve_missing_table_default(default)
+                raise
+
+        return cast("F", wrapper)
+
+    return decorator
+
+
+def returns_when_table_missing_async(default: Any) -> _AsyncMissingTableDecorator:
+    """Decorate an async ADK store method to return ``default`` when its table is missing.
+
+    If ``default`` is callable, it is invoked per missing-table error so mutable
+    defaults such as ``list`` or ``dict`` are never shared across calls. Mutable
+    ``list``, ``dict``, and ``set`` instances are shallow-copied for the same reason.
+    """
+
+    def decorator[F: Callable[..., Awaitable[Any]]](func: F) -> F:
+        @functools.wraps(func)
+        async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return await func(self, *args, **kwargs)
+            except Exception as exc:
+                if self._is_table_missing(exc):
+                    return _resolve_missing_table_default(default)
+                raise
+
+        return cast("F", wrapper)
+
+    return decorator
+
+
+def _resolve_missing_table_default(default: Any) -> Any:
+    if callable(default):
+        return default()
+    if isinstance(default, list | dict | set):
+        return default.copy()
+    return default
+
+
+class _ADKAdapterHooksMixin:
+    """Shared declarative driver and dialect hook interface for ADK store bases."""
+
+    __slots__ = ()
+
+    _commit_after_write: ClassVar[bool] = True
+    _unpack_params: ClassVar[bool] = True
+    _write_session_kwargs_map: ClassVar[dict[str, Any]] = {}
+    _read_session_kwargs_map: ClassVar[dict[str, Any]] = {}
+
+    if TYPE_CHECKING:
+        _config: Any
+        _json_deserializer: Any
+        _json_serializer: Any
+
+    def _init_common(self, config: Any) -> None:
+        """Resolve optional JSON serializer and deserializer codecs from ``config``."""
+        self._json_serializer, self._json_deserializer = resolve_json_codecs(config)
+
+    def _is_table_missing(self, exc: Exception) -> bool:
+        """Return whether ``exc`` indicates an absent ADK table for this dialect."""
+        return False
+
+    def _prepare_driver_sync(self, driver: Any) -> None:
+        """Apply optional per-session driver setup before synchronous statements run."""
+
+    async def _prepare_driver_async(self, driver: Any) -> None:
+        """Apply optional per-session driver setup before asynchronous statements run."""
+
+    def _commit_sync(self, driver: Any) -> None:
+        """Commit the active driver transaction when the dialect commits explicit writes."""
+        if self._commit_after_write:
+            driver.commit()
+
+    async def _commit_async(self, driver: Any) -> None:
+        """Asynchronously commit the active driver transaction when enabled for the dialect."""
+        if self._commit_after_write:
+            await driver.commit()
+
+    def _row_field(self, row: Any, name: str, index: int = 0) -> Any:
+        """Extract a scalar column value by mapping key or positional tuple index."""
+        if isinstance(row, Mapping):
+            if name in row:
+                return row[name]
+            lowered = name.lower()
+            if lowered in row:
+                return row[lowered]
+            upper = name.upper()
+            if upper in row:
+                return row[upper]
+            return None
+        if isinstance(row, Sequence) and not isinstance(row, str | bytes | bytearray):
+            return row[index] if index < len(row) else None
+        return getattr(row, name, None)

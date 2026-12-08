@@ -47,58 +47,19 @@ class BigQueryEventQueueStore(BaseEventQueueStore[Any]):
         }
     )
 
-    def _events_extension_config(self) -> dict[str, Any]:
-        ext = getattr(self._config, "extension_config", {})
-        if isinstance(ext, dict):
-            events_cfg = ext.get("events", {})
-            if isinstance(events_cfg, dict):
-                return dict(events_cfg)
-        return {}
-
-    def _qualified_table(self) -> str:
-        return qualify_store_table(self._config, self.table_name)
-
     def get_schema_targets(self) -> list[SchemaTarget]:
         """Return dataset-qualified ``SchemaTarget`` definitions for the BigQuery event queue table."""
         return [SchemaTarget.from_ddl(self._qualified_table(), self.create_statements()[0], dialect=self.dialect)]
 
-    def _index_ddl(self) -> str | None:
-        """Return ``None`` because BigQuery uses clustering instead of secondary B-tree indexes."""
-        return None
-
     def reconcile_companion_objects_sync(self, driver: Any) -> None:
         """No-op companion reconciliation because BigQuery declares clustering in table DDL."""
-        _ = driver
 
     async def reconcile_companion_objects_async(self, driver: Any) -> None:
         """No-op async companion reconciliation because BigQuery declares clustering in table DDL."""
-        _ = driver
 
     def downgrade_drops(self) -> list[DropStatement]:
         """Return BigQuery ``DROP TABLE IF EXISTS`` downgrade statements for the event queue table."""
         return [DropStatement(statement) for statement in self.drop_statements()]
-
-    def _column_types(self) -> tuple[str, str, str]:
-        """Return ``(payload_type, metadata_type, timestamp_type)`` for GoogleSQL event tables."""
-        return "JSON", "JSON", "TIMESTAMP"
-
-    def _string_type(self, length: int) -> str:
-        """Return the GoogleSQL variable-length ``STRING`` type."""
-        _ = length
-        return "STRING"
-
-    def _integer_type(self) -> str:
-        """Return the GoogleSQL 64-bit integer type."""
-        return "INT64"
-
-    def _timestamp_default(self) -> str:
-        """Return the GoogleSQL UTC current timestamp expression."""
-        return "CURRENT_TIMESTAMP()"
-
-    def _wrap_create_statement(self, statement: str, object_type: str) -> str:
-        """Attach BigQuery partitioning and clustering clauses to table DDL."""
-        _ = object_type
-        return statement
 
     def create_statements(self) -> list[str]:
         """Return idempotent BigQuery partitioned and clustered ``CREATE TABLE`` DDL statements."""
@@ -137,3 +98,38 @@ class BigQueryEventQueueStore(BaseEventQueueStore[Any]):
             else quote_bigquery_table(self.table_name)
         )
         return [f"DROP TABLE IF EXISTS {table_ref}"]
+
+    def _events_extension_config(self) -> dict[str, Any]:
+        ext = getattr(self._config, "extension_config", {})
+        if isinstance(ext, dict):
+            events_cfg = ext.get("events", {})
+            if isinstance(events_cfg, dict):
+                return dict(events_cfg)
+        return {}
+
+    def _qualified_table(self) -> str:
+        return qualify_store_table(self._config, self.table_name)
+
+    def _index_ddl(self) -> str | None:
+        """Return ``None`` because BigQuery uses clustering instead of secondary B-tree indexes."""
+        return None
+
+    def _column_types(self) -> tuple[str, str, str]:
+        """Return ``(payload_type, metadata_type, timestamp_type)`` for GoogleSQL event tables."""
+        return "JSON", "JSON", "TIMESTAMP"
+
+    def _string_type(self, length: int) -> str:
+        """Return the GoogleSQL variable-length ``STRING`` type."""
+        return "STRING"
+
+    def _integer_type(self) -> str:
+        """Return the GoogleSQL 64-bit integer type."""
+        return "INT64"
+
+    def _timestamp_default(self) -> str:
+        """Return the GoogleSQL UTC current timestamp expression."""
+        return "CURRENT_TIMESTAMP()"
+
+    def _wrap_create_statement(self, statement: str, object_type: str) -> str:
+        """Attach BigQuery partitioning and clustering clauses to table DDL."""
+        return statement

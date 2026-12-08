@@ -6,7 +6,7 @@ title: "Share broker lease acquire, quarantine, and release"
 description: "Move the four copies of broker lease acquire, quarantine, and release in provider.py and proxy.py into one private _leases.py, keeping every current probe."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on: []
@@ -26,19 +26,19 @@ tests:
 estimated_loc: 260
 plan_revision: 2
 plan_commit: a75234db
-state_revision: 1
+state_revision: 3
 claimed_by: null
 claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-06T23:05:00Z"
+last_verified_commit: 234bd468
+last_reviewed_commit: 234bd468
+verification_evidence: "Dual review remediated at 234bd468: ruff/mypy/pyright 0 errors across 136 files; 1,965 passed in 43.95s; provider/_sync.py and provider/_async.py aligned; review_setup validate exit 0"
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T02:10:00Z"
-commit: null
+updated_at: "2026-12-06T23:05:00Z"
+commit: c708aa6e
 sources:
   - id: root-spec
     resource: .agents/bundles/specs/release-debt-cleanup/spec.md
@@ -47,7 +47,7 @@ sources:
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-sqlspec.md
     title: "Scout audit: SQLSpec Extension"
   - id: provider
-    resource: src/py/vertebra/extensions/sqlspec/provider.py
+    resource: src/py/vertebra/extensions/sqlspec/provider/__init__.py
     title: "Broker-side SQLSpec provider"
   - id: proxy
     resource: src/py/vertebra/extensions/sqlspec/proxy.py
@@ -109,6 +109,6 @@ Provenance: [^root-spec], [^provider], [^proxy].
 
 [^root-spec]: `.agents/bundles/specs/release-debt-cleanup/spec.md` — Root spec: requirements, classification, and Owner Approval Register.
 [^scout]: `.agents/bundles/specs/release-debt-cleanup/research/scout-sqlspec.md` — Scout audit: SQLSpec Extension.
-[^provider]: `src/py/vertebra/extensions/sqlspec/provider.py` — Broker-side SQLSpec provider.
+[^provider]: `src/py/vertebra/extensions/sqlspec/provider/__init__.py` — Broker-side SQLSpec provider.
 [^proxy]: `src/py/vertebra/extensions/sqlspec/proxy.py` — Worker-side proxy drivers and chunk row sources.
 [^broker-transport]: `src/py/vertebra/extensions/broker/transport.py` — Broker lease source protocols.

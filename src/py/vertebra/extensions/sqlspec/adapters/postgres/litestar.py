@@ -32,6 +32,23 @@ class PostgresLitestarStore(AdapterLitestarStore):
         {"autovacuum_analyze_scale_factor", "autovacuum_vacuum_scale_factor", "fillfactor"}
     )
 
+    def get_schema_targets(self) -> list[SchemaTarget]:
+        """Return ordered `SchemaTarget` definitions for the PostgreSQL session store."""
+        schema_name, bare_table = self._split_table_name()
+        return [SchemaTarget.from_ddl(bare_table, self._table_ddl(), schema=schema_name, dialect="postgres")]
+
+    def get_companion_indexes(self) -> list[CompanionIndex]:
+        """Return the partial PostgreSQL session expiration companion index."""
+        return [self._companion_index()]
+
+    def reconcile_companion_objects_sync(self, driver: Any) -> None:
+        """Create missing companion partial index on a synchronous driver without committing."""
+        self._run_companion_reconcile_sync(driver)
+
+    async def reconcile_companion_objects_async(self, driver: Any) -> None:
+        """Create missing companion partial index on an asynchronous driver without committing."""
+        await self._run_companion_reconcile_async(driver)
+
     @staticmethod
     def _ensure_table_name(table_name: str) -> None:
         validate_pg_table_name(table_name)
@@ -77,23 +94,6 @@ class PostgresLitestarStore(AdapterLitestarStore):
         table_ref = pg_table_ref(self._table_name)
         idx_name = pg_index_name("idx", self._table_name, "expires_at")
         return [f"DROP INDEX IF EXISTS {idx_name};", f"DROP TABLE IF EXISTS {table_ref};"]
-
-    def get_schema_targets(self) -> list[SchemaTarget]:
-        """Return ordered `SchemaTarget` definitions for the PostgreSQL session store."""
-        schema_name, bare_table = self._split_table_name()
-        return [SchemaTarget.from_ddl(bare_table, self._table_ddl(), schema=schema_name, dialect="postgres")]
-
-    def get_companion_indexes(self) -> list[CompanionIndex]:
-        """Return the partial PostgreSQL session expiration companion index."""
-        return [self._companion_index()]
-
-    def reconcile_companion_objects_sync(self, driver: Any) -> None:
-        """Create missing companion partial index on a synchronous driver without committing."""
-        self._run_companion_reconcile_sync(driver)
-
-    async def reconcile_companion_objects_async(self, driver: Any) -> None:
-        """Create missing companion partial index on an asynchronous driver without committing."""
-        await self._run_companion_reconcile_async(driver)
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_pg_table_missing(exc)
@@ -146,6 +146,5 @@ class PostgresLitestarStore(AdapterLitestarStore):
         return f"SELECT expires_at FROM {pg_table_ref(self._table_name)} WHERE session_id = $1", (key,)
 
     def _delete_expired_query(self, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        _ = now
         table_ref = pg_table_ref(self._table_name)
         return f"DELETE FROM {table_ref} WHERE expires_at IS NOT NULL AND expires_at <= CURRENT_TIMESTAMP", ()
