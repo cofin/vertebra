@@ -2,14 +2,65 @@
 
 from __future__ import annotations
 
-import base64
-import re
 import time
-from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
+from vertebra.db.adapters.spanner._farmhash import farm_fingerprint64
+from vertebra.db.adapters.spanner._queue_schema import (
+    SPANNER_QUEUE_STORE_DDL_GOOGLESQL,
+    SPANNER_QUEUE_STORE_DDL_SPANGRES,
+)
+from vertebra.db.adapters.spanner._queue_sql import (
+    _build_ack_dml as _build_ack_dml,
+)
+from vertebra.db.adapters.spanner._queue_sql import (
+    _build_assign_worker_dml,
+    _build_cancel_dml,
+    _build_claim_select,
+    _build_claim_update,
+    _build_cleanup_expired_unique_keys,
+    _build_cleanup_terminal_dml,
+    _build_cleanup_terminal_select,
+    _build_clear_scheduled_dml,
+    _build_delete_by_pk_dml,
+    _build_due_scheduled_select,
+    _build_expire_by_pk_dml,
+    _build_expire_overdue_dml,
+    _build_get_entry_by_key,
+    _build_get_job,
+    _build_get_reservation,
+    _build_heartbeat_dml,
+    _build_idempotency_lookup,
+    _build_insert_dlq,
+    _build_insert_job,
+    _build_insert_reservation,
+    _build_interrupt_task_dml,
+    _build_job_for_update,
+    _build_list_jobs,
+    _build_next_due_query,
+    _build_null_heartbeat_dml,
+    _build_overdue_select,
+    _build_reap_stale_dml,
+    _build_reservation_for_update,
+    _build_reset_identity,
+    _build_touch_heartbeat_dml,
+    _build_update_reservation,
+    _encode_payload,
+    _normalize_status_filter,
+    _render_spanner_sql,
+    _row_to_entry,
+)
+from vertebra.db.adapters.spanner._queue_sql import (
+    _build_mark_dead_letter as _build_mark_dead_letter,
+)
+from vertebra.db.adapters.spanner._queue_sql import (
+    _build_release_dml as _build_release_dml,
+)
+from vertebra.db.adapters.spanner._queue_sql import (
+    _build_reschedule_job as _build_reschedule_job,
+)
+from vertebra.db.driver._queue_rows import row_to_reservation, serialize_headers
 from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueReservation, SyncQueueStore
-from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.text import validate_identifier
 from vertebra.utils.uuids import uuid4
 
@@ -33,368 +84,6 @@ __all__ = (
     "format_spanner_receipt_handle",
     "parse_spanner_receipt_handle",
 )
-
-_BINARY_PAYLOAD_PREFIX: Final[str] = "vtb-b64:"
-_FARMHASH_MASK64: Final[int] = 0xFFFFFFFFFFFFFFFF
-_FARMHASH_K0: Final[int] = 0xC3A5C85C97CB3127
-_FARMHASH_K1: Final[int] = 0xB492B66FBE98F273
-_FARMHASH_K2: Final[int] = 0x9AE16A3B2F90404F
-
-SPANNER_QUEUE_STORE_DDL_GOOGLESQL: Final[tuple[str, ...]] = (
-    """
-    CREATE TABLE IF NOT EXISTS vertebra_queue_jobs (
-        shard_id INT64 NOT NULL,
-        task_id STRING(64) NOT NULL,
-        task_name STRING(256) NOT NULL,
-        lane STRING(128) NOT NULL,
-        payload STRING(MAX) NOT NULL,
-        status STRING(32) NOT NULL,
-        attempt INT64 NOT NULL,
-        max_retries INT64 NOT NULL,
-        scheduled_at FLOAT64,
-        enqueued_at FLOAT64 NOT NULL,
-        locked_until FLOAT64,
-        consumer_name STRING(128),
-        receipt_handle STRING(192),
-        idempotency_key STRING(256),
-        traceparent STRING(256),
-        headers STRING(MAX),
-        last_error STRING(MAX),
-        priority INT64,
-        expires_at_ms INT64,
-        completed_at_ms INT64,
-        worker_id STRING(128),
-        heartbeat_at_ms INT64,
-        result STRING(MAX),
-        error STRING(MAX),
-        expires_at TIMESTAMP
-    ) PRIMARY KEY (shard_id, task_id),
-    ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_vtb_spanner_queue_ready
-    ON vertebra_queue_jobs (lane, status, scheduled_at, enqueued_at)
-    STORING (
-        task_name,
-        payload,
-        attempt,
-        max_retries,
-        locked_until,
-        consumer_name,
-        receipt_handle,
-        idempotency_key,
-        traceparent,
-        headers,
-        last_error,
-        priority,
-        expires_at_ms,
-        completed_at_ms,
-        worker_id,
-        heartbeat_at_ms,
-        result,
-        error
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS vertebra_queue_dlq (
-        dlq_id STRING(64) NOT NULL,
-        shard_id INT64 NOT NULL,
-        task_id STRING(64) NOT NULL,
-        task_name STRING(256) NOT NULL,
-        lane STRING(128) NOT NULL,
-        payload STRING(MAX) NOT NULL,
-        error_type STRING(128) NOT NULL,
-        error_message STRING(MAX) NOT NULL,
-        failed_at FLOAT64 NOT NULL,
-        expires_at TIMESTAMP
-    ) PRIMARY KEY (dlq_id),
-    ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS vertebra_queue_leases (
-        lease_key STRING(256) NOT NULL,
-        owner_id STRING(128) NOT NULL,
-        expires_at FLOAT64 NOT NULL,
-        last_slot STRING(64)
-    ) PRIMARY KEY (lease_key)
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS vertebra_queue_unique_keys (
-        unique_key STRING(256) NOT NULL,
-        expires_at FLOAT64,
-        job_id STRING(64),
-        task_name STRING(256),
-        created_at_ms INT64
-    ) PRIMARY KEY (unique_key)
-    """,
-)
-
-SPANNER_QUEUE_STORE_DDL_SPANGRES: Final[tuple[str, ...]] = (
-    """
-    CREATE TABLE IF NOT EXISTS vertebra_queue_jobs (
-        shard_id BIGINT NOT NULL,
-        task_id VARCHAR(64) NOT NULL,
-        task_name VARCHAR(256) NOT NULL,
-        lane VARCHAR(128) NOT NULL,
-        payload TEXT NOT NULL,
-        status VARCHAR(32) NOT NULL,
-        attempt BIGINT NOT NULL,
-        max_retries BIGINT NOT NULL,
-        scheduled_at DOUBLE PRECISION,
-        enqueued_at DOUBLE PRECISION NOT NULL,
-        locked_until DOUBLE PRECISION,
-        consumer_name VARCHAR(128),
-        receipt_handle VARCHAR(192),
-        idempotency_key VARCHAR(256),
-        traceparent VARCHAR(256),
-        headers TEXT,
-        last_error TEXT,
-        priority BIGINT,
-        expires_at_ms BIGINT,
-        completed_at_ms BIGINT,
-        worker_id VARCHAR(128),
-        heartbeat_at_ms BIGINT,
-        result TEXT,
-        error TEXT,
-        expires_at TIMESTAMPTZ,
-        PRIMARY KEY (shard_id, task_id)
-    ) TTL INTERVAL '0 days' ON expires_at
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_vtb_spanner_queue_ready
-    ON vertebra_queue_jobs (lane, status, scheduled_at, enqueued_at)
-    INCLUDE (
-        task_name,
-        payload,
-        attempt,
-        max_retries,
-        locked_until,
-        consumer_name,
-        receipt_handle,
-        idempotency_key,
-        traceparent,
-        headers,
-        last_error,
-        priority,
-        expires_at_ms,
-        completed_at_ms,
-        worker_id,
-        heartbeat_at_ms,
-        result,
-        error
-    )
-    WHERE status IS NOT NULL
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS vertebra_queue_dlq (
-        dlq_id VARCHAR(64) NOT NULL PRIMARY KEY,
-        shard_id BIGINT NOT NULL,
-        task_id VARCHAR(64) NOT NULL,
-        task_name VARCHAR(256) NOT NULL,
-        lane VARCHAR(128) NOT NULL,
-        payload TEXT NOT NULL,
-        error_type VARCHAR(128) NOT NULL,
-        error_message TEXT NOT NULL,
-        failed_at DOUBLE PRECISION NOT NULL,
-        expires_at TIMESTAMPTZ
-    ) TTL INTERVAL '0 days' ON expires_at
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS vertebra_queue_leases (
-        lease_key VARCHAR(256) NOT NULL PRIMARY KEY,
-        owner_id VARCHAR(128) NOT NULL,
-        expires_at DOUBLE PRECISION NOT NULL,
-        last_slot VARCHAR(64)
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS vertebra_queue_unique_keys (
-        unique_key VARCHAR(256) NOT NULL PRIMARY KEY,
-        expires_at DOUBLE PRECISION,
-        job_id VARCHAR(64),
-        task_name VARCHAR(256),
-        created_at_ms BIGINT
-    )
-    """,
-)
-
-
-def _farmhash_rot64(val: int, shift: int) -> int:
-    val &= _FARMHASH_MASK64
-    return val if shift == 0 else (((val >> shift) | (val << (64 - shift))) & _FARMHASH_MASK64)
-
-
-def _farmhash_shift_mix(val: int) -> int:
-    val &= _FARMHASH_MASK64
-    return (val ^ (val >> 47)) & _FARMHASH_MASK64
-
-
-def _farmhash_len_16(u: int, v: int, mul: int) -> int:
-    a = ((u ^ v) * mul) & _FARMHASH_MASK64
-    a ^= a >> 47
-    b = ((v ^ a) * mul) & _FARMHASH_MASK64
-    b ^= b >> 47
-    return (b * mul) & _FARMHASH_MASK64
-
-
-def _farmhash_fetch64(buf: bytes, offset: int) -> int:
-    return int.from_bytes(buf[offset : offset + 8], "little", signed=False)
-
-
-def _farmhash_fetch32(buf: bytes, offset: int) -> int:
-    return int.from_bytes(buf[offset : offset + 4], "little", signed=False)
-
-
-def _farmhash_weak_len_32(buf: bytes, offset: int, a: int, b: int) -> tuple[int, int]:
-    w = _farmhash_fetch64(buf, offset)
-    x = _farmhash_fetch64(buf, offset + 8)
-    y = _farmhash_fetch64(buf, offset + 16)
-    z = _farmhash_fetch64(buf, offset + 24)
-    a = (a + w) & _FARMHASH_MASK64
-    b = _farmhash_rot64((b + a + z) & _FARMHASH_MASK64, 21)
-    c = a
-    a = (a + x) & _FARMHASH_MASK64
-    a = (a + y) & _FARMHASH_MASK64
-    b = (b + _farmhash_rot64(a, 44)) & _FARMHASH_MASK64
-    return (a + z) & _FARMHASH_MASK64, (b + c) & _FARMHASH_MASK64
-
-
-def _farmhash_len_0_to_16(buf: bytes) -> int:
-    length = len(buf)
-    if length >= 8:
-        mul = (_FARMHASH_K2 + length * 2) & _FARMHASH_MASK64
-        a = (_farmhash_fetch64(buf, 0) + _FARMHASH_K2) & _FARMHASH_MASK64
-        b = _farmhash_fetch64(buf, length - 8)
-        c = (_farmhash_rot64(b, 37) * mul + a) & _FARMHASH_MASK64
-        d = ((_farmhash_rot64(a, 25) + b) * mul) & _FARMHASH_MASK64
-        return _farmhash_len_16(c, d, mul)
-    if length >= 4:
-        mul = (_FARMHASH_K2 + length * 2) & _FARMHASH_MASK64
-        a = _farmhash_fetch32(buf, 0)
-        return _farmhash_len_16((length + (a << 3)) & _FARMHASH_MASK64, _farmhash_fetch32(buf, length - 4), mul)
-    if length > 0:
-        a = buf[0]
-        b = buf[length >> 1]
-        c = buf[length - 1]
-        y = (a + (b << 8)) & 0xFFFFFFFF
-        z = (length + (c << 2)) & 0xFFFFFFFF
-        return (_farmhash_shift_mix(((y * _FARMHASH_K2) ^ (z * _FARMHASH_K0)) & _FARMHASH_MASK64) * _FARMHASH_K2) & (
-            _FARMHASH_MASK64
-        )
-    return _FARMHASH_K2
-
-
-def _farmhash_len_17_to_32(buf: bytes) -> int:
-    length = len(buf)
-    mul = (_FARMHASH_K2 + length * 2) & _FARMHASH_MASK64
-    a = (_farmhash_fetch64(buf, 0) * _FARMHASH_K1) & _FARMHASH_MASK64
-    b = _farmhash_fetch64(buf, 8)
-    c = (_farmhash_fetch64(buf, length - 8) * mul) & _FARMHASH_MASK64
-    d = (_farmhash_fetch64(buf, length - 16) * _FARMHASH_K2) & _FARMHASH_MASK64
-    return _farmhash_len_16(
-        (_farmhash_rot64((a + b) & _FARMHASH_MASK64, 43) + _farmhash_rot64(c, 30) + d) & _FARMHASH_MASK64,
-        (a + _farmhash_rot64((b + _FARMHASH_K2) & _FARMHASH_MASK64, 18) + c) & _FARMHASH_MASK64,
-        mul,
-    )
-
-
-def _farmhash_len_33_to_64(buf: bytes) -> int:
-    length = len(buf)
-    mul = (_FARMHASH_K2 + length * 2) & _FARMHASH_MASK64
-    a = (_farmhash_fetch64(buf, 0) * _FARMHASH_K2) & _FARMHASH_MASK64
-    b = _farmhash_fetch64(buf, 8)
-    c = (_farmhash_fetch64(buf, length - 8) * mul) & _FARMHASH_MASK64
-    d = (_farmhash_fetch64(buf, length - 16) * _FARMHASH_K2) & _FARMHASH_MASK64
-    y = (_farmhash_rot64((a + b) & _FARMHASH_MASK64, 43) + _farmhash_rot64(c, 30) + d) & _FARMHASH_MASK64
-    z = _farmhash_len_16(
-        y, (a + _farmhash_rot64((b + _FARMHASH_K2) & _FARMHASH_MASK64, 18) + c) & _FARMHASH_MASK64, mul
-    )
-    e = (_farmhash_fetch64(buf, 16) * mul) & _FARMHASH_MASK64
-    f = _farmhash_fetch64(buf, 24)
-    g = ((y + _farmhash_fetch64(buf, length - 32)) * mul) & _FARMHASH_MASK64
-    h = ((z + _farmhash_fetch64(buf, length - 24)) * mul) & _FARMHASH_MASK64
-    return _farmhash_len_16(
-        (_farmhash_rot64((e + f) & _FARMHASH_MASK64, 43) + _farmhash_rot64(g, 30) + h) & _FARMHASH_MASK64,
-        (e + _farmhash_rot64((f + a) & _FARMHASH_MASK64, 18) + g) & _FARMHASH_MASK64,
-        mul,
-    )
-
-
-def farm_fingerprint64(data: bytes | str) -> int:
-    """Compute Google FarmHash ``Fingerprint64`` as a signed 64-bit integer matching Spanner ``FARM_FINGERPRINT``."""
-    buf = data.encode("utf-8") if isinstance(data, str) else bytes(data)
-    length = len(buf)
-    if length <= 16:
-        u64 = _farmhash_len_0_to_16(buf)
-    elif length <= 32:
-        u64 = _farmhash_len_17_to_32(buf)
-    elif length <= 64:
-        u64 = _farmhash_len_33_to_64(buf)
-    else:
-        seed = 81
-        x = seed
-        y = (seed * _FARMHASH_K1 + 113) & _FARMHASH_MASK64
-        z = (_farmhash_shift_mix((y * _FARMHASH_K2 + 113) & _FARMHASH_MASK64) * _FARMHASH_K2) & _FARMHASH_MASK64
-        v0, v1 = 0, 0
-        w0, w1 = 0, 0
-        x = (x * _FARMHASH_K2 + _farmhash_fetch64(buf, 0)) & _FARMHASH_MASK64
-        end = ((length - 1) // 64) * 64
-        last64 = end + ((length - 1) & 63) - 63
-        offset = 0
-        while True:
-            x = (
-                _farmhash_rot64((x + y + v0 + _farmhash_fetch64(buf, offset + 8)) & _FARMHASH_MASK64, 37) * _FARMHASH_K1
-            ) & _FARMHASH_MASK64
-            y = (
-                _farmhash_rot64((y + v1 + _farmhash_fetch64(buf, offset + 48)) & _FARMHASH_MASK64, 42) * _FARMHASH_K1
-            ) & _FARMHASH_MASK64
-            x ^= w1
-            y = (y + v0 + _farmhash_fetch64(buf, offset + 40)) & _FARMHASH_MASK64
-            z = (_farmhash_rot64((z + w0) & _FARMHASH_MASK64, 33) * _FARMHASH_K1) & _FARMHASH_MASK64
-            v0, v1 = _farmhash_weak_len_32(
-                buf,
-                offset,
-                (v1 * _FARMHASH_K1) & _FARMHASH_MASK64,
-                (x + w0) & _FARMHASH_MASK64,
-            )
-            w0, w1 = _farmhash_weak_len_32(
-                buf,
-                offset + 32,
-                (z + w1) & _FARMHASH_MASK64,
-                (y + _farmhash_fetch64(buf, offset + 16)) & _FARMHASH_MASK64,
-            )
-            z, x = x, z
-            offset += 64
-            if offset == end:
-                break
-        mul = (_FARMHASH_K1 + ((z & 0xFF) << 1)) & _FARMHASH_MASK64
-        offset = last64
-        w0 = (w0 + ((length - 1) & 63)) & _FARMHASH_MASK64
-        v0 = (v0 + w0) & _FARMHASH_MASK64
-        w0 = (w0 + v0) & _FARMHASH_MASK64
-        x = (
-            _farmhash_rot64((x + y + v0 + _farmhash_fetch64(buf, offset + 8)) & _FARMHASH_MASK64, 37) * mul
-        ) & _FARMHASH_MASK64
-        y = (
-            _farmhash_rot64((y + v1 + _farmhash_fetch64(buf, offset + 48)) & _FARMHASH_MASK64, 42) * mul
-        ) & _FARMHASH_MASK64
-        x ^= w1
-        y = (y + v0 + _farmhash_fetch64(buf, offset + 40)) & _FARMHASH_MASK64
-        z = (_farmhash_rot64((z + w0) & _FARMHASH_MASK64, 33) * mul) & _FARMHASH_MASK64
-        v0, v1 = _farmhash_weak_len_32(buf, offset, (v1 * mul) & _FARMHASH_MASK64, (x + w0) & _FARMHASH_MASK64)
-        w0, w1 = _farmhash_weak_len_32(
-            buf,
-            offset + 32,
-            (z + w1) & _FARMHASH_MASK64,
-            (y + _farmhash_fetch64(buf, offset + 16)) & _FARMHASH_MASK64,
-        )
-        z, x = x, z
-        u64 = _farmhash_len_16(
-            (_farmhash_len_16(v0, w0, mul) + _farmhash_shift_mix(y) * _FARMHASH_K0 + z) & _FARMHASH_MASK64,
-            (_farmhash_len_16(v1, w1, mul) + x) & _FARMHASH_MASK64,
-            mul,
-        )
-    return int.from_bytes(u64.to_bytes(8, "little", signed=False), "little", signed=True)
 
 
 def compute_spanner_shard_id(task_id: str, shard_count: int = 16) -> int:
@@ -442,6 +131,20 @@ class _BaseSpannerQueueStore:
     _cleanup_on_ack: bool
     _table_name: str
 
+    @property
+    def dialect(self) -> Literal["googlesql", "spangres"]:
+        """Return the active Spanner SQL dialect."""
+        return self._dialect
+
+    @property
+    def shard_count(self) -> int:
+        """Return the configured primary-key hash shard count."""
+        return self._shard_count
+
+    @property
+    def _is_pg(self) -> bool:
+        return self._dialect == "spangres"
+
     def _init_store(
         self,
         driver: Any,
@@ -459,20 +162,6 @@ class _BaseSpannerQueueStore:
         self._shard_count = max(1, int(shard_count))
         self._cleanup_on_ack = cleanup_on_ack
         self._table_name = validate_identifier(table_name, "table_name")
-
-    @property
-    def dialect(self) -> Literal["googlesql", "spangres"]:
-        """Return the active Spanner SQL dialect."""
-        return self._dialect
-
-    @property
-    def shard_count(self) -> int:
-        """Return the configured primary-key hash shard count."""
-        return self._shard_count
-
-    @property
-    def _is_pg(self) -> bool:
-        return self._dialect == "spangres"
 
     def _schema_ddls(self) -> list[str]:
         statements = SPANNER_QUEUE_STORE_DDL_SPANGRES if self._is_pg else SPANNER_QUEUE_STORE_DDL_GOOGLESQL
@@ -497,7 +186,7 @@ class _BaseSpannerQueueStore:
             enqueued_at=now,
             idempotency_key=idem_key,
             traceparent=entry.headers.get("traceparent"),
-            headers=_serialize_headers(entry.headers),
+            headers=serialize_headers(entry.headers),
             priority=int(entry.priority),
             expires_at_ms=entry.expires_at_ms,
             completed_at_ms=entry.completed_at_ms,
@@ -705,6 +394,8 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
 
     __slots__ = ()
 
+    _driver: SyncSpannerDriver
+
     def __init__(
         self,
         driver: SyncSpannerDriver,
@@ -738,7 +429,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
             tx.execute(ins_sql, ins_params)
             return jid
 
-        return cast("str", self._driver.run_in_transaction(_tx_enqueue))
+        return self._driver.run_in_transaction(_tx_enqueue)
 
     def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
         """Bulk-enqueue job entries inside one interactive ``ReadWrite`` transaction."""
@@ -764,7 +455,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
                 tx.execute_batch_dml(batch_statements)
             return assigned
 
-        return cast("list[str]", self._driver.run_in_transaction(_tx_enqueue_many))
+        return self._driver.run_in_transaction(_tx_enqueue_many)
 
     def claim(
         self,
@@ -808,7 +499,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
                     claimed.append(_row_to_entry(updated_rows[0]))
             return claimed
 
-        return cast("list[QueueEntry]", self._driver.run_in_transaction(_tx_claim))
+        return self._driver.run_in_transaction(_tx_claim)
 
     def claim_job(
         self,
@@ -838,7 +529,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
             updated_rows = tx.select(*upd)
             return _row_to_entry(updated_rows[0]) if updated_rows else None
 
-        return cast("QueueEntry | None", self._driver.run_in_transaction(_tx_claim_job))
+        return self._driver.run_in_transaction(_tx_claim_job)
 
     def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
         """Acknowledge a fenced ``(job_id, attempt, worker_id)`` claim."""
@@ -914,7 +605,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
                 tx.execute(sql, params)
             return True, dlq_record
 
-        return cast("tuple[bool, dict[str, Any] | None]", self._driver.run_in_transaction(_tx_nack))
+        return self._driver.run_in_transaction(_tx_nack)
 
     def release(
         self,
@@ -1086,7 +777,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
             if existing is not None:
                 exp = existing.get("expires_at")
                 if exp is None or float(exp) > now_tx:
-                    return _row_to_reservation(existing)
+                    return row_to_reservation(existing)
                 tx.execute(
                     *_build_update_reservation(
                         key=key,
@@ -1110,12 +801,12 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
                 )
             return None
 
-        return cast("QueueReservation | None", self._driver.run_in_transaction(_tx_reserve_identity))
+        return self._driver.run_in_transaction(_tx_reserve_identity)
 
     def get_reservation(self, key: str) -> QueueReservation | None:
         """Retrieve an active identity reservation for ``key``, or ``None``."""
         row = self._driver.select_one_or_none(*_build_get_reservation(key=key, now_ts=time.time(), is_pg=self._is_pg))
-        return _row_to_reservation(row) if row is not None else None
+        return row_to_reservation(row) if row is not None else None
 
     def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
         """Release an identity reservation, optionally fenced by ``expected_job_id``."""
@@ -1294,7 +985,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
             tx.execute(sql, record)
             return record
 
-        return cast("dict[str, Any] | None", self._driver.run_in_transaction(_tx_lease))
+        return self._driver.run_in_transaction(_tx_lease)
 
     def release_lease(self, lease_key: str, *, owner_id: str) -> bool:
         """Release a held distributed leader lease matching ``owner_id``."""
@@ -1309,7 +1000,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
         sql, params = self._render(
             "SELECT * FROM vertebra_queue_dlq ORDER BY failed_at DESC LIMIT @limit", {"limit": limit}
         )
-        return cast("list[dict[str, Any]]", self._driver.select(sql, params))
+        return self._driver.select(sql, params)
 
     def pop_dlq_row(self, dlq_id: str) -> dict[str, Any] | None:
         """Atomically fetch and remove a dead-letter entry by ``dlq_id``."""
@@ -1329,7 +1020,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, SyncQueueStore):
             )
             return dict(row)
 
-        return cast("dict[str, Any] | None", self._driver.run_in_transaction(_tx_pop))
+        return self._driver.run_in_transaction(_tx_pop)
 
     def close(self) -> None:
         """Close the underlying synchronous Spanner driver."""
@@ -1340,6 +1031,8 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
     """Asynchronous Cloud Spanner queue store backed by interactive ``ReadWrite`` transactions."""
 
     __slots__ = ()
+
+    _driver: AsyncSpannerDriver
 
     def __init__(
         self,
@@ -1374,7 +1067,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
             await tx.execute(ins_sql, ins_params)
             return jid
 
-        return cast("str", await self._driver.run_in_transaction(_tx_enqueue))
+        return await self._driver.run_in_transaction(_tx_enqueue)
 
     async def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
         """Bulk-enqueue job entries inside one async interactive ``ReadWrite`` transaction."""
@@ -1400,7 +1093,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
                 await tx.execute_batch_dml(batch_statements)
             return assigned
 
-        return cast("list[str]", await self._driver.run_in_transaction(_tx_enqueue_many))
+        return await self._driver.run_in_transaction(_tx_enqueue_many)
 
     async def claim(
         self,
@@ -1444,7 +1137,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
                     claimed.append(_row_to_entry(updated_rows[0]))
             return claimed
 
-        return cast("list[QueueEntry]", await self._driver.run_in_transaction(_tx_claim))
+        return await self._driver.run_in_transaction(_tx_claim)
 
     async def claim_job(
         self,
@@ -1474,7 +1167,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
             updated_rows = await tx.select(*upd)
             return _row_to_entry(updated_rows[0]) if updated_rows else None
 
-        return cast("QueueEntry | None", await self._driver.run_in_transaction(_tx_claim_job))
+        return await self._driver.run_in_transaction(_tx_claim_job)
 
     async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
         """Acknowledge a fenced ``(job_id, attempt, worker_id)`` claim asynchronously."""
@@ -1553,7 +1246,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
                 await tx.execute(sql, params)
             return True, dlq_record
 
-        return cast("tuple[bool, dict[str, Any] | None]", await self._driver.run_in_transaction(_tx_nack))
+        return await self._driver.run_in_transaction(_tx_nack)
 
     async def release(
         self,
@@ -1726,7 +1419,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
             if existing is not None:
                 exp = existing.get("expires_at")
                 if exp is None or float(exp) > now_tx:
-                    return _row_to_reservation(existing)
+                    return row_to_reservation(existing)
                 await tx.execute(
                     *_build_update_reservation(
                         key=key,
@@ -1750,14 +1443,14 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
                 )
             return None
 
-        return cast("QueueReservation | None", await self._driver.run_in_transaction(_tx_reserve_identity))
+        return await self._driver.run_in_transaction(_tx_reserve_identity)
 
     async def get_reservation(self, key: str) -> QueueReservation | None:
         """Retrieve an active identity reservation asynchronously for ``key``, or ``None``."""
         row = await self._driver.select_one_or_none(
             *_build_get_reservation(key=key, now_ts=time.time(), is_pg=self._is_pg)
         )
-        return _row_to_reservation(row) if row is not None else None
+        return row_to_reservation(row) if row is not None else None
 
     async def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
         """Release an identity reservation asynchronously, optionally fenced by ``expected_job_id``."""
@@ -1944,7 +1637,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
             await tx.execute(sql, record)
             return record
 
-        return cast("dict[str, Any] | None", await self._driver.run_in_transaction(_tx_lease))
+        return await self._driver.run_in_transaction(_tx_lease)
 
     async def release_lease(self, lease_key: str, *, owner_id: str) -> bool:
         """Release a held distributed leader lease asynchronously matching ``owner_id``."""
@@ -1959,7 +1652,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
         sql, params = self._render(
             "SELECT * FROM vertebra_queue_dlq ORDER BY failed_at DESC LIMIT @limit", {"limit": limit}
         )
-        return cast("list[dict[str, Any]]", await self._driver.select(sql, params))
+        return await self._driver.select(sql, params)
 
     async def pop_dlq_row(self, dlq_id: str) -> dict[str, Any] | None:
         """Atomically fetch and remove a dead-letter entry asynchronously by ``dlq_id``."""
@@ -1979,758 +1672,8 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, AsyncQueueStore):
             )
             return dict(row)
 
-        return cast("dict[str, Any] | None", await self._driver.run_in_transaction(_tx_pop))
+        return await self._driver.run_in_transaction(_tx_pop)
 
     async def aclose(self) -> None:
         """Close the underlying asynchronous Spanner driver."""
         await self._driver.close()
-
-
-_PARAM_RE = re.compile(r"@([A-Za-z_][A-Za-z0-9_]*)")
-_UNNEST_RE = re.compile(r"\bIN\s+UNNEST\((@[A-Za-z_][A-Za-z0-9_]*)\)")
-_FORCE_INDEX_RE = re.compile(r"@\{FORCE_INDEX=[^}]+\}")
-
-
-@lru_cache(maxsize=128)
-def _compile_spanner_pg_template(template: str, pg_order: tuple[str, ...] | None = None) -> tuple[str, tuple[str, ...]]:
-    """Compile a GoogleSQL query template into PostgreSQL-dialect Spanner SQL and parameter key order."""
-    sql = _FORCE_INDEX_RE.sub("", template)
-    sql = _UNNEST_RE.sub(r"= ANY(\1)", sql)
-    sql = sql.replace("THEN RETURN", "RETURNING").replace("AS INT64)", "AS BIGINT)")
-    mapping: dict[str, int] = {}
-    keys: list[str] = []
-    if pg_order is not None:
-        for idx, name in enumerate(pg_order, start=1):
-            mapping[name] = idx
-            keys.append(name)
-
-    def _replace(match: re.Match[str]) -> str:
-        name = match.group(1)
-        pos = mapping.get(name)
-        if pos is None:
-            pos = len(keys) + 1
-            mapping[name] = pos
-            keys.append(name)
-        return f"${pos}"
-
-    rendered = _PARAM_RE.sub(_replace, sql)
-    return rendered, tuple(keys)
-
-
-def _render_spanner_sql(
-    template: str,
-    params: dict[str, Any],
-    *,
-    is_pg: bool,
-    pg_order: tuple[str, ...] | None = None,
-) -> tuple[str, Any]:
-    """Return dialect-appropriate ``(sql, params)`` from a single GoogleSQL template."""
-    if not is_pg:
-        return template, params
-    pg_sql, key_order = _compile_spanner_pg_template(template, pg_order)
-    return pg_sql, tuple(params[k] for k in key_order)
-
-
-def _encode_payload(payload: bytes) -> str:
-    try:
-        decoded = payload.decode("utf-8")
-    except UnicodeDecodeError:
-        return f"{_BINARY_PAYLOAD_PREFIX}{base64.b64encode(payload).decode('ascii')}"
-    if decoded.startswith(_BINARY_PAYLOAD_PREFIX):
-        return f"{_BINARY_PAYLOAD_PREFIX}{base64.b64encode(payload).decode('ascii')}"
-    return decoded
-
-
-def _decode_payload(raw: Any) -> bytes:
-    if isinstance(raw, (bytes, bytearray, memoryview)):
-        return bytes(raw)
-    text = str(raw)
-    if text.startswith(_BINARY_PAYLOAD_PREFIX):
-        return base64.b64decode(text[len(_BINARY_PAYLOAD_PREFIX) :])
-    return text.encode("utf-8")
-
-
-def _serialize_headers(headers: dict[str, str] | None) -> str | None:
-    return encode_json(headers) if headers else None
-
-
-def _parse_headers(val: Any) -> dict[str, str]:
-    if val is None:
-        return {}
-    if isinstance(val, dict):
-        return {str(k): str(v) for k, v in val.items()}
-    if isinstance(val, (bytes, bytearray, memoryview)):
-        return cast("dict[str, str]", decode_json(bytes(val)))
-    if isinstance(val, str):
-        return cast("dict[str, str]", decode_json(val))
-    return {}
-
-
-def _normalize_status_filter(status: str | None) -> str | None:
-    if status is None:
-        return None
-    normalized = status.strip().lower()
-    return {"ready": "pending", "claimed": "running", "completed": "acked"}.get(normalized, normalized)
-
-
-def _row_to_entry(row: dict[str, Any]) -> QueueEntry:
-    raw_status = str(row.get("status", "running"))
-    raw_attempt = int(row.get("attempt", 1))
-    effective_attempt = max(1, raw_attempt + 1) if raw_status == "pending" else max(1, raw_attempt)
-    locked_s = row.get("locked_until")
-    sched_s = row.get("scheduled_at")
-    headers = _parse_headers(row.get("headers"))
-    if row.get("idempotency_key") and "idempotency_key" not in headers:
-        headers["idempotency_key"] = str(row["idempotency_key"])
-    if row.get("traceparent") and "traceparent" not in headers:
-        headers["traceparent"] = str(row["traceparent"])
-    raw_worker = row.get("worker_id")
-    if raw_worker is None:
-        raw_worker = row.get("consumer_name")
-    raw_error = row.get("error")
-    if raw_error is None:
-        raw_error = row.get("last_error")
-    raw_result = row.get("result")
-    return QueueEntry(
-        job_id=str(row["task_id"]),
-        queue=str(row["lane"]),
-        task_name=str(row["task_name"]),
-        payload=_decode_payload(row["payload"]),
-        attempt=effective_attempt,
-        max_attempts=max(1, int(row.get("max_retries", 1))),
-        lease_until_ms=int(float(locked_s) * 1000) if locked_s is not None else 0,
-        scheduled_at_ms=int(float(sched_s) * 1000) if sched_s is not None else None,
-        headers=headers,
-        priority=int(row.get("priority") or 0),
-        expires_at_ms=int(row["expires_at_ms"]) if row.get("expires_at_ms") is not None else None,
-        completed_at_ms=int(row["completed_at_ms"]) if row.get("completed_at_ms") is not None else None,
-        worker_id=str(raw_worker) if raw_worker is not None else None,
-        heartbeat_at_ms=int(row["heartbeat_at_ms"]) if row.get("heartbeat_at_ms") is not None else None,
-        result=_decode_payload(raw_result) if raw_result is not None else None,
-        error=str(raw_error) if raw_error is not None else None,
-    )
-
-
-def _row_to_reservation(row: dict[str, Any]) -> QueueReservation:
-    return QueueReservation(
-        key=str(row["unique_key"]),
-        job_id=str(row.get("job_id") or ""),
-        task_name=str(row.get("task_name") or ""),
-        created_at_ms=int(row.get("created_at_ms") or 0),
-    )
-
-
-def _build_idempotency_lookup(table_name: str, idem_key: str, *, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"SELECT task_id FROM {table_name} "
-        "WHERE idempotency_key = @idempotency_key AND status IN ('pending', 'running') LIMIT 1 FOR UPDATE",
-        {"idempotency_key": idem_key},
-        is_pg=is_pg,
-    )
-
-
-def _build_insert_job(
-    table_name: str,
-    *,
-    shard_id: int,
-    task_id: str,
-    task_name: str,
-    lane: str,
-    payload: str,
-    attempt: int,
-    max_retries: int,
-    scheduled_at: float | None,
-    enqueued_at: float,
-    idempotency_key: str | None,
-    traceparent: str | None,
-    headers: str | None,
-    priority: int,
-    expires_at_ms: int | None,
-    completed_at_ms: int | None,
-    worker_id: str | None,
-    heartbeat_at_ms: int | None,
-    result: str | None,
-    error: str | None,
-    is_pg: bool,
-) -> tuple[str, Any]:
-    cols = (
-        "shard_id, task_id, task_name, lane, payload, status, "
-        "attempt, max_retries, scheduled_at, enqueued_at, locked_until, "
-        "consumer_name, receipt_handle, idempotency_key, traceparent, headers, "
-        "priority, expires_at_ms, completed_at_ms, worker_id, heartbeat_at_ms, result, error"
-    )
-    vals = (
-        "@shard_id, @task_id, @task_name, @lane, @payload, @status, "
-        "@attempt, @max_retries, @scheduled_at, @enqueued_at, @locked_until, "
-        "@consumer_name, @receipt_handle, @idempotency_key, @traceparent, @headers, "
-        "@priority, @expires_at_ms, @completed_at_ms, @worker_id, @heartbeat_at_ms, @result, @error"
-    )
-    return _render_spanner_sql(
-        f"INSERT INTO {table_name} ({cols}) VALUES ({vals})",
-        {
-            "shard_id": shard_id,
-            "task_id": task_id,
-            "task_name": task_name,
-            "lane": lane,
-            "payload": payload,
-            "status": "pending",
-            "attempt": attempt,
-            "max_retries": max_retries,
-            "scheduled_at": scheduled_at,
-            "enqueued_at": enqueued_at,
-            "locked_until": None,
-            "consumer_name": worker_id,
-            "receipt_handle": None,
-            "idempotency_key": idempotency_key,
-            "traceparent": traceparent,
-            "headers": headers,
-            "priority": priority,
-            "expires_at_ms": expires_at_ms,
-            "completed_at_ms": completed_at_ms,
-            "worker_id": worker_id,
-            "heartbeat_at_ms": heartbeat_at_ms,
-            "result": result,
-            "error": error,
-        },
-        is_pg=is_pg,
-    )
-
-
-def _build_claim_select(
-    table_name: str, *, lanes: list[str], now_ts: float, batch_size: int, is_pg: bool
-) -> tuple[str, Any]:
-    table_expr = (
-        f"{table_name}@{{FORCE_INDEX=idx_vtb_spanner_queue_ready}}"
-        if table_name == "vertebra_queue_jobs"
-        else table_name
-    )
-    template = f"""
-    SELECT shard_id, task_id, attempt
-    FROM {table_expr}
-    WHERE lane IN UNNEST(@lanes)
-      AND (
-          (status = 'pending' AND (scheduled_at IS NULL OR scheduled_at <= @now_ts))
-          OR (status = 'running' AND locked_until <= @now_ts)
-      )
-    ORDER BY COALESCE(priority, 0) DESC, COALESCE(scheduled_at, enqueued_at) ASC, enqueued_at ASC
-    LIMIT @batch_size
-    FOR UPDATE
-    """
-    return _render_spanner_sql(template, {"lanes": lanes, "now_ts": now_ts, "batch_size": batch_size}, is_pg=is_pg)
-
-
-def _build_claim_update(
-    table_name: str,
-    *,
-    shard_id: int,
-    task_id: str,
-    locked_until: float,
-    consumer_name: str,
-    receipt_handle: str,
-    is_pg: bool,
-) -> tuple[str, Any]:
-    template = f"""
-    UPDATE {table_name}
-    SET status = 'running',
-        attempt = attempt + 1,
-        locked_until = @locked_until,
-        consumer_name = @consumer_name,
-        worker_id = @consumer_name,
-        receipt_handle = @receipt_handle
-    WHERE shard_id = @shard_id AND task_id = @task_id
-    THEN RETURN *
-    """
-    return _render_spanner_sql(
-        template,
-        {
-            "locked_until": locked_until,
-            "consumer_name": consumer_name,
-            "receipt_handle": receipt_handle,
-            "shard_id": shard_id,
-            "task_id": task_id,
-        },
-        is_pg=is_pg,
-    )
-
-
-def _build_ack_dml(
-    table_name: str,
-    *,
-    shard_id: int,
-    task_id: str,
-    attempt: int,
-    cleanup: bool,
-    completed_at_ms: int,
-    worker_id: str | None = None,
-    is_pg: bool,
-) -> tuple[str, Any]:
-    worker_clause = " AND consumer_name = @worker_id" if worker_id is not None else ""
-    if cleanup:
-        params: dict[str, Any] = {"shard_id": shard_id, "task_id": task_id, "attempt": attempt}
-        pg_order: tuple[str, ...] = ("shard_id", "task_id", "attempt")
-        if worker_id is not None:
-            params["worker_id"] = worker_id
-            pg_order = ("shard_id", "task_id", "attempt", "worker_id")
-        return _render_spanner_sql(
-            f"DELETE FROM {table_name} "
-            f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt AND status = 'running'{worker_clause}",
-            params,
-            is_pg=is_pg,
-            pg_order=pg_order,
-        )
-    params = {"shard_id": shard_id, "task_id": task_id, "attempt": attempt, "completed_at_ms": completed_at_ms}
-    pg_order = ("shard_id", "task_id", "attempt", "completed_at_ms")
-    if worker_id is not None:
-        params["worker_id"] = worker_id
-        pg_order = ("shard_id", "task_id", "attempt", "completed_at_ms", "worker_id")
-    return _render_spanner_sql(
-        f"UPDATE {table_name} SET status = 'acked', locked_until = NULL, "
-        "worker_id = NULL, consumer_name = NULL, completed_at_ms = @completed_at_ms "
-        f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt AND status = 'running'{worker_clause}",
-        params,
-        is_pg=is_pg,
-        pg_order=pg_order,
-    )
-
-
-def _build_job_for_update(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"SELECT * FROM {table_name} WHERE shard_id = @shard_id AND task_id = @task_id FOR UPDATE",
-        {"shard_id": shard_id, "task_id": task_id},
-        is_pg=is_pg,
-    )
-
-
-def _build_insert_dlq(
-    *,
-    dlq_id: str,
-    shard_id: int,
-    task_id: str,
-    task_name: str,
-    lane: str,
-    payload: str,
-    error_type: str,
-    error_message: str,
-    failed_at: float,
-    is_pg: bool,
-) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        "INSERT INTO vertebra_queue_dlq ("
-        "dlq_id, shard_id, task_id, task_name, lane, payload, error_type, error_message, failed_at"
-        ") VALUES (@dlq_id, @shard_id, @task_id, @task_name, @lane, @payload, @error_type, @error_message, @failed_at)",
-        {
-            "dlq_id": dlq_id,
-            "shard_id": shard_id,
-            "task_id": task_id,
-            "task_name": task_name,
-            "lane": lane,
-            "payload": payload,
-            "error_type": error_type,
-            "error_message": error_message,
-            "failed_at": failed_at,
-        },
-        is_pg=is_pg,
-    )
-
-
-def _build_mark_dead_letter(
-    table_name: str,
-    *,
-    shard_id: int,
-    task_id: str,
-    attempt: int,
-    last_error: str,
-    completed_at_ms: int,
-    worker_id: str | None = None,
-    is_pg: bool,
-) -> tuple[str, Any]:
-    worker_clause = " AND consumer_name = @worker_id" if worker_id is not None else ""
-    params: dict[str, Any] = {
-        "last_error": last_error,
-        "shard_id": shard_id,
-        "task_id": task_id,
-        "attempt": attempt,
-        "completed_at_ms": completed_at_ms,
-    }
-    pg_order: tuple[str, ...] = ("last_error", "shard_id", "task_id", "attempt", "completed_at_ms")
-    if worker_id is not None:
-        params["worker_id"] = worker_id
-        pg_order = ("last_error", "shard_id", "task_id", "attempt", "completed_at_ms", "worker_id")
-    return _render_spanner_sql(
-        f"UPDATE {table_name} SET status = 'dead_letter', locked_until = NULL, worker_id = NULL, "
-        "consumer_name = NULL, receipt_handle = NULL, last_error = @last_error, error = @last_error, "
-        "completed_at_ms = @completed_at_ms "
-        f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt{worker_clause}",
-        params,
-        is_pg=is_pg,
-        pg_order=pg_order,
-    )
-
-
-def _build_reschedule_job(
-    table_name: str,
-    *,
-    shard_id: int,
-    task_id: str,
-    attempt: int,
-    scheduled_at: float,
-    last_error: str,
-    worker_id: str | None = None,
-    is_pg: bool,
-) -> tuple[str, Any]:
-    worker_clause = " AND consumer_name = @worker_id" if worker_id is not None else ""
-    params: dict[str, Any] = {
-        "scheduled_at": scheduled_at,
-        "last_error": last_error,
-        "shard_id": shard_id,
-        "task_id": task_id,
-        "attempt": attempt,
-    }
-    if worker_id is not None:
-        params["worker_id"] = worker_id
-    return _render_spanner_sql(
-        f"UPDATE {table_name} SET status = 'pending', scheduled_at = @scheduled_at, "
-        "locked_until = NULL, consumer_name = NULL, worker_id = NULL, receipt_handle = NULL, "
-        "last_error = @last_error, error = @last_error "
-        f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt{worker_clause}",
-        params,
-        is_pg=is_pg,
-    )
-
-
-def _build_release_dml(
-    table_name: str,
-    *,
-    shard_id: int,
-    task_id: str,
-    attempt: int,
-    released_attempt: int,
-    scheduled_at: float | None,
-    worker_id: str | None = None,
-    is_pg: bool,
-) -> tuple[str, Any]:
-    worker_clause = " AND consumer_name = @worker_id" if worker_id is not None else ""
-    params: dict[str, Any] = {
-        "released_attempt": released_attempt,
-        "scheduled_at": scheduled_at,
-        "shard_id": shard_id,
-        "task_id": task_id,
-        "attempt": attempt,
-    }
-    if worker_id is not None:
-        params["worker_id"] = worker_id
-    return _render_spanner_sql(
-        f"UPDATE {table_name} SET status = 'pending', attempt = @released_attempt, scheduled_at = @scheduled_at, "
-        "locked_until = NULL, consumer_name = NULL, worker_id = NULL, receipt_handle = NULL "
-        f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt AND status = 'running'{worker_clause}",
-        params,
-        is_pg=is_pg,
-    )
-
-
-def _build_heartbeat_dml(
-    table_name: str,
-    *,
-    shard_id: int,
-    task_id: str,
-    worker_id: str,
-    locked_until: float,
-    is_pg: bool,
-) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"UPDATE {table_name} SET locked_until = @locked_until "
-        "WHERE shard_id = @shard_id AND task_id = @task_id AND consumer_name = @worker_id AND status = 'running'",
-        {"locked_until": locked_until, "shard_id": shard_id, "task_id": task_id, "worker_id": worker_id},
-        is_pg=is_pg,
-    )
-
-
-def _build_reap_stale_dml(table_name: str, *, now_ts: float, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"UPDATE {table_name} SET status = 'pending', locked_until = NULL, consumer_name = NULL, "
-        "worker_id = NULL, receipt_handle = NULL WHERE status = 'running' AND locked_until <= @now_ts",
-        {"now_ts": now_ts},
-        is_pg=is_pg,
-    )
-
-
-def _build_due_scheduled_select(table_name: str, *, now_ts: float, limit: int, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"SELECT shard_id, task_id FROM {table_name} "
-        "WHERE status = 'pending' AND scheduled_at IS NOT NULL AND scheduled_at <= @now_ts "
-        "ORDER BY scheduled_at ASC LIMIT @limit FOR UPDATE",
-        {"now_ts": now_ts, "limit": limit},
-        is_pg=is_pg,
-    )
-
-
-def _build_clear_scheduled_dml(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"UPDATE {table_name} SET scheduled_at = NULL WHERE shard_id = @shard_id AND task_id = @task_id",
-        {"shard_id": shard_id, "task_id": task_id},
-        is_pg=is_pg,
-    )
-
-
-def _build_cancel_dml(
-    table_name: str, *, shard_id: int, task_id: str, completed_at_ms: int, is_pg: bool
-) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"UPDATE {table_name} SET status = 'cancelled', locked_until = NULL, worker_id = NULL, "
-        "consumer_name = NULL, completed_at_ms = @completed_at_ms "
-        "WHERE shard_id = @shard_id AND task_id = @task_id AND status IN ('pending', 'running')",
-        {"shard_id": shard_id, "task_id": task_id, "completed_at_ms": completed_at_ms},
-        is_pg=is_pg,
-        pg_order=("shard_id", "task_id", "completed_at_ms"),
-    )
-
-
-def _build_get_job(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"SELECT * FROM {table_name} WHERE shard_id = @shard_id AND task_id = @task_id",
-        {"shard_id": shard_id, "task_id": task_id},
-        is_pg=is_pg,
-    )
-
-
-def _build_list_jobs(
-    table_name: str, *, lane: str | None, status: str | None, limit: int, is_pg: bool
-) -> tuple[str, Any]:
-    conditions: list[str] = []
-    params: dict[str, Any] = {"limit": limit}
-    if lane is not None:
-        conditions.append("lane = @lane")
-        params["lane"] = lane
-    if status is not None:
-        conditions.append("status = @status")
-        params["status"] = status
-    where_clause = f" WHERE {' AND '.join(conditions)}" if conditions else ""
-    return _render_spanner_sql(
-        f"SELECT * FROM {table_name}{where_clause} ORDER BY enqueued_at ASC LIMIT @limit",
-        params,
-        is_pg=is_pg,
-    )
-
-
-def _build_cleanup_terminal_select(table_name: str, *, before_ms: int, limit: int, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"SELECT shard_id, task_id FROM {table_name} "
-        "WHERE status IN ('acked', 'completed', 'cancelled', 'dead_letter', 'expired') "
-        "AND COALESCE(completed_at_ms, CAST(ROUND(enqueued_at * 1000) AS INT64)) < @before_ms "
-        "ORDER BY COALESCE(completed_at_ms, CAST(ROUND(enqueued_at * 1000) AS INT64)) ASC "
-        "LIMIT @limit FOR UPDATE",
-        {"before_ms": before_ms, "limit": limit},
-        is_pg=is_pg,
-    )
-
-
-def _build_delete_by_pk_dml(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"DELETE FROM {table_name} WHERE shard_id = @shard_id AND task_id = @task_id",
-        {"shard_id": shard_id, "task_id": task_id},
-        is_pg=is_pg,
-    )
-
-
-def _build_cleanup_terminal_dml(table_name: str, *, before_ms: int, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"DELETE FROM {table_name} "
-        "WHERE status IN ('acked', 'completed', 'cancelled', 'dead_letter', 'expired') "
-        "AND COALESCE(completed_at_ms, CAST(ROUND(enqueued_at * 1000) AS INT64)) < @before_ms",
-        {"before_ms": before_ms},
-        is_pg=is_pg,
-    )
-
-
-def _build_cleanup_expired_unique_keys(*, before_ms: int, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        "DELETE FROM vertebra_queue_unique_keys WHERE expires_at IS NOT NULL AND expires_at <= @before_s",
-        {"before_s": before_ms / 1000.0},
-        is_pg=is_pg,
-    )
-
-
-def _build_get_entry_by_key(table_name: str, *, key: str, lane: str | None, is_pg: bool) -> tuple[str, Any]:
-    params: dict[str, Any] = {"key": key}
-    lane_filter = ""
-    if lane is not None:
-        lane_filter = " AND j.lane = @lane"
-        params["lane"] = lane
-    return _render_spanner_sql(
-        f"SELECT j.* FROM {table_name} j "
-        "LEFT JOIN vertebra_queue_unique_keys u ON u.job_id = j.task_id "
-        f"WHERE (u.unique_key = @key OR j.idempotency_key = @key){lane_filter} "
-        "ORDER BY j.enqueued_at DESC LIMIT 1",
-        params,
-        is_pg=is_pg,
-    )
-
-
-def _build_reservation_for_update(*, key: str, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        "SELECT unique_key, expires_at, job_id, task_name, created_at_ms "
-        "FROM vertebra_queue_unique_keys WHERE unique_key = @key FOR UPDATE",
-        {"key": key},
-        is_pg=is_pg,
-    )
-
-
-def _build_insert_reservation(
-    *, key: str, expires_at: float | None, job_id: str, task_name: str, created_at_ms: int, is_pg: bool
-) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        "INSERT INTO vertebra_queue_unique_keys (unique_key, expires_at, job_id, task_name, created_at_ms) "
-        "VALUES (@key, @expires_at, @job_id, @task_name, @created_at_ms)",
-        {
-            "key": key,
-            "expires_at": expires_at,
-            "job_id": job_id,
-            "task_name": task_name,
-            "created_at_ms": created_at_ms,
-        },
-        is_pg=is_pg,
-    )
-
-
-def _build_update_reservation(
-    *, key: str, expires_at: float | None, job_id: str, task_name: str, created_at_ms: int, is_pg: bool
-) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        "UPDATE vertebra_queue_unique_keys "
-        "SET expires_at = @expires_at, job_id = @job_id, task_name = @task_name, created_at_ms = @created_at_ms "
-        "WHERE unique_key = @key",
-        {
-            "key": key,
-            "expires_at": expires_at,
-            "job_id": job_id,
-            "task_name": task_name,
-            "created_at_ms": created_at_ms,
-        },
-        is_pg=is_pg,
-        pg_order=("key", "expires_at", "job_id", "task_name", "created_at_ms"),
-    )
-
-
-def _build_get_reservation(*, key: str, now_ts: float, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        "SELECT unique_key, job_id, task_name, created_at_ms "
-        "FROM vertebra_queue_unique_keys "
-        "WHERE unique_key = @key AND (expires_at IS NULL OR expires_at > @now_ts)",
-        {"key": key, "now_ts": now_ts},
-        is_pg=is_pg,
-    )
-
-
-def _build_reset_identity(*, key: str, expected_job_id: str | None, is_pg: bool) -> tuple[str, Any]:
-    if expected_job_id is not None:
-        return _render_spanner_sql(
-            "DELETE FROM vertebra_queue_unique_keys WHERE unique_key = @key AND job_id = @expected_job_id",
-            {"key": key, "expected_job_id": expected_job_id},
-            is_pg=is_pg,
-        )
-    return _render_spanner_sql(
-        "DELETE FROM vertebra_queue_unique_keys WHERE unique_key = @key",
-        {"key": key},
-        is_pg=is_pg,
-    )
-
-
-def _build_assign_worker_dml(
-    table_name: str, *, shard_id: int, task_id: str, worker_id: str, attempt: int, is_pg: bool
-) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"UPDATE {table_name} SET worker_id = @worker_id, consumer_name = @worker_id "
-        "WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt AND status = 'running'",
-        {"worker_id": worker_id, "shard_id": shard_id, "task_id": task_id, "attempt": attempt},
-        is_pg=is_pg,
-    )
-
-
-def _build_touch_heartbeat_dml(
-    table_name: str, *, shard_id: int, task_id: str, heartbeat_at_ms: int, is_pg: bool
-) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"UPDATE {table_name} SET heartbeat_at_ms = @heartbeat_at_ms "
-        "WHERE shard_id = @shard_id AND task_id = @task_id AND status = 'running'",
-        {"heartbeat_at_ms": heartbeat_at_ms, "shard_id": shard_id, "task_id": task_id},
-        is_pg=is_pg,
-    )
-
-
-def _build_null_heartbeat_dml(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"UPDATE {table_name} SET heartbeat_at_ms = NULL WHERE shard_id = @shard_id AND task_id = @task_id",
-        {"shard_id": shard_id, "task_id": task_id},
-        is_pg=is_pg,
-    )
-
-
-def _build_interrupt_task_dml(
-    table_name: str,
-    *,
-    shard_id: int,
-    task_id: str,
-    error: str | None,
-    completed_at_ms: int,
-    is_pg: bool,
-) -> tuple[str, Any]:
-    params: dict[str, Any] = {"shard_id": shard_id, "task_id": task_id, "completed_at_ms": completed_at_ms}
-    if error is not None:
-        params["error"] = error
-        return _render_spanner_sql(
-            f"UPDATE {table_name} SET status = 'cancelled', locked_until = NULL, worker_id = NULL, "
-            "consumer_name = NULL, completed_at_ms = @completed_at_ms, error = @error, last_error = @error "
-            "WHERE shard_id = @shard_id AND task_id = @task_id AND status IN ('pending', 'running')",
-            params,
-            is_pg=is_pg,
-            pg_order=("shard_id", "task_id", "completed_at_ms", "error"),
-        )
-    return _render_spanner_sql(
-        f"UPDATE {table_name} SET status = 'cancelled', locked_until = NULL, worker_id = NULL, "
-        "consumer_name = NULL, completed_at_ms = @completed_at_ms "
-        "WHERE shard_id = @shard_id AND task_id = @task_id AND status IN ('pending', 'running')",
-        params,
-        is_pg=is_pg,
-        pg_order=("shard_id", "task_id", "completed_at_ms"),
-    )
-
-
-def _build_overdue_select(table_name: str, *, now_ms: int, limit: int, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"SELECT shard_id, task_id FROM {table_name} "
-        "WHERE status IN ('pending', 'running') AND expires_at_ms IS NOT NULL AND expires_at_ms <= @now_ms "
-        "ORDER BY expires_at_ms ASC LIMIT @limit FOR UPDATE",
-        {"now_ms": now_ms, "limit": limit},
-        is_pg=is_pg,
-    )
-
-
-def _build_expire_by_pk_dml(
-    table_name: str, *, shard_id: int, task_id: str, now_ms: int, is_pg: bool
-) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"UPDATE {table_name} SET status = 'expired', locked_until = NULL, worker_id = NULL, "
-        "consumer_name = NULL, completed_at_ms = @now_ms WHERE shard_id = @shard_id AND task_id = @task_id",
-        {"shard_id": shard_id, "task_id": task_id, "now_ms": now_ms},
-        is_pg=is_pg,
-        pg_order=("shard_id", "task_id", "now_ms"),
-    )
-
-
-def _build_expire_overdue_dml(table_name: str, *, now_ms: int, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"UPDATE {table_name} SET status = 'expired', locked_until = NULL, worker_id = NULL, "
-        "consumer_name = NULL, completed_at_ms = @now_ms "
-        "WHERE status IN ('pending', 'running') AND expires_at_ms IS NOT NULL AND expires_at_ms <= @now_ms",
-        {"now_ms": now_ms},
-        is_pg=is_pg,
-    )
-
-
-def _build_next_due_query(table_name: str, *, lanes: list[str], now_ts: float, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
-        f"SELECT MIN(scheduled_at) AS min_sched FROM {table_name} "
-        "WHERE lane IN UNNEST(@lanes) AND status = 'pending' AND scheduled_at > @now_ts",
-        {"lanes": lanes, "now_ts": now_ts},
-        is_pg=is_pg,
-    )

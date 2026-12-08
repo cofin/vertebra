@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import collections
 import contextlib
 import socket
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
+import msgspec
 import pytest
 
 import vertebra._redis as native_redis
@@ -33,15 +36,19 @@ from vertebra.db.adapters.redis import (
 )
 from vertebra.db.adapters.valkey import (
     AsyncValkeyDriver,
+    AsyncValkeyNotificationSource,
     Resp3Parser,
     SyncValkeyDriver,
+    SyncValkeyNotificationSource,
     ValkeyConfig,
+    ValkeyNotifyConfig,
 )
 from vertebra.db.adapters.valkey import (
     PubSubMessage as ValkeyPubSubMessage,
 )
 from vertebra.db.cdc import ChangeFeed
 from vertebra.db.driver import AsyncNotificationSource, NotificationEvent, SyncNotificationSource
+from vertebra.db.driver._resp_notify import _hydrate_payload
 from vertebra.server._channels import ChannelBus
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import reset_dependency_cache
@@ -86,6 +93,32 @@ def test_crc16_xmodem_and_hash_slot_vectors() -> None:
 
     assert SyncRedisDriver.hash_slot("{user:1000}.following") == SyncRedisDriver.hash_slot("{user:1000}.followers")
     assert AsyncRedisDriver.hash_slot("user:{}:profile") == hash_slot(b"user:{}:profile")
+
+    expected_user_slot = hash_slot("user")
+    assert hash_slot("{user}1") == expected_user_slot
+    assert redis_core_mod.RedisCore.hash_slot("{user}1") == expected_user_slot
+    assert valkey_core_mod.hash_slot("{user}1") == expected_user_slot
+    assert valkey_core_mod.ValkeyCore.hash_slot("{user}1") == expected_user_slot
+
+
+@pytest.mark.parametrize(
+    ("module_path", "removed_name"),
+    [
+        ("vertebra.db.adapters.redis", "redis_hash_slot"),
+        ("vertebra.db.adapters.redis.core", "redis_hash_slot"),
+        ("vertebra.db.adapters.valkey", "redis_hash_slot"),
+        ("vertebra.db.adapters.valkey", "valkey_hash_slot"),
+        ("vertebra.db.adapters.valkey.core", "redis_hash_slot"),
+        ("vertebra.db.adapters.valkey.core", "valkey_hash_slot"),
+    ],
+)
+def test_removed_hash_slot_aliases_raise_import_error(module_path: str, removed_name: str) -> None:
+    """Removed adapter hash-slot aliases must raise ImportError and stay absent from Core classes."""
+    with pytest.raises(ImportError):
+        exec(f"from {module_path} import {removed_name}", {})
+    assert not hasattr(redis_core_mod.RedisCore, "redis_hash_slot")
+    assert not hasattr(valkey_core_mod.ValkeyCore, "redis_hash_slot")
+    assert not hasattr(valkey_core_mod.ValkeyCore, "valkey_hash_slot")
 
 
 def test_parse_cluster_redirect_moved_and_ask() -> None:
@@ -748,9 +781,21 @@ def test_sync_redis_notification_source_loopback(resp3_server: Resp3FakeServer) 
     while getattr(source, "_listener", None) is None and time.monotonic() < deadline:
         threading.Event().wait(0.005)
     threading.Event().wait(0.02)
-    source.publish("orders", b"order-created-1")
-    source.publish("alerts:cpu", b"high-cpu")
-    source.spublish("shard:1", b"shard-msg")
+    wire_order, _ = feed.publish_event(
+        "PUBLISH",
+        {"channel": "orders", "data_b64": base64.b64encode(b"order-created-1").decode("ascii")},
+    )
+    wire_alert, _ = feed.publish_event(
+        "PUBLISH",
+        {"channel": "alerts:cpu", "data_b64": base64.b64encode(b"high-cpu").decode("ascii")},
+    )
+    wire_shard, _ = feed.publish_event(
+        "PUBLISH",
+        {"channel": "shard:1", "data_b64": base64.b64encode(b"shard-msg").decode("ascii")},
+    )
+    source.publish("orders", wire_order)
+    source.publish("alerts:cpu", wire_alert)
+    source.spublish("shard:1", wire_shard)
 
     t.join(timeout=3.0)
     assert not t.is_alive()
@@ -810,6 +855,241 @@ async def test_async_redis_notification_source_loopback_and_channelbus(resp3_ser
 
     await source.aclose()
     await driver.close()
+
+
+@pytest.mark.anyio
+async def test_resp_notify_channel_guards_hydration_and_valkey_sources() -> None:
+    """Shared RESP notify bases enforce channel sequence guards, hydrate b64/ChangeFeed payloads, and run Valkey sources."""
+    feed = ChangeFeed()
+    wire_event, _ = feed.publish_event(
+        "PUBLISH",
+        {"channel": "orders", "data_b64": base64.b64encode(b"feed-bytes").decode("ascii")},
+    )
+
+    class _FakeSyncValkeyListener:
+        def __init__(self, frames: list[dict[str, Any]]) -> None:
+            self.closed = False
+            self._frames = collections.deque(frames)
+            self.subscribed: list[list[str]] = []
+            self.psubscribed: list[list[str]] = []
+            self.ssubscribed: list[list[str]] = []
+
+        def subscribe(self, channels: list[str]) -> None:
+            self.subscribed.append(list(channels))
+
+        def psubscribe(self, patterns: list[str]) -> None:
+            self.psubscribed.append(list(patterns))
+
+        def ssubscribe(self, shard_channels: list[str]) -> None:
+            self.ssubscribed.append(list(shard_channels))
+
+        def unsubscribe(self, channels: list[str]) -> None:
+            _ = channels
+
+        def punsubscribe(self, patterns: list[str]) -> None:
+            _ = patterns
+
+        def sunsubscribe(self, shard_channels: list[str]) -> None:
+            _ = shard_channels
+
+        def next_message(self, timeout_ms: int | None = None) -> dict[str, Any] | None:
+            _ = timeout_ms
+            if not self._frames:
+                self.closed = True
+                return None
+            return self._frames.popleft()
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeSyncValkeyClient:
+        def __init__(self, listener: _FakeSyncValkeyListener) -> None:
+            self._listener = listener
+            self.published: list[tuple[str, bytes | str]] = []
+            self.commands: list[tuple[Any, ...]] = []
+
+        def publish(self, channel: str, message: bytes | str) -> int:
+            self.published.append((channel, message))
+            return 1
+
+        def execute_command(self, *args: Any) -> int:
+            self.commands.append(args)
+            return 1
+
+        def listener(self) -> _FakeSyncValkeyListener:
+            return self._listener
+
+    class _FakeAsyncValkeyListener:
+        def __init__(self, frames: list[dict[str, Any]]) -> None:
+            self.closed = False
+            self._frames = collections.deque(frames)
+            self.ops: list[tuple[str, list[str]]] = []
+
+        async def subscribe(self, channels: list[str]) -> None:
+            self.ops.append(("subscribe", list(channels)))
+
+        async def psubscribe(self, patterns: list[str]) -> None:
+            self.ops.append(("psubscribe", list(patterns)))
+
+        async def ssubscribe(self, shard_channels: list[str]) -> None:
+            self.ops.append(("ssubscribe", list(shard_channels)))
+
+        async def unsubscribe(self, channels: list[str]) -> None:
+            self.ops.append(("unsubscribe", list(channels)))
+
+        async def punsubscribe(self, patterns: list[str]) -> None:
+            self.ops.append(("punsubscribe", list(patterns)))
+
+        async def sunsubscribe(self, shard_channels: list[str]) -> None:
+            self.ops.append(("sunsubscribe", list(shard_channels)))
+
+        async def next_message(self, timeout_ms: int | None = None) -> dict[str, Any] | None:
+            _ = timeout_ms
+            if not self._frames:
+                self.closed = True
+                return None
+            return self._frames.popleft()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class _FakeAsyncValkeyClient:
+        def __init__(self, listener: _FakeAsyncValkeyListener) -> None:
+            self._listener = listener
+            self.published: list[tuple[str, bytes | str]] = []
+            self.commands: list[tuple[Any, ...]] = []
+
+        async def publish(self, channel: str, message: bytes | str) -> int:
+            self.published.append((channel, message))
+            return 1
+
+        async def execute_command(self, *args: Any) -> int:
+            self.commands.append(args)
+            return 1
+
+        def listener(self) -> _FakeAsyncValkeyListener:
+            return self._listener
+
+    sync_b64_listener = _FakeSyncValkeyListener(
+        [
+            {"type": "message", "channel": "orders", "data": b"b64:aGk=", "pattern": None},
+            {"type": "message", "channel": "orders", "data": b"hello", "pattern": None},
+        ]
+    )
+    sync_b64_client: Any = _FakeSyncValkeyClient(sync_b64_listener)
+    sync_b64_source = SyncValkeyNotificationSource(
+        config=ValkeyNotifyConfig(channels=("orders",), timeout_ms=25),
+        client=sync_b64_client,
+    )
+    assert [evt.payload for evt in sync_b64_source.listen()] == [b"hi", b"hello"]
+    sync_b64_source.close()
+
+    sync_listener = _FakeSyncValkeyListener(
+        [
+            {"type": "smessage", "channel": "shard:1", "data": wire_event.encode("utf-8"), "pattern": None},
+        ]
+    )
+    sync_client = _FakeSyncValkeyClient(sync_listener)
+    sync_client_arg: Any = sync_client
+    sync_source = SyncValkeyNotificationSource(
+        config=ValkeyNotifyConfig(channels=("orders",), shard_channels=("shard:1",), timeout_ms=25),
+        client=sync_client_arg,
+        change_feed=feed,
+    )
+    assert isinstance(sync_source, SyncNotificationSource)
+    with pytest.raises(TypeError, match="channels must be a sequence of strings, not a single string"):
+        sync_source.subscribe("ch")
+    with pytest.raises(TypeError, match="patterns must be a sequence of strings, not a single string"):
+        sync_source.psubscribe("pat:*")
+    with pytest.raises(TypeError, match="shard_channels must be a sequence of strings, not a single string"):
+        sync_source.ssubscribe("sh:1")
+    bad_bytes: Any = b"ch"
+    with pytest.raises(TypeError, match="channels must be a sequence of strings, not a single string"):
+        sync_source.unsubscribe(bad_bytes)
+
+    sync_source.publish("orders", b"raw")
+    sync_source.spublish("shard:1", b"sh")
+    assert sync_client.published == [("orders", b"raw")]
+    assert sync_client.commands == [("SPUBLISH", "shard:1", b"sh")]
+
+    sync_events = list(sync_source.listen())
+    assert [evt.payload for evt in sync_events] == [b"feed-bytes"]
+    assert sync_events[0].metadata == {"kind": "smessage", "pattern": None, "shard": True}
+    sync_source.close()
+
+    async_b64_listener = _FakeAsyncValkeyListener(
+        [
+            {"type": "pmessage", "channel": "alerts:db", "data": b"b64:aGk=", "pattern": "alerts:*"},
+        ]
+    )
+    async_b64_client: Any = _FakeAsyncValkeyClient(async_b64_listener)
+    async_b64_source = AsyncValkeyNotificationSource(
+        config=ValkeyNotifyConfig(patterns=("alerts:*",), timeout_ms=25),
+        client=async_b64_client,
+    )
+    async_b64_events = [evt async for evt in async_b64_source.listen()]
+    assert [evt.payload for evt in async_b64_events] == [b"hi"]
+    assert async_b64_events[0].metadata == {"kind": "pmessage", "pattern": "alerts:*", "shard": False}
+    assert ("psubscribe", ["alerts:*"]) in async_b64_listener.ops
+    await async_b64_source.aclose()
+
+    async_listener = _FakeAsyncValkeyListener(
+        [
+            {"type": "message", "channel": "orders", "data": wire_event.encode("utf-8"), "pattern": None},
+        ]
+    )
+    async_client = _FakeAsyncValkeyClient(async_listener)
+    async_client_arg: Any = async_client
+    async_source = AsyncValkeyNotificationSource(
+        config=ValkeyNotifyConfig(channels=("orders",), patterns=("alerts:*",), timeout_ms=25),
+        client=async_client_arg,
+        change_feed=feed,
+    )
+    assert isinstance(async_source, AsyncNotificationSource)
+    with pytest.raises(TypeError, match="channels must be a sequence of strings, not a single string"):
+        await async_source.subscribe("ch")
+    with pytest.raises(TypeError, match="patterns must be a sequence of strings, not a single string"):
+        await async_source.punsubscribe("pat:*")
+    with pytest.raises(TypeError, match="shard_channels must be a sequence of strings, not a single string"):
+        await async_source.sunsubscribe("sh:1")
+
+    await async_source.publish("orders", b"raw")
+    await async_source.spublish("shard:1", b"sh")
+    assert async_client.published == [("orders", b"raw")]
+    assert async_client.commands == [("SPUBLISH", "shard:1", b"sh")]
+
+    async_events = [evt async for evt in async_source.listen()]
+    assert [evt.payload for evt in async_events] == [b"feed-bytes"]
+    assert ("subscribe", ["orders"]) in async_listener.ops
+    assert ("psubscribe", ["alerts:*"]) in async_listener.ops
+    await async_source.aclose()
+
+
+def test_resp_notify_hydrate_payload_plain_and_malformed_change_feed() -> None:
+    """RESP notification hydration returns raw bytes without b64: prefix and raises on malformed payloads."""
+    feed = ChangeFeed()
+    assert _hydrate_payload(b"hello") == b"hello"
+    assert _hydrate_payload(b"\xff\xfe\x00") == b"\xff\xfe\x00"
+    assert _hydrate_payload(b"b64:aGVsbG8=") == b"hello"
+
+    with pytest.raises(binascii.Error):
+        _hydrate_payload(b"b64:a")
+
+    with pytest.raises(msgspec.DecodeError):
+        _hydrate_payload(b"{not-valid-json", change_feed=feed)
+
+    with pytest.raises(msgspec.DecodeError):
+        _hydrate_payload(b"hello", change_feed=feed)
+
+    wire_bad_b64, _ = feed.publish_event("PUBLISH", {"channel": "orders", "data_b64": "a"})
+    with pytest.raises(binascii.Error):
+        _hydrate_payload(wire_bad_b64.encode("utf-8"), change_feed=feed)
+
+    wire_ok, _ = feed.publish_event(
+        "PUBLISH",
+        {"channel": "orders", "data_b64": base64.b64encode(b"payload-ok").decode("ascii")},
+    )
+    assert _hydrate_payload(wire_ok.encode("utf-8"), change_feed=feed) == b"payload-ok"
 
 
 def test_redis_and_valkey_core_reexport_shared_resp_types_and_constants() -> None:

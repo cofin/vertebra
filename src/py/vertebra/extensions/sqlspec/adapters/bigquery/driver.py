@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
@@ -303,7 +303,7 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
         return super().prepare_statement(statement, parameters, statement_config=statement_config, kwargs=kwargs)
 
     @contextmanager
-    def with_cursor(self, connection: Any) -> Iterator[Any]:
+    def with_cursor(self, connection: Any) -> Generator[Any]:
         """Yield a native BigQuery cursor, closing it on exit."""
         cursor = connection.cursor()
         try:
@@ -682,7 +682,7 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
         return super().prepare_statement(statement, parameters, statement_config=statement_config, kwargs=kwargs)
 
     @asynccontextmanager
-    async def with_cursor(self, connection: Any) -> AsyncIterator[Any]:
+    async def with_cursor(self, connection: Any) -> AsyncGenerator[Any]:
         """Yield an async native BigQuery cursor, closing it on exit."""
         cursor = connection.cursor()
         try:

@@ -6,7 +6,7 @@ title: "Split spanner/queue.py into schema, SQL, and stores"
 description: "Pure move of Spanner queue DDL into spanner/_queue_schema.py and the _build_* and render helpers into spanner/_queue_sql.py, leaving the stores in queue.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -28,13 +28,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: e0af6437
+last_reviewed_commit: 5f5ca22b
+verification_evidence: "66 Spanner queue/CDC tests passed; schema (188 LOC) and SQL builders (780 LOC) split out cleanly. Keep reason: spanner/queue.py stands at 1,679 LOC because _BaseSpannerQueueStore and the Sync/Async store twins stay together verbatim without code generation."
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T19:58:00Z"
+commit: e0af6437
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md

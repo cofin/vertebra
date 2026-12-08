@@ -1,6 +1,6 @@
 """Workflow checkpoint persistence, revisions, and owner isolation."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,7 +24,7 @@ backends = pytest.mark.parametrize("persistent", [False, True], ids=["memory", "
 
 
 @asynccontextmanager
-async def open_stores(tmp_path: Path, persistent: bool) -> AsyncIterator[tuple[WorkflowCheckpointStore, ...]]:
+async def open_stores(tmp_path: Path, persistent: bool) -> AsyncGenerator[tuple[WorkflowCheckpointStore, ...]]:
     """Yield two handles on one checkpoint database, closing native clients on exit."""
     if not persistent:
         memory = MemoryWorkflowCheckpointStore()

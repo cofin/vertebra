@@ -6,7 +6,7 @@ import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, NamedTuple, cast
 
 import msgspec
@@ -29,7 +29,9 @@ from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQL
 from vertebra.db.adapters.sqlite import _async as sqlite_async_mod
 from vertebra.db.adapters.sqlite import _sync as sqlite_sync_mod
 from vertebra.db.adapters.sqlite import driver as sqlite_driver_mod
+from vertebra.db.adapters.sqlite._base import _SQLiteDriverBase
 from vertebra.db.arrow import ArrowCursor
+from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver
 
 
 def test_execute_returning_commits_affected_rows(tmp_path: Path) -> None:
@@ -2149,3 +2151,117 @@ async def test_sqlite_load_from_arrow_streams_c_data_interface_and_nested_savepo
         ]
     finally:
         await async_driver.close()
+
+
+def test_sqlite_driver_base_mro_slots_and_direct_bound_methods() -> None:
+    """Verify `_SQLiteDriverBase` precedes base drivers in MRO, keeps `__slots__`, and binds native methods directly."""
+    assert _SQLiteDriverBase.__slots__ == ()
+    assert SyncSQLiteDriver.__mro__.index(_SQLiteDriverBase) < SyncSQLiteDriver.__mro__.index(SyncDatabaseDriver)
+    assert AsyncSQLiteDriver.__mro__.index(_SQLiteDriverBase) < AsyncSQLiteDriver.__mro__.index(AsyncDatabaseDriver)
+
+    sync_driver = SyncSQLiteDriver()
+    async_driver = AsyncSQLiteDriver()
+    try:
+        assert not hasattr(sync_driver, "__dict__")
+        assert not hasattr(async_driver, "__dict__")
+        assert sync_driver._client is not None
+        assert async_driver._client is not None
+        assert sync_driver._fetch_dicts == sync_driver._client.fetch_dicts
+        assert sync_driver._fetch_rows == sync_driver._client.fetch_rows
+        assert sync_driver._fetch_value == sync_driver._client.fetch_value
+        assert sync_driver._run_dml == sync_driver._client.execute_dml
+        assert sync_driver.cursor == sync_driver._client.cursor
+        assert async_driver._fetch_dicts == async_driver._client.fetch_dicts
+        assert async_driver._fetch_rows == async_driver._client.fetch_rows
+        assert async_driver._fetch_value == async_driver._client.fetch_value
+        assert async_driver._run_dml == async_driver._client.execute_dml
+    finally:
+        sync_driver.close()
+        asyncio.run(async_driver.close())
+
+
+@pytest.mark.parametrize(
+    ("driver_cls", "client_attr"),
+    [
+        pytest.param(SyncSQLiteDriver, "SyncSQLiteClient", id="sync"),
+        pytest.param(AsyncSQLiteDriver, "AsyncSQLiteClient", id="async"),
+    ],
+)
+def test_sqlite_driver_open_in_memory_and_loose_config_coercion(
+    monkeypatch: pytest.MonkeyPatch,
+    driver_cls: type[SyncSQLiteDriver] | type[AsyncSQLiteDriver],
+    client_attr: str,
+) -> None:
+    """Verify default in-memory open and loose config field types coerce identically before native construction."""
+    captured: list[dict[str, Any]] = []
+
+    class _FakeClient:
+        in_transaction = False
+        last_statement_rowid: int | None = None
+
+        def fetch_dicts(self, sql: str, params: Any = None) -> Any:
+            return []
+
+        def fetch_rows(self, sql: str, params: Any = None) -> Any:
+            return ([], ())
+
+        def fetch_value(self, sql: str, params: Any = None) -> Any:
+            return None
+
+        def execute_dml(self, sql: str, params: Any = None) -> Any:
+            return (0, None)
+
+        def cursor(self, *, lazy_begin: bool = False) -> Any:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    def _capture_client(**kwargs: Any) -> _FakeClient:
+        captured.append(kwargs)
+        return _FakeClient()
+
+    fake_mod = SimpleNamespace(**{client_attr: _capture_client})
+    monkeypatch.setattr(_SQLiteDriverBase, "_load_native_module", staticmethod(lambda: fake_mod))
+
+    driver_cls(SQLiteConfig())
+    assert captured[-1] == {
+        "path": ":memory:",
+        "wal_mode": True,
+        "synchronous": "NORMAL",
+        "mmap_size": 268_435_456,
+        "busy_timeout_ms": 5000,
+        "max_readers": 8,
+        "foreign_keys": True,
+        "enable_jsonb": True,
+    }
+
+    loose = SQLiteConfig(
+        mmap_size=cast("Any", "4096"),
+        max_readers=cast("Any", 4.0),
+        busy_timeout_ms=cast("Any", 2500.0),
+        wal_mode=cast("Any", 0),
+        foreign_keys=cast("Any", 1),
+        enable_jsonb=cast("Any", 0),
+    )
+    driver_cls(loose)
+    assert captured[-1] == {
+        "path": ":memory:",
+        "wal_mode": False,
+        "synchronous": "NORMAL",
+        "mmap_size": 4096,
+        "busy_timeout_ms": 2500,
+        "max_readers": 4,
+        "foreign_keys": True,
+        "enable_jsonb": False,
+    }
+    assert type(captured[-1]["mmap_size"]) is int
+    assert type(captured[-1]["max_readers"]) is int
+    assert type(captured[-1]["busy_timeout_ms"]) is int
+    assert captured[-1]["wal_mode"] is False
+    assert captured[-1]["foreign_keys"] is True
+    assert captured[-1]["enable_jsonb"] is False
+
+    bad = SQLiteConfig(mmap_size=cast("Any", "not-an-int"))
+    with pytest.raises(ValueError, match="invalid literal for int"):
+        driver_cls(bad)

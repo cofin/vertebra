@@ -23,6 +23,7 @@ import pytest
 import vertebra._duckdb as native_duckdb_mod
 import vertebra._vertebra as native_core_mod
 import vertebra.db.adapters.duckdb._async as duckdb_async_mod
+import vertebra.db.adapters.duckdb._base as duckdb_base_mod
 import vertebra.db.adapters.duckdb._sync as duckdb_sync_mod
 import vertebra.db.adapters.duckdb.config as duckdb_config_mod
 import vertebra.db.adapters.duckdb.core as duckdb_core_mod
@@ -67,10 +68,11 @@ class _PipelineAbortError(RuntimeError):
         duckdb_core_mod,
         duckdb_driver_mod,
         duckdb_pipeline_mod,
+        duckdb_base_mod,
         duckdb_sync_mod,
         duckdb_async_mod,
     ],
-    ids=["config", "core", "driver", "pipeline", "sync", "async"],
+    ids=["config", "core", "driver", "pipeline", "base", "sync", "async"],
 )
 def test_duckdb_adapter_modules_contain_zero_thread_offload_or_legacy_imports(
     module_obj: Any,
@@ -2882,3 +2884,308 @@ def test_arrow_cursor_unified_close_and_release_clears_references() -> None:
     assert cursor._rows == []
     assert cursor._native_ipc_cursor is None
     assert cursor._shm_cursor is None
+
+
+@pytest.mark.anyio
+async def test_duckdb_bind_client_direct_plain_and_secret_wrapped_slots() -> None:
+    """Plain drivers bind native client methods directly; dynamic-secret drivers bind closures; close binds `_raise_closed`."""
+    sync_plain = SyncDuckDBDriver()
+    async_plain = AsyncDuckDBDriver()
+    try:
+        sync_client = sync_plain._client
+        async_client = async_plain._client
+        assert sync_client is not None
+        assert async_client is not None
+
+        assert sync_plain._fetch_dicts == sync_client.fetch_dicts
+        assert sync_plain._fetch_rows == sync_client.fetch_rows
+        assert sync_plain._fetch_value == sync_client.fetch_value
+        assert sync_plain._run_dml == sync_client.execute_dml
+        assert sync_plain._select_to_arrow == sync_client.select_to_arrow
+        assert sync_plain._stream_arrow_batches == sync_client.stream_arrow_batches
+        assert sync_plain._load_from_arrow == sync_client.load_from_arrow
+        assert sync_plain._open_cursor == sync_client.cursor
+
+        assert async_plain._fetch_dicts == async_client.fetch_dicts
+        assert async_plain._fetch_rows == async_client.fetch_rows
+        assert async_plain._fetch_value == async_client.fetch_value
+        assert async_plain._run_dml == async_client.execute_dml
+        assert async_plain._select_to_arrow == async_client.select_to_arrow
+        assert async_plain._stream_arrow_batches == async_client.stream_arrow_batches
+        assert async_plain._load_from_arrow == async_client.load_from_arrow
+    finally:
+        sync_plain.close()
+        await async_plain.close()
+
+    assert sync_plain._run_dml is duckdb_base_mod._raise_closed
+    assert sync_plain._select_to_arrow is duckdb_base_mod._raise_closed
+    assert sync_plain._stream_arrow_batches is duckdb_base_mod._raise_closed
+    assert sync_plain._load_from_arrow is duckdb_base_mod._raise_closed
+    assert sync_plain._open_cursor is duckdb_base_mod._raise_closed
+    assert async_plain._run_dml is duckdb_base_mod._raise_closed
+    assert async_plain._select_to_arrow is duckdb_base_mod._raise_closed
+    assert async_plain._stream_arrow_batches is duckdb_base_mod._raise_closed
+    assert async_plain._load_from_arrow is duckdb_base_mod._raise_closed
+
+    secret = DuckDBSecretConfig(
+        name="s_bound_wrap",
+        secret_type="http",
+        value_provider=lambda: {"bearer_token": "tok"},
+    )
+    sync_sec = SyncDuckDBDriver(DuckDBConfig(secrets=(secret,)))
+    async_sec = AsyncDuckDBDriver(DuckDBConfig(secrets=(secret,)))
+    try:
+        assert sync_sec._client is not None
+        assert async_sec._client is not None
+        assert sync_sec._run_dml != sync_sec._client.execute_dml
+        assert sync_sec._select_to_arrow != sync_sec._client.select_to_arrow
+        assert sync_sec._stream_arrow_batches != sync_sec._client.stream_arrow_batches
+        assert sync_sec._load_from_arrow != sync_sec._client.load_from_arrow
+        assert sync_sec._open_cursor != sync_sec._client.cursor
+        assert async_sec._run_dml != async_sec._client.execute_dml
+        assert async_sec._select_to_arrow != async_sec._client.select_to_arrow
+        assert async_sec._stream_arrow_batches != async_sec._client.stream_arrow_batches
+        assert async_sec._load_from_arrow != async_sec._client.load_from_arrow
+    finally:
+        sync_sec.close()
+        await async_sec.close()
+
+
+class _ArrowFaultSyncClient(_FaultInjectingSyncClient):
+    """Sync fault-injecting client extending rejection faults to Arrow and cursor batch methods."""
+
+    def select_to_arrow(self, sql: str, params: Any = None, **kwargs: Any) -> Any:
+        if self._query_error is not None:
+            raise self._query_error
+        return self._inner.select_to_arrow(sql, params, **kwargs)
+
+    def stream_arrow_batches(self, sql: str, params: Any = None, **kwargs: Any) -> Any:
+        if self._query_error is not None:
+            raise self._query_error
+        return self._inner.stream_arrow_batches(sql, params, **kwargs)
+
+    def load_from_arrow(self, table: str, source: Any, **kwargs: Any) -> int:
+        if self._query_error is not None:
+            raise self._query_error
+        return int(self._inner.load_from_arrow(table, source, **kwargs))
+
+
+class _ArrowFaultAsyncClient(_FaultInjectingAsyncClient):
+    """Async fault-injecting client extending rejection faults to Arrow methods."""
+
+    async def select_to_arrow(self, sql: str, params: Any = None, **kwargs: Any) -> Any:
+        if self._query_error is not None:
+            raise self._query_error
+        return await self._inner.select_to_arrow(sql, params, **kwargs)
+
+    async def stream_arrow_batches(self, sql: str, params: Any = None, **kwargs: Any) -> Any:
+        if self._query_error is not None:
+            raise self._query_error
+        return await self._inner.stream_arrow_batches(sql, params, **kwargs)
+
+    async def load_from_arrow(self, table: str, source: Any, **kwargs: Any) -> int:
+        if self._query_error is not None:
+            raise self._query_error
+        return int(await self._inner.load_from_arrow(table, source, **kwargs))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "action",
+    ["select_to_arrow", "stream_arrow_batches", "load_from_arrow"],
+)
+async def test_duckdb_secret_bound_arrow_rejection_refreshes_once_with_note_on_failure(
+    action: str,
+) -> None:
+    """Bound Arrow slots refresh secrets once on HTTP 403 and attach a note if the forced refresh fails."""
+    fail_state = {"sync": False, "async": False}
+    sync_rec = _RecordingSecretProvider()
+    async_rec = _RecordingSecretProvider()
+
+    class _FlakyProvider:
+        def __init__(self, recorder: _RecordingSecretProvider, key: str) -> None:
+            self._recorder = recorder
+            self._key = key
+
+        @property
+        def generation(self) -> int:
+            return self._recorder.generation
+
+        def invalidate(self, failed_generation: int) -> None:
+            self._recorder.invalidate(failed_generation)
+
+        def __call__(self) -> dict[str, str]:
+            if fail_state[self._key]:
+                self._recorder.calls += 1
+                msg = "secret backend down"
+                raise RuntimeError(msg)
+            return self._recorder()
+
+    sync_rejection = RuntimeError("HTTP Error: forbidden (HTTP 403)")
+    sync_proxy = _ArrowFaultSyncClient(SyncDuckDBClient(":memory:"), query_error=sync_rejection)
+    sync_driver = SyncDuckDBDriver(
+        DuckDBConfig(
+            secrets=(
+                DuckDBSecretConfig(name="s_arrow", secret_type="http", value_provider=_FlakyProvider(sync_rec, "sync")),
+            )
+        ),
+        _client=cast("SyncDuckDBClient", sync_proxy),
+    )
+    try:
+        assert sync_rec.calls == 1
+        fail_state["sync"] = True
+        with pytest.raises(RuntimeError) as exc_info:
+            if action == "select_to_arrow":
+                sync_driver.select_to_arrow("SELECT 1")
+            elif action == "stream_arrow_batches":
+                next(sync_driver.stream_arrow_batches("SELECT 1"))
+            else:
+                sync_driver.load_from_arrow("items", [{"id": 1}])
+        assert exc_info.value is sync_rejection
+        assert sync_rec.invalidated == [1]
+        assert sync_rec.calls == 2
+        assert getattr(exc_info.value, "__notes__", []) == [
+            "DuckDB secret refresh after credential rejection failed: secret backend down"
+        ]
+    finally:
+        sync_driver.close()
+
+    async_rejection = RuntimeError("HTTP Error: forbidden (HTTP 403)")
+    async_proxy = _ArrowFaultAsyncClient(AsyncDuckDBClient(":memory:"), query_error=async_rejection)
+    async_driver = AsyncDuckDBDriver(
+        DuckDBConfig(
+            secrets=(
+                DuckDBSecretConfig(
+                    name="a_arrow", secret_type="http", value_provider=_FlakyProvider(async_rec, "async")
+                ),
+            )
+        ),
+        _client=cast("AsyncDuckDBClient", async_proxy),
+    )
+    try:
+        await async_driver.connect()
+        assert async_rec.calls == 1
+        fail_state["async"] = True
+        with pytest.raises(RuntimeError) as async_exc_info:
+            if action == "select_to_arrow":
+                await async_driver.select_to_arrow("SELECT 1")
+            elif action == "stream_arrow_batches":
+                await async_driver.stream_arrow_batches("SELECT 1").__anext__()
+            else:
+                await async_driver.load_from_arrow("items", [{"id": 1}])
+        assert async_exc_info.value is async_rejection
+        assert async_rec.invalidated == [1]
+        assert async_rec.calls == 2
+        assert getattr(async_exc_info.value, "__notes__", []) == [
+            "DuckDB secret refresh after credential rejection failed: secret backend down"
+        ]
+    finally:
+        await async_driver.close()
+
+
+@pytest.mark.anyio
+async def test_duckdb_driver_base_bootstrap_closed_and_loose_config_coercion() -> None:
+    """Both drivers share `_DuckDBDriverBase` first with `__slots__ = ()`, identical bootstrap tuples, closed errors, and loose config coercion."""
+    assert SyncDuckDBDriver.__bases__[0] is duckdb_base_mod._DuckDBDriverBase
+    assert AsyncDuckDBDriver.__bases__[0] is duckdb_base_mod._DuckDBDriverBase
+    assert duckdb_base_mod._DuckDBDriverBase.__slots__ == ()
+
+    loose_cfg = DuckDBConfig(pool_max_size=cast("Any", 2.9))
+    sync_driver = SyncDuckDBDriver(loose_cfg)
+    async_driver = AsyncDuckDBDriver(loose_cfg)
+    try:
+        assert not hasattr(sync_driver, "__dict__")
+        assert not hasattr(async_driver, "__dict__")
+        assert sync_driver.executed_bootstrap_statements == async_driver.executed_bootstrap_statements
+        assert sync_driver._client is not None
+        assert async_driver._client is not None
+        assert sync_driver._client.max_connections == 2
+        assert async_driver._client.max_connections == 2
+        coerced_kwargs = sync_driver._native_client_kwargs(())
+        assert coerced_kwargs["max_connections"] == 2
+        assert coerced_kwargs["parquet_metadata_cache"] is True
+    finally:
+        sync_driver.close()
+        await async_driver.close()
+
+    string_threads_cfg = DuckDBConfig(threads=cast("Any", "4"))
+    with pytest.raises(TypeError):
+        SyncDuckDBDriver(string_threads_cfg)
+    with pytest.raises(TypeError):
+        AsyncDuckDBDriver(string_threads_cfg)
+
+    with pytest.raises(InterfaceError, match="DuckDB driver is closed"):
+        sync_driver.cursor()
+    with pytest.raises(InterfaceError, match="DuckDB driver is closed"):
+        sync_driver.execute_many("SELECT ?", [(1,)])
+    with pytest.raises(InterfaceError, match="DuckDB driver is closed"):
+        sync_driver.select_to_arrow("SELECT 1")
+    with pytest.raises(InterfaceError, match="DuckDB driver is closed"):
+        next(sync_driver.stream_arrow_batches("SELECT 1"))
+    with pytest.raises(InterfaceError, match="DuckDB driver is closed"):
+        sync_driver.load_from_arrow("items", [{"id": 1}])
+
+    with pytest.raises(InterfaceError, match="DuckDB driver is closed"):
+        async_driver.cursor()
+    with pytest.raises(InterfaceError, match="DuckDB driver is closed"):
+        await async_driver.execute_many("SELECT ?", [(1,)])
+    with pytest.raises(InterfaceError, match="DuckDB driver is closed"):
+        await async_driver.select_to_arrow("SELECT 1")
+    with pytest.raises(InterfaceError, match="DuckDB driver is closed"):
+        await async_driver.stream_arrow_batches("SELECT 1").__anext__()
+    with pytest.raises(InterfaceError, match="DuckDB driver is closed"):
+        await async_driver.load_from_arrow("items", [{"id": 1}])
+
+    bad_float_cfg = DuckDBConfig(pool_max_size=cast("Any", 0.5))
+    with pytest.raises(InterfaceError, match="pool_max_size"):
+        SyncDuckDBDriver(bad_float_cfg)
+    with pytest.raises(InterfaceError, match="pool_max_size"):
+        AsyncDuckDBDriver(bad_float_cfg)
+
+
+@pytest.mark.anyio
+async def test_async_duckdb_dynamic_secret_propagates_improper_configuration_error() -> None:
+    """Optional dynamic secrets re-raise ImproperConfigurationError in AsyncDuckDBDriver, matching sync parity."""
+
+    def _misconfigured_provider() -> dict[str, Any]:
+        msg = "invalid secret provider config"
+        raise ImproperConfigurationError(msg)
+
+    def _transient_provider() -> dict[str, Any]:
+        msg = "transient provider failure"
+        raise RuntimeError(msg)
+
+    bad_cfg = DuckDBConfig(
+        secrets=(
+            DuckDBSecretConfig(
+                name="opt_misconfigured",
+                secret_type="http",
+                required=False,
+                value_provider=_misconfigured_provider,
+            ),
+        )
+    )
+    with pytest.raises(ImproperConfigurationError, match="invalid secret provider config"):
+        SyncDuckDBDriver(bad_cfg)
+
+    async_driver = AsyncDuckDBDriver(bad_cfg)
+    with pytest.raises(ImproperConfigurationError, match="invalid secret provider config"):
+        await async_driver.connect()
+    assert async_driver.closed is True
+
+    optional_transient_cfg = DuckDBConfig(
+        secrets=(
+            DuckDBSecretConfig(
+                name="opt_transient",
+                secret_type="http",
+                required=False,
+                value_provider=_transient_provider,
+            ),
+        )
+    )
+    tolerant_driver = AsyncDuckDBDriver(optional_transient_cfg)
+    try:
+        await tolerant_driver.connect()
+        assert await tolerant_driver.select_value("SELECT 1") == 1
+    finally:
+        await tolerant_driver.close()

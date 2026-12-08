@@ -21,7 +21,7 @@ import tempfile
 import textwrap
 import time
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 
@@ -136,7 +136,7 @@ def _free_port() -> int:
 
 
 @contextlib.contextmanager
-def _ingress_server(topology: str) -> Iterator[str]:
+def _ingress_server(topology: str) -> Generator[str]:
     repo_root = Path(__file__).resolve().parents[2]
     port = _free_port()
     with tempfile.TemporaryDirectory(prefix="a2a_grpc_bench_") as app_dir:

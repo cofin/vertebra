@@ -3,10 +3,10 @@ type: Task
 id: "ch04-db-adapters:t23"
 chapter_id: ch04-db-adapters
 title: "Shared RESP notify base"
-description: "Move identical members of the Redis and Valkey notification sources into db/adapters/_resp_notify.py and keep one channel-type guard helper."
+description: "Move identical members of the Redis and Valkey notification sources into db/driver/_resp_notify.py and keep one channel-type guard helper."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: []
@@ -17,7 +17,7 @@ read_set:
   - "src/py/vertebra/db/adapters/valkey/notify.py::AsyncValkeyNotificationSource"
   - "src/py/vertebra/db/adapters/redis/notify.py::RedisNotifyConfig"
 files:
-  - src/py/vertebra/db/adapters/_resp_notify.py
+  - src/py/vertebra/db/driver/_resp_notify.py
   - src/py/vertebra/db/adapters/redis/notify.py
   - src/py/vertebra/db/adapters/valkey/notify.py
 tests:
@@ -32,13 +32,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: 3e97c856
+last_reviewed_commit: 5f5ca22b
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T19:58:00Z"
+commit: 3e97c856
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md
@@ -82,7 +82,7 @@ Keep one copy of the notify bodies Redis and Valkey share. Class `equivalent`. `
 
 ```bash
 uv run --no-sync pytest src/py/tests/unit/db/test_redis_valkey_resp3.py src/py/tests/unit/db/test_db_drivers_channels_and_dialers.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/_resp_notify.py src/py/vertebra/db/adapters/redis/notify.py src/py/vertebra/db/adapters/valkey/notify.py && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/_resp_notify.py src/py/vertebra/db/adapters/redis/notify.py src/py/vertebra/db/adapters/valkey/notify.py && uv run --no-sync mypy src/py/vertebra/db/adapters/_resp_notify.py src/py/vertebra/db/adapters/redis/notify.py src/py/vertebra/db/adapters/valkey/notify.py
+uv run --no-sync ruff check src/py/vertebra/db/driver/_resp_notify.py src/py/vertebra/db/adapters/redis/notify.py src/py/vertebra/db/adapters/valkey/notify.py && uv run --no-sync ruff format --check src/py/vertebra/db/driver/_resp_notify.py src/py/vertebra/db/adapters/redis/notify.py src/py/vertebra/db/adapters/valkey/notify.py && uv run --no-sync mypy src/py/vertebra/db/driver/_resp_notify.py src/py/vertebra/db/adapters/redis/notify.py src/py/vertebra/db/adapters/valkey/notify.py
 ```
 
 ## Acceptance Criteria

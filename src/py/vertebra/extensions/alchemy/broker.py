@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
-from collections.abc import Awaitable
+from collections.abc import AsyncGenerator, Awaitable, Generator
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, runtime_checkable
 
 from vertebra.db.driver import InterfaceError
@@ -28,7 +28,7 @@ from vertebra.utils.module_loader import import_optional
 from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    pass
 
 type SessionBrokerTransport = (
     SyncSHMBrokerTransport | AsyncSHMBrokerTransport | SyncBrokerLeaseSource | AsyncBrokerLeaseSource
@@ -324,7 +324,7 @@ class SyncSHMSessionBroker(_BaseSHMSessionBroker):
         *,
         pool_name: str | None = None,
         worker_pid: int | None = None,
-    ) -> Iterator[Any]:
+    ) -> Generator[Any]:
         """Acquire a lease, yield a synchronous session, roll back on error, and release in finally."""
         lease = self.acquire_lease(pool_name=pool_name, worker_pid=worker_pid)
         session = (
@@ -469,7 +469,7 @@ class AsyncSHMSessionBroker(_BaseSHMSessionBroker):
         *,
         pool_name: str | None = None,
         worker_pid: int | None = None,
-    ) -> AsyncIterator[Any]:
+    ) -> AsyncGenerator[Any]:
         """Acquire a lease asynchronously, yield an async session, roll back on error, and release in finally."""
         lease = await self.acquire_lease(pool_name=pool_name, worker_pid=worker_pid)
         raw_session = (

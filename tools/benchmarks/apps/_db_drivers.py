@@ -13,7 +13,7 @@ import os
 import sqlite3
 import threading
 import weakref
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from typing import Any, Final, Protocol
 from urllib.parse import urlsplit
 
@@ -699,14 +699,18 @@ class NativePostgresWorldDriver:
             return driver
 
     @contextlib.asynccontextmanager
-    async def _checkout_async_client(self, driver: AsyncPostgreSQLDriver) -> AsyncIterator[Any]:
+    async def _checkout_async_client(self, driver: AsyncPostgreSQLDriver) -> AsyncGenerator[Any]:
         """Acquire one physical pooled client and at most one SHM broker lease for a multi-query request."""
         lease: Any = None
         if self.async_broker is not None:
             lease = await self.async_broker.acquire(bind_key="default")
         client: Any = None
         try:
-            client = await driver.pool.acquire()
+            pool = driver.pool
+            if pool is None:
+                msg = "PostgreSQL driver pool is not initialized"
+                raise RuntimeError(msg)
+            client = await pool.acquire()
             yield client
         finally:
             if client is not None:

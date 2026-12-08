@@ -25,27 +25,6 @@ __all__ = (
 )
 
 DEFAULT_SPANNER_ENDPOINT: Final[str] = "https://spanner.googleapis.com"
-_ACCEPTED_SPANNER_GOOGLESQL_SCHEMES: Final[frozenset[str]] = frozenset(
-    {
-        "spanner",
-        "spanner+googlesql",
-        "spanner+vtb",
-        "spanner+vertebra",
-        "spanner+vtb_async",
-        "spanner+vertebra_async",
-    }
-)
-_ACCEPTED_SPANGRES_SCHEMES: Final[frozenset[str]] = frozenset(
-    {
-        "spangres",
-        "spanner+spangres",
-        "spangres+vtb",
-        "spangres+vertebra",
-        "spangres+vtb_async",
-        "spangres+vertebra_async",
-    }
-)
-_ACCEPTED_SPANNER_SCHEMES: Final[frozenset[str]] = _ACCEPTED_SPANNER_GOOGLESQL_SCHEMES | _ACCEPTED_SPANGRES_SCHEMES
 
 
 class SpannerConfig(BaseDatabaseConfig, frozen=True, gc=False):
@@ -349,3 +328,26 @@ class SpannerConfig(BaseDatabaseConfig, frozen=True, gc=False):
         ):
             opts["allow_ambient_adc"] = "false"
         return opts
+
+
+_ACCEPTED_SPANNER_GOOGLESQL_SCHEMES: Final[frozenset[str]] = frozenset(
+    {
+        "spanner",
+        "spanner+googlesql",
+        "spanner+vtb",
+        "spanner+vertebra",
+        "spanner+vtb_async",
+        "spanner+vertebra_async",
+    }
+)
+_ACCEPTED_SPANGRES_SCHEMES: Final[frozenset[str]] = frozenset(
+    {
+        "spangres",
+        "spanner+spangres",
+        "spangres+vtb",
+        "spangres+vertebra",
+        "spangres+vtb_async",
+        "spangres+vertebra_async",
+    }
+)
+_ACCEPTED_SPANNER_SCHEMES: Final[frozenset[str]] = _ACCEPTED_SPANNER_GOOGLESQL_SCHEMES | _ACCEPTED_SPANGRES_SCHEMES

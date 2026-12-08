@@ -141,12 +141,10 @@ class DataFusionConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
 
     def build_sync_driver(self, registry: Any) -> Any:
         """Instantiate `DataFusionEngine` for this configuration."""
-        _ = registry
         engine_cls, _ = self.resolve_driver_classes()
         return engine_cls(self)
 
     def build_async_driver(self, registry: Any) -> Any:
         """Instantiate `DataFusionEngine` for this configuration."""
-        _ = registry
         _, engine_cls = self.resolve_driver_classes()
         return engine_cls(self)

@@ -22,8 +22,8 @@ __all__ = (
 )
 
 
-class SyncOraclePipeline:
-    """Delayed-commit synchronous query pipeline bound to a `SyncOracleDriver`."""
+class _OraclePipelineBase[DriverT]:
+    """Shared no-I/O state, outcome property, and operation queueing for Oracle pipelines."""
 
     __slots__ = (
         "_driver",
@@ -36,8 +36,9 @@ class SyncOraclePipeline:
         "_savepoint_name",
     )
 
-    def __init__(self, driver: SyncOracleDriver) -> None:
-        self._driver = driver
+    def __init__(self, driver: DriverT) -> None:
+        """Initialize an Oracle pipeline bound to the given driver."""
+        self._driver: DriverT = driver
         self._pending_ops: list[tuple[str, Sequence[Any] | Mapping[str, Any] | None, bool]] = []
         self._outcomes: tuple[Any, ...] = ()
         self._owns_transaction: bool = False
@@ -50,6 +51,30 @@ class SyncOraclePipeline:
     def outcomes(self) -> tuple[Any, ...]:
         """Return the `OraclePipelineOutcome` items produced by the most recent `results()` flush."""
         return self._outcomes
+
+    def execute(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> None:
+        """Queue a DML, DDL, or PL/SQL statement for batched execution."""
+        self._pending_ops.append((sql, parameters, False))
+
+    def select(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> None:
+        """Queue a row-returning query for batched selection."""
+        self._pending_ops.append((sql, parameters, True))
+
+
+class SyncOraclePipeline(_OraclePipelineBase["SyncOracleDriver"]):
+    """Delayed-commit synchronous query pipeline bound to a `SyncOracleDriver`."""
+
+    __slots__ = ()
+
+    _driver: SyncOracleDriver
 
     def __enter__(self) -> Self:
         """Pin a session and open a transaction or nested `SAVEPOINT _vtb_pipe_<n>`."""
@@ -81,7 +106,6 @@ class SyncOraclePipeline:
         exc_tb: TracebackType | None,
     ) -> None:
         """Flush queued operations and commit on clean exit, or discard and roll back on error."""
-        _ = (exc_val, exc_tb)
         try:
             if exc_type is None and not self._failed:
                 if self._pending_ops:
@@ -100,31 +124,6 @@ class SyncOraclePipeline:
         finally:
             self._driver._pipeline_active = False
             self._entered = False
-
-    def _rollback_scope(self) -> None:
-        if self._savepoint_name is not None:
-            sp_name = self._savepoint_name
-            self._savepoint_name = None
-            self._driver.rollback_to_savepoint(sp_name)
-        elif self._owns_transaction:
-            self._owns_transaction = False
-            self._driver.rollback()
-
-    def execute(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> None:
-        """Queue a DML, DDL, or PL/SQL statement for batched execution."""
-        self._pending_ops.append((sql, parameters, False))
-
-    def select(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> None:
-        """Queue a row-returning query for batched selection."""
-        self._pending_ops.append((sql, parameters, True))
 
     def results(self) -> list[Any]:
         """Flush queued pipeline operations on the pinned worker thread without committing."""
@@ -169,35 +168,22 @@ class SyncOraclePipeline:
                 hydrated.append(max(rc, 0))
         return hydrated
 
+    def _rollback_scope(self) -> None:
+        if self._savepoint_name is not None:
+            sp_name = self._savepoint_name
+            self._savepoint_name = None
+            self._driver.rollback_to_savepoint(sp_name)
+        elif self._owns_transaction:
+            self._owns_transaction = False
+            self._driver.rollback()
 
-class AsyncOraclePipeline:
+
+class AsyncOraclePipeline(_OraclePipelineBase["AsyncOracleDriver"]):
     """Delayed-commit asynchronous query pipeline bound to an `AsyncOracleDriver`."""
 
-    __slots__ = (
-        "_driver",
-        "_entered",
-        "_failed",
-        "_flushed",
-        "_outcomes",
-        "_owns_transaction",
-        "_pending_ops",
-        "_savepoint_name",
-    )
+    __slots__ = ()
 
-    def __init__(self, driver: AsyncOracleDriver) -> None:
-        self._driver = driver
-        self._pending_ops: list[tuple[str, Sequence[Any] | Mapping[str, Any] | None, bool]] = []
-        self._outcomes: tuple[Any, ...] = ()
-        self._owns_transaction: bool = False
-        self._savepoint_name: str | None = None
-        self._entered: bool = False
-        self._flushed: bool = False
-        self._failed: bool = False
-
-    @property
-    def outcomes(self) -> tuple[Any, ...]:
-        """Return the `OraclePipelineOutcome` items produced by the most recent `results()` flush."""
-        return self._outcomes
+    _driver: AsyncOracleDriver
 
     async def __aenter__(self) -> Self:
         """Pin a session and open an async transaction or nested `SAVEPOINT _vtb_pipe_<n>`."""
@@ -229,7 +215,6 @@ class AsyncOraclePipeline:
         exc_tb: TracebackType | None,
     ) -> None:
         """Flush queued operations and commit on clean exit, or discard and roll back on error."""
-        _ = (exc_val, exc_tb)
         try:
             if exc_type is None and not self._failed:
                 if self._pending_ops:
@@ -250,31 +235,6 @@ class AsyncOraclePipeline:
         finally:
             self._driver._pipeline_active = False
             self._entered = False
-
-    async def _rollback_scope(self) -> None:
-        if self._savepoint_name is not None:
-            sp_name = self._savepoint_name
-            self._savepoint_name = None
-            await self._driver.rollback_to_savepoint(sp_name)
-        elif self._owns_transaction:
-            self._owns_transaction = False
-            await self._driver.rollback()
-
-    def execute(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> None:
-        """Queue a DML, DDL, or PL/SQL statement for batched execution."""
-        self._pending_ops.append((sql, parameters, False))
-
-    def select(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-    ) -> None:
-        """Queue a row-returning query for batched selection."""
-        self._pending_ops.append((sql, parameters, True))
 
     async def results(self) -> list[Any]:
         """Flush queued pipeline operations asynchronously on the pinned worker thread without committing."""
@@ -318,3 +278,12 @@ class AsyncOraclePipeline:
                 rc = int(outcome.result.rowcount) if outcome.result is not None else 0
                 hydrated.append(max(rc, 0))
         return hydrated
+
+    async def _rollback_scope(self) -> None:
+        if self._savepoint_name is not None:
+            sp_name = self._savepoint_name
+            self._savepoint_name = None
+            await self._driver.rollback_to_savepoint(sp_name)
+        elif self._owns_transaction:
+            self._owns_transaction = False
+            await self._driver.rollback()

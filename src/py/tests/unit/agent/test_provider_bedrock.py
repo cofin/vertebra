@@ -3,7 +3,7 @@
 import struct
 import zlib
 from base64 import b64encode
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -68,7 +68,7 @@ class _Bedrock:
 
 
 @asynccontextmanager
-async def _endpoint(responses: Sequence[WireResponse]) -> AsyncIterator[tuple[_Bedrock, WireServer]]:
+async def _endpoint(responses: Sequence[WireResponse]) -> AsyncGenerator[tuple[_Bedrock, WireServer]]:
     bedrock = _Bedrock(responses)
     async with WireServer(bedrock) as server:
         yield bedrock, server

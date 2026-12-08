@@ -21,8 +21,6 @@ if TYPE_CHECKING:
         encode_resp_command,
         hash_slot,
         parse_cluster_redirect,
-        redis_hash_slot,
-        valkey_hash_slot,
     )
     from vertebra.db.adapters.valkey.notify import (
         AsyncValkeyNotificationSource,
@@ -53,8 +51,6 @@ __all__ = (
     "encode_resp_command",
     "hash_slot",
     "parse_cluster_redirect",
-    "redis_hash_slot",
-    "valkey_hash_slot",
 )
 
 __lazy_modules__ = [
@@ -85,8 +81,6 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "encode_resp_command": ("vertebra.db.adapters.valkey.core", "encode_resp_command"),
     "hash_slot": ("vertebra.db.adapters.valkey.core", "hash_slot"),
     "parse_cluster_redirect": ("vertebra.db.adapters.valkey.core", "parse_cluster_redirect"),
-    "redis_hash_slot": ("vertebra.db.adapters.valkey.core", "redis_hash_slot"),
-    "valkey_hash_slot": ("vertebra.db.adapters.valkey.core", "valkey_hash_slot"),
 }
 
 __getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)

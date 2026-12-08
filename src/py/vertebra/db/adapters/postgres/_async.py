@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import contextlib
-import inspect
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
-    AsyncIterator,
     Awaitable,
     Callable,
     Iterable,
@@ -16,56 +14,49 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from operator import attrgetter
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any
 
 from anyio import CancelScope
 
 from vertebra._vertebra import InterfaceError
+from vertebra.db.adapters.postgres._base import _maybe_await, _PostgresDriverBase
 from vertebra.db.adapters.postgres.arrow import load_arrow_async
-from vertebra.db.adapters.postgres.change_stream import (
-    PostgresChangeConfig,
-    PostgresChangeSource,
-    PostgresCheckpointStore,
-)
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.postgres.core import PostgreSQLCore
-from vertebra.db.adapters.postgres.events import EventSessionRegistry
 from vertebra.db.adapters.postgres.notify import AsyncPostgresNotificationSource, PostgresNotifyConfig
 from vertebra.db.adapters.postgres.options import build_native_client_options, is_postgres_auth_rejection
 from vertebra.db.adapters.postgres.pipeline import AsyncPostgresPipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
 from vertebra.db.driver._async import AsyncDatabaseDriver
-from vertebra.db.driver._common import POSTGRES_DIALECT_TAG
 from vertebra.db.rls import TenantScopeConfig
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.schema import to_value_type
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer
-
-    from vertebra._postgres import AsyncPostgresCursor, AsyncPostgresListener, AsyncPostgresReplication
+    from vertebra._postgres import (
+        AsyncPostgresArrowStream,
+        AsyncPostgresClient,
+        AsyncPostgresCopyIn,
+        AsyncPostgresCopyOut,
+        AsyncPostgresCursor,
+        AsyncPostgresPool,
+    )
     from vertebra.db.adapters.postgres.types import (
         PostgresArrowResult,
         PostgresPipelineOperation,
         PostgresPipelineOutcome,
-        PostgresReplicationIdentity,
         PostgresValue,
     )
     from vertebra.db.cdc import ChangeFeed
 
 __all__ = ("AsyncPostgreSQLDriver",)
 
-_FETCH_ROWS = attrgetter("fetch_rows")
-_FETCH_DICTS = attrgetter("fetch_dicts")
-_FETCH_VALUE = attrgetter("fetch_value")
-_EXECUTE_DML = attrgetter("execute_dml")
 
-
-class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
+class AsyncPostgreSQLDriver(
+    _PostgresDriverBase["AsyncPostgresPool", "AsyncPostgresClient"],
+    AsyncDatabaseDriver[PostgreSQLConfig],
+):
     """Asynchronous PostgreSQL driver directly wrapping ``AsyncPostgresPool`` and ``AsyncPostgresClient``."""
-
-    dialect: ClassVar[str] = "postgres"
-    dialect_tag: ClassVar[int] = POSTGRES_DIALECT_TAG
 
     __slots__ = (
         "_active_client",
@@ -86,78 +77,6 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
         "_tx_conn",
         "_tx_owns_conn",
     )
-
-    def __init__(
-        self,
-        config: PostgreSQLConfig | None = None,
-        *,
-        pool: Any = None,
-        dialer: Any = None,
-        broker: Any = None,
-        client_factory: Callable[..., Any] | None = None,
-    ) -> None:
-        """Initialize the asynchronous PostgreSQL driver without performing network I/O."""
-        resolved = config or PostgreSQLConfig()
-        PostgreSQLCore.reject_memory_dsn(resolved.dsn)
-        if resolved.direct_dsn is not None:
-            PostgreSQLCore.reject_memory_dsn(resolved.direct_dsn)
-        super().__init__(resolved, broker=broker)
-        self._lease_at_checkout: bool = self._broker is not None
-        self._pool = pool
-        self._fast_pool: Any = None
-        self._pool_validated: bool = False
-        self._owns_pool = pool is None
-        self._pool_token: str | None = None
-        self._dialer = dialer
-        self._client_factory = client_factory
-        self._events = EventSessionRegistry()
-        self._in_transaction = False
-        self._tx_conn: Any = None
-        self._tx_owns_conn = False
-        self._tenant_conn: Any = None
-        self._active_client: Any = None
-        self._savepoint_tokens: list[int] = []
-        self._next_savepoint_token = 0
-        self._session_context: dict[str, str] = {}
-
-    @property
-    def pool(self) -> Any:
-        """Return the underlying asynchronous connection pool if initialized."""
-        return self._pool
-
-    @property
-    def dialer(self) -> Any:
-        """Return the attached Cloud SQL or AlloyDB dialer if present."""
-        return self._dialer
-
-    @property
-    def in_transaction(self) -> bool:
-        """Return whether an explicit transaction is currently active."""
-        return self._in_transaction
-
-    @staticmethod
-    def strip_jsonb_header(payload: Buffer) -> memoryview:
-        """Strip the 1-byte PostgreSQL binary JSONB version prefix (``\\x01``) with zero copy."""
-        return PostgreSQLCore.strip_jsonb_header(payload)
-
-    @staticmethod
-    def encode_jsonb(value: Any) -> bytes:
-        """Encode a Python value with the 1-byte PostgreSQL ``\\x01`` JSONB version header."""
-        return PostgreSQLCore.encode_jsonb(value)
-
-    @staticmethod
-    def encode_pgcopy_binary_rows(
-        rows: Sequence[Sequence[bytes | str | None]],
-        flags: int = 0,
-        ext_bytes: bytes = b"",
-    ) -> bytes:
-        """Encode rows into PostgreSQL binary COPY format."""
-        return PostgreSQLCore.encode_pgcopy_rows(rows, flags=flags, ext_bytes=ext_bytes)
-
-    @staticmethod
-    def parse_pgcopy_binary_rows(payload: Buffer) -> list[tuple[bytes | None, ...]]:
-        """Parse PostgreSQL binary COPY format stream into row tuples of byte values."""
-        return PostgreSQLCore.decode_pgcopy_rows(payload)
 
     async def connect(self) -> AsyncPostgreSQLDriver:
         """Initialize or reopen the asynchronous connection pool."""
@@ -332,9 +251,7 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
         target = self._active_client or self._tx_conn or self._tenant_conn
         if target is None:
             return
-        cancel_fn = getattr(target, "cancel", None)
-        if callable(cancel_fn):
-            await _maybe_await(cancel_fn())
+        await target.cancel()
 
     async def close(self) -> None:
         """Roll back open transactions, close tracked event sessions, and drain the pool."""
@@ -383,7 +300,7 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
         if lazy_begin:
             msg = "lazy_begin needs a session; this driver is pooled"
             raise InterfaceError(msg)
-        pool_cursor: AsyncPostgresCursor = self._ensure_pool().cursor()
+        pool_cursor: AsyncPostgresCursor = self._ensure_pool_sync().cursor()
         return pool_cursor
 
     async def execute(
@@ -472,7 +389,7 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
         kwargs.pop("timeout", None)
         kwargs.pop("parameter_oids", None)
         annotated_sql = self._annotate_sql(sql, **kwargs)
-        client: Any = None
+        client: AsyncPostgresClient | None = None
         owns_client = False
         try:
             client, owns_client = await self._acquire_session_client()
@@ -524,7 +441,7 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
         parameter_oids = kwargs.pop("parameter_oids", None)
         compiled_sql, compiled_params = PostgreSQLCore.prepare_query(sql, parameters)
         annotated_sql = self._annotate_sql(compiled_sql, **kwargs)
-        client: Any = None
+        client: AsyncPostgresClient | None = None
         owns_client = False
         try:
             client, owns_client = await self._acquire_session_client()
@@ -568,9 +485,9 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
         self._ensure_open()
 
         async def _aiterate() -> AsyncGenerator[ArrowCursor, None]:
-            client: Any = None
+            client: AsyncPostgresClient | None = None
             owns_client = False
-            stream: Any = None
+            stream: AsyncPostgresArrowStream | None = None
             completed = False
             try:
                 client, owns_client = await self._acquire_session_client()
@@ -582,15 +499,13 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
                     columns=columns,
                 )
                 async for native_cursor in stream:
-                    cursor_cols: Sequence[str] = (
-                        columns if columns is not None else tuple(getattr(native_cursor, "columns", ()))
-                    )
+                    cursor_cols: Sequence[str] = columns if columns is not None else tuple(native_cursor.columns)
                     yield ArrowCursor(
                         native_cursor,
                         columns=cursor_cols,
                         used_shm=True,
                         shm_cursor=native_cursor,
-                        row_count=getattr(native_cursor, "row_count", None),
+                        row_count=native_cursor.row_count,
                     )
                 completed = True
             finally:
@@ -614,13 +529,12 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
         **kwargs: Any,
     ) -> int:
         """Bulk-load an Arrow source or sequence into ``table_name`` over async binary COPY."""
-        _ = kwargs
         self._ensure_open()
         PostgreSQLCore.validate_arrow_target_identifiers(table_name, columns=columns, schema_name=schema_name)
         source = PostgreSQLCore.coerce_arrow_source(data, columns)
         if source is None:
             return 0
-        client: Any = None
+        client: AsyncPostgresClient | None = None
         owns_client = False
         try:
             client, owns_client = await self._acquire_session_client()
@@ -648,11 +562,11 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
             return inserted
 
     @asynccontextmanager
-    async def copy_to(self, sql: str) -> AsyncIterator[Any]:
+    async def copy_to(self, sql: str) -> AsyncGenerator[AsyncPostgresCopyOut]:
         """Open an asynchronous binary ``COPY ... TO STDOUT`` row stream over a pinned lease."""
         self._ensure_open()
         client, owns_client = await self._acquire_session_client()
-        stream: Any = None
+        stream: AsyncPostgresCopyOut | None = None
         failed = False
         try:
             stream = await client.copy_to(sql)
@@ -681,7 +595,7 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
         """Stream normalized binary rows into PostgreSQL ``COPY ... FROM STDIN`` asynchronously."""
         self._ensure_open()
         client, owns_client = await self._acquire_session_client()
-        copy_in: Any = None
+        copy_in: AsyncPostgresCopyIn | None = None
         failed = False
         chunk_limit = max(1, int(batch_size))
         try:
@@ -745,30 +659,7 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
             reconnect=reconnect,
         )
 
-    def open_replication(
-        self,
-        config: PostgresChangeConfig,
-        checkpoint_store: PostgresCheckpointStore | None = None,
-        *,
-        feed: ChangeFeed | None = None,
-    ) -> PostgresChangeSource:
-        """Create a ``PostgresChangeSource`` backed by dedicated non-pooled WAL replication streams."""
-        self._ensure_open()
-        PostgreSQLCore.validate_direct_session_config(self.config, feature="logical replication")
-        return PostgresChangeSource(self, config, checkpoint_store, feed=feed)
-
-    @property
-    def _config(self) -> PostgreSQLConfig:
-        """Return the active ``PostgreSQLConfig``."""
-        return self.config
-
-    def _publish_fast_pool(self) -> None:
-        """Record the pool as the direct single-call target when no token check or lease is needed."""
-        self._pool_validated = self._pool is not None
-        direct = self.config.token_provider is None and self._client_factory is None and not self._lease_at_checkout
-        self._fast_pool = self._pool if direct else None
-
-    def _ensure_pool(self) -> Any:
+    def _ensure_pool_sync(self) -> AsyncPostgresPool:
         """Lazily construct and cache the native ``AsyncPostgresPool`` when not injected."""
         if self._pool is not None:
             if not callable(getattr(self._pool, "acquire", None)):
@@ -780,13 +671,14 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
         token = self.config.resolve_iam_password_sync() if self.config.token_provider is not None else None
         overrides: dict[str, Any] = {"password": token} if token is not None else {}
         pool_kwargs = build_native_client_options(self.config, **overrides).to_pool_kwargs()
-        self._pool = pg_mod.AsyncPostgresPool(**pool_kwargs)
+        pool: AsyncPostgresPool = pg_mod.AsyncPostgresPool(**pool_kwargs)
+        self._pool = pool
         self._pool_token = token
         self._owns_pool = True
         self._publish_fast_pool()
-        return self._pool
+        return pool
 
-    async def _ensure_pool_async(self, *, force_refresh: bool = False) -> Any:
+    async def _ensure_pool_async(self, *, force_refresh: bool = False) -> AsyncPostgresPool:
         """Lazily construct and cache ``AsyncPostgresPool``, rotating IAM tokens asynchronously."""
         if self._pool is not None:
             if not callable(getattr(self._pool, "acquire", None)):
@@ -816,13 +708,14 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
         pg_mod = PostgreSQLCore.resolve_native_module()
         overrides: dict[str, Any] = {"password": token} if token is not None else {}
         pool_kwargs = build_native_client_options(self.config, **overrides).to_pool_kwargs()
-        self._pool = pg_mod.AsyncPostgresPool(**pool_kwargs)
+        pool: AsyncPostgresPool = pg_mod.AsyncPostgresPool(**pool_kwargs)
+        self._pool = pool
         self._pool_token = token
         self._owns_pool = True
         self._publish_fast_pool()
-        return self._pool
+        return pool
 
-    async def _acquire_pool_client(self) -> Any:
+    async def _acquire_pool_client(self) -> AsyncPostgresClient:
         """Acquire a pooled async client, refreshing IAM tokens once on authentication rejection."""
         pool = await self._ensure_pool_async()
         try:
@@ -848,13 +741,7 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
                 raise
         return client
 
-    def _ensure_open(self) -> None:
-        """Raise ``InterfaceError`` when an operation targets a closed driver."""
-        if self._closed:
-            msg = "PostgreSQL driver is closed"
-            raise InterfaceError(msg)
-
-    async def _acquire_session_client(self) -> tuple[Any, bool]:
+    async def _acquire_session_client(self) -> tuple[AsyncPostgresClient, bool]:
         """Return ``(client, owns_lease)`` pinning active transaction or tenant sessions."""
         self._ensure_open()
         if self._tx_conn is not None:
@@ -863,25 +750,16 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
             return self._tenant_conn, False
         return await self._acquire_pool_client(), True
 
-    async def _release_pooled_client(self, client: Any, *, evict: bool = False) -> None:
+    async def _release_pooled_client(self, client: AsyncPostgresClient, *, evict: bool = False) -> None:
         """Return ``client`` to the pool or evict it when state cannot be trusted."""
-        release_lease_fn = getattr(client, "release_lease", None)
-        if callable(release_lease_fn):
-            with contextlib.suppress(Exception):
-                release_lease_fn()
+        with contextlib.suppress(Exception):
+            client.release_lease()
         if evict and self._pool is not None:
             evict_fn = getattr(self._pool, "evict", None)
             if callable(evict_fn):
                 await _maybe_await(evict_fn(client))
                 return
-        close_fn = getattr(client, "close", None)
-        if callable(close_fn):
-            await _maybe_await(close_fn())
-
-    def _next_token(self) -> int:
-        """Return the next monotonic numeric savepoint identifier."""
-        self._next_savepoint_token += 1
-        return self._next_savepoint_token
+        await client.close()
 
     async def _evict_pinned_connections(self) -> None:
         """Evict any pinned async transaction or tenant-scoped session from the pool."""
@@ -927,7 +805,7 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
         """Run one statement on a custom client, or on the pool with optional broker lease and IAM token refresh."""
         self._ensure_open()
         if self._client_factory is not None:
-            client: Any = None
+            client: AsyncPostgresClient | None = None
             owns_client = False
             failed = False
             try:
@@ -953,7 +831,7 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
         try:
             pool = (
                 self._pool
-                if self._pool_validated and self.config.token_provider is None
+                if self._pool is not None and self._pool_validated and self.config.token_provider is None
                 else await self._ensure_pool_async()
             )
             try:
@@ -974,100 +852,15 @@ class AsyncPostgreSQLDriver(AsyncDatabaseDriver[PostgreSQLConfig]):
             if lease is not None:
                 self._release_pid_lease(lease)
 
-    async def _open_direct_async_client(self, *, feature: str) -> Any:
-        """Dial a dedicated non-pooled ``AsyncPostgresClient`` for event streaming."""
-        self._ensure_open()
-        direct_cfg = PostgreSQLCore.validate_direct_session_config(self.config, feature=feature)
-        for attempt in range(2):
-            token = (
-                await direct_cfg.resolve_iam_password_async(force_refresh=attempt > 0)
-                if direct_cfg.token_provider is not None
-                else None
-            )
-            overrides: dict[str, Any] = {"password": token} if token is not None else {}
-            client_kwargs = build_native_client_options(direct_cfg, **overrides).to_client_kwargs()
-            if self._client_factory is not None:
-                client = self._client_factory(**client_kwargs)
-            else:
-                pg_mod = PostgreSQLCore.resolve_native_module()
-                client = pg_mod.AsyncPostgresClient(**client_kwargs)
-            try:
-                await client.connect()
-                return client
-            except Exception as exc:
-                with CancelScope(shield=True), contextlib.suppress(Exception):
-                    await _maybe_await(client.close())
-                if attempt == 0 and direct_cfg.token_provider is not None and is_postgres_auth_rejection(exc):
-                    invalidate_fn = getattr(direct_cfg.token_provider, "invalidate", None)
-                    if callable(invalidate_fn):
-                        invalidate_fn()
-                    continue
-                raise
-        raise InterfaceError("Failed to open direct asynchronous PostgreSQL client")
-
-    async def _open_notification_listener(
-        self,
-        channels: Sequence[str],
-        *,
-        queue_capacity: int = 1024,
-        reconnect: bool = False,
-    ) -> AsyncPostgresListener:
-        """Open a dedicated non-pooled listener and register it for deterministic driver cleanup."""
-        client = await self._open_direct_async_client(feature="LISTEN/NOTIFY")
-        try:
-            listener: AsyncPostgresListener = await client.open_listener(
-                channels,
-                queue_capacity=queue_capacity,
-                reconnect=reconnect,
-            )
-        except BaseException:
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                await client.close()
-            raise
-        self._events.register(listener, client)
-        return listener
-
     async def _publish_notification(self, channel: str, payload: str) -> None:
         """Asynchronously publish a parameterized PostgreSQL ``pg_notify`` message natively."""
         await self.execute("SELECT pg_notify($1, $2)", (channel, payload))
 
-    async def _replication_identity(
-        self,
-        slot: str,
-        publication: str,
-    ) -> PostgresReplicationIdentity:
-        """Query server/slot/publication identity over a dedicated non-pooled direct client."""
-        client = await self._open_direct_async_client(feature="logical replication")
-        try:
-            identity: PostgresReplicationIdentity = await client.replication_identity(slot, publication)
-            return identity
-        finally:
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                await client.close()
 
-    async def _open_replication_stream(
-        self,
-        config: PostgresChangeConfig,
-        *,
-        start_lsn: int | None = None,
-        reconnect: bool = False,
-    ) -> AsyncPostgresReplication:
-        """Open a dedicated non-pooled logical replication stream and track its cleanup."""
-        client = await self._open_direct_async_client(feature="logical replication")
-        try:
-            stream: AsyncPostgresReplication = await client.open_replication(
-                config.slot,
-                config.publication,
-                start_lsn=start_lsn,
-                queue_capacity=config.queue_capacity,
-                reconnect=reconnect,
-            )
-        except BaseException:
-            with CancelScope(shield=True), contextlib.suppress(Exception):
-                await client.close()
-            raise
-        self._events.register(stream, client)
-        return stream
+_FETCH_ROWS = attrgetter("fetch_rows")
+_FETCH_DICTS = attrgetter("fetch_dicts")
+_FETCH_VALUE = attrgetter("fetch_value")
+_EXECUTE_DML = attrgetter("execute_dml")
 
 
 class _PooledAsyncPipelineLease:
@@ -1077,12 +870,12 @@ class _PooledAsyncPipelineLease:
 
     def __init__(
         self,
-        acquire: Callable[[], Any],
-        release: Callable[[Any, bool], Any],
+        acquire: Callable[[], Awaitable[AsyncPostgresClient]],
+        release: Callable[[AsyncPostgresClient, bool], Awaitable[None]],
     ) -> None:
         self._acquire = acquire
         self._release = release
-        self._client: Any = None
+        self._client: AsyncPostgresClient | None = None
 
     async def pipeline_begin(self) -> int:
         """Acquire a pooled client when entering the pipeline and open its retained scope."""
@@ -1101,13 +894,21 @@ class _PooledAsyncPipelineLease:
         operations: Sequence[PostgresPipelineOperation],
     ) -> tuple[PostgresPipelineOutcome, ...]:
         """Submit batched pipeline operations asynchronously on the leased client."""
-        outcomes: tuple[PostgresPipelineOutcome, ...] = tuple(await self._client.pipeline_results(scope_id, operations))
+        client = self._client
+        if client is None:
+            msg = "PostgreSQL pipeline lease is not active"
+            raise InterfaceError(msg)
+        outcomes: tuple[PostgresPipelineOutcome, ...] = tuple(await client.pipeline_results(scope_id, operations))
         return outcomes
 
     async def pipeline_finish(self, scope_id: int, success: bool) -> None:
         """Finish the async pipeline scope and evict the client if completion fails."""
+        client = self._client
+        if client is None:
+            msg = "PostgreSQL pipeline lease is not active"
+            raise InterfaceError(msg)
         try:
-            await self._client.pipeline_finish(scope_id, success)
+            await client.pipeline_finish(scope_id, success)
         except BaseException:
             with CancelScope(shield=True):
                 await self.release(evict=True)
@@ -1119,10 +920,3 @@ class _PooledAsyncPipelineLease:
         self._client = None
         if client is not None:
             await _maybe_await(self._release(client, evict))
-
-
-async def _maybe_await(value: Any) -> Any:
-    """Await ``value`` when awaitable, otherwise return it directly."""
-    if inspect.isawaitable(value):
-        return await value
-    return value

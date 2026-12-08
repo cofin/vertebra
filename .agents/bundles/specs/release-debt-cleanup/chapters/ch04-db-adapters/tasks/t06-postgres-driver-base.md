@@ -6,7 +6,7 @@ title: "Postgres driver base and typed native client"
 description: "Move identical no-I/O members into _PostgresDriverBase, deduplicate SyncPostgreSQLDriver._open_direct_async_client, type Postgres native clients/cursors and drop stub-declared probes, and remove _ = kwargs lines."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: regression_tdd
 depends_on: []
@@ -34,13 +34,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: 251fd6c4
+last_reviewed_commit: 5f5ca22b
+verification_evidence: "416 Postgres unit/contract tests passed; zero added per-query call frames (_single_call unchanged, MRO dispatch via _PostgresDriverBase.__slots__=()); pre-cleanup benchmark check clean on DB/import metrics."
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T19:58:00Z"
+commit: 251fd6c4
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md

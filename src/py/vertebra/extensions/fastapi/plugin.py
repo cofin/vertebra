@@ -39,7 +39,7 @@ from vertebra.server._fastpath import resolve_relative_path, send_asgi_direct
 from vertebra.server._fastpath_core import set_attached_fastpath
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncGenerator, Generator
 
 __all__ = (
     "FastAPIOffloadMiddleware",
@@ -272,7 +272,7 @@ class VertebraPlugin:
         )
 
     @contextlib.contextmanager
-    def server_lifespan(self, app: Any) -> Iterator[None]:
+    def server_lifespan(self, app: Any) -> Generator[None]:
         """Ensure acceleration state is finalized when entering server lifespan."""
         self.ensure_finalized(app)
         yield
@@ -323,7 +323,7 @@ class VertebraPlugin:
 
 
 @contextlib.contextmanager
-def enter_fastapi_server_lifespan(app: Any) -> Iterator[None]:
+def enter_fastapi_server_lifespan(app: Any) -> Generator[None]:
     """Finalize any registered VertebraPlugin on ``app`` before serving requests."""
     state = getattr(app, "state", None)
     plugin = get_state_item(state, "vertebra_plugin")
@@ -352,7 +352,7 @@ def _wrap_lifespan_context(plugin: VertebraPlugin, app: Any) -> None:
         return
 
     @contextlib.asynccontextmanager
-    async def _vertebra_lifespan(lifespan_app: Any) -> AsyncIterator[Any]:
+    async def _vertebra_lifespan(lifespan_app: Any) -> AsyncGenerator[Any]:
         plugin.ensure_finalized(lifespan_app)
         if callable(previous_lifespan):
             async with cast(

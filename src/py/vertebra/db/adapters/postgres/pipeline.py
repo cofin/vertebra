@@ -88,8 +88,8 @@ class AsyncPipelineClientProtocol(Protocol):
         ...
 
 
-class SyncPostgresPipeline:
-    """Synchronous transactional single-Sync PostgreSQL pipeline context manager."""
+class _PostgresPipelineBase[ClientT, ReleaseT]:
+    """Shared no-I/O state, queueing, and exit-error propagation for PostgreSQL pipelines."""
 
     __slots__ = (
         "_client",
@@ -106,14 +106,14 @@ class SyncPostgresPipeline:
 
     def __init__(
         self,
-        client: SyncPipelineClientProtocol,
+        client: ClientT,
         *,
         prepare: PreparePostgresQuery | None = None,
-        release: Callable[[], None] | None = None,
+        release: ReleaseT | None = None,
     ) -> None:
-        """Bind a synchronous pipeline context to ``client`` without performing I/O."""
+        """Bind a pipeline context to ``client`` without performing I/O."""
         self._client = client
-        self._prepare: PreparePostgresQuery = _default_prepare_query if prepare is None else prepare
+        self._prepare: PreparePostgresQuery = self._default_prepare_query if prepare is None else prepare
         self._release = release
         self._scope_id: int | None = None
         self._operations: list[PostgresPipelineOperation] = []
@@ -122,6 +122,98 @@ class SyncPostgresPipeline:
         self._failed = False
         self._closed = False
         self._released = False
+
+    def execute(self, sql: str, parameters: PostgresPipelineParameters = None) -> None:
+        """Snapshot and enqueue a DML/DDL statement whose result projects to an affected-row ``int``."""
+        self._enqueue("execute", sql, parameters)
+
+    def select(self, sql: str, parameters: PostgresPipelineParameters = None) -> None:
+        """Snapshot and enqueue a ``SELECT``/``RETURNING`` query whose result projects to ``list[dict[str, Any]]``."""
+        self._enqueue("select", sql, parameters)
+
+    def _enqueue(
+        self,
+        kind: Literal["execute", "select"],
+        sql: str,
+        parameters: PostgresPipelineParameters,
+    ) -> None:
+        """Validate open/unsubmitted state and append an immutable queued operation snapshot."""
+        if not self._entered or self._closed or self._scope_id is None:
+            msg = f"{type(self).__name__} must be entered before queueing operations"
+            raise InterfaceError(msg)
+        if self._submitted:
+            self._failed = True
+            msg = "Cannot enqueue pipeline operations after results() has already been called"
+            raise InterfaceError(msg)
+        try:
+            op = self._build_queued_operation(self._prepare, kind, sql, parameters)
+        except BaseException:
+            self._failed = True
+            raise
+        self._operations.append(op)
+
+    @staticmethod
+    def _finalize_exit_errors(
+        exc: BaseException | None,
+        flush_err: BaseException | None,
+        finish_err: Exception | None,
+        release_err: Exception | None,
+    ) -> None:
+        """Propagate exit errors in precedence order without masking a primary caller exception."""
+        if exc is not None:
+            return
+        if flush_err is not None:
+            raise flush_err
+        if finish_err is not None and release_err is not None:
+            finish_err.add_note(f"pipeline release cleanup failed: {release_err!r}")
+            raise finish_err from release_err
+        if finish_err is not None:
+            raise finish_err
+        if release_err is not None:
+            raise release_err
+
+    @staticmethod
+    def _default_prepare_query(
+        sql: str,
+        parameters: PostgresPipelineParameters,
+    ) -> tuple[str, tuple[PostgresValue | PgParameter, ...]]:
+        """Validate positional ``$N`` SQL parameters without rewriting ``%s`` or ``%(name)s``."""
+        if parameters is None:
+            return sql, ()
+        if isinstance(parameters, Mapping):
+            msg = "Mapping parameters require a named-parameter bind compiler; pass a positional Sequence for $N SQL"
+            raise InterfaceError(msg)
+        if isinstance(parameters, (str, bytes, bytearray, memoryview)) or not isinstance(parameters, Sequence):
+            msg = "Pipeline parameters must be a non-string Sequence or None"
+            raise InterfaceError(msg)
+        return sql, tuple(parameters)
+
+    @staticmethod
+    def _build_queued_operation(
+        prepare: PreparePostgresQuery,
+        kind: Literal["execute", "select"],
+        sql: str,
+        parameters: PostgresPipelineParameters,
+    ) -> PostgresPipelineOperation:
+        """Compile and deep-snapshot one queued pipeline operation at enqueue time."""
+        prepared_sql, prepared_params = prepare(sql, parameters)
+        if not isinstance(prepared_sql, str):
+            msg = "prepare callback must return (str, tuple[...])"
+            raise InterfaceError(msg)
+        if isinstance(prepared_params, (str, bytes, bytearray, memoryview)) or not isinstance(
+            prepared_params,
+            Sequence,
+        ):
+            msg = "prepare callback parameters must be a non-string Sequence"
+            raise InterfaceError(msg)
+        snap_params = tuple(_snapshot_outer_parameter(p) for p in prepared_params)
+        return PostgresPipelineOperation(sql=prepared_sql, parameters=snap_params, kind=kind)
+
+
+class SyncPostgresPipeline(_PostgresPipelineBase[SyncPipelineClientProtocol, Callable[[], None]]):
+    """Synchronous transactional single-Sync PostgreSQL pipeline context manager."""
+
+    __slots__ = ()
 
     def __enter__(self) -> Self:
         """Open a retained pipeline transaction or savepoint scope on the bound client."""
@@ -140,14 +232,6 @@ class SyncPostgresPipeline:
                 exc.add_note(f"pipeline release cleanup failed: {release_err!r}")
             raise
         return self
-
-    def execute(self, sql: str, parameters: PostgresPipelineParameters = None) -> None:
-        """Snapshot and enqueue a DML/DDL statement whose result projects to an affected-row ``int``."""
-        self._enqueue("execute", sql, parameters)
-
-    def select(self, sql: str, parameters: PostgresPipelineParameters = None) -> None:
-        """Snapshot and enqueue a ``SELECT``/``RETURNING`` query whose result projects to ``list[dict[str, Any]]``."""
-        self._enqueue("select", sql, parameters)
 
     def results(self) -> list[Any]:
         """Submit queued operations in one single-Sync batch and return projected results inside the open scope."""
@@ -173,7 +257,6 @@ class SyncPostgresPipeline:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         """Flush queued operations on clean exit, commit/release or roll back, and invoke ``release`` once."""
-        _ = tb
         if self._closed:
             return
         flush_err: BaseException | None = None
@@ -212,17 +295,7 @@ class SyncPostgresPipeline:
             else:
                 release_err = err
 
-        if exc is not None:
-            return
-        if flush_err is not None:
-            raise flush_err
-        if finish_err is not None and release_err is not None:
-            finish_err.add_note(f"pipeline release cleanup failed: {release_err!r}")
-            raise finish_err from release_err
-        if finish_err is not None:
-            raise finish_err
-        if release_err is not None:
-            raise release_err
+        self._finalize_exit_errors(exc, flush_err, finish_err, release_err)
 
     def _run_release_once(self) -> None:
         """Invoke the optional managed lease release hook at most once."""
@@ -231,62 +304,11 @@ class SyncPostgresPipeline:
         self._released = True
         self._release()
 
-    def _enqueue(
-        self,
-        kind: Literal["execute", "select"],
-        sql: str,
-        parameters: PostgresPipelineParameters,
-    ) -> None:
-        """Validate open/unsubmitted state and append an immutable queued operation snapshot."""
-        if not self._entered or self._closed or self._scope_id is None:
-            msg = "SyncPostgresPipeline must be entered before queueing operations"
-            raise InterfaceError(msg)
-        if self._submitted:
-            self._failed = True
-            msg = "Cannot enqueue pipeline operations after results() has already been called"
-            raise InterfaceError(msg)
-        try:
-            op = _build_queued_operation(self._prepare, kind, sql, parameters)
-        except BaseException:
-            self._failed = True
-            raise
-        self._operations.append(op)
 
-
-class AsyncPostgresPipeline:
+class AsyncPostgresPipeline(_PostgresPipelineBase[AsyncPipelineClientProtocol, Callable[[], Awaitable[None]]]):
     """Asynchronous transactional single-Sync PostgreSQL pipeline context manager."""
 
-    __slots__ = (
-        "_client",
-        "_closed",
-        "_entered",
-        "_failed",
-        "_operations",
-        "_prepare",
-        "_release",
-        "_released",
-        "_scope_id",
-        "_submitted",
-    )
-
-    def __init__(
-        self,
-        client: AsyncPipelineClientProtocol,
-        *,
-        prepare: PreparePostgresQuery | None = None,
-        release: Callable[[], Awaitable[None]] | None = None,
-    ) -> None:
-        """Bind an asynchronous pipeline context to ``client`` without performing I/O."""
-        self._client = client
-        self._prepare: PreparePostgresQuery = _default_prepare_query if prepare is None else prepare
-        self._release = release
-        self._scope_id: int | None = None
-        self._operations: list[PostgresPipelineOperation] = []
-        self._entered = False
-        self._submitted = False
-        self._failed = False
-        self._closed = False
-        self._released = False
+    __slots__ = ()
 
     async def __aenter__(self) -> Self:
         """Open a retained pipeline transaction or savepoint scope asynchronously on the bound client."""
@@ -305,14 +327,6 @@ class AsyncPostgresPipeline:
                 exc.add_note(f"pipeline release cleanup failed: {release_err!r}")
             raise
         return self
-
-    def execute(self, sql: str, parameters: PostgresPipelineParameters = None) -> None:
-        """Snapshot and enqueue a DML/DDL statement whose result projects to an affected-row ``int``."""
-        self._enqueue("execute", sql, parameters)
-
-    def select(self, sql: str, parameters: PostgresPipelineParameters = None) -> None:
-        """Snapshot and enqueue a ``SELECT``/``RETURNING`` query whose result projects to ``list[dict[str, Any]]``."""
-        self._enqueue("select", sql, parameters)
 
     async def results(self) -> list[Any]:
         """Submit queued operations asynchronously in one single-Sync batch and return projected results."""
@@ -338,7 +352,6 @@ class AsyncPostgresPipeline:
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         """Flush queued operations asynchronously on clean exit, finish scope, and invoke ``release`` once."""
-        _ = tb
         if self._closed:
             return
         flush_err: BaseException | None = None
@@ -385,17 +398,7 @@ class AsyncPostgresPipeline:
             else:
                 release_err = err
 
-        if exc is not None:
-            return
-        if flush_err is not None:
-            raise flush_err
-        if finish_err is not None and release_err is not None:
-            finish_err.add_note(f"pipeline release cleanup failed: {release_err!r}")
-            raise finish_err from release_err
-        if finish_err is not None:
-            raise finish_err
-        if release_err is not None:
-            raise release_err
+        self._finalize_exit_errors(exc, flush_err, finish_err, release_err)
 
     async def _run_release_once(self) -> None:
         """Invoke the optional async managed lease release hook at most once."""
@@ -403,46 +406,6 @@ class AsyncPostgresPipeline:
             return
         self._released = True
         await self._release()
-
-    def _enqueue(
-        self,
-        kind: Literal["execute", "select"],
-        sql: str,
-        parameters: PostgresPipelineParameters,
-    ) -> None:
-        """Validate open/unsubmitted state and append an immutable queued operation snapshot."""
-        if not self._entered or self._closed or self._scope_id is None:
-            msg = "AsyncPostgresPipeline must be entered before queueing operations"
-            raise InterfaceError(msg)
-        if self._submitted:
-            self._failed = True
-            msg = "Cannot enqueue pipeline operations after results() has already been called"
-            raise InterfaceError(msg)
-        try:
-            op = _build_queued_operation(self._prepare, kind, sql, parameters)
-        except BaseException:
-            self._failed = True
-            raise
-        self._operations.append(op)
-
-
-def _default_prepare_query(
-    sql: str,
-    parameters: PostgresPipelineParameters,
-) -> tuple[str, tuple[PostgresValue | PgParameter, ...]]:
-    """Validate positional ``$N`` SQL parameters without rewriting ``%s`` or ``%(name)s``."""
-    if not isinstance(sql, str):
-        msg = "Pipeline SQL statement must be a str"
-        raise TypeError(msg)
-    if parameters is None:
-        return sql, ()
-    if isinstance(parameters, Mapping):
-        msg = "Mapping parameters require a named-parameter bind compiler; pass a positional Sequence for $N SQL"
-        raise InterfaceError(msg)
-    if isinstance(parameters, (str, bytes, bytearray, memoryview)) or not isinstance(parameters, Sequence):
-        msg = "Pipeline parameters must be a non-string Sequence or None"
-        raise InterfaceError(msg)
-    return sql, tuple(parameters)
 
 
 def _snapshot_json_tree(value: object, ancestors: frozenset[int]) -> PostgresJsonValue:
@@ -572,27 +535,6 @@ def _snapshot_outer_parameter(param: object) -> PostgresValue | PgParameter:
         snap_inner = _snapshot_sql_value(param.value, frozenset({id(param)}))
         return PgParameter(value=snap_inner, type_oid=param.type_oid)
     return _snapshot_sql_value(param, frozenset())
-
-
-def _build_queued_operation(
-    prepare: PreparePostgresQuery,
-    kind: Literal["execute", "select"],
-    sql: str,
-    parameters: PostgresPipelineParameters,
-) -> PostgresPipelineOperation:
-    """Compile and deep-snapshot one queued pipeline operation at enqueue time."""
-    prepared_sql, prepared_params = prepare(sql, parameters)
-    if not isinstance(prepared_sql, str):
-        msg = "prepare callback must return (str, tuple[...])"
-        raise InterfaceError(msg)
-    if isinstance(prepared_params, (str, bytes, bytearray, memoryview)) or not isinstance(
-        prepared_params,
-        Sequence,
-    ):
-        msg = "prepare callback parameters must be a non-string Sequence"
-        raise InterfaceError(msg)
-    snap_params = tuple(_snapshot_outer_parameter(p) for p in prepared_params)
-    return PostgresPipelineOperation(sql=prepared_sql, parameters=snap_params, kind=kind)
 
 
 def _project_pipeline_outcomes(

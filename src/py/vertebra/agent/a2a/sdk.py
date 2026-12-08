@@ -5,7 +5,7 @@ import base64
 import binascii
 import contextvars
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
@@ -296,7 +296,7 @@ def _send_options(request: proto.SendMessageRequest) -> models.A2ASendOptions:
 
 
 @contextmanager
-def _service_errors() -> Iterator[None]:
+def _service_errors() -> Generator[None]:
     try:
         yield
     except JSONRPCException as exc:

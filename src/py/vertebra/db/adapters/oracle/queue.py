@@ -4,9 +4,17 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from vertebra.db.driver import NotSupportedError
+from vertebra.db.driver._queue_rows import (
+    parse_headers,
+    parse_table_identifier,
+    row_to_reservation,
+    serialize_headers,
+    to_optional_bytes,
+    to_optional_int,
+)
 from vertebra.db.driver.capabilities import (
     AsyncQueueStore,
     QueueEntry,
@@ -15,7 +23,6 @@ from vertebra.db.driver.capabilities import (
     QueueReservation,
     SyncQueueStore,
 )
-from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
@@ -32,362 +39,6 @@ __all__ = (
     "AsyncOracleQueueStore",
     "SyncOracleQueueStore",
 )
-
-_ENTRY_SELECT_COLUMNS = (
-    "job_id, queue, task_name, payload, attempt, max_attempts, status, "
-    "lease_until_ms, scheduled_at_ms, headers, priority, expires_at_ms, "
-    "completed_at_ms, worker_id, heartbeat_at_ms, result, error, last_error"
-)
-
-_JOINED_ENTRY_SELECT_COLUMNS = (
-    "j.job_id, j.queue, j.task_name, j.payload, j.attempt, j.max_attempts, j.status, "
-    "j.lease_until_ms, j.scheduled_at_ms, j.headers, j.priority, j.expires_at_ms, "
-    "j.completed_at_ms, j.worker_id, j.heartbeat_at_ms, j.result, j.error, j.last_error"
-)
-
-_INSERT_COLUMNS = (
-    "job_id",
-    "queue",
-    "task_name",
-    "payload",
-    "attempt",
-    "max_attempts",
-    "status",
-    "scheduled_at_ms",
-    "lease_until_ms",
-    "headers",
-    "priority",
-    "expires_at_ms",
-    "completed_at_ms",
-    "worker_id",
-    "heartbeat_at_ms",
-    "result",
-    "error",
-    "last_error",
-    "created_at_ms",
-    "updated_at_ms",
-)
-
-_IGNORED_DDL_CODES = (
-    "ORA-00955",
-    "00955",
-    "ORA-01408",
-    "01408",
-    "ORA-01430",
-    "01430",
-    "ORA-01442",
-    "01442",
-    "ORA-01451",
-    "01451",
-)
-
-
-def _serialize_headers(headers: dict[str, str] | None) -> str | None:
-    """Encode dictionary headers to JSON string."""
-    if not headers:
-        return None
-    return encode_json(headers)
-
-
-def _parse_headers(val: Any) -> dict[str, str]:
-    """Decode raw database headers value into a string-keyed dictionary."""
-    if val is None:
-        return {}
-    if isinstance(val, dict):
-        return {str(k): str(v) for k, v in val.items()}
-    if isinstance(val, (bytes, bytearray, memoryview)):
-        return cast("dict[str, str]", decode_json(bytes(val)))
-    if isinstance(val, str):
-        return cast("dict[str, str]", decode_json(val))
-    return {}
-
-
-def _to_optional_bytes(val: Any) -> bytes | None:
-    """Convert raw BLOB or string value to optional bytes."""
-    if val is None:
-        return None
-    if isinstance(val, (bytes, bytearray, memoryview)):
-        return bytes(val)
-    if isinstance(val, str):
-        return val.encode("utf-8")
-    return bytes(val)
-
-
-def _to_optional_int(val: Any) -> int | None:
-    """Convert raw numeric database value to optional int."""
-    return int(val) if val is not None else None
-
-
-def _row_to_reservation(row: dict[str, Any]) -> QueueReservation:
-    """Convert a database result dictionary into a QueueReservation."""
-    lowered = {k.lower(): v for k, v in row.items()}
-    return QueueReservation(
-        key=str(lowered["unique_key"]),
-        job_id=str(lowered.get("job_id") or ""),
-        task_name=str(lowered.get("task_name") or ""),
-        created_at_ms=int(lowered.get("created_at_ms") or 0),
-    )
-
-
-def _parse_table_identifier(table_name: str, field_name: str) -> tuple[str | None, str]:
-    """Validate a bare or ``schema.table`` identifier and return ``(schema, bare_table)``."""
-    validated = validate_identifier(table_name, field_name)
-    parts = validated.split(".")
-    if len(parts) == 1:
-        return None, parts[0]
-    if len(parts) == 2:
-        return parts[0], parts[1]
-    msg = f"{field_name} must be a bare or schema-qualified 'schema.table' identifier, got {table_name!r}"
-    raise ValueError(msg)
-
-
-def _schema_statements(
-    table_name: str,
-    *,
-    lease_table_name: str = "vertebra_queue_leases",
-    unique_keys_table_name: str = "vertebra_queue_unique_keys",
-    cancel_request_column: str | None = None,
-) -> tuple[str, ...]:
-    """Build idempotent DDL creation and migration statements for Oracle queue storage."""
-    schema, bare_table = _parse_table_identifier(table_name, "table_name")
-    index_prefix = f"{schema}.idx_{bare_table}" if schema is not None else f"idx_{bare_table}"
-    cancel_request_ddl = (
-        (f"ALTER TABLE {table_name} ADD ({cancel_request_column} NUMBER(1) DEFAULT 0 NOT NULL)",)
-        if cancel_request_column is not None
-        else ()
-    )
-    return (
-        f"""
-        CREATE TABLE {table_name} (
-            job_id VARCHAR2(64) PRIMARY KEY,
-            queue VARCHAR2(128) NOT NULL,
-            task_name VARCHAR2(256) NOT NULL,
-            payload BLOB NOT NULL,
-            attempt NUMBER(5) DEFAULT 1 NOT NULL,
-            max_attempts NUMBER(5) DEFAULT 3 NOT NULL,
-            status VARCHAR2(32) DEFAULT 'ready' NOT NULL,
-            scheduled_at_ms NUMBER(19),
-            lease_until_ms NUMBER(19) DEFAULT 0 NOT NULL,
-            worker_id VARCHAR2(128),
-            headers CLOB,
-            last_error CLOB,
-            priority NUMBER(10) DEFAULT 0 NOT NULL,
-            expires_at_ms NUMBER(19),
-            completed_at_ms NUMBER(19),
-            heartbeat_at_ms NUMBER(19),
-            result BLOB,
-            error CLOB,
-            created_at_ms NUMBER(19) NOT NULL,
-            updated_at_ms NUMBER(19) NOT NULL
-        )
-        """,
-        f"ALTER TABLE {table_name} ADD (priority NUMBER(10) DEFAULT 0 NOT NULL)",
-        f"ALTER TABLE {table_name} ADD (expires_at_ms NUMBER(19))",
-        f"ALTER TABLE {table_name} ADD (completed_at_ms NUMBER(19))",
-        f"ALTER TABLE {table_name} ADD (heartbeat_at_ms NUMBER(19))",
-        f"ALTER TABLE {table_name} ADD (result BLOB)",
-        f"ALTER TABLE {table_name} ADD (error CLOB)",
-        *cancel_request_ddl,
-        f"CREATE INDEX {index_prefix}_claim ON {table_name} (queue, status, scheduled_at_ms, lease_until_ms)",
-        f"CREATE INDEX {index_prefix}_stale ON {table_name} (status, lease_until_ms)",
-        f"CREATE INDEX {index_prefix}_expires ON {table_name} (status, expires_at_ms)",
-        f"CREATE INDEX {index_prefix}_terminal ON {table_name} (status, completed_at_ms)",
-        f"""
-        CREATE TABLE {lease_table_name} (
-            lease_key VARCHAR2(256) PRIMARY KEY,
-            owner_id VARCHAR2(128) NOT NULL,
-            expires_at_ms NUMBER(19) NOT NULL
-        )
-        """,
-        f"""
-        CREATE TABLE {unique_keys_table_name} (
-            unique_key VARCHAR2(256) PRIMARY KEY,
-            expires_at_ms NUMBER(19),
-            job_id VARCHAR2(64),
-            task_name VARCHAR2(256),
-            created_at_ms NUMBER(19)
-        )
-        """,
-        f"ALTER TABLE {unique_keys_table_name} MODIFY (expires_at_ms NUMBER(19) NULL)",
-        f"ALTER TABLE {unique_keys_table_name} ADD (job_id VARCHAR2(64))",
-        f"ALTER TABLE {unique_keys_table_name} ADD (task_name VARCHAR2(256))",
-        f"ALTER TABLE {unique_keys_table_name} ADD (created_at_ms NUMBER(19))",
-    )
-
-
-def _is_ignored_ddl_error(exc: Exception) -> bool:
-    """Return True when an Oracle DDL exception represents an already-applied schema state."""
-    err_msg = str(exc)
-    return any(code in err_msg for code in _IGNORED_DDL_CODES)
-
-
-def _cleanup_terminal_sql_and_params(
-    table_name: str,
-    before_ms: int,
-    limit: int | None,
-) -> tuple[str, dict[str, Any]]:
-    """Build DELETE SQL for pruning terminal job records completed before before_ms."""
-    if limit is not None:
-        sql = f"""
-        DELETE FROM {table_name}
-        WHERE job_id IN (
-            SELECT job_id FROM {table_name}
-            WHERE status IN ('completed', 'cancelled', 'dead_letter', 'expired')
-              AND COALESCE(completed_at_ms, updated_at_ms) < :before_ms
-            ORDER BY COALESCE(completed_at_ms, updated_at_ms) ASC
-            FETCH FIRST :limit_val ROWS ONLY
-        )
-        """
-        return sql, {"before_ms": before_ms, "limit_val": limit}
-    sql = f"""
-    DELETE FROM {table_name}
-    WHERE status IN ('completed', 'cancelled', 'dead_letter', 'expired')
-      AND COALESCE(completed_at_ms, updated_at_ms) < :before_ms
-    """
-    return sql, {"before_ms": before_ms}
-
-
-def _reserve_identity_sql_and_params(
-    key: str,
-    job_id: str,
-    task_name: str,
-    ttl_seconds: float | None,
-    now_ms: int,
-    *,
-    unique_keys_table_name: str = "vertebra_queue_unique_keys",
-) -> tuple[str, dict[str, Any]]:
-    """Build atomic MERGE statement acquiring an identity reservation when absent or expired."""
-    expires_at_ms = now_ms + int(ttl_seconds * 1000) if ttl_seconds is not None else None
-    sql = f"""
-    MERGE INTO {unique_keys_table_name} u
-    USING (
-        SELECT :key AS k, :job_id AS jid, :task_name AS tname,
-               :expires_at_ms AS exp, :now_ms AS created_ms
-        FROM dual
-    ) src
-    ON (u.unique_key = src.k)
-    WHEN MATCHED THEN
-      UPDATE SET u.job_id = src.jid,
-                 u.task_name = src.tname,
-                 u.expires_at_ms = src.exp,
-                 u.created_at_ms = src.created_ms
-      WHERE u.expires_at_ms IS NOT NULL AND u.expires_at_ms <= :now_ms
-    WHEN NOT MATCHED THEN
-      INSERT (unique_key, job_id, task_name, expires_at_ms, created_at_ms)
-      VALUES (src.k, src.jid, src.tname, src.exp, src.created_ms)
-    """
-    params: dict[str, Any] = {
-        "key": key,
-        "job_id": job_id,
-        "task_name": task_name,
-        "expires_at_ms": expires_at_ms,
-        "now_ms": now_ms,
-    }
-    return sql, params
-
-
-def _reset_identity_sql_and_params(
-    key: str,
-    expected_job_id: str | None,
-    *,
-    unique_keys_table_name: str = "vertebra_queue_unique_keys",
-) -> tuple[str, dict[str, Any]]:
-    """Build DELETE SQL for releasing an identity reservation with optional job fencing."""
-    if expected_job_id is not None:
-        sql = f"DELETE FROM {unique_keys_table_name} WHERE unique_key = :key AND job_id = :expected_job_id"
-        return sql, {"key": key, "expected_job_id": expected_job_id}
-    sql = f"DELETE FROM {unique_keys_table_name} WHERE unique_key = :key"
-    return sql, {"key": key}
-
-
-def _heartbeat_update_sql_and_params(
-    table_name: str,
-    job_ids: Sequence[str],
-    now_ms: int,
-    *,
-    heartbeat_at_ms: int | None,
-) -> tuple[str, dict[str, Any]]:
-    """Build UPDATE SQL for touching or clearing heartbeat_at_ms across job_ids."""
-    in_clause = ", ".join(f":j{i}" for i in range(len(job_ids)))
-    params: dict[str, Any] = {f"j{i}": jid for i, jid in enumerate(job_ids)}
-    params["now_ms"] = now_ms
-    if heartbeat_at_ms is not None:
-        params["heartbeat_at_ms"] = heartbeat_at_ms
-        sql = f"""
-        UPDATE {table_name}
-        SET heartbeat_at_ms = :heartbeat_at_ms, updated_at_ms = :now_ms
-        WHERE status = 'claimed' AND job_id IN ({in_clause})
-        """
-    else:
-        sql = f"""
-        UPDATE {table_name}
-        SET heartbeat_at_ms = NULL, updated_at_ms = :now_ms
-        WHERE job_id IN ({in_clause})
-        """
-    return sql, params
-
-
-def _interrupt_task_sql_and_params(
-    table_name: str,
-    job_id: str,
-    error: str | None,
-    now_ms: int,
-) -> tuple[str, dict[str, Any]]:
-    """Build UPDATE SQL for interrupting a ready or claimed job with optional error detail."""
-    params: dict[str, Any] = {"job_id": job_id, "now_ms": now_ms}
-    if error is not None:
-        params["error"] = error
-        error_set = ", error = :error, last_error = :error"
-    else:
-        error_set = ""
-    sql = f"""
-    UPDATE {table_name}
-    SET status = 'cancelled',
-        lease_until_ms = 0,
-        worker_id = NULL,
-        completed_at_ms = :now_ms,
-        updated_at_ms = :now_ms{error_set}
-    WHERE job_id = :job_id AND status IN ('ready', 'claimed')
-    """
-    return sql, params
-
-
-def _expire_overdue_sql_and_params(
-    table_name: str,
-    now_ms: int,
-    limit: int | None,
-) -> tuple[str, dict[str, Any]]:
-    """Build UPDATE SQL for transitioning overdue jobs to expired status."""
-    if limit is not None:
-        sql = f"""
-        UPDATE {table_name}
-        SET status = 'expired',
-            lease_until_ms = 0,
-            worker_id = NULL,
-            completed_at_ms = :now_ms,
-            updated_at_ms = :now_ms
-        WHERE job_id IN (
-            SELECT job_id FROM {table_name}
-            WHERE status IN ('ready', 'claimed')
-              AND expires_at_ms IS NOT NULL
-              AND expires_at_ms <= :now_ms
-            ORDER BY expires_at_ms ASC
-            FETCH FIRST :limit_val ROWS ONLY
-        )
-        """
-        return sql, {"now_ms": now_ms, "limit_val": limit}
-    sql = f"""
-    UPDATE {table_name}
-    SET status = 'expired',
-        lease_until_ms = 0,
-        worker_id = NULL,
-        completed_at_ms = :now_ms,
-        updated_at_ms = :now_ms
-    WHERE status IN ('ready', 'claimed')
-      AND expires_at_ms IS NOT NULL
-      AND expires_at_ms <= :now_ms
-    """
-    return sql, {"now_ms": now_ms}
 
 
 class _BaseOracleQueueStore:
@@ -415,41 +66,6 @@ class _BaseOracleQueueStore:
     _entry_columns: str
     _joined_entry_columns: str
 
-    def _init_store(
-        self,
-        driver: Any,
-        notification_source: Any,
-        table_name: str,
-        *,
-        lease_table_name: str | None = None,
-        unique_keys_table_name: str | None = None,
-        extra_columns: Sequence[QueueExtraColumn] = (),
-        cancel_request_column: str | None = None,
-    ) -> None:
-        self._driver = driver
-        self._notification_source = notification_source
-        self._extra_columns = self._validate_extra_columns(extra_columns)
-        self._cancel_request_column = self._validate_cancel_request_column(cancel_request_column)
-        extra_names = [column.name for column in self._extra_columns]
-        self._entry_columns = ", ".join((_ENTRY_SELECT_COLUMNS, *extra_names))
-        self._joined_entry_columns = ", ".join((_JOINED_ENTRY_SELECT_COLUMNS, *(f"j.{name}" for name in extra_names)))
-        schema, bare_table = _parse_table_identifier(table_name, "table_name")
-        self._table_name = f"{schema}.{bare_table}" if schema is not None else bare_table
-        if lease_table_name is not None:
-            lease_schema, lease_bare = _parse_table_identifier(lease_table_name, "lease_table_name")
-            self._lease_table_name = f"{lease_schema}.{lease_bare}" if lease_schema is not None else lease_bare
-        else:
-            self._lease_table_name = (
-                f"{schema}.vertebra_queue_leases" if schema is not None else "vertebra_queue_leases"
-            )
-        if unique_keys_table_name is not None:
-            uniq_schema, uniq_bare = _parse_table_identifier(unique_keys_table_name, "unique_keys_table_name")
-            self._unique_keys_table_name = f"{uniq_schema}.{uniq_bare}" if uniq_schema is not None else uniq_bare
-        else:
-            self._unique_keys_table_name = (
-                f"{schema}.vertebra_queue_unique_keys" if schema is not None else "vertebra_queue_unique_keys"
-            )
-
     @property
     def table_name(self) -> str:
         """Return the resolved queue jobs table identifier."""
@@ -474,6 +90,41 @@ class _BaseOracleQueueStore:
     def cancel_request_column(self) -> str | None:
         """Return the cancel-request flag column, or None when cooperative cancellation is not configured."""
         return self._cancel_request_column
+
+    def _init_store(
+        self,
+        driver: Any,
+        notification_source: Any,
+        table_name: str,
+        *,
+        lease_table_name: str | None = None,
+        unique_keys_table_name: str | None = None,
+        extra_columns: Sequence[QueueExtraColumn] = (),
+        cancel_request_column: str | None = None,
+    ) -> None:
+        self._driver = driver
+        self._notification_source = notification_source
+        self._extra_columns = self._validate_extra_columns(extra_columns)
+        self._cancel_request_column = self._validate_cancel_request_column(cancel_request_column)
+        extra_names = [column.name for column in self._extra_columns]
+        self._entry_columns = ", ".join((_ENTRY_SELECT_COLUMNS, *extra_names))
+        self._joined_entry_columns = ", ".join((_JOINED_ENTRY_SELECT_COLUMNS, *(f"j.{name}" for name in extra_names)))
+        schema, bare_table = parse_table_identifier(table_name, "table_name")
+        self._table_name = f"{schema}.{bare_table}" if schema is not None else bare_table
+        if lease_table_name is not None:
+            lease_schema, lease_bare = parse_table_identifier(lease_table_name, "lease_table_name")
+            self._lease_table_name = f"{lease_schema}.{lease_bare}" if lease_schema is not None else lease_bare
+        else:
+            self._lease_table_name = (
+                f"{schema}.vertebra_queue_leases" if schema is not None else "vertebra_queue_leases"
+            )
+        if unique_keys_table_name is not None:
+            uniq_schema, uniq_bare = parse_table_identifier(unique_keys_table_name, "unique_keys_table_name")
+            self._unique_keys_table_name = f"{uniq_schema}.{uniq_bare}" if uniq_schema is not None else uniq_bare
+        else:
+            self._unique_keys_table_name = (
+                f"{schema}.vertebra_queue_unique_keys" if schema is not None else "vertebra_queue_unique_keys"
+            )
 
     @staticmethod
     def _now_ms() -> int:
@@ -510,8 +161,82 @@ class _BaseOracleQueueStore:
             raise ValueError(msg)
         return name
 
+    @staticmethod
+    def _schema_statements(
+        table_name: str,
+        *,
+        lease_table_name: str = "vertebra_queue_leases",
+        unique_keys_table_name: str = "vertebra_queue_unique_keys",
+        cancel_request_column: str | None = None,
+    ) -> tuple[str, ...]:
+        """Build idempotent DDL creation and migration statements for Oracle queue storage."""
+        schema, bare_table = parse_table_identifier(table_name, "table_name")
+        index_prefix = f"{schema}.idx_{bare_table}" if schema is not None else f"idx_{bare_table}"
+        cancel_request_ddl = (
+            (f"ALTER TABLE {table_name} ADD ({cancel_request_column} NUMBER(1) DEFAULT 0 NOT NULL)",)
+            if cancel_request_column is not None
+            else ()
+        )
+        return (
+            f"""
+            CREATE TABLE {table_name} (
+                job_id VARCHAR2(64) PRIMARY KEY,
+                queue VARCHAR2(128) NOT NULL,
+                task_name VARCHAR2(256) NOT NULL,
+                payload BLOB NOT NULL,
+                attempt NUMBER(5) DEFAULT 1 NOT NULL,
+                max_attempts NUMBER(5) DEFAULT 3 NOT NULL,
+                status VARCHAR2(32) DEFAULT 'ready' NOT NULL,
+                scheduled_at_ms NUMBER(19),
+                lease_until_ms NUMBER(19) DEFAULT 0 NOT NULL,
+                worker_id VARCHAR2(128),
+                headers CLOB,
+                last_error CLOB,
+                priority NUMBER(10) DEFAULT 0 NOT NULL,
+                expires_at_ms NUMBER(19),
+                completed_at_ms NUMBER(19),
+                heartbeat_at_ms NUMBER(19),
+                result BLOB,
+                error CLOB,
+                created_at_ms NUMBER(19) NOT NULL,
+                updated_at_ms NUMBER(19) NOT NULL
+            )
+            """,
+            f"ALTER TABLE {table_name} ADD (priority NUMBER(10) DEFAULT 0 NOT NULL)",
+            f"ALTER TABLE {table_name} ADD (expires_at_ms NUMBER(19))",
+            f"ALTER TABLE {table_name} ADD (completed_at_ms NUMBER(19))",
+            f"ALTER TABLE {table_name} ADD (heartbeat_at_ms NUMBER(19))",
+            f"ALTER TABLE {table_name} ADD (result BLOB)",
+            f"ALTER TABLE {table_name} ADD (error CLOB)",
+            *cancel_request_ddl,
+            f"CREATE INDEX {index_prefix}_claim ON {table_name} (queue, status, scheduled_at_ms, lease_until_ms)",
+            f"CREATE INDEX {index_prefix}_stale ON {table_name} (status, lease_until_ms)",
+            f"CREATE INDEX {index_prefix}_expires ON {table_name} (status, expires_at_ms)",
+            f"CREATE INDEX {index_prefix}_terminal ON {table_name} (status, completed_at_ms)",
+            f"""
+            CREATE TABLE {lease_table_name} (
+                lease_key VARCHAR2(256) PRIMARY KEY,
+                owner_id VARCHAR2(128) NOT NULL,
+                expires_at_ms NUMBER(19) NOT NULL
+            )
+            """,
+            f"""
+            CREATE TABLE {unique_keys_table_name} (
+                unique_key VARCHAR2(256) PRIMARY KEY,
+                expires_at_ms NUMBER(19),
+                job_id VARCHAR2(64),
+                task_name VARCHAR2(256),
+                created_at_ms NUMBER(19)
+            )
+            """,
+            f"ALTER TABLE {unique_keys_table_name} MODIFY (expires_at_ms NUMBER(19) NULL)",
+            f"ALTER TABLE {unique_keys_table_name} ADD (job_id VARCHAR2(64))",
+            f"ALTER TABLE {unique_keys_table_name} ADD (task_name VARCHAR2(256))",
+            f"ALTER TABLE {unique_keys_table_name} ADD (created_at_ms NUMBER(19))",
+        )
+
     def _ddl_statements(self) -> tuple[str, ...]:
-        return _schema_statements(
+        return self._schema_statements(
             self._table_name,
             lease_table_name=self._lease_table_name,
             unique_keys_table_name=self._unique_keys_table_name,
@@ -520,7 +245,7 @@ class _BaseOracleQueueStore:
 
     def _entry_from_row(self, row: dict[str, Any]) -> QueueEntry:
         lowered = {k.lower(): v for k, v in row.items()}
-        payload_bytes = _to_optional_bytes(lowered["payload"])
+        payload_bytes = to_optional_bytes(lowered["payload"])
         if payload_bytes is None:
             payload_bytes = b""
         error_val = lowered.get("error")
@@ -534,14 +259,14 @@ class _BaseOracleQueueStore:
             attempt=int(lowered["attempt"]),
             max_attempts=int(lowered["max_attempts"]),
             lease_until_ms=int(lowered.get("lease_until_ms") or 0),
-            scheduled_at_ms=_to_optional_int(lowered.get("scheduled_at_ms")),
-            headers=_parse_headers(lowered.get("headers")),
+            scheduled_at_ms=to_optional_int(lowered.get("scheduled_at_ms")),
+            headers=parse_headers(lowered.get("headers")),
             priority=int(lowered.get("priority") or 0),
-            expires_at_ms=_to_optional_int(lowered.get("expires_at_ms")),
-            completed_at_ms=_to_optional_int(lowered.get("completed_at_ms")),
+            expires_at_ms=to_optional_int(lowered.get("expires_at_ms")),
+            completed_at_ms=to_optional_int(lowered.get("completed_at_ms")),
             worker_id=str(lowered["worker_id"]) if lowered.get("worker_id") is not None else None,
-            heartbeat_at_ms=_to_optional_int(lowered.get("heartbeat_at_ms")),
-            result=_to_optional_bytes(lowered.get("result")),
+            heartbeat_at_ms=to_optional_int(lowered.get("heartbeat_at_ms")),
+            result=to_optional_bytes(lowered.get("result")),
             error=str(error_val) if error_val is not None else None,
             metadata={column.key: lowered.get(column.name.lower()) for column in self._extra_columns},
         )
@@ -559,7 +284,7 @@ class _BaseOracleQueueStore:
             "status": "ready",
             "scheduled_at_ms": entry.scheduled_at_ms,
             "lease_until_ms": entry.lease_until_ms,
-            "headers": _serialize_headers(entry.headers),
+            "headers": serialize_headers(entry.headers),
             "priority": entry.priority,
             "expires_at_ms": entry.expires_at_ms,
             "completed_at_ms": entry.completed_at_ms,
@@ -1053,7 +778,6 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
 
     def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
         """Reap abandoned in-flight claims by bumping attempt or transitioning exhausted jobs to dead_letter."""
-        _ = lease_seconds
         return int(self._driver.execute(*self._reap_stale_sql()))
 
     def promote_scheduled(self, *, limit: int = 100) -> int:
@@ -1145,7 +869,7 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, SyncQueueStore):
             "WHERE unique_key = :key AND (expires_at_ms IS NULL OR expires_at_ms > :now_ms)"
         )
         row = self._driver.select_one_or_none(sql, {"key": key, "now_ms": self._now_ms()})
-        return _row_to_reservation(row) if row is not None else None
+        return row_to_reservation(row) if row is not None else None
 
     def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
         """Release an identity reservation, optionally fenced by expected_job_id."""
@@ -1398,7 +1122,6 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
 
     async def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
         """Reap abandoned in-flight claims by bumping attempt or transitioning exhausted jobs to dead_letter."""
-        _ = lease_seconds
         return int(await self._driver.execute(*self._reap_stale_sql()))
 
     async def promote_scheduled(self, *, limit: int = 100) -> int:
@@ -1495,7 +1218,7 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
             "WHERE unique_key = :key AND (expires_at_ms IS NULL OR expires_at_ms > :now_ms)"
         )
         row = await self._driver.select_one_or_none(sql, {"key": key, "now_ms": self._now_ms()})
-        return _row_to_reservation(row) if row is not None else None
+        return row_to_reservation(row) if row is not None else None
 
     async def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
         """Release an identity reservation, optionally fenced by expected_job_id."""
@@ -1600,3 +1323,227 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncQueueStore):
     async def aclose(self) -> None:
         """Close backing driver resources if owned."""
         await self._driver.aclose()
+
+
+_ENTRY_SELECT_COLUMNS = (
+    "job_id, queue, task_name, payload, attempt, max_attempts, status, "
+    "lease_until_ms, scheduled_at_ms, headers, priority, expires_at_ms, "
+    "completed_at_ms, worker_id, heartbeat_at_ms, result, error, last_error"
+)
+
+_JOINED_ENTRY_SELECT_COLUMNS = (
+    "j.job_id, j.queue, j.task_name, j.payload, j.attempt, j.max_attempts, j.status, "
+    "j.lease_until_ms, j.scheduled_at_ms, j.headers, j.priority, j.expires_at_ms, "
+    "j.completed_at_ms, j.worker_id, j.heartbeat_at_ms, j.result, j.error, j.last_error"
+)
+
+_INSERT_COLUMNS = (
+    "job_id",
+    "queue",
+    "task_name",
+    "payload",
+    "attempt",
+    "max_attempts",
+    "status",
+    "scheduled_at_ms",
+    "lease_until_ms",
+    "headers",
+    "priority",
+    "expires_at_ms",
+    "completed_at_ms",
+    "worker_id",
+    "heartbeat_at_ms",
+    "result",
+    "error",
+    "last_error",
+    "created_at_ms",
+    "updated_at_ms",
+)
+
+_IGNORED_DDL_CODES = (
+    "ORA-00955",
+    "00955",
+    "ORA-01408",
+    "01408",
+    "ORA-01430",
+    "01430",
+    "ORA-01442",
+    "01442",
+    "ORA-01451",
+    "01451",
+)
+
+
+def _is_ignored_ddl_error(exc: Exception) -> bool:
+    """Return True when an Oracle DDL exception represents an already-applied schema state."""
+    err_msg = str(exc)
+    return any(code in err_msg for code in _IGNORED_DDL_CODES)
+
+
+def _cleanup_terminal_sql_and_params(
+    table_name: str,
+    before_ms: int,
+    limit: int | None,
+) -> tuple[str, dict[str, Any]]:
+    """Build DELETE SQL for pruning terminal job records completed before before_ms."""
+    if limit is not None:
+        sql = f"""
+        DELETE FROM {table_name}
+        WHERE job_id IN (
+            SELECT job_id FROM {table_name}
+            WHERE status IN ('completed', 'cancelled', 'dead_letter', 'expired')
+              AND COALESCE(completed_at_ms, updated_at_ms) < :before_ms
+            ORDER BY COALESCE(completed_at_ms, updated_at_ms) ASC
+            FETCH FIRST :limit_val ROWS ONLY
+        )
+        """
+        return sql, {"before_ms": before_ms, "limit_val": limit}
+    sql = f"""
+    DELETE FROM {table_name}
+    WHERE status IN ('completed', 'cancelled', 'dead_letter', 'expired')
+      AND COALESCE(completed_at_ms, updated_at_ms) < :before_ms
+    """
+    return sql, {"before_ms": before_ms}
+
+
+def _reserve_identity_sql_and_params(
+    key: str,
+    job_id: str,
+    task_name: str,
+    ttl_seconds: float | None,
+    now_ms: int,
+    *,
+    unique_keys_table_name: str = "vertebra_queue_unique_keys",
+) -> tuple[str, dict[str, Any]]:
+    """Build atomic MERGE statement acquiring an identity reservation when absent or expired."""
+    expires_at_ms = now_ms + int(ttl_seconds * 1000) if ttl_seconds is not None else None
+    sql = f"""
+    MERGE INTO {unique_keys_table_name} u
+    USING (
+        SELECT :key AS k, :job_id AS jid, :task_name AS tname,
+               :expires_at_ms AS exp, :now_ms AS created_ms
+        FROM dual
+    ) src
+    ON (u.unique_key = src.k)
+    WHEN MATCHED THEN
+      UPDATE SET u.job_id = src.jid,
+                 u.task_name = src.tname,
+                 u.expires_at_ms = src.exp,
+                 u.created_at_ms = src.created_ms
+      WHERE u.expires_at_ms IS NOT NULL AND u.expires_at_ms <= :now_ms
+    WHEN NOT MATCHED THEN
+      INSERT (unique_key, job_id, task_name, expires_at_ms, created_at_ms)
+      VALUES (src.k, src.jid, src.tname, src.exp, src.created_ms)
+    """
+    params: dict[str, Any] = {
+        "key": key,
+        "job_id": job_id,
+        "task_name": task_name,
+        "expires_at_ms": expires_at_ms,
+        "now_ms": now_ms,
+    }
+    return sql, params
+
+
+def _reset_identity_sql_and_params(
+    key: str,
+    expected_job_id: str | None,
+    *,
+    unique_keys_table_name: str = "vertebra_queue_unique_keys",
+) -> tuple[str, dict[str, Any]]:
+    """Build DELETE SQL for releasing an identity reservation with optional job fencing."""
+    if expected_job_id is not None:
+        sql = f"DELETE FROM {unique_keys_table_name} WHERE unique_key = :key AND job_id = :expected_job_id"
+        return sql, {"key": key, "expected_job_id": expected_job_id}
+    sql = f"DELETE FROM {unique_keys_table_name} WHERE unique_key = :key"
+    return sql, {"key": key}
+
+
+def _heartbeat_update_sql_and_params(
+    table_name: str,
+    job_ids: Sequence[str],
+    now_ms: int,
+    *,
+    heartbeat_at_ms: int | None,
+) -> tuple[str, dict[str, Any]]:
+    """Build UPDATE SQL for touching or clearing heartbeat_at_ms across job_ids."""
+    in_clause = ", ".join(f":j{i}" for i in range(len(job_ids)))
+    params: dict[str, Any] = {f"j{i}": jid for i, jid in enumerate(job_ids)}
+    params["now_ms"] = now_ms
+    if heartbeat_at_ms is not None:
+        params["heartbeat_at_ms"] = heartbeat_at_ms
+        sql = f"""
+        UPDATE {table_name}
+        SET heartbeat_at_ms = :heartbeat_at_ms, updated_at_ms = :now_ms
+        WHERE status = 'claimed' AND job_id IN ({in_clause})
+        """
+    else:
+        sql = f"""
+        UPDATE {table_name}
+        SET heartbeat_at_ms = NULL, updated_at_ms = :now_ms
+        WHERE job_id IN ({in_clause})
+        """
+    return sql, params
+
+
+def _interrupt_task_sql_and_params(
+    table_name: str,
+    job_id: str,
+    error: str | None,
+    now_ms: int,
+) -> tuple[str, dict[str, Any]]:
+    """Build UPDATE SQL for interrupting a ready or claimed job with optional error detail."""
+    params: dict[str, Any] = {"job_id": job_id, "now_ms": now_ms}
+    if error is not None:
+        params["error"] = error
+        error_set = ", error = :error, last_error = :error"
+    else:
+        error_set = ""
+    sql = f"""
+    UPDATE {table_name}
+    SET status = 'cancelled',
+        lease_until_ms = 0,
+        worker_id = NULL,
+        completed_at_ms = :now_ms,
+        updated_at_ms = :now_ms{error_set}
+    WHERE job_id = :job_id AND status IN ('ready', 'claimed')
+    """
+    return sql, params
+
+
+def _expire_overdue_sql_and_params(
+    table_name: str,
+    now_ms: int,
+    limit: int | None,
+) -> tuple[str, dict[str, Any]]:
+    """Build UPDATE SQL for transitioning overdue jobs to expired status."""
+    if limit is not None:
+        sql = f"""
+        UPDATE {table_name}
+        SET status = 'expired',
+            lease_until_ms = 0,
+            worker_id = NULL,
+            completed_at_ms = :now_ms,
+            updated_at_ms = :now_ms
+        WHERE job_id IN (
+            SELECT job_id FROM {table_name}
+            WHERE status IN ('ready', 'claimed')
+              AND expires_at_ms IS NOT NULL
+              AND expires_at_ms <= :now_ms
+            ORDER BY expires_at_ms ASC
+            FETCH FIRST :limit_val ROWS ONLY
+        )
+        """
+        return sql, {"now_ms": now_ms, "limit_val": limit}
+    sql = f"""
+    UPDATE {table_name}
+    SET status = 'expired',
+        lease_until_ms = 0,
+        worker_id = NULL,
+        completed_at_ms = :now_ms,
+        updated_at_ms = :now_ms
+    WHERE status IN ('ready', 'claimed')
+      AND expires_at_ms IS NOT NULL
+      AND expires_at_ms <= :now_ms
+    """
+    return sql, {"now_ms": now_ms}

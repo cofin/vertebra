@@ -22,8 +22,9 @@ __all__ = (
 class DataFusionEngine:
     """Federated query engine joining ObjectStore datasets with live database Arrow tables."""
 
-    ARROW_STREAM_MEDIA_TYPE: ClassVar[str] = ARROW_STREAM_MEDIA_TYPE
     __slots__ = ("_arrow_tables", "_config", "_ctx", "_tables")
+
+    ARROW_STREAM_MEDIA_TYPE: ClassVar[str] = ARROW_STREAM_MEDIA_TYPE
 
     def __init__(self, config: DataFusionConfig | None = None, *, ctx: Any = None) -> None:
         self._config = config or DataFusionConfig()
@@ -153,8 +154,3 @@ class DataFusionEngine:
                     DataFusionCore.register_file_source(ctx, reg)
             self._ctx = ctx
         return self._ctx
-
-    @staticmethod
-    def _coerce_arrow_table(table: Any) -> Any:
-        """Normalize an ArrowCursor, PyArrow Table/RecordBatch, or `.to_pylist()` table into a `pyarrow.Table`."""
-        return DataFusionCore.coerce_arrow_table(table)

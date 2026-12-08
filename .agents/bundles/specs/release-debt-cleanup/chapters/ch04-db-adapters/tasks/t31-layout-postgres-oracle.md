@@ -6,7 +6,7 @@ title: "Layout pass for Postgres, Oracle, and shared SQL modules"
 description: "Reorder classes and modules public-then-private and drop private mixed suffixes in postgres/, oracle/, _config.py, and _queue_rows.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: static_validation
 depends_on:
@@ -14,13 +14,13 @@ depends_on:
 read_set:
   - src/py/vertebra/db/adapters/postgres
   - src/py/vertebra/db/adapters/oracle
-  - src/py/vertebra/db/adapters/_config.py
-  - src/py/vertebra/db/adapters/_queue_rows.py
+  - src/py/vertebra/db/driver/_common.py
+  - src/py/vertebra/db/driver/_queue_rows.py
 files:
   - src/py/vertebra/db/adapters/postgres
   - src/py/vertebra/db/adapters/oracle
-  - src/py/vertebra/db/adapters/_config.py
-  - src/py/vertebra/db/adapters/_queue_rows.py
+  - src/py/vertebra/db/driver/_common.py
+  - src/py/vertebra/db/driver/_queue_rows.py
 tests:
   - src/py/tests/unit/db/test_postgres_driver.py
   - src/py/tests/unit/db/test_oracle_adapter.py
@@ -34,13 +34,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: 04f54a41
+last_reviewed_commit: 5f5ca22b
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T19:58:00Z"
+commit: 04f54a41
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md
@@ -89,7 +89,7 @@ Apply the layout rules to every Postgres and Oracle module, including `oracle/_s
 
 ```bash
 uv run --no-sync pytest src/py/tests/unit/db/test_postgres_driver.py src/py/tests/unit/db/test_oracle_adapter.py src/py/tests/unit/db/test_oracle_context_notify_and_queues.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/postgres src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/_config.py src/py/vertebra/db/adapters/_queue_rows.py && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/postgres src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/_config.py src/py/vertebra/db/adapters/_queue_rows.py && uv run --no-sync mypy src/py/vertebra/db/adapters/postgres src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/_config.py src/py/vertebra/db/adapters/_queue_rows.py
+uv run --no-sync ruff check src/py/vertebra/db/adapters/postgres src/py/vertebra/db/adapters/oracle src/py/vertebra/db/driver/_common.py src/py/vertebra/db/driver/_queue_rows.py && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/postgres src/py/vertebra/db/adapters/oracle src/py/vertebra/db/driver/_common.py src/py/vertebra/db/driver/_queue_rows.py && uv run --no-sync mypy src/py/vertebra/db/adapters/postgres src/py/vertebra/db/adapters/oracle src/py/vertebra/db/driver/_common.py src/py/vertebra/db/driver/_queue_rows.py
 ```
 
 ## Acceptance Criteria

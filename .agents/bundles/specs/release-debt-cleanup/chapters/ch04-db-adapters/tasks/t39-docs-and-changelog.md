@@ -6,7 +6,7 @@ title: "Update docs, knowledge chapters, and CHANGELOG"
 description: "Record ch04 public changes in CHANGELOG.md, update docs references, and point knowledge chapters at the new shared and split modules."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: static_validation
 depends_on:
@@ -40,13 +40,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: d1f19e7e
+last_reviewed_commit: 5f5ca22b
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T19:58:00Z"
+commit: d1f19e7e
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md
@@ -76,7 +76,7 @@ Bring docs, knowledge chapters, and the final `CHANGELOG.md` / removed-symbol gr
 ## Contracts & Edge Cases
 
 - `t34`–`t38` write their individual `CHANGELOG.md` entries in serial order (`t34 -> t35 -> t36 -> t37 -> t38`); this task runs after `t38` to reconcile `CHANGELOG.md`, update `docs/reference/db.md`, `docs/usage/databases.md`, and `docs/usage/cloud-dialers.md`, sync the three knowledge chapters, and run the final removed-symbol grep gate.
-- Knowledge chapters cite `db/adapters/_gcp.py`, `spanner/_farmhash.py`, `spanner/_queue_schema.py`, `spanner/_queue_sql.py`, `postgres/_dsn.py`, and the per-engine `_base.py` pattern by path and symbol, with no line numbers.
+- Knowledge chapters cite `db/driver/_gcp.py`, `spanner/_farmhash.py`, `spanner/_queue_schema.py`, `spanner/_queue_sql.py`, `postgres/_dsn.py`, and the per-engine `_base.py` pattern by path and symbol, with no line numbers.
 - Docs use only names that exist after the chapter (`parse_dsn_params_sync`, `AsyncOracleDriver.exec_returning`, `hash_slot`).
 - Knowledge edits keep OKF frontmatter and footnotes matched.
 

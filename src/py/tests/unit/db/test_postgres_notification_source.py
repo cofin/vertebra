@@ -57,7 +57,7 @@ class NativeNotificationDriverPort:
         """Initialize a native SyncPostgresPool for pg_notify and standalone listener dial parameters."""
         self._config = config
         parsed = urlparse(config.dsn)
-        mode = "transaction" if (config.pgbouncer or config.pgbouncer_mode) else config.pooler_mode
+        mode = "transaction" if config.pgbouncer else config.pooler_mode
         kwargs = _pg_client_kwargs(
             parsed.port or 5432,
             host=parsed.hostname or "127.0.0.1",

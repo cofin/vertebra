@@ -16,14 +16,14 @@ from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.typing import MissingDependencyError, reset_dependency_cache
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
     from pathlib import Path
 
     from tests.unit.conftest import Resp3FakeServer
 
 
 @contextmanager
-def _shm_segment(prefix: str = "vtb-test-cache") -> Iterator[str]:
+def _shm_segment(prefix: str = "vtb-test-cache") -> Generator[str]:
     segment = f"{prefix}-{uuid.uuid4().hex[:10]}"
     try:
         yield segment

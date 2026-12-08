@@ -5,7 +5,7 @@ import io
 import json
 import sys
 import threading
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Generator, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -684,7 +684,7 @@ def _sse_events(request_id: int, count: int) -> bytes:
 
 
 @contextlib.contextmanager
-def _bridge_peer(*, events: int = 5, unauthorized: int = 0) -> Iterator[SimpleNamespace]:
+def _bridge_peer(*, events: int = 5, unauthorized: int = 0) -> Generator[SimpleNamespace]:
     """Serve MCP over local HTTP/1.1, recording TCP connections and request bodies."""
     state = SimpleNamespace(connections=0, requests=[], url="")
 

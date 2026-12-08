@@ -6,7 +6,7 @@ title: "MSSQL driver base and typed native client"
 description: "Add _MSSQLDriverBase for identical no-I/O members, type the native client, delete probes on it, and delete _ = kwargs lines."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: regression_tdd
 depends_on: []
@@ -32,13 +32,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: 914c4e34
+last_reviewed_commit: 5f5ca22b
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T19:58:00Z"
+commit: 914c4e34
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md

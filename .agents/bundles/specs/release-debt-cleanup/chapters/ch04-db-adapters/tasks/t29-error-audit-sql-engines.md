@@ -6,7 +6,7 @@ title: "Narrow exception catches and verify R2 across SQL engines"
 description: "Narrow broad catches in postgres/options.py, oracle/config.py, and oracle/core.py, remove non-error-path suppress(Exception) in mysql drivers, verify t26/t28 R2 cuts, and record verified keep-list swallows."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -31,15 +31,15 @@ read_set:
   - src/py/vertebra/db/adapters/postgres
   - src/py/vertebra/db/adapters/oracle
   - src/py/vertebra/db/adapters/mssql
-  - src/py/vertebra/db/adapters/_config.py
-  - src/py/vertebra/db/adapters/_queue_rows.py
+  - src/py/vertebra/db/driver/_common.py
+  - src/py/vertebra/db/driver/_queue_rows.py
 files:
   - src/py/vertebra/db/adapters/postgres
   - src/py/vertebra/db/adapters/mysql
   - src/py/vertebra/db/adapters/mssql
   - src/py/vertebra/db/adapters/oracle
-  - src/py/vertebra/db/adapters/_config.py
-  - src/py/vertebra/db/adapters/_queue_rows.py
+  - src/py/vertebra/db/driver/_common.py
+  - src/py/vertebra/db/driver/_queue_rows.py
 tests:
   - src/py/tests/unit/db/test_postgres_driver.py
   - src/py/tests/unit/db/test_mysql_driver.py
@@ -55,13 +55,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
-verification_evidence: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: 4d3ea0d7
+last_reviewed_commit: 5f5ca22b
+verification_evidence: "1,283 SQL adapter tests passed; narrowed postgres/options.py, oracle/config.py, and oracle/core.py catches; verified all remaining 201 SQL handlers match the chapter keep list (BaseException rollback/reraise, error-path teardown suppress, auth retry, idempotent DDL, CDC classification)."
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T19:58:00Z"
+commit: 4d3ea0d7
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md
@@ -87,7 +87,7 @@ Apply concrete R2 narrowings across the SQL engine packages after their logic ta
 - `src/py/vertebra/db/adapters/oracle/config.py:428`
 - `src/py/vertebra/db/adapters/oracle/core.py:666`
 - `src/py/vertebra/db/adapters/mysql/_sync.py:546,550,574,578,606,610` and matching lines in `mysql/_async.py`
-- `git grep -nE 'except (Base)?Exception|suppress\('` across `postgres/`, `mysql/`, `mssql/`, `oracle/`, `_config.py`, and `_queue_rows.py` to confirm only verified keep-list sites remain.
+- `git grep -nE 'except (Base)?Exception|suppress\('` across `postgres/`, `mysql/`, `mssql/`, `oracle/`, and `_queue_rows.py` to confirm only verified keep-list sites remain.
 
 ## Contracts & Edge Cases
 

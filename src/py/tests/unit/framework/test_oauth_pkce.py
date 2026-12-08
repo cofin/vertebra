@@ -7,7 +7,7 @@ import base64
 import hashlib
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -41,7 +41,7 @@ from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer, Iterator, Sequence
+    from collections.abc import Buffer, Sequence
 
 pytestmark = pytest.mark.anyio
 
@@ -125,7 +125,7 @@ class _FixtureRequester:
 
 
 @contextmanager
-def _background_loop() -> Iterator[asyncio.AbstractEventLoop]:
+def _background_loop() -> Generator[asyncio.AbstractEventLoop]:
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
     thread.start()

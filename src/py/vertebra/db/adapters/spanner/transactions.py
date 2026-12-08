@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Self
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Protocol, Self
 
 from vertebra._vertebra import NotFoundError
 from vertebra.db.adapters.spanner.core import SpannerCore
@@ -44,30 +44,13 @@ def compute_abort_backoff_seconds(exc: BaseException, attempt: int) -> float:
     return float(base + jitter)
 
 
-def _encode_tx_mutations(mutations: Sequence[Mutation]) -> str | None:
-    if not mutations:
-        return None
-    return encode_json([m.to_dict() for m in mutations])
-
-
-def _extract_scalar_value(rows: Sequence[Sequence[Any]], value_type: type[Any] | None) -> Any:
-    if not rows:
-        msg = "Spanner query returned no rows"
-        raise NotFoundError(msg)
-    if not rows[0]:
-        return None
-    val = rows[0][0]
-    if value_type is not None and val is not None:
-        return to_value_type(val, value_type)
-    return val
-
-
-class SyncSpannerSnapshot:
-    """Synchronous `ReadOnly` snapshot context bound to a `StalenessBound`."""
+class _SpannerSnapshotBase[DriverT: SyncSpannerDriver | AsyncSpannerDriver]:
+    """Shared no-I/O state and staleness accessor for Cloud Spanner snapshot contexts."""
 
     __slots__ = ("_driver", "_staleness")
 
-    def __init__(self, driver: SyncSpannerDriver, staleness: StalenessBound) -> None:
+    def __init__(self, driver: DriverT, staleness: StalenessBound) -> None:
+        """Bind a snapshot context to `driver` and `staleness` without performing I/O."""
         self._driver = driver
         self._staleness = staleness
 
@@ -75,6 +58,12 @@ class SyncSpannerSnapshot:
     def staleness(self) -> StalenessBound:
         """Return the `StalenessBound` governing this snapshot."""
         return self._staleness
+
+
+class SyncSpannerSnapshot(_SpannerSnapshotBase["SyncSpannerDriver"]):
+    """Synchronous `ReadOnly` snapshot context bound to a `StalenessBound`."""
+
+    __slots__ = ()
 
     def __enter__(self) -> Self:
         """Enter the snapshot context."""
@@ -180,19 +169,10 @@ class SyncSpannerSnapshot:
         )
 
 
-class AsyncSpannerSnapshot:
+class AsyncSpannerSnapshot(_SpannerSnapshotBase["AsyncSpannerDriver"]):
     """Asynchronous `ReadOnly` snapshot context bound to a `StalenessBound`."""
 
-    __slots__ = ("_driver", "_staleness")
-
-    def __init__(self, driver: AsyncSpannerDriver, staleness: StalenessBound) -> None:
-        self._driver = driver
-        self._staleness = staleness
-
-    @property
-    def staleness(self) -> StalenessBound:
-        """Return the `StalenessBound` governing this snapshot."""
-        return self._staleness
+    __slots__ = ()
 
     async def __aenter__(self) -> Self:
         """Enter the async snapshot context."""
@@ -298,8 +278,12 @@ class AsyncSpannerSnapshot:
         )
 
 
-class SyncSpannerTransaction:
-    """Interactive synchronous `ReadWrite` transaction bound to a pinned Spanner transaction ID."""
+class _SpannerTransactionBase[
+    DriverT: SyncSpannerDriver | AsyncSpannerDriver,
+    HandleT: SyncSpannerReadWriteTxProtocol | AsyncSpannerReadWriteTxProtocol,
+    CursorT: SyncSpannerCursorProtocol | AsyncSpannerCursorProtocol,
+]:
+    """Shared no-I/O state, cursor creation, and mutation buffering for Cloud Spanner transactions."""
 
     __slots__ = (
         "_committed",
@@ -312,11 +296,12 @@ class SyncSpannerTransaction:
 
     def __init__(
         self,
-        driver: SyncSpannerDriver,
-        handle: SyncSpannerReadWriteTxProtocol,
+        driver: DriverT,
+        handle: HandleT,
         *,
         transaction_tag: str | None = None,
     ) -> None:
+        """Initialize an interactive `ReadWrite` transaction without performing I/O."""
         self._driver = driver
         self._handle = handle
         self._transaction_tag = transaction_tag
@@ -339,12 +324,91 @@ class SyncSpannerTransaction:
         """Return mutations buffered for atomic commit when this transaction completes."""
         return tuple(self._mutations)
 
-    def cursor(self, *, request_tag: str | None = None) -> SyncSpannerCursorProtocol:
+    def cursor(
+        self: _SpannerTxCursorOwner[CursorT],
+        *,
+        request_tag: str | None = None,
+    ) -> CursorT:
         """Create a PEP 249 cursor bound to this interactive read-write transaction."""
         return self._handle.cursor(
             request_tag=request_tag,
             param_encoder=self._driver._encode_parameters,
         )
+
+    def buffer_mutation(self, mutation: Mutation) -> None:
+        """Buffer a `Mutation` to be applied when the transaction commits."""
+        self._mutations.append(mutation)
+
+    def buffer_mutations(self, mutations: Sequence[Mutation]) -> None:
+        """Buffer multiple `Mutation` items to be applied when the transaction commits."""
+        self._mutations.extend(mutations)
+
+    def insert(
+        self,
+        table: str,
+        columns: Sequence[str],
+        values: Sequence[Sequence[Any]],
+    ) -> None:
+        """Buffer an `insert` mutation on `table`."""
+        self._mutations.append(Mutation.insert(table, columns, values))
+
+    def update(
+        self,
+        table: str,
+        columns: Sequence[str],
+        values: Sequence[Sequence[Any]],
+    ) -> None:
+        """Buffer an `update` mutation on `table`."""
+        self._mutations.append(Mutation.update(table, columns, values))
+
+    def insert_or_update(
+        self,
+        table: str,
+        columns: Sequence[str],
+        values: Sequence[Sequence[Any]],
+    ) -> None:
+        """Buffer an `insert_or_update` mutation on `table`."""
+        self._mutations.append(Mutation.insert_or_update(table, columns, values))
+
+    def upsert(
+        self,
+        table: str,
+        columns: Sequence[str],
+        values: Sequence[Sequence[Any]],
+    ) -> None:
+        """Buffer an `insert_or_update` mutation on `table`."""
+        self._mutations.append(Mutation.insert_or_update(table, columns, values))
+
+    def replace(
+        self,
+        table: str,
+        columns: Sequence[str],
+        values: Sequence[Sequence[Any]],
+    ) -> None:
+        """Buffer a `replace` mutation on `table`."""
+        self._mutations.append(Mutation.replace(table, columns, values))
+
+    def delete(
+        self,
+        table: str,
+        keys: Sequence[Sequence[Any] | Any] = (),
+        *,
+        all_rows: bool = False,
+    ) -> None:
+        """Buffer a `delete` mutation on `table`."""
+        self._mutations.append(Mutation.delete(table, keys, all_rows=all_rows))
+
+
+class SyncSpannerTransaction(
+    _SpannerTransactionBase[
+        "SyncSpannerDriver",
+        "SyncSpannerReadWriteTxProtocol",
+        "SyncSpannerCursorProtocol",
+    ]
+):
+    """Interactive synchronous `ReadWrite` transaction bound to a pinned Spanner transaction ID."""
+
+    __slots__ = ()
 
     def execute(
         self,
@@ -469,69 +533,6 @@ class SyncSpannerTransaction:
         finally:
             cursor.close()
 
-    def buffer_mutation(self, mutation: Mutation) -> None:
-        """Buffer a `Mutation` to be applied when the transaction commits."""
-        self._mutations.append(mutation)
-
-    def buffer_mutations(self, mutations: Sequence[Mutation]) -> None:
-        """Buffer multiple `Mutation` items to be applied when the transaction commits."""
-        self._mutations.extend(mutations)
-
-    def insert(
-        self,
-        table: str,
-        columns: Sequence[str],
-        values: Sequence[Sequence[Any]],
-    ) -> None:
-        """Buffer an `insert` mutation on `table`."""
-        self._mutations.append(Mutation.insert(table, columns, values))
-
-    def update(
-        self,
-        table: str,
-        columns: Sequence[str],
-        values: Sequence[Sequence[Any]],
-    ) -> None:
-        """Buffer an `update` mutation on `table`."""
-        self._mutations.append(Mutation.update(table, columns, values))
-
-    def insert_or_update(
-        self,
-        table: str,
-        columns: Sequence[str],
-        values: Sequence[Sequence[Any]],
-    ) -> None:
-        """Buffer an `insert_or_update` mutation on `table`."""
-        self._mutations.append(Mutation.insert_or_update(table, columns, values))
-
-    def upsert(
-        self,
-        table: str,
-        columns: Sequence[str],
-        values: Sequence[Sequence[Any]],
-    ) -> None:
-        """Buffer an `insert_or_update` mutation on `table`."""
-        self._mutations.append(Mutation.insert_or_update(table, columns, values))
-
-    def replace(
-        self,
-        table: str,
-        columns: Sequence[str],
-        values: Sequence[Sequence[Any]],
-    ) -> None:
-        """Buffer a `replace` mutation on `table`."""
-        self._mutations.append(Mutation.replace(table, columns, values))
-
-    def delete(
-        self,
-        table: str,
-        keys: Sequence[Sequence[Any] | Any] = (),
-        *,
-        all_rows: bool = False,
-    ) -> None:
-        """Buffer a `delete` mutation on `table`."""
-        self._mutations.append(Mutation.delete(table, keys, all_rows=all_rows))
-
     def commit(self) -> dict[str, Any]:
         """Commit this interactive transaction along with any buffered mutations."""
         mutations_json = _encode_tx_mutations(self._mutations)
@@ -550,53 +551,16 @@ class SyncSpannerTransaction:
         self._handle.rollback()
 
 
-class AsyncSpannerTransaction:
+class AsyncSpannerTransaction(
+    _SpannerTransactionBase[
+        "AsyncSpannerDriver",
+        "AsyncSpannerReadWriteTxProtocol",
+        "AsyncSpannerCursorProtocol",
+    ]
+):
     """Interactive asynchronous `ReadWrite` transaction bound to a pinned Spanner transaction ID."""
 
-    __slots__ = (
-        "_committed",
-        "_driver",
-        "_handle",
-        "_mutations",
-        "_rolled_back",
-        "_transaction_tag",
-    )
-
-    def __init__(
-        self,
-        driver: AsyncSpannerDriver,
-        handle: AsyncSpannerReadWriteTxProtocol,
-        *,
-        transaction_tag: str | None = None,
-    ) -> None:
-        self._driver = driver
-        self._handle = handle
-        self._transaction_tag = transaction_tag
-        self._mutations: list[Mutation] = []
-        self._committed = False
-        self._rolled_back = False
-
-    @property
-    def transaction_id(self) -> bytes:
-        """Return the server-assigned Cloud Spanner transaction identifier bytes."""
-        return bytes(self._handle.transaction_id)
-
-    @property
-    def is_active(self) -> bool:
-        """Return whether this transaction has not been committed or rolled back."""
-        return not self._committed and not self._rolled_back
-
-    @property
-    def mutations(self) -> tuple[Mutation, ...]:
-        """Return mutations buffered for atomic commit when this transaction completes."""
-        return tuple(self._mutations)
-
-    def cursor(self, *, request_tag: str | None = None) -> AsyncSpannerCursorProtocol:
-        """Create an asynchronous PEP 249 cursor bound to this interactive read-write transaction."""
-        return self._handle.cursor(
-            request_tag=request_tag,
-            param_encoder=self._driver._encode_parameters,
-        )
+    __slots__ = ()
 
     async def execute(
         self,
@@ -722,69 +686,6 @@ class AsyncSpannerTransaction:
         finally:
             await cursor.close()
 
-    def buffer_mutation(self, mutation: Mutation) -> None:
-        """Buffer a `Mutation` to be applied when the transaction commits."""
-        self._mutations.append(mutation)
-
-    def buffer_mutations(self, mutations: Sequence[Mutation]) -> None:
-        """Buffer multiple `Mutation` items to be applied when the transaction commits."""
-        self._mutations.extend(mutations)
-
-    def insert(
-        self,
-        table: str,
-        columns: Sequence[str],
-        values: Sequence[Sequence[Any]],
-    ) -> None:
-        """Buffer an `insert` mutation on `table`."""
-        self._mutations.append(Mutation.insert(table, columns, values))
-
-    def update(
-        self,
-        table: str,
-        columns: Sequence[str],
-        values: Sequence[Sequence[Any]],
-    ) -> None:
-        """Buffer an `update` mutation on `table`."""
-        self._mutations.append(Mutation.update(table, columns, values))
-
-    def insert_or_update(
-        self,
-        table: str,
-        columns: Sequence[str],
-        values: Sequence[Sequence[Any]],
-    ) -> None:
-        """Buffer an `insert_or_update` mutation on `table`."""
-        self._mutations.append(Mutation.insert_or_update(table, columns, values))
-
-    def upsert(
-        self,
-        table: str,
-        columns: Sequence[str],
-        values: Sequence[Sequence[Any]],
-    ) -> None:
-        """Buffer an `insert_or_update` mutation on `table`."""
-        self._mutations.append(Mutation.insert_or_update(table, columns, values))
-
-    def replace(
-        self,
-        table: str,
-        columns: Sequence[str],
-        values: Sequence[Sequence[Any]],
-    ) -> None:
-        """Buffer a `replace` mutation on `table`."""
-        self._mutations.append(Mutation.replace(table, columns, values))
-
-    def delete(
-        self,
-        table: str,
-        keys: Sequence[Sequence[Any] | Any] = (),
-        *,
-        all_rows: bool = False,
-    ) -> None:
-        """Buffer a `delete` mutation on `table`."""
-        self._mutations.append(Mutation.delete(table, keys, all_rows=all_rows))
-
     async def commit(self) -> dict[str, Any]:
         """Commit this interactive transaction asynchronously along with any buffered mutations."""
         mutations_json = _encode_tx_mutations(self._mutations)
@@ -801,3 +702,44 @@ class AsyncSpannerTransaction:
         self._rolled_back = True
         self._mutations.clear()
         await self._handle.rollback()
+
+
+class _SpannerTxHandleShape[CursorT](Protocol):
+    """Minimal interactive Spanner transaction handle surface for cursor typing."""
+
+    def cursor(
+        self,
+        *,
+        request_tag: str | None = None,
+        param_encoder: Callable[[Any], str | None] | None = None,
+    ) -> CursorT:
+        """Create a PEP 249 cursor bound to this transaction handle."""
+        ...
+
+
+class _SpannerTxCursorOwner[CursorT](Protocol):
+    """Read-only structural view of `_SpannerTransactionBase` for cursor typing."""
+
+    @property
+    def _driver(self) -> SyncSpannerDriver | AsyncSpannerDriver: ...
+
+    @property
+    def _handle(self) -> _SpannerTxHandleShape[CursorT]: ...
+
+
+def _encode_tx_mutations(mutations: Sequence[Mutation]) -> str | None:
+    if not mutations:
+        return None
+    return encode_json([m.to_dict() for m in mutations])
+
+
+def _extract_scalar_value(rows: Sequence[Sequence[Any]], value_type: type[Any] | None) -> Any:
+    if not rows:
+        msg = "Spanner query returned no rows"
+        raise NotFoundError(msg)
+    if not rows[0]:
+        return None
+    val = rows[0][0]
+    if value_type is not None and val is not None:
+        return to_value_type(val, value_type)
+    return val

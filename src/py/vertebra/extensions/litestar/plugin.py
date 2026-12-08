@@ -29,7 +29,7 @@ from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator
+    from collections.abc import AsyncGenerator, Callable, Generator
 
 __all__ = (
     "VertebraPlugin",
@@ -162,7 +162,7 @@ class VertebraPlugin:
             plugin_ref = self
 
             @contextlib.asynccontextmanager
-            async def _vertebra_finalize_lifespan(app: Any) -> AsyncIterator[None]:
+            async def _vertebra_finalize_lifespan(app: Any) -> AsyncGenerator[None]:
                 plugin_ref.ensure_finalized(app)
                 yield
 
@@ -186,7 +186,7 @@ class VertebraPlugin:
             add_cmd(build_litestar_run_command(self, enter_litestar_server_lifespan), name="run")
 
     @contextlib.contextmanager
-    def server_lifespan(self, app: Any) -> Iterator[None]:
+    def server_lifespan(self, app: Any) -> Generator[None]:
         """Ensure acceleration state is finalized when entering Litestar's server lifespan."""
         self.ensure_finalized(app)
         yield
@@ -255,7 +255,7 @@ class VertebraPlugin:
 
 
 @contextlib.contextmanager
-def enter_litestar_server_lifespan(app: Any, *, app_path: str | None = None) -> Iterator[None]:
+def enter_litestar_server_lifespan(app: Any, *, app_path: str | None = None) -> Generator[None]:
     """Export LITESTAR_APP and enter all registered CLIPlugin.server_lifespan context managers."""
     if app_path:
         os.environ["LITESTAR_APP"] = app_path

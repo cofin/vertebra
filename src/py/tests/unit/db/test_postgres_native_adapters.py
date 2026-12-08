@@ -6,7 +6,7 @@ import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import msgspec
 import pytest
@@ -21,6 +21,7 @@ from tests.unit.db.postgres_ports import (
 from vertebra._vertebra import IntegrityError, InterfaceError, NotFoundError, OperationalError, PoolExhaustedError
 from vertebra.db.adapters.postgres import _async as async_pg_mod
 from vertebra.db.adapters.postgres._async import _FETCH_VALUE, AsyncPostgreSQLDriver
+from vertebra.db.adapters.postgres._base import _PostgresDriverBase
 from vertebra.db.adapters.postgres._sync import SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.postgres.core import PostgreSQLCore
@@ -1797,3 +1798,183 @@ async def test_async_single_call_closed_and_reopen_uses_pool_route(monkeypatch: 
         assert created_pools[1].await_count == 1
     finally:
         await drv.close()
+
+
+def test_postgres_driver_base_shared_mro_properties_and_slots() -> None:
+    """Sync and async Postgres drivers share `_PostgresDriverBase` first in MRO and enforce strict slots."""
+    assert SyncPostgreSQLDriver.__bases__[0] is _PostgresDriverBase
+    assert AsyncPostgreSQLDriver.__bases__[0] is _PostgresDriverBase
+    assert _PostgresDriverBase.__slots__ == ()
+    assert (
+        SyncPostgreSQLDriver.__mro__[1].__dict__["_open_direct_async_client"]
+        is AsyncPostgreSQLDriver.__mro__[1].__dict__["_open_direct_async_client"]
+    )
+    assert "_open_direct_async_client" not in SyncPostgreSQLDriver.__dict__
+    assert "_open_direct_async_client" not in AsyncPostgreSQLDriver.__dict__
+
+    cfg = PostgreSQLConfig(dsn="postgresql://user@127.0.0.1:5432/appdb")
+    cluster = FakePostgresCluster()
+    sync_pool = FakeSyncPostgresPool(cluster)
+    async_pool = FakeAsyncPostgresPool(cluster)
+    dialer_sentinel = object()
+
+    sync_drv = SyncPostgreSQLDriver(cfg, pool=sync_pool, dialer=dialer_sentinel)
+    async_drv = AsyncPostgreSQLDriver(cfg, pool=async_pool, dialer=dialer_sentinel)
+
+    for drv, expected_pool in ((sync_drv, sync_pool), (async_drv, async_pool)):
+        assert drv.config is cfg
+        assert cast("Any", drv.pool) is expected_pool
+        assert drv.dialer is dialer_sentinel
+        assert drv.in_transaction is False
+        assert not hasattr(drv, "__dict__")
+        with pytest.raises(AttributeError):
+            cast("Any", drv).undeclared_attribute = 1
+
+
+@pytest.mark.anyio
+async def test_postgres_shared_open_direct_async_client_options_and_token_retry() -> None:
+    """Both sync and async drivers share direct async client setup, options, and auth-rejection token retry."""
+
+    async def _run_direct_open(mode: str) -> list[dict[str, Any]]:
+        dialed: list[dict[str, Any]] = []
+        cluster = FakePostgresCluster()
+        token_provider = _StubTokenProvider()
+        cfg = PostgreSQLConfig(
+            dsn="postgresql://user@pooler.internal:6432/appdb",
+            direct_dsn="postgresql://user@primary.internal:5432/appdb",
+            pooler_mode="transaction",
+            token_provider=token_provider,
+        )
+        attempts = 0
+
+        class _AuthRetryDirectClient(FakeAsyncPostgresClient):
+            async def connect(self) -> _AuthRetryDirectClient:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    msg = "FATAL: password authentication failed for user (28P01)"
+                    raise OperationalError(msg)
+                return self
+
+        def _factory(**kwargs: Any) -> _AuthRetryDirectClient:
+            dialed.append(dict(kwargs))
+            return _AuthRetryDirectClient(cluster, client_kwargs=kwargs)
+
+        drv: SyncPostgreSQLDriver | AsyncPostgreSQLDriver = (
+            SyncPostgreSQLDriver(cfg, pool=FakeSyncPostgresPool(cluster), client_factory=_factory)
+            if mode == "sync"
+            else AsyncPostgreSQLDriver(cfg, pool=FakeAsyncPostgresPool(cluster), client_factory=_factory)
+        )
+        client = await drv._open_direct_async_client(feature="LISTEN/NOTIFY")
+        await client.close()
+
+        assert attempts == 2
+        assert token_provider.invalidate_calls == 1
+        assert token_provider.resolve_calls == [False, True]
+        assert dialed[0]["host"] == "primary.internal"
+        assert dialed[0]["password"] == "test-token-placeholder"
+        assert dialed[1]["password"] == "test-token-placeholder-refreshed"
+        return dialed
+
+    sync_dialed = await _run_direct_open("sync")
+    async_dialed = await _run_direct_open("async")
+    assert sync_dialed == async_dialed
+
+
+@pytest.mark.anyio
+async def test_postgres_arrow_stream_direct_cursor_metadata_sync_and_async() -> None:
+    """Sync and async Arrow batch streams read `columns` and `row_count` directly from native cursors."""
+    cluster = FakePostgresCluster()
+    _seed_items_table(cluster)
+    cluster._conn.executemany(
+        "INSERT INTO items (id, name) VALUES (?, ?)",
+        [(1, "a"), (2, "b"), (3, "c")],
+    )
+
+    sync_drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=FakeSyncPostgresPool(cluster))
+    try:
+        sync_batches = list(sync_drv.stream_arrow_batches("SELECT id, name FROM items ORDER BY id", batch_size=2))
+        assert [batch.columns for batch in sync_batches] == [["id", "name"], ["id", "name"]]
+        assert [len(batch) for batch in sync_batches] == [2, 1]
+    finally:
+        sync_drv.close()
+
+    async_drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=FakeAsyncPostgresPool(cluster))
+    try:
+        async_batches = [
+            batch
+            async for batch in async_drv.stream_arrow_batches("SELECT id, name FROM items ORDER BY id", batch_size=2)
+        ]
+        assert [batch.columns for batch in async_batches] == [["id", "name"], ["id", "name"]]
+        assert [len(batch) for batch in async_batches] == [2, 1]
+    finally:
+        await async_drv.close()
+
+
+@pytest.mark.anyio
+async def test_postgres_in_transaction_without_client_attribute() -> None:
+    """`in_transaction` tracks driver transaction state even when the underlying client lacks that attribute."""
+
+    class _NoTxAttrSyncClient:
+        def begin(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+        def release_lease(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    class _NoTxAttrSyncPool:
+        closed = False
+
+        def acquire(self) -> _NoTxAttrSyncClient:
+            return _NoTxAttrSyncClient()
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _NoTxAttrAsyncClient:
+        async def begin(self) -> None:
+            return None
+
+        async def rollback(self) -> None:
+            return None
+
+        def release_lease(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    class _NoTxAttrAsyncPool:
+        closed = False
+
+        async def acquire(self) -> _NoTxAttrAsyncClient:
+            return _NoTxAttrAsyncClient()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    sync_drv = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=_NoTxAttrSyncPool())
+    try:
+        assert sync_drv.in_transaction is False
+        sync_drv.begin()
+        assert sync_drv.in_transaction is True
+        sync_drv.rollback()
+        assert sync_drv.in_transaction is False
+    finally:
+        sync_drv.close()
+
+    async_drv = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=_NoTxAttrAsyncPool())
+    try:
+        assert async_drv.in_transaction is False
+        await async_drv.begin()
+        assert async_drv.in_transaction is True
+        await async_drv.rollback()
+        assert async_drv.in_transaction is False
+    finally:
+        await async_drv.close()

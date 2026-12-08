@@ -17,9 +17,9 @@ import msgspec
 import vertebra._vertebra as _vertebra_mod
 from vertebra._vertebra import VectorView
 from vertebra.db.driver import DataError
-from vertebra.db.driver._common import ORACLE_DIALECT_TAG
+from vertebra.db.driver._common import ORACLE_DIALECT_TAG, normalize_tls_profile
 from vertebra.db.rls import TenantScopeConfig
-from vertebra.typing import ImproperConfigurationError, VertebraError
+from vertebra.typing import VertebraError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.text import validate_identifier
@@ -47,25 +47,12 @@ ORACLE_VECTOR_FMT_I8 = 4
 ORACLE_VECTOR_FMT_BINARY = 5
 OSON_MAGIC = b"\xff\x4a\x5a"
 
-_HOST_RE = re.compile(r"\(\s*HOST\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
-_PORT_RE = re.compile(r"\(\s*PORT\s*=\s*(\d+)\s*\)", re.IGNORECASE)
-_PROTOCOL_RE = re.compile(r"\(\s*PROTOCOL\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
-_SERVICE_RE = re.compile(r"\(\s*SERVICE_NAME\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
-_SID_RE = re.compile(r"\(\s*SID\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
-_SERVER_RE = re.compile(r"\(\s*SERVER\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
-_CERT_DN_RE = re.compile(r'\(\s*SSL_SERVER_CERT_DN\s*=\s*"?([^")]+)"?\s*\)', re.IGNORECASE)
-_RETRY_COUNT_RE = re.compile(r"\(\s*RETRY_COUNT\s*=\s*(\d+)\s*\)", re.IGNORECASE)
-_RETRY_DELAY_RE = re.compile(r"\(\s*RETRY_DELAY\s*=\s*(\d+)\s*\)", re.IGNORECASE)
-_CONNECT_TIMEOUT_RE = re.compile(r"\(\s*(?:TRANSPORT_)?CONNECT_TIMEOUT\s*=\s*(\d+)\s*\)", re.IGNORECASE)
-
-
-_DEFAULT_TENANT_SCOPE = TenantScopeConfig()
-
 
 class OracleCore:
     """TNS/TTC wire framing and Oracle 26ai `VECTOR` and `OSON` binary codecs."""
 
     ORACLE_VECTOR_MAGIC: Final[bytes] = b"\xdb\x01"
+    _DEFAULT_TENANT_SCOPE: Final[TenantScopeConfig] = TenantScopeConfig()
 
     @staticmethod
     def normalize_tls_profile(value: object) -> str:
@@ -74,15 +61,7 @@ class OracleCore:
         Only `compatible` is accepted. The Oracle wire driver sets up TLS itself and offers no protocol
         version or key exchange group selection, so `strict` is a configuration error.
         """
-        normalized = value.strip().lower() if isinstance(value, str) else ""
-        if normalized not in {"compatible", "strict"}:
-            raise ImproperConfigurationError(f"invalid TLS profile {value!r}: expected `compatible` or `strict`")
-        if normalized == "strict":
-            raise ImproperConfigurationError(
-                "tls_profile `strict` is not available for the Oracle driver: its TLS setup does not expose "
-                "protocol version or key exchange group selection; use `compatible`"
-            )
-        return normalized
+        return normalize_tls_profile(value, strict_unsupported_by="Oracle")
 
     @staticmethod
     def build_session_context_sql(
@@ -191,77 +170,18 @@ class OracleCore:
     @staticmethod
     def parse_tnsnames_ora(contents: str) -> dict[str, str]:
         """Parse a `tnsnames.ora` file into a dictionary mapping aliases to TNS descriptors."""
-        native_fn = getattr(_vertebra_mod, "parse_tnsnames_ora", None)
-        if native_fn is not None:
-            res = native_fn(contents)
-            if isinstance(res, dict):
-                return {str(k).upper(): str(v) for k, v in res.items()}
-
-        cleaned_lines: list[str] = []
-        for raw_line in contents.splitlines():
-            stripped = raw_line.strip()
-            if not stripped or stripped.startswith("\x23"):
-                continue
-            cleaned_lines.append(raw_line)
-        text = "\n".join(cleaned_lines)
-
-        entries: dict[str, str] = {}
-        idx = 0
-        n = len(text)
-        while idx < n:
-            while idx < n and text[idx].isspace():
-                idx += 1
-            if idx >= n:
-                break
-            eq_pos = text.find("=", idx)
-            if eq_pos == -1:
-                break
-            alias_part = text[idx:eq_pos].strip()
-            paren_start = text.find("(", eq_pos + 1)
-            if paren_start == -1:
-                break
-            depth = 0
-            in_quotes = False
-            pos = paren_start
-            while pos < n:
-                ch = text[pos]
-                if ch == '"':
-                    in_quotes = not in_quotes
-                elif not in_quotes:
-                    if ch == "(":
-                        depth += 1
-                    elif ch == ")":
-                        depth -= 1
-                        if depth == 0:
-                            pos += 1
-                            break
-                pos += 1
-            descriptor = re.sub(r"\s+", "", text[paren_start:pos])
-            for raw_alias in alias_part.split(","):
-                alias_clean = raw_alias.strip()
-                if alias_clean:
-                    entries[alias_clean.upper()] = descriptor
-                    entries[alias_clean] = descriptor
-            idx = pos
-        return entries
+        res = _vertebra_mod.parse_tnsnames_ora(contents)
+        return {str(k).upper(): str(v) for k, v in res.items()}
 
     @staticmethod
-    def resolve_tns_alias_raw(contents: str, alias: str) -> str | dict[str, Any] | None:
-        """Resolve a TNS alias from `tnsnames.ora` contents into a descriptor string or dict."""
-        native_fn = getattr(_vertebra_mod, "resolve_tns_alias", None)
-        if native_fn is not None:
-            resolved = native_fn(contents, alias)
-            if resolved is not None and isinstance(resolved, (str, dict)):
-                return resolved
+    def resolve_tns_alias_raw(contents: str, alias: str) -> str | None:
+        """Resolve a TNS alias from `tnsnames.ora` contents into a descriptor string."""
         mapping = OracleCore.parse_tnsnames_ora(contents)
-        return mapping.get(alias) or mapping.get(alias.upper())
+        return mapping.get(alias.strip().upper())
 
     @staticmethod
     def encode_tns_connect_packet(descriptor: str) -> bytes:
         """Encode an Oracle TNS `Connect` (`type = 1`) packet wrapping a `(DESCRIPTION=...)` descriptor."""
-        native_fn = getattr(_vertebra_mod, "encode_tns_connect_packet", None)
-        if native_fn is not None:
-            return bytes(native_fn(descriptor))
         desc_bytes = descriptor.encode("utf-8")
         connect_header_len = 58
         total_len = connect_header_len + len(desc_bytes)
@@ -291,9 +211,6 @@ class OracleCore:
     @staticmethod
     def encode_tns_data_packet(data_flags: int, payload: bytes) -> bytes:
         """Encode an Oracle TNS `Data` (`type = 6`) packet with 2-byte big-endian `data_flags`."""
-        native_fn = getattr(_vertebra_mod, "encode_tns_data_packet", None)
-        if native_fn is not None:
-            return bytes(native_fn(data_flags, payload))
         total_len = 10 + len(payload)
         header = struct.pack(">HHBBHH", total_len, 0, 6, 0, 0, data_flags & 0xFFFF)
         return header + payload
@@ -327,26 +244,7 @@ class OracleCore:
         ecid: str | None = None,
     ) -> bytes:
         """Encode a zero-RTT TTC piggyback frame (`0x11 0x6e`) carrying session tracing attributes."""
-        native_fn = getattr(_vertebra_mod, "encode_ttc_session_attrs", None)
-        if native_fn is not None:
-            return bytes(native_fn(client_identifier, module, action, ecid))
-
-        fields: list[tuple[int, bytes]] = []
-        if client_identifier is not None:
-            fields.append((1, client_identifier.encode("utf-8")))
-        if module is not None:
-            fields.append((2, module.encode("utf-8")))
-        if action is not None:
-            fields.append((3, action.encode("utf-8")))
-        if ecid is not None:
-            fields.append((4, ecid.encode("utf-8")))
-
-        out = bytearray([0x11, 0x6E, len(fields)])
-        for attr_id, val_bytes in fields:
-            out.append(attr_id)
-            out.extend(struct.pack(">H", len(val_bytes)))
-            out.extend(val_bytes)
-        return bytes(out)
+        return bytes(_vertebra_mod.encode_ttc_session_attrs(client_identifier, module, action, ecid))
 
     @staticmethod
     def decode_ttc_session_attrs(payload: bytes | bytearray | memoryview) -> dict[str, str]:
@@ -374,111 +272,62 @@ class OracleCore:
     @staticmethod
     def encode_vector_f32(values: Sequence[float]) -> bytes:
         """Encode a sequence of `float` values into an Oracle 26ai `VECTOR(*, FLOAT32)` binary frame."""
-        native_fn = getattr(_vertebra_mod, "encode_oracle_vector_f32", None)
-        if native_fn is not None:
-            val_list = values if isinstance(values, list) else list(values)
-            return bytes(native_fn(val_list))
-        dims = len(values)
-        return OracleCore._encode_vector_header(ORACLE_VECTOR_FMT_F32, dims) + struct.pack(f">{dims}f", *values)
+        val_list = values if isinstance(values, list) else list(values)
+        return bytes(_vertebra_mod.encode_oracle_vector_f32(val_list))
 
     @staticmethod
     def decode_vector_f32(payload: bytes | bytearray | memoryview) -> list[float]:
         """Decode an Oracle 26ai `VECTOR(*, FLOAT32)` binary frame into a list of floats."""
         raw = bytes(payload)
-        native_fn = getattr(_vertebra_mod, "decode_oracle_vector_f32", None)
-        if native_fn is not None:
-            try:
-                return list(native_fn(raw))
-            except ValueError as exc:
-                raise OracleCore._data_error(str(exc)) from exc
-        dims, body = OracleCore._decode_vector_header(raw, ORACLE_VECTOR_FMT_F32)
-        if len(body) != dims * 4:
-            raise OracleCore._data_error(
-                f"Oracle FLOAT32 VECTOR payload length mismatch: expected {dims * 4}, got {len(body)}",
-            )
-        return list(struct.unpack(f">{dims}f", body))
+        try:
+            return list(_vertebra_mod.decode_oracle_vector_f32(raw))
+        except ValueError as exc:
+            raise OracleCore._data_error(str(exc)) from exc
 
     @staticmethod
     def encode_vector_f64(values: Sequence[float]) -> bytes:
         """Encode a sequence of `float` values into an Oracle 26ai `VECTOR(*, FLOAT64)` binary frame."""
-        native_fn = getattr(_vertebra_mod, "encode_oracle_vector_f64", None)
-        if native_fn is not None:
-            val_list = values if isinstance(values, list) else list(values)
-            return bytes(native_fn(val_list))
-        dims = len(values)
-        return OracleCore._encode_vector_header(ORACLE_VECTOR_FMT_F64, dims) + struct.pack(f">{dims}d", *values)
+        val_list = values if isinstance(values, list) else list(values)
+        return bytes(_vertebra_mod.encode_oracle_vector_f64(val_list))
 
     @staticmethod
     def decode_vector_f64(payload: bytes | bytearray | memoryview) -> list[float]:
         """Decode an Oracle 26ai `VECTOR(*, FLOAT64)` binary frame into a list of floats."""
         raw = bytes(payload)
-        native_fn = getattr(_vertebra_mod, "decode_oracle_vector_f64", None)
-        if native_fn is not None:
-            try:
-                return list(native_fn(raw))
-            except ValueError as exc:
-                raise OracleCore._data_error(str(exc)) from exc
-        dims, body = OracleCore._decode_vector_header(raw, ORACLE_VECTOR_FMT_F64)
-        if len(body) != dims * 8:
-            raise OracleCore._data_error(
-                f"Oracle FLOAT64 VECTOR payload length mismatch: expected {dims * 8}, got {len(body)}",
-            )
-        return list(struct.unpack(f">{dims}d", body))
+        try:
+            return list(_vertebra_mod.decode_oracle_vector_f64(raw))
+        except ValueError as exc:
+            raise OracleCore._data_error(str(exc)) from exc
 
     @staticmethod
     def encode_vector_i8(values: Sequence[int]) -> bytes:
         """Encode a sequence of signed 8-bit integers into an Oracle 26ai `VECTOR(*, INT8)` binary frame."""
-        native_fn = getattr(_vertebra_mod, "encode_oracle_vector_i8", None)
-        if native_fn is not None:
-            val_list = values if isinstance(values, list) else list(values)
-            return bytes(native_fn(val_list))
-        dims = len(values)
-        return OracleCore._encode_vector_header(ORACLE_VECTOR_FMT_I8, dims) + struct.pack(f">{dims}b", *values)
+        val_list = values if isinstance(values, list) else list(values)
+        return bytes(_vertebra_mod.encode_oracle_vector_i8(val_list))
 
     @staticmethod
     def decode_vector_i8(payload: bytes | bytearray | memoryview) -> list[int]:
         """Decode an Oracle 26ai `VECTOR(*, INT8)` binary frame into a list of signed 8-bit integers."""
         raw = bytes(payload)
-        native_fn = getattr(_vertebra_mod, "decode_oracle_vector_i8", None)
-        if native_fn is not None:
-            try:
-                return list(native_fn(raw))
-            except ValueError as exc:
-                raise OracleCore._data_error(str(exc)) from exc
-        dims, body = OracleCore._decode_vector_header(raw, ORACLE_VECTOR_FMT_I8)
-        if len(body) != dims:
-            raise OracleCore._data_error(
-                f"Oracle INT8 VECTOR payload length mismatch: expected {dims}, got {len(body)}",
-            )
-        return list(struct.unpack(f">{dims}b", body))
+        try:
+            return list(_vertebra_mod.decode_oracle_vector_i8(raw))
+        except ValueError as exc:
+            raise OracleCore._data_error(str(exc)) from exc
 
     @staticmethod
     def encode_vector_binary(packed_bits: bytes | Sequence[int]) -> bytes:
         """Encode packed uint8 bytes into an Oracle 26ai `VECTOR(*, BINARY)` binary frame."""
         raw_bits = bytes(packed_bits)
-        native_fn = getattr(_vertebra_mod, "encode_oracle_vector_binary", None)
-        if native_fn is not None:
-            return bytes(native_fn(raw_bits))
-        dims = len(raw_bits) * 8
-        return OracleCore._encode_vector_header(ORACLE_VECTOR_FMT_BINARY, dims) + raw_bits
+        return bytes(_vertebra_mod.encode_oracle_vector_binary(raw_bits))
 
     @staticmethod
     def decode_vector_binary(payload: bytes | bytearray | memoryview) -> bytes:
         """Decode an Oracle 26ai `VECTOR(*, BINARY)` binary frame into packed bytes."""
         raw = bytes(payload)
-        native_fn = getattr(_vertebra_mod, "decode_oracle_vector_binary", None)
-        if native_fn is not None:
-            try:
-                return bytes(native_fn(raw))
-            except ValueError as exc:
-                raise OracleCore._data_error(str(exc)) from exc
-        dims, body = OracleCore._decode_vector_header(raw, ORACLE_VECTOR_FMT_BINARY)
-        expected = dims // 8
-        if len(body) != expected:
-            raise OracleCore._data_error(
-                f"Oracle BINARY VECTOR payload length mismatch: expected {expected}, got {len(body)}",
-            )
-        return bytes(body)
+        try:
+            return bytes(_vertebra_mod.decode_oracle_vector_binary(raw))
+        except ValueError as exc:
+            raise OracleCore._data_error(str(exc)) from exc
 
     @staticmethod
     def encode_vector(
@@ -627,10 +476,7 @@ class OracleCore:
     @staticmethod
     def encode_oson_payload(json_bytes: bytes) -> bytes:
         """Wrap raw UTF-8 JSON bytes with an 8-byte Oracle 26ai `OSON` binary header."""
-        native_fn = getattr(_vertebra_mod, "encode_oson_payload", None)
-        if native_fn is not None:
-            return bytes(native_fn(json_bytes))
-        return OSON_MAGIC + b"\x01" + struct.pack(">I", len(json_bytes)) + json_bytes
+        return bytes(_vertebra_mod.encode_oson_payload(json_bytes))
 
     @staticmethod
     def decode_oson_payload(payload: bytes | bytearray | memoryview) -> bytes:
@@ -638,18 +484,10 @@ class OracleCore:
         raw = bytes(payload)
         if len(raw) < 8 or raw[:3] != OSON_MAGIC or raw[3] != 0x01:
             raise OracleCore._data_error("Invalid Oracle OSON magic/version header (expected \\xff\\x4a\\x5a\\x01)")
-        native_fn = getattr(_vertebra_mod, "decode_oson_payload", None)
-        if native_fn is not None:
-            try:
-                return bytes(native_fn(raw))
-            except ValueError as exc:
-                raise OracleCore._data_error(str(exc)) from exc
-        length = struct.unpack(">I", raw[4:8])[0]
-        if len(raw) < 8 + length:
-            raise OracleCore._data_error(
-                f"Truncated Oracle OSON payload: expected {length} bytes, got {len(raw) - 8}",
-            )
-        return raw[8 : 8 + length]
+        try:
+            return bytes(_vertebra_mod.decode_oson_payload(raw))
+        except ValueError as exc:
+            raise OracleCore._data_error(str(exc)) from exc
 
     @staticmethod
     def encode_oson(value: Any) -> bytes:
@@ -663,7 +501,7 @@ class OracleCore:
         json_bytes = OracleCore.decode_oson_payload(payload)
         try:
             decoded = decode_json(json_bytes)
-        except Exception as exc:
+        except (ValueError, TypeError) as exc:
             raise OracleCore._data_error(f"Invalid JSON payload inside OSON frame: {exc}") from exc
         if target_type is Any:
             return decoded
@@ -788,8 +626,6 @@ class OracleCore:
                 str(k).lstrip(":"): OracleCore.coerce_bind_parameter(v, features=features)
                 for k, v in parameters.items()
             }
-        if isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes, bytearray)):
-            return [OracleCore.coerce_bind_parameter(v, features=features) for v in parameters]
         return [OracleCore.coerce_bind_parameter(v, features=features) for v in parameters]
 
     @staticmethod
@@ -892,19 +728,14 @@ class OracleCore:
         err.sqlstate = "22000"
         return err
 
-    @staticmethod
-    def _encode_vector_header(fmt: int, dims: int) -> bytes:
-        return struct.pack(">BBBBI", ORACLE_VECTOR_MAGIC, ORACLE_VECTOR_VERSION, fmt, 0, dims)
 
-    @staticmethod
-    def _decode_vector_header(buf: bytes, expected_fmt: int) -> tuple[int, memoryview]:
-        if len(buf) < 8:
-            raise OracleCore._data_error("Buffer too short for 8-byte Oracle VECTOR header")
-        magic, version, fmt, _flags, dims = struct.unpack(">BBBBI", buf[:8])
-        if magic != ORACLE_VECTOR_MAGIC:
-            raise OracleCore._data_error(f"Invalid Oracle VECTOR magic byte: 0x{magic:02x}")
-        if version != ORACLE_VECTOR_VERSION:
-            raise OracleCore._data_error(f"Unsupported Oracle VECTOR version: {version}")
-        if fmt != expected_fmt:
-            raise OracleCore._data_error(f"Oracle VECTOR format mismatch: expected {expected_fmt}, got {fmt}")
-        return dims, memoryview(buf)[8:]
+_HOST_RE = re.compile(r"\(\s*HOST\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
+_PORT_RE = re.compile(r"\(\s*PORT\s*=\s*(\d+)\s*\)", re.IGNORECASE)
+_PROTOCOL_RE = re.compile(r"\(\s*PROTOCOL\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
+_SERVICE_RE = re.compile(r"\(\s*SERVICE_NAME\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
+_SID_RE = re.compile(r"\(\s*SID\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
+_SERVER_RE = re.compile(r"\(\s*SERVER\s*=\s*([^)\s]+)\s*\)", re.IGNORECASE)
+_CERT_DN_RE = re.compile(r'\(\s*SSL_SERVER_CERT_DN\s*=\s*"?([^")]+)"?\s*\)', re.IGNORECASE)
+_RETRY_COUNT_RE = re.compile(r"\(\s*RETRY_COUNT\s*=\s*(\d+)\s*\)", re.IGNORECASE)
+_RETRY_DELAY_RE = re.compile(r"\(\s*RETRY_DELAY\s*=\s*(\d+)\s*\)", re.IGNORECASE)
+_CONNECT_TIMEOUT_RE = re.compile(r"\(\s*(?:TRANSPORT_)?CONNECT_TIMEOUT\s*=\s*(\d+)\s*\)", re.IGNORECASE)

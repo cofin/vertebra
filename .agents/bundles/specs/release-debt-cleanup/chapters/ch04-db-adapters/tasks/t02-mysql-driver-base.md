@@ -6,7 +6,7 @@ title: "MySQL driver base and typed native client"
 description: "Move identical no-I/O members of SyncMySQLDriver and AsyncMySQLDriver into _MySQLDriverBase, type _client as SyncMySQLClient/AsyncMySQLClient, delete client probes, and remove _ = kwargs lines."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: regression_tdd
 depends_on: []
@@ -33,13 +33,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: 355654ea
+last_reviewed_commit: 5f5ca22b
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T19:58:00Z"
+commit: 355654ea
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md

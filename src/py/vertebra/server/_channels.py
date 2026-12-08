@@ -298,7 +298,7 @@ class ChannelBus:
             self.close_subscriber(queue)
 
     @contextlib.asynccontextmanager
-    async def subscription(self, channels: Iterable[str]) -> AsyncIterator[AsyncIterator[ChannelMessage]]:
+    async def subscription(self, channels: Iterable[str]) -> AsyncGenerator[AsyncIterator[ChannelMessage]]:
         """Context-managed typed pub/sub stream guaranteeing immediate subscriber cleanup."""
         stream = self.subscribe_messages(channels)
         try:

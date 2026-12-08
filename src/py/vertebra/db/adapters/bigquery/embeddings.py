@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from vertebra._vertebra import VectorBatchView, VectorView
 from vertebra.db.adapters.bigquery.core import BigQueryTableIdentifier
-from vertebra.db.driver import AsyncDatabaseDriver, DataError
-from vertebra.utils.serializers import decode_json
+from vertebra.db.driver import DataError
+from vertebra.db.driver._gcp import VERTEX_TASK_TYPES, extract_vector, select_rows
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
@@ -24,26 +23,6 @@ class BigQuerySelectPort(Protocol):
     def select(self, sql: str, parameters: Any = None, /) -> Sequence[Any]:
         """Execute ``sql`` and return row records."""
         ...
-
-
-_DISTANCE_TYPES: frozenset[str] = frozenset({"COSINE", "EUCLIDEAN", "DOT_PRODUCT"})
-
-_TASK_TO_VERTEX_TASK_TYPE: dict[str, str] = {
-    "query": "RETRIEVAL_QUERY",
-    "search_query": "RETRIEVAL_QUERY",
-    "retrieval_query": "RETRIEVAL_QUERY",
-    "document": "RETRIEVAL_DOCUMENT",
-    "search_document": "RETRIEVAL_DOCUMENT",
-    "retrieval_document": "RETRIEVAL_DOCUMENT",
-    "qa": "QUESTION_ANSWERING",
-    "question_answering": "QUESTION_ANSWERING",
-    "fact": "FACT_VERIFICATION",
-    "fact_verification": "FACT_VERIFICATION",
-    "classification": "CLASSIFICATION",
-    "clustering": "CLUSTERING",
-    "semantic_similarity": "SEMANTIC_SIMILARITY",
-    "code_retrieval": "CODE_RETRIEVAL_QUERY",
-}
 
 
 class BigQueryEmbeddingPushdown:
@@ -133,14 +112,14 @@ class BigQueryEmbeddingPushdown:
             raise ValueError("dimensions must be positive")
         if not texts:
             raise ValueError("texts must not be empty")
-        task_type = _TASK_TO_VERTEX_TASK_TYPE.get(task.strip().lower())
+        task_type = VERTEX_TASK_TYPES.get(task.strip().lower())
         if task_type is None:
             raise ValueError(f"Unsupported embedding task {task!r}")
         params: dict[str, Any] = {"texts": list(texts), "task_type": task_type, "output_dimensionality": dims}
-        rows = await self._select(self.build_generate_embedding_sql(), params)
+        rows = await select_rows(self._driver, self.build_generate_embedding_sql(), params)
         if len(rows) != len(texts):
             raise DataError(f"BigQuery returned {len(rows)} embedding rows for {len(texts)} texts")
-        vectors = [self._extract_vector(row, dims) for row in rows]
+        vectors = [extract_vector(row, dims, engine="BigQuery") for row in rows]
         return VectorBatchView.from_f32_rows(vectors, normalize=normalize and self._normalize)
 
     async def embed_batch(
@@ -179,36 +158,7 @@ class BigQueryEmbeddingPushdown:
             raise ValueError(f"Unsupported metric {metric!r}")
         sql = self.build_vector_search_sql(table, embedding_column, distance_type=distance_types[metric])
         values = query_vector.to_list() if isinstance(query_vector, VectorView) else list(query_vector)
-        return await self._select(sql, {"query_vector": values, "top_k": top_k})
+        return await select_rows(self._driver, sql, {"query_vector": values, "top_k": top_k})
 
-    async def _select(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-        if isinstance(self._driver, AsyncDatabaseDriver):
-            return list(await self._driver.select(sql, params))
-        return list(await asyncio.to_thread(self._driver.select, sql, params))
 
-    @staticmethod
-    def _extract_vector(row: Any, dimensions: int) -> list[float]:
-        """Decode a vector cell and reject missing or malformed values."""
-        candidate: Any = None
-        if isinstance(row, Mapping):
-            for key in ("embedding", "ml_generate_embedding_result", "values"):
-                if key in row:
-                    candidate = row[key]
-                    break
-        elif isinstance(row, (tuple, list)) and row:
-            candidate = row[0]
-        try:
-            if isinstance(candidate, Mapping):
-                candidate = candidate.get("values")
-            if isinstance(candidate, str):
-                candidate = decode_json(candidate)
-            if not isinstance(candidate, (list, tuple)) or len(candidate) != dimensions:
-                raise ValueError("missing vector")
-            result: list[float] = []
-            for value in candidate:
-                if isinstance(value, bool) or not isinstance(value, (int, float)):
-                    raise ValueError("invalid vector element")
-                result.append(float(value))
-            return result
-        except (TypeError, ValueError) as exc:
-            raise DataError("BigQuery embedding row has no valid vector") from exc
+_DISTANCE_TYPES: frozenset[str] = frozenset({"COSINE", "EUCLIDEAN", "DOT_PRODUCT"})

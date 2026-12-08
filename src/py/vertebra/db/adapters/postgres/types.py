@@ -33,7 +33,6 @@ __all__ = [
     "PostgresValue",
     "TemporalKind",
     "TemporalSpecial",
-    "_project_public_row",
 ]
 
 type TemporalKind = Literal["date", "time", "timestamp", "timestamptz"]
@@ -45,42 +44,6 @@ type TemporalSpecial = Literal[
     "wire_text",
 ]
 type PostgresJsonValue = None | bool | int | float | str | list[PostgresJsonValue] | dict[str, PostgresJsonValue]
-
-_I16_MIN = -(1 << 15)
-_I16_MAX = (1 << 15) - 1
-_I32_MIN = -(1 << 31)
-_I32_MAX = (1 << 31) - 1
-_I64_MIN = -(1 << 63)
-_I64_MAX = (1 << 63) - 1
-_U32_MAX = (1 << 32) - 1
-_U64_MAX = (1 << 64) - 1
-
-_PG_DATE_MIN_FINITE = -2_451_545
-_PG_DATE_MAX_FINITE = 2_147_483_493
-_PY_DATE_MIN_PG_DAYS = -730_119
-_PY_DATE_MAX_PG_DAYS = 2_921_939
-
-_PG_TIME_MAX_MICROS = 86_400_000_000
-
-_PG_TS_MIN_FINITE = -211_813_488_000_000_000
-_PG_TS_MAX_FINITE = 9_223_371_331_200_000_000
-_PY_TS_MIN_PG_MICROS = -63_113_904_000_000_000
-_PY_TS_MAX_PG_MICROS = 252_455_616_000_000_000
-
-_F32_MAX = 3.4028234663852886e38
-_F16_MAX = 65504.0
-_REPLICATION_RECORD_KINDS: Final[frozenset[str]] = frozenset(
-    {
-        "control",
-        "begin",
-        "insert",
-        "update",
-        "delete",
-        "truncate",
-        "message",
-        "commit",
-    }
-)
 
 
 class PostgresColumn(msgspec.Struct, frozen=True, gc=False):
@@ -378,7 +341,44 @@ class PgJson(msgspec.Struct, frozen=True, gc=False):
 
     def __post_init__(self) -> None:
         """Validate JSON value tree for supported types, finite floats, and acyclicity."""
-        _validate_json_tree(self.value)
+        self._validate_json_tree(self.value)
+
+    @staticmethod
+    def _validate_json_tree(root: object) -> None:
+        """Validate that a PgJson value is a cycle-free RFC 8259 JSON tree with finite floats."""
+        stack: list[tuple[object, frozenset[int]]] = [(root, frozenset())]
+        while stack:
+            node, ancestors = stack.pop()
+            if node is None or isinstance(node, (bool, int, str)):
+                continue
+            if isinstance(node, float):
+                if not math.isfinite(node):
+                    msg = "PgJson float values must be finite"
+                    raise ValueError(msg)
+                continue
+            if isinstance(node, list):
+                node_id = id(node)
+                if node_id in ancestors:
+                    msg = "PgJson does not allow cyclic containers"
+                    raise ValueError(msg)
+                next_ancestors = ancestors | {node_id}
+                for item in node:
+                    stack.append((item, next_ancestors))
+                continue
+            if isinstance(node, dict):
+                node_id = id(node)
+                if node_id in ancestors:
+                    msg = "PgJson does not allow cyclic containers"
+                    raise ValueError(msg)
+                next_ancestors = ancestors | {node_id}
+                for key, val in node.items():
+                    if not isinstance(key, str):
+                        msg = "PgJson object keys must be str"
+                        raise TypeError(msg)
+                    stack.append((val, next_ancestors))
+                continue
+            msg = f"Unsupported PgJson value type: {type(node).__name__}"
+            raise TypeError(msg)
 
 
 class PgBitString(msgspec.Struct, frozen=True, gc=False):
@@ -634,12 +634,7 @@ class PostgresReplicationRecord(msgspec.Struct, frozen=True):
                 raise TypeError(msg)
         if self.commit_end_lsn is not None:
             _validate_int(self.commit_end_lsn, "commit_end_lsn", 0, _U64_MAX)
-        if isinstance(self.generation, bool) or not isinstance(self.generation, int):
-            msg = "generation must be an int (not bool)"
-            raise TypeError(msg)
-        if self.generation < 0:
-            msg = f"generation={self.generation} must be >= 0"
-            raise ValueError(msg)
+        _validate_int(self.generation, "generation", 0)
 
 
 type PostgresValue = (
@@ -669,6 +664,43 @@ type PostgresValue = (
 )
 
 
+_I16_MIN = -(1 << 15)
+_I16_MAX = (1 << 15) - 1
+_I32_MIN = -(1 << 31)
+_I32_MAX = (1 << 31) - 1
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+_U32_MAX = (1 << 32) - 1
+_U64_MAX = (1 << 64) - 1
+
+_PG_DATE_MIN_FINITE = -2_451_545
+_PG_DATE_MAX_FINITE = 2_147_483_493
+_PY_DATE_MIN_PG_DAYS = -730_119
+_PY_DATE_MAX_PG_DAYS = 2_921_939
+
+_PG_TIME_MAX_MICROS = 86_400_000_000
+
+_PG_TS_MIN_FINITE = -211_813_488_000_000_000
+_PG_TS_MAX_FINITE = 9_223_371_331_200_000_000
+_PY_TS_MIN_PG_MICROS = -63_113_904_000_000_000
+_PY_TS_MAX_PG_MICROS = 252_455_616_000_000_000
+
+_F32_MAX = 3.4028234663852886e38
+_F16_MAX = 65504.0
+_REPLICATION_RECORD_KINDS: Final[frozenset[str]] = frozenset(
+    {
+        "control",
+        "begin",
+        "insert",
+        "update",
+        "delete",
+        "truncate",
+        "message",
+        "commit",
+    }
+)
+
+
 def _project_public_row(row: tuple[PostgresValue, ...]) -> tuple[PostgresValue, ...]:
     """Map only top-level PgJson(None) cells to None for high-level public driver rows."""
     if not any(isinstance(cell, PgJson) and cell.value is None for cell in row):
@@ -676,11 +708,21 @@ def _project_public_row(row: tuple[PostgresValue, ...]) -> tuple[PostgresValue, 
     return tuple(None if isinstance(cell, PgJson) and cell.value is None else cell for cell in row)
 
 
-def _validate_int(value: object, field_name: str, min_value: int, max_value: int) -> None:
-    """Validate that value is an exact int (not bool) within [min_value, max_value]."""
+def _validate_int(
+    value: object,
+    field_name: str,
+    min_value: int,
+    max_value: int | None = None,
+) -> None:
+    """Validate that value is an exact int (not bool) within allowed bounds."""
     if isinstance(value, bool) or not isinstance(value, int):
         msg = f"{field_name} must be an int (not bool)"
         raise TypeError(msg)
+    if max_value is None:
+        if value < min_value:
+            msg = f"{field_name}={value} must be >= {min_value}"
+            raise ValueError(msg)
+        return
     if value < min_value or value > max_value:
         msg = f"{field_name}={value} is outside allowed range [{min_value}, {max_value}]"
         raise ValueError(msg)
@@ -719,40 +761,3 @@ def _reject_nested_parameter(value: object) -> None:
                 continue
             seen.add(obj_id)
             stack.extend(current.values())
-
-
-def _validate_json_tree(root: object) -> None:
-    """Validate that a PgJson value is a cycle-free RFC 8259 JSON tree with finite floats."""
-    stack: list[tuple[object, frozenset[int]]] = [(root, frozenset())]
-    while stack:
-        node, ancestors = stack.pop()
-        if node is None or isinstance(node, (bool, int, str)):
-            continue
-        if isinstance(node, float):
-            if not math.isfinite(node):
-                msg = "PgJson float values must be finite"
-                raise ValueError(msg)
-            continue
-        if isinstance(node, list):
-            node_id = id(node)
-            if node_id in ancestors:
-                msg = "PgJson does not allow cyclic containers"
-                raise ValueError(msg)
-            next_ancestors = ancestors | {node_id}
-            for item in node:
-                stack.append((item, next_ancestors))
-            continue
-        if isinstance(node, dict):
-            node_id = id(node)
-            if node_id in ancestors:
-                msg = "PgJson does not allow cyclic containers"
-                raise ValueError(msg)
-            next_ancestors = ancestors | {node_id}
-            for key, val in node.items():
-                if not isinstance(key, str):
-                    msg = "PgJson object keys must be str"
-                    raise TypeError(msg)
-                stack.append((val, next_ancestors))
-            continue
-        msg = f"Unsupported PgJson value type: {type(node).__name__}"
-        raise TypeError(msg)

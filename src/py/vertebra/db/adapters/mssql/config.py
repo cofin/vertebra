@@ -23,55 +23,11 @@ from vertebra.db.dialer._base import (
 from vertebra.db.dialer.cloudsql import CloudSQLConfig
 from vertebra.db.driver._auth_http import is_loopback_host
 from vertebra.db.driver._cloud_auth import AZURE_MSSQL_SCOPE
-from vertebra.db.driver._common import BaseDatabaseConfig
+from vertebra.db.driver._common import BaseDatabaseConfig, build_dialer_driver
 from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = ("MSSQLConfig",)
-
-_VALID_ENCRYPTION_MODES: Final[frozenset[str]] = frozenset(
-    {
-        "required",
-        "require",
-        "true",
-        "on",
-        "yes",
-        "mandatory",
-        "optional",
-        "login_only",
-        "login-only",
-        "prefer",
-        "strict",
-        "verify-full",
-        "verify_full",
-        "verify-ca",
-        "verify_ca",
-        "not_supported",
-        "disabled",
-        "disable",
-        "false",
-        "off",
-        "no",
-    }
-)
-_TLS_BEFORE_TDS_ENCRYPTION_MODES: Final[frozenset[str]] = frozenset(
-    {"strict", "verify-full", "verify_full", "verify-ca", "verify_ca"}
-)
-_VERIFIED_SESSION_ENCRYPTION_MODES: Final[frozenset[str]] = frozenset(
-    {
-        "required",
-        "require",
-        "true",
-        "on",
-        "yes",
-        "mandatory",
-        "strict",
-        "verify-full",
-        "verify_full",
-        "verify-ca",
-        "verify_ca",
-    }
-)
 
 
 class MSSQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
@@ -314,14 +270,6 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
         raw = await resolve_fn(force_refresh=force_refresh)
         return self._validate_resolved_token(raw)
 
-    @staticmethod
-    def _validate_resolved_token(raw: Any) -> str:
-        """Validate a resolved bearer token string and reject blank or NUL-containing values."""
-        if not isinstance(raw, str) or "\x00" in raw or not raw.strip():
-            msg = "MSSQLConfig.token_provider must return a non-empty bearer token string"
-            raise ImproperConfigurationError(msg)
-        return raw.strip()
-
     def create_sync_driver(self, **kwargs: Any) -> Any:
         """Instantiate `SyncMSSQLDriver` bound to this configuration."""
         sync_cls, _ = self.resolve_driver_classes()
@@ -334,25 +282,19 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
 
     def build_sync_driver(self, registry: Any) -> Any:
         """Instantiate `SyncMSSQLDriver` with shared `LeaseBroker` and optional Cloud SQL dialer."""
-        sync_cls, _ = self.resolve_driver_classes()
-        broker = self.broker if self.broker is not None else getattr(registry, "_broker", None)
-        dialer = (
-            registry.get_dialer(dialer_cfg, sync=True)
-            if registry is not None and (dialer_cfg := self.to_cloud_dialer_config()) is not None
-            else None
-        )
-        return sync_cls(self, dialer=dialer, broker=broker)
+        return build_dialer_driver(self, registry, sync=True)
 
     def build_async_driver(self, registry: Any) -> Any:
         """Instantiate `AsyncMSSQLDriver` with shared `LeaseBroker` and optional Cloud SQL dialer."""
-        _, async_cls = self.resolve_driver_classes()
-        broker = self.broker if self.broker is not None else getattr(registry, "_broker", None)
-        dialer = (
-            registry.get_dialer(dialer_cfg, sync=False)
-            if registry is not None and (dialer_cfg := self.to_cloud_dialer_config()) is not None
-            else None
-        )
-        return async_cls(self, dialer=dialer, broker=broker)
+        return build_dialer_driver(self, registry, sync=False)
+
+    @staticmethod
+    def _validate_resolved_token(raw: Any) -> str:
+        """Validate a resolved bearer token string and reject blank or NUL-containing values."""
+        if not isinstance(raw, str) or "\x00" in raw or not raw.strip():
+            msg = "MSSQLConfig.token_provider must return a non-empty bearer token string"
+            raise ImproperConfigurationError(msg)
+        return raw.strip()
 
     @staticmethod
     def _redact_dsn(dsn: str) -> str:
@@ -450,3 +392,48 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True, gc=False):
                     cloudsql_auth_type=auth_type,
                 )
         return resolved
+
+
+_VALID_ENCRYPTION_MODES: Final[frozenset[str]] = frozenset(
+    {
+        "required",
+        "require",
+        "true",
+        "on",
+        "yes",
+        "mandatory",
+        "optional",
+        "login_only",
+        "login-only",
+        "prefer",
+        "strict",
+        "verify-full",
+        "verify_full",
+        "verify-ca",
+        "verify_ca",
+        "not_supported",
+        "disabled",
+        "disable",
+        "false",
+        "off",
+        "no",
+    }
+)
+_TLS_BEFORE_TDS_ENCRYPTION_MODES: Final[frozenset[str]] = frozenset(
+    {"strict", "verify-full", "verify_full", "verify-ca", "verify_ca"}
+)
+_VERIFIED_SESSION_ENCRYPTION_MODES: Final[frozenset[str]] = frozenset(
+    {
+        "required",
+        "require",
+        "true",
+        "on",
+        "yes",
+        "mandatory",
+        "strict",
+        "verify-full",
+        "verify_full",
+        "verify-ca",
+        "verify_ca",
+    }
+)

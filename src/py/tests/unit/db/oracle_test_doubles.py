@@ -8,7 +8,7 @@ import io
 import socket
 import zipfile
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from typing import Any, Final
 
 import msgspec
@@ -423,6 +423,8 @@ class _StubSyncOracleClient:
         self.purity: str = purity
         self.connection_tag: str | None = connection_tag
         self.tag_matched: bool = False
+        self.was_created: bool = True
+        self.requested_tag: str | None = None
         self.calls: list[tuple[Any, ...]] = []
         self.queued_results: deque[_oracle.OracleQueryResult | BaseException] = deque()
         self.queued_many_counts: deque[int] = deque()
@@ -1080,6 +1082,8 @@ class _StubAsyncOracleClient:
     purity: Any = _proxy_attr("purity", writable=True)
     connection_tag: Any = _proxy_attr("connection_tag", writable=True)
     tag_matched: Any = _proxy_attr("tag_matched", writable=True)
+    was_created: Any = _proxy_attr("was_created", writable=True)
+    requested_tag: Any = _proxy_attr("requested_tag", writable=True)
     calls: Any = _proxy_attr("calls")
     queued_results: Any = _proxy_attr("queued_results")
     queued_arrow: Any = _proxy_attr("queued_arrow")
@@ -1236,6 +1240,8 @@ class _StubSyncOraclePool:
                 self._raise_exhausted()
             chosen = _StubSyncOracleClient(cclass=self._cclass, purity="NEW", connection_tag=None)
             chosen.tag_matched = False
+            chosen.was_created = True
+            chosen.requested_tag = connection_tag
             self.created_clients.append(chosen)
         else:
             if connection_tag is not None:
@@ -1244,11 +1250,15 @@ class _StubSyncOraclePool:
                         chosen = self._idle.pop(idx)
                         chosen.purity = "SELF"
                         chosen.tag_matched = True
+                        chosen.was_created = False
+                        chosen.requested_tag = connection_tag
                         break
             if chosen is None and self._idle:
                 chosen = self._idle.pop()
                 chosen.purity = "SELF"
                 chosen.tag_matched = False
+                chosen.was_created = False
+                chosen.requested_tag = connection_tag
             if chosen is None:
                 if self.size >= self.max_size:
                     self._raise_exhausted()
@@ -1258,6 +1268,8 @@ class _StubSyncOraclePool:
                     connection_tag=connection_tag,
                 )
                 chosen.tag_matched = False
+                chosen.was_created = True
+                chosen.requested_tag = connection_tag
                 self.created_clients.append(chosen)
 
         if any((client_identifier, module, action, ecid)):
@@ -1291,6 +1303,8 @@ class _StubSyncOraclePool:
             client.rollback()
         if connection_tag is not None:
             client.connection_tag = connection_tag
+        client.was_created = False
+        client.requested_tag = None
         self._idle.append(client)
 
     def release_to_pool(self, client: _StubSyncOracleClient, **kwargs: Any) -> None:
@@ -1523,6 +1537,8 @@ class _StubAsyncOraclePool:
                 _StubSyncOraclePool._raise_exhausted()
             chosen = _StubAsyncOracleClient(cclass=self._cclass, purity="NEW", connection_tag=None)
             chosen.tag_matched = False
+            chosen.was_created = True
+            chosen.requested_tag = connection_tag
             self.created_clients.append(chosen)
         else:
             if connection_tag is not None:
@@ -1531,11 +1547,15 @@ class _StubAsyncOraclePool:
                         chosen = self._idle.pop(idx)
                         chosen.purity = "SELF"
                         chosen.tag_matched = True
+                        chosen.was_created = False
+                        chosen.requested_tag = connection_tag
                         break
             if chosen is None and self._idle:
                 chosen = self._idle.pop()
                 chosen.purity = "SELF"
                 chosen.tag_matched = False
+                chosen.was_created = False
+                chosen.requested_tag = connection_tag
             if chosen is None:
                 if self.size >= self.max_size:
                     _StubSyncOraclePool._raise_exhausted()
@@ -1545,6 +1565,8 @@ class _StubAsyncOraclePool:
                     connection_tag=connection_tag,
                 )
                 chosen.tag_matched = False
+                chosen.was_created = True
+                chosen.requested_tag = connection_tag
                 self.created_clients.append(chosen)
 
         if any((client_identifier, module, action, ecid)):
@@ -1579,6 +1601,8 @@ class _StubAsyncOraclePool:
             await client.rollback()
         if connection_tag is not None:
             client.connection_tag = connection_tag
+        client.was_created = False
+        client.requested_tag = None
         self._idle.append(client)
 
     async def release_to_pool(self, client: _StubAsyncOracleClient, **kwargs: Any) -> None:
@@ -1805,7 +1829,7 @@ class _FakeSyncOracleDriver:
         return False
 
     @contextlib.contextmanager
-    def transaction(self) -> Iterator[_FakeSyncOracleDriver]:
+    def transaction(self) -> Generator[_FakeSyncOracleDriver]:
         yield self
 
 
@@ -1833,7 +1857,7 @@ class _FakeAsyncOracleDriver:
         return False
 
     @contextlib.asynccontextmanager
-    async def transaction(self) -> AsyncIterator[_FakeAsyncOracleDriver]:
+    async def transaction(self) -> AsyncGenerator[_FakeAsyncOracleDriver]:
         yield self
 
 

@@ -1720,3 +1720,32 @@ def test_native_postgres_client_accepts_valid_tls_profile(client_cls: type[Any],
     """Native PostgreSQL clients accept `compatible` everywhere and `strict` with a TLS-only `sslmode` or connector."""
     client = client_cls(user="alice", database="app", host="db.internal", **kwargs)
     assert client is not None
+
+
+@pytest.mark.parametrize("expected_err", [OSError("no passwd entry"), KeyError("USER"), ImportError("no pwd")])
+def test_postgres_options_os_username_expected_errors_raise_config_error(
+    monkeypatch: pytest.MonkeyPatch,
+    expected_err: Exception,
+) -> None:
+    """Convert expected getpass.getuser OS, key, and import failures into ImproperConfigurationError."""
+
+    def _fail() -> str:
+        raise expected_err
+
+    monkeypatch.setattr("vertebra.db.adapters.postgres.options.getpass.getuser", _fail)
+    cfg = PostgreSQLConfig(dsn="postgresql://127.0.0.1:5432/appdb")
+    with pytest.raises(ImproperConfigurationError, match="Unable to determine PostgreSQL user"):
+        build_native_client_options(cfg, env={})
+
+
+def test_postgres_options_os_username_unexpected_error_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Propagate unexpected runtime failures from getpass.getuser without wrapping."""
+
+    def _boom() -> str:
+        msg = "unexpected getpass bug"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr("vertebra.db.adapters.postgres.options.getpass.getuser", _boom)
+    cfg = PostgreSQLConfig(dsn="postgresql://127.0.0.1:5432/appdb")
+    with pytest.raises(RuntimeError, match="unexpected getpass bug"):
+        build_native_client_options(cfg, env={})

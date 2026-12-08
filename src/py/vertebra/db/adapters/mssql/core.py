@@ -5,10 +5,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+import vertebra._vertebra as _vertebra
 from vertebra.db.arrow import ArrowCursor, _table_to_rows_and_cols, is_arrow_bulk_input
-from vertebra.db.driver._common import MSSQL_DIALECT_TAG
-from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.db.driver._common import MSSQL_DIALECT_TAG, normalize_tls_profile
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
@@ -28,11 +28,7 @@ class MSSQLCore:
     @staticmethod
     def normalize_tls_profile(value: object) -> str:
         """Return the lowercase TLS profile name, rejecting values other than `compatible` and `strict`."""
-        normalized = value.strip().lower() if isinstance(value, str) else ""
-        if normalized not in {"compatible", "strict"}:
-            msg = f"invalid TLS profile {value!r}: expected `compatible` or `strict`"
-            raise ImproperConfigurationError(msg)
-        return normalized
+        return normalize_tls_profile(value)
 
     @staticmethod
     def require_native_module() -> Any:
@@ -79,50 +75,6 @@ class MSSQLCore:
         kwargs = cls._build_rust_client_kwargs(config, dialer=dialer, aad_token=resolved_token)
         client: AsyncMSSQLClient = mssql_mod.AsyncMSSQLClient(config.dsn, **kwargs)
         return client
-
-    @classmethod
-    def _build_rust_client_kwargs(
-        cls,
-        config: MSSQLConfig,
-        *,
-        dialer: Any = None,
-        aad_token: str | None = None,
-    ) -> dict[str, Any]:
-        max_overflow = max(0, int(config.pool_max_size) - max(1, int(config.pool_min_size)))
-        (
-            cloudsql_instance,
-            cloudsql_ip_type,
-            cloudsql_auth_type,
-            ca_pem,
-            client_cert_pem,
-            client_key_pem,
-        ) = cls._resolve_dialer_fields(config, dialer)
-        return {
-            "host": config.host,
-            "port": int(config.port),
-            "database": config.database,
-            "user": config.user,
-            "password": config.password,
-            "application_name": config.application_name,
-            "encryption": config.encryption,
-            "trust_server_certificate": config.trust_server_certificate,
-            "tls_profile": config.tls_profile,
-            "ca_pem": ca_pem,
-            "client_cert_pem": client_cert_pem,
-            "client_key_pem": client_key_pem,
-            "server_name": config.server_name,
-            "connect_timeout_ms": max(1, int(config.connect_timeout_ms)),
-            "query_timeout_ms": max(1, int(config.query_timeout_ms)),
-            "pool_size": max(1, int(config.pool_min_size)),
-            "max_overflow": max_overflow,
-            "statement_cache_capacity": max(0, int(config.statement_cache_size)),
-            "read_only_intent": bool(config.read_only_intent),
-            "cloudsql_instance": cloudsql_instance,
-            "cloudsql_ip_type": cloudsql_ip_type,
-            "cloudsql_auth_type": cloudsql_auth_type,
-            "cloudsql_proxy_addr": config.cloudsql_proxy_addr,
-            "aad_token": aad_token,
-        }
 
     @staticmethod
     def is_auth_rejection(exc: BaseException) -> bool:
@@ -194,133 +146,52 @@ class MSSQLCore:
     @staticmethod
     def rewrite_placeholders(sql: str) -> tuple[str, int]:
         """Rewrite `?`, `$1`/`$2`, and `@P1`/`@p1` placeholders to T-SQL `@P1, @P2, ...` outside quotes, brackets, and comments."""
-        mssql_mod = import_optional("vertebra._mssql")
-        if mssql_mod is not None and hasattr(mssql_mod, "rewrite_mssql_placeholders"):
-            rewritten, count = mssql_mod.rewrite_mssql_placeholders(sql)
-            return str(rewritten), int(count)
+        rewritten, count = _vertebra.rewrite_mssql_placeholders(sql)
+        return str(rewritten), int(count)
 
-        native = import_optional("vertebra._vertebra")
-        if native is not None and hasattr(native, "rewrite_mssql_placeholders"):
-            rewritten, count = native.rewrite_mssql_placeholders(sql)
-            return str(rewritten), int(count)
-
-        out: list[str] = []
-        state = "NORMAL"
-        i = 0
-        n = len(sql)
-        seq_index = 0
-        max_param = 0
-
-        while i < n:
-            ch = sql[i]
-            if state == "NORMAL":
-                if ch == "'":
-                    out.append(ch)
-                    state = "SINGLE_QUOTE"
-                    i += 1
-                elif ch == '"':
-                    out.append(ch)
-                    state = "DOUBLE_QUOTE"
-                    i += 1
-                elif ch == "[":
-                    out.append(ch)
-                    state = "BRACKET"
-                    i += 1
-                elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
-                    out.append("--")
-                    state = "LINE_COMMENT"
-                    i += 2
-                elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
-                    out.append("/*")
-                    state = "BLOCK_COMMENT"
-                    i += 2
-                elif ch == "?":
-                    seq_index += 1
-                    max_param = max(max_param, seq_index)
-                    out.append(f"@P{seq_index}")
-                    i += 1
-                elif ch == "$" and i + 1 < n and sql[i + 1].isdigit() and sql[i + 1] != "0":
-                    j = i + 1
-                    while j < n and sql[j].isdigit():
-                        j += 1
-                    num = int(sql[i + 1 : j])
-                    seq_index = max(seq_index, num)
-                    max_param = max(max_param, num)
-                    out.append(f"@P{num}")
-                    i = j
-                elif (
-                    ch == "@"
-                    and (i == 0 or not (sql[i - 1].isascii() and (sql[i - 1].isalnum() or sql[i - 1] in "_@")))
-                    and i + 2 < n
-                    and sql[i + 1] in ("P", "p")
-                    and sql[i + 2].isascii()
-                    and sql[i + 2].isdigit()
-                    and sql[i + 2] != "0"
-                ):
-                    j = i + 2
-                    while j < n and sql[j].isascii() and sql[j].isdigit():
-                        j += 1
-                    at_boundary = j == n or not (sql[j].isascii() and (sql[j].isalnum() or sql[j] in "_$#@"))
-                    if at_boundary:
-                        num = int(sql[i + 2 : j])
-                        seq_index = max(seq_index, num)
-                        max_param = max(max_param, num)
-                        out.append(f"@P{num}")
-                        i = j
-                    else:
-                        out.append(ch)
-                        i += 1
-                else:
-                    out.append(ch)
-                    i += 1
-            elif state == "SINGLE_QUOTE":
-                out.append(ch)
-                if ch == "'":
-                    if i + 1 < n and sql[i + 1] == "'":
-                        out.append("'")
-                        i += 2
-                    else:
-                        state = "NORMAL"
-                        i += 1
-                else:
-                    i += 1
-            elif state == "DOUBLE_QUOTE":
-                out.append(ch)
-                if ch == '"':
-                    if i + 1 < n and sql[i + 1] == '"':
-                        out.append('"')
-                        i += 2
-                    else:
-                        state = "NORMAL"
-                        i += 1
-                else:
-                    i += 1
-            elif state == "BRACKET":
-                out.append(ch)
-                if ch == "]":
-                    if i + 1 < n and sql[i + 1] == "]":
-                        out.append("]")
-                        i += 2
-                    else:
-                        state = "NORMAL"
-                        i += 1
-                else:
-                    i += 1
-            elif state == "LINE_COMMENT":
-                out.append(ch)
-                i += 1
-                if ch == "\n":
-                    state = "NORMAL"
-            elif state == "BLOCK_COMMENT":
-                if ch == "*" and i + 1 < n and sql[i + 1] == "/":
-                    out.append("*/")
-                    state = "NORMAL"
-                    i += 2
-                else:
-                    out.append(ch)
-                    i += 1
-
-        return "".join(out), max_param
+    @classmethod
+    def _build_rust_client_kwargs(
+        cls,
+        config: MSSQLConfig,
+        *,
+        dialer: Any = None,
+        aad_token: str | None = None,
+    ) -> dict[str, Any]:
+        max_overflow = max(0, int(config.pool_max_size) - max(1, int(config.pool_min_size)))
+        (
+            cloudsql_instance,
+            cloudsql_ip_type,
+            cloudsql_auth_type,
+            ca_pem,
+            client_cert_pem,
+            client_key_pem,
+        ) = cls._resolve_dialer_fields(config, dialer)
+        return {
+            "host": config.host,
+            "port": int(config.port),
+            "database": config.database,
+            "user": config.user,
+            "password": config.password,
+            "application_name": config.application_name,
+            "encryption": config.encryption,
+            "trust_server_certificate": config.trust_server_certificate,
+            "tls_profile": config.tls_profile,
+            "ca_pem": ca_pem,
+            "client_cert_pem": client_cert_pem,
+            "client_key_pem": client_key_pem,
+            "server_name": config.server_name,
+            "connect_timeout_ms": max(1, int(config.connect_timeout_ms)),
+            "query_timeout_ms": max(1, int(config.query_timeout_ms)),
+            "pool_size": max(1, int(config.pool_min_size)),
+            "max_overflow": max_overflow,
+            "statement_cache_capacity": max(0, int(config.statement_cache_size)),
+            "read_only_intent": bool(config.read_only_intent),
+            "cloudsql_instance": cloudsql_instance,
+            "cloudsql_ip_type": cloudsql_ip_type,
+            "cloudsql_auth_type": cloudsql_auth_type,
+            "cloudsql_proxy_addr": config.cloudsql_proxy_addr,
+            "aad_token": aad_token,
+        }
 
     @staticmethod
     def _resolve_dialer_fields(

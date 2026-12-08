@@ -15,7 +15,7 @@ import queue
 import secrets
 import threading
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Generator, Iterable, Sequence
 from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING, Final, Literal, Self
@@ -389,7 +389,7 @@ class SseStreamBroker:
         self,
         session_id: str,
         last_event_id: str = "",
-    ) -> Iterator[tuple[MemoryObjectReceiveStream[SseFrame], SseReplay]]:
+    ) -> Generator[tuple[MemoryObjectReceiveStream[SseFrame], SseReplay]]:
         """Take a replay snapshot and subscribe to subsequent frames until the caller leaves.
 
         The queue is a wake channel for live frames. A full queue skips the

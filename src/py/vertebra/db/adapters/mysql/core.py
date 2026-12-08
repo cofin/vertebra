@@ -18,7 +18,7 @@ from vertebra.db.driver import (
     QueryCancelledError,
     SerializationFailure,
 )
-from vertebra.typing import ImproperConfigurationError
+from vertebra.db.driver._common import normalize_tls_profile
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.schema import to_value_type
 
@@ -56,49 +56,6 @@ MYSQL_TRANSIENT_ERRNOS: frozenset[int] = frozenset(
     }
 )
 
-_INTEGRITY_ERRNOS: frozenset[int] = frozenset({1048, 1062, 1216, 1217, 1364, 1451, 1452, 3819, 4025})
-_SERIALIZATION_ERRNOS: frozenset[int] = frozenset({1205, 1213})
-_CANCELLED_ERRNOS: frozenset[int] = frozenset({1317, 1969, 3024})
-_CONNECTION_ERRNOS: frozenset[int] = frozenset(
-    {
-        1040,
-        1042,
-        1043,
-        1047,
-        1053,
-        1152,
-        1153,
-        1154,
-        1155,
-        1156,
-        1157,
-        1158,
-        1159,
-        1160,
-        1161,
-        2002,
-        2003,
-        2006,
-        2013,
-    }
-)
-_DATA_ERRNOS: frozenset[int] = frozenset({1264, 1265, 1292, 1366, 1406, 1690})
-_PROGRAMMING_ERRNOS: frozenset[int] = frozenset(
-    {
-        1044,
-        1045,
-        1049,
-        1050,
-        1051,
-        1054,
-        1064,
-        1142,
-        1146,
-        1305,
-    }
-)
-_SERVER_ERR_RE = re.compile(r"ERROR\s+(\d+)\s+\(([0-9A-Z]{5})\):")
-
 
 class MySQLCore:
     """Core statement compilation, parameter coercion, row normalization, and error mapping for MySQL."""
@@ -121,17 +78,7 @@ class MySQLCore:
         Only `compatible` is accepted. The MySQL wire driver sets up TLS itself and offers no protocol
         version or key exchange group selection, so `strict` is a configuration error.
         """
-        normalized = value.strip().lower() if isinstance(value, str) else ""
-        if normalized not in {"compatible", "strict"}:
-            msg = f"invalid TLS profile {value!r}: expected `compatible` or `strict`"
-            raise ImproperConfigurationError(msg)
-        if normalized == "strict":
-            msg = (
-                "tls_profile `strict` is not available for the MySQL and MariaDB driver: its TLS setup does "
-                "not expose protocol version or key exchange group selection; use `compatible`"
-            )
-            raise ImproperConfigurationError(msg)
-        return normalized
+        return normalize_tls_profile(value, strict_unsupported_by="MySQL and MariaDB")
 
     @staticmethod
     def require_native_module() -> Any:
@@ -165,7 +112,7 @@ class MySQLCore:
     def build_connect_kwargs(config: Any) -> dict[str, Any]:
         """Build keyword arguments for `SyncMySQLClient` and `AsyncMySQLClient` from `MySQLConfig`."""
         dsn = config.dsn
-        parsed = config.parse_dsn_params()
+        parsed = config.parse_dsn_params_sync()
         pool_min = max(1, int(config.min_size if config.min_size != 1 else getattr(config.pool, "min_size", 1)))
         pool_max = max(
             pool_min,
@@ -293,3 +240,47 @@ def build_mysql_connect_kwargs(config: Any) -> dict[str, Any]:
 def map_mysql_exception(exc: BaseException) -> DatabaseError:
     """Map an exception into the canonical DatabaseError hierarchy."""
     return MySQLCore.map_exception(exc)
+
+
+_INTEGRITY_ERRNOS: frozenset[int] = frozenset({1048, 1062, 1216, 1217, 1364, 1451, 1452, 3819, 4025})
+_SERIALIZATION_ERRNOS: frozenset[int] = frozenset({1205, 1213})
+_CANCELLED_ERRNOS: frozenset[int] = frozenset({1317, 1969, 3024})
+_CONNECTION_ERRNOS: frozenset[int] = frozenset(
+    {
+        1040,
+        1042,
+        1043,
+        1047,
+        1053,
+        1152,
+        1153,
+        1154,
+        1155,
+        1156,
+        1157,
+        1158,
+        1159,
+        1160,
+        1161,
+        2002,
+        2003,
+        2006,
+        2013,
+    }
+)
+_DATA_ERRNOS: frozenset[int] = frozenset({1264, 1265, 1292, 1366, 1406, 1690})
+_PROGRAMMING_ERRNOS: frozenset[int] = frozenset(
+    {
+        1044,
+        1045,
+        1049,
+        1050,
+        1051,
+        1054,
+        1064,
+        1142,
+        1146,
+        1305,
+    }
+)
+_SERVER_ERR_RE = re.compile(r"ERROR\s+(\d+)\s+\(([0-9A-Z]{5})\):")

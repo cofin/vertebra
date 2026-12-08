@@ -8,6 +8,7 @@ from typing import Any, ClassVar, Literal, Self
 
 import msgspec
 
+from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
 from vertebra.db.adapters.postgres.options import (
     enforce_cloud_token_sslmode,
     merge_postgres_options,
@@ -28,10 +29,9 @@ from vertebra.db.dialer.alloydb import AlloyDBConfig
 from vertebra.db.dialer.cloudsql import CloudSQLConfig
 from vertebra.db.driver._aws_auth import AwsAuroraDsqlIamTokenProvider, AwsRdsIamTokenProvider
 from vertebra.db.driver._cloud_auth import AZURE_POSTGRES_SCOPE
-from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, BaseDatabaseConfig
+from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, BaseDatabaseConfig, build_dialer_driver
 from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import import_optional
 
 __all__ = (
     "PoolerMode",
@@ -59,8 +59,6 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
     """Connection pooler multiplexing mode (`"direct"`, `"transaction"`, `"session"`, `"statement"`, or `"auto"`)."""
     pgbouncer: bool = False
     """When True, configure transaction-mode PgBouncer settings (`statement_cache_size = 0`)."""
-    pgbouncer_mode: bool = False
-    """Alias for `pgbouncer` matching `sqlspec` driver features."""
     protocol_level_pooler_cache: bool = False
     """When True, retain prepared statements in transaction-mode poolers supporting protocol-level statement caching."""
     max_prepared_statements: int | None = None
@@ -127,11 +125,8 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
             self.connector_retry_delay,
             self.connector_retry_max_delay,
         )
-        if self.pgbouncer or self.pgbouncer_mode:
-            msgspec.structs.force_setattr(self, "pgbouncer", True)
-            msgspec.structs.force_setattr(self, "pgbouncer_mode", True)
-            if self.pooler_mode in ("direct", "session", "auto"):
-                msgspec.structs.force_setattr(self, "pooler_mode", "transaction")
+        if self.pgbouncer and self.pooler_mode in ("direct", "session", "auto"):
+            msgspec.structs.force_setattr(self, "pooler_mode", "transaction")
         msgspec.structs.force_setattr(self, "session_gucs", dict(self.session_gucs))
         msgspec.structs.force_setattr(self, "iam_auth_options", dict(self.iam_auth_options))
         msgspec.structs.force_setattr(self, "tls_profile", normalize_tls_profile(self.tls_profile))
@@ -168,18 +163,17 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
                     parsed_candidate.params.get("sslmode"),
                 )
 
-    @staticmethod
-    def _redact_dsn(dsn: str) -> str:
-        """Return a DSN representation with embedded userinfo or libpq passwords masked."""
-        redacted = dsn
-        if "://" in redacted:
-            scheme, rest = redacted.split("://", 1)
-            if "@" in rest:
-                userinfo, tail = rest.split("@", 1)
-                if ":" in userinfo:
-                    user, _ = userinfo.split(":", 1)
-                    redacted = f"{scheme}://{user}:***@{tail}"
-        return re.sub(r"(?i)(password\s*=\s*)('[^']*'|\"[^\"]*\"|\S+)", r"\1***", redacted)
+    @property
+    def effective_statement_cache_size(self) -> int:
+        """Return the prepared statement cache capacity safe for the configured pooler mode."""
+        if self.pooler_mode in ("transaction", "statement") and not self.protocol_level_pooler_cache:
+            return 0
+        return 256 if self.max_prepared_statements is None else max(0, self.max_prepared_statements)
+
+    @property
+    def effective_direct_dsn(self) -> str:
+        """Return the direct primary DSN for LISTEN/NOTIFY, logical replication, and migrations."""
+        return self.direct_dsn or self.dsn
 
     def __repr__(self) -> str:
         """Return a redacted representation that omits DSN passwords, IAM options, and token secrets."""
@@ -194,18 +188,6 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
             f"token_provider={provider_name!r})"
         )
 
-    @property
-    def effective_statement_cache_size(self) -> int:
-        """Return the prepared statement cache capacity safe for the configured pooler mode."""
-        if self.pooler_mode in ("transaction", "statement") and not self.protocol_level_pooler_cache:
-            return 0
-        return 256 if self.max_prepared_statements is None else max(0, self.max_prepared_statements)
-
-    @property
-    def effective_direct_dsn(self) -> str:
-        """Return the direct primary DSN for LISTEN/NOTIFY, logical replication, and migrations."""
-        return self.direct_dsn or self.dsn
-
     def derive_direct_config(self) -> PostgreSQLConfig:
         """Return a session-mode PostgreSQLConfig targeting `effective_direct_dsn` (`sqlspec>=0.68.0`)."""
         if not self.direct_dsn:
@@ -215,7 +197,6 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
         base["direct_dsn"] = None
         base["pooler_mode"] = "session"
         base["pgbouncer"] = False
-        base["pgbouncer_mode"] = False
         base["min_size"] = min(1, self.max_size)
         base["max_size"] = min(2, self.max_size)
         base["session_gucs"] = dict(self.session_gucs)
@@ -235,11 +216,7 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
             "scopes",
             "https://www.googleapis.com/auth/sqlservice.login,https://www.googleapis.com/auth/cloud-platform",
         )
-        native_mod = import_optional("vertebra._vertebra")
-        token_cache_cls = getattr(native_mod, "SyncGcpTokenCache", None) if native_mod is not None else None
-        if token_cache_cls is None:
-            return opts.get("access_token") or opts.get("bearer_token")
-        cache = token_cache_cls(opts)
+        cache = SyncGcpTokenCache(opts)
         snap = cache.get_token(force_refresh=force_refresh)
         return str(snap.access_token)
 
@@ -256,11 +233,7 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
             "scopes",
             "https://www.googleapis.com/auth/sqlservice.login,https://www.googleapis.com/auth/cloud-platform",
         )
-        native_mod = import_optional("vertebra._vertebra")
-        token_cache_cls = getattr(native_mod, "AsyncGcpTokenCache", None) if native_mod is not None else None
-        if token_cache_cls is None:
-            return opts.get("access_token") or opts.get("bearer_token")
-        cache = token_cache_cls(opts)
+        cache = AsyncGcpTokenCache(opts)
         snap = await cache.get_token(force_refresh=force_refresh)
         return str(snap.access_token)
 
@@ -388,11 +361,7 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
         port = int(parsed.ports[0] if parsed.ports and parsed.ports[0] is not None else 5432)
         user = parsed.user or ""
         database = parsed.database or "postgres"
-        pooler_mode = (
-            "transaction"
-            if (self.pgbouncer or self.pgbouncer_mode or self.pooler_mode == "transaction")
-            else str(self.pooler_mode)
-        )
+        pooler_mode = "transaction" if (self.pgbouncer or self.pooler_mode == "transaction") else str(self.pooler_mode)
         base_key: tuple[Any, ...] = (
             "postgresql",
             host,
@@ -414,22 +383,21 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):
 
     def build_sync_driver(self, registry: Any) -> Any:
         """Instantiate `SyncPostgreSQLDriver` with shared `LeaseBroker` and optional cloud dialer."""
-        sync_cls, _ = self.resolve_driver_classes()
-        broker = self.broker if self.broker is not None else getattr(registry, "_broker", None)
-        dialer = (
-            registry.get_dialer(dialer_cfg, sync=True)
-            if registry is not None and (dialer_cfg := self.to_cloud_dialer_config()) is not None
-            else None
-        )
-        return sync_cls(self, dialer=dialer, broker=broker)
+        return build_dialer_driver(self, registry, sync=True)
 
     def build_async_driver(self, registry: Any) -> Any:
         """Instantiate `AsyncPostgreSQLDriver` with shared `LeaseBroker` and optional cloud dialer."""
-        _, async_cls = self.resolve_driver_classes()
-        broker = self.broker if self.broker is not None else getattr(registry, "_broker", None)
-        dialer = (
-            registry.get_dialer(dialer_cfg, sync=False)
-            if registry is not None and (dialer_cfg := self.to_cloud_dialer_config()) is not None
-            else None
-        )
-        return async_cls(self, dialer=dialer, broker=broker)
+        return build_dialer_driver(self, registry, sync=False)
+
+    @staticmethod
+    def _redact_dsn(dsn: str) -> str:
+        """Return a DSN representation with embedded userinfo or libpq passwords masked."""
+        redacted = dsn
+        if "://" in redacted:
+            scheme, rest = redacted.split("://", 1)
+            if "@" in rest:
+                userinfo, tail = rest.split("@", 1)
+                if ":" in userinfo:
+                    user, _ = userinfo.split(":", 1)
+                    redacted = f"{scheme}://{user}:***@{tail}"
+        return re.sub(r"(?i)(password\s*=\s*)('[^']*'|\"[^\"]*\"|\S+)", r"\1***", redacted)

@@ -16,21 +16,42 @@ __all__ = (
     "SyncDuckDBPipeline",
 )
 
-_PIPELINE_SAVEPOINT_COUNTER = itertools.count(1)
 
-
-class SyncDuckDBPipeline:
-    """Synchronous delayed-commit query pipeline batching operations on `SyncDuckDBDriver`."""
+class _DuckDBPipelineBase[DriverT]:
+    """Shared no-I/O state and operation queueing for DuckDB pipelines."""
 
     __slots__ = ("_driver", "_failed", "_opened_transaction", "_ops", "_savepoint", "_transaction")
 
-    def __init__(self, driver: SyncDuckDBDriver, *, transaction: bool = True) -> None:
-        self._driver = driver
+    def __init__(self, driver: DriverT, *, transaction: bool = True) -> None:
+        """Initialize a pipeline bound to the given DuckDB driver."""
+        self._driver: DriverT = driver
         self._transaction = bool(transaction)
         self._opened_transaction = False
         self._savepoint: str | None = None
         self._failed = False
         self._ops: list[tuple[str, str, Sequence[Any] | Mapping[str, Any] | None, type[Any] | None]] = []
+
+    def execute(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None) -> None:
+        """Queue a DML or DDL statement for ordered execution."""
+        self._ops.append(("execute", sql, parameters, None))
+
+    def select(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        schema_type: type[Any] | None = None,
+    ) -> None:
+        """Queue a `SELECT` query for ordered execution."""
+        self._ops.append(("select", sql, parameters, schema_type))
+
+
+class SyncDuckDBPipeline(_DuckDBPipelineBase["SyncDuckDBDriver"]):
+    """Synchronous delayed-commit query pipeline batching operations on `SyncDuckDBDriver`."""
+
+    __slots__ = ()
+
+    _driver: SyncDuckDBDriver
 
     def __enter__(self) -> Self:
         """Enter the synchronous pipeline context, opening a transaction or nested savepoint."""
@@ -80,20 +101,6 @@ class SyncDuckDBPipeline:
             self._opened_transaction = False
             self._driver.commit()
 
-    def execute(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None) -> None:
-        """Queue a DML or DDL statement for ordered execution."""
-        self._ops.append(("execute", sql, parameters, None))
-
-    def select(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-    ) -> None:
-        """Queue a `SELECT` query for ordered execution."""
-        self._ops.append(("select", sql, parameters, schema_type))
-
     def results(self) -> list[Any]:
         """Execute all queued operations in FIFO order and return their results."""
         queued = list(self._ops)
@@ -111,18 +118,12 @@ class SyncDuckDBPipeline:
         return out
 
 
-class AsyncDuckDBPipeline:
+class AsyncDuckDBPipeline(_DuckDBPipelineBase["AsyncDuckDBDriver"]):
     """Asynchronous delayed-commit query pipeline batching operations on `AsyncDuckDBDriver`."""
 
-    __slots__ = ("_driver", "_failed", "_opened_transaction", "_ops", "_savepoint", "_transaction")
+    __slots__ = ()
 
-    def __init__(self, driver: AsyncDuckDBDriver, *, transaction: bool = True) -> None:
-        self._driver = driver
-        self._transaction = bool(transaction)
-        self._opened_transaction = False
-        self._savepoint: str | None = None
-        self._failed = False
-        self._ops: list[tuple[str, str, Sequence[Any] | Mapping[str, Any] | None, type[Any] | None]] = []
+    _driver: AsyncDuckDBDriver
 
     async def __aenter__(self) -> Self:
         """Enter the asynchronous pipeline context, opening a transaction or nested savepoint."""
@@ -174,20 +175,6 @@ class AsyncDuckDBPipeline:
             self._opened_transaction = False
             await self._driver.commit()
 
-    def execute(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None) -> None:
-        """Queue a DML or DDL statement for ordered execution."""
-        self._ops.append(("execute", sql, parameters, None))
-
-    def select(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-    ) -> None:
-        """Queue a `SELECT` query for ordered execution."""
-        self._ops.append(("select", sql, parameters, schema_type))
-
     async def results(self) -> list[Any]:
         """Execute all queued operations asynchronously in FIFO order and return their results."""
         queued = list(self._ops)
@@ -203,3 +190,6 @@ class AsyncDuckDBPipeline:
             self._failed = True
             raise
         return out
+
+
+_PIPELINE_SAVEPOINT_COUNTER = itertools.count(1)

@@ -3,10 +3,10 @@ type: Task
 id: "ch04-db-adapters:t01"
 chapter_id: ch04-db-adapters
 title: "Shared TLS profile check and dialer-aware driver builder"
-description: "Replace four normalize_tls_profile copies and three dialer-aware build_sync_driver/build_async_driver pairs with one implementation in db/adapters/_config.py."
+description: "Replace four normalize_tls_profile copies and three dialer-aware build_sync_driver/build_async_driver pairs with one implementation in db/driver/_common.py."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on: []
@@ -20,7 +20,7 @@ read_set:
   - "src/py/vertebra/db/adapters/postgres/config.py::PostgreSQLConfig.build_sync_driver"
   - "src/py/vertebra/db/driver/_common.py::BaseDatabaseConfig.build_sync_driver"
 files:
-  - src/py/vertebra/db/adapters/_config.py
+  - src/py/vertebra/db/driver/_common.py
   - src/py/vertebra/db/adapters/oracle/core.py
   - src/py/vertebra/db/adapters/mysql/core.py
   - src/py/vertebra/db/adapters/mssql/core.py
@@ -43,13 +43,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: c195d9f9
+last_reviewed_commit: 5f5ca22b
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T19:58:00Z"
+commit: c195d9f9
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md
@@ -67,7 +67,7 @@ tags:
 
 ## Objective & Scope Boundary
 
-Create `db/adapters/_config.py` with one TLS profile check and one dialer-aware driver builder, then point every engine at it. Class `equivalent`. `db/driver/_common.py` belongs to ch03 and stays unedited. [^scout-db-adapters] [^chapter-spec]
+Add one TLS profile check (`normalize_tls_profile`) and one dialer-aware driver builder (`build_dialer_driver`) to `db/driver/_common.py`, then point every engine at it. Class `equivalent`. [^scout-db-adapters] [^chapter-spec]
 
 ## Bounded Read Manifest
 
@@ -98,7 +98,7 @@ Create `db/adapters/_config.py` with one TLS profile check and one dialer-aware 
 
 ```bash
 uv run --no-sync pytest src/py/tests/unit/db/test_mysql_driver.py src/py/tests/unit/db/test_mssql_driver.py src/py/tests/unit/db/test_oracle_adapter.py src/py/tests/unit/db/test_postgres_options_and_binds.py src/py/tests/unit/db/test_cloud_dialers.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/_config.py src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/postgres && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/_config.py src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/postgres && uv run --no-sync mypy src/py/vertebra/db/adapters/_config.py src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/postgres
+uv run --no-sync ruff check src/py/vertebra/db/driver/_common.py src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/postgres && uv run --no-sync ruff format --check src/py/vertebra/db/driver/_common.py src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/postgres && uv run --no-sync mypy src/py/vertebra/db/driver/_common.py src/py/vertebra/db/adapters/mysql src/py/vertebra/db/adapters/mssql src/py/vertebra/db/adapters/oracle src/py/vertebra/db/adapters/postgres
 ```
 
 ## Acceptance Criteria

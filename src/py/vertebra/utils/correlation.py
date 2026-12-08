@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any, ClassVar
 
@@ -79,7 +79,7 @@ class CorrelationContext:
         correlation_id: str | None = None,
         *,
         auto_generate: bool = True,
-    ) -> Iterator[str | None]:
+    ) -> Generator[str | None]:
         """Enter a scoped correlation ID context and restore the previous ID on exit."""
         resolved_id = correlation_id
         if resolved_id is None and auto_generate:
@@ -137,7 +137,7 @@ def correlation_context(
     correlation_id: str | None = None,
     *,
     auto_generate: bool = True,
-) -> Iterator[str | None]:
+) -> Generator[str | None]:
     """Convenience context manager alias for :meth:`CorrelationContext.context`."""
     with CorrelationContext.context(correlation_id, auto_generate=auto_generate) as active_id:
         yield active_id

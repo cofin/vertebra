@@ -8,7 +8,7 @@ ObjectStoreSessionStore, serializing conversation history via vertebra.utils.ser
 import inspect
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
@@ -441,7 +441,7 @@ class _LockManager:
         self._meta_lock = anyio.Lock()
 
     @asynccontextmanager
-    async def acquire(self, owner: str, session_id: str) -> AsyncIterator[None]:
+    async def acquire(self, owner: str, session_id: str) -> AsyncGenerator[None]:
         """Acquire the lock for a specific (owner, session_id) pair and evict when idle."""
         key = (owner, session_id)
         async with self._meta_lock:

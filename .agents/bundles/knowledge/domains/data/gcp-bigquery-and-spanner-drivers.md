@@ -16,6 +16,9 @@ generated:
   at: "2026-11-07T03:55:00Z"
 verified:
   - by: agent:flow-executor
+    at: "2026-12-06T19:35:00Z"
+    commit: 5f5ca22b
+  - by: agent:flow-executor
     at: "2026-11-17T01:22:00Z"
     commit: 5a833832
   - by: agent:flow-completion
@@ -76,6 +79,12 @@ sources:
   - id: src-db-staging-py
     resource: src/py/vertebra/db/_staging.py
     title: Shared multicloud ObjectStoreStaging cursor serialization and URI resolution
+  - id: src-db-driver-gcp-py
+    resource: src/py/vertebra/db/driver/_gcp.py::hydrate_query_rows
+    title: Shared BigQuery and Spanner row hydration, embedding extraction, and SQL tool verb helpers
+  - id: src-db-bigquery-base-py
+    resource: src/py/vertebra/db/adapters/bigquery/_base.py::_BigQueryDriverBase
+    title: Shared no-I/O base class for SyncBigQueryDriver and AsyncBigQueryDriver
   - id: src-db-bigquery-init-py
     resource: src/py/vertebra/db/adapters/bigquery/__init__.py
     title: BigQueryConfig, BigQueryCore, and Sync/AsyncBigQueryDriver exports
@@ -85,6 +94,9 @@ sources:
   - id: src-db-bigquery-tools-py
     resource: src/py/vertebra/db/adapters/bigquery/tools.py
     title: BigQueryToolProvider operations and billing-cap enforcement
+  - id: src-db-spanner-base-py
+    resource: src/py/vertebra/db/adapters/spanner/_base.py::_SpannerDriverBase
+    title: Shared no-I/O base class for SyncSpannerDriver and AsyncSpannerDriver
   - id: src-db-spanner-init-py
     resource: src/py/vertebra/db/adapters/spanner/__init__.py
     title: SpannerConfig, SpannerCore, and Sync/AsyncSpannerDriver exports
@@ -94,6 +106,15 @@ sources:
   - id: src-db-spanner-transactions-py
     resource: src/py/vertebra/db/adapters/spanner/transactions.py
     title: Sync/AsyncSpannerSnapshot and interactive Sync/AsyncSpannerTransaction contexts
+  - id: src-db-spanner-farmhash-py
+    resource: src/py/vertebra/db/adapters/spanner/_farmhash.py::farm_fingerprint64
+    title: Single pure-Python Google FarmHash Fingerprint64 implementation
+  - id: src-db-spanner-queue-schema-py
+    resource: src/py/vertebra/db/adapters/spanner/_queue_schema.py::SPANNER_QUEUE_STORE_DDL_GOOGLESQL
+    title: Spanner queue DDL statements for GoogleSQL and Spangres dialects
+  - id: src-db-spanner-queue-sql-py
+    resource: src/py/vertebra/db/adapters/spanner/_queue_sql.py::_render_spanner_sql
+    title: Spanner queue SQL builders, dialect template compilation, and row/payload codecs
   - id: src-db-spanner-queue-py
     resource: src/py/vertebra/db/adapters/spanner/queue.py
     title: SyncSpannerQueueStore, AsyncSpannerQueueStore, and FarmHash compute_spanner_shard_id
@@ -109,8 +130,8 @@ sources:
 
 <!-- truth: start -->
 - **Standalone `gil_used = false` Optional Wheels (`vertebra-bigquery`, `vertebra-spanner`, `vertebra-db/src/gcp.rs`)**: `vertebra-bigquery` (`vertebra._bigquery`, `[bigquery]`, `google-cloud-bigquery =0.19.0`) and `vertebra-spanner` (`vertebra._spanner`, `[spanner]`, `google-cloud-spanner =0.34.8-preview`) compile as optional PyO3 wheels over `vertebra_db::gcp` (`feature = "gcp"`), keeping `vertebra-py` and default `vertebra-db` free of `google-cloud-*` and `tonic`.
-- **Clean Driver `close()` & Crate Decomposition (`_sync.py`/`_async.py`, `{lib,client,errors,arrow_ipc,codec}.rs`)**: Both `vertebra-bigquery` and `vertebra-spanner` split PyO3 bindings (`lib.rs`), gRPC/REST transport (`client.rs`), lazy `PyOnceLock` exception resolution (`errors.rs`), unregistered `VTBARROW` / IPC framing (`arrow_ipc.rs`), and SQL/mutation codecs (`codec.rs`), with `vertebra-spanner/src/rw_tx.rs` providing stateful interactive `ReadWrite` transactions. On teardown, `SyncBigQueryDriver.close()`, `AsyncBigQueryDriver.close()`, `SyncSpannerDriver.close()`, and `AsyncSpannerDriver.close()` roll back any active transaction/session, invoke `client.close()` (awaiting async teardown when awaitable), and clear `_client` before setting `_closed = True`.
-- **Workload Identity Federation (`external_account` in `gcp_auth/`) & FarmHash Shard Hashing (`queue.py`)**: `GcpTokenCache` (`gcp_auth/cache.rs`) supports `GcpAuthSource::ExternalAccount` (`parse_external_account_json` in `gcp_auth/source.rs`) across file, URL/OIDC, and AWS SigV4 (`aws1`, signing via `vertebra-core/src/sigv4.rs` and `gcp_auth/aws_subject_token.rs`) subject token sources with RFC 8693 STS token exchange (`ExternalAccountStsRequest` in `gcp_auth/http.rs`) and optional `service_account_impersonation_url`, while rejecting `executable` credential sources. Spanner's `compute_spanner_shard_id` computes Google FarmHash `Fingerprint64` matching `MOD(ABS(FARM_FINGERPRINT(task_id)), shard_count)`.
+- **Per-Engine Driver Bases, Clean `close()`, & Crate Decomposition (`_base.py`, `_sync.py`/`_async.py`, `{lib,client,errors,arrow_ipc,codec}.rs`)**: Both `vertebra-bigquery` and `vertebra-spanner` split PyO3 bindings (`lib.rs`), gRPC/REST transport (`client.rs`), lazy `PyOnceLock` exception resolution (`errors.rs`), unregistered `VTBARROW` / IPC framing (`arrow_ipc.rs`), and SQL/mutation codecs (`codec.rs`), with `vertebra-spanner/src/rw_tx.rs` providing stateful interactive `ReadWrite` transactions. On the Python side, `_BigQueryDriverBase` (`bigquery/_base.py`) and `_SpannerDriverBase` (`spanner/_base.py`) hold shared no-I/O members (`__slots__ = ()`) inherited first by `Sync*` and `Async*` drivers, `SyncSpannerDriver.run_in_transaction` / `AsyncSpannerDriver.run_in_transaction` are generic in `T`, and `close()` rolls back active transactions/sessions, invokes `client.close()`, and clears `_client` before setting `_closed = True`.
+- **Workload Identity Federation (`external_account` in `gcp_auth/`), Shared GCP Helpers (`db/driver/_gcp.py`), & Split Spanner Queue Modules**: `GcpTokenCache` (`gcp_auth/cache.rs`) supports `GcpAuthSource::ExternalAccount` (`parse_external_account_json` in `gcp_auth/source.rs`) across file, URL/OIDC, and AWS SigV4 (`aws1`, signing via `vertebra-core/src/sigv4.rs` and `gcp_auth/aws_subject_token.rs`) subject token sources with RFC 8693 STS token exchange (`ExternalAccountStsRequest` in `gcp_auth/http.rs`) and optional `service_account_impersonation_url`, while rejecting `executable` credential sources. `db/driver/_gcp.py` centralizes `hydrate_query_rows` (propagating schema/decode errors directly), `select_rows`, `extract_vector`, `VERTEX_TASK_TYPES`, `MUTATING_VERBS`, and `leading_verb`. `spanner/_farmhash.py::farm_fingerprint64` is the single FarmHash `Fingerprint64` implementation (re-exported by `spanner/queue.py` for `compute_spanner_shard_id`), while `spanner/_queue_schema.py` and `spanner/_queue_sql.py` own queue DDL and SQL templates/codecs.
 - **Zero-Copy `ArrowAppendPlan` Framing, Spanner Native Arrow Mutations & 5-Argument Async Drainer**: `ArrowAppendPlan::build` / `ArrowAppendPlan::build_bytes(stream: Bytes, mode: BigQueryWriteMode)` slices schema and record-batch frames zero-copy via `Bytes::slice`, while `ArrowAppendPlan::build_from_ffi` accepts Arrow C Data Interface producers directly (`append_arrow(..., columns=None)`), projects columns, unpacks dictionary columns, and splits batches above `MAX_APPEND_ROWS_CHUNK_BYTES` (`9 MiB`). `SpannerClient::load_from_arrow` encodes Arrow C Data Interface batches directly via `SpannerColumnEncoder` into chunked 20,000-cell write-only `Mutation` commits with zero Python dict/JSON intermediates. Both pair with `spawn_rust_db_task_with_attr` (`_vertebra_bigquery_completion_drainer` / `_vertebra_spanner_completion_drainer`) and `ShmCapsule` (`c"vertebra.ShmCapsule"`).
 - **Shared Multicloud `ObjectStoreStaging` (`src/py/vertebra/db/_staging.py`)**: `ObjectStoreStaging` validates targets (`validate_staging_target`, `validate_gcs_uri`, rejecting implicit `memory://` URIs) and streams `ArrowCursor` exports/loads (`write_cursor_sync`/`write_cursor_async`, `read_cursor_sync`/`read_cursor_async`) across `SyncObjectStore`, `AsyncObjectStore`, and `ObjectStoreBackend` (`parquet`, `arrow-ipc`, `csv`, `jsonl`), passing native SHM cursors through without extra buffer copies.
 <!-- truth: end -->
@@ -125,7 +146,7 @@ sources:
 
 ## `vertebra-bigquery` Submodules & Wire Pipeline (`vertebra._bigquery`)
 
-[`adapters/bigquery/`](../../../../../src/py/vertebra/db/adapters/bigquery/__init__.py)[^src-db-bigquery-init-py] (`BigQueryConfig`, `BigQueryCore`, [`object_tables.py`](../../../../../src/py/vertebra/db/adapters/bigquery/object_tables.py)[^src-db-bigquery-object-tables-py] validating `limit > 0`, single-pass `_split_uri_bucket_and_key`, and `(DatabaseError, OSError)` fallback, plus `SyncBigQueryDriver` / `AsyncBigQueryDriver` in `_sync.py` / `_async.py` whose `close()` methods roll back active sessions and call `client.close()` before clearing `_client`) wraps the five-module `vertebra-bigquery` crate:
+[`adapters/bigquery/`](../../../../../src/py/vertebra/db/adapters/bigquery/__init__.py)[^src-db-bigquery-init-py] (`BigQueryConfig`, `BigQueryCore` delegating row hydration to [`db/driver/_gcp.py::hydrate_query_rows`](../../../../../src/py/vertebra/db/driver/_gcp.py)[^src-db-driver-gcp-py], [`object_tables.py`](../../../../../src/py/vertebra/db/adapters/bigquery/object_tables.py)[^src-db-bigquery-object-tables-py] validating `limit > 0`, single-pass `_split_uri_bucket_and_key`, and `(DatabaseError, OSError)` fallback, plus [`_BigQueryDriverBase`](../../../../../src/py/vertebra/db/adapters/bigquery/_base.py)[^src-db-bigquery-base-py] inherited by `SyncBigQueryDriver` / `AsyncBigQueryDriver` in `_sync.py` / `_async.py` whose `close()` methods roll back active sessions and call `client.close()` before clearing `_client`) wraps the five-module `vertebra-bigquery` crate:
 
 | Module | Key Types & Responsibilities |
 |---|---|
@@ -137,7 +158,7 @@ sources:
 
 ## `vertebra-spanner` Submodules & Wire Pipeline (`vertebra._spanner`)
 
-[`adapters/spanner/`](../../../../../src/py/vertebra/db/adapters/spanner/__init__.py)[^src-db-spanner-init-py] (`SpannerConfig`, `SpannerCore` with dialect-aware `_encode_parameters_payload`, [`mutations.py`](../../../../../src/py/vertebra/db/adapters/spanner/mutations.py)[^src-db-spanner-mutations-py], [`transactions.py`](../../../../../src/py/vertebra/db/adapters/spanner/transactions.py)[^src-db-spanner-transactions-py], [`queue.py`](../../../../../src/py/vertebra/db/adapters/spanner/queue.py)[^src-db-spanner-queue-py] implementing `SyncSpannerQueueStore` / `AsyncSpannerQueueStore` via atomic `SELECT ... FOR UPDATE` -> `UPDATE ... THEN RETURN *` / `RETURNING *` inside `run_in_transaction` and FarmHash `Fingerprint64` shard selection via `compute_spanner_shard_id` matching `MOD(ABS(FARM_FINGERPRINT(task_id)), shard_count)`, and `SyncSpannerDriver` / `AsyncSpannerDriver` in `_sync.py` / `_async.py` whose `close()` methods roll back active transactions and call `client.close()` before clearing `_client`) wraps `vertebra-spanner` across GoogleSQL and Spangres dialects:
+[`adapters/spanner/`](../../../../../src/py/vertebra/db/adapters/spanner/__init__.py)[^src-db-spanner-init-py] (`SpannerConfig`, `SpannerCore` with dialect-aware `_encode_parameters_payload` and row hydration via [`db/driver/_gcp.py::hydrate_query_rows`](../../../../../src/py/vertebra/db/driver/_gcp.py)[^src-db-driver-gcp-py], [`mutations.py`](../../../../../src/py/vertebra/db/adapters/spanner/mutations.py)[^src-db-spanner-mutations-py], [`transactions.py`](../../../../../src/py/vertebra/db/adapters/spanner/transactions.py)[^src-db-spanner-transactions-py], [`_farmhash.py::farm_fingerprint64`](../../../../../src/py/vertebra/db/adapters/spanner/_farmhash.py)[^src-db-spanner-farmhash-py], [`_queue_schema.py`](../../../../../src/py/vertebra/db/adapters/spanner/_queue_schema.py)[^src-db-spanner-queue-schema-py], [`_queue_sql.py`](../../../../../src/py/vertebra/db/adapters/spanner/_queue_sql.py)[^src-db-spanner-queue-sql-py], [`queue.py`](../../../../../src/py/vertebra/db/adapters/spanner/queue.py)[^src-db-spanner-queue-py] implementing `SyncSpannerQueueStore` / `AsyncSpannerQueueStore` via atomic `SELECT ... FOR UPDATE` -> `UPDATE ... THEN RETURN *` / `RETURNING *` inside generic `run_in_transaction[T]` and `compute_spanner_shard_id` matching `MOD(ABS(FARM_FINGERPRINT(task_id)), shard_count)`, and [`_SpannerDriverBase`](../../../../../src/py/vertebra/db/adapters/spanner/_base.py)[^src-db-spanner-base-py] inherited by `SyncSpannerDriver` / `AsyncSpannerDriver` in `_sync.py` / `_async.py` whose `close()` methods roll back active transactions and call `client.close()` before clearing `_client`) wraps `vertebra-spanner` across GoogleSQL and Spangres dialects:
 
 | Module | Key Types & Responsibilities |
 |---|---|
@@ -151,6 +172,7 @@ sources:
 ## Multicloud Staging & Adapter Tool Providers
 
 - **Shared Multicloud Staging (`_staging.py`)**: [`ObjectStoreStaging`](../../../../../src/py/vertebra/db/_staging.py)[^src-db-staging-py] backs driver `export_to_object_store` and `load_from_object_store` pipelines across GCS (`gs://`), S3 (`s3://`), R2 (`r2://`), Azure (`az://`/`abfss://`), OCI (`oci://`), HTTP(S), and local `file://` targets. `validate_staging_target` and `validate_gcs_uri` validate destinations upfront and reject implicit `memory://` URIs without an explicit store instance; `resolve_sync_store` / `resolve_async_store`, `write_cursor_sync` / `write_cursor_async`, and `read_cursor_sync` / `read_cursor_async` bridge `SyncObjectStore`, `AsyncObjectStore`, and `ObjectStoreBackend` across `parquet` (`ZSTD` default), `arrow-ipc`, `csv`, and `jsonl`.
+- **Shared GCP Row Hydration, Embeddings & Tool Helpers (`db/driver/_gcp.py`)**: [`db/driver/_gcp.py`](../../../../../src/py/vertebra/db/driver/_gcp.py)[^src-db-driver-gcp-py] centralizes `hydrate_query_rows` (using C-API `hydrate_rows_vectorcall` or `to_schema` and propagating schema/decode errors without fallback), `select_rows`, `extract_vector`, `VERTEX_TASK_TYPES`, `MUTATING_VERBS`, and `leading_verb` across both BigQuery and Spanner adapters.
 - **Neutral Adapter `ToolProvider` Implementations (`typing.py`, `tools.py`)**: [`BigQueryToolProvider`](../../../../../src/py/vertebra/db/adapters/bigquery/tools.py)[^src-db-bigquery-tools-py] and [`SpannerToolProvider`](../../../../../src/py/vertebra/db/adapters/spanner/tools.py)[^src-db-spanner-tools-py] implement the neutral [`ToolProvider`](../../../../../src/py/vertebra/typing.py)[^src-typing-public-py] protocol without importing agent or HTTP framework layers. Simple `SELECT` reads stay ungated while DML and unclassified `WITH` statements require consumer approval; `BigQueryToolProvider` enforces the minimum provider, per-call, and driver `maximum_bytes_billed` cap (plus optional dry-run budget checks), `SpannerToolProvider` preserves strong or bounded-staleness snapshots and binds `information_schema` inspection parameters, and policy denials raise `ToolPolicyError`.
 
 [^src-vertebra-core-src-gcp-auth-rs]: `src/rs/vertebra-core/src/gcp_auth/mod.rs` — Shared GcpTokenCache, ProxyPolicy, ExternalAccount WIF, and GcloudCli ADC provider.
@@ -169,12 +191,18 @@ sources:
 [^src-vertebra-spanner-src-arrow-ipc-rs]: `src/rs/vertebra-spanner/src/arrow_ipc.rs` — Unregistered /vtb-sp-* VTBARROW cursor writer.
 [^src-vertebra-spanner-src-codec-rs]: `src/rs/vertebra-spanner/src/codec.rs` — SpannerDialect, mutations, staleness bounds, and Spangres placeholders.
 [^src-db-staging-py]: `src/py/vertebra/db/_staging.py` — Shared multicloud ObjectStoreStaging cursor serialization and URI resolution.
+[^src-db-driver-gcp-py]: `src/py/vertebra/db/driver/_gcp.py::hydrate_query_rows` — Shared BigQuery and Spanner row hydration, embedding extraction, and SQL tool verb helpers.
+[^src-db-bigquery-base-py]: `src/py/vertebra/db/adapters/bigquery/_base.py::_BigQueryDriverBase` — Shared no-I/O base class for SyncBigQueryDriver and AsyncBigQueryDriver.
 [^src-db-bigquery-init-py]: `src/py/vertebra/db/adapters/bigquery/__init__.py` — BigQueryConfig, BigQueryCore, and Sync/AsyncBigQueryDriver exports.
 [^src-db-bigquery-object-tables-py]: `src/py/vertebra/db/adapters/bigquery/object_tables.py` — ObjectRef, ObjectTableConfig, and presigned reference hydration helpers.
 [^src-db-bigquery-tools-py]: `src/py/vertebra/db/adapters/bigquery/tools.py` — BigQueryToolProvider operations and billing-cap enforcement.
+[^src-db-spanner-base-py]: `src/py/vertebra/db/adapters/spanner/_base.py::_SpannerDriverBase` — Shared no-I/O base class for SyncSpannerDriver and AsyncSpannerDriver.
 [^src-db-spanner-init-py]: `src/py/vertebra/db/adapters/spanner/__init__.py` — SpannerConfig, SpannerCore, and Sync/AsyncSpannerDriver exports.
 [^src-db-spanner-mutations-py]: `src/py/vertebra/db/adapters/spanner/mutations.py` — Mutation, MutationGroup, and StalenessBound structs.
 [^src-db-spanner-transactions-py]: `src/py/vertebra/db/adapters/spanner/transactions.py` — Sync/AsyncSpannerSnapshot and interactive Sync/AsyncSpannerTransaction contexts.
+[^src-db-spanner-farmhash-py]: `src/py/vertebra/db/adapters/spanner/_farmhash.py::farm_fingerprint64` — Single pure-Python Google FarmHash Fingerprint64 implementation.
+[^src-db-spanner-queue-schema-py]: `src/py/vertebra/db/adapters/spanner/_queue_schema.py::SPANNER_QUEUE_STORE_DDL_GOOGLESQL` — Spanner queue DDL statements for GoogleSQL and Spangres dialects.
+[^src-db-spanner-queue-sql-py]: `src/py/vertebra/db/adapters/spanner/_queue_sql.py::_render_spanner_sql` — Spanner queue SQL builders, dialect template compilation, and row/payload codecs.
 [^src-db-spanner-queue-py]: `src/py/vertebra/db/adapters/spanner/queue.py` — SyncSpannerQueueStore, AsyncSpannerQueueStore, and FarmHash compute_spanner_shard_id.
 [^src-db-spanner-tools-py]: `src/py/vertebra/db/adapters/spanner/tools.py` — SpannerToolProvider operations and staleness snapshot policies.
 [^src-typing-public-py]: `src/py/vertebra/typing.py` — Neutral ToolProvider protocol and ToolPolicyError exception.

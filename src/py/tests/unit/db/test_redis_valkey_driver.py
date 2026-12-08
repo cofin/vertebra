@@ -662,7 +662,18 @@ async def test_redis_and_valkey_build_drivers_propagate_broker(
     async_cls: type[AsyncRedisDriver],
 ) -> None:
     """build_sync_driver and build_async_driver propagate explicit config.broker or registry._broker."""
-    reg_broker = object()
+
+    class _StubBroker:
+        def acquire(self) -> Any:
+            return None
+
+        def release(self, lease: Any) -> None:
+            return None
+
+        def quarantine(self, lease: Any) -> None:
+            return None
+
+    reg_broker: Any = _StubBroker()
     registry = DatabaseRegistry(broker=reg_broker)
     cfg_from_reg = cfg_cls(url=url)
     sync_drv = cfg_from_reg.build_sync_driver(registry)
@@ -676,7 +687,7 @@ async def test_redis_and_valkey_build_drivers_propagate_broker(
         sync_drv.close()
         await async_drv.close()
 
-    explicit_broker = object()
+    explicit_broker: Any = _StubBroker()
     cfg_explicit = cfg_cls(url=url, broker=explicit_broker)
     sync_exp = cfg_explicit.build_sync_driver(registry)
     async_exp = cfg_explicit.build_async_driver(registry)
@@ -806,6 +817,7 @@ async def test_async_redis_driver_reconnect_awaits_native_client() -> None:
 
     fake_client: Any = _FakeAsyncRedisClient()
     driver = AsyncRedisDriver.__new__(AsyncRedisDriver)
+    driver.config = RedisConfig()
     driver._active_listener = None
     driver._client = fake_client
     await driver.reconnect(password="rotated-token")
@@ -2555,3 +2567,60 @@ def test_resp_adapters_forward_tls_profile_to_native_clients() -> None:
     valkey_cfg = ValkeyConfig(url="valkeys://cache.internal:6380/0", tls_profile="strict")
     native_cfg = valkey_core_mod._build_valkey_client_config(native_valkey, valkey_cfg)
     assert native_cfg.tls_profile == "strict"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "expected_exc",
+    [
+        OSError("bad fd"),
+        RuntimeError("loop closed"),
+        ValueError("invalid fd"),
+    ],
+)
+async def test_async_redis_notify_detach_reader_suppresses_expected_loop_errors(expected_exc: Exception) -> None:
+    """AsyncRedisNotificationSource.aclose suppresses OSError, RuntimeError, and ValueError from remove_reader."""
+
+    class _DummyClient:
+        def publish(self, channel: str, message: bytes | str) -> Any:
+            return None
+
+        def listener(self) -> Any:
+            return None
+
+    class _FailingLoop:
+        def remove_reader(self, fd: int) -> bool:
+            raise expected_exc
+
+    source = AsyncRedisNotificationSource(client=cast("Any", _DummyClient()))
+    source._reader_registered = True
+    source._notifier_fd = 99
+    source._loop = cast("Any", _FailingLoop())
+    await source.aclose()
+    assert source._reader_registered is False
+    assert source._notifier_fd == -1
+    assert source._loop is None
+
+
+@pytest.mark.anyio
+async def test_async_redis_notify_detach_reader_propagates_unexpected_errors() -> None:
+    """AsyncRedisNotificationSource.aclose propagates unexpected errors outside OSError/RuntimeError/ValueError."""
+
+    class _DummyClient:
+        def publish(self, channel: str, message: bytes | str) -> Any:
+            return None
+
+        def listener(self) -> Any:
+            return None
+
+    class _BrokenLoop:
+        def remove_reader(self, fd: int) -> bool:
+            msg = "unexpected remove_reader bug"
+            raise TypeError(msg)
+
+    source = AsyncRedisNotificationSource(client=cast("Any", _DummyClient()))
+    source._reader_registered = True
+    source._notifier_fd = 99
+    source._loop = cast("Any", _BrokenLoop())
+    with pytest.raises(TypeError, match="unexpected remove_reader bug"):
+        await source.aclose()

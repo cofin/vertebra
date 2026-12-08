@@ -477,6 +477,42 @@ def test_spanner_change_stream_reschedules_completed_partition_and_tracks_root_w
     assert source.watermarks[""] == "2026-11-02T00:06:00Z"
 
 
+def test_spanner_change_stream_parse_raw_row_json_narrowing_and_flat_record() -> None:
+    """Ignore invalid JSON strings on decode while propagating _parse_mapping errors."""
+    source = SyncSpannerChangeStreamSource(_RecordingSpannerDriver(), "orders_stream")
+
+    valid_flat_records = source.parse_raw_row(
+        {
+            "payload": (
+                '{"table_name": "orders", "mod_type": "UPDATE", '
+                '"commit_timestamp": "2026-11-02T00:07:00Z", "mods": [{"keys": {"id": 2}}]}'
+            )
+        },
+        partition_token="tok-json",
+    )
+    assert len(valid_flat_records) == 1
+    assert valid_flat_records[0].table_name == "orders"
+    assert valid_flat_records[0].mod_type == "UPDATE"
+    assert valid_flat_records[0].partition_token == "tok-json"
+
+    fallback_records = source.parse_raw_row(
+        {
+            "broken_json": "{not valid json",
+            "table_name": "orders",
+            "mod_type": "DELETE",
+            "mods": [{"keys": {"id": 3}}],
+        },
+        partition_token="tok-fallback",
+    )
+    assert len(fallback_records) == 1
+    assert fallback_records[0].table_name == "orders"
+    assert fallback_records[0].mod_type == "DELETE"
+    assert fallback_records[0].partition_token == "tok-fallback"
+
+    with pytest.raises(TypeError):
+        source.parse_raw_row({"payload": '{"data_change_record": [{"mods": 123}]}'})
+
+
 class _QueueRwTxHandle:
     """Interactive ReadWrite transaction double staging mutations until commit."""
 

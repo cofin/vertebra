@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
+from vertebra.db.driver._queue_rows import (
+    parse_headers,
+    parse_table_identifier,
+    row_to_reservation,
+    serialize_headers,
+    to_optional_bytes,
+    to_optional_int,
+)
 from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueReservation, SyncQueueStore
-from vertebra.utils.serializers import decode_json, encode_json
-from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -25,422 +31,6 @@ __all__ = (
     "SyncPostgresQueueStore",
 )
 
-_ENTRY_SELECT_COLUMNS = (
-    "job_id, queue, task_name, payload, attempt, max_attempts, "
-    "lease_until_ms, scheduled_at_ms, headers, priority, expires_at_ms, "
-    "completed_at_ms, worker_id, heartbeat_at_ms, result, error, last_error"
-)
-
-_QUALIFIED_ENTRY_SELECT_COLUMNS = (
-    "u.job_id, u.queue, u.task_name, u.payload, u.attempt, u.max_attempts, "
-    "u.lease_until_ms, u.scheduled_at_ms, u.headers, u.priority, u.expires_at_ms, "
-    "u.completed_at_ms, u.worker_id, u.heartbeat_at_ms, u.result, u.error, u.last_error"
-)
-
-_JOINED_ENTRY_SELECT_COLUMNS = (
-    "j.job_id, j.queue, j.task_name, j.payload, j.attempt, j.max_attempts, "
-    "j.lease_until_ms, j.scheduled_at_ms, j.headers, j.priority, j.expires_at_ms, "
-    "j.completed_at_ms, j.worker_id, j.heartbeat_at_ms, j.result, j.error, j.last_error"
-)
-
-
-def _serialize_headers(headers: dict[str, str] | None) -> str | None:
-    """Encode dictionary headers to JSON string."""
-    if not headers:
-        return None
-    return encode_json(headers)
-
-
-def _parse_headers(val: Any) -> dict[str, str]:
-    """Decode raw database headers value into a string-keyed dictionary."""
-    if val is None:
-        return {}
-    if isinstance(val, dict):
-        return {str(k): str(v) for k, v in val.items()}
-    if isinstance(val, (bytes, bytearray, memoryview)):
-        return cast("dict[str, str]", decode_json(bytes(val)))
-    if isinstance(val, str):
-        return cast("dict[str, str]", decode_json(val))
-    return {}
-
-
-def _to_optional_bytes(val: Any) -> bytes | None:
-    """Convert raw BYTEA or string value to optional bytes."""
-    if val is None:
-        return None
-    if isinstance(val, (bytes, bytearray, memoryview)):
-        return bytes(val)
-    if isinstance(val, str):
-        return val.encode("utf-8")
-    return bytes(val)
-
-
-def _to_optional_int(val: Any) -> int | None:
-    """Convert raw numeric database value to optional int."""
-    return int(val) if val is not None else None
-
-
-def _validate_positive_limit(limit: int | None) -> None:
-    """Reject zero or negative limit arguments before issuing SQL."""
-    if limit is not None and limit <= 0:
-        msg = f"limit must be a positive integer, got {limit!r}"
-        raise ValueError(msg)
-
-
-def _row_to_entry(row: dict[str, Any]) -> QueueEntry:
-    """Convert a database result dictionary into a QueueEntry."""
-    payload_bytes = _to_optional_bytes(row["payload"])
-    if payload_bytes is None:
-        payload_bytes = b""
-    error_val = row.get("error")
-    if error_val is None:
-        error_val = row.get("last_error")
-    return QueueEntry(
-        job_id=str(row["job_id"]),
-        queue=str(row["queue"]),
-        task_name=str(row["task_name"]),
-        payload=payload_bytes,
-        attempt=int(row["attempt"]),
-        max_attempts=int(row["max_attempts"]),
-        lease_until_ms=int(row.get("lease_until_ms") or 0),
-        scheduled_at_ms=_to_optional_int(row.get("scheduled_at_ms")),
-        headers=_parse_headers(row.get("headers")),
-        priority=int(row.get("priority") or 0),
-        expires_at_ms=_to_optional_int(row.get("expires_at_ms")),
-        completed_at_ms=_to_optional_int(row.get("completed_at_ms")),
-        worker_id=str(row["worker_id"]) if row.get("worker_id") is not None else None,
-        heartbeat_at_ms=_to_optional_int(row.get("heartbeat_at_ms")),
-        result=_to_optional_bytes(row.get("result")),
-        error=str(error_val) if error_val is not None else None,
-    )
-
-
-def _row_to_reservation(row: dict[str, Any]) -> QueueReservation:
-    """Convert a database result dictionary into a QueueReservation."""
-    return QueueReservation(
-        key=str(row["unique_key"]),
-        job_id=str(row.get("job_id") or ""),
-        task_name=str(row.get("task_name") or ""),
-        created_at_ms=int(row.get("created_at_ms") or 0),
-    )
-
-
-def _parse_table_identifier(table_name: str, field_name: str) -> tuple[str | None, str]:
-    """Validate a bare or ``schema.table`` identifier and return ``(schema, bare_table)``."""
-    validated = validate_identifier(table_name, field_name)
-    parts = validated.split(".")
-    if len(parts) == 1:
-        return None, parts[0]
-    if len(parts) == 2:
-        return parts[0], parts[1]
-    msg = f"{field_name} must be a bare or schema-qualified 'schema.table' identifier, got {table_name!r}"
-    raise ValueError(msg)
-
-
-def _build_schema_ddl(
-    table_name: str,
-    *,
-    lease_table_name: str = "vertebra_queue_leases",
-    unique_keys_table_name: str = "vertebra_queue_unique_keys",
-) -> str:
-    """Build idempotent DDL statements creating and migrating PostgreSQL queue tables."""
-    _, bare_table = _parse_table_identifier(table_name, "table_name")
-    return f"""
-    CREATE TABLE IF NOT EXISTS {table_name} (
-        job_id VARCHAR(64) PRIMARY KEY,
-        queue VARCHAR(128) NOT NULL,
-        task_name VARCHAR(256) NOT NULL,
-        payload BYTEA NOT NULL,
-        attempt INT NOT NULL DEFAULT 1,
-        max_attempts INT NOT NULL DEFAULT 3,
-        status VARCHAR(32) NOT NULL DEFAULT 'ready',
-        scheduled_at_ms BIGINT,
-        lease_until_ms BIGINT NOT NULL DEFAULT 0,
-        worker_id VARCHAR(128),
-        headers TEXT,
-        last_error TEXT,
-        priority INT NOT NULL DEFAULT 0,
-        expires_at_ms BIGINT,
-        completed_at_ms BIGINT,
-        heartbeat_at_ms BIGINT,
-        result BYTEA,
-        error TEXT,
-        created_at_ms BIGINT NOT NULL,
-        updated_at_ms BIGINT NOT NULL
-    );
-    ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS priority INT NOT NULL DEFAULT 0;
-    ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS expires_at_ms BIGINT;
-    ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS completed_at_ms BIGINT;
-    ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS heartbeat_at_ms BIGINT;
-    ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS result BYTEA;
-    ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS error TEXT;
-    CREATE INDEX IF NOT EXISTS idx_{bare_table}_claim
-        ON {table_name} (queue, status, scheduled_at_ms, lease_until_ms);
-    CREATE INDEX IF NOT EXISTS idx_{bare_table}_stale
-        ON {table_name} (status, lease_until_ms);
-    CREATE INDEX IF NOT EXISTS idx_{bare_table}_expires
-        ON {table_name} (status, expires_at_ms);
-    CREATE INDEX IF NOT EXISTS idx_{bare_table}_terminal
-        ON {table_name} (status, completed_at_ms);
-    CREATE TABLE IF NOT EXISTS {lease_table_name} (
-        lease_key VARCHAR(256) PRIMARY KEY,
-        owner_id VARCHAR(128) NOT NULL,
-        expires_at_ms BIGINT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS {unique_keys_table_name} (
-        unique_key VARCHAR(256) PRIMARY KEY,
-        expires_at_ms BIGINT,
-        job_id VARCHAR(64),
-        task_name VARCHAR(256),
-        created_at_ms BIGINT
-    );
-    ALTER TABLE {unique_keys_table_name} ALTER COLUMN expires_at_ms DROP NOT NULL;
-    ALTER TABLE {unique_keys_table_name} ADD COLUMN IF NOT EXISTS job_id VARCHAR(64);
-    ALTER TABLE {unique_keys_table_name} ADD COLUMN IF NOT EXISTS task_name VARCHAR(256);
-    ALTER TABLE {unique_keys_table_name} ADD COLUMN IF NOT EXISTS created_at_ms BIGINT;
-    """
-
-
-def _build_enqueue_sql_and_params(
-    table_name: str,
-    entry: QueueEntry,
-    job_id: str,
-    now_ms: int,
-) -> tuple[str, tuple[Any, ...]]:
-    """Build INSERT SQL and positional parameters for enqueueing a QueueEntry."""
-    sql = f"""
-    INSERT INTO {table_name} (
-        job_id, queue, task_name, payload, attempt, max_attempts,
-        status, scheduled_at_ms, lease_until_ms, headers, priority,
-        expires_at_ms, completed_at_ms, worker_id, heartbeat_at_ms,
-        result, error, last_error, created_at_ms, updated_at_ms
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
-    """
-    params = (
-        job_id,
-        entry.queue,
-        entry.task_name,
-        entry.payload,
-        entry.attempt,
-        entry.max_attempts,
-        "ready",
-        entry.scheduled_at_ms,
-        entry.lease_until_ms,
-        _serialize_headers(entry.headers),
-        entry.priority,
-        entry.expires_at_ms,
-        entry.completed_at_ms,
-        entry.worker_id,
-        entry.heartbeat_at_ms,
-        entry.result,
-        entry.error,
-        entry.error,
-        now_ms,
-        now_ms,
-    )
-    return sql, params
-
-
-def _build_list_entries_sql_and_params(
-    table_name: str,
-    queue: str | None,
-    status: str | None,
-    limit: int,
-) -> tuple[str, tuple[Any, ...]]:
-    """Build parameterized SELECT SQL for listing entries across optional queue and status."""
-    _validate_positive_limit(limit)
-    conditions: list[str] = []
-    params: list[Any] = []
-    if queue is not None:
-        params.append(queue)
-        conditions.append(f"queue = ${len(params)}")
-    if status is not None:
-        params.append(status)
-        conditions.append(f"status = ${len(params)}")
-    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-    params.append(limit)
-    sql = f"""
-    SELECT {_ENTRY_SELECT_COLUMNS}
-    FROM {table_name}
-    {where_clause}
-    ORDER BY created_at_ms ASC
-    LIMIT ${len(params)}
-    """
-    return sql, tuple(params)
-
-
-def _build_cleanup_terminal_sql_and_params(
-    table_name: str,
-    before_ms: int,
-    limit: int | None,
-) -> tuple[str, tuple[Any, ...]]:
-    """Build DELETE SQL for pruning oldest terminal job records completed before before_ms."""
-    _validate_positive_limit(limit)
-    if limit is not None:
-        sql = f"""
-        WITH doomed AS (
-            SELECT job_id
-            FROM {table_name}
-            WHERE status IN ('completed', 'cancelled', 'dead_letter', 'expired')
-              AND COALESCE(completed_at_ms, updated_at_ms) < $1
-            ORDER BY COALESCE(completed_at_ms, updated_at_ms) ASC
-            LIMIT $2
-        )
-        DELETE FROM {table_name} q
-        USING doomed
-        WHERE q.job_id = doomed.job_id
-        """
-        return sql, (before_ms, limit)
-    sql = f"""
-    DELETE FROM {table_name}
-    WHERE status IN ('completed', 'cancelled', 'dead_letter', 'expired')
-      AND COALESCE(completed_at_ms, updated_at_ms) < $1
-    """
-    return sql, (before_ms,)
-
-
-def _build_get_entry_by_key_sql_and_params(
-    table_name: str,
-    key: str,
-    queue: str | None,
-    *,
-    unique_keys_table_name: str = "vertebra_queue_unique_keys",
-) -> tuple[str, tuple[Any, ...]]:
-    """Build explicit JOIN query locating a job by reservation key or idempotency header."""
-    params: list[Any] = [key]
-    queue_filter = ""
-    if queue is not None:
-        params.append(queue)
-        queue_filter = f"AND j.queue = ${len(params)}"
-    sql = f"""
-    SELECT {_JOINED_ENTRY_SELECT_COLUMNS}
-    FROM {table_name} j
-    LEFT JOIN {unique_keys_table_name} u ON u.job_id = j.job_id
-    WHERE (
-        u.unique_key = $1
-        OR (j.headers IS NOT NULL AND (j.headers::jsonb ->> 'key' = $1 OR j.headers::jsonb ->> 'idempotency_key' = $1))
-    )
-    {queue_filter}
-    ORDER BY j.created_at_ms DESC
-    LIMIT 1
-    """
-    return sql, tuple(params)
-
-
-def _build_reserve_identity_sql_and_params(
-    key: str,
-    job_id: str,
-    task_name: str,
-    ttl_seconds: float | None,
-    now_ms: int,
-    *,
-    unique_keys_table_name: str = "vertebra_queue_unique_keys",
-) -> tuple[str, tuple[Any, ...]]:
-    """Build atomic UPSERT statement acquiring an identity reservation when absent or expired."""
-    expires_at_ms = now_ms + int(ttl_seconds * 1000) if ttl_seconds is not None else None
-    sql = f"""
-    INSERT INTO {unique_keys_table_name} (unique_key, job_id, task_name, expires_at_ms, created_at_ms)
-    VALUES ($1, $2, $3, $4, $5)
-    ON CONFLICT (unique_key) DO UPDATE
-    SET job_id = EXCLUDED.job_id,
-        task_name = EXCLUDED.task_name,
-        expires_at_ms = EXCLUDED.expires_at_ms,
-        created_at_ms = EXCLUDED.created_at_ms
-    WHERE {unique_keys_table_name}.expires_at_ms IS NOT NULL
-      AND {unique_keys_table_name}.expires_at_ms <= $5
-    RETURNING unique_key
-    """
-    return sql, (key, job_id, task_name, expires_at_ms, now_ms)
-
-
-def _build_reset_identity_sql_and_params(
-    key: str,
-    expected_job_id: str | None,
-    *,
-    unique_keys_table_name: str = "vertebra_queue_unique_keys",
-) -> tuple[str, tuple[Any, ...]]:
-    """Build DELETE SQL for releasing an identity reservation with optional job fencing."""
-    if expected_job_id is not None:
-        return f"DELETE FROM {unique_keys_table_name} WHERE unique_key = $1 AND job_id = $2", (
-            key,
-            expected_job_id,
-        )
-    return f"DELETE FROM {unique_keys_table_name} WHERE unique_key = $1", (key,)
-
-
-def _build_interrupt_task_sql_and_params(
-    table_name: str,
-    job_id: str,
-    error: str | None,
-    now_ms: int,
-) -> tuple[str, tuple[Any, ...]]:
-    """Build UPDATE SQL for interrupting a ready or claimed job with optional error detail."""
-    if error is not None:
-        sql = f"""
-        UPDATE {table_name}
-        SET status = 'cancelled',
-            lease_until_ms = 0,
-            worker_id = NULL,
-            completed_at_ms = $2,
-            updated_at_ms = $2,
-            error = $3,
-            last_error = $3
-        WHERE job_id = $1 AND status IN ('ready', 'claimed')
-        """
-        return sql, (job_id, now_ms, error)
-    sql = f"""
-    UPDATE {table_name}
-    SET status = 'cancelled',
-        lease_until_ms = 0,
-        worker_id = NULL,
-        completed_at_ms = $2,
-        updated_at_ms = $2
-    WHERE job_id = $1 AND status IN ('ready', 'claimed')
-    """
-    return sql, (job_id, now_ms)
-
-
-def _build_expire_overdue_sql_and_params(
-    table_name: str,
-    now_ms: int,
-    limit: int | None,
-) -> tuple[str, tuple[Any, ...]]:
-    """Build UPDATE SQL for transitioning overdue jobs to expired status."""
-    _validate_positive_limit(limit)
-    if limit is not None:
-        sql = f"""
-        WITH overdue AS (
-            SELECT job_id
-            FROM {table_name}
-            WHERE status IN ('ready', 'claimed')
-              AND expires_at_ms IS NOT NULL
-              AND expires_at_ms <= $1
-            ORDER BY expires_at_ms ASC
-            LIMIT $2
-        )
-        UPDATE {table_name} u
-        SET status = 'expired',
-            lease_until_ms = 0,
-            worker_id = NULL,
-            completed_at_ms = $1,
-            updated_at_ms = $1
-        FROM overdue
-        WHERE u.job_id = overdue.job_id
-        """
-        return sql, (now_ms, limit)
-    sql = f"""
-    UPDATE {table_name}
-    SET status = 'expired',
-        lease_until_ms = 0,
-        worker_id = NULL,
-        completed_at_ms = $1,
-        updated_at_ms = $1
-    WHERE status IN ('ready', 'claimed')
-      AND expires_at_ms IS NOT NULL
-      AND expires_at_ms <= $1
-    """
-    return sql, (now_ms,)
-
 
 class _BasePostgresQueueStore:
     """Shared SQL and parameter builders for synchronous and asynchronous PostgreSQL queue stores."""
@@ -452,34 +42,6 @@ class _BasePostgresQueueStore:
     _table_name: str
     _lease_table_name: str
     _unique_keys_table_name: str
-
-    def _init_store(
-        self,
-        driver: Any,
-        notification_source: Any,
-        table_name: str,
-        *,
-        lease_table_name: str | None = None,
-        unique_keys_table_name: str | None = None,
-    ) -> None:
-        self._driver = driver
-        self._notification_source = notification_source
-        schema, bare_table = _parse_table_identifier(table_name, "table_name")
-        self._table_name = f"{schema}.{bare_table}" if schema is not None else bare_table
-        if lease_table_name is not None:
-            lease_schema, lease_bare = _parse_table_identifier(lease_table_name, "lease_table_name")
-            self._lease_table_name = f"{lease_schema}.{lease_bare}" if lease_schema is not None else lease_bare
-        else:
-            self._lease_table_name = (
-                f"{schema}.vertebra_queue_leases" if schema is not None else "vertebra_queue_leases"
-            )
-        if unique_keys_table_name is not None:
-            uniq_schema, uniq_bare = _parse_table_identifier(unique_keys_table_name, "unique_keys_table_name")
-            self._unique_keys_table_name = f"{uniq_schema}.{uniq_bare}" if uniq_schema is not None else uniq_bare
-        else:
-            self._unique_keys_table_name = (
-                f"{schema}.vertebra_queue_unique_keys" if schema is not None else "vertebra_queue_unique_keys"
-            )
 
     @property
     def table_name(self) -> str:
@@ -495,6 +57,34 @@ class _BasePostgresQueueStore:
     def unique_keys_table_name(self) -> str:
         """Return the resolved companion unique-keys table identifier."""
         return self._unique_keys_table_name
+
+    def _init_store(
+        self,
+        driver: Any,
+        notification_source: Any,
+        table_name: str,
+        *,
+        lease_table_name: str | None = None,
+        unique_keys_table_name: str | None = None,
+    ) -> None:
+        self._driver = driver
+        self._notification_source = notification_source
+        schema, bare_table = parse_table_identifier(table_name, "table_name")
+        self._table_name = f"{schema}.{bare_table}" if schema is not None else bare_table
+        if lease_table_name is not None:
+            lease_schema, lease_bare = parse_table_identifier(lease_table_name, "lease_table_name")
+            self._lease_table_name = f"{lease_schema}.{lease_bare}" if lease_schema is not None else lease_bare
+        else:
+            self._lease_table_name = (
+                f"{schema}.vertebra_queue_leases" if schema is not None else "vertebra_queue_leases"
+            )
+        if unique_keys_table_name is not None:
+            uniq_schema, uniq_bare = parse_table_identifier(unique_keys_table_name, "unique_keys_table_name")
+            self._unique_keys_table_name = f"{uniq_schema}.{uniq_bare}" if uniq_schema is not None else uniq_bare
+        else:
+            self._unique_keys_table_name = (
+                f"{schema}.vertebra_queue_unique_keys" if schema is not None else "vertebra_queue_unique_keys"
+            )
 
     @staticmethod
     def _now_ms() -> int:
@@ -848,7 +438,6 @@ class SyncPostgresQueueStore(_BasePostgresQueueStore, SyncQueueStore):
 
     def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
         """Reap abandoned in-flight claims by bumping attempt or transitioning exhausted jobs to dead_letter."""
-        _ = lease_seconds
         return int(self._driver.execute(*self._reap_stale_sql()))
 
     def promote_scheduled(self, *, limit: int = 100) -> int:
@@ -921,7 +510,7 @@ class SyncPostgresQueueStore(_BasePostgresQueueStore, SyncQueueStore):
     def get_reservation(self, key: str) -> QueueReservation | None:
         """Retrieve an active identity reservation for key, or None."""
         row = self._driver.select_one_or_none(*self._get_reservation_sql(key))
-        return _row_to_reservation(row) if row is not None else None
+        return row_to_reservation(row) if row is not None else None
 
     def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
         """Release an identity reservation, optionally fenced by expected_job_id."""
@@ -1130,7 +719,6 @@ class AsyncPostgresQueueStore(_BasePostgresQueueStore, AsyncQueueStore):
 
     async def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
         """Reap abandoned in-flight claims by bumping attempt or transitioning exhausted jobs to dead_letter."""
-        _ = lease_seconds
         return int(await self._driver.execute(*self._reap_stale_sql()))
 
     async def promote_scheduled(self, *, limit: int = 100) -> int:
@@ -1205,7 +793,7 @@ class AsyncPostgresQueueStore(_BasePostgresQueueStore, AsyncQueueStore):
     async def get_reservation(self, key: str) -> QueueReservation | None:
         """Retrieve an active identity reservation for key, or None."""
         row = await self._driver.select_one_or_none(*self._get_reservation_sql(key))
-        return _row_to_reservation(row) if row is not None else None
+        return row_to_reservation(row) if row is not None else None
 
     async def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
         """Release an identity reservation, optionally fenced by expected_job_id."""
@@ -1295,3 +883,362 @@ class AsyncPostgresQueueStore(_BasePostgresQueueStore, AsyncQueueStore):
     async def aclose(self) -> None:
         """Close backing driver resources if owned."""
         await self._driver.aclose()
+
+
+_ENTRY_SELECT_COLUMNS = (
+    "job_id, queue, task_name, payload, attempt, max_attempts, "
+    "lease_until_ms, scheduled_at_ms, headers, priority, expires_at_ms, "
+    "completed_at_ms, worker_id, heartbeat_at_ms, result, error, last_error"
+)
+
+_QUALIFIED_ENTRY_SELECT_COLUMNS = (
+    "u.job_id, u.queue, u.task_name, u.payload, u.attempt, u.max_attempts, "
+    "u.lease_until_ms, u.scheduled_at_ms, u.headers, u.priority, u.expires_at_ms, "
+    "u.completed_at_ms, u.worker_id, u.heartbeat_at_ms, u.result, u.error, u.last_error"
+)
+
+_JOINED_ENTRY_SELECT_COLUMNS = (
+    "j.job_id, j.queue, j.task_name, j.payload, j.attempt, j.max_attempts, "
+    "j.lease_until_ms, j.scheduled_at_ms, j.headers, j.priority, j.expires_at_ms, "
+    "j.completed_at_ms, j.worker_id, j.heartbeat_at_ms, j.result, j.error, j.last_error"
+)
+
+
+def _validate_positive_limit(limit: int | None) -> None:
+    """Reject zero or negative limit arguments before issuing SQL."""
+    if limit is not None and limit <= 0:
+        msg = f"limit must be a positive integer, got {limit!r}"
+        raise ValueError(msg)
+
+
+def _row_to_entry(row: dict[str, Any]) -> QueueEntry:
+    """Convert a database result dictionary into a QueueEntry."""
+    payload_bytes = to_optional_bytes(row["payload"])
+    if payload_bytes is None:
+        payload_bytes = b""
+    error_val = row.get("error")
+    if error_val is None:
+        error_val = row.get("last_error")
+    return QueueEntry(
+        job_id=str(row["job_id"]),
+        queue=str(row["queue"]),
+        task_name=str(row["task_name"]),
+        payload=payload_bytes,
+        attempt=int(row["attempt"]),
+        max_attempts=int(row["max_attempts"]),
+        lease_until_ms=int(row.get("lease_until_ms") or 0),
+        scheduled_at_ms=to_optional_int(row.get("scheduled_at_ms")),
+        headers=parse_headers(row.get("headers")),
+        priority=int(row.get("priority") or 0),
+        expires_at_ms=to_optional_int(row.get("expires_at_ms")),
+        completed_at_ms=to_optional_int(row.get("completed_at_ms")),
+        worker_id=str(row["worker_id"]) if row.get("worker_id") is not None else None,
+        heartbeat_at_ms=to_optional_int(row.get("heartbeat_at_ms")),
+        result=to_optional_bytes(row.get("result")),
+        error=str(error_val) if error_val is not None else None,
+    )
+
+
+def _build_schema_ddl(
+    table_name: str,
+    *,
+    lease_table_name: str = "vertebra_queue_leases",
+    unique_keys_table_name: str = "vertebra_queue_unique_keys",
+) -> str:
+    """Build idempotent DDL statements creating and migrating PostgreSQL queue tables."""
+    _, bare_table = parse_table_identifier(table_name, "table_name")
+    return f"""
+    CREATE TABLE IF NOT EXISTS {table_name} (
+        job_id VARCHAR(64) PRIMARY KEY,
+        queue VARCHAR(128) NOT NULL,
+        task_name VARCHAR(256) NOT NULL,
+        payload BYTEA NOT NULL,
+        attempt INT NOT NULL DEFAULT 1,
+        max_attempts INT NOT NULL DEFAULT 3,
+        status VARCHAR(32) NOT NULL DEFAULT 'ready',
+        scheduled_at_ms BIGINT,
+        lease_until_ms BIGINT NOT NULL DEFAULT 0,
+        worker_id VARCHAR(128),
+        headers TEXT,
+        last_error TEXT,
+        priority INT NOT NULL DEFAULT 0,
+        expires_at_ms BIGINT,
+        completed_at_ms BIGINT,
+        heartbeat_at_ms BIGINT,
+        result BYTEA,
+        error TEXT,
+        created_at_ms BIGINT NOT NULL,
+        updated_at_ms BIGINT NOT NULL
+    );
+    ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS priority INT NOT NULL DEFAULT 0;
+    ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS expires_at_ms BIGINT;
+    ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS completed_at_ms BIGINT;
+    ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS heartbeat_at_ms BIGINT;
+    ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS result BYTEA;
+    ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS error TEXT;
+    CREATE INDEX IF NOT EXISTS idx_{bare_table}_claim
+        ON {table_name} (queue, status, scheduled_at_ms, lease_until_ms);
+    CREATE INDEX IF NOT EXISTS idx_{bare_table}_stale
+        ON {table_name} (status, lease_until_ms);
+    CREATE INDEX IF NOT EXISTS idx_{bare_table}_expires
+        ON {table_name} (status, expires_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_{bare_table}_terminal
+        ON {table_name} (status, completed_at_ms);
+    CREATE TABLE IF NOT EXISTS {lease_table_name} (
+        lease_key VARCHAR(256) PRIMARY KEY,
+        owner_id VARCHAR(128) NOT NULL,
+        expires_at_ms BIGINT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS {unique_keys_table_name} (
+        unique_key VARCHAR(256) PRIMARY KEY,
+        expires_at_ms BIGINT,
+        job_id VARCHAR(64),
+        task_name VARCHAR(256),
+        created_at_ms BIGINT
+    );
+    ALTER TABLE {unique_keys_table_name} ALTER COLUMN expires_at_ms DROP NOT NULL;
+    ALTER TABLE {unique_keys_table_name} ADD COLUMN IF NOT EXISTS job_id VARCHAR(64);
+    ALTER TABLE {unique_keys_table_name} ADD COLUMN IF NOT EXISTS task_name VARCHAR(256);
+    ALTER TABLE {unique_keys_table_name} ADD COLUMN IF NOT EXISTS created_at_ms BIGINT;
+    """
+
+
+def _build_enqueue_sql_and_params(
+    table_name: str,
+    entry: QueueEntry,
+    job_id: str,
+    now_ms: int,
+) -> tuple[str, tuple[Any, ...]]:
+    """Build INSERT SQL and positional parameters for enqueueing a QueueEntry."""
+    sql = f"""
+    INSERT INTO {table_name} (
+        job_id, queue, task_name, payload, attempt, max_attempts,
+        status, scheduled_at_ms, lease_until_ms, headers, priority,
+        expires_at_ms, completed_at_ms, worker_id, heartbeat_at_ms,
+        result, error, last_error, created_at_ms, updated_at_ms
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+    """
+    params = (
+        job_id,
+        entry.queue,
+        entry.task_name,
+        entry.payload,
+        entry.attempt,
+        entry.max_attempts,
+        "ready",
+        entry.scheduled_at_ms,
+        entry.lease_until_ms,
+        serialize_headers(entry.headers),
+        entry.priority,
+        entry.expires_at_ms,
+        entry.completed_at_ms,
+        entry.worker_id,
+        entry.heartbeat_at_ms,
+        entry.result,
+        entry.error,
+        entry.error,
+        now_ms,
+        now_ms,
+    )
+    return sql, params
+
+
+def _build_list_entries_sql_and_params(
+    table_name: str,
+    queue: str | None,
+    status: str | None,
+    limit: int,
+) -> tuple[str, tuple[Any, ...]]:
+    """Build parameterized SELECT SQL for listing entries across optional queue and status."""
+    _validate_positive_limit(limit)
+    conditions: list[str] = []
+    params: list[Any] = []
+    if queue is not None:
+        params.append(queue)
+        conditions.append(f"queue = ${len(params)}")
+    if status is not None:
+        params.append(status)
+        conditions.append(f"status = ${len(params)}")
+    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    params.append(limit)
+    sql = f"""
+    SELECT {_ENTRY_SELECT_COLUMNS}
+    FROM {table_name}
+    {where_clause}
+    ORDER BY created_at_ms ASC
+    LIMIT ${len(params)}
+    """
+    return sql, tuple(params)
+
+
+def _build_cleanup_terminal_sql_and_params(
+    table_name: str,
+    before_ms: int,
+    limit: int | None,
+) -> tuple[str, tuple[Any, ...]]:
+    """Build DELETE SQL for pruning oldest terminal job records completed before before_ms."""
+    _validate_positive_limit(limit)
+    if limit is not None:
+        sql = f"""
+        WITH doomed AS (
+            SELECT job_id
+            FROM {table_name}
+            WHERE status IN ('completed', 'cancelled', 'dead_letter', 'expired')
+              AND COALESCE(completed_at_ms, updated_at_ms) < $1
+            ORDER BY COALESCE(completed_at_ms, updated_at_ms) ASC
+            LIMIT $2
+        )
+        DELETE FROM {table_name} q
+        USING doomed
+        WHERE q.job_id = doomed.job_id
+        """
+        return sql, (before_ms, limit)
+    sql = f"""
+    DELETE FROM {table_name}
+    WHERE status IN ('completed', 'cancelled', 'dead_letter', 'expired')
+      AND COALESCE(completed_at_ms, updated_at_ms) < $1
+    """
+    return sql, (before_ms,)
+
+
+def _build_get_entry_by_key_sql_and_params(
+    table_name: str,
+    key: str,
+    queue: str | None,
+    *,
+    unique_keys_table_name: str = "vertebra_queue_unique_keys",
+) -> tuple[str, tuple[Any, ...]]:
+    """Build explicit JOIN query locating a job by reservation key or idempotency header."""
+    params: list[Any] = [key]
+    queue_filter = ""
+    if queue is not None:
+        params.append(queue)
+        queue_filter = f"AND j.queue = ${len(params)}"
+    sql = f"""
+    SELECT {_JOINED_ENTRY_SELECT_COLUMNS}
+    FROM {table_name} j
+    LEFT JOIN {unique_keys_table_name} u ON u.job_id = j.job_id
+    WHERE (
+        u.unique_key = $1
+        OR (j.headers IS NOT NULL AND (j.headers::jsonb ->> 'key' = $1 OR j.headers::jsonb ->> 'idempotency_key' = $1))
+    )
+    {queue_filter}
+    ORDER BY j.created_at_ms DESC
+    LIMIT 1
+    """
+    return sql, tuple(params)
+
+
+def _build_reserve_identity_sql_and_params(
+    key: str,
+    job_id: str,
+    task_name: str,
+    ttl_seconds: float | None,
+    now_ms: int,
+    *,
+    unique_keys_table_name: str = "vertebra_queue_unique_keys",
+) -> tuple[str, tuple[Any, ...]]:
+    """Build atomic UPSERT statement acquiring an identity reservation when absent or expired."""
+    expires_at_ms = now_ms + int(ttl_seconds * 1000) if ttl_seconds is not None else None
+    sql = f"""
+    INSERT INTO {unique_keys_table_name} (unique_key, job_id, task_name, expires_at_ms, created_at_ms)
+    VALUES ($1, $2, $3, $4, $5)
+    ON CONFLICT (unique_key) DO UPDATE
+    SET job_id = EXCLUDED.job_id,
+        task_name = EXCLUDED.task_name,
+        expires_at_ms = EXCLUDED.expires_at_ms,
+        created_at_ms = EXCLUDED.created_at_ms
+    WHERE {unique_keys_table_name}.expires_at_ms IS NOT NULL
+      AND {unique_keys_table_name}.expires_at_ms <= $5
+    RETURNING unique_key
+    """
+    return sql, (key, job_id, task_name, expires_at_ms, now_ms)
+
+
+def _build_reset_identity_sql_and_params(
+    key: str,
+    expected_job_id: str | None,
+    *,
+    unique_keys_table_name: str = "vertebra_queue_unique_keys",
+) -> tuple[str, tuple[Any, ...]]:
+    """Build DELETE SQL for releasing an identity reservation with optional job fencing."""
+    if expected_job_id is not None:
+        return f"DELETE FROM {unique_keys_table_name} WHERE unique_key = $1 AND job_id = $2", (
+            key,
+            expected_job_id,
+        )
+    return f"DELETE FROM {unique_keys_table_name} WHERE unique_key = $1", (key,)
+
+
+def _build_interrupt_task_sql_and_params(
+    table_name: str,
+    job_id: str,
+    error: str | None,
+    now_ms: int,
+) -> tuple[str, tuple[Any, ...]]:
+    """Build UPDATE SQL for interrupting a ready or claimed job with optional error detail."""
+    if error is not None:
+        sql = f"""
+        UPDATE {table_name}
+        SET status = 'cancelled',
+            lease_until_ms = 0,
+            worker_id = NULL,
+            completed_at_ms = $2,
+            updated_at_ms = $2,
+            error = $3,
+            last_error = $3
+        WHERE job_id = $1 AND status IN ('ready', 'claimed')
+        """
+        return sql, (job_id, now_ms, error)
+    sql = f"""
+    UPDATE {table_name}
+    SET status = 'cancelled',
+        lease_until_ms = 0,
+        worker_id = NULL,
+        completed_at_ms = $2,
+        updated_at_ms = $2
+    WHERE job_id = $1 AND status IN ('ready', 'claimed')
+    """
+    return sql, (job_id, now_ms)
+
+
+def _build_expire_overdue_sql_and_params(
+    table_name: str,
+    now_ms: int,
+    limit: int | None,
+) -> tuple[str, tuple[Any, ...]]:
+    """Build UPDATE SQL for transitioning overdue jobs to expired status."""
+    _validate_positive_limit(limit)
+    if limit is not None:
+        sql = f"""
+        WITH overdue AS (
+            SELECT job_id
+            FROM {table_name}
+            WHERE status IN ('ready', 'claimed')
+              AND expires_at_ms IS NOT NULL
+              AND expires_at_ms <= $1
+            ORDER BY expires_at_ms ASC
+            LIMIT $2
+        )
+        UPDATE {table_name} u
+        SET status = 'expired',
+            lease_until_ms = 0,
+            worker_id = NULL,
+            completed_at_ms = $1,
+            updated_at_ms = $1
+        FROM overdue
+        WHERE u.job_id = overdue.job_id
+        """
+        return sql, (now_ms, limit)
+    sql = f"""
+    UPDATE {table_name}
+    SET status = 'expired',
+        lease_until_ms = 0,
+        worker_id = NULL,
+        completed_at_ms = $1,
+        updated_at_ms = $1
+    WHERE status IN ('ready', 'claimed')
+      AND expires_at_ms IS NOT NULL
+      AND expires_at_ms <= $1
+    """
+    return sql, (now_ms,)

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -71,7 +71,7 @@ class _LifecycleTrackerPlugin(CLIPlugin):
         _ = cli
 
     @contextlib.contextmanager
-    def server_lifespan(self, app: Any) -> Iterator[None]:
+    def server_lifespan(self, app: Any) -> Generator[None]:
         _ = app
         self.entered = True
         self.seen_app_env = os.environ.get("LITESTAR_APP")

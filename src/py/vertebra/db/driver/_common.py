@@ -16,14 +16,12 @@ from vertebra.db.arrow import (
     write_arrow_shm,
 )
 from vertebra.telemetry.otel import TraceContext
-from vertebra.typing import FrozenBaseStruct
+from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-
-type DriverBroker = LeaseBroker | _SyncTransportShape | _AsyncTransportShape | _BrokerLeaseSourceShape
 
 __all__ = (
     "BIGQUERY_DIALECT_TAG",
@@ -41,7 +39,11 @@ __all__ = (
     "BaseDatabaseConfig",
     "CommonDriverMixin",
     "DriverBroker",
+    "build_dialer_driver",
+    "normalize_tls_profile",
 )
+
+type DriverBroker = LeaseBroker | _SyncTransportShape | _AsyncTransportShape | _BrokerLeaseSourceShape
 
 POSTGRES_DIALECT_TAG: Final[int] = 1
 MYSQL_DIALECT_TAG: Final[int] = 2
@@ -120,14 +122,14 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
     Broker leases are taken at connection checkout and released when the connection or client closes.
     """
 
-    dialect_tag: ClassVar[int] = 0
-
     __slots__ = ("_broker", "_broker_kind", "_closed", "config")
+
+    dialect_tag: ClassVar[int] = 0
 
     def __init__(self, config: ConfigT, *, broker: DriverBroker | None = None) -> None:
         self.config: ConfigT = config
         resolved_broker = broker if broker is not None else getattr(config, "broker", None)
-        self._broker_kind: int = _classify_driver_broker(resolved_broker)
+        self._broker_kind: int = self._classify_driver_broker(resolved_broker)
         self._broker: DriverBroker | None = cast("DriverBroker | None", resolved_broker)
         self._closed: bool = False
 
@@ -306,6 +308,85 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
             return f"{sql} /*traceparent='{ctx.format()}'*/"
         return sql
 
+    @staticmethod
+    def _classify_driver_broker(broker: object) -> int:
+        """Validate and classify a driver broker once when bound to a driver."""
+        if broker is None:
+            return _BROKER_NONE
+        if isinstance(broker, LeaseBroker):
+            return _BROKER_NATIVE
+        transport_mod = sys.modules.get("vertebra.extensions.broker.transport")
+        if transport_mod is not None:
+            sync_transport_cls = getattr(transport_mod, "SyncSHMBrokerTransport", None)
+            if sync_transport_cls is not None and isinstance(broker, sync_transport_cls):
+                return _BROKER_SYNC_TRANSPORT
+            async_transport_cls = getattr(transport_mod, "AsyncSHMBrokerTransport", None)
+            if async_transport_cls is not None and isinstance(broker, async_transport_cls):
+                return _BROKER_ASYNC_TRANSPORT
+        if isinstance(broker, _BrokerLeaseSourceShape) and callable(broker.acquire) and callable(broker.quarantine):
+            if is_coroutine_callable(broker.acquire):
+                return _BROKER_ASYNC_SOURCE
+            return _BROKER_SYNC_SOURCE
+        msg = (
+            f"Unsupported broker type {type(broker).__name__!r}: expected LeaseBroker, "
+            "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
+            "or AsyncBrokerLeaseSource"
+        )
+        raise TypeError(msg)
+
+
+def build_dialer_driver(config: BaseDatabaseConfig, registry: Any, *, sync: bool) -> Any:
+    """Instantiate a sync or async driver with shared broker and optional cloud dialer.
+
+    Args:
+        config: Database configuration declaring driver classes, ``broker``, and ``to_cloud_dialer_config()``.
+        registry: Optional ``DatabaseRegistry`` supplying shared broker and cloud dialer instances.
+        sync: When ``True``, instantiate the synchronous driver; otherwise instantiate the async driver.
+
+    Returns:
+        Instantiated synchronous or asynchronous database driver.
+    """
+    sync_cls, async_cls = config.resolve_driver_classes()
+    driver_cls = sync_cls if sync else async_cls
+    dialer_config = cast("_DialerConfig", config)
+    broker = dialer_config.broker if dialer_config.broker is not None else getattr(registry, "_broker", None)
+    dialer = (
+        registry.get_dialer(dialer_cfg, sync=sync)
+        if registry is not None and (dialer_cfg := dialer_config.to_cloud_dialer_config()) is not None
+        else None
+    )
+    return driver_cls(config, dialer=dialer, broker=broker)
+
+
+def normalize_tls_profile(value: object, *, strict_unsupported_by: str | None = None) -> str:
+    """Return the lowercase TLS profile name, rejecting invalid or unsupported values.
+
+    Args:
+        value: Raw TLS profile value from config, URL, or DSN options.
+        strict_unsupported_by: Engine label when the driver does not support ``strict``.
+
+    Returns:
+        Normalized profile name (``"compatible"`` or ``"strict"``).
+
+    Raises:
+        ImproperConfigurationError: If ``value`` is not ``compatible`` or ``strict``, or if ``strict``
+            is requested for an engine named by ``strict_unsupported_by``.
+    """
+    normalized = value.strip().lower() if isinstance(value, str) else ""
+    if normalized not in _VALID_TLS_PROFILES:
+        msg = f"invalid TLS profile {value!r}: expected `compatible` or `strict`"
+        raise ImproperConfigurationError(msg)
+    if normalized == "strict" and strict_unsupported_by is not None:
+        msg = (
+            f"tls_profile `strict` is not available for the {strict_unsupported_by} driver: "
+            "its TLS setup does not expose protocol version or key exchange group selection; "
+            "use `compatible`"
+        )
+        raise ImproperConfigurationError(msg)
+    return normalized
+
+
+_VALID_TLS_PROFILES: Final[frozenset[str]] = frozenset({"compatible", "strict"})
 
 _DEFAULT_LEASE_TIMEOUT_S: Final[float] = 30.0
 """Seconds a checkout waits for a shared connection lease when the config sets no ``acquire_timeout``."""
@@ -333,6 +414,15 @@ def _refresh_cached_pid() -> None:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_refresh_cached_pid)
+
+
+class _DialerConfig(Protocol):
+    """Structural contract for configs that expose broker and cloud dialer settings."""
+
+    broker: Any
+
+    def to_cloud_dialer_config(self) -> Any:
+        """Return a cloud dialer config when enabled, else ``None``."""
 
 
 @runtime_checkable
@@ -382,32 +472,6 @@ class _BrokerLeaseSourceShape(Protocol):
 
     def quarantine(self, lease: Any, /) -> Any:
         """Quarantine a broken lease."""
-
-
-def _classify_driver_broker(broker: object) -> int:
-    """Validate and classify a driver broker once when bound to a driver."""
-    if broker is None:
-        return _BROKER_NONE
-    if isinstance(broker, LeaseBroker):
-        return _BROKER_NATIVE
-    transport_mod = sys.modules.get("vertebra.extensions.broker.transport")
-    if transport_mod is not None:
-        sync_transport_cls = getattr(transport_mod, "SyncSHMBrokerTransport", None)
-        if sync_transport_cls is not None and isinstance(broker, sync_transport_cls):
-            return _BROKER_SYNC_TRANSPORT
-        async_transport_cls = getattr(transport_mod, "AsyncSHMBrokerTransport", None)
-        if async_transport_cls is not None and isinstance(broker, async_transport_cls):
-            return _BROKER_ASYNC_TRANSPORT
-    if isinstance(broker, _BrokerLeaseSourceShape) and callable(broker.acquire) and callable(broker.quarantine):
-        if is_coroutine_callable(broker.acquire):
-            return _BROKER_ASYNC_SOURCE
-        return _BROKER_SYNC_SOURCE
-    msg = (
-        f"Unsupported broker type {type(broker).__name__!r}: expected LeaseBroker, "
-        "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
-        "or AsyncBrokerLeaseSource"
-    )
-    raise TypeError(msg)
 
 
 def _release_lease(broker: DriverBroker | None, lease: Any) -> None:

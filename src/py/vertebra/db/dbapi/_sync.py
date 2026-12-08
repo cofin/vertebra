@@ -687,7 +687,6 @@ _POSTGRES_CONNECT_ARGS: Final[frozenset[str]] = frozenset(
         "direct_dsn",
         "pooler_mode",
         "pgbouncer",
-        "pgbouncer_mode",
         "protocol_level_pooler_cache",
         "max_prepared_statements",
         "min_size",

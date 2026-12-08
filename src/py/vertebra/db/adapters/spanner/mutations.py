@@ -6,7 +6,7 @@ import base64
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Final, Literal, Self
+from typing import Any, ClassVar, Literal, Self
 
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import encode_json
@@ -16,8 +16,6 @@ __all__ = (
     "MutationGroup",
     "StalenessBound",
 )
-
-_MAX_MUTATION_CELLS_PER_BATCH: Final[int] = 80_000
 
 
 class StalenessBound(FrozenBaseStruct, frozen=True, gc=False):
@@ -73,6 +71,8 @@ class StalenessBound(FrozenBaseStruct, frozen=True, gc=False):
 class Mutation(FrozenBaseStruct, frozen=True, gc=True):
     """Single Cloud Spanner table mutation (`insert`, `update`, `insert_or_update`, `replace`, `delete`)."""
 
+    _MAX_MUTATION_CELLS_PER_BATCH: ClassVar[int] = 80_000
+
     op: Literal["insert", "update", "insert_or_update", "replace", "delete"]
     """Mutation operation type."""
 
@@ -99,12 +99,7 @@ class Mutation(FrozenBaseStruct, frozen=True, gc=True):
         values: Sequence[Sequence[Any]],
     ) -> Self:
         """Construct an `insert` mutation."""
-        return cls(
-            op="insert",
-            table=table,
-            columns=tuple(str(c) for c in columns),
-            values=tuple(tuple(row) for row in values),
-        )
+        return cls._write("insert", table, columns, values)
 
     @classmethod
     def update(
@@ -114,12 +109,7 @@ class Mutation(FrozenBaseStruct, frozen=True, gc=True):
         values: Sequence[Sequence[Any]],
     ) -> Self:
         """Construct an `update` mutation."""
-        return cls(
-            op="update",
-            table=table,
-            columns=tuple(str(c) for c in columns),
-            values=tuple(tuple(row) for row in values),
-        )
+        return cls._write("update", table, columns, values)
 
     @classmethod
     def insert_or_update(
@@ -129,12 +119,7 @@ class Mutation(FrozenBaseStruct, frozen=True, gc=True):
         values: Sequence[Sequence[Any]],
     ) -> Self:
         """Construct an `insert_or_update` (upsert) mutation."""
-        return cls(
-            op="insert_or_update",
-            table=table,
-            columns=tuple(str(c) for c in columns),
-            values=tuple(tuple(row) for row in values),
-        )
+        return cls._write("insert_or_update", table, columns, values)
 
     @classmethod
     def replace(
@@ -144,12 +129,7 @@ class Mutation(FrozenBaseStruct, frozen=True, gc=True):
         values: Sequence[Sequence[Any]],
     ) -> Self:
         """Construct a `replace` mutation."""
-        return cls(
-            op="replace",
-            table=table,
-            columns=tuple(str(c) for c in columns),
-            values=tuple(tuple(row) for row in values),
-        )
+        return cls._write("replace", table, columns, values)
 
     @classmethod
     def delete(
@@ -242,6 +222,21 @@ class Mutation(FrozenBaseStruct, frozen=True, gc=True):
             "columns": list(self.columns),
             "values": [[self._normalize_cell(c) for c in row] for row in self.values],
         }
+
+    @classmethod
+    def _write(
+        cls,
+        op: Literal["insert", "update", "insert_or_update", "replace"],
+        table: str,
+        columns: Sequence[str],
+        values: Sequence[Sequence[Any]],
+    ) -> Self:
+        return cls(
+            op=op,
+            table=table,
+            columns=tuple(str(c) for c in columns),
+            values=tuple(tuple(row) for row in values),
+        )
 
     @classmethod
     def _normalize_cell(cls, val: Any) -> Any:

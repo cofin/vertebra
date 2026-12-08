@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import re
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager, suppress
 from inspect import isawaitable
 from typing import Any, Protocol
@@ -274,7 +274,7 @@ class OracleSessionManager:
         action: str = "apex.request",
         context_package_proc: str | None = None,
         context_clear_proc: str | None = None,
-    ) -> AsyncIterator[OracleConnectionLike]:
+    ) -> AsyncGenerator[OracleConnectionLike]:
         """Acquire a pooled connection with APEX/VPD state attached and guaranteed teardown."""
         async with pool.acquire() as conn:
             conn.module = module[:48]

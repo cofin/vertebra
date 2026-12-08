@@ -25,6 +25,11 @@ class RedisConfig(BaseRESPConfig, frozen=True, gc=False, kw_only=True):
     sync_driver_name: ClassVar[str] = "SyncRedisDriver"
     async_driver_name: ClassVar[str] = "AsyncRedisDriver"
 
+    @property
+    def uses_tls(self) -> bool:
+        """Return True if the URL scheme uses TLS (`rediss://`)."""
+        return self.url.startswith("rediss://")
+
     def __repr__(self) -> str:
         """Return a redacted representation that omits passwords and token secrets."""
         provider = self.token_provider if self.token_provider is not None else self.iam_token_provider
@@ -36,8 +41,3 @@ class RedisConfig(BaseRESPConfig, frozen=True, gc=False, kw_only=True):
             f"enable_gcp_iam_auth={self.enable_gcp_iam_auth!r}, "
             f"token_provider={provider_name!r})"
         )
-
-    @property
-    def uses_tls(self) -> bool:
-        """Return True if the URL scheme uses TLS (`rediss://`)."""
-        return self.url.startswith("rediss://")

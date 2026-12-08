@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar, Self
+from typing import ClassVar, Self
 
 import msgspec
 
@@ -34,6 +34,16 @@ class ValkeyConfig(BaseRESPConfig, frozen=True, gc=False, kw_only=True):
     enable_gcp_memorystore_iam: bool = False
     memorystore_instance_id: str | None = None
 
+    @property
+    def uses_tls(self) -> bool:
+        """Return True if the URL scheme uses TLS (`valkeys://` or `rediss://`)."""
+        return self.url.startswith(("valkeys://", "rediss://"))
+
+    @property
+    def effective_tracking_enabled(self) -> bool:
+        """Return True when RESP3 client-side tracking/caching is enabled."""
+        return bool(self.enable_client_side_caching and self.enable_client_tracking)
+
     def __repr__(self) -> str:
         """Return a redacted representation that omits passwords and token secrets."""
         provider = self.token_provider if self.token_provider is not None else self.iam_token_provider
@@ -46,16 +56,6 @@ class ValkeyConfig(BaseRESPConfig, frozen=True, gc=False, kw_only=True):
             f"token_provider={provider_name!r})"
         )
 
-    @property
-    def uses_tls(self) -> bool:
-        """Return True if the URL scheme uses TLS (`valkeys://` or `rediss://`)."""
-        return self.url.startswith(("valkeys://", "rediss://"))
-
-    @property
-    def effective_tracking_enabled(self) -> bool:
-        """Return True when RESP3 client-side tracking/caching is enabled."""
-        return bool(self.enable_client_side_caching and self.enable_client_tracking)
-
     def with_resolved_token(self, token: str | None) -> Self:
         """Return a copy carrying a resolved bearer token as password with GCP IAM flags cleared."""
         return msgspec.structs.replace(
@@ -67,10 +67,6 @@ class ValkeyConfig(BaseRESPConfig, frozen=True, gc=False, kw_only=True):
             iam_auth_enabled=False,
             enable_gcp_iam_auth=False,
         )
-
-    def to_redis_config(self) -> Any:
-        """Convert to equivalent configuration object."""
-        return self
 
 
 def is_valkey_auth_rejection(exc: BaseException) -> bool:

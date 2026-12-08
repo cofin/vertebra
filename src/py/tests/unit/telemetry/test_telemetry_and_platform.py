@@ -17,7 +17,7 @@ import sysconfig
 import textwrap
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Generator
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Annotated, Any
@@ -1546,7 +1546,7 @@ def _live_embedded_zpages_server(
     tmp_path: Path,
     *,
     extra_env: dict[str, str] | None = None,
-) -> Iterator[tuple[str, int]]:
+) -> Generator[tuple[str, int]]:
     """Launch a live Embedded vertebra-server subprocess on loopback and tear it down via SIGTERM."""
     try:
         binary_path = find_server_binary()

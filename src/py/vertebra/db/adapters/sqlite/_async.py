@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
+from typing import TYPE_CHECKING, Any, Self, cast
 
 from vertebra._vertebra import NotFoundError
-from vertebra.db.adapters.sqlite._sync import SyncSQLiteDriver, _raise_closed
+from vertebra.db.adapters.sqlite._base import _raise_closed, _SQLiteDriverBase
+from vertebra.db.adapters.sqlite._sync import SyncSQLiteDriver
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
-from vertebra.db.adapters.sqlite.core import VALID_SQLITE_SYNCHRONOUS
 from vertebra.db.adapters.sqlite.pipeline import AsyncSQLitePipeline
 from vertebra.db.arrow import (
     ARROW_SHM_THRESHOLD_ROWS,
@@ -17,12 +17,7 @@ from vertebra.db.arrow import (
     _table_to_rows_and_cols,
     is_arrow_bulk_input,
 )
-from vertebra.db.driver import (
-    SQLITE_DIALECT_TAG,
-    AsyncDatabaseDriver,
-    InterfaceError,
-)
-from vertebra.utils.module_loader import ensure_module
+from vertebra.db.driver import AsyncDatabaseDriver
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import quote_dialect_identifier, validate_identifier
 
@@ -32,11 +27,8 @@ if TYPE_CHECKING:
 __all__ = ("AsyncSQLiteDriver",)
 
 
-class AsyncSQLiteDriver(AsyncDatabaseDriver[SQLiteConfig]):
+class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDriver[SQLiteConfig]):
     """Asynchronous SQLite WAL driver backed by native `vertebra._sqlite.AsyncSQLiteClient`."""
-
-    dialect: ClassVar[str] = "sqlite"
-    dialect_tag: ClassVar[int] = SQLITE_DIALECT_TAG
 
     __slots__ = ("_client", "_fetch_dicts", "_fetch_rows", "_fetch_value", "_run_dml")
 
@@ -45,88 +37,6 @@ class AsyncSQLiteDriver(AsyncDatabaseDriver[SQLiteConfig]):
     _fetch_rows: Callable[..., Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]]
     _fetch_value: Callable[..., Awaitable[Any]]
     _run_dml: Callable[..., Awaitable[tuple[int, int | None]]]
-
-    def __init__(
-        self,
-        config: SQLiteConfig | None = None,
-        *,
-        broker: Any = None,
-        _client: AsyncSQLiteClient | None = None,
-    ) -> None:
-        """Initialize an asynchronous SQLite driver instance."""
-        resolved = config or SQLiteConfig()
-        if resolved.synchronous not in VALID_SQLITE_SYNCHRONOUS:
-            msg = f"Invalid synchronous mode: {resolved.synchronous!r}"
-            raise ValueError(msg)
-        super().__init__(resolved, broker=broker)
-        self._bind_client(_client if _client is not None else self._create_client())
-
-    def _bind_client(self, client: AsyncSQLiteClient | None) -> None:
-        """Set the client and bind its single-call methods, or the closed-driver error when there is none."""
-        self._client = client
-        if client is None:
-            self._fetch_dicts = self._fetch_rows = self._fetch_value = self._run_dml = _raise_closed
-            return
-        self._fetch_dicts = client.fetch_dicts
-        self._fetch_rows = client.fetch_rows
-        self._fetch_value = client.fetch_value
-        self._run_dml = client.execute_dml
-
-    def _create_client(self) -> AsyncSQLiteClient:
-        """Create a new native AsyncSQLiteClient handle."""
-        native_mod = ensure_module(
-            "vertebra._sqlite",
-            package="vertebra-core[sqlite]",
-            extra="sqlite",
-        )
-        return cast(
-            "AsyncSQLiteClient",
-            native_mod.AsyncSQLiteClient(
-                path=str(self.config.path),
-                wal_mode=bool(self.config.wal_mode),
-                synchronous=str(self.config.synchronous),
-                mmap_size=int(self.config.mmap_size),
-                busy_timeout_ms=int(self.config.busy_timeout_ms),
-                max_readers=int(self.config.max_readers),
-                foreign_keys=bool(self.config.foreign_keys),
-                enable_jsonb=bool(self.config.enable_jsonb),
-            ),
-        )
-
-    def _require_client(self) -> AsyncSQLiteClient:
-        """Return the active native client or raise InterfaceError if closed."""
-        if self._client is None or self._closed:
-            msg = "SQLite driver is closed"
-            raise InterfaceError(msg)
-        return self._client
-
-    @property
-    def _config(self) -> SQLiteConfig:
-        """Return the active SQLiteConfig."""
-        return self.config
-
-    @property
-    def is_in_memory(self) -> bool:
-        """Return whether the target database is in-memory."""
-        return self.config.is_in_memory
-
-    @property
-    def in_transaction(self) -> bool:
-        """Return whether an explicit transaction is currently active."""
-        if self._client is not None:
-            return bool(self._client.in_transaction)
-        return False
-
-    @property
-    def lastrowid(self) -> int | None:
-        """Return the last captured SQLite INSERT rowid on this driver."""
-        client = self._client
-        return client.last_statement_rowid if client is not None else None
-
-    @property
-    def _sync(self) -> SyncSQLiteDriver:
-        """Return a synchronous driver sharing the underlying worker pool."""
-        return SyncSQLiteDriver(self.config, _client=self._require_client().to_sync())
 
     async def connect(self) -> Self:
         """Establish or reopen the native SQLite client connection."""
@@ -175,7 +85,6 @@ class AsyncSQLiteDriver(AsyncDatabaseDriver[SQLiteConfig]):
         **kwargs: Any,
     ) -> list[Any]:
         """Execute a `SELECT` query and hydrate rows into dictionaries or `schema_type` instances."""
-        _ = kwargs
         if schema_type is None or schema_type is dict:
             return await self._fetch_dicts(sql, parameters)
         rows, cols = await self._fetch_rows(sql, parameters)
@@ -190,7 +99,6 @@ class AsyncSQLiteDriver(AsyncDatabaseDriver[SQLiteConfig]):
         **kwargs: Any,
     ) -> Any:
         """Execute a query and return the first row, raising `NotFoundError` when 0 rows match."""
-        _ = kwargs
         if schema_type is None or schema_type is dict:
             rows = await self._fetch_dicts(sql, parameters)
         else:
@@ -210,7 +118,6 @@ class AsyncSQLiteDriver(AsyncDatabaseDriver[SQLiteConfig]):
         **kwargs: Any,
     ) -> Any | None:
         """Execute a query and return the first row or `None` when empty."""
-        _ = kwargs
         if schema_type is None or schema_type is dict:
             rows = await self._fetch_dicts(sql, parameters)
         else:
@@ -227,7 +134,6 @@ class AsyncSQLiteDriver(AsyncDatabaseDriver[SQLiteConfig]):
         **kwargs: Any,
     ) -> Any:
         """Execute a query and return the first scalar column, raising `NotFoundError` when 0 rows match."""
-        _ = kwargs
         val = await self._fetch_value(sql, parameters)
         if value_type is not None and val is not None:
             return to_value_type(val, value_type)
@@ -240,7 +146,6 @@ class AsyncSQLiteDriver(AsyncDatabaseDriver[SQLiteConfig]):
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute a query and return `(tuple_rows, column_names)`."""
-        _ = kwargs
         return await self._fetch_rows(sql, parameters)
 
     async def execute_tuples(
@@ -250,7 +155,6 @@ class AsyncSQLiteDriver(AsyncDatabaseDriver[SQLiteConfig]):
         **kwargs: Any,
     ) -> list[tuple[Any, ...]]:
         """Execute a query and return unboxed tuple rows."""
-        _ = kwargs
         return (await self._fetch_rows(sql, parameters))[0]
 
     async def execute_dml(
@@ -260,7 +164,6 @@ class AsyncSQLiteDriver(AsyncDatabaseDriver[SQLiteConfig]):
         **kwargs: Any,
     ) -> tuple[int, int | None]:
         """Execute a DML or DDL statement and atomically return `(rowcount, lastrowid)`."""
-        _ = kwargs
         return await self._run_dml(sql, parameters)
 
     async def execute(
@@ -270,7 +173,6 @@ class AsyncSQLiteDriver(AsyncDatabaseDriver[SQLiteConfig]):
         **kwargs: Any,
     ) -> int:
         """Execute a DML or DDL statement and return the affected row count."""
-        _ = kwargs
         return (await self._run_dml(sql, parameters))[0]
 
     async def execute_many(
@@ -280,7 +182,6 @@ class AsyncSQLiteDriver(AsyncDatabaseDriver[SQLiteConfig]):
         **kwargs: Any,
     ) -> int:
         """Execute a SQL statement across multiple parameter sets and return total affected rows."""
-        _ = kwargs
         if not parameter_sets:
             return 0
         cur = self._require_client().cursor()
@@ -296,7 +197,6 @@ class AsyncSQLiteDriver(AsyncDatabaseDriver[SQLiteConfig]):
         **kwargs: Any,
     ) -> ArrowCursor:
         """Execute a query asynchronously and return an ArrowCursor via zero-copy ShmRegion Arrow IPC."""
-        _ = (threshold_rows, kwargs)
         native = await self._require_client().select_to_arrow(sql, parameters)
         return native if isinstance(native, ArrowCursor) else ArrowCursor(native)
 
@@ -309,7 +209,6 @@ class AsyncSQLiteDriver(AsyncDatabaseDriver[SQLiteConfig]):
         **kwargs: Any,
     ) -> AsyncIterator[Any]:
         """Execute a query asynchronously and yield Arrow record batches."""
-        _ = kwargs
         cursor = await self.select_to_arrow(sql, parameters)
         table = cursor.to_arrow_table()
         chunk = max(1, int(batch_size))
@@ -325,7 +224,6 @@ class AsyncSQLiteDriver(AsyncDatabaseDriver[SQLiteConfig]):
         **kwargs: Any,
     ) -> int:
         """Bulk-ingest an Arrow C stream/array, `ArrowCursor`, IPC bytes, or row sequence into `table_name`."""
-        _ = kwargs
         validate_identifier(table_name, "table_name", allow_dots=True)
         col_list: list[str] | None = None
         if columns is not None:
@@ -408,3 +306,24 @@ class AsyncSQLiteDriver(AsyncDatabaseDriver[SQLiteConfig]):
         """Return the last inserted SQLite rowid asynchronously."""
         raw_id = self._require_client().last_insert_rowid
         return int(raw_id) if raw_id > 0 else None
+
+    @property
+    def _sync(self) -> SyncSQLiteDriver:
+        """Return a synchronous driver sharing the underlying worker pool."""
+        return SyncSQLiteDriver(self.config, _client=self._require_client().to_sync())
+
+    def _bind_client(self, client: AsyncSQLiteClient | None) -> None:
+        """Set the client and bind its single-call methods, or the closed-driver error when there is none."""
+        self._client = client
+        if client is None:
+            self._fetch_dicts = self._fetch_rows = self._fetch_value = self._run_dml = _raise_closed
+            return
+        self._fetch_dicts = client.fetch_dicts
+        self._fetch_rows = client.fetch_rows
+        self._fetch_value = client.fetch_value
+        self._run_dml = client.execute_dml
+
+    def _create_client(self) -> AsyncSQLiteClient:
+        """Create a new native AsyncSQLiteClient handle."""
+        native_mod = self._load_native_module()
+        return cast("AsyncSQLiteClient", native_mod.AsyncSQLiteClient(**self._client_kwargs()))

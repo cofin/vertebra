@@ -9,6 +9,7 @@ from vertebra.db.driver._resp import (
     NON_KEY_COMMANDS,
     ClusterRedirect,
     PubSubMessage,
+    is_resp_auth_rejection,
 )
 from vertebra.db.driver._resp import (
     crc16_xmodem as _shared_crc16_xmodem,
@@ -37,26 +38,7 @@ __all__ = (
     "hash_slot",
     "is_redis_auth_rejection",
     "parse_cluster_redirect",
-    "redis_hash_slot",
 )
-
-
-def _reject_memory_url(url: str) -> None:
-    """Validate that the given URL is a supported Redis scheme."""
-    if url.startswith("memory://"):
-        msg = "Redis driver does not support memory:// URLs"
-        raise ImproperConfigurationError(msg)
-    if url.startswith("valkey://") or url.startswith("valkeys://"):
-        msg = "valkey:// URLs are not supported by the Redis driver; use vertebra.db.adapters.valkey instead."
-        raise ImproperConfigurationError(msg)
-
-
-def _normalize_nodes(nodes: Sequence[tuple[str, int] | str]) -> list[tuple[str, int]]:
-    """Normalize (host, port) or 'host:port' node descriptors into (host, port) pairs."""
-    return [
-        (node[0], int(node[1])) if isinstance(node, (tuple, list)) else (node.split(":")[0], int(node.split(":")[1]))
-        for node in nodes
-    ]
 
 
 class RedisCore:
@@ -72,11 +54,6 @@ class RedisCore:
         """Compute the Redis Cluster hash slot (0..16383) for a given key string or bytes."""
         return _shared_hash_slot(key, native_module="vertebra._redis")
 
-    @classmethod
-    def redis_hash_slot(cls, key: str | bytes) -> int:
-        """Alias for hash_slot matching the C-extension export name."""
-        return cls.hash_slot(key)
-
     @staticmethod
     def parse_cluster_redirect(error_message: str | bytes) -> ClusterRedirect | None:
         """Parse a Redis Cluster MOVED or ASK redirection error."""
@@ -85,17 +62,7 @@ class RedisCore:
 
 def is_redis_auth_rejection(exc: BaseException) -> bool:
     """Return True when `exc` represents a Redis authentication rejection."""
-    detail = str(exc).upper()
-    return (
-        "WRONGPASS" in detail
-        or "NOAUTH" in detail
-        or "UNAUTH" in detail
-        or "ERRAUTH" in detail
-        or "AUTHENTICATIONFAILED" in detail
-        or "AUTHENTICATION FAILED" in detail
-        or "INVALID USERNAME-PASSWORD PAIR" in detail
-        or "AUTH FAILED" in detail
-    )
+    return is_resp_auth_rejection(exc)
 
 
 def build_redis_client_kwargs(
@@ -130,5 +97,22 @@ def build_redis_client_kwargs(
 
 crc16_xmodem = RedisCore.crc16_xmodem
 hash_slot = RedisCore.hash_slot
-redis_hash_slot = RedisCore.redis_hash_slot
 parse_cluster_redirect = RedisCore.parse_cluster_redirect
+
+
+def _reject_memory_url(url: str) -> None:
+    """Validate that the given URL is a supported Redis scheme."""
+    if url.startswith("memory://"):
+        msg = "Redis driver does not support memory:// URLs"
+        raise ImproperConfigurationError(msg)
+    if url.startswith("valkey://") or url.startswith("valkeys://"):
+        msg = "valkey:// URLs are not supported by the Redis driver; use vertebra.db.adapters.valkey instead."
+        raise ImproperConfigurationError(msg)
+
+
+def _normalize_nodes(nodes: Sequence[tuple[str, int] | str]) -> list[tuple[str, int]]:
+    """Normalize (host, port) or 'host:port' node descriptors into (host, port) pairs."""
+    return [
+        (node[0], int(node[1])) if isinstance(node, (tuple, list)) else (node.split(":")[0], int(node.split(":")[1]))
+        for node in nodes
+    ]

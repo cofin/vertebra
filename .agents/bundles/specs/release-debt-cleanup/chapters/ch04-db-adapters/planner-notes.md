@@ -40,7 +40,7 @@
 
 ## Task Summaries
 
-- `t01`: One `normalize_tls_profile` and one dialer-aware `build_dialer_driver` in `db/adapters/_config.py`.
+- `t01`: One `normalize_tls_profile` and one dialer-aware `build_dialer_driver` in `db/driver/_common.py`.
 - `t02`: `_MySQLDriverBase` for identical no-I/O members plus typed `SyncMySQLClient`/`AsyncMySQLClient`, probe removal, and `_ = kwargs` cleanup.
 - `t04`: Split `MySQLConfig.__post_init__` into named steps; config coercion stays.
 - `t05`: `_MSSQLDriverBase`, typed MSSQL client, probes and `_ = kwargs` gone.
@@ -48,16 +48,16 @@
 - `t08`: Break `build_native_client_options` and `_resolve_targets` into per-concern steps.
 - `t09`: Pure move of DSN parsers to `postgres/_dsn.py`.
 - `t10`: `_OracleDriverBase` and `_OraclePoolBase`, typed Oracle native objects, always-None TNS encoder probes dropped in `oracle/core.py`, `oracle_test_doubles.py` updated (depends on `t01`).
-- `t12`: `db/adapters/_gcp.py` for shared BigQuery and Spanner hydration, embedding, and tool helpers.
+- `t12`: `db/driver/_gcp.py` for shared BigQuery and Spanner hydration, embedding, and tool helpers.
 - `t13`: `_BigQueryDriverBase`.
 - `t14`: `_SpannerDriverBase`, generic `run_in_transaction[T]`, 20 casts gone.
-- `t15`: `db/adapters/_queue_rows.py` for SQL queue row helpers.
+- `t15`: `db/driver/_queue_rows.py` for SQL queue row helpers.
 - `t16`: Pure move of FarmHash to `spanner/_farmhash.py`, the single copy ch05 imports.
 - `t17`: Pure move splitting `spanner/queue.py` into `_queue_schema.py`, `_queue_sql.py`, and stores.
 - `t18`: DuckDB secret-aware wrappers bound once in `_bind_client` plus `_DuckDBDriverBase`; bench before and after.
 - `t20`: `_SQLiteDriverBase`; config coercion stays; bench before and after.
-- `t21`: `db/adapters/_resp_driver.py` with `_RESPDriverBase`, `_SyncRESPDriverBase`, and `_AsyncRESPDriverBase` across all four Redis and Valkey drivers.
-- `t23`: `db/adapters/_resp_notify.py` and one channel-type guard helper.
+- `t21`: `db/driver/_resp_driver.py` with `_RESPDriverBase`, `_SyncRESPDriverBase`, and `_AsyncRESPDriverBase` across all four Redis and Valkey drivers.
+- `t23`: `db/driver/_resp_notify.py` and one channel-type guard helper.
 - `t24`: Private bases for pipeline twins in mysql, mssql, oracle, duckdb, sqlite.
 - `t25`–`t28`: Concrete `file:line` cuts across Postgres pipeline/events/notify/arrow/change_stream/types, Spanner transactions/change_stream/mutations, Oracle notify/embeddings, and DataFusion (`bigquery/object_tables.py` audited clean and excluded).
 - `t29`–`t30`: Concrete R2 exception narrowings across SQL and other engines (`postgres/options.py`, `oracle/{config,core}.py`, `mysql/_{sync,async}.py`, `bigquery/_{sync,async}.py`, `duckdb/_async.py`, `_resp_notify.py`) plus keep-list verification.
@@ -72,7 +72,7 @@
 ## Root Spec Issues
 
 - `valkey/core.py::Resp3Parser` stays as a public utility; no register row is needed.
-- New shared RESP and queue modules live under `db/adapters/` (`_config.py`, `_queue_rows.py`, `_gcp.py`, `_resp_driver.py`, `_resp_notify.py`) because `db/driver/` belongs to ch03 and `framework/` belongs to ch02.
+- New shared RESP and queue modules live under `db/adapters/` (`_queue_rows.py`, `_gcp.py`, `_resp_driver.py`, `_resp_notify.py`) because `db/driver/` belongs to ch03 and `framework/` belongs to ch02.
 - All `34` tasks are `pending` (`0` blocked, `0` deferred) at `plan_revision: 2` (`plan_commit: a75234db`).
 
 ## Open Questions

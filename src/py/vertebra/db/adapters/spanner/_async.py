@@ -5,24 +5,20 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import Any, ClassVar, Literal, Protocol, Self
+from typing import Any, Literal, Protocol, Self, overload
 
-import msgspec
 from anyio import CancelScope
 
 from vertebra._vertebra import (
-    LeaseBroker,
     NotFoundError,
     NotSupportedError,
     SpannerAbortedError,
 )
 from vertebra.db._staging import ObjectStoreStaging
-from vertebra.db.adapters.spanner.config import (
-    SPANNER_GOOGLESQL_DIALECT_TAG,
-    SpannerConfig,
-)
+from vertebra.db.adapters.spanner._base import _SpannerDriverBase
+from vertebra.db.adapters.spanner.config import SpannerConfig
 from vertebra.db.adapters.spanner.core import SpannerCore
 from vertebra.db.adapters.spanner.mutations import (
     Mutation,
@@ -36,7 +32,6 @@ from vertebra.db.adapters.spanner.transactions import (
 )
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, is_arrow_bulk_input
 from vertebra.db.driver._async import AsyncDatabaseDriver
-from vertebra.telemetry.db_propagation import SqlTracePropagator
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.serializers import encode_json
 from vertebra.utils.text import validate_identifier
@@ -274,10 +269,11 @@ class AsyncSpannerClientProtocol(Protocol):
         ...
 
 
-class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
+class AsyncSpannerDriver(
+    _SpannerDriverBase[AsyncSpannerClientProtocol],
+    AsyncDatabaseDriver[SpannerConfig],
+):
     """Asynchronous pure-Rust Google Cloud Spanner v1 driver."""
-
-    dialect_tag: ClassVar[int] = SPANNER_GOOGLESQL_DIALECT_TAG
 
     __slots__ = (
         "_active_transaction",
@@ -287,70 +283,7 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
         "dialect",
     )
 
-    def __init__(
-        self,
-        config: SpannerConfig | str | None = None,
-        *,
-        broker: LeaseBroker | None = None,
-        statement_cache: Any | None = None,
-        propagator: SqlTracePropagator | None = None,
-        client: AsyncSpannerClientProtocol | None = None,
-        **overrides: Any,
-    ) -> None:
-        _ = statement_cache
-        if isinstance(config, str):
-            resolved = SpannerConfig.from_dsn(config, **overrides)
-        elif isinstance(config, SpannerConfig):
-            resolved = msgspec.structs.replace(config, **overrides) if overrides else config
-        else:
-            dsn = overrides.pop("dsn", None)
-            if isinstance(dsn, str) and dsn.startswith(("spanner", "spangres")):
-                resolved = SpannerConfig.from_dsn(dsn, **overrides)
-            else:
-                resolved = SpannerConfig(**overrides)
-
-        resolved_broker = broker or resolved.broker or LeaseBroker(max(1, resolved.pool_size * 4))
-        super().__init__(resolved, broker=resolved_broker)
-        self.dialect: Literal["googlesql", "spangres"] = resolved.dialect
-        self._propagator: SqlTracePropagator = propagator or SqlTracePropagator()
-        self._client: AsyncSpannerClientProtocol | None = client
-        self._last_commit_stats: dict[str, Any] = {}
-        self._active_transaction: AsyncSpannerTransaction | None = None
-
-    @property
-    def active_transaction(self) -> AsyncSpannerTransaction | None:
-        """Return the currently active interactive `ReadWrite` transaction, if any."""
-        return self._active_transaction
-
-    @property
-    def transaction_id(self) -> bytes | None:
-        """Return the active interactive transaction identifier bytes, if inside a transaction."""
-        return self._active_transaction.transaction_id if self._active_transaction is not None else None
-
-    @property
-    def project_id(self) -> str:
-        """Return the effective Google Cloud project ID."""
-        return self.config.effective_project_id()
-
-    @property
-    def instance_id(self) -> str:
-        """Return the effective Cloud Spanner instance ID."""
-        return self.config.effective_instance_id()
-
-    @property
-    def database_id(self) -> str:
-        """Return the effective Cloud Spanner database ID."""
-        return self.config.effective_database_id()
-
-    @property
-    def database_uri(self) -> str:
-        """Return the canonical `projects/{p}/instances/{i}/databases/{d}` resource URI."""
-        return self.config.database_uri
-
-    @property
-    def last_commit_stats(self) -> dict[str, Any]:
-        """Return commit timestamp and mutation count from the last write operation."""
-        return dict(self._last_commit_stats)
+    _active_transaction: AsyncSpannerTransaction | None
 
     async def connect(self) -> Self:
         """Initialize the underlying Rust `AsyncSpannerClient` channel pool."""
@@ -374,24 +307,6 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
             self._active_transaction = None
             self._client = None
             self._closed = True
-
-    async def _open_rw_transaction(
-        self,
-        *,
-        transaction_tag: str | None = None,
-        previous_transaction_id: bytes | None = None,
-        max_commit_delay_ms: int | None = None,
-        exclude_txn_from_change_streams: bool = False,
-    ) -> AsyncSpannerTransaction:
-        client = self._ensure_client()
-        effective_delay = max_commit_delay_ms if max_commit_delay_ms is not None else self.config.max_commit_delay_ms
-        handle = await client.begin_read_write_transaction(
-            transaction_tag,
-            previous_transaction_id,
-            exclude_txn_from_change_streams,
-            effective_delay,
-        )
-        return AsyncSpannerTransaction(self, handle, transaction_tag=transaction_tag)
 
     async def begin(
         self,
@@ -433,7 +348,7 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
         transaction_tag: str | None = None,
         max_commit_delay_ms: int | None = None,
         exclude_txn_from_change_streams: bool = False,
-    ) -> AsyncIterator[Self]:
+    ) -> AsyncGenerator[Self]:
         """Execute a single-attempt block inside an interactive Spanner `ReadWrite` transaction."""
         if self._active_transaction is not None:
             msg = "Nested Spanner ReadWrite transactions are not supported"
@@ -465,7 +380,6 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
         multi_use: bool = True,
     ) -> AsyncSpannerSnapshot:
         """Create a lock-free `ReadOnly` `AsyncSpannerSnapshot` bound to `staleness`."""
-        _ = multi_use
         return AsyncSpannerSnapshot(self, staleness or StalenessBound.strong())
 
     def cursor(
@@ -492,27 +406,6 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
             lazy_begin=lazy_begin,
         )
 
-    def _encode_parameters(self, parameters: Any) -> str | None:
-        return SpannerCore.encode_parameters_json(parameters, dialect=self.dialect)
-
-    async def _execute_cursor(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        staleness: StalenessBound | None = None,
-        request_tag: str | None = None,
-        transaction_tag: str | None = None,
-    ) -> AsyncSpannerCursorProtocol:
-        cursor = self.cursor(
-            staleness=staleness,
-            request_tag=request_tag,
-            transaction_tag=transaction_tag,
-        )
-        annotated = SpannerCore.annotate_sql_with_trace(sql, self._propagator)
-        await cursor.execute(annotated, parameters or ())
-        return cursor
-
     async def execute(
         self,
         sql: str,
@@ -523,7 +416,6 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
         **kwargs: Any,
     ) -> int:
         """Execute a DML or DDL statement asynchronously and return the affected row count."""
-        _ = kwargs
         cursor = await self._execute_cursor(
             sql,
             parameters,
@@ -545,7 +437,6 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
         **kwargs: Any,
     ) -> int:
         """Execute `sql` across multiple parameter sets asynchronously via `ExecuteBatchDml`."""
-        _ = kwargs
         if not parameter_sets:
             return 0
         statements = [(sql, params) for params in parameter_sets]
@@ -631,7 +522,6 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute a query asynchronously and return `(tuple_rows, column_names)`."""
-        _ = kwargs
         cursor = await self._execute_cursor(
             sql,
             parameters,
@@ -715,21 +605,47 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
             return to_value_type(val, value_type)
         return val
 
-    async def run_in_transaction(
+    @overload
+    async def run_in_transaction[T](
         self,
-        fn: Callable[[AsyncSpannerTransaction], Any],
+        fn: Callable[[AsyncSpannerTransaction], Awaitable[T]],
         *,
         max_attempts: int = 5,
         transaction_tag: str | None = None,
         tag: str | None = None,
         max_commit_delay_ms: int | None = None,
         exclude_txn_from_change_streams: bool = False,
-    ) -> Any:
+    ) -> T: ...
+
+    @overload
+    async def run_in_transaction[T](
+        self,
+        fn: Callable[[AsyncSpannerTransaction], T],
+        *,
+        max_attempts: int = 5,
+        transaction_tag: str | None = None,
+        tag: str | None = None,
+        max_commit_delay_ms: int | None = None,
+        exclude_txn_from_change_streams: bool = False,
+    ) -> T: ...
+
+    async def run_in_transaction[T](
+        self,
+        fn: Callable[[AsyncSpannerTransaction], Awaitable[T] | T],
+        *,
+        max_attempts: int = 5,
+        transaction_tag: str | None = None,
+        tag: str | None = None,
+        max_commit_delay_ms: int | None = None,
+        exclude_txn_from_change_streams: bool = False,
+    ) -> T:
         """Execute an async or sync `fn(tx)` inside an interactive `ReadWrite` transaction with abort retry."""
         effective_tag = transaction_tag or (tag if tag else None)
         attempts = max(1, int(max_attempts))
         previous_transaction_id: bytes | None = None
-        for attempt in range(1, attempts + 1):
+        attempt = 0
+        while True:
+            attempt += 1
             tx = await self._open_rw_transaction(
                 transaction_tag=effective_tag,
                 previous_transaction_id=previous_transaction_id,
@@ -738,7 +654,10 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
             )
             try:
                 maybe_coro = fn(tx)
-                result = await maybe_coro if hasattr(maybe_coro, "__await__") else maybe_coro
+                if inspect.isawaitable(maybe_coro):
+                    result: T = await maybe_coro
+                else:
+                    result = maybe_coro
                 if tx.is_active:
                     await tx.commit()
                 return result
@@ -753,7 +672,6 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
                 with CancelScope(shield=True), contextlib.suppress(Exception):
                     await tx.rollback()
                 raise
-        return None
 
     async def apply_mutations(
         self,
@@ -902,7 +820,6 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
         **kwargs: Any,
     ) -> ArrowCursor:
         """Execute an async parallel `PartitionQuery` + Data Boost read into an `ArrowCursor`."""
-        _ = kwargs
         query_sql = SpannerCore.build_select_sql_if_table(sql)
         bound = staleness or StalenessBound.strong()
         client = self._ensure_client()
@@ -947,7 +864,6 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
         **kwargs: Any,
     ) -> int:
         """Asynchronously bulk-load an Arrow C Data Interface producer, `ArrowCursor`, or row sequence."""
-        _ = kwargs
         validate_identifier(table_name, "table_name", allow_dots=True)
         col_list: list[str] | None = None
         if columns is not None:
@@ -1067,3 +983,39 @@ class AsyncSpannerDriver(AsyncDatabaseDriver[SpannerConfig]):
             self._client = created
             return created
         return self._client
+
+    async def _open_rw_transaction(
+        self,
+        *,
+        transaction_tag: str | None = None,
+        previous_transaction_id: bytes | None = None,
+        max_commit_delay_ms: int | None = None,
+        exclude_txn_from_change_streams: bool = False,
+    ) -> AsyncSpannerTransaction:
+        client = self._ensure_client()
+        effective_delay = max_commit_delay_ms if max_commit_delay_ms is not None else self.config.max_commit_delay_ms
+        handle = await client.begin_read_write_transaction(
+            transaction_tag,
+            previous_transaction_id,
+            exclude_txn_from_change_streams,
+            effective_delay,
+        )
+        return AsyncSpannerTransaction(self, handle, transaction_tag=transaction_tag)
+
+    async def _execute_cursor(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        staleness: StalenessBound | None = None,
+        request_tag: str | None = None,
+        transaction_tag: str | None = None,
+    ) -> AsyncSpannerCursorProtocol:
+        cursor = self.cursor(
+            staleness=staleness,
+            request_tag=request_tag,
+            transaction_tag=transaction_tag,
+        )
+        annotated = SpannerCore.annotate_sql_with_trace(sql, self._propagator)
+        await cursor.execute(annotated, parameters or ())
+        return cursor

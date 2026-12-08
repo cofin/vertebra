@@ -21,7 +21,7 @@ from vertebra.db.arrow import ArrowCursor
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Sequence
 
     import pytest
 
@@ -658,7 +658,7 @@ def _serve_copy_connection(
 
 
 @contextlib.contextmanager
-def _running_copy_peer(state: _CopyPeerState | None = None) -> Iterator[tuple[int, _CopyPeerState]]:
+def _running_copy_peer(state: _CopyPeerState | None = None) -> Generator[tuple[int, _CopyPeerState]]:
     """Run a multi-connection loopback PostgreSQL v3 peer returning (port, state)."""
     peer_state = state if state is not None else _CopyPeerState()
     pipe = os.pipe()
@@ -786,7 +786,7 @@ def _build_arrow_source(shape: str) -> Any:
 
 
 @contextlib.contextmanager
-def _forbid_row_materialization(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _forbid_row_materialization(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """Intercept pyarrow C-extension and ArrowCursor row/dict conversion methods and fail if called."""
 
     def _boom(*_args: Any, **_kwargs: Any) -> Any:
@@ -1338,7 +1338,7 @@ def _serve_sync_arrow_conn(conn: socket.socket, conn_id: int, state: _SyncArrowP
 @contextlib.contextmanager
 def _running_sync_arrow_peer(
     state: _SyncArrowPeerState | None = None,
-) -> Iterator[tuple[int, _SyncArrowPeerState]]:
+) -> Generator[tuple[int, _SyncArrowPeerState]]:
     """Run a multi-connection loopback PostgreSQL v3 peer for SyncPostgresClient Arrow tests."""
     peer = state or _SyncArrowPeerState()
     stop = threading.Event()

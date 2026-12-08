@@ -31,7 +31,6 @@ __all__ = (
 )
 
 PG_JSONB_TEXT: Final[int] = 3802
-_PRIMITIVE_PARAM_TYPES: Final[frozenset[type]] = frozenset((int, str, float, bool, bytes, type(None)))
 
 
 class CompiledPostgresBinds(msgspec.Struct, frozen=True):
@@ -40,24 +39,6 @@ class CompiledPostgresBinds(msgspec.Struct, frozen=True):
     sql: str
     params: tuple[Any, ...]
     style: str
-
-
-@functools.cache
-def _resolve_native_compile_binds() -> Callable[
-    [str, Sequence[Any] | Mapping[str, Any] | None],
-    tuple[str, tuple[Any, ...]],
-]:
-    """Resolve and cache ``vertebra._postgres.compile_binds``."""
-    native_mod: Any = ensure_module(
-        "vertebra._postgres",
-        package="vertebra-core[postgres]",
-        extra="postgres",
-    )
-    compile_binds: Callable[
-        [str, Sequence[Any] | Mapping[str, Any] | None],
-        tuple[str, tuple[Any, ...]],
-    ] = native_mod.compile_binds
-    return compile_binds
 
 
 def normalize_postgres_parameter(value: Any) -> Any:
@@ -153,6 +134,27 @@ def compile_postgres_binds(
         style = "pyformat"
 
     return CompiledPostgresBinds(sql=compiled_sql, params=normalized_params, style=style)
+
+
+_PRIMITIVE_PARAM_TYPES: Final[frozenset[type]] = frozenset((int, str, float, bool, bytes, type(None)))
+
+
+@functools.cache
+def _resolve_native_compile_binds() -> Callable[
+    [str, Sequence[Any] | Mapping[str, Any] | None],
+    tuple[str, tuple[Any, ...]],
+]:
+    """Resolve and cache ``vertebra._postgres.compile_binds``."""
+    native_mod: Any = ensure_module(
+        "vertebra._postgres",
+        package="vertebra-core[postgres]",
+        extra="postgres",
+    )
+    compile_binds: Callable[
+        [str, Sequence[Any] | Mapping[str, Any] | None],
+        tuple[str, tuple[Any, ...]],
+    ] = native_mod.compile_binds
+    return compile_binds
 
 
 def _copy_json_container(value: Any) -> Any:

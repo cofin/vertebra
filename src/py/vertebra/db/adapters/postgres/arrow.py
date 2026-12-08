@@ -10,7 +10,7 @@ from vertebra.db.driver import DataError
 from vertebra.utils.module_loader import ensure_pyarrow
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Generator, Iterator, Sequence
+    from collections.abc import AsyncGenerator, Generator, Sequence
 
     from vertebra._postgres import AsyncPostgresClient, SyncPostgresClient
 
@@ -33,7 +33,7 @@ def iter_arrow_ipc_batches(
     *,
     max_rows: int = DEFAULT_ARROW_COPY_MAX_ROWS,
     max_bytes: int = DEFAULT_ARROW_COPY_MAX_BYTES,
-) -> Iterator[bytes]:
+) -> Generator[bytes, None, None]:
     """Yield bounded self-contained Arrow IPC stream chunks without materializing Python rows.
 
     Args:
@@ -60,7 +60,7 @@ async def aiter_arrow_ipc_batches(
     *,
     max_rows: int = DEFAULT_ARROW_COPY_MAX_ROWS,
     max_bytes: int = DEFAULT_ARROW_COPY_MAX_BYTES,
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes, None]:
     """Asynchronously yield bounded self-contained Arrow IPC stream chunks without row materialization.
 
     Args:
@@ -104,26 +104,12 @@ async def aiter_arrow_ipc_batches(
                     msg = "empty asynchronous Arrow source does not expose a pyarrow.Schema"
                     raise DataError(msg)
         finally:
-            aclose_fn = getattr(ait, "aclose", None)
-            if callable(aclose_fn):
-                with contextlib.suppress(Exception):
-                    maybe_awaitable = aclose_fn()
-                    if inspect.isawaitable(maybe_awaitable):
-                        await maybe_awaitable
+            await _aclose_async_iter(ait)
         return
 
     with contextlib.closing(_iter_sync_chunks(pa, source, max_rows=max_rows, max_bytes=max_bytes)) as chunks:
         for chunk in chunks:
             yield chunk
-
-
-def _supports_arrow_c_interface(source: Any) -> bool:
-    """Return True when source exposes the Arrow C Data / C Stream Interface or raw capsules."""
-    if hasattr(source, "__arrow_c_stream__") or hasattr(source, "__arrow_c_array__"):
-        return True
-    if type(source).__name__ == "PyCapsule":
-        return True
-    return isinstance(source, tuple) and len(source) == 2 and all(type(item).__name__ == "PyCapsule" for item in source)
 
 
 def load_arrow_sync(
@@ -181,10 +167,98 @@ def load_arrow_sync(
             raise
         return int(row_count)
     finally:
-        close_fn = getattr(batches, "close", None)
-        if callable(close_fn):
+        batches.close()
+
+
+async def load_arrow_async(
+    client: AsyncPostgresClient,
+    table_name: str,
+    source: Any,
+    *,
+    columns: Sequence[str] | None = None,
+    schema_name: str | None = None,
+) -> int:
+    """Stream an Arrow source into PostgreSQL binary `COPY ... FROM STDIN` asynchronously.
+
+    Args:
+        client: Asynchronous native PostgreSQL client exposing `load_from_arrow` and `copy_from_arrow`.
+        table_name: Target PostgreSQL table identifier (literal when `schema_name` is supplied,
+            otherwise validated `table` or `schema.table`).
+        source: Arrow table, batch, reader, `ArrowCursor`, IPC buffer, C-stream/C-array provider, or
+            async batch iterable.
+        columns: Optional explicit ordered sequence of target column names.
+        schema_name: Optional literal target PostgreSQL schema name.
+
+    Returns:
+        Number of copied rows reported by PostgreSQL `CommandComplete`.
+    """
+    if hasattr(source, "__aiter__"):
+        return await _load_async_iterable_arrow(
+            client,
+            table_name,
+            source,
+            columns=columns,
+            schema_name=schema_name,
+        )
+
+    if _supports_arrow_c_interface(source):
+        return int(
+            await client.load_from_arrow(
+                table_name,
+                source,
+                columns=columns,
+                schema_name=schema_name,
+            )
+        )
+
+    batches = aiter_arrow_ipc_batches(source)
+    try:
+        try:
+            first_batch_ipc = await anext(batches)
+        except StopAsyncIteration as exc:
+            msg = "Arrow IPC batch iterator produced no schema payload"
+            raise DataError(msg) from exc
+
+        copy_in = await client.copy_from_arrow(
+            table_name,
+            first_batch_ipc,
+            columns=columns,
+            schema_name=schema_name,
+        )
+        try:
+            async for batch_ipc in batches:
+                await copy_in.write_arrow_ipc(batch_ipc)
+            row_count = await copy_in.finish()
+        except BaseException:
             with contextlib.suppress(Exception):
-                close_fn()
+                await copy_in.aclose()
+            raise
+        return int(row_count)
+    finally:
+        await batches.aclose()
+
+
+_VTBARROW_MAGIC: Final[bytes] = b"VTBARROW"
+_VTBARROW_HEADER_SIZE: Final[int] = 16
+
+
+async def _aclose_async_iter(ait: Any) -> None:
+    """Close an arbitrary asynchronous iterator when it exposes an ``aclose`` hook."""
+    aclose_fn = getattr(ait, "aclose", None)
+    if callable(aclose_fn):
+        with contextlib.suppress(Exception):
+            maybe_awaitable = aclose_fn()
+            if inspect.isawaitable(maybe_awaitable):
+                await maybe_awaitable
+
+
+def _supports_arrow_c_interface(source: Any) -> bool:
+    """Return True when source exposes the Arrow C Data / C Stream Interface or raw capsules."""
+    if hasattr(source, "__arrow_c_stream__") or hasattr(source, "__arrow_c_array__"):
+        return True
+    if type(source).__name__ == "PyCapsule":
+        return True
+    return isinstance(source, tuple) and len(source) == 2 and all(type(item).__name__ == "PyCapsule" for item in source)
 
 
 async def _load_async_iterable_arrow(
@@ -276,89 +350,7 @@ async def _load_async_iterable_arrow(
                 await copy_in.aclose()
         raise
     finally:
-        aclose_fn = getattr(ait, "aclose", None)
-        if callable(aclose_fn):
-            with contextlib.suppress(Exception):
-                maybe_awaitable = aclose_fn()
-                if inspect.isawaitable(maybe_awaitable):
-                    await maybe_awaitable
-
-
-async def load_arrow_async(
-    client: AsyncPostgresClient,
-    table_name: str,
-    source: Any,
-    *,
-    columns: Sequence[str] | None = None,
-    schema_name: str | None = None,
-) -> int:
-    """Stream an Arrow source into PostgreSQL binary `COPY ... FROM STDIN` asynchronously.
-
-    Args:
-        client: Asynchronous native PostgreSQL client exposing `load_from_arrow` and `copy_from_arrow`.
-        table_name: Target PostgreSQL table identifier (literal when `schema_name` is supplied,
-            otherwise validated `table` or `schema.table`).
-        source: Arrow table, batch, reader, `ArrowCursor`, IPC buffer, C-stream/C-array provider, or
-            async batch iterable.
-        columns: Optional explicit ordered sequence of target column names.
-        schema_name: Optional literal target PostgreSQL schema name.
-
-    Returns:
-        Number of copied rows reported by PostgreSQL `CommandComplete`.
-    """
-    if hasattr(source, "__aiter__"):
-        return await _load_async_iterable_arrow(
-            client,
-            table_name,
-            source,
-            columns=columns,
-            schema_name=schema_name,
-        )
-
-    if _supports_arrow_c_interface(source):
-        return int(
-            await client.load_from_arrow(
-                table_name,
-                source,
-                columns=columns,
-                schema_name=schema_name,
-            )
-        )
-
-    batches = aiter_arrow_ipc_batches(source)
-    try:
-        try:
-            first_batch_ipc = await anext(batches)
-        except StopAsyncIteration as exc:
-            msg = "Arrow IPC batch iterator produced no schema payload"
-            raise DataError(msg) from exc
-
-        copy_in = await client.copy_from_arrow(
-            table_name,
-            first_batch_ipc,
-            columns=columns,
-            schema_name=schema_name,
-        )
-        try:
-            async for batch_ipc in batches:
-                await copy_in.write_arrow_ipc(batch_ipc)
-            row_count = await copy_in.finish()
-        except BaseException:
-            with contextlib.suppress(Exception):
-                await copy_in.aclose()
-            raise
-        return int(row_count)
-    finally:
-        aclose_fn = getattr(batches, "aclose", None)
-        if callable(aclose_fn):
-            with contextlib.suppress(Exception):
-                maybe_awaitable = aclose_fn()
-                if inspect.isawaitable(maybe_awaitable):
-                    await maybe_awaitable
-
-
-_VTBARROW_MAGIC: Final[bytes] = b"VTBARROW"
-_VTBARROW_HEADER_SIZE: Final[int] = 16
+        await _aclose_async_iter(ait)
 
 
 def _validate_limits(max_rows: int, max_bytes: int) -> None:

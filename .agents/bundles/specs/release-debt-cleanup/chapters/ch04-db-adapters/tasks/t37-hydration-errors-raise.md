@@ -6,17 +6,17 @@ title: "Let row and notification hydration errors raise"
 description: "Remove the swallow-and-retry ladder in _gcp.hydrate_query_rows and the except-Exception-pass blocks in _resp_notify._hydrate_payload."
 worksheet_format: compact
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: regression_tdd
 depends_on:
   - "ch04-db-adapters:t36"
 read_set:
-  - "src/py/vertebra/db/adapters/_gcp.py::hydrate_query_rows"
-  - src/py/vertebra/db/adapters/_resp_notify.py
+  - "src/py/vertebra/db/driver/_gcp.py::hydrate_query_rows"
+  - src/py/vertebra/db/driver/_resp_notify.py
 files:
-  - src/py/vertebra/db/adapters/_gcp.py
-  - src/py/vertebra/db/adapters/_resp_notify.py
+  - src/py/vertebra/db/driver/_gcp.py
+  - src/py/vertebra/db/driver/_resp_notify.py
   - src/py/tests/unit/db/test_bigquery.py
   - src/py/tests/unit/db/test_redis_valkey_resp3.py
   - CHANGELOG.md
@@ -33,13 +33,13 @@ claimed_at: null
 blocked_reason: null
 unblock_condition: null
 next_step: null
-last_verified_at: null
-last_verified_commit: null
-last_reviewed_commit: null
+last_verified_at: "2026-12-06T19:40:00Z"
+last_verified_commit: b54ed2dc
+last_reviewed_commit: 5f5ca22b
 verification_evidence: null
 created_at: "2026-12-06T02:10:00Z"
-updated_at: "2026-12-06T03:45:00Z"
-commit: null
+updated_at: "2026-12-06T19:58:00Z"
+commit: b54ed2dc
 sources:
   - id: scout-db-adapters
     resource: .agents/bundles/specs/release-debt-cleanup/research/scout-db-adapters.md
@@ -86,7 +86,7 @@ Stop hiding hydration failures under approved PA-31. Class `behavior_change`, pu
 
 ```bash
 uv run --no-sync pytest src/py/tests/unit/db/test_bigquery.py src/py/tests/unit/db/test_spanner.py src/py/tests/unit/db/test_redis_valkey_resp3.py -q --tb=short
-uv run --no-sync ruff check src/py/vertebra/db/adapters/_gcp.py src/py/vertebra/db/adapters/_resp_notify.py && uv run --no-sync ruff format --check src/py/vertebra/db/adapters/_gcp.py src/py/vertebra/db/adapters/_resp_notify.py && uv run --no-sync mypy src/py/vertebra/db/adapters/_gcp.py src/py/vertebra/db/adapters/_resp_notify.py
+uv run --no-sync ruff check src/py/vertebra/db/driver/_gcp.py src/py/vertebra/db/driver/_resp_notify.py && uv run --no-sync ruff format --check src/py/vertebra/db/driver/_gcp.py src/py/vertebra/db/driver/_resp_notify.py && uv run --no-sync mypy src/py/vertebra/db/driver/_gcp.py src/py/vertebra/db/driver/_resp_notify.py
 ```
 
 ## Acceptance Criteria
