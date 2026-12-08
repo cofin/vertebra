@@ -356,7 +356,7 @@ def _load_aesgcm_class() -> Any:
     aead_mod = ensure_module(
         "cryptography.hazmat.primitives.ciphers.aead",
         package="cryptography",
-        extra="iap",
+        extra="cryptography",
         install_package="cryptography",
     )
     return aead_mod.AESGCM

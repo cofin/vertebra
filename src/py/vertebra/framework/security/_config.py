@@ -30,7 +30,7 @@ __all__ = (
 type CsrfSameSite = Literal["lax", "strict", "none"]
 
 
-class CsrfConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class CsrfConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Cross-Site Request Forgery protection configuration.
 
     ``secret`` keys the HMAC-SHA256 signature carried by every token, so only

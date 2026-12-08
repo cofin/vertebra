@@ -215,7 +215,7 @@ class SessionBindingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         )
 
 
-class SessionAuthentication(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class SessionAuthentication(msgspec.Struct, frozen=True, kw_only=True):
     """Authentication metadata stored inside the per-request server-side session mapping."""
 
     session_id: str
@@ -313,7 +313,7 @@ class SessionAuthentication(msgspec.Struct, frozen=True, gc=False, kw_only=True)
             return None
 
 
-class AuthSession(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class AuthSession(msgspec.Struct, frozen=True, kw_only=True):
     """Authoritative server-side authenticated session record persisted in a ``SessionStore``."""
 
     session_id: str

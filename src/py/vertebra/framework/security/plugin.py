@@ -128,6 +128,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         "_rate_limiter",
         "_resolved_binding_cookie",
         "_resolved_session_cookie",
+        "_routes_by_app",
         "_routes_by_handler_id",
         "_security_context_provider",
         "_security_context_provider_takes_request",
@@ -156,6 +157,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         self._jwt_auth = jwt_auth
         self._security_context_provider = security_context_provider
         self._state_key = state_key
+        self._routes_by_app: dict[int, dict[int, Route]] = {}
         self._routes_by_handler_id: dict[int, Route] = {}
         self._csp_nonce_provider: Provider | None = None
         self._before_send_hook: Callable[[Response, Request], None] | None = None
@@ -589,7 +591,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         security_cli.register_security_cli(cli)
 
     def _resolve_session_cookie_on_ready(self, app: Vertebra) -> None:
-        """Resolve the active session cookie name after all plugins finish ``on_app_init``."""
+        """Index app routes for multi-app isolation and resolve the active session cookie name."""
+        self._routes_by_app[id(app)] = {_make_handler_id(route.method, route.path): route for route in app.routes}
         if self._config.session_cookie is not None:
             return
         session_cfg = app.state.get("session_config")
@@ -611,13 +614,18 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
                 close_fn()
 
     def _plan_for_request(self, request: Request) -> SecurityRuntimePlan | None:
-        route = self._routes_by_handler_id.get(request.handler_id)
+        route = self._route_for_request(request)
         if route is None:
             return None
         raw_plan = route.opt.get(RUNTIME_PLAN_OPT_KEY)
         return raw_plan if isinstance(raw_plan, SecurityRuntimePlan) else None
 
     def _route_for_request(self, request: Request) -> Route | None:
+        req_app = getattr(request, "app", None)
+        if req_app is not None:
+            app_routes = self._routes_by_app.get(id(req_app))
+            if app_routes is not None:
+                return app_routes.get(request.handler_id)
         return self._routes_by_handler_id.get(request.handler_id)
 
     def _compile_alternatives(
@@ -887,12 +895,13 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin, CLIPlugin):
         can_exempt = self._can_exempt_header_csrf
 
         def enforce_csrf(request: Request | None = None) -> bool:
-            if request is None or request.method in safe_methods:
-                return True
-            if matches_excluded(request.path, exclude_patterns):
+            if request is None or request.method.upper() in safe_methods:
                 return True
             plan = plan_lookup(request)
-            if plan is not None:
+            if plan is None:
+                if matches_excluded(request.path, exclude_patterns):
+                    return True
+            else:
                 if not plan.csrf_required:
                     return True
                 if plan.csrf_exempt_header_credentials and can_exempt(request):

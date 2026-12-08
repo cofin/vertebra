@@ -57,7 +57,7 @@ class StepUpCredential(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return f"StepUpCredential(token=<redacted>, purpose={self.purpose!r}, expires_at={self.expires_at!r})"
 
 
-class StepUpGrantState(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class StepUpGrantState(msgspec.Struct, frozen=True, kw_only=True):
     """Digest-only one-time step-up grant bound to principal, epoch, purpose, and transport."""
 
     grant_digest: bytes

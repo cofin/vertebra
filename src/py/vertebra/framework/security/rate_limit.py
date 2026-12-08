@@ -139,6 +139,9 @@ def forwarded_client_key(
     if trusted_proxy_hops is not None and (type(trusted_proxy_hops) is not int or trusted_proxy_hops < 1):
         msg = "forwarded_client_key.trusted_proxy_hops must be a positive integer when set"
         raise ImproperConfigurationError(msg)
+    if trusted_proxy_hops is not None and not networks:
+        msg = "forwarded_client_key.trusted_proxy_hops requires non-empty trusted_proxies"
+        raise ImproperConfigurationError(msg)
 
     if not header_name.strip():
         msg = "forwarded_client_key.header_name must be a non-empty header name"
@@ -167,9 +170,6 @@ def forwarded_client_key(
                 return _normalize_ip_or_host(hops[0])
             return peer
 
-        if trusted_proxy_hops is not None:
-            hop = _forwarded_hop(request.headers.get_all(normalized_header), trusted_proxy_hops)
-            return _normalize_ip_or_host(hop) if hop is not None else peer
         return peer
 
     return extract_forwarded

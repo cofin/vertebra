@@ -212,7 +212,7 @@ class VerificationUnavailable(msgspec.Struct, frozen=True, gc=False):
                 raise ImproperConfigurationError(msg)
 
 
-class AuthenticationMechanism(msgspec.Struct, frozen=True, gc=False):
+class AuthenticationMechanism(msgspec.Struct, frozen=True):
     """Descriptor for a registered authentication mechanism participating in layered policies."""
 
     name: str

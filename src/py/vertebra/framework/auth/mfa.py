@@ -948,7 +948,7 @@ class MFAService:
         return secret
 
 
-class MFARequired(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class MFARequired(msgspec.Struct, frozen=True, kw_only=True):
     """Sanitized login response indicating primary credentials succeeded and a second factor is required."""
 
     challenge: str

@@ -84,7 +84,7 @@ class AssuranceTrait(StrEnum):
     HARDWARE_BACKED = "hardware_backed"
 
 
-class ResourcePermission(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ResourcePermission(msgspec.Struct, frozen=True, kw_only=True):
     """Fine-grained permission binding a resource identifier to a set of granted scopes."""
 
     resource: str
@@ -101,7 +101,7 @@ class ResourcePermission(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             msgspec.structs.force_setattr(self, "scopes", _coerce_str_frozenset(raw_scopes))
 
 
-class AuthenticationEvidence(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class AuthenticationEvidence(msgspec.Struct, frozen=True, kw_only=True):
     """Immutable record of a verified authentication event produced by a mechanism."""
 
     mechanism: str
@@ -127,7 +127,7 @@ class AuthenticationEvidence(msgspec.Struct, frozen=True, gc=False, kw_only=True
             msgspec.structs.force_setattr(self, "amr", tuple(str(item) for item in _as_iterable(raw_amr) if str(item)))
 
 
-class AuthorizationSnapshot(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class AuthorizationSnapshot(msgspec.Struct, frozen=True, kw_only=True):
     """Immutable, serializable request-scoped authorization grants evaluated synchronously by guards."""
 
     scopes: frozenset[str] = msgspec.field(default_factory=frozenset)
@@ -175,7 +175,7 @@ class AuthorizationSnapshot(msgspec.Struct, frozen=True, gc=False, kw_only=True)
             )
 
 
-class CredentialRestrictions(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class CredentialRestrictions(msgspec.Struct, frozen=True, kw_only=True):
     """Upper-bound grant restrictions carried by a credential such as a scoped API key or token."""
 
     scopes: frozenset[str] | None = None
@@ -213,7 +213,7 @@ class CredentialRestrictions(msgspec.Struct, frozen=True, gc=False, kw_only=True
             msgspec.structs.force_setattr(self, "resources", tuple(_as_iterable(raw_resources)))
 
 
-class AssuranceRequirement(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class AssuranceRequirement(msgspec.Struct, frozen=True, kw_only=True):
     """Step-up assurance constraints evaluated against request authentication evidence."""
 
     methods: frozenset[str] = msgspec.field(default_factory=frozenset)
@@ -283,7 +283,7 @@ class AuthorizationPredicate:
         return self.decide(ctx, request=request, route=route).granted
 
 
-class _PrincipalBase(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class _PrincipalBase(msgspec.Struct, frozen=True, kw_only=True):
     """Shared subject identity fields and helper methods for generic Principal."""
 
     subject: str
@@ -320,7 +320,7 @@ class _PrincipalBase(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 if TYPE_CHECKING:
 
-    class Principal(_PrincipalBase, Generic[UserT], frozen=True, gc=False, kw_only=True):
+    class Principal(_PrincipalBase, Generic[UserT], frozen=True, kw_only=True):
         """Authenticated subject identity with optional typed user model, roles, scopes, capabilities, and tenant."""
 
         user: UserT | None = None
@@ -355,7 +355,7 @@ if TYPE_CHECKING:
             ...
 else:
 
-    class Principal[UserT](_PrincipalBase, frozen=True, gc=False, kw_only=True):
+    class Principal[UserT](_PrincipalBase, frozen=True, kw_only=True):
         """Authenticated subject identity with optional typed user model, roles, scopes, capabilities, and tenant."""
 
         user: UserT | None = None
@@ -405,7 +405,7 @@ else:
             )
 
 
-class AuthenticatedPrincipal(msgspec.Struct, frozen=True, gc=False):
+class AuthenticatedPrincipal(msgspec.Struct, frozen=True):
     """Verified JWT principal decoded from HMAC or asymmetric JWKS tokens."""
 
     sub: str
@@ -497,7 +497,7 @@ class Guard(AuthorizationPredicate):
         )
 
 
-class SecurityContext(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class SecurityContext(msgspec.Struct, frozen=True, kw_only=True):
     """Request-scoped security context carrying principal, authorization snapshot, evidence, and restrictions."""
 
     principal: Principal[Any] | None = None
@@ -957,9 +957,7 @@ class _AssurancePredicate(AuthorizationPredicate):
             and not attr_purpose_match
             and evidence.purpose != req.purpose
             and evidence.acr != req.purpose
-            and req.purpose not in evidence.methods
             and f"purpose:{req.purpose}" not in evidence.methods
-            and req.purpose not in evidence.amr
         )
 
 

@@ -5559,6 +5559,9 @@ bigquery = [
 bundler = [
     { name = "vertebra-bundler" },
 ]
+cryptography = [
+    { name = "cryptography" },
+]
 datafusion = [
     { name = "datafusion" },
 ]
@@ -5783,6 +5786,7 @@ requires-dist = [
     { name = "a2a-sdk", extras = ["signing"], marker = "extra == 'a2a'", specifier = ">=1.3.1" },
     { name = "anyio", specifier = ">=4.0" },
     { name = "botocore", marker = "extra == 'aws'", specifier = ">=1.35" },
+    { name = "cryptography", marker = "extra == 'cryptography'", specifier = ">=42.0" },
     { name = "datafusion", marker = "extra == 'datafusion'", specifier = ">=40.0" },
     { name = "fastembed", marker = "extra == 'embeddings'", specifier = ">=0.6.0" },
     { name = "grpcio", marker = "extra == 'a2a'", specifier = ">=1.60" },
@@ -5815,7 +5819,7 @@ requires-dist = [
     { name = "zstandard", marker = "extra == 'zstandard'", specifier = ">=0.23" },
     { name = "zuvloop", marker = "python_full_version >= '3.14' and extra == 'zuvloop'", specifier = ">=0.0.17" },
 ]
-provides-extras = ["arrow", "aws", "a2a", "embeddings", "iap", "passkeys", "datafusion", "numpy", "opentelemetry", "uuid-utils", "wasmtime", "zstandard", "bigquery", "bundler", "duckdb", "mssql", "mysql", "oracle", "postgres", "redis", "spanner", "sqlite", "storage", "valkey", "uvloop", "winloop", "rloop", "zuvloop"]
+provides-extras = ["arrow", "aws", "a2a", "embeddings", "iap", "passkeys", "cryptography", "datafusion", "numpy", "opentelemetry", "uuid-utils", "wasmtime", "zstandard", "bigquery", "bundler", "duckdb", "mssql", "mysql", "oracle", "postgres", "redis", "spanner", "sqlite", "storage", "valkey", "uvloop", "winloop", "rloop", "zuvloop"]
 
 [package.metadata.requires-dev]
 bench = [

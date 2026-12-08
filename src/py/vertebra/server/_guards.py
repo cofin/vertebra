@@ -33,7 +33,11 @@ from vertebra.framework.security import (
     SecurityContext,
     collect_guard_security_keys,
 )
-from vertebra.framework.security._principal import AuthorizationPredicate, AuthorizationSnapshot
+from vertebra.framework.security._principal import (
+    AuthorizationPredicate,
+    AuthorizationSnapshot,
+    resolve_authorization,
+)
 from vertebra.server._args import (
     _EMPTY_VALIDATED_PARAMS,
     _assemble_async_args,
@@ -575,13 +579,15 @@ def _enforce_guards_sync(
                         sec_ctx if kind == "security_context" else _resolve_guard_principal(arg, guard, sec_ctx)
                     )
                 elif kind == "authorization_snapshot":
+                    if sec_ctx is None:
+                        sec_ctx = _resolve_security_context_sync(req_ctx)
                     if req_ctx is not None and _has_snapshot_provider_or_seed(req_ctx):
                         snap = req_ctx.solve_sync(AuthorizationSnapshot)
                         if isinstance(snap, AuthorizationSnapshot):
-                            call_args.append(snap)
+                            call_args.append(
+                                resolve_authorization(snap, sec_ctx.restrictions) if sec_ctx.restrictions else snap
+                            )
                             continue
-                    if sec_ctx is None:
-                        sec_ctx = _resolve_security_context_sync(req_ctx)
                     call_args.append(sec_ctx.effective_authorization)
                 else:
                     call_args.append(_resolve_guard_static_arg(arg, guard, request, validated, seed_ctx))
@@ -637,13 +643,15 @@ async def _enforce_guards_async(
                         sec_ctx if kind == "security_context" else _resolve_guard_principal(arg, guard, sec_ctx)
                     )
                 elif kind == "authorization_snapshot":
+                    if sec_ctx is None:
+                        sec_ctx = await _resolve_security_context_async(req_ctx)
                     if req_ctx is not None and _has_snapshot_provider_or_seed(req_ctx):
                         snap = await req_ctx.solve(AuthorizationSnapshot)
                         if isinstance(snap, AuthorizationSnapshot):
-                            call_args.append(snap)
+                            call_args.append(
+                                resolve_authorization(snap, sec_ctx.restrictions) if sec_ctx.restrictions else snap
+                            )
                             continue
-                    if sec_ctx is None:
-                        sec_ctx = await _resolve_security_context_async(req_ctx)
                     call_args.append(sec_ctx.effective_authorization)
                 else:
                     call_args.append(_resolve_guard_static_arg(arg, guard, request, validated, seed_ctx))

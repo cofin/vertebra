@@ -208,7 +208,7 @@ def normalize_identifier(value: str) -> str:
     return unicodedata.normalize("NFKC", value).strip().casefold()
 
 
-class PasswordPolicyDecision(msgspec.Struct, frozen=True, gc=False):
+class PasswordPolicyDecision(msgspec.Struct, frozen=True):
     """Secret-free immutable password-policy evaluation result."""
 
     violations: frozenset[PasswordPolicyViolation] = msgspec.field(default_factory=frozenset)
@@ -445,7 +445,7 @@ class PasswordReauthenticationProof(msgspec.Struct, frozen=True, gc=False, kw_on
             msgspec.structs.force_setattr(self, "expires_at", exp_utc)
 
 
-class RegistrationOutcome(msgspec.Struct, frozen=True, gc=False):
+class RegistrationOutcome(msgspec.Struct, frozen=True):
     """Atomic registration store result."""
 
     status: RegistrationStatus
@@ -1051,6 +1051,20 @@ class MemoryPurposeTokenStore:
             if notification is not None:
                 self._outbox.append(notification)
 
+    def verify_invitation_sync(self, proof: PurposeTokenProof, *, now: datetime) -> bool:
+        """Synchronously check whether an invitation proof is valid without consuming it."""
+        current = _aware_utc(now)
+        with self._lock:
+            record = self._tokens.get(proof.token_id)
+            if record is None or record.purpose is not TokenPurpose.INVITATION:
+                return False
+            if record.consumed or record.expires_at <= current or record.attempts >= record.maximum_attempts:
+                return False
+            if not hmac.compare_digest(record.digest, proof.digest):
+                record.attempts += 1
+                return False
+            return True
+
     def consume_invitation_sync(self, proof: PurposeTokenProof, *, now: datetime) -> bool:
         """Synchronously verify and consume an invitation token inside an atomic lock."""
         current = _aware_utc(now)
@@ -1392,6 +1406,10 @@ class MemoryAccountStore:
         """Atomically consume any invitation, create the account, and store any verification token."""
         occurred_at = _aware_utc(now)
         with self._lock:
+            if invitation_proof is not None and not self._tokens.verify_invitation_sync(
+                invitation_proof, now=occurred_at
+            ):
+                return RegistrationOutcome(RegistrationStatus.INVALID_INVITATION)
             if normalized_identifier in self._id_by_identifier:
                 return RegistrationOutcome(RegistrationStatus.DUPLICATE)
             if invitation_proof is not None and not self._tokens.consume_invitation_sync(

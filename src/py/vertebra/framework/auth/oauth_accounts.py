@@ -88,7 +88,7 @@ class UnlinkStatus(StrEnum):
     FINAL_METHOD = "final-method"
 
 
-class LinkedProviderAccount(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class LinkedProviderAccount(msgspec.Struct, frozen=True, kw_only=True):
     """One verified external provider identity linked to one application account."""
 
     provider_account_id: str
@@ -148,7 +148,7 @@ class UnlinkOutcome(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             raise ValueError(msg)
 
 
-class ProviderTokenReference(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ProviderTokenReference(msgspec.Struct, frozen=True, kw_only=True):
     """Secret-free optimistic token-vault metadata carrying an atomic version counter."""
 
     provider_account_id: str
@@ -198,7 +198,7 @@ class StoredProviderTokens(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return f"StoredProviderTokens(reference={self.reference!r}, key_version={self.protected.key_version!r})"
 
 
-class OAuthRevocationFailure(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class OAuthRevocationFailure(msgspec.Struct, frozen=True, kw_only=True):
     """Secret-free upstream revocation retry record retaining encrypted token material."""
 
     provider_account_id: str
@@ -636,6 +636,10 @@ class MemoryOAuthAccountStore:
                 )
             if not provision_unknown:
                 raise OAuthAccountError("oauth_account_unknown", "No local account is linked to this OAuth identity")
+            existing_accounts = set(self._method_counts)
+            existing_accounts.update(existing.account_id for existing in self._links.values())
+            while f"account-{self._next_account}" in existing_accounts:
+                self._next_account += 1
             account_id = f"account-{self._next_account}"
             resolved_protected = encrypt_tokens(account_id) if encrypt_tokens is not None else protected_tokens
             provider_account_id = _provider_account_id(provider, identity.issuer, identity.subject)

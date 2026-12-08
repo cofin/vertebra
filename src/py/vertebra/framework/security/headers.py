@@ -39,7 +39,7 @@ class CSPMode(StrEnum):
     REPORT_ONLY = "report-only"
 
 
-class ContentSecurityPolicy(msgspec.Struct, frozen=True, gc=False):
+class ContentSecurityPolicy(msgspec.Struct, frozen=True):
     """Immutable validated Content Security Policy supporting deterministic serialization and per-request nonces."""
 
     directives: Mapping[str, Sequence[str]]
@@ -108,7 +108,7 @@ class ContentSecurityPolicy(msgspec.Struct, frozen=True, gc=False):
         return "; ".join(serialized)
 
 
-class SecurityHeadersConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class SecurityHeadersConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Immutable configuration for static browser security response headers and optional CSP."""
 
     static: Mapping[str, str] = msgspec.field(default_factory=FrozenDict)

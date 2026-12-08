@@ -813,9 +813,15 @@ class LocalAuthService:
         try:
             normalized = self._normalizer(identifier)
         except (TypeError, UnicodeError, ValueError):
+            limited = await _check_rate_limit(self._rate_limits, LOGIN, client_key=client_key, identifier=None)
+            if limited is not None:
+                return limited
             await _verify_password(self._hasher, password, None)
             return InvalidCredentials()
         if not normalized:
+            limited = await _check_rate_limit(self._rate_limits, LOGIN, client_key=client_key, identifier=None)
+            if limited is not None:
+                return limited
             await _verify_password(self._hasher, password, None)
             return InvalidCredentials()
         limited = await _check_rate_limit(self._rate_limits, LOGIN, client_key=client_key, identifier=normalized)

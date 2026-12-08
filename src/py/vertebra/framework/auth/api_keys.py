@@ -331,6 +331,12 @@ class MemoryAPIKeyStore:
             if current.revoked_at is not None:
                 msg = f"API key {current_key_id!r} is already revoked"
                 raise ValueError(msg)
+            if current.subject_id != replacement.subject_id:
+                msg = (
+                    f"API key {current_key_id!r} belongs to subject {current.subject_id!r}, "
+                    f"not {replacement.subject_id!r}"
+                )
+                raise ValueError(msg)
             if replacement.key_id in self._records:
                 msg = f"Duplicate replacement API key_id: {replacement.key_id!r}"
                 raise ValueError(msg)
