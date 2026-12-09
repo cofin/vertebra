@@ -4,19 +4,16 @@
     <source media="(prefers-color-scheme: light)" srcset="https://cofin.github.io/vertebra/assets/banner-inline-light.svg">
     <img alt="Vertebra" src="https://cofin.github.io/vertebra/assets/banner-inline-light.svg" width="520">
   </picture>
-  <p><strong>One runtime for Python and TypeScript — backend, frontend, web, gRPC, workers, and standalone apps.</strong></p>
+  <p><strong>An ASGI, WSGI, and RSGI server for Python.</strong></p>
   <p>
     <a href="https://cofin.github.io/vertebra/">Documentation</a> ·
     <a href="https://cofin.github.io/vertebra/getting-started/quickstart/">Quickstart</a> ·
-    <a href="https://cofin.github.io/vertebra/usage/">Usage Guides</a> ·
+    <a href="https://cofin.github.io/vertebra/usage/server-and-workers/">Server Guide</a> ·
     <a href="https://cofin.github.io/vertebra/changelog/">Changelog</a>
   </p>
 </div>
 
-> [!WARNING]
-> Vertebra is experimental software. APIs and behavior may change without notice.
-
-Vertebra combines a Rust HTTP server, a typed Python web framework, database and object storage drivers, a frontend bundler, and a TypeScript client in one package. Serve existing ASGI, WSGI, or RSGI apps (Litestar, FastAPI, Starlette, Flask, Django) directly and adopt compiled routing, Rust middleware offload, native drivers, and shared-memory worker pools gradually.
+Vertebra serves existing ASGI, WSGI, and RSGI apps (Litestar, FastAPI, Starlette, Flask, Django). It speaks HTTP/1.1, HTTP/2, HTTP/3, TLS, WebSockets, and Server-Sent Events, and scales across threads on free-threaded Python or across shared-memory worker processes on standard Python.
 
 ## Install
 
@@ -24,99 +21,107 @@ Vertebra combines a Rust HTTP server, a typed Python web framework, database and
 uv add vertebra-core
 ```
 
-Add optional extras (such as `[postgres]`, `[storage]`, or `[redis]`) as needed — see the [installation guide](https://cofin.github.io/vertebra/getting-started/installation/) for the full list.
-
-## Run an Existing App
-
-Serve an existing Litestar, FastAPI, Starlette, Flask, or Django app directly:
+## Run Your App
 
 ```bash
 vtb run myapp:app --host 0.0.0.0 --port 8000 --workers 4
 ```
 
-Upgrade gradually by enabling framework plugins for compiled routing and Rust middleware offload (CORS, compression, static files), or mount existing and native apps side by side to migrate route by route:
+Use `vtb dev` for live reload during development:
 
 ```bash
-vtb run api:app --mount /legacy=legacy_app:app --workers 4
+vtb dev myapp:app --port 8000
 ```
 
-## Quickstart
-
-Create a native `app.py`:
-
-```python
-import msgspec
-from vertebra import Vertebra, get, post
-
-
-class Item(msgspec.Struct):
-    name: str
-    quantity: int = 1
-
-
-@get("/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
-
-
-@post("/items")
-async def create_item(body: Item) -> Item:
-    return body
-
-
-app = Vertebra(route_handlers=[health, create_item])
-```
-
-Run the development server with live reload, or run across multiple workers in production:
+Mount several apps on one server:
 
 ```bash
-vtb dev app:app --port 8000
-vtb run app:app --host 0.0.0.0 --port 8000 --workers 4
+vtb run litestar_app:app --mount /admin=django_app:application --workers 4
 ```
 
-## Features
+## Works With
 
-### Web Framework & HTTP Server
-- **Run existing apps & upgrade gradually**: Serve existing Litestar, Starlette, FastAPI, Flask, or Django apps via ASGI, WSGI, or RSGI with `vtb run`. Attach framework plugins for compiled routing and Rust middleware offload, or mount native and existing apps together with `--mount` and `Vertebra.mount`.
-- **Cooperative multiprocessing & scaling**: Runs in-process by default and scales across threads on free-threaded Python (`3.14t`/`3.15t`). On standard Python, cooperative worker processes share bounded database connection pools via the shared-memory broker, compiled statement caches, pub/sub rings, and local embedding batches over shared memory.
-- **Typed Python APIs**: Define routes, controllers, RPC procedures, dependency injection, and `msgspec.Struct` request/response models.
-- **Protocols**: HTTP/1.1, HTTP/2, HTTP/3, TLS, compression, static files, WebSockets, Server-Sent Events, and gRPC.
+Select a logo to open its guide. Database drivers need no C client libraries; install only the extras you need, such as `uv add "vertebra-core[postgres]"`.
 
-### Databases & Caching
-- **Sync & async drivers**: PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, Redis, and Valkey.
-- **Shared connection pools**: Processes share bounded connection budgets, compiled statement caches, and crash-safe lease reclamation over shared memory: workers under `vtb run`, and the processes a standalone script starts, with no server running (`?broker=true` and SQLSpec `Proxy*Config`).
-- **Pipelines & analytics**: Statement pipelining, Arrow results, DataFusion queries, change feeds, and Cloud SQL, AlloyDB, AWS RDS, and Azure Entra dialers.
-- **ORM & SQL integrations**: Drop-in support for SQLSpec, SQLAlchemy, Advanced Alchemy, and Django database backends.
+### Protocols
+
+<!-- logos:protocols -->
+<table>
+<tr>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/server-and-workers/#multi-protocol-adapters"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/http1.svg" alt="" width="40" height="40"><br><sub>HTTP/1.1</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/server-and-workers/#multi-protocol-adapters"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/http2.svg" alt="" width="40" height="40"><br><sub>HTTP/2</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/server-and-workers/#multi-protocol-adapters"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/http3.svg" alt="" width="40" height="40"><br><sub>HTTP/3</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/getting-started/configuration/#tls-profile"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/tls.svg" alt="" width="40" height="40"><br><sub>TLS</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/queues-and-realtime/#livestate-pubsub-channels"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/websocket.svg" alt="" width="40" height="40"><br><sub>WebSocket</sub></a></td>
+</tr>
+<tr>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/agent-protocols/#agent-streams-on-the-ingress-sse-hub"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/sse.svg" alt="" width="40" height="40"><br><sub>SSE</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/extensions/#grpc-services"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/grpc.svg" alt="" width="40" height="40"><br><sub>gRPC</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/agent-protocols/"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/mcp.svg" alt="" width="40" height="40"><br><sub>MCP</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/a2a-and-workflows/#agent-to-agent-protocol"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/a2a.svg" alt="" width="40" height="40"><br><sub>A2A</sub></a></td>
+</tr>
+</table>
+<!-- /logos:protocols -->
+
+### Frameworks
+
+<!-- logos:frameworks -->
+<table>
+<tr>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/extensions/#litestar-integration"><img src="https://cofin.github.io/vertebra/assets/logos/frameworks/litestar.svg" alt="" width="40" height="40"><br><sub>Litestar</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/server-and-workers/#multi-protocol-adapters"><img src="https://cofin.github.io/vertebra/assets/logos/frameworks/fastapi.svg" alt="" width="40" height="40"><br><sub>FastAPI</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/server-and-workers/#multi-protocol-adapters"><img src="https://cofin.github.io/vertebra/assets/logos/frameworks/starlette.svg" alt="" width="40" height="40"><br><sub>Starlette</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/server-and-workers/#multi-protocol-adapters"><img src="https://cofin.github.io/vertebra/assets/logos/frameworks/flask.svg" alt="" width="40" height="40"><br><sub>Flask</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/extensions/#django-integration"><img src="https://cofin.github.io/vertebra/assets/logos/frameworks/django.svg" alt="" width="40" height="40"><br><sub>Django</sub></a></td>
+</tr>
+</table>
+<!-- /logos:frameworks -->
+
+### Databases
+
+<!-- logos:databases -->
+<table>
+<tr>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/databases/#postgresql"><img src="https://cofin.github.io/vertebra/assets/logos/databases/postgresql.svg" alt="" width="40" height="40"><br><sub>PostgreSQL</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/databases/#supported-engines"><img src="https://cofin.github.io/vertebra/assets/logos/databases/mysql.svg" alt="" width="40" height="40"><br><sub>MySQL</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/databases/#supported-engines"><img src="https://cofin.github.io/vertebra/assets/logos/databases/mariadb.svg" alt="" width="40" height="40"><br><sub>MariaDB</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/databases/#sqlite"><img src="https://cofin.github.io/vertebra/assets/logos/databases/sqlite.svg" alt="" width="40" height="40"><br><sub>SQLite</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/databases/#oracle-26ai"><img src="https://cofin.github.io/vertebra/assets/logos/databases/oracle.svg" alt="" width="40" height="40"><br><sub>Oracle</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/databases/#supported-engines"><img src="https://cofin.github.io/vertebra/assets/logos/databases/mssql.svg" alt="" width="40" height="40"><br><sub>SQL Server</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/databases/#supported-engines"><img src="https://cofin.github.io/vertebra/assets/logos/databases/duckdb.svg" alt="" width="40" height="40"><br><sub>DuckDB</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/databases/#spanner-and-bigquery"><img src="https://cofin.github.io/vertebra/assets/logos/databases/bigquery.svg" alt="" width="40" height="40"><br><sub>BigQuery</sub></a></td>
+</tr>
+<tr>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/databases/#spanner-and-bigquery"><img src="https://cofin.github.io/vertebra/assets/logos/databases/spanner.svg" alt="" width="40" height="40"><br><sub>Spanner</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/databases/#supported-engines"><img src="https://cofin.github.io/vertebra/assets/logos/databases/databricks.svg" alt="" width="40" height="40"><br><sub>Databricks</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/databases/#supported-engines"><img src="https://cofin.github.io/vertebra/assets/logos/databases/mongodb.svg" alt="" width="40" height="40"><br><sub>MongoDB</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/databases/#supported-engines"><img src="https://cofin.github.io/vertebra/assets/logos/databases/db2.svg" alt="" width="40" height="40"><br><sub>IBM Db2</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/databases/#supported-engines"><img src="https://cofin.github.io/vertebra/assets/logos/databases/sybase.svg" alt="" width="40" height="40"><br><sub>Sybase</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/databases/#redis-and-valkey"><img src="https://cofin.github.io/vertebra/assets/logos/databases/redis.svg" alt="" width="40" height="40"><br><sub>Redis</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/databases/#redis-and-valkey"><img src="https://cofin.github.io/vertebra/assets/logos/databases/valkey.svg" alt="" width="40" height="40"><br><sub>Valkey</sub></a></td>
+</tr>
+</table>
+<!-- /logos:databases -->
 
 ### Object Storage
-- **One API across clouds**: Sync and async access to S3, GCS, Azure Blob, Cloudflare R2, OCI, HTTP, and local files via `vertebra-core[storage]`.
-- **Large files & signing**: Streaming uploads and downloads, multipart transfers, HTTP Range responses, Parquet range reads, and presigned URLs.
 
-### Frontend, Bundling & TypeScript Client
-- **Bundling & SSR**: Built-in TypeScript/JSX bundler, QuickJS server-side rendering, Inertia, and HTMX helpers.
-- **Bundled TypeScript client**: `@vertebra/client` ships inside the Python wheel with adapters for React, Vue, Svelte, Angular, HTMX, and Vite — no npm required.
-- **Schema generation**: Generate TypeScript, Zod, Valibot, OpenAPI, and Protobuf schemas from Python routes.
-
-### Queues, Live State & AI Agents
-- **Background workers**: Distributed task queues, cron schedules, and dedicated worker processes.
-- **Live state**: Delta-based real-time state rooms over WebSockets and cross-node pub/sub channels.
-- **Agent protocols**: Built-in Model Context Protocol (MCP) tools, resources, and prompts alongside Agent-to-Agent (A2A) services and vector embeddings.
-
-### Standalone Packaging
-- Package applications into standalone directories or single-file executables with `vtb build`.
-
-## CLI Commands
-
-```bash
-vtb init my-project          # Scaffold a new project
-vtb dev app:app              # Run with live reload
-vtb run app:app --workers 4  # Run a native or ASGI/WSGI/RSGI app
-vtb workers run              # Run background queue workers
-vtb js build                 # Bundle frontend assets
-vtb js generate-types        # Generate TypeScript/Zod types from routes
-vtb build --standalone       # Build a standalone distribution
-```
+<!-- logos:storage -->
+<table>
+<tr>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/storage/#choose-an-explicit-backend"><img src="https://cofin.github.io/vertebra/assets/logos/storage/s3.svg" alt="" width="40" height="40"><br><sub>Amazon S3</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/storage/#choose-an-explicit-backend"><img src="https://cofin.github.io/vertebra/assets/logos/storage/gcs.svg" alt="" width="40" height="40"><br><sub>Google Cloud</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/storage/#choose-an-explicit-backend"><img src="https://cofin.github.io/vertebra/assets/logos/storage/azure.svg" alt="" width="40" height="40"><br><sub>Azure Blob</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/storage/#choose-an-explicit-backend"><img src="https://cofin.github.io/vertebra/assets/logos/storage/r2.svg" alt="" width="40" height="40"><br><sub>Cloudflare R2</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/storage/#choose-an-explicit-backend"><img src="https://cofin.github.io/vertebra/assets/logos/storage/oci.svg" alt="" width="40" height="40"><br><sub>Oracle Cloud</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/storage/#choose-an-explicit-backend"><img src="https://cofin.github.io/vertebra/assets/logos/storage/http.svg" alt="" width="40" height="40"><br><sub>HTTP / WebDAV</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/storage/#choose-an-explicit-backend"><img src="https://cofin.github.io/vertebra/assets/logos/storage/local.svg" alt="" width="40" height="40"><br><sub>Local files</sub></a></td>
+<td align="center" width="96"><a href="https://cofin.github.io/vertebra/usage/storage/#choose-an-explicit-backend"><img src="https://cofin.github.io/vertebra/assets/logos/storage/memory.svg" alt="" width="40" height="40"><br><sub>In-memory</sub></a></td>
+</tr>
+</table>
+<!-- /logos:storage -->
 
 ## Documentation
 
-Full guides, configuration options, and API references are at [cofin.github.io/vertebra](https://cofin.github.io/vertebra/).
+Guides, configuration, and API references are at [cofin.github.io/vertebra](https://cofin.github.io/vertebra/).
+
+<sub>Logos come from <a href="https://simpleicons.org">Simple Icons</a> (CC0 1.0), <a href="https://devicon.dev">Devicon</a> (MIT), <a href="https://lucide.dev">Lucide</a> (ISC), and the <a href="https://github.com/valkey-io/valkey-io.github.io">Valkey</a> (BSD-3-Clause), <a href="https://github.com/litestar-org/branding">Litestar</a> (MIT), and <a href="https://github.com/Kludex/starlette">Starlette</a> (BSD-3-Clause) projects. All trademarks belong to their respective owners; their use does not imply endorsement.</sub>

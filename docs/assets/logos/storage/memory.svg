@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><title>In-memory</title><rect x="0.5" y="0.5" width="63" height="63" rx="12" fill="#ffffff" stroke="#d0d7de"/><svg x="9.0" y="13.0" width="46" height="38" viewBox="0.984 4.969 22.031 14.062" xmlns:xlink="http://www.w3.org/1999/xlink"
+ 
+ 
+ 
+ 
+  fill="none"
+  stroke="#334155"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+><path d="M12 12v-2" />
+  <path d="M12 18v-2" />
+  <path d="M16 12v-2" />
+  <path d="M16 18v-2" />
+  <path d="M2 11h1.5" />
+  <path d="M20 18v-2" />
+  <path d="M20.5 11H22" />
+  <path d="M4 18v-2" />
+  <path d="M8 12v-2" />
+  <path d="M8 18v-2" />
+  <rect x="2" y="6" width="20" height="10" rx="2" /></svg></svg>

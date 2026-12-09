@@ -1,6 +1,6 @@
 # Configuration
 
-Configure your Python app and the Rust HTTP server through CLI flags, config objects, or environment variables.
+Configure your Python app and the HTTP server through CLI flags, config objects, or environment variables.
 
 ## Worker Modes
 
@@ -22,7 +22,7 @@ By default (`--topology auto`), Vertebra picks a worker mode from `--workers` an
 | `VERTEBRA_PORT` | `"8000"` | Port for HTTP/1.1, HTTP/2, and optional HTTP/3. |
 | `VERTEBRA_TOPOLOGY` | `"auto"` | Worker mode: `auto`, `embedded`, or `shm`. |
 | `VERTEBRA_WORKERS` | `"0"` (`embedded`) / `"1"` (`shm`) | Worker count (`0` runs in-process). |
-| `VERTEBRA_THREADS` | CPU quota | Rust HTTP worker threads (respects container CPU limits). |
+| `VERTEBRA_THREADS` | CPU quota | HTTP worker threads (respects container CPU limits). |
 | `VERTEBRA_LOG_LEVEL` | `"info"` | Log level (`trace`, `debug`, `info`, `warning`, `error`, `critical`). |
 | `VERTEBRA_LOG_FORMAT` | `"auto"` | Log output format: `auto`, `plain`, `json`, or `rich`. |
 | `VERTEBRA_ACCESS_LOG` | TTY only | Set to `"1"` to turn HTTP access logs on or `"0"` to turn them off. |

@@ -83,7 +83,7 @@ vtb ai a2a send "Check order 42" --url https://orders.example.com/a2a \
 
 Two bindings serve `lf.a2a.v1.A2AService`. They differ in where they listen.
 
-- `grpc_ingress=True` serves all eleven methods as native routes on the Vertebra listener. Rust frames each
+- `grpc_ingress=True` serves all eleven methods as native routes on the Vertebra listener. The server frames each
   message and writes the HTTP/2 trailers, so gRPC shares the port, TLS, and worker pool with the HTTP bindings.
   The listener speaks HTTP/2 through TLS, or in cleartext with `VERTEBRA_H2C=1`.
 - `register_a2a_grpc` registers the same request handler on a `grpc.aio.Server` that the host runs on its own port.
@@ -323,7 +323,7 @@ Pass any of these adapters as the default `model_provider` or in the `model_prov
 | `OpenRouterProvider` | OpenRouter Chat Completions with gateway-reported cost and optional provider routing policy. |
 | `OpenAICompatibleProvider` | OpenAI Chat Completions or the `groq`, `deepseek`, `mistral`, `xai`, and `vllm` profiles. Set `base_url` for a self-hosted endpoint. |
 | `OllamaProvider` | Native Ollama NDJSON chat with a configurable server endpoint and thinking setting. |
-| `BedrockProvider` | ConverseStream over REST with an AWS model or inference profile ID, signed with SigV4 in Rust. |
+| `BedrockProvider` | ConverseStream over REST with an AWS model or inference profile ID, signed with SigV4. |
 
 `BedrockProvider` resolves credentials per request, in this order: `api_key` or `AWS_BEARER_TOKEN_BEDROCK` (sent as a bearer token without a signature); a `credentials_provider` callable that returns `AwsCredentials`, sync or async; constructor `access_key_id`, `secret_access_key`, and `session_token`; the `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` environment variables; then the botocore credential chain (profiles, SSO, web identity, container and instance roles) when `vertebra-core[aws]` is installed. Pass one explicit source at most. The region comes from `region`, `AWS_REGION`, or `AWS_DEFAULT_REGION`.
 

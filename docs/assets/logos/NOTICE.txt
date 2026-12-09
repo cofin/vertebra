@@ -1,0 +1,26 @@
+Logo tiles used in README.md and the documentation. Each tile places a logo,
+scaled to the same visible size, on a 64x64 white rounded square.
+
+Sources and licenses:
+- Simple Icons (https://simpleicons.org), CC0 1.0:
+  databases/postgresql, mariadb, sqlite, duckdb, bigquery, spanner,
+  databricks, mongodb, redis; storage/gcs, r2; frameworks/fastapi, flask,
+  django; protocols/mcp.
+- Devicon (https://devicon.dev), MIT License:
+  databases/mysql, mssql; storage/s3, azure.
+- Lucide (https://lucide.dev), ISC License:
+  storage/local, http, memory; protocols/tls.
+- Valkey project website (https://github.com/valkey-io/valkey-io.github.io),
+  BSD-3-Clause, Copyright 2024 Linux Foundation or its affiliates:
+  databases/valkey.
+- Starlette documentation (https://github.com/Kludex/starlette), BSD-3-Clause,
+  Copyright 2018 Encode OSS Ltd: frameworks/starlette.
+- Litestar branding (https://github.com/litestar-org/branding), MIT License,
+  Copyright 2023 Litestar API: frameworks/litestar.
+- Drawn in this repository: databases/oracle and storage/oci (a plain rounded
+  ring in Oracle red); text tiles with no vendor artwork for databases/db2,
+  sybase, and protocols/http1, http2, http3, websocket,
+  sse, grpc, a2a.
+
+All product names and logos are trademarks of their respective owners. Their
+use identifies supported software and does not imply endorsement.

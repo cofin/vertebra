@@ -49,6 +49,6 @@ Practical guides for building, scaling, testing, and deploying applications with
 
 | Guide | Topics Covered |
 | --- | --- |
-| **[Bundler, Inertia v3 & QuickJS SSR](frontend-and-ssr.md)** | Built-in Rust JavaScript bundler, Inertia v3 deferred and merge props, embedded QuickJS server rendering, and HTMX helpers. |
+| **[Bundler, Inertia v3 & QuickJS SSR](frontend-and-ssr.md)** | Built-in JavaScript bundler, Inertia v3 deferred and merge props, embedded QuickJS server rendering, and HTMX helpers. |
 | **[TypeScript SDK & Framework Adapters](typescript-sdk.md)** | Bundled TypeScript client distribution, CLI installation, and adapters for React, Vue, Svelte, Angular, HTMX, and Vite. |
 | **[Static SPAs and Tauri sidecars](native-webview.md)** | Browser exports, offline target runtimes, and native Tauri packaging. |

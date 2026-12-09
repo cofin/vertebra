@@ -335,7 +335,7 @@ app = Vertebra(
 
 The Vertebra ingress and Python split the work:
 
-- Rust checks the transport, the `Origin`, the ticket, and the session
+- The server checks the transport, the `Origin`, the ticket, and the session
   expiry, picks the subprotocol, and closes the socket with 1008 when the
   session expires. It writes every room frame to every socket without
   the GIL.
