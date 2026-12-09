@@ -134,7 +134,7 @@ async def test_schema_builder_and_tool_descriptor_validation() -> None:
 
 
 _DIGEST_CACHE_TYPES = [
-    pytest.param(schema_mod._PySchemaDigestCache, id="python"),
+    pytest.param(schema_mod._FallbackSchemaDigestCache, id="python"),
     pytest.param(
         getattr(_vertebra, "SchemaDigestCache", None),
         id="native",
@@ -179,7 +179,7 @@ def test_schema_digest_cache_native_and_python_digests_match() -> None:
     """The native cache and the Python cache return the same entry and combined digests."""
     assert _vertebra is not None
     native = _vertebra.SchemaDigestCache()
-    python = schema_mod._PySchemaDigestCache()
+    python = schema_mod._FallbackSchemaDigestCache()
     for key, payload in _DIGEST_ENTRIES:
         assert native.put(key, payload) == python.put(key, payload)
         assert native.combined_etag() == python.combined_etag()

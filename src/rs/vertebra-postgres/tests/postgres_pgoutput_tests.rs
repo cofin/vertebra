@@ -359,7 +359,7 @@ fn pgoutput_four_state_tuple_fidelity_omits_dropped_and_hydrates_python_toast() 
 
         let pg_param_cls = types_mod.getattr("PgParameter").expect("PgParameter");
         assert!(pg_param_cls.call1((&toast_singleton, TEXT_OID)).is_err());
-        let pg_json_cls = types_mod.getattr("PgJson").expect("PgJson");
+        let pg_json_cls = types_mod.getattr("PgJSON").expect("PgJSON");
         assert!(pg_json_cls.call1((&toast_singleton,)).is_err());
         assert!(pgoutput_tuple_to_python_dict(py, &ins_rel, &tuple[..2]).is_err());
     });

@@ -6,14 +6,14 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
-from vertebra._vertebra import ShmCache
+from vertebra._vertebra import SharedCache
 from vertebra.cache import _keys
 from vertebra.cache._backends import (
     _SyncCacheBackend,
     _SyncMemoryBackend,
     _SyncObjectBackend,
     _SyncRespBackend,
-    _SyncShmBackend,
+    _SyncSharedBackend,
 )
 from vertebra.cache._memory import _MemoryState
 from vertebra.utils.module_loader import ensure_module, import_optional
@@ -115,7 +115,7 @@ class _BaseCacheStore:
         default_clock = time.time if scheme in _keys._OBJECT_SCHEMES else time.monotonic
         self._clock: Callable[[], float] = clock if clock is not None else default_clock
         self._state: _MemoryState | None = None
-        self._shm: ShmCache | None = None
+        self._shm: SharedCache | None = None
         self._shm_name: str | None = None
         self._shm_max_value_bytes = _keys._SHM_DEFAULT_MAX_VALUE_BYTES
         self._shm_arena_bytes = 0
@@ -141,7 +141,7 @@ class _BaseCacheStore:
                 raise ValueError(msg)
             self._capacity = effective_capacity
             self._shm_name = segment
-            self._shm = ShmCache(
+            self._shm = SharedCache(
                 segment,
                 capacity_bytes=max(65536, effective_capacity * 1024),
                 max_entries=effective_capacity,
@@ -479,7 +479,7 @@ class SyncCacheStore(_BaseCacheStore):
             if shm is None:
                 msg = "SHM cache handle is not initialized"
                 raise RuntimeError(msg)
-            return _SyncShmBackend(
+            return _SyncSharedBackend(
                 shm,
                 key_prefix=self._key_prefix,
                 ns_prefix=self._shm_ns_prefix,

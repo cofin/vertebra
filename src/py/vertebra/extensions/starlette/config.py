@@ -25,7 +25,7 @@ class VertebraConfig(msgspec.Struct, frozen=True, gc=False):
     """Whether to cache and serve the OpenAPI schema with ETag validation."""
 
     enable_fastpath_bypass: bool = True
-    """Whether to attach the direct ASGI ``FastPath`` dispatcher."""
+    """Whether to attach the direct ASGI ``DirectRouteDispatcher``."""
 
     enable_direct_endpoint_fastpath: bool = True
     """Whether to pre-compile eligible routes for direct endpoint dispatch."""

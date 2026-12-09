@@ -23,7 +23,7 @@ __all__ = (
     "DEFAULT_ORACLE_DSN",
     "OracleConfig",
     "OracleConnectDescriptor",
-    "OracleDrcpConfig",
+    "OracleDRCPConfig",
     "OracleDriverFeatures",
     "OracleSessionAttrs",
     "OracleTopologyConfig",
@@ -270,7 +270,7 @@ class OracleDriverFeatures(FrozenBaseStruct, frozen=True, gc=False):
     """When True, piggyback `CLIENT_IDENTIFIER`, `MODULE`, `ACTION`, and `ECID` on TTC frames."""
 
 
-class OracleDrcpConfig(FrozenBaseStruct, frozen=True, gc=False):
+class OracleDRCPConfig(FrozenBaseStruct, frozen=True, gc=False):
     """Database Resident Connection Pooling (DRCP) session tagging and purity configuration."""
 
     cclass: str | None = None
@@ -321,7 +321,7 @@ class OracleConfig(BaseDatabaseConfig, frozen=True):
     """Optional Oracle Edition-Based Redefinition (`ORA$BASE`) edition name."""
     topology: OracleTopologyConfig | None = None
     """Optional multi-host RAC or Data Guard `(ADDRESS_LIST=...)` topology configuration."""
-    drcp: OracleDrcpConfig = msgspec.field(default_factory=OracleDrcpConfig)
+    drcp: OracleDRCPConfig = msgspec.field(default_factory=OracleDRCPConfig)
     """Database Resident Connection Pooling (`cclass`, `purity`, `connection_tag`) settings."""
     auth_mode: str = "password"
     """Authentication mode (`"password"`, `"token"`, or `"external"` for SEPS wallets)."""

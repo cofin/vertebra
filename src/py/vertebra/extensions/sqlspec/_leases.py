@@ -10,11 +10,11 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 from vertebra.db.driver import InterfaceError
 from vertebra.extensions.broker import (
     AsyncBrokerLeaseSource,
+    AsyncBrokerTransport,
     AsyncConnectionLease,
-    AsyncSHMBrokerTransport,
     SyncBrokerLeaseSource,
+    SyncBrokerTransport,
     SyncConnectionLease,
-    SyncSHMBrokerTransport,
 )
 from vertebra.utils.sync_tools import SyncPool
 
@@ -33,9 +33,7 @@ __all__ = (
 )
 
 
-type BrokerLeaseSource = (
-    SyncSHMBrokerTransport | AsyncSHMBrokerTransport | SyncBrokerLeaseSource | AsyncBrokerLeaseSource
-)
+type BrokerLeaseSource = SyncBrokerTransport | AsyncBrokerTransport | SyncBrokerLeaseSource | AsyncBrokerLeaseSource
 
 
 def validate_broker_lease_source(broker: object) -> BrokerLeaseSource:
@@ -50,7 +48,7 @@ def validate_broker_lease_source(broker: object) -> BrokerLeaseSource:
     Raises:
         TypeError: When ``broker`` does not satisfy any supported broker lease protocol.
     """
-    if isinstance(broker, (SyncSHMBrokerTransport, AsyncSHMBrokerTransport)):
+    if isinstance(broker, (SyncBrokerTransport, AsyncBrokerTransport)):
         return broker
     if (
         callable(getattr(broker, "acquire", None))
@@ -60,7 +58,7 @@ def validate_broker_lease_source(broker: object) -> BrokerLeaseSource:
         return broker
     msg = (
         f"Unsupported broker type {type(broker).__name__!r}: expected "
-        "SyncSHMBrokerTransport, AsyncSHMBrokerTransport, SyncBrokerLeaseSource, "
+        "SyncBrokerTransport, AsyncBrokerTransport, SyncBrokerLeaseSource, "
         "or AsyncBrokerLeaseSource"
     )
     raise TypeError(msg)
@@ -107,7 +105,7 @@ def acquire_lease(
     """Acquire a broker lease synchronously via ``SyncBrokerLeaseSource``.
 
     Args:
-        broker: Synchronous broker lease source (or ``AsyncSHMBrokerTransport``,
+        broker: Synchronous broker lease source (or ``AsyncBrokerTransport``,
             which fails fast with ``InterfaceError``).
         pool_name: Logical pool or bind key name.
         worker_pid: Worker process ID; non-positive values fall back to ``os.getpid()``.
@@ -116,8 +114,8 @@ def acquire_lease(
         Acquired lease object or coordinate tuple.
     """
     pid = worker_pid if worker_pid > 0 else os.getpid()
-    if isinstance(broker, AsyncSHMBrokerTransport):
-        raise InterfaceError("AsyncSHMBrokerTransport cannot acquire leases synchronously; use SyncSHMBrokerTransport")
+    if isinstance(broker, AsyncBrokerTransport):
+        raise InterfaceError("AsyncBrokerTransport cannot acquire leases synchronously; use SyncBrokerTransport")
     return broker.acquire(bind_key=pool_name, worker_id=pid)
 
 
@@ -137,9 +135,9 @@ async def acquire_lease_async(
         Acquired lease object or coordinate tuple.
     """
     pid = worker_pid if worker_pid > 0 else os.getpid()
-    if isinstance(broker, AsyncSHMBrokerTransport) or _is_async_callable(broker.acquire):
+    if isinstance(broker, AsyncBrokerTransport) or _is_async_callable(broker.acquire):
         return await cast("AsyncBrokerLeaseSource", broker).acquire(bind_key=pool_name, worker_id=pid)
-    if isinstance(broker, SyncSHMBrokerTransport):
+    if isinstance(broker, SyncBrokerTransport):
         return await SyncPool.default().submit_async(broker.acquire, bind_key=pool_name, worker_id=pid)
     res: Any = await SyncPool.default().submit_async(broker.acquire, bind_key=pool_name, worker_id=pid)
     return await res if isinstance(res, Awaitable) else res
@@ -164,10 +162,8 @@ def quarantine_lease(
     lease_arg = lease if lease is not None else key
     if lease_arg is None or _is_lease_quarantined(lease) or broker is None:
         return
-    if isinstance(broker, AsyncSHMBrokerTransport):
-        raise InterfaceError(
-            "AsyncSHMBrokerTransport cannot quarantine leases synchronously; use SyncSHMBrokerTransport"
-        )
+    if isinstance(broker, AsyncBrokerTransport):
+        raise InterfaceError("AsyncBrokerTransport cannot quarantine leases synchronously; use SyncBrokerTransport")
     try:
         broker.quarantine(lease_arg)
     except RuntimeError as exc:
@@ -195,7 +191,7 @@ async def quarantine_lease_async(
     if lease_arg is None or _is_lease_quarantined(lease) or broker is None:
         return
     try:
-        if isinstance(broker, AsyncSHMBrokerTransport) or _is_async_callable(broker.quarantine):
+        if isinstance(broker, AsyncBrokerTransport) or _is_async_callable(broker.quarantine):
             await cast("AsyncBrokerLeaseSource", broker).quarantine(lease_arg)
         else:
             res = await SyncPool.default().submit_async(broker.quarantine, lease_arg)
@@ -237,11 +233,11 @@ def release_lease(
         return
     if broker is None:
         return
-    if isinstance(broker, AsyncSHMBrokerTransport):
+    if isinstance(broker, AsyncBrokerTransport):
         raise InterfaceError(
-            "AsyncSHMBrokerTransport cannot release leases synchronously without a lease.release_sync() handle"
+            "AsyncBrokerTransport cannot release leases synchronously without a lease.release_sync() handle"
         )
-    if isinstance(broker, SyncSHMBrokerTransport):
+    if isinstance(broker, SyncBrokerTransport):
         broker.release(f"{slot_idx}:{generation}")
 
 
@@ -278,10 +274,10 @@ async def release_lease_async(
         return
     if broker is None:
         return
-    if isinstance(broker, AsyncSHMBrokerTransport):
+    if isinstance(broker, AsyncBrokerTransport):
         await broker.release(f"{slot_idx}:{generation}")
         return
-    if isinstance(broker, SyncSHMBrokerTransport):
+    if isinstance(broker, SyncBrokerTransport):
         await SyncPool.default().submit_async(broker.release, f"{slot_idx}:{generation}")
 
 

@@ -1,4 +1,4 @@
-"""Live PostgreSQL wal_level=logical CDC acceptance tests for PostgresChangeSource."""
+"""Live PostgreSQL wal_level=logical CDC acceptance tests for AsyncPostgresChangeStreamSource."""
 
 from __future__ import annotations
 

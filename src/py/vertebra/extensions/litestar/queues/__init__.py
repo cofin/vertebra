@@ -9,9 +9,9 @@ from vertebra.utils.module_loader import lazy_exports
 if TYPE_CHECKING:
     from vertebra.extensions.litestar.queues.backend import (
         DITaskDependencyProvider,
-        SHMExecutionBackend,
-        SHMQueueBackend,
-        SHMQueueBackendConfig,
+        SharedExecutionBackend,
+        SharedQueueBackend,
+        SharedQueueBackendConfig,
         StoreQueueBackend,
         StoreQueueBackendConfig,
     )
@@ -23,9 +23,9 @@ if TYPE_CHECKING:
 
 __all__ = (
     "DITaskDependencyProvider",
-    "SHMExecutionBackend",
-    "SHMQueueBackend",
-    "SHMQueueBackendConfig",
+    "SharedExecutionBackend",
+    "SharedQueueBackend",
+    "SharedQueueBackendConfig",
     "StoreQueueBackend",
     "StoreQueueBackendConfig",
     "create_shm_queue_config",
@@ -38,9 +38,9 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
         "vertebra.extensions.litestar.queues.backend",
         "DITaskDependencyProvider",
     ),
-    "SHMExecutionBackend": ("vertebra.extensions.litestar.queues.backend", "SHMExecutionBackend"),
-    "SHMQueueBackend": ("vertebra.extensions.litestar.queues.backend", "SHMQueueBackend"),
-    "SHMQueueBackendConfig": ("vertebra.extensions.litestar.queues.backend", "SHMQueueBackendConfig"),
+    "SharedExecutionBackend": ("vertebra.extensions.litestar.queues.backend", "SharedExecutionBackend"),
+    "SharedQueueBackend": ("vertebra.extensions.litestar.queues.backend", "SharedQueueBackend"),
+    "SharedQueueBackendConfig": ("vertebra.extensions.litestar.queues.backend", "SharedQueueBackendConfig"),
     "StoreQueueBackend": ("vertebra.extensions.litestar.queues.backend", "StoreQueueBackend"),
     "StoreQueueBackendConfig": ("vertebra.extensions.litestar.queues.backend", "StoreQueueBackendConfig"),
     "create_shm_queue_config": ("vertebra.extensions.litestar.queues.config", "create_shm_queue_config"),

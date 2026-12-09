@@ -11,8 +11,8 @@ from anyio import CancelScope
 
 from vertebra._vertebra import InterfaceError
 from vertebra.db.adapters.postgres.change_stream import (
+    AsyncPostgresChangeStreamSource,
     PostgresChangeConfig,
-    PostgresChangeSource,
     PostgresCheckpointStore,
 )
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
@@ -138,11 +138,11 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
         checkpoint_store: PostgresCheckpointStore | None = None,
         *,
         feed: ChangeFeed | None = None,
-    ) -> PostgresChangeSource:
-        """Create a ``PostgresChangeSource`` backed by dedicated non-pooled WAL replication streams."""
+    ) -> AsyncPostgresChangeStreamSource:
+        """Create an ``AsyncPostgresChangeStreamSource`` backed by dedicated non-pooled WAL replication streams."""
         self._ensure_open()
         PostgreSQLCore.validate_direct_session_config(self.config, feature="logical replication")
-        return PostgresChangeSource(self, config, checkpoint_store, feed=feed)
+        return AsyncPostgresChangeStreamSource(self, config, checkpoint_store, feed=feed)
 
     @property
     def _config(self) -> PostgreSQLConfig:

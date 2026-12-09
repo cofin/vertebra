@@ -73,7 +73,7 @@ class _BigQueryDriverMixin:
 
 
 class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
-    """BigQuery synchronous SQLSpec driver over ``SyncBigQueryDriver`` and ``BigQueryConnectionShim``."""
+    """BigQuery synchronous SQLSpec driver over ``SyncBigQueryDriver`` and ``BigQueryConnection``."""
 
     __slots__ = ("_data_dictionary",)
 

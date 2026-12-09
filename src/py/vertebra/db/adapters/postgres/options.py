@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Final
 import msgspec
 
 from vertebra.db.adapters.postgres._dsn import (
-    ParsedPostgresDsn,
+    ParsedPostgresDSN,
     _normalize_unix_socket_path,
     _parse_bool,
     _parse_float,
@@ -23,7 +23,7 @@ from vertebra.db.adapters.postgres._dsn import (
 )
 from vertebra.db.dialer import aws_rds_root_ca_pem
 from vertebra.db.driver._auth_http import is_loopback_host
-from vertebra.db.driver._aws_auth import AwsAuroraDsqlIamTokenProvider, AwsRdsIamTokenProvider
+from vertebra.db.driver._aws_auth import AWSAuroraDSQLIAMTokenProvider, AWSRDSIAMTokenProvider
 from vertebra.db.driver._cloud_auth import AZURE_POSTGRES_SCOPE
 from vertebra.db.driver._common import normalize_tls_profile
 from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 
 __all__ = (
-    "ParsedPostgresDsn",
+    "ParsedPostgresDSN",
     "PostgresClientOptions",
     "PostgresTarget",
     "build_native_client_options",
@@ -320,8 +320,8 @@ def build_native_client_options(
 
 
 _CLOUD_TLS_TOKEN_PROVIDERS = (
-    AwsAuroraDsqlIamTokenProvider,
-    AwsRdsIamTokenProvider,
+    AWSAuroraDSQLIAMTokenProvider,
+    AWSRDSIAMTokenProvider,
     AzureEntraTokenProvider,
 )
 
@@ -491,7 +491,7 @@ def _build_unix_socket_target(
 
 
 def _resolve_explicit_unix_target(
-    parsed_dsn: ParsedPostgresDsn,
+    parsed_dsn: ParsedPostgresDSN,
     explicit: Mapping[str, Any],
     env: Mapping[str, str],
     *,
@@ -518,7 +518,7 @@ def _resolve_explicit_unix_target(
 
 
 def _resolve_host_and_port_lists(
-    parsed_dsn: ParsedPostgresDsn,
+    parsed_dsn: ParsedPostgresDSN,
     explicit: Mapping[str, Any],
     env: Mapping[str, str],
 ) -> tuple[list[str], list[int | None], int]:
@@ -585,7 +585,7 @@ def _resolve_host_and_port_lists(
 
 
 def _resolve_targets(
-    parsed_dsn: ParsedPostgresDsn,
+    parsed_dsn: ParsedPostgresDSN,
     explicit: Mapping[str, Any],
     env: Mapping[str, str],
     *,
@@ -627,7 +627,7 @@ def _resolve_targets(
 
 def _resolve_target_options(
     config: PostgreSQLConfig,
-    parsed: ParsedPostgresDsn,
+    parsed: ParsedPostgresDSN,
     explicit: Mapping[str, Any],
     active_env: Mapping[str, str],
     *,
@@ -727,7 +727,7 @@ def _resolve_target_options(
 
 def _resolve_auth_options(
     config: PostgreSQLConfig,
-    parsed: ParsedPostgresDsn,
+    parsed: ParsedPostgresDSN,
     explicit: Mapping[str, Any],
     active_env: Mapping[str, str],
     *,
@@ -808,7 +808,7 @@ def _resolve_auth_options(
 
 def _resolve_tls_options(
     config: PostgreSQLConfig,
-    parsed: ParsedPostgresDsn,
+    parsed: ParsedPostgresDSN,
     explicit: Mapping[str, Any],
     active_env: Mapping[str, str],
     *,
@@ -848,7 +848,7 @@ def _resolve_tls_options(
         elif active_env.get("PGSSLROOTCERT"):
             ca_pem = _read_pem_file(str(active_env["PGSSLROOTCERT"]), field_name="sslrootcert")
 
-    if ca_pem is None and target_opts.has_remote_target and isinstance(token_provider, AwsRdsIamTokenProvider):
+    if ca_pem is None and target_opts.has_remote_target and isinstance(token_provider, AWSRDSIAMTokenProvider):
         ca_pem = aws_rds_root_ca_pem().encode("utf-8")
 
     client_cert_pem: bytes | None = explicit.get("client_cert_pem")
@@ -903,7 +903,7 @@ def _resolve_tls_options(
 
 def _resolve_pooler_settings(
     config: PostgreSQLConfig,
-    parsed: ParsedPostgresDsn,
+    parsed: ParsedPostgresDSN,
     explicit: Mapping[str, Any],
     active_env: Mapping[str, str],
 ) -> tuple[str, bool, int]:
@@ -963,7 +963,7 @@ def _resolve_pooler_settings(
 
 def _resolve_session_gucs(
     config: PostgreSQLConfig,
-    parsed: ParsedPostgresDsn,
+    parsed: ParsedPostgresDSN,
     explicit: Mapping[str, Any],
     active_env: Mapping[str, str],
     *,
@@ -1036,7 +1036,7 @@ def _resolve_session_gucs(
 
 def _resolve_pool_options(
     config: PostgreSQLConfig,
-    parsed: ParsedPostgresDsn,
+    parsed: ParsedPostgresDSN,
     explicit: Mapping[str, Any],
     active_env: Mapping[str, str],
     *,

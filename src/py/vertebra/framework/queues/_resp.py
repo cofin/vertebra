@@ -44,7 +44,7 @@ __all__ = (
     "RESPStreamQueueBackend",
     "SyncRESPQueueStore",
     "SyncRESPStreamClient",
-    "_BaseRESPStreamAdapter",
+    "_BaseAsyncRESPStreamAdapter",
     "_BaseSyncRESPStreamAdapter",
 )
 
@@ -1040,7 +1040,7 @@ def _decode_stream_entries(raw: Any) -> list[tuple[str, dict[str, Any]]]:
     ]
 
 
-class _BaseRESPStreamAdapter:
+class _BaseAsyncRESPStreamAdapter:
     """Shared async adapter bridging a native Redis/Valkey client to `AsyncRESPStreamClient`."""
 
     __slots__ = ("_client",)

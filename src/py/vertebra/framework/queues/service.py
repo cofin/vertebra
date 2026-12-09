@@ -1515,7 +1515,7 @@ class QueueService:
 
 
 _QUEUE_BACKEND_KIND_PATHS: Final[dict[str, str]] = {
-    "shm": "vertebra.framework.queues.backends.SHMQueueBackend",
+    "shm": "vertebra.framework.queues.backends.SharedQueueBackend",
     "sqlite": "vertebra.framework.queues.sqlite.SQLiteQueueBackend",
     "redis": "vertebra.framework.queues.redis.RedisQueueBackend",
     "valkey": "vertebra.framework.queues.valkey.ValkeyQueueBackend",

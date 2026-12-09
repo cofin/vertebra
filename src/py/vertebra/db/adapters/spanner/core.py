@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Final
 from vertebra._vertebra import SpannerError
 from vertebra.db.adapters.spanner.config import SpannerConfig
 from vertebra.db.arrow import ArrowCursor, write_arrow_shm
-from vertebra.db.driver._gcp import ArrowArrayCapsuleProxy, ArrowStreamCapsuleProxy, hydrate_query_rows
+from vertebra.db.driver._gcp import ArrowArrayView, ArrowStreamView, hydrate_query_rows
 from vertebra.telemetry.db_propagation import SqlTracePropagator
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.module_loader import ensure_module, import_optional
@@ -170,14 +170,14 @@ class SpannerCore:
         pa = import_optional("pyarrow")
         if pa is not None:
             if type(data).__name__ == "PyCapsule":
-                return list(pa.RecordBatchReader.from_stream(ArrowStreamCapsuleProxy(data)).read_all().to_pylist())
+                return list(pa.RecordBatchReader.from_stream(ArrowStreamView(data)).read_all().to_pylist())
             if (
                 isinstance(data, tuple)
                 and len(data) == 2
                 and type(data[0]).__name__ == "PyCapsule"
                 and type(data[1]).__name__ == "PyCapsule"
             ):
-                return list(pa.table(ArrowArrayCapsuleProxy(data)).to_pylist())
+                return list(pa.table(ArrowArrayView(data)).to_pylist())
             if hasattr(data, "__arrow_c_stream__"):
                 return list(pa.RecordBatchReader.from_stream(data).read_all().to_pylist())
             if hasattr(data, "__arrow_c_array__"):

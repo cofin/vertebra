@@ -34,6 +34,20 @@ class Document(LiveState):
     title: str = "Draft"
 
 
+class ProjectedDocument(LiveState):
+    """A room with public and secret fields and an action mutating both."""
+
+    title: str = "Draft"
+    secret: str = "classified"
+
+    @live_action
+    def publish_update(self, title: str, secret: str) -> str:
+        """Update both public and secret fields and return an acknowledgment."""
+        self.title = title
+        self.secret = secret
+        return f"updated:{title}"
+
+
 class LoopProbe(LiveState):
     """A room whose action records the event loop that ran it."""
 
@@ -50,8 +64,12 @@ class LoopProbe(LiveState):
 _loops: list[asyncio.AbstractEventLoop] = []
 
 
-def _session(seconds: float = 60, subject: str = "editor") -> RealtimeSession:
-    return RealtimeSession(Principal(subject=subject, tenant_id="team"), time.time() + seconds)
+def _session(
+    seconds: float = 60,
+    subject: str = "editor",
+    roles: frozenset[str] = frozenset(),
+) -> RealtimeSession:
+    return RealtimeSession(Principal(subject=subject, tenant_id="team", roles=roles), time.time() + seconds)
 
 
 async def _authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
@@ -351,3 +369,285 @@ def test_encode_reply_orders_topic_expiry_sends_and_publications() -> None:
     body = encode_reply(direct=[b"a"], publications=[b"bc"], topic=ROOM_TOPIC, expires_at_ms=5)
     assert _records(body) == [(3, ROOM_TOPIC.encode()), (4, (5).to_bytes(8, "little")), (1, b"a"), (2, b"bc")]
     assert encode_reply() == b""
+
+
+def _make_projected_room(
+    state: ProjectedDocument,
+    *,
+    publish_fn: Any = None,
+) -> LiveStateRoom:
+    title_fid = ProjectedDocument.compute_field_id("title")
+    secret_fid = ProjectedDocument.compute_field_id("secret")
+
+    def viewer_key(principal: Principal | None) -> str:
+        return "admin" if principal is not None and "admin" in principal.roles else "member"
+
+    def project_snapshot(snapshot: dict[str, Any], principal: Principal | None) -> dict[str, Any]:
+        if principal is not None and "admin" in principal.roles:
+            return dict(snapshot)
+        return {key: val for key, val in snapshot.items() if key != "secret"}
+
+    def project_delta(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+        if principal is not None and "admin" in principal.roles:
+            return frame
+        if frame.field_id == secret_fid:
+            return None
+        if frame.field_id == title_fid:
+            return StateDeltaFrame(
+                opcode=frame.opcode,
+                state_id=frame.state_id,
+                field_id=frame.field_id,
+                timestamp_ns=frame.timestamp_ns,
+                value=f"redacted:{frame.value}",
+            )
+        return frame
+
+    return LiveStateRoom(
+        "doc",
+        state,
+        publish_fn=publish_fn,
+        project_snapshot=project_snapshot,
+        project_delta=project_delta,
+        viewer_key=viewer_key,
+    )
+
+
+@pytest.mark.parametrize("explicit_publisher", [False, True], ids=["ingress-default", "explicit-publish-fn"])
+async def test_projected_room_routes_viewer_topics_sync_and_deltas(
+    published: list[tuple[str, bytes]],
+    explicit_publisher: bool,
+) -> None:
+    """Projected rooms route per-viewer private topics, snapshots, redacted deltas, and suppressions."""
+    state = ProjectedDocument()
+    room_holder: list[LiveStateRoom] = []
+
+    async def resolve(_context: SecurityContext, _topic: str) -> LiveStateRoom:
+        return room_holder[0]
+
+    mount = _mount(resolve)
+    room = _make_projected_room(state, publish_fn=mount.publish if explicit_publisher else None)
+    room_holder.append(room)
+    connections = RealtimeConnections([("/live", mount)])
+
+    admin_session = _session(subject="alice", roles=frozenset({"admin"}))
+    member_session = _session(subject="bob", roles=frozenset({"member"}))
+
+    status_admin, body_admin = await connections.handle(
+        _request(_open_body(1, session=encode_msgpack_bytes(admin_session)))
+    )
+    status_member, body_member = await connections.handle(
+        _request(_open_body(2, session=encode_msgpack_bytes(member_session)))
+    )
+    assert status_admin == 200
+    assert status_member == 200
+    assert _records(body_admin)[0] == (3, b"\x00rt:/live:doc#admin")
+    assert _records(body_member)[0] == (3, b"\x00rt:/live:doc#member")
+    assert set(room.active_viewer_channels) == {"doc#admin", "doc#member"}
+
+    status, body = await connections.handle(_request(_op(2, 1, _sync_request())))
+    assert status == 200
+    ((kind, admin_sync),) = _records(body)
+    assert kind == 1
+    assert StateDeltaFrame.decode(admin_sync).value == {"title": "Draft", "secret": "classified"}
+
+    status, body = await connections.handle(_request(_op(2, 2, _sync_request())))
+    assert status == 200
+    ((kind, member_sync),) = _records(body)
+    assert kind == 1
+    assert StateDeltaFrame.decode(member_sync).value == {"title": "Draft"}
+
+    base_ts = time.time_ns() + 1_000_000_000
+    title_change = StateDeltaFrame(
+        opcode=StateOpcode.FIELD_SET,
+        state_id=state.state_id,
+        field_id=ProjectedDocument.compute_field_id("title"),
+        timestamp_ns=base_ts,
+        value="Announcement",
+    ).encode()
+    status, body = await connections.handle(_request(_op(2, 1, title_change)))
+    assert (status, _records(body)) == (200, [])
+    by_topic = {topic: StateDeltaFrame.decode(payload).value for topic, payload in published}
+    assert by_topic == {
+        "\x00rt:/live:doc#admin": "Announcement",
+        "\x00rt:/live:doc#member": "redacted:Announcement",
+    }
+
+    published.clear()
+    secret_change = StateDeltaFrame(
+        opcode=StateOpcode.FIELD_SET,
+        state_id=state.state_id,
+        field_id=ProjectedDocument.compute_field_id("secret"),
+        timestamp_ns=base_ts + 1,
+        value="eyes-only",
+    ).encode()
+    status, body = await connections.handle(_request(_op(2, 1, secret_change)))
+    assert (status, _records(body)) == (200, [])
+    assert len(published) == 1
+    assert published[0][0] == "\x00rt:/live:doc#admin"
+    assert StateDeltaFrame.decode(published[0][1]).value == "eyes-only"
+
+    published.clear()
+    action = StateDeltaFrame(
+        opcode=StateOpcode.ACTION_CALL,
+        state_id=state.state_id,
+        field_id=ProjectedDocument.compute_field_id("publish_update"),
+        call_id=7,
+        value={"title": "Release", "secret": "vault"},
+    ).encode()
+    status, body = await connections.handle(_request(_op(2, 1, action)))
+    assert status == 200
+    ((kind, action_reply),) = _records(body)
+    assert kind == 1
+    decoded_reply = StateDeltaFrame.decode(action_reply)
+    assert decoded_reply.opcode == StateOpcode.ACTION_RESULT
+    assert decoded_reply.value == "updated:Release"
+
+    admin_values = [
+        StateDeltaFrame.decode(payload).value for topic, payload in published if topic == "\x00rt:/live:doc#admin"
+    ]
+    member_values = [
+        StateDeltaFrame.decode(payload).value for topic, payload in published if topic == "\x00rt:/live:doc#member"
+    ]
+    assert sorted(admin_values) == ["Release", "vault"]
+    assert member_values == ["redacted:Release"]
+
+
+async def test_projected_room_detaches_on_close_prune_and_duplicate_open() -> None:
+    """Close, expiry pruning, and duplicate-open 409 all detach viewer buckets cleanly."""
+    now = [time.time()]
+    state = ProjectedDocument()
+    gate: asyncio.Event | None = None
+    in_resolve = asyncio.Event()
+    resolve_calls = 0
+
+    room = LiveStateRoom(
+        "doc",
+        state,
+        project_snapshot=lambda snap, _p: snap,
+        viewer_key=lambda p: p.subject if p is not None else "anonymous",
+    )
+
+    async def resolve(_context: SecurityContext, _topic: str) -> LiveStateRoom:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        if gate is not None:
+            if resolve_calls >= 2:
+                in_resolve.set()
+            await gate.wait()
+        return room
+
+    connections = RealtimeConnections([("/live", _mount(resolve))], clock=lambda: now[0])
+    await _open(connections, 1, _session(0.05, subject="alice"))
+    await _open(connections, 2, _session(60, subject="bob"))
+    assert set(room.active_viewer_channels) == {"doc#alice", "doc#bob"}
+
+    now[0] += 0.1
+    await _open(connections, 3, _session(60, subject="carol"))
+    assert set(room.active_viewer_channels) == {"doc#bob", "doc#carol"}
+
+    duplicate_sync = _open_body(2, session=encode_msgpack_bytes(_session(60, subject="bob")))
+    assert await connections.handle(_request(duplicate_sync)) == (409, b"")
+    assert set(room.active_viewer_channels) == {"doc#bob", "doc#carol"}
+
+    resolve_calls = 0
+    gate = asyncio.Event()
+    race_req = _request(_open_body(4, session=encode_msgpack_bytes(_session(60, subject="dave"))))
+    task_a = asyncio.create_task(connections.handle(race_req))
+    task_b = asyncio.create_task(connections.handle(race_req))
+    await in_resolve.wait()
+    gate.set()
+    statuses = sorted([(await task_a)[0], (await task_b)[0]])
+    assert statuses == [200, 409]
+    gate = None
+    assert set(room.active_viewer_channels) == {"doc#bob", "doc#carol", "doc#dave"}
+
+    for conn_id in (2, 3, 4):
+        assert await connections.handle(_request(_op(4, conn_id))) == (204, b"")
+    assert room.active_viewer_channels == ()
+    assert len(connections) == 0
+
+
+async def test_recheck_revokes_on_channel_or_visibility_group_change_and_preserves_other_bucket() -> None:
+    """Recheck revokes on channel or visibility-group change and close detaches only the original bucket."""
+    groups = {"alice": "staff", "bob": "public"}
+    channel = ["doc"]
+    state = ProjectedDocument()
+    rooms: dict[str, LiveStateRoom] = {}
+
+    def get_room(name: str) -> LiveStateRoom:
+        existing = rooms.get(name)
+        if existing is None:
+            existing = LiveStateRoom(
+                name,
+                state,
+                project_snapshot=lambda snap, _p: snap,
+                viewer_key=lambda p: groups[p.subject] if p is not None else "public",
+            )
+            rooms[name] = existing
+        return existing
+
+    async def resolve(_context: SecurityContext, _topic: str) -> LiveStateRoom:
+        return get_room(channel[0])
+
+    connections = RealtimeConnections([("/live", _mount(resolve))])
+    await _open(connections, 1, _session(subject="alice"))
+    await _open(connections, 2, _session(subject="bob"))
+    room = get_room("doc")
+    assert set(room.active_viewer_channels) == {"doc#staff", "doc#public"}
+    assert await connections.handle(_request(_op(3, 1))) == (204, b"")
+    assert await connections.handle(_request(_op(3, 2))) == (204, b"")
+
+    groups["alice"] = "public"
+    assert await connections.handle(_request(_op(3, 1))) == (403, b"")
+    assert await connections.handle(_request(_op(3, 2))) == (204, b"")
+
+    assert await connections.handle(_request(_op(4, 1))) == (204, b"")
+    assert list(room.active_viewer_channels) == ["doc#public"]
+
+    channel[0] = "other"
+    assert await connections.handle(_request(_op(3, 2))) == (403, b"")
+    assert await connections.handle(_request(_op(4, 2))) == (204, b"")
+    assert room.active_viewer_channels == ()
+
+
+async def test_unattached_projected_mount_socket_frame_splits_caller_projected_publications() -> None:
+    """An unattached mount without a publisher returns caller-projected publications and suppresses None deltas."""
+    state = ProjectedDocument()
+    room = _make_projected_room(state)
+    mount = _mount(_fixed(room))
+
+    member_session = encode_msgpack_bytes(_session(subject="bob", roles=frozenset({"member"})))
+    socket = await mount.open_socket(
+        topic="doc",
+        origin=ORIGIN,
+        client_ip="10.0.0.7",
+        headers={"origin": ORIGIN},
+        session=member_session,
+    )
+    assert not isinstance(socket, int)
+    assert socket.viewer_channel == "doc#member"
+    assert list(room.active_viewer_channels) == ["doc#member"]
+
+    base_ts = time.time_ns() + 1_000_000_000
+    title_change = StateDeltaFrame(
+        opcode=StateOpcode.FIELD_SET,
+        state_id=state.state_id,
+        field_id=ProjectedDocument.compute_field_id("title"),
+        timestamp_ns=base_ts,
+        value="Note",
+    ).encode()
+    direct, publications = await mount.socket_frame(socket, title_change)
+    assert direct == []
+    assert [StateDeltaFrame.decode(item).value for item in publications] == ["redacted:Note"]
+
+    secret_change = StateDeltaFrame(
+        opcode=StateOpcode.FIELD_SET,
+        state_id=state.state_id,
+        field_id=ProjectedDocument.compute_field_id("secret"),
+        timestamp_ns=base_ts + 1,
+        value="hidden",
+    ).encode()
+    assert await mount.socket_frame(socket, secret_change) == ([], [])
+
+    mount.close_socket(socket)
+    assert room.active_viewer_channels == ()

@@ -1,4 +1,4 @@
-//! Asynchronous PyO3 `AsyncDb2Client`, `AsyncDb2LobReader`, and `AsyncDb2ArrowStream` wired to
+//! Asynchronous PyO3 `AsyncDB2Client`, `AsyncDB2LobReader`, and `AsyncDB2ArrowStream` wired to
 //! the `vertebra._db2` completion drainer with non-blocking DRDA interrupt cancellation.
 
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use vertebra_db::py_async::{
     spawn_rust_db_task_with_attr_and_cancel,
 };
 
-use crate::cursor::{AsyncDb2Cursor, DB2_COMPLETION_DRAINER_ATTR};
+use crate::cursor::{AsyncDB2Cursor, DB2_COMPLETION_DRAINER_ATTR};
 use crate::errors::{Db2Error, db2_error_to_py};
 use crate::py_codecs::{extract_py_param_sets, extract_py_params};
 use crate::py_common::{
@@ -28,16 +28,16 @@ struct AsyncLobInner {
     owner: Option<Arc<Db2ClientCore>>,
 }
 
-/// Asynchronous progressive LOB chunk reader (`vertebra._db2.AsyncDb2LobReader`).
+/// Asynchronous progressive LOB chunk reader (`vertebra._db2.AsyncDB2LobReader`).
 #[pyclass(module = "vertebra._db2", frozen, immutable_type)]
-pub struct AsyncDb2LobReader {
+pub struct AsyncDB2LobReader {
     is_binary: bool,
     total_length: u64,
     closed: Arc<AtomicBool>,
     state: Arc<tokio::sync::Mutex<AsyncLobInner>>,
 }
 
-impl AsyncDb2LobReader {
+impl AsyncDB2LobReader {
     pub(crate) fn new(channel: Db2LobChannel, owner: Option<Arc<Db2ClientCore>>) -> Self {
         let is_binary = channel.is_binary();
         let total_length = channel.byte_length();
@@ -159,7 +159,7 @@ impl AsyncDb2LobReader {
     }
 }
 
-impl Drop for AsyncDb2LobReader {
+impl Drop for AsyncDB2LobReader {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
         if let Ok(mut guard) = self.state.try_lock() {
@@ -178,7 +178,7 @@ impl Drop for AsyncDb2LobReader {
 }
 
 #[pymethods]
-impl AsyncDb2LobReader {
+impl AsyncDB2LobReader {
     #[getter]
     fn is_binary(&self) -> bool {
         self.is_binary
@@ -320,14 +320,14 @@ struct AsyncArrowInner {
     owner: Option<Arc<Db2ClientCore>>,
 }
 
-/// Lazy asynchronous Arrow IPC batch stream (`vertebra._db2.AsyncDb2ArrowStream`).
+/// Lazy asynchronous Arrow IPC batch stream (`vertebra._db2.AsyncDB2ArrowStream`).
 #[pyclass(module = "vertebra._db2", frozen, immutable_type)]
-pub struct AsyncDb2ArrowStream {
+pub struct AsyncDB2ArrowStream {
     closed: Arc<AtomicBool>,
     state: Arc<tokio::sync::Mutex<AsyncArrowInner>>,
 }
 
-impl AsyncDb2ArrowStream {
+impl AsyncDB2ArrowStream {
     pub(crate) fn new(channel: Db2ArrowBatchChannel, owner: Option<Arc<Db2ClientCore>>) -> Self {
         Self {
             closed: Arc::new(AtomicBool::new(false)),
@@ -350,7 +350,7 @@ impl AsyncDb2ArrowStream {
     }
 }
 
-impl Drop for AsyncDb2ArrowStream {
+impl Drop for AsyncDB2ArrowStream {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
         if let Ok(mut guard) = self.state.try_lock() {
@@ -368,7 +368,7 @@ impl Drop for AsyncDb2ArrowStream {
 }
 
 #[pymethods]
-impl AsyncDb2ArrowStream {
+impl AsyncDB2ArrowStream {
     #[getter]
     fn closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -484,13 +484,13 @@ impl AsyncDb2ArrowStream {
     }
 }
 
-/// Asynchronous pure-Rust IBM Db2 LUW (DRDA) client (`vertebra._db2.AsyncDb2Client`).
+/// Asynchronous pure-Rust IBM Db2 LUW (DRDA) client (`vertebra._db2.AsyncDB2Client`).
 #[pyclass(module = "vertebra._db2", frozen, immutable_type)]
-pub struct AsyncDb2Client {
+pub struct AsyncDB2Client {
     core: Arc<Db2ClientCore>,
 }
 
-impl AsyncDb2Client {
+impl AsyncDB2Client {
     pub(crate) fn from_core(core: Arc<Db2ClientCore>) -> Self {
         Self { core }
     }
@@ -501,7 +501,7 @@ impl AsyncDb2Client {
 }
 
 #[pymethods]
-impl AsyncDb2Client {
+impl AsyncDB2Client {
     #[new]
     #[pyo3(
         signature = (dsn = None, **kwargs),
@@ -573,7 +573,7 @@ impl AsyncDb2Client {
     }
 
     fn __repr__(&self) -> String {
-        redacted_repr("AsyncDb2Client", &self.core.config)
+        redacted_repr("AsyncDB2Client", &self.core.config)
     }
 
     fn connect(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -644,11 +644,11 @@ impl AsyncDb2Client {
     }
 
     #[pyo3(signature = (*, lazy_begin = false))]
-    fn cursor(&self, py: Python<'_>, lazy_begin: bool) -> PyResult<AsyncDb2Cursor> {
+    fn cursor(&self, py: Python<'_>, lazy_begin: bool) -> PyResult<AsyncDB2Cursor> {
         self.core
             .check_usable()
             .map_err(|err| db2_error_to_py(py, err))?;
-        Ok(AsyncDb2Cursor::new(
+        Ok(AsyncDB2Cursor::new(
             Arc::clone(&self.core.conn),
             Arc::clone(&self.core.config),
             Arc::clone(&self.core.secrets),
@@ -962,7 +962,7 @@ impl AsyncDb2Client {
             py,
             core.open_arrow_stream_async(sql.to_string(), bound, eff_batch),
             move |py, chan| {
-                let stream = AsyncDb2ArrowStream::new(chan, Some(owner));
+                let stream = AsyncDB2ArrowStream::new(chan, Some(owner));
                 Ok(Py::new(py, stream)?.into_any())
             },
             db2_error_to_py,
@@ -993,7 +993,7 @@ impl AsyncDb2Client {
             py,
             core.open_lob_stream_async(sql.to_string(), bound, column_index),
             move |py, chan| {
-                let reader = AsyncDb2LobReader::new(chan, Some(owner));
+                let reader = AsyncDB2LobReader::new(chan, Some(owner));
                 Ok(Py::new(py, reader)?.into_any())
             },
             db2_error_to_py,
@@ -1094,13 +1094,14 @@ mod tests {
     fn test_async_client_repr_redacts_secrets() {
         Python::initialize();
         Python::attach(|py| {
-            let client = AsyncDb2Client::new(
+            let client = AsyncDB2Client::new(
                 py,
                 Some("db2://alice:s3cr3t_async_pw@db2.local:50000/SAMPLE"),
                 None,
             )
             .expect("client");
             let r = client.__repr__();
+            assert!(r.starts_with("AsyncDB2Client("));
             assert!(!r.contains("s3cr3t_async_pw"));
             assert!(r.contains("db2.local"));
         });
@@ -1114,7 +1115,7 @@ mod tests {
         Python::attach(|py| {
             let client = Py::new(
                 py,
-                AsyncDb2Client::new(py, Some("db2://alice:pw@127.0.0.1:50000/SAMPLE"), None)
+                AsyncDB2Client::new(py, Some("db2://alice:pw@127.0.0.1:50000/SAMPLE"), None)
                     .expect("client"),
             )
             .expect("py client");
@@ -1175,7 +1176,7 @@ mod tests {
             });
 
             let reader =
-                AsyncDb2LobReader::new(Db2LobChannel::from_channels(rx, 128, true, conn_rx), None);
+                AsyncDB2LobReader::new(Db2LobChannel::from_channels(rx, 128, true, conn_rx), None);
             assert!(reader.is_binary());
             assert_eq!(reader.total_length(), Some(128));
             assert!(!reader.closed());
@@ -1218,7 +1219,7 @@ mod tests {
                 }
             });
             assert_eq!(pool.metrics().borrowed_size, 1);
-            let stream = AsyncDb2ArrowStream::new(channel, None);
+            let stream = AsyncDB2ArrowStream::new(channel, None);
             assert!(!stream.closed());
 
             drop(stream);

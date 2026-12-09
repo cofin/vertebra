@@ -1,4 +1,4 @@
-"""Alembic DefaultImpl subclasses, Vector/MsgspecJSON autogenerate hooks, and view/index DDL operations."""
+"""Alembic DefaultImpl subclasses, Vector/StructuredJSON autogenerate hooks, and view/index DDL operations."""
 
 from __future__ import annotations
 

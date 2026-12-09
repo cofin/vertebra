@@ -12,7 +12,7 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool, Pool, QueuePool
 
 from vertebra.db.dbapi import SyncDBAPIModule
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.sqlalchemy.async_adapter import SQLAlchemyAsyncDBAPI
+from vertebra.extensions.sqlalchemy.async_adapter import AsyncSQLAlchemyDBAPI
 from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool
 from vertebra.typing import ImproperConfigurationError
 
@@ -152,7 +152,7 @@ class _AsyncDialectMixin(_CommonDialectMixin):
         """Return the asynchronous DBAPI module for SQLAlchemy 2.1."""
         paramstyle = getattr(cls, "default_paramstyle", None) or getattr(cls, "paramstyle", None) or "qmark"
         dialect = getattr(cls, "name", None)
-        return SQLAlchemyAsyncDBAPI(paramstyle=paramstyle, dialect=dialect)
+        return AsyncSQLAlchemyDBAPI(paramstyle=paramstyle, dialect=dialect)
 
     @classmethod
     def get_pool_class(cls, url: URL) -> type[Pool]:

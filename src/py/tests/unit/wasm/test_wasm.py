@@ -104,20 +104,8 @@ def test_wasm_missing_dependency_error_declares_wasmtime_extra(monkeypatch: pyte
     assert exc_info.value.install_package == "vertebra-core[wasmtime]"
 
 
-@pytest.mark.parametrize(
-    "policy",
-    [
-        WASMSandboxPolicy(allow_network=True),
-        WASMSandboxPolicy(allowed_preopen_dirs=("/tmp",)),
-        WASMSandboxPolicy(env_vars={"API_KEY": "test-token-placeholder"}),
-        WASMSandboxPolicy(epoch_timeout_ms=250),
-    ],
-)
-def test_wasm_unsupported_policy_fails_closed_on_host_and_exports(
-    monkeypatch: pytest.MonkeyPatch,
-    policy: WASMSandboxPolicy,
-) -> None:
-    """Verify non-default WASMSandboxPolicy fields raise ImproperConfigurationError when unsupported."""
+def _make_minimal_wasmtime() -> type:
+    """Build a minimal wasmtime stand-in lacking WASI and epoch interruption hooks."""
 
     class _MinimalConfig:
         def __init__(self) -> None:
@@ -141,7 +129,7 @@ def test_wasm_unsupported_policy_fails_closed_on_host_and_exports(
         def set_limits(self, *, memory_size: int) -> None:
             _ = memory_size
 
-    minimal_wt = type(
+    return type(
         "_MinimalWasmtime",
         (),
         {
@@ -151,15 +139,72 @@ def test_wasm_unsupported_policy_fails_closed_on_host_and_exports(
             "Store": _MinimalStore,
         },
     )
-    monkeypatch.setattr(wasm_mod, "_wasmtime", minimal_wt)
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        WASMSandboxPolicy(allow_network=True),
+        WASMSandboxPolicy(allowed_preopen_dirs=("/tmp",)),
+        WASMSandboxPolicy(env_vars={"API_KEY": "test-token-placeholder"}),
+        WASMSandboxPolicy(epoch_timeout_ms=250),
+    ],
+)
+def test_wasm_unsupported_policy_fails_closed_on_host_and_wasmtime_register(
+    monkeypatch: pytest.MonkeyPatch,
+    policy: WASMSandboxPolicy,
+) -> None:
+    """Verify non-default WASMSandboxPolicy fields fail closed in exports_mode=False when unsupported."""
+    monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime())
 
     with pytest.raises(ImproperConfigurationError):
         WASMPluginHost(policy=policy)
 
     host = WASMPluginHost()
+    cfg = WASMModuleConfig(name="wasm_guest", wasm_source=WASM_MAGIC_HEADER, policy=policy)
+    with pytest.raises(ImproperConfigurationError):
+        host.register_module(cfg)
+
+
+@pytest.mark.parametrize("use_minimal_wasmtime", [False, True])
+@pytest.mark.parametrize(
+    "policy",
+    [
+        WASMSandboxPolicy(allow_network=True),
+        WASMSandboxPolicy(allowed_preopen_dirs=("/tmp",)),
+        WASMSandboxPolicy(env_vars={"API_KEY": "test-token-placeholder"}),
+    ],
+)
+def test_wasm_security_widening_policy_fails_closed_on_exports(
+    monkeypatch: pytest.MonkeyPatch,
+    policy: WASMSandboxPolicy,
+    use_minimal_wasmtime: bool,
+) -> None:
+    """Verify security-widening WASMSandboxPolicy fields fail closed in exports_mode=True."""
+    monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if use_minimal_wasmtime else None)
+
+    host = WASMPluginHost()
     cfg = WASMModuleConfig(name="exports_guest", wasm_source=WASM_MAGIC_HEADER, policy=policy)
     with pytest.raises(ImproperConfigurationError):
         host.register_module(cfg, exports={"ping": lambda: "pong"})
+
+
+@pytest.mark.parametrize("use_minimal_wasmtime", [False, True])
+def test_wasm_exports_mode_accepts_custom_epoch_timeout_ms(
+    monkeypatch: pytest.MonkeyPatch,
+    use_minimal_wasmtime: bool,
+) -> None:
+    """Verify exports_mode=True accepts positive custom epoch_timeout_ms and executes exports."""
+    monkeypatch.setattr(wasm_mod, "_wasmtime", _make_minimal_wasmtime() if use_minimal_wasmtime else None)
+
+    host = WASMPluginHost()
+    cfg = WASMModuleConfig(
+        name="exports_guest",
+        wasm_source=WASM_MAGIC_HEADER,
+        policy=WASMSandboxPolicy(epoch_timeout_ms=250),
+    )
+    host.register_module(cfg, exports={"ping": lambda: "pong"})
+    assert host.call_export("exports_guest", "ping") == "pong"
 
 
 def test_wasm_host_enforces_wasi_limits_and_epoch_timer_cancellation(

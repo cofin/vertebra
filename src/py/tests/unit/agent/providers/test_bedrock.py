@@ -15,7 +15,7 @@ from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent import Agent, AgentRuntime, RetryPolicy, Tool, TurnBudget, TurnRequest
 from vertebra.agent.agents import AgentMessage, ProviderReplay
 from vertebra.agent.core.schema import ToolCall, ToolResult
-from vertebra.agent.providers.bedrock import AwsCredentials, BedrockProvider
+from vertebra.agent.providers.bedrock import AWSCredentials, BedrockProvider
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
 type Event = tuple[str, dict[str, Any]]
@@ -379,9 +379,9 @@ async def test_bedrock_credentials_provider_is_awaited_per_request() -> None:
     """An async credentials provider runs before each request."""
     calls: list[int] = []
 
-    async def credentials() -> AwsCredentials:
+    async def credentials() -> AWSCredentials:
         calls.append(len(calls))
-        return AwsCredentials(access_key_id=f"AKID{len(calls)}", secret_access_key="secret")
+        return AWSCredentials(access_key_id=f"AKID{len(calls)}", secret_access_key="secret")
 
     async with _endpoint([_final(), _final()]) as (bedrock, server):
         provider = _provider(server, credentials={"credentials_provider": credentials})
@@ -398,7 +398,7 @@ async def test_bedrock_credentials_provider_is_awaited_per_request() -> None:
     "options",
     [
         {"api_key": "key", "access_key_id": "AKID", "secret_access_key": "secret"},
-        {"api_key": "key", "credentials_provider": lambda: AwsCredentials(access_key_id="a", secret_access_key="b")},
+        {"api_key": "key", "credentials_provider": lambda: AWSCredentials(access_key_id="a", secret_access_key="b")},
     ],
 )
 def test_bedrock_requires_one_credential_source(options: dict[str, Any]) -> None:

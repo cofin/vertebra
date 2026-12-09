@@ -34,7 +34,7 @@ class VertebraConfig(msgspec.Struct, frozen=True, gc=False):
     """Whether synchronous ``def`` endpoints and dependencies run in a worker thread by default."""
 
     use_msgspec_json_response: bool = True
-    """Whether to set ``app.router.default_response_class`` to ``MsgspecJSONResponse``."""
+    """Whether to set ``app.router.default_response_class`` to ``JSONResponse``."""
 
     enable_health_endpoint: bool = False
     """Whether to mount a built-in JSON health check endpoint."""

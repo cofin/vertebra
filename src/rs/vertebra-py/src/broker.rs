@@ -12,8 +12,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyByteArray, PyBytes, PyCapsule, PyString};
 use vertebra_core::broker::{
     BrokerError, LeaseGrant as RsLeaseGrant, LeaseTableStats, PartitionStats as RsPartitionStats,
-    PoolPartitionSpec, SHM_CACHE_MAX_KEY_BYTES, ShmCache as RsShmCache,
-    ShmCacheStats as RsShmCacheStats, ShmLeaseTable, ShmStatementCache,
+    PoolPartitionSpec, SHM_CACHE_MAX_KEY_BYTES, SharedCache as RsSharedCache,
+    SharedCacheStats as RsSharedCacheStats, ShmLeaseTable, ShmStatementCache,
     StatementCacheStats as RsStatementCacheStats, StatementPlanEntry,
 };
 use vertebra_core::shm::ShmRegion;
@@ -1424,7 +1424,7 @@ impl StatementCache {
 
 #[pyclass(immutable_type)]
 #[derive(Debug, Clone, Copy)]
-pub struct ShmCacheStats {
+pub struct SharedCacheStats {
     #[pyo3(get)]
     pub capacity: u32,
     #[pyo3(get)]
@@ -1447,8 +1447,8 @@ pub struct ShmCacheStats {
     pub arena_bytes: u64,
 }
 
-impl From<RsShmCacheStats> for ShmCacheStats {
-    fn from(s: RsShmCacheStats) -> Self {
+impl From<RsSharedCacheStats> for SharedCacheStats {
+    fn from(s: RsSharedCacheStats) -> Self {
         Self {
             capacity: s.capacity,
             max_entries: s.max_entries,
@@ -1490,12 +1490,12 @@ fn parse_py_ttl(ttl: Option<f64>) -> PyResult<ParsedTtl> {
 
 #[pyclass(immutable_type)]
 #[derive(Clone)]
-pub struct ShmCache {
-    cache: Arc<RsShmCache>,
+pub struct SharedCache {
+    cache: Arc<RsSharedCache>,
 }
 
 #[pymethods]
-impl ShmCache {
+impl SharedCache {
     #[new]
     #[pyo3(signature = (name, capacity_bytes=1_048_576, max_entries=1024, max_value_bytes=856, arena_bytes=0))]
     pub fn new(
@@ -1510,7 +1510,7 @@ impl ShmCache {
         {
             let (cache, _created) = py
                 .detach(|| {
-                    RsShmCache::open_or_create_named(
+                    RsSharedCache::open_or_create_named(
                         name,
                         capacity_bytes,
                         max_entries,
@@ -1534,7 +1534,7 @@ impl ShmCache {
                 arena_bytes,
             );
             Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "ShmCache requires POSIX shared memory",
+                "SharedCache requires POSIX shared memory",
             ))
         }
     }
@@ -1670,7 +1670,7 @@ impl ShmCache {
         Ok(())
     }
 
-    pub fn stats(&self, py: Python<'_>) -> PyResult<ShmCacheStats> {
+    pub fn stats(&self, py: Python<'_>) -> PyResult<SharedCacheStats> {
         let s = py.detach(|| self.cache.stats());
         Ok(s.into())
     }

@@ -14,7 +14,7 @@ generated:
   at: '2026-11-08T18:27:30Z'
 sources:
 - id: litestar-store
-  resource: src/py/vertebra/extensions/litestar/store.py::ObjectStoreLitestarStore
+  resource: src/py/vertebra/extensions/litestar/store.py::ObjectKVStore
   title: Versioned envelope encoding and expiration semantics
 - id: native-storage
   resource: src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine
@@ -33,7 +33,7 @@ verified:
 # ADR-005: Persistent Object-Store TTL Envelopes
 
 <!-- truth: start -->
-- `ObjectStoreLitestarStore` writes every value as `b"VTBSTORE\x01"` followed by MessagePack `(expires_at_ms, payload)` [^litestar-store].
+- `ObjectKVStore` writes every value as `b"VTBSTORE\x01"` followed by MessagePack `(expires_at_ms, payload)` [^litestar-store].
 - The envelope is authoritative; expiration attributes supplement it when the backend preserves them [^litestar-store] [^native-storage].
 - Absolute wall-clock deadlines survive store reconstruction; expired reads delete the object lazily [^litestar-store] [^store-consumers].
 <!-- truth: end -->
@@ -62,6 +62,6 @@ Each stored value carries envelope and decoding overhead. One object write publi
 
 Native consumer tests cover cross-instance Local expiration and renewal, immortal-value behavior, corrupt-envelope rejection, and confined namespace deletion. Preserve these consumer contracts when changing the encoding or metadata path [^store-consumers].
 
-[^litestar-store]: `src/py/vertebra/extensions/litestar/store.py::ObjectStoreLitestarStore` — Authoritative persistent value envelope and Store behavior.
+[^litestar-store]: `src/py/vertebra/extensions/litestar/store.py::ObjectKVStore` — Authoritative persistent value envelope and Store behavior.
 [^native-storage]: `src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine` — Native backend attributes and Local fallback.
 [^store-consumers]: `src/py/tests/unit/extensions/litestar/test_plugin.py` — Real native storage and Litestar consumers.

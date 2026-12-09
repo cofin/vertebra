@@ -11,7 +11,7 @@ import msgspec
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
-    "ParsedPostgresDsn",
+    "ParsedPostgresDSN",
     "_normalize_unix_socket_path",
     "_parse_bool",
     "_parse_float",
@@ -21,7 +21,7 @@ __all__ = (
 )
 
 
-class ParsedPostgresDsn(msgspec.Struct, frozen=True):
+class ParsedPostgresDSN(msgspec.Struct, frozen=True):
     """Structured decomposition of either a PostgreSQL URI or libpq conninfo string."""
 
     scheme: str | None = None
@@ -108,7 +108,7 @@ def parse_libpq_conninfo(conninfo: str) -> dict[str, str]:
     return params
 
 
-def parse_postgres_dsn(dsn: str) -> ParsedPostgresDsn:
+def parse_postgres_dsn(dsn: str) -> ParsedPostgresDSN:
     """Parse a ``postgresql://``/``postgres://`` URI or libpq keyword-value string."""
     stripped = dsn.strip()
     if not stripped:
@@ -169,7 +169,7 @@ def parse_postgres_dsn(dsn: str) -> ParsedPostgresDsn:
             else:
                 database = params[db_param_key]
 
-        return ParsedPostgresDsn(
+        return ParsedPostgresDSN(
             scheme=scheme_lower,
             hosts=hosts,
             ports=ports,
@@ -196,7 +196,7 @@ def parse_postgres_dsn(dsn: str) -> ParsedPostgresDsn:
         kv_hosts = tuple(item for item in params["hostaddr"].split(",") if item)
     if "port" in params and params["port"] != "":
         kv_ports = tuple(_parse_int(p, field_name="port", minimum=1, maximum=65535) for p in params["port"].split(","))
-    return ParsedPostgresDsn(
+    return ParsedPostgresDSN(
         scheme=None,
         hosts=kv_hosts,
         ports=kv_ports,

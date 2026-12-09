@@ -30,13 +30,12 @@ use vertebra_core::py_async::{ready_ok, spawn_rust_task_with_attr};
 
 use crate::oci::{
     OciCavageCredentials, OciParConfig, build_oci_par_url, extract_oci_par_object_key,
-    sign_oci_cavage_request, verify_oci_par_url,
+    sign_oci_cavage_request,
 };
 use crate::r2::chunk_uniform_parts;
 use crate::signing::{
     AwsSigV4HeaderConfig, AzureSasConfig, GcsSignConfig, GcsV4CanonicalRequest, GcsVerifyConfig,
-    HmacSigner, S3SignConfig, resolve_gcs_endpoint_origin, sign_aws_sigv4_headers,
-    sign_gcs_v4_iam_url, verify_azure_sas_url, verify_gcs_v4_url,
+    HmacSigner, S3SignConfig, resolve_gcs_endpoint_origin,
 };
 use crate::store::{
     MultipartUploadSession, ObjectStoreEngine, PutConditionalOptions, StorageError,
@@ -1410,7 +1409,7 @@ impl PyAsyncObjectStore {
 
 #[pyfunction]
 #[pyo3(signature = (base_url, secret, method, expires_in_secs=3600, timestamp=None))]
-fn py_sign_hmac_url(
+fn sign_hmac_url(
     py: Python<'_>,
     base_url: &str,
     secret: &str,
@@ -1427,7 +1426,7 @@ fn py_sign_hmac_url(
 }
 
 #[pyfunction]
-fn py_verify_hmac_url(
+fn verify_hmac_url(
     py: Python<'_>,
     signed_url: &str,
     secret: &str,
@@ -1443,7 +1442,7 @@ fn py_verify_hmac_url(
 
 #[pyfunction]
 #[pyo3(signature = (bucket, region, access_key_id, secret_access_key, method, object_path, expires_in_secs=3600, timestamp=None, endpoint=None, virtual_hosted_style=false))]
-fn py_sign_s3_v4_url(
+fn sign_s3_v4_url(
     py: Python<'_>,
     bucket: &str,
     region: &str,
@@ -1473,7 +1472,7 @@ fn py_sign_s3_v4_url(
 
 #[pyfunction]
 #[pyo3(signature = (bucket, region, access_key_id, secret_access_key, method, signed_url, timestamp, endpoint=None, virtual_hosted_style=false))]
-fn py_verify_s3_v4_url(
+fn verify_s3_v4_url(
     py: Python<'_>,
     bucket: &str,
     region: &str,
@@ -1501,7 +1500,7 @@ fn py_verify_s3_v4_url(
 
 #[pyfunction]
 #[pyo3(signature = (bucket, service_account_email, method, object_path, expires_in_secs=3600, timestamp=None, iam_endpoint="https://iamcredentials.googleapis.com", access_token=None, private_key_pem=None, endpoint=None, token_cache_capsule=None))]
-fn py_sign_gcs_v4_iam_url(
+fn sign_gcs_v4_iam_url(
     py: Python<'_>,
     bucket: &str,
     service_account_email: &str,
@@ -1527,7 +1526,7 @@ fn py_sign_gcs_v4_iam_url(
         endpoint,
     };
     run_sync(py, async {
-        sign_gcs_v4_iam_url(
+        crate::signing::sign_gcs_v4_iam_url(
             &cfg,
             None,
             token_cache.as_ref(),
@@ -1544,7 +1543,7 @@ fn py_sign_gcs_v4_iam_url(
 
 #[pyfunction]
 #[pyo3(signature = (tenancy_ocid, user_ocid, fingerprint, private_key_pem, method, url, body=None, content_type=None, timestamp=None))]
-fn py_sign_oci_cavage_headers(
+fn sign_oci_cavage_headers(
     py: Python<'_>,
     tenancy_ocid: &str,
     user_ocid: &str,
@@ -1584,7 +1583,7 @@ fn py_sign_oci_cavage_headers(
 
 #[pyfunction]
 #[pyo3(signature = (account, container, access_key, method, blob_path, expires_in_secs=3600, timestamp=None, endpoint=None))]
-fn py_sign_azure_sas_url(
+fn sign_azure_sas_url(
     py: Python<'_>,
     account: &str,
     container: &str,
@@ -1608,7 +1607,7 @@ fn py_sign_azure_sas_url(
 
 #[pyfunction]
 #[pyo3(signature = (bucket, service_account_email, method, signed_url, timestamp=None, verify_key_pem=None, access_key_id=None, secret_access_key=None, endpoint=None))]
-fn py_verify_gcs_v4_url(
+fn verify_gcs_v4_url(
     py: Python<'_>,
     bucket: &str,
     service_account_email: &str,
@@ -1629,13 +1628,13 @@ fn py_verify_gcs_v4_url(
         secret_access_key,
         endpoint,
     };
-    py.detach(|| verify_gcs_v4_url(&cfg, method, signed_url, now_ts))
+    py.detach(|| crate::signing::verify_gcs_v4_url(&cfg, method, signed_url, now_ts))
         .map_err(PyErr::from)
 }
 
 #[pyfunction]
 #[pyo3(signature = (account, container, access_key, method, signed_url, timestamp=None, endpoint=None))]
-fn py_verify_azure_sas_url(
+fn verify_azure_sas_url(
     py: Python<'_>,
     account: &str,
     container: &str,
@@ -1652,13 +1651,13 @@ fn py_verify_azure_sas_url(
         access_key_b64: access_key.to_string(),
         endpoint,
     };
-    py.detach(|| verify_azure_sas_url(&cfg, method, signed_url, now_ts))
+    py.detach(|| crate::signing::verify_azure_sas_url(&cfg, method, signed_url, now_ts))
         .map_err(PyErr::from)
 }
 
 #[pyfunction]
 #[pyo3(signature = (bucket, namespace, region, par_token, signed_url, object_path=None, expires_at=None, timestamp=None, endpoint=None))]
-fn py_verify_oci_par_url(
+fn verify_oci_par_url(
     py: Python<'_>,
     bucket: &str,
     namespace: &str,
@@ -1686,14 +1685,14 @@ fn py_verify_oci_par_url(
                 None => return Ok(false),
             },
         };
-        verify_oci_par_url(signed_url, &cfg, &resolved_key, expires_at, now_ts)
+        crate::oci::verify_oci_par_url(signed_url, &cfg, &resolved_key, expires_at, now_ts)
     })
     .map_err(PyErr::from)
 }
 
 #[pyfunction]
 #[pyo3(signature = (data, part_size=8388608))]
-fn py_chunk_r2_uniform_parts(
+fn chunk_r2_uniform_parts(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
     part_size: usize,
@@ -1708,7 +1707,7 @@ fn py_chunk_r2_uniform_parts(
 
 #[pyfunction]
 #[pyo3(signature = (service, region, access_key_id, secret_access_key, method, url, payload, content_type="application/json", timestamp=None, session_token=None))]
-fn py_sign_aws_sigv4_headers(
+fn sign_aws_sigv4_headers(
     py: Python<'_>,
     service: &str,
     region: &str,
@@ -1729,13 +1728,15 @@ fn py_sign_aws_sigv4_headers(
         secret_access_key: secret_access_key.to_string(),
         session_token,
     };
-    py.detach(|| sign_aws_sigv4_headers(&cfg, method, url, payload, content_type, now_ts))
-        .map_err(to_py_err)
+    py.detach(|| {
+        crate::signing::sign_aws_sigv4_headers(&cfg, method, url, payload, content_type, now_ts)
+    })
+    .map_err(to_py_err)
 }
 
 #[pyfunction]
 #[pyo3(signature = (bucket, service_account_email, method, object_path, expires_in_secs=3600, timestamp=None, iam_endpoint="https://iamcredentials.googleapis.com", access_token=None, private_key_pem=None, endpoint=None, token_cache_capsule=None))]
-fn py_sign_gcs_v4_iam_url_async(
+fn sign_gcs_v4_iam_url_async(
     py: Python<'_>,
     bucket: String,
     service_account_email: String,
@@ -1764,7 +1765,7 @@ fn py_sign_gcs_v4_iam_url_async(
     spawn_rust_task(
         py,
         async move {
-            sign_gcs_v4_iam_url(
+            crate::signing::sign_gcs_v4_iam_url(
                 &cfg,
                 None,
                 token_cache.as_ref(),
@@ -1880,19 +1881,19 @@ pub fn _storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyAsyncMultipartUpload>()?;
     m.add_class::<TaskAwaitable>()?;
     m.add_class::<StorageBuffer>()?;
-    m.add_function(wrap_pyfunction!(py_sign_hmac_url, m)?)?;
-    m.add_function(wrap_pyfunction!(py_verify_hmac_url, m)?)?;
-    m.add_function(wrap_pyfunction!(py_sign_s3_v4_url, m)?)?;
-    m.add_function(wrap_pyfunction!(py_verify_s3_v4_url, m)?)?;
-    m.add_function(wrap_pyfunction!(py_sign_gcs_v4_iam_url, m)?)?;
-    m.add_function(wrap_pyfunction!(py_sign_gcs_v4_iam_url_async, m)?)?;
-    m.add_function(wrap_pyfunction!(py_sign_oci_cavage_headers, m)?)?;
-    m.add_function(wrap_pyfunction!(py_sign_azure_sas_url, m)?)?;
-    m.add_function(wrap_pyfunction!(py_verify_gcs_v4_url, m)?)?;
-    m.add_function(wrap_pyfunction!(py_verify_azure_sas_url, m)?)?;
-    m.add_function(wrap_pyfunction!(py_verify_oci_par_url, m)?)?;
-    m.add_function(wrap_pyfunction!(py_chunk_r2_uniform_parts, m)?)?;
-    m.add_function(wrap_pyfunction!(py_sign_aws_sigv4_headers, m)?)?;
+    m.add_function(wrap_pyfunction!(sign_hmac_url, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_hmac_url, m)?)?;
+    m.add_function(wrap_pyfunction!(sign_s3_v4_url, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_s3_v4_url, m)?)?;
+    m.add_function(wrap_pyfunction!(sign_gcs_v4_iam_url, m)?)?;
+    m.add_function(wrap_pyfunction!(sign_gcs_v4_iam_url_async, m)?)?;
+    m.add_function(wrap_pyfunction!(sign_oci_cavage_headers, m)?)?;
+    m.add_function(wrap_pyfunction!(sign_azure_sas_url, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_gcs_v4_url, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_azure_sas_url, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_oci_par_url, m)?)?;
+    m.add_function(wrap_pyfunction!(chunk_r2_uniform_parts, m)?)?;
+    m.add_function(wrap_pyfunction!(sign_aws_sigv4_headers, m)?)?;
     m.add_function(wrap_pyfunction!(sign_oci_par_url, m)?)?;
     m.add_function(wrap_pyfunction!(build_gcs_v4_canonical_request, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_gcs_iam_v4_url, m)?)?;

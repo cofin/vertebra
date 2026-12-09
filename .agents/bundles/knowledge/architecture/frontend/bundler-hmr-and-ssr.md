@@ -85,13 +85,13 @@ sources:
 # Oxc Bundler, HMR Watcher & QuickJS SSR Pool
 
 <!-- truth: start -->
-- `vertebra._bundler` (`#[pymodule(gil_used = false)]`) detaches the GIL (`py.detach`) across `Bundler.build`, `SSRPool.render`, and `IsolatedDeclarationsGenerator`.
+- `vertebra._bundler` (`#[pymodule(gil_used = false)]`) detaches the GIL (`py.detach`) across `Bundler.build`, `SSRPool.render`, and `TypeDeclarationGenerator`.
 - `Bundler.build` performs single-entry Oxc TypeScript/JSX transforms without import bundling; `BuildOrchestrator` coordinates codegen, `ImportMapGenerator.sync_wheel_client`, and native `_bundler` builds loaded via `ensure_module("vertebra._bundler")`, falling back to Vite on `ImportError`.
 - `vitePlugin` (`@vertebra/client/vite`) materializes runtime `routes` (`{ method, path }`) and `websocketRoutes` (`{ method: "WS", path }`) from `/__vertebra/manifest.json`, while `get_vertebra_client_vite_aliases()` and `VertebraVitePlugin.client_aliases` (`include_client_alias=True`) resolve every `@vertebra/client*` subpath.
 - `SSRPool` pools QuickJS contexts with generation-tagged reloads and bounded render caching, returning `PoolExhausted` immediately when all slots are busy.
 <!-- truth: end -->
 
-[`vertebra-bundler`](../../../../../src/rs/vertebra-bundler/src/lib.rs)[^src-vertebra-bundler-src-lib-rs] builds the `_bundler` PyO3 module (`crate-type = ["cdylib", "rlib"]`, `#[pymodule(gil_used = false)]`, module constant `GIL_USED = False`), re-exported publicly through the lazy [`vertebra.build`](../../../../../src/py/vertebra/build/_bundler.py) facade (`Bundler`, `BundleConfig`, `BundleDevConfig`, `BundleResult`, `BundleOutput`, `SourceWatcher`, `IsolatedDeclarationsGenerator`, `minify_css`). The module also exports `precompress_assets`. [`vertebra/_bundler.pyi`](../../../../../src/py/vertebra/_bundler.pyi)[^src-bundler-pyi] declares the matching stub types alongside `SSRPool`, `SSRResult`, and `GIL_USED`. When `vertebra._bundler` is unavailable, `BuildOrchestrator._run_bundler` catches `ImportError` (`MissingDependencyError` from `ensure_module`) and delegates to Vite.
+[`vertebra-bundler`](../../../../../src/rs/vertebra-bundler/src/lib.rs)[^src-vertebra-bundler-src-lib-rs] builds the `_bundler` PyO3 module (`crate-type = ["cdylib", "rlib"]`, `#[pymodule(gil_used = false)]`, module constant `GIL_USED = False`), re-exported publicly through the lazy [`vertebra.build`](../../../../../src/py/vertebra/build/_bundler.py) facade (`Bundler`, `BundleConfig`, `BundleDevConfig`, `BundleResult`, `BundleOutput`, `SourceWatcher`, `TypeDeclarationGenerator`, `minify_css`). The module also exports `precompress_assets`. [`vertebra/_bundler.pyi`](../../../../../src/py/vertebra/_bundler.pyi)[^src-bundler-pyi] declares the matching stub types alongside `SSRPool`, `SSRResult`, and `GIL_USED`. When `vertebra._bundler` is unavailable, `BuildOrchestrator._run_bundler` catches `ImportError` (`MissingDependencyError` from `ensure_module`) and delegates to Vite.
 
 ## Single-entry transform (`bundler.rs`, `config.rs`)
 
@@ -109,7 +109,7 @@ Other `Bundler` methods: `transform_file(path, source)` (GIL released), `check_f
 
 `SourceWatcher` wraps a `rolldown-notify-debouncer-mini` debouncer over `RecommendedWatcher`. It filters events by extension and sends `HmrEvent::Update { path, timestamp }` on a tokio broadcast channel of capacity 100. `HmrEvent` serializes with `#[serde(tag = "type", rename_all = "lowercase")]` as `update`, `types`, `reload`, or `connected`.
 
-The Python class (`PySourceWatcher`, exported as `SourceWatcher`) takes `(watch_dirs, extensions=None, debounce_ms=100)` and exposes `start()`, `stop()`, `poll_events(timeout_ms=None)` (drain of updated paths with optional blocking timeout in milliseconds), `notify_type_change(version)`, and `notify_reload()`. `HmrEvent` values stay in-process; the browser HMR socket is served by `vertebra-http` (see [Bundler & Client SDK](../../domains/frontend/bundler-and-client-sdk.md)).
+The Python class (`SourceWatcherHandle`, exported as `SourceWatcher`) takes `(watch_dirs, extensions=None, debounce_ms=100)` and exposes `start()`, `stop()`, `poll_events(timeout_ms=None)` (drain of updated paths with optional blocking timeout in milliseconds), `notify_type_change(version)`, and `notify_reload()`. `HmrEvent` values stay in-process; the browser HMR socket is served by `vertebra-http` (see [Bundler & Client SDK](../../domains/frontend/bundler-and-client-sdk.md)).
 
 ## SSR pool (`ssr.rs`)
 
@@ -124,7 +124,7 @@ The Python class (`PySourceWatcher`, exported as `SourceWatcher`) takes `(watch_
 
 ## Declarations and CSS minification (`declarations.rs`, `css.rs`)
 
-- `IsolatedDeclarationsGenerator(strip_internal=True).emit_dts(filename, source_text)` emits `.d.ts` text from an Oxc parse (`declarations.rs`[^src-vertebra-bundler-src-declarations-rs]).
+- `TypeDeclarationGenerator(strip_internal=True).emit_dts(filename, source_text)` emits `.d.ts` text from an Oxc parse (`declarations.rs`[^src-vertebra-bundler-src-declarations-rs]).
 - `minify_css(css_source)` strips comments and collapses whitespace outside quoted strings (`css.rs`[^src-vertebra-bundler-src-css-rs]).
 
 ## Static asset precompression (`precompress.rs`)

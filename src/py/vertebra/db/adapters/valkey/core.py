@@ -10,7 +10,7 @@ from vertebra.db.driver._resp import (
     NON_KEY_COMMANDS,
     ClusterRedirect,
     PubSubMessage,
-    Resp3Error,
+    RESP3Error,
 )
 from vertebra.db.driver._resp import (
     crc16_xmodem as _shared_crc16_xmodem,
@@ -30,8 +30,8 @@ __all__ = (
     "NON_KEY_COMMANDS",
     "ClusterRedirect",
     "PubSubMessage",
-    "Resp3Error",
-    "Resp3Parser",
+    "RESP3Error",
+    "RESP3Parser",
     "ValkeyCore",
     "crc16_xmodem",
     "encode_hello3_handshake",
@@ -41,7 +41,7 @@ __all__ = (
 )
 
 
-class Resp3Parser:
+class RESP3Parser:
     """Zero-copy and low-overhead parser for the Valkey Serialization Protocol (RESP3)."""
 
     @classmethod
@@ -78,7 +78,7 @@ class Resp3Parser:
         if marker == 45:
             idx = cls._find_crlf(buf, pos)
             err_msg = bytes(buf[pos:idx]).decode("utf-8")
-            raise Resp3Error(err_msg, next_offset=idx + 2)
+            raise RESP3Error(err_msg, next_offset=idx + 2)
 
         if marker == 33:
             idx = cls._find_crlf(buf, pos)
@@ -89,7 +89,7 @@ class Resp3Parser:
                 msg = "Incomplete blob error frame"
                 raise ValueError(msg)
             err_msg = bytes(buf[val_start:val_end]).decode("utf-8")
-            raise Resp3Error(err_msg, next_offset=val_end + 2)
+            raise RESP3Error(err_msg, next_offset=val_end + 2)
 
         if marker == 58:
             idx = cls._find_crlf(buf, pos)

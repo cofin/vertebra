@@ -1430,6 +1430,8 @@ def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None,
         return None, None
 
     if (module == "litestar.testing" or module.startswith("litestar.testing.")) and name in _VERTEBRA_TESTING_SYMBOLS:
+        if name == "TestClient":
+            return _ImportRule(module="vertebra.testing", target_name="SyncTestClient"), None
         return _ImportRule(module="vertebra.testing"), None
 
     if module == "litestar.channels" or module.startswith("litestar.channels."):

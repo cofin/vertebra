@@ -22,10 +22,10 @@ from vertebra.db.driver._common import (
 )
 from vertebra.extensions.broker import (
     AsyncBrokerLeaseSource,
-    AsyncSHMBrokerTransport,
+    AsyncBrokerTransport,
     BrokerConfig,
     SyncBrokerLeaseSource,
-    SyncSHMBrokerTransport,
+    SyncBrokerTransport,
 )
 
 
@@ -107,7 +107,7 @@ def test_driver_releases_broker_lease_for_each_broker_shape(shape: str) -> None:
         finally:
             driver.close()
     elif shape == "sync_transport":
-        transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+        transport = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
         driver = SyncPostgreSQLDriver(cfg, pool=pool, broker=transport)
         try:
             driver.begin()
@@ -213,7 +213,7 @@ def test_lease_wait_defaults_to_thirty_seconds_without_an_acquire_timeout() -> N
 
 
 def test_acquire_broker_lease_supports_native_transport_and_custom_source() -> None:
-    """_acquire_broker_lease works with LeaseBroker, SyncSHMBrokerTransport, and SyncBrokerLeaseSource."""
+    """_acquire_broker_lease works with LeaseBroker, SyncBrokerTransport, and SyncBrokerLeaseSource."""
     native = LeaseBroker(pool_size=1, max_overflow=0)
     native_driver = _LeaseTestDriver(_LeaseTestConfig(), broker=native)
     grant = native_driver._acquire_broker_lease(timeout_ms=125)
@@ -222,7 +222,7 @@ def test_acquire_broker_lease_supports_native_transport_and_custom_source() -> N
     native_driver._release_pid_lease(grant)
     assert native.stats().active_leases == 0
 
-    transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
     transport_driver = _LeaseTestDriver(_LeaseTestConfig(), broker=transport)
     sync_lease = transport_driver._acquire_broker_lease(timeout_ms=125)
     assert transport.metrics().active_leases == 1
@@ -255,7 +255,7 @@ def test_driver_rejects_non_conforming_broker_without_quarantine() -> None:
     with pytest.raises(TypeError, match=r"SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
         _LeaseTestDriver(_LeaseTestConfig(), broker=cast("Any", object()))
 
-    async_transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    async_transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
     async_driver = _LeaseTestDriver(_LeaseTestConfig(), broker=async_transport)
     assert async_driver.broker is async_transport
 
@@ -313,9 +313,9 @@ async def test_acquire_times_out_without_stalling_other_tasks() -> None:
 @pytest.mark.anyio
 async def test_async_transport_and_custom_async_source_checkout_and_reject_sync() -> None:
     """Async transports and AsyncBrokerLeaseSource acquire asynchronously and reject synchronous acquire."""
-    transport = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+    transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
     driver = _Driver(object(), broker=transport)
-    with pytest.raises(InterfaceError, match="SyncSHMBrokerTransport"):
+    with pytest.raises(InterfaceError, match="SyncBrokerTransport"):
         driver._acquire_broker_lease()
     lease = await driver._acquire_broker_lease_async(timeout_ms=500)
     assert transport.metrics().active_leases == 1
@@ -348,7 +348,7 @@ async def test_async_transport_and_custom_async_source_checkout_and_reject_sync(
     source = _CustomAsyncSource()
     assert isinstance(source, AsyncBrokerLeaseSource)
     source_driver = _Driver(object(), broker=source)
-    with pytest.raises(InterfaceError, match="SyncSHMBrokerTransport"):
+    with pytest.raises(InterfaceError, match="SyncBrokerTransport"):
         source_driver._acquire_broker_lease()
     custom_lease = await source_driver._acquire_broker_lease_async()
     assert len(source.acquired) == 1

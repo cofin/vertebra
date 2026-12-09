@@ -288,7 +288,7 @@ Review these default behavior changes before deploying `0.10`:
 - **Static mount confinement**: Static mounts default to `confine_to_root=true` (`follow_symlinks=false`), preventing path traversal outside the configured root directory.
 - **Strict WebSocket `Origin` validation**: `validate_origin` rejects requests carrying an unmatched `Origin` header when `allowed_origins` is empty; configure `allowed_origins` explicitly for cross-origin browser clients.
 - **Trusted proxy header normalization**: Forwarded identity headers from untrusted peers are stripped unless the peer IP or CIDR is listed in `VERTEBRA_TRUSTED_PROXIES`.
-- **Opt-in Flask and Django fast paths**: Direct zero-copy fast-path dispatch defaults to opt-in (`False` per view/route) so existing middleware and hooks run unchanged. Decorate views explicitly with `@vertebra_route` in Flask or `@vertebra_view` / `MsgspecView` in Django to opt in.
+- **Opt-in Flask and Django fast paths**: Direct zero-copy fast-path dispatch defaults to opt-in (`False` per view/route) so existing middleware and hooks run unchanged. Decorate views explicitly with `@vertebra_route` in Flask or `@vertebra_view` / `StructuredView` in Django to opt in.
 - **PostgreSQL `SyncDBAPIConnection` transaction pinning**: `SyncDBAPIConnection` pins pooled PostgreSQL sessions via `begin()` instead of silently downgrading to autocommit. Ensure transactional blocks commit or roll back explicitly.
 
 ## Verification Checklist

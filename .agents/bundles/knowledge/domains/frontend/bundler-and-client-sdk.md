@@ -109,9 +109,9 @@ The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundl
 | Symbol | Python import | Responsibility |
 | --- | --- | --- |
 | `Bundler`, `BundleConfig`, `BundleDevConfig`, `BundleResult`, `BundleOutput` | `vertebra.build` (lazy facade over `vertebra._bundler`) | Config-first single-entry Oxc transform (`Bundler(config, dev_config=...).build()`, context-managed dev watcher `start_dev`/`stop_dev`/`poll_events`). |
-| `SourceWatcher` (`PySourceWatcher`), `HmrEvent` | `vertebra.build` (`HmrEvent` Rust-internal) | Debounced file watcher; Python drains changed paths with `poll_events(timeout_ms=None)`. |
+| `SourceWatcher` (`SourceWatcherHandle`), `HmrEvent` | `vertebra.build` (`HmrEvent` Rust-internal) | Debounced file watcher; Python drains changed paths with `poll_events(timeout_ms=None)`. |
 | `SSRPool`, `SSRResult` | `_bundler` only (wrapped by `vertebra.framework.ssr`) | QuickJS slot pool, fixed 60 s render cache, generation-based reload, `PoolExhausted` when all slots are busy. |
-| `IsolatedDeclarationsGenerator`, `minify_css` | `vertebra.build` | `.d.ts` isolated declaration emission and CSS comment/whitespace minification. |
+| `TypeDeclarationGenerator`, `minify_css` | `vertebra.build` | `.d.ts` isolated declaration emission and CSS comment/whitespace minification. |
 | `BundlerError` | raised as `RuntimeError` | `Io`, `Parse`, `Transform`, `Watcher`, `Ssr`, `PoolExhausted`. |
 
 ## Python build package (`vertebra.build`)
@@ -155,7 +155,7 @@ The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundl
 | `TraceContext` | `./telemetry` (`telemetry.ts`) | W3C `traceparent` parse/format/header injection with random trace and span ids. |
 | [`RouteDefinition`, `RouteRegistry`, `routeUrl`, `wsUrl`, `interpolateRoutePath`](../../../../../src/ts/vertebra-client/src/router.ts)[^src-src-router-ts] | `./router` (`router.ts`) | `RouteRegistry` (`Readonly<Record<string, RouteDefinition>>`) plus typed HTTP and WebSocket (`ws:`/`wss:`) URL builders interpolating `{param}`, `{param:type}`, and `:param` placeholders plus query maps. |
 | [`registerWebMCPTools`, `WebMCPConfirmationHandler`, `WebMCPRegistrationHandle`](../../../../../src/ts/vertebra-client/src/webmcp.ts)[^src-src-webmcp-ts] | `./webmcp` (`webmcp.ts`) | Fetches `/.well-known/webmcp.json` (or accepts an explicit `WebMCPManifest`), registers browser tools on `document.modelContext ?? navigator.modelContext` with `AbortSignal` disposal and HMR idempotency, enforces fail-closed `requiresConfirmation` gating (`onConfirm: WebMCPConfirmationHandler` or `globalThis.confirm`), and decodes responses via `parseMcpJsonRpcResponse`. |
-| [`McpClient`, `A2aClient`, `AgentStreamClient`, `WorkflowLiveSubscriber`, `parseMcpJsonRpcResponse`](../../../../../src/ts/vertebra-client/src/agent/index.ts)[^src-src-agent-index-ts] | `./agent` (`agent/index.ts`) | MCP `2026-07-28` JSON-RPC/SSE client (`encodeMcpHeaderValue`, `MCP_PROTOCOL_VERSION`, `parseMcpJsonRpcResponse`), A2A `1.0` client with `ETag` `AgentCard` caching, streaming agent chat/confirmation client, and `LiveState`-backed workflow progress subscriber. |
+| [`MCPClient`, `A2AClient`, `AgentStreamClient`, `WorkflowLiveSubscriber`, `parseMcpJsonRpcResponse`](../../../../../src/ts/vertebra-client/src/agent/index.ts)[^src-src-agent-index-ts] | `./agent` (`agent/index.ts`) | MCP `2026-07-28` JSON-RPC/SSE client (`encodeMcpHeaderValue`, `MCP_PROTOCOL_VERSION`, `parseMcpJsonRpcResponse`), A2A `1.0` client with `ETag` `AgentCard` caching, streaming agent chat/confirmation client, and `LiveState`-backed workflow progress subscriber. |
 
 The CLI `Console` and command set are covered in [CLI](../framework/cli.md).
 

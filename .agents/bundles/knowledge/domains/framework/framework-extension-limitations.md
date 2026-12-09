@@ -1,7 +1,7 @@
 ---
 type: Gotcha
 title: Framework Extension Limitations
-description: Operational boundaries across Django driver-free DatabaseWrapper backends, Flask-Caching extra requirements, Starlette/FastAPI init_app idempotency, ShmQueueRing macOS 31-byte POSIX SHM hashing, and optional host import gates.
+description: Operational boundaries across Django driver-free DatabaseWrapper backends, Flask-Caching extra requirements, Starlette/FastAPI init_app idempotency, SharedQueue macOS 31-byte POSIX SHM hashing, and optional host import gates.
 status: stable
 tags:
   - framework
@@ -40,7 +40,7 @@ sources:
     title: FastAPI VertebraPlugin.init_app idempotency guard
   - id: queue-ring-rs
     resource: src/rs/vertebra-py/src/queue_ring.rs
-    title: ShmQueueRing POSIX shared-memory path hashing and bounds
+    title: SharedQueue POSIX shared-memory path hashing and bounds
   - id: pyproject-toml
     resource: pyproject.toml
     title: Optional host extra dependencies for framework extensions
@@ -55,7 +55,7 @@ sources:
 - Django `mysql`, `oracle`, and `spanner` `DatabaseWrapper` subclasses bind `vertebra.db.dbapi` without injecting `sys.modules` driver shims (`MySQLdb`, `oracledb`, `psycopg`); `spanner` still requires `django-google-spanner` (`django_spanner.base`) via `ensure_module`, and live host database conformance requires external database or emulator instances [^django-mysql-base] [^django-oracle-base] [^django-spanner-base].
 - `vertebra.extensions.flask.cache.FlaskCachingBackend` subclasses `flask_caching.backends.base.BaseCache` lazily on attribute lookup and raises `MissingDependencyError` unless the app installs `flask-caching` [^flask-cache-py].
 - `VertebraPlugin.init_app(app)` in Starlette and FastAPI tracks `app.state._vertebra_initialized` to avoid stacking duplicate lifespan wrappers or ASGI middleware; repeated calls in Starlette return early before re-mounting routes, while FastAPI skips duplicate wrapping and re-runs `ensure_finalized(app)` [^starlette-plugin-py] [^fastapi-plugin-py].
-- `ShmQueueRing` hashes logical ring names into 22-byte `/vtbq_<16-hex>` paths to stay under macOS's 31-byte POSIX `shm_open` limit (`#[cfg(unix)]`), enforces fixed `capacity` (`4096`), `slot_bytes` (`8192`), and `MAX_RECORD_KEY_BYTES` (`256`) bounds without disk spill, and relies on 64-bit hash uniqueness across concurrent ring names [^queue-ring-rs].
+- `SharedQueue` hashes logical ring names into 22-byte `/vtbq_<16-hex>` paths to stay under macOS's 31-byte POSIX `shm_open` limit (`#[cfg(unix)]`), enforces fixed `capacity` (`4096`), `slot_bytes` (`8192`), and `MAX_RECORD_KEY_BYTES` (`256`) bounds without disk spill, and relies on 64-bit hash uniqueness across concurrent ring names [^queue-ring-rs].
 - Framework extensions (`litestar`, `starlette`, `fastapi`, `flask`, `django`) keep host imports under `TYPE_CHECKING` and load them lazily via `ensure_module`, raising `MissingDependencyError` that names the host package when it is absent; Vertebra declares no extras for host frameworks [^pyproject-toml].
 - `vertebra.extensions.litestar.vite.plugin.create_vite_plugin` binds a slotted `VertebraVitePlugin(VitePlugin)` subclass lazily via `ensure_module("litestar_vite", extra="vite")` to expose `client_aliases: dict[str, str]`; `tools/scripts/review_setup/validator.py` `PY-07` (`allowed_vertebra_classes`) flags the `VertebraVitePlugin` `TYPE_CHECKING` declaration until the review manifest allowlist updates it [^litestar-vite-plugin-py].
 - `src/py/tests/unit/framework/_queue_doubles.py` exceeds 1,000 lines because it consolidates both queue executor/stream doubles and RESP store doubles (`InMemoryRESPQueueStoreDriver`, `InMemoryAsyncRESPQueueStoreDriver`) shared across the framework queue test suites.
@@ -66,7 +66,7 @@ sources:
 - **Driver-Free Django Database Backends**: [`vertebra.extensions.django.db.backends.mysql`](../../../../../src/py/vertebra/extensions/django/db/backends/mysql/base.py)[^django-mysql-base] and [`oracle`](../../../../../src/py/vertebra/extensions/django/db/backends/oracle/base.py)[^django-oracle-base] subclass Django's `BaseDatabaseWrapper` directly with `_MySQLIntrospection`, `_OracleIntrospection`, and `MySQLCursorWrapper` (`%s` to `?` placeholder translation) so Django does not import `MySQLdb` or `oracledb`. [`spanner`](../../../../../src/py/vertebra/extensions/django/db/backends/spanner/base.py)[^django-spanner-base] requires `django_spanner.base` (`django-google-spanner`) in `__init__` with no fallback base, and `postgresql` / `sqlite3` subclass Django's built-in wrappers. Unit suites verify `get_connection` and wrapper behavior without live external database servers.
 - **`flask-caching` Requirement**: [`FlaskCachingBackend`](../../../../../src/py/vertebra/extensions/flask/cache.py)[^flask-cache-py] binds `flask_caching.backends.base.BaseCache` inside `__getattr__`. Installing `flask` alone without `flask-caching` allows importing `vertebra.extensions.flask.cache.CacheBackend`, but resolving `FlaskCachingBackend` raises `MissingDependencyError` naming `flask-caching`.
 - **`init_app` Idempotency Scope**: In Starlette [`VertebraPlugin.init_app`](../../../../../src/py/vertebra/extensions/starlette/plugin.py)[^starlette-plugin-py], an already-initialized app returns immediately when `app.state._vertebra_initialized` is truthy. In FastAPI [`VertebraPlugin.init_app`](../../../../../src/py/vertebra/extensions/fastapi/plugin.py)[^fastapi-plugin-py], lifespan wrapping and `_install_asgi_middleware` run only once while `default_response_class` and `ensure_finalized(app)` re-evaluate on subsequent calls.
-- **`ShmQueueRing` Platform & Capacity Limits**: [`queue_ring.rs`](../../../../../src/rs/vertebra-py/src/queue_ring.rs)[^queue-ring-rs] targets Unix `shm_open` (`#[cfg(unix)]`) and maps any ring name to `/vtbq_<digest:016x>` via `stable_hash64`. Names are bounded below macOS's 31-byte limit, record keys are capped at `256` bytes, payloads exceeding `slot_bytes` or a full ring raise Python errors instead of spilling, and hash collisions between unrelated logical names would alias the same segment.
+- **`SharedQueue` Platform & Capacity Limits**: [`queue_ring.rs`](../../../../../src/rs/vertebra-py/src/queue_ring.rs)[^queue-ring-rs] targets Unix `shm_open` (`#[cfg(unix)]`) and maps any ring name to `/vtbq_<digest:016x>` via `stable_hash64`. Names are bounded below macOS's 31-byte limit, record keys are capped at `256` bytes, payloads exceeding `slot_bytes` or a full ring raise Python errors instead of spilling, and hash collisions between unrelated logical names would alias the same segment.
 - **Optional Host Import Gates**: Every framework extension package isolates host imports behind `TYPE_CHECKING` and `ensure_module` without importing sibling framework extensions or `vertebra.extensions.alchemy`; calling an adapter without its host wheel installed fails with `MissingDependencyError`.
 - **`VertebraVitePlugin` Slotted Subclass & `PY-07` Allowlist**: [`create_vite_plugin`](../../../../../src/py/vertebra/extensions/litestar/vite/plugin.py)[^litestar-vite-plugin-py] subclasses `litestar_vite.VitePlugin` dynamically with `__slots__ = ("client_aliases",)` so `isinstance(plugin, VitePlugin)` stays `True` without modifying `litestar_vite.ViteConfig`. Its `TYPE_CHECKING` stub `VertebraVitePlugin` is currently flagged by `tools/scripts/review_setup/validator.py` `PY-07` because `allowed_vertebra_classes` omits `VertebraVitePlugin`.
 
@@ -78,6 +78,6 @@ Current framework extension capabilities live in [Framework Extensions: Litestar
 [^flask-cache-py]: `src/py/vertebra/extensions/flask/cache.py` — Lazy `FlaskCachingBackend` subclassing `flask_caching.backends.base.BaseCache`.
 [^starlette-plugin-py]: `src/py/vertebra/extensions/starlette/plugin.py` — Starlette `VertebraPlugin.init_app` idempotency guard.
 [^fastapi-plugin-py]: `src/py/vertebra/extensions/fastapi/plugin.py` — FastAPI `VertebraPlugin.init_app` idempotency guard.
-[^queue-ring-rs]: `src/rs/vertebra-py/src/queue_ring.rs` — `ShmQueueRing` POSIX shared-memory path hashing and capacity bounds.
+[^queue-ring-rs]: `src/rs/vertebra-py/src/queue_ring.rs` — `SharedQueue` POSIX shared-memory path hashing and capacity bounds.
 [^pyproject-toml]: `pyproject.toml` — Optional host extra dependencies for framework extensions.
 [^litestar-vite-plugin-py]: `src/py/vertebra/extensions/litestar/vite/plugin.py` — Slotted `VertebraVitePlugin(VitePlugin)` exposing `client_aliases`.

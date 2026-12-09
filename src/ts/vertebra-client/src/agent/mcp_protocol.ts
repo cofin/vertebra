@@ -34,26 +34,26 @@ export const MCP_SESSION_NAMES = new Map([
 ]);
 export const MCP_CLIENT_INFO = { name: sdkName, version: sdkVersion };
 
-export type McpMode = "stateless" | "session" | "auto";
-export type McpInputMethod = keyof typeof MCP_INPUT_CAPABILITIES;
-export type McpCallback = (value: JsonObject) => void | Promise<void>;
-export type McpInputHandler = (params: JsonObject, signal?: AbortSignal) => JsonObject | Promise<JsonObject>;
+export type MCPMode = "stateless" | "session" | "auto";
+export type MCPInputMethod = keyof typeof MCP_INPUT_CAPABILITIES;
+export type MCPCallback = (value: JsonObject) => void | Promise<void>;
+export type MCPInputHandler = (params: JsonObject, signal?: AbortSignal) => JsonObject | Promise<JsonObject>;
 
-export class McpClientError extends Error {
+export class MCPClientError extends Error {
   readonly code?: number;
   readonly status?: number;
   readonly data?: unknown;
 
   constructor(message: string, options: { code?: number; status?: number; data?: unknown } = {}) {
     super(message);
-    this.name = "McpClientError";
+    this.name = "MCPClientError";
     this.code = options.code;
     this.status = options.status;
     this.data = options.data;
   }
 }
 
-export class McpInputPending extends McpClientError {
+export class MCPInputPending extends MCPClientError {
   readonly result: JsonObject;
 
   constructor(result: JsonObject) {
@@ -118,7 +118,7 @@ function parseMcpHeaderAnnotation(
     seen.has(name.toLowerCase()) ||
     !validType
   ) {
-    throw new McpClientError("Invalid x-mcp-header annotation");
+    throw new MCPClientError("Invalid x-mcp-header annotation");
   }
   seen.add(name.toLowerCase());
   return { name: `Mcp-Param-${name}`, path, type };
@@ -159,7 +159,7 @@ export function setMcpParameterHeaders(headers: Headers, declarations: Parameter
     for (const part of path) value = rpcObject(value) && Object.hasOwn(value, part) ? value[part] : undefined;
     if (value === undefined || value === null) continue;
     if (type === "integer" ? !Number.isSafeInteger(value) : typeof value !== type) {
-      throw new McpClientError(`Invalid body parameter for ${name}`);
+      throw new MCPClientError(`Invalid body parameter for ${name}`);
     }
     headers.set(name, encodeMcpHeaderValue(String(value)));
   }
@@ -167,7 +167,7 @@ export function setMcpParameterHeaders(headers: Headers, declarations: Parameter
 
 function mcpEnvelope(frame: unknown, status: number, id?: string | number): JsonObject {
   if (!rpcObject(frame) || frame.jsonrpc !== "2.0") {
-    throw new McpClientError("Invalid MCP JSON-RPC envelope", { status });
+    throw new MCPClientError("Invalid MCP JSON-RPC envelope", { status });
   }
   if ("error" in frame) {
     const error = frame.error;
@@ -179,13 +179,13 @@ function mcpEnvelope(frame: unknown, status: number, id?: string | number): Json
       (id !== undefined && frame.id != null && frame.id !== id) ||
       "result" in frame
     ) {
-      throw new McpClientError("Invalid MCP JSON-RPC error", { status });
+      throw new MCPClientError("Invalid MCP JSON-RPC error", { status });
     }
-    throw new McpClientError(error.message, { code: error.code, status, data: error.data });
+    throw new MCPClientError(error.message, { code: error.code, status, data: error.data });
   }
-  if (status < 200 || status >= 300) throw new McpClientError(`MCP HTTP error ${status}`, { status });
+  if (status < 200 || status >= 300) throw new MCPClientError(`MCP HTTP error ${status}`, { status });
   if ((id !== undefined && frame.id !== id) || !rpcObject(frame.result)) {
-    throw new McpClientError("Invalid MCP JSON-RPC response", { status });
+    throw new MCPClientError("Invalid MCP JSON-RPC response", { status });
   }
   return frame.result;
 }
@@ -193,7 +193,7 @@ function mcpEnvelope(frame: unknown, status: number, id?: string | number): Json
 /** Read one JSON-RPC response and close its request-scoped SSE stream. */
 export async function parseMcpJsonRpcResponse(
   response: Response,
-  options: { id?: string | number; sessionMode?: boolean; onNotification?: McpCallback; signal?: AbortSignal } = {},
+  options: { id?: string | number; sessionMode?: boolean; onNotification?: MCPCallback; signal?: AbortSignal } = {},
 ): Promise<JsonObject> {
   try {
     if (response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
@@ -207,7 +207,7 @@ export async function parseMcpJsonRpcResponse(
               typeof frame.method !== "string" ||
               ("id" in frame && !options.sessionMode)
             ) {
-              throw new McpClientError("Unexpected MCP server request", { status: response.status });
+              throw new MCPClientError("Unexpected MCP server request", { status: response.status });
             }
             await options.onNotification?.(frame);
             return false;
@@ -218,22 +218,22 @@ export async function parseMcpJsonRpcResponse(
         options.signal,
       );
       if (result) return result;
-      throw new McpClientError("MCP event stream ended without a response", { status: response.status });
+      throw new MCPClientError("MCP event stream ended without a response", { status: response.status });
     }
     return mcpEnvelope(await response.json(), response.status, options.id);
   } catch (error) {
     if (error instanceof SyntaxError) {
-      throw new McpClientError("Invalid MCP response body", { status: response.status });
+      throw new MCPClientError("Invalid MCP response body", { status: response.status });
     }
     throw error;
   }
 }
 
-export interface McpClientOptions {
+export interface MCPClientOptions {
   baseUrl?: string;
   endpoint?: string;
   transport?: (req: Request) => Promise<Response>;
-  mode?: McpMode;
+  mode?: MCPMode;
   protocolVersion?: string;
   sessionId?: string;
   traceContext?: TraceContext;
@@ -241,32 +241,32 @@ export interface McpClientOptions {
   clientInfo?: JsonObject | null;
   clientCapabilities?: JsonObject;
   tokenProvider?: () => string | undefined | Promise<string | undefined>;
-  inputHandlers?: Partial<Record<McpInputMethod, McpInputHandler>>;
+  inputHandlers?: Partial<Record<MCPInputMethod, MCPInputHandler>>;
   maxInputRounds?: number;
-  onNotification?: McpCallback;
+  onNotification?: MCPCallback;
 }
 
-export interface McpCallOptions {
+export interface MCPCallOptions {
   signal?: AbortSignal;
   driveInputs?: boolean;
   inputSchema?: JsonObject;
 }
 
-export interface McpTask extends JsonObject {
+export interface MCPTask extends JsonObject {
   taskId: string;
   status: "working" | "input_required" | "completed" | "failed" | "cancelled";
   pollIntervalMs?: number;
 }
 
-export function mcpTask(result: JsonObject): McpTask {
+export function mcpTask(result: JsonObject): MCPTask {
   const task = rpcObject(result.task) ? result.task : result;
   if (
     typeof task.taskId !== "string" ||
     !["working", "input_required", "completed", "failed", "cancelled"].some((status) => status === task.status)
   ) {
-    throw new McpClientError("Invalid MCP task result");
+    throw new MCPClientError("Invalid MCP task result");
   }
-  return task as McpTask;
+  return task as MCPTask;
 }
 
 export function mcpTaskDelay(ms: number, signal: AbortSignal): Promise<void> {

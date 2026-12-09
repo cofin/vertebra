@@ -9,7 +9,7 @@ from vertebra.extensions.broker.errors import LeaseQuarantinedError
 if TYPE_CHECKING:
     from types import TracebackType
 
-    from vertebra.extensions.broker.transport import AsyncSHMBrokerTransport, _BaseSHMBrokerTransport
+    from vertebra.extensions.broker.transport import AsyncBrokerTransport, _BaseBrokerTransport
 
 __all__ = (
     "AsyncBrokerLeaseSource",
@@ -126,7 +126,7 @@ class _BaseConnectionLease:
 class SyncConnectionLease(_BaseConnectionLease):
     """Synchronous connection lease context manager."""
 
-    _transport: _BaseSHMBrokerTransport | None
+    _transport: _BaseBrokerTransport | None
 
     def release(self) -> None:
         """Release the connection lease."""
@@ -157,7 +157,7 @@ class SyncConnectionLease(_BaseConnectionLease):
 class AsyncConnectionLease(_BaseConnectionLease):
     """Asynchronous connection lease context manager."""
 
-    _transport: AsyncSHMBrokerTransport | None
+    _transport: AsyncBrokerTransport | None
 
     async def release(self) -> None:
         """Release the connection lease asynchronously."""

@@ -53,9 +53,9 @@ from vertebra.db.adapters.datafusion import (
     TableRegistration,
 )
 from vertebra.db.adapters.db2 import (
-    AsyncDb2Driver,
-    Db2Config,
-    SyncDb2Driver,
+    AsyncDB2Driver,
+    DB2Config,
+    SyncDB2Driver,
 )
 from vertebra.db.adapters.duckdb import (
     AsyncDuckDBDriver,
@@ -86,7 +86,7 @@ from vertebra.db.adapters.oracle import (
 )
 from vertebra.db.adapters.postgres import (
     AsyncPostgreSQLDriver,
-    PgJson,
+    PgJSON,
     PostgreSQLConfig,
     SyncPostgreSQLDriver,
 )
@@ -369,7 +369,7 @@ class EngineConformanceSpec(FrozenBaseStruct, frozen=True, gc=False):
         if self.engine in {"bigquery", "spanner"} and type_case.comparison_kind == "json":
             return {"type": "JSON", "value": encode_json(type_case.input_value)}
         if self.engine == "postgres" and type_case.comparison_kind == "json":
-            return PgJson(type_case.input_value)
+            return PgJSON(type_case.input_value)
         return type_case.input_value
 
     def typed_null_int64(self) -> Any:
@@ -596,9 +596,9 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
     ),
     EngineConformanceSpec(
         engine="db2",
-        config_cls=Db2Config,
-        sync_driver_cls=SyncDb2Driver,
-        async_driver_cls=AsyncDb2Driver,
+        config_cls=DB2Config,
+        sync_driver_cls=SyncDB2Driver,
+        async_driver_cls=AsyncDB2Driver,
         sample_url="db2://db2inst1:secret@127.0.0.1:50000/testdb",
         probe_sql="SELECT 1 FROM SYSIBM.SYSDUMMY1",
         placeholder_style="qmark",
@@ -2474,8 +2474,8 @@ def test_resolve_document_config_honors_engine_env_filter(
     ids=[case.name for case in SCALAR_TYPE_CASES if case.comparison_kind == "json"],
 )
 def test_postgres_conformance_wraps_json_cases_with_pg_json(type_case: ScalarTypeCase) -> None:
-    """PostgreSQL conformance binds dicts and heterogeneous JSON lists via ``PgJson``."""
+    """PostgreSQL conformance binds dicts and heterogeneous JSON lists via ``PgJSON``."""
     pg_spec = next(spec for spec in ENGINE_SPECS if spec.engine == "postgres")
     bound = pg_spec.bind_scalar_case(type_case)
-    assert isinstance(bound, PgJson)
+    assert isinstance(bound, PgJSON)
     assert bound.value == type_case.input_value

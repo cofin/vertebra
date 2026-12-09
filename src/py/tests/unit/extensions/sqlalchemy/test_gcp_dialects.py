@@ -33,15 +33,15 @@ from vertebra.extensions.alchemy import (
     create_sync_alchemy_config,
     normalize_alchemy_url,
 )
-from vertebra.extensions.broker.transport import AsyncSHMBrokerTransport, BrokerConfig, SyncSHMBrokerTransport
+from vertebra.extensions.broker.transport import AsyncBrokerTransport, BrokerConfig, SyncBrokerTransport
 from vertebra.extensions.sqlalchemy import (
     ALL_DIALECT_SCHEMES,
     DIALECT_DESCRIPTORS,
     BigQueryAlembicImpl,
     CreateVectorIndexOp,
-    MsgspecJSON,
     SpangresAlembicImpl,
     SpannerAlembicImpl,
+    StructuredJSON,
     Vector,
 )
 from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool
@@ -114,7 +114,7 @@ def test_gcp_sqlalchemy_dialect_schemes_registered(scheme: str) -> None:
 
 @pytest.mark.skipif(not _HAS_SQLALCHEMY_GCP, reason="sqlalchemy GCP dialects require Python < 3.14")
 def test_sqlalchemy_vtb_dialects_types_and_alembic_batching() -> None:
-    """Verify SQLAlchemy 2.1 +vtb dialects, Vector/MsgspecJSON types, CreateVectorIndexOp, and SpannerAlembicImpl."""
+    """Verify SQLAlchemy 2.1 +vtb dialects, Vector/StructuredJSON types, CreateVectorIndexOp, and SpannerAlembicImpl."""
 
     assert SyncBigQueryDialect.paramstyle == "named"
     assert AsyncBigQueryDialect.is_async is True
@@ -150,7 +150,7 @@ def test_sqlalchemy_vtb_dialects_types_and_alembic_batching() -> None:
     assert "APPROX_COSINE_DISTANCE(`Documents`.embedding," in approx_sql
     assert "options => JSON '{\"num_leaves_to_search\":10}'" in approx_sql
 
-    mjson = MsgspecJSON()
+    mjson = StructuredJSON()
     assert mjson.get_col_spec(dialect_name="bigquery") == "JSON"
     assert mjson.get_col_spec(dialect_name="spanner") == "JSON"
     assert mjson.get_col_spec(dialect_name="spangres") == "JSONB"
@@ -282,8 +282,8 @@ async def test_gcp_alchemy_configs_use_broker_pool_and_stripped_dialects_module(
     assert SyncBigQueryDialect.import_dbapi().paramstyle == "named"
     assert AsyncSpannerDialect.import_dbapi().paramstyle == "named"
 
-    sync_broker = SyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
-    async_broker = AsyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    sync_broker = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    async_broker = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     bq_engine = None
     sp_engine = None
     try:
@@ -620,7 +620,7 @@ def test_bigquery_broker_query_selects_broker_pool_or_null_pool(
     assert dialect_cls.get_pool_class(make_url(base_url)) is NullPool
     assert dialect_cls.get_pool_class(make_url(f"{base_url}?shm_broker=true")) is NullPool
 
-    fake_broker = SyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    fake_broker = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     try:
         monkeypatch.setattr(DatabaseRegistry, "default_broker", classmethod(lambda cls: fake_broker))
         for query_param in ("broker=true", "broker_pool=true"):

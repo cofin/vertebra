@@ -747,12 +747,12 @@ async def test_native_async_cancel_inflight_and_queued_completion_race() -> None
         queued_event = threading.Event()
 
         def _reject_drainer_reader(fd: Any, callback: Callable[..., Any], *args: Any) -> Any:
-            if type(callback).__name__ in ("_DbCompletionDrainer", "_RustCompletionDrainer"):
+            if type(callback).__name__ in ("_DbCompletionDrainer", "_CompletionDrainer"):
                 raise NotImplementedError
             return orig_add_reader(fd, callback, *args)
 
         def _hold_drainer_wakeup(callback: Callable[..., Any], *args: Any) -> Any:
-            if type(callback).__name__ in ("_DbCompletionDrainer", "_RustCompletionDrainer"):
+            if type(callback).__name__ in ("_DbCompletionDrainer", "_CompletionDrainer"):
                 held_callbacks.append(lambda: callback(*args))
                 queued_event.set()
                 return None

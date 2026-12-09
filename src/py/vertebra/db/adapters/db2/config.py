@@ -21,20 +21,20 @@ if TYPE_CHECKING:
     from vertebra.db.driver._common import DriverBroker
 
 __all__ = (
-    "Db2Config",
+    "DB2Config",
     "resolve_driver_config",
 )
 
 
-class Db2Config(BaseDatabaseConfig, frozen=True, gc=False):
+class DB2Config(BaseDatabaseConfig, frozen=True, gc=False):
     """Configuration for synchronous and asynchronous IBM Db2 LUW DRDA drivers."""
 
     dialect: ClassVar[str] = "db2"
     dialect_tag: ClassVar[int] = DB2_DIALECT_TAG
     url_schemes: ClassVar[tuple[str, ...]] = ("db2", "db2s")
     driver_module: ClassVar[str] = "vertebra.db.adapters.db2.driver"
-    sync_driver_name: ClassVar[str] = "SyncDb2Driver"
-    async_driver_name: ClassVar[str] = "AsyncDb2Driver"
+    sync_driver_name: ClassVar[str] = "SyncDB2Driver"
+    async_driver_name: ClassVar[str] = "AsyncDB2Driver"
 
     dsn: str = "db2://127.0.0.1:50000/testdb"
     """Db2 connection URI (``db2://`` or ``db2s://``)."""
@@ -105,7 +105,7 @@ class Db2Config(BaseDatabaseConfig, frozen=True, gc=False):
         provider_name = type(self.token_provider).__name__ if self.token_provider is not None else None
         ca_repr = "'[REDACTED]'" if self.ca_pem is not None else "None"
         return (
-            f"Db2Config(dsn={redacted_dsn!r}, host={self.host!r}, port={self.effective_port!r}, "
+            f"DB2Config(dsn={redacted_dsn!r}, host={self.host!r}, port={self.effective_port!r}, "
             f"database={self.database!r}, user={self.user!r}, password='[REDACTED]', "
             f"security={self.normalized_security!r}, secmec={self.secmec!r}, "
             f"tls_enabled={self.effective_tls_enabled!r}, tls_profile={self.tls_profile!r}, "
@@ -134,7 +134,7 @@ class Db2Config(BaseDatabaseConfig, frozen=True, gc=False):
 
     @classmethod
     def from_url(cls, url: str, **overrides: Any) -> Self:
-        """Parse a ``db2://`` or ``db2s://`` connection URI and keyword overrides into ``Db2Config``."""
+        """Parse a ``db2://`` or ``db2s://`` connection URI and keyword overrides into ``DB2Config``."""
         if not url.strip():
             msg = "Db2 URL must be a non-empty string"
             raise ImproperConfigurationError(msg)
@@ -177,7 +177,7 @@ class Db2Config(BaseDatabaseConfig, frozen=True, gc=False):
 
     @classmethod
     def from_dsn(cls, dsn: str, **overrides: Any) -> Self:
-        """Construct a ``Db2Config`` from a ``db2://`` or ``db2s://`` DSN."""
+        """Construct a ``DB2Config`` from a ``db2://`` or ``db2s://`` DSN."""
         return cls.from_url(dsn, **overrides)
 
     def pool_key(self) -> tuple[Any, ...]:
@@ -218,7 +218,7 @@ class Db2Config(BaseDatabaseConfig, frozen=True, gc=False):
             ("krb_principal", self.krb_principal),
         ):
             if value is not None and "\x00" in value:
-                msg = f"Db2Config.{field_name} must not contain NUL bytes"
+                msg = f"DB2Config.{field_name} must not contain NUL bytes"
                 raise ImproperConfigurationError(msg)
 
         _reject_memory_target(self.dsn, "dsn")
@@ -226,10 +226,10 @@ class Db2Config(BaseDatabaseConfig, frozen=True, gc=False):
         _reject_memory_target(self.database, "database")
 
         if not self.host.strip():
-            msg = "Db2Config.host must not be empty"
+            msg = "DB2Config.host must not be empty"
             raise ImproperConfigurationError(msg)
         if not self.database.strip():
-            msg = "Db2Config.database must not be empty"
+            msg = "DB2Config.database must not be empty"
             raise ImproperConfigurationError(msg)
 
         if self.port is not None:
@@ -251,10 +251,10 @@ class Db2Config(BaseDatabaseConfig, frozen=True, gc=False):
             msgspec.structs.force_setattr(self, "tls_profile", normalized_profile)
 
         if self.trust_server_certificate:
-            msg = "Db2Config.trust_server_certificate=True is not supported; supply ca_pem for custom CAs"
+            msg = "DB2Config.trust_server_certificate=True is not supported; supply ca_pem for custom CAs"
             raise ImproperConfigurationError(msg)
         if self.server_name is not None:
-            msg = "Db2Config.server_name override is not supported for Db2; upstream verifies against host"
+            msg = "DB2Config.server_name override is not supported for Db2; upstream verifies against host"
             raise ImproperConfigurationError(msg)
         if self.effective_tls_enabled and self.port == 50_000:
             msg = "TLS with explicit port 50000 is rejected because upstream Db2 rewrites port 50000 to 50001"
@@ -269,7 +269,7 @@ class Db2Config(BaseDatabaseConfig, frozen=True, gc=False):
         if self.token_provider is not None:
             _validate_token_provider(self.token_provider)
         if self.krb_token is not None and self.token_provider is not None:
-            msg = "Specify at most one of Db2Config.krb_token and Db2Config.token_provider"
+            msg = "Specify at most one of DB2Config.krb_token and DB2Config.token_provider"
             raise ImproperConfigurationError(msg)
         if self.normalized_security.startswith("kerberos") and self.krb_token is None and self.token_provider is None:
             msg = "Kerberos security requires either krb_token or token_provider"
@@ -292,29 +292,29 @@ class Db2Config(BaseDatabaseConfig, frozen=True, gc=False):
 
         if self.pool_min_size > self.pool_max_size:
             msg = (
-                f"Db2Config.pool_min_size ({self.pool_min_size}) must not exceed "
-                f"Db2Config.pool_max_size ({self.pool_max_size})"
+                f"DB2Config.pool_min_size ({self.pool_min_size}) must not exceed "
+                f"DB2Config.pool_max_size ({self.pool_max_size})"
             )
             raise ImproperConfigurationError(msg)
 
 
 def resolve_driver_config(
-    config: Db2Config | str | None,
+    config: DB2Config | str | None,
     overrides: Mapping[str, Any] | None = None,
-) -> Db2Config:
-    """Resolve a ``Db2Config``, connection URI, or ``None`` plus keyword overrides into a ``Db2Config``."""
+) -> DB2Config:
+    """Resolve a ``DB2Config``, connection URI, or ``None`` plus keyword overrides into a ``DB2Config``."""
     extra = dict(overrides) if overrides else {}
     if isinstance(config, str):
-        return Db2Config.from_url(config, **extra)
-    if isinstance(config, Db2Config):
+        return DB2Config.from_url(config, **extra)
+    if isinstance(config, DB2Config):
         return msgspec.structs.replace(config, **extra) if extra else config
     dsn = extra.pop("dsn", None)
     if dsn is not None:
         if not isinstance(dsn, str):
-            msg = f"Db2Config.dsn must be a string (got {type(dsn).__name__})"
+            msg = f"DB2Config.dsn must be a string (got {type(dsn).__name__})"
             raise ImproperConfigurationError(msg)
-        return Db2Config.from_url(dsn, **extra)
-    return Db2Config(**extra)
+        return DB2Config.from_url(dsn, **extra)
+    return DB2Config(**extra)
 
 
 _DB2_SCHEMES: Final[frozenset[str]] = frozenset(
@@ -402,42 +402,42 @@ def _normalize_secmec(value: object) -> str:
 def _validate_port(value: object) -> None:
     """Validate that a configured TCP port is an integer within ``1..=65535``."""
     if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > 65_535:
-        msg = f"Db2Config.port must be in 1..=65535 (got {value!r})"
+        msg = f"DB2Config.port must be in 1..=65535 (got {value!r})"
         raise ImproperConfigurationError(msg)
 
 
 def _validate_ca_pem(value: object) -> None:
     """Validate that ``ca_pem`` contains non-empty PEM certificate bytes."""
     if not isinstance(value, (bytes, bytearray, memoryview)) or len(value) == 0:
-        msg = "Db2Config.ca_pem must be non-empty PEM bytes"
+        msg = "DB2Config.ca_pem must be non-empty PEM bytes"
         raise ImproperConfigurationError(msg)
     ca_bytes = bytes(value)
     if b"-----BEGIN CERTIFICATE-----" not in ca_bytes or b"-----END CERTIFICATE-----" not in ca_bytes:
-        msg = "Db2Config.ca_pem must contain a PEM certificate block (-----BEGIN CERTIFICATE-----)"
+        msg = "DB2Config.ca_pem must contain a PEM certificate block (-----BEGIN CERTIFICATE-----)"
         raise ImproperConfigurationError(msg)
 
 
 def _validate_krb_token(value: object) -> None:
     """Validate that ``krb_token`` is a non-empty bytes-like object."""
     if not isinstance(value, (bytes, bytearray, memoryview)):
-        msg = "Db2Config.krb_token must be bytes"
+        msg = "DB2Config.krb_token must be bytes"
         raise ImproperConfigurationError(msg)
     if len(value) == 0:
-        msg = "Db2Config.krb_token must not be empty"
+        msg = "DB2Config.krb_token must not be empty"
         raise ImproperConfigurationError(msg)
 
 
 def _validate_token_provider(value: object) -> None:
     """Validate that ``token_provider`` is callable."""
     if not callable(value):
-        msg = "Db2Config.token_provider must be a synchronous callable"
+        msg = "DB2Config.token_provider must be a synchronous callable"
         raise ImproperConfigurationError(msg)
 
 
 def _validate_positive_timeout(field_name: str, value: object) -> None:
     """Validate that a timeout field is a positive finite numeric value."""
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-        msg = f"Db2Config.{field_name} must be a positive finite number (got {value!r})"
+        msg = f"DB2Config.{field_name} must be a positive finite number (got {value!r})"
         raise ImproperConfigurationError(msg)
 
 
@@ -451,14 +451,14 @@ def _reject_memory_target(value: str, field_name: str) -> None:
     """Reject in-memory database sentinel values not supported by IBM Db2."""
     lowered = value.strip().lower()
     if lowered in _MEMORY_SENTINELS or lowered.startswith("memory://"):
-        msg = f"Db2Config.{field_name} does not support in-memory targets (got {value!r})"
+        msg = f"DB2Config.{field_name} does not support in-memory targets (got {value!r})"
         raise ImproperConfigurationError(msg)
 
 
 def _require_positive_int(field_name: str, value: object) -> None:
     """Validate that ``value`` is a positive integer (rejecting booleans and non-positive values)."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        msg = f"Db2Config.{field_name} must be a positive integer (got {value!r})"
+        msg = f"DB2Config.{field_name} must be a positive integer (got {value!r})"
         raise ImproperConfigurationError(msg)
 
 
@@ -488,7 +488,7 @@ def _apply_url_query_params(
     *,
     is_db2s: bool,
 ) -> None:
-    """Populate ``Db2Config`` keyword arguments from parsed Db2 URL query parameters."""
+    """Populate ``DB2Config`` keyword arguments from parsed Db2 URL query parameters."""
     explicit_tls: bool | None = None
     for tls_key in ("ssl", "tls"):
         if tls_key in query_params:

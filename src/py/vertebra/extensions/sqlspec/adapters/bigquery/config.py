@@ -34,7 +34,7 @@ from vertebra.extensions.sqlspec.adapters.bigquery._typing import (
 )
 from vertebra.extensions.sqlspec.adapters.bigquery.core import (
     BIGQUERY_DEFAULT_SCOPES,
-    BigQueryConnectionShim,
+    BigQueryConnection,
     default_statement_config,
     resolve_bigquery_config,
 )
@@ -69,8 +69,8 @@ class _BigQueryConfigMixin(_AdapterLifecycleMixin):
         package="litestar",
     )
     _SIGNATURE_NAMESPACE_TYPES: ClassVar[dict[str, Any]] = {
+        "BigQueryConnection": BigQueryConnection,
         "BigQueryConnectionParams": BigQueryConnectionParams,
-        "BigQueryConnectionShim": BigQueryConnectionShim,
         "BigQueryDriverFeatures": BigQueryDriverFeatures,
         "BigQueryPoolParams": BigQueryPoolParams,
     }
@@ -108,7 +108,7 @@ class _BigQueryConfigMixin(_AdapterLifecycleMixin):
 
     if TYPE_CHECKING:
         driver_config: BigQueryConfig
-        _connection_shim: BigQueryConnectionShim | None
+        _connection_shim: BigQueryConnection | None
         _initialized_conns: InitializedConnections
         _user_connection_hook: Any
 
@@ -372,7 +372,7 @@ class _BigQueryConfigMixin(_AdapterLifecycleMixin):
 
 class BigQuerySyncConfig(
     _BigQueryConfigMixin,
-    SyncAdapterConfig[BigQueryConfig, BigQueryConnectionShim, SyncBigQueryDriver, BigQuerySyncDriver],
+    SyncAdapterConfig[BigQueryConfig, BigQueryConnection, SyncBigQueryDriver, BigQuerySyncDriver],
 ):
     """Synchronous SQLSpec adapter configuration backed by Vertebra ``SyncBigQueryDriver``."""
 
@@ -402,8 +402,8 @@ class BigQuerySyncConfig(
     if TYPE_CHECKING:
         _shim_driver: Any
 
-    def create_connection(self) -> BigQueryConnectionShim:
-        """Create or reuse a ``BigQueryConnectionShim`` over a connected ``SyncBigQueryDriver``."""
+    def create_connection(self) -> BigQueryConnection:
+        """Create or reuse a ``BigQueryConnection`` over a connected ``SyncBigQueryDriver``."""
         if self._connection_shim is not None:
             return self._connection_shim
         native = (
@@ -413,7 +413,7 @@ class BigQuerySyncConfig(
         if callable(connect_fn) and not getattr(native, "is_connected", False):
             connect_fn()
         self._shim_driver = native
-        self._connection_shim = BigQueryConnectionShim(native)
+        self._connection_shim = BigQueryConnection(native)
         return self._connection_shim
 
     def provide_connection(self, *args: Any, **kwargs: Any) -> AbstractContextManager[Any]:
@@ -437,7 +437,7 @@ class BigQuerySyncConfig(
 
 class BigQueryAsyncConfig(
     _BigQueryConfigMixin,
-    AsyncAdapterConfig[BigQueryConfig, BigQueryConnectionShim, AsyncBigQueryDriver, BigQueryAsyncDriver],
+    AsyncAdapterConfig[BigQueryConfig, BigQueryConnection, AsyncBigQueryDriver, BigQueryAsyncDriver],
 ):
     """Asynchronous SQLSpec adapter configuration backed by Vertebra ``AsyncBigQueryDriver``."""
 
@@ -467,14 +467,14 @@ class BigQueryAsyncConfig(
     if TYPE_CHECKING:
         _shim_sync_driver: SyncBigQueryDriver | None
 
-    async def create_connection(self) -> BigQueryConnectionShim:
+    async def create_connection(self) -> BigQueryConnection:
         """Create and cache a single ``SyncBigQueryDriver`` shim across repeated connection requests."""
         if self._connection_shim is not None and self._shim_sync_driver is not None:
             return self._connection_shim
         sync_driver = SyncBigQueryDriver(self.driver_config)
         sync_driver.connect()
         self._shim_sync_driver = sync_driver
-        self._connection_shim = BigQueryConnectionShim(sync_driver)
+        self._connection_shim = BigQueryConnection(sync_driver)
         return self._connection_shim
 
     def provide_connection(self, *args: Any, **kwargs: Any) -> AbstractAsyncContextManager[Any]:

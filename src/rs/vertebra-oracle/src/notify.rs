@@ -15,7 +15,7 @@ use crate::client::{
     BindArgs, ORACLE_COMPLETION_DRAINER_ATTR, OracleBreakHandle, OracleWorkerHandle, OutBindSpec,
     OutBindsPayload, WorkerCommand, WorkerReply,
 };
-use crate::config::NativeOracleConfig;
+use crate::config::OracleClientConfig;
 use crate::dialer::connect_oracledb;
 use crate::errors::{OracleError, extract_ora_code};
 use crate::types::OracleCellValue;
@@ -472,7 +472,7 @@ fn run_aq_loop(
 }
 
 fn run_live_aq_worker(
-    config: Arc<NativeOracleConfig>,
+    config: Arc<OracleClientConfig>,
     queue_name: String,
     consumer_name: Option<String>,
     wait_timeout_seconds: u32,
@@ -530,7 +530,7 @@ pub struct AsyncOracleListener {
 impl AsyncOracleListener {
     /// Spawn a new [`AsyncOracleListener`] on a dedicated `"vtb-ora-aq"` thread.
     pub fn spawn(
-        config: Arc<NativeOracleConfig>,
+        config: Arc<OracleClientConfig>,
         queue_name: String,
         consumer_name: Option<String>,
         wait_timeout_seconds: u32,
@@ -714,7 +714,7 @@ pub struct SyncOracleListener {
 impl SyncOracleListener {
     /// Spawn a new [`SyncOracleListener`] on a dedicated `"vtb-ora-aq-sync"` thread.
     pub fn spawn(
-        config: Arc<NativeOracleConfig>,
+        config: Arc<OracleClientConfig>,
         queue_name: String,
         consumer_name: Option<String>,
         wait_timeout_seconds: u32,

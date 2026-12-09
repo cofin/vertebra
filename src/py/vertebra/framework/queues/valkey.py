@@ -16,7 +16,7 @@ from vertebra.framework.queues._resp import (
     RESPQueueDialect,
     RESPStreamQueueBackend,
     SyncRESPStreamClient,
-    _BaseRESPStreamAdapter,
+    _BaseAsyncRESPStreamAdapter,
     _BaseSyncRESPStreamAdapter,
     _decode_str,
     _decode_stream_entries,
@@ -65,14 +65,14 @@ class ValkeyQueueBackend(RESPStreamQueueBackend):
 
     @classmethod
     def _wrap_async_client(cls, client: Any) -> AsyncRESPStreamClient:
-        return _ValkeyStreamAdapter(client)
+        return _AsyncValkeyStreamAdapter(client)
 
     @classmethod
     def _wrap_sync_client(cls, client: Any) -> SyncRESPStreamClient:
         return _SyncValkeyStreamAdapter(client)
 
 
-class _ValkeyStreamAdapter(_BaseRESPStreamAdapter):
+class _AsyncValkeyStreamAdapter(_BaseAsyncRESPStreamAdapter):
     """Adapter bridging AsyncValkeyClient to the AsyncRESPStreamClient protocol."""
 
     __slots__ = ()

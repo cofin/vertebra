@@ -658,7 +658,7 @@ class WsgiMCPApp:
     def handle_flask_view(
         self, request: Request | Any = None
     ) -> Response | tuple[bytes | Iterable[bytes], int, dict[str, str]] | Any:
-        """Handle a Flask view invocation via either Vertebra FastPath or ``flask.request``."""
+        """Handle a Flask view invocation via either Vertebra DirectRouteDispatcher or ``flask.request``."""
         if isinstance(request, Request):
             return self.handle_vertebra_request(request)
         if request is not None and hasattr(request, "body"):

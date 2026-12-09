@@ -30,7 +30,7 @@ _FETCH_VALUE = attrgetter("fetch_value")
 _EXECUTE_DML = attrgetter("execute_dml")
 
 
-class _OracleNativePoolShape(Protocol):
+class _OraclePoolShape(Protocol):
     """Minimal native Oracle pool attributes and telemetry methods inspected by `_OraclePoolBase`."""
 
     @property
@@ -98,7 +98,7 @@ class _OracleClientShape(Protocol):
         ...
 
 
-class _OraclePoolBase[NativePoolT: _OracleNativePoolShape]:
+class _OraclePoolBase[NativePoolT: _OraclePoolShape]:
     """Shared configuration, pool sizing properties, and callback inspection for Oracle pools."""
 
     __slots__ = ("_config", "_pool")

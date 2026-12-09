@@ -28,7 +28,7 @@ from vertebra.db.adapters.postgres._base import _PostgresDriverBase
 from vertebra.db.adapters.postgres._sync import SyncPostgreSQLDriver
 from vertebra.db.adapters.postgres.config import PostgreSQLConfig
 from vertebra.db.adapters.postgres.core import PostgreSQLCore
-from vertebra.db.adapters.postgres.types import PgJson
+from vertebra.db.adapters.postgres.types import PgJSON
 from vertebra.db.rls import AsyncTenantConnectionScope, SyncTenantConnectionScope, TenantScopeConfig
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import ImproperConfigurationError
@@ -59,7 +59,7 @@ def test_drivers_reject_memory_direct_dsn() -> None:
 
 
 def test_sync_query_compilation_projection_and_pool_reuse() -> None:
-    """Sync driver compiles binds, unwraps ``PgJson(None)``, forwards timeouts, and reuses pooled leases."""
+    """Sync driver compiles binds, unwraps ``PgJSON(None)``, forwards timeouts, and reuses pooled leases."""
     cluster = FakePostgresCluster()
     _seed_items_table(cluster)
     pool = FakeSyncPostgresPool(cluster, max_size=2)
@@ -83,7 +83,7 @@ def test_sync_query_compilation_projection_and_pool_reuse() -> None:
         assert rows == [(2, "beta")]
         assert cluster.recorded_queries[-1][2] == 1.25
 
-        null_json_rows = drv.execute_tuples("SELECT $1 AS j", (PgJson(None),))
+        null_json_rows = drv.execute_tuples("SELECT $1 AS j", (PgJSON(None),))
         assert null_json_rows == [(None,)]
 
     assert pool.closed is True

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from vertebra._vertebra import ShmCache
+from vertebra._vertebra import SharedCache
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.typing import MissingDependencyError, reset_dependency_cache
 
@@ -28,7 +28,7 @@ def _shm_segment(prefix: str = "vtb-test-cache") -> Generator[str]:
     try:
         yield segment
     finally:
-        handle = ShmCache(segment, capacity_bytes=65536, max_entries=16)
+        handle = SharedCache(segment, capacity_bytes=65536, max_entries=16)
         handle.close()
         handle.unlink()
 
@@ -497,7 +497,7 @@ async def test_oversize_shm_payloads_evict_stale_l1_and_pure_shm() -> None:
         tiered_sync = SyncCacheStore("memory://", l1_url=f"shm://{l1_seg}?max_value_bytes=856")
         tiered_async = AsyncCacheStore.from_sync(tiered_sync)
         default_shm = SyncCacheStore(f"shm://{default_seg}")
-        raw_l1 = ShmCache(l1_seg, capacity_bytes=65536, max_entries=2048)
+        raw_l1 = SharedCache(l1_seg, capacity_bytes=65536, max_entries=2048)
         try:
             pure_shm.set("k", b"small")
             assert pure_shm.get("k") == b"small"

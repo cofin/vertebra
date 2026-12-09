@@ -22,7 +22,7 @@ import msgspec
 from tools.benchmarks.provider_stream import benchmark_provider_stream
 from vertebra._vertebra import LeaseBroker, Request, Response, init_transport
 from vertebra.cache import SyncCacheStore
-from vertebra.extensions.starlette.fastpath import FastPath as StarletteFastPath
+from vertebra.extensions.starlette.fastpath import DirectRouteDispatcher as StarletteDirectRouteDispatcher
 from vertebra.framework._app import Vertebra
 from vertebra.framework._router import get
 from vertebra.framework.di import Dependency, Provider
@@ -495,7 +495,7 @@ def benchmark_di_guard_invoke(iterations: int = 2000) -> MicroBenchSample:
 
 
 def benchmark_host_fastpath_dispatch(iterations: int = 2000) -> MicroBenchSample:
-    """Benchmark Starlette FastPath.dispatch using Request.asgi_scope() on an opted-in route."""
+    """Benchmark Starlette DirectRouteDispatcher.dispatch using Request.asgi_scope() on an opted-in route."""
     if _STARLETTE_APPLICATIONS is None or _STARLETTE_RESPONSES is None or _STARLETTE_ROUTING is None:
         msg = "starlette optional dependency is unavailable for host_fastpath_dispatch"
         raise RuntimeError(msg)
@@ -508,7 +508,7 @@ def benchmark_host_fastpath_dispatch(iterations: int = 2000) -> MicroBenchSample
         return json_response_cls({"item_id": request.path_params["item_id"], "ok": True})
 
     app = starlette_cls(routes=[route_cls("/items/{item_id}", get_item, methods=["GET"])])
-    fastpath = StarletteFastPath.from_app(app)
+    fastpath = StarletteDirectRouteDispatcher.from_app(app)
     req = Request.from_parts("GET", "/items/42", headers=[("accept", "application/json")])
 
     async def noop_receive() -> dict[str, Any]:
@@ -521,7 +521,7 @@ def benchmark_host_fastpath_dispatch(iterations: int = 2000) -> MicroBenchSample
     try:
         probe = loop.run_until_complete(fastpath.dispatch(req.asgi_scope(), noop_receive, noop_send))
         if probe is None or probe[0] != 200:
-            msg = f"Starlette FastPath.dispatch returned unexpected outcome: {probe!r}"
+            msg = f"Starlette DirectRouteDispatcher.dispatch returned unexpected outcome: {probe!r}"
             raise RuntimeError(msg)
 
         def run() -> None:

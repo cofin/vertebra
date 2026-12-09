@@ -68,8 +68,8 @@ from vertebra.typing import ImproperConfigurationError
 __all__ = (
     "ADAPTER_NAME",
     "DEFAULT_SPANNER_SCOPES",
+    "SpannerConnection",
     "SpannerConnectionBatch",
-    "SpannerConnectionShim",
     "compile_spanner_statement",
     "default_statement_config",
     "encode_spanner_batch_parameters",
@@ -513,8 +513,8 @@ class SpannerConnectionBatch:
             self._driver.apply_mutations(self._mutations)
 
 
-class SpannerConnectionShim:
-    """Connection protocol shim backed by ``SyncSpannerDriver`` with zero third-party SDK imports."""
+class SpannerConnection:
+    """Connection protocol wrapper backed by ``SyncSpannerDriver`` with zero third-party SDK imports."""
 
     __slots__ = ("_driver",)
 

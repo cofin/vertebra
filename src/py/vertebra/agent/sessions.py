@@ -1,7 +1,7 @@
 """Pluggable AgentSessionStore implementations across memory, cache, SQL, and object storage.
 
 This module provides the owner-scoped AgentSessionStore protocol and 5 production backends:
-MemorySessionStore, CacheSessionStore, SQLSpecSessionStore, AlchemySessionStore, and
+MemorySessionStore, KVSessionStore, SQLSpecSessionStore, AlchemySessionStore, and
 ObjectStoreSessionStore, serializing conversation history via vertebra.utils.serializers.
 """
 
@@ -34,7 +34,7 @@ __all__ = [
     "ANONYMOUS_OWNER",
     "AgentSessionStore",
     "AlchemySessionStore",
-    "CacheSessionStore",
+    "KVSessionStore",
     "MemorySessionStore",
     "ObjectStoreSessionStore",
     "SQLSpecSessionStore",
@@ -115,7 +115,7 @@ class MemorySessionStore:
             self._sessions.pop(key, None)
 
 
-class CacheSessionStore:
+class KVSessionStore:
     """Session store backed by MemoryStore or any Litestar Store implementation."""
 
     def __init__(

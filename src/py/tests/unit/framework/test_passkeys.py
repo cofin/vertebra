@@ -6,10 +6,13 @@ import hashlib
 import anyio
 import cbor2
 import msgspec
+import opentelemetry.metrics
 import pytest
 import webauthn
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
 from webauthn.helpers.structs import (
     AuthenticatorSelectionCriteria,
     ResidentKeyRequirement,
@@ -19,17 +22,19 @@ from webauthn.helpers.structs import (
 from vertebra._vertebra import Request
 from vertebra.framework import Vertebra
 from vertebra.framework._app import _make_handler_id
-from vertebra.framework.auth import PasskeyPlugin
+from vertebra.framework.auth import PasskeyPlugin, PasskeySignupResult
 from vertebra.framework.auth.passkeys import (
+    MemoryPasskeyStore,
     PasskeyAssertion,
     PasskeyAssertionResponse,
     PasskeyConfig,
+    PasskeyCredential,
     PasskeyError,
-    PasskeyMemoryStore,
     PasskeyRegistrationCredential,
     PasskeyRegistrationResponse,
     PasskeyService,
 )
+from vertebra.framework.auth.passkeys import PasskeySignupResult as DirectPasskeySignupResult
 from vertebra.framework.di import TypeDependency
 from vertebra.framework.security import Principal
 from vertebra.server._handler_spec import compile_handler_spec
@@ -53,26 +58,37 @@ def _client_data(challenge: str, operation: str, origin: str = ORIGIN, *, cross_
     return encode_json_bytes({"type": operation, "challenge": challenge, "origin": origin, "crossOrigin": cross_origin})
 
 
-def _registration(key: ec.EllipticCurvePrivateKey, challenge: str) -> PasskeyRegistrationCredential:
+def _registration(
+    key: ec.EllipticCurvePrivateKey,
+    challenge: str,
+    *,
+    credential_id: bytes = CREDENTIAL,
+    origin: str = ORIGIN,
+    verified: bool = True,
+    cross_origin: bool = False,
+    corrupt_attestation: bool = False,
+) -> PasskeyRegistrationCredential:
     coordinates = key.public_key().public_numbers()
     public_key = cbor2.dumps(
         {1: 2, 3: -7, -1: 1, -2: coordinates.x.to_bytes(32, "big"), -3: coordinates.y.to_bytes(32, "big")}
     )
     auth_data = (
         hashlib.sha256(RP_ID.encode()).digest()
-        + bytes([0x45])
+        + bytes([0x45 if verified else 0x41])
         + bytes(4)
         + bytes(16)
-        + len(CREDENTIAL).to_bytes(2, "big")
-        + CREDENTIAL
+        + len(credential_id).to_bytes(2, "big")
+        + credential_id
         + public_key
     )
-    attestation = cbor2.dumps({"fmt": "none", "attStmt": {}, "authData": auth_data})
+    attestation = (
+        b"not-valid-cbor" if corrupt_attestation else cbor2.dumps({"fmt": "none", "attStmt": {}, "authData": auth_data})
+    )
     return PasskeyRegistrationCredential(
-        id=_b64(CREDENTIAL),
-        raw_id=_b64(CREDENTIAL),
+        id=_b64(credential_id),
+        raw_id=_b64(credential_id),
         response=PasskeyRegistrationResponse(
-            client_data_json=_b64(_client_data(challenge, "webauthn.create")),
+            client_data_json=_b64(_client_data(challenge, "webauthn.create", origin, cross_origin=cross_origin)),
             attestation_object=_b64(attestation),
             transports=("internal",),
         ),
@@ -108,7 +124,7 @@ def _assertion(
 @pytest.mark.anyio
 async def test_register_discoverable_passkey_and_verify_assertion_and_counter() -> None:
     """A valid authenticator registers and signs in once under its configured relying party."""
-    first = PasskeyMemoryStore()
+    first = MemoryPasskeyStore()
     service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), first)
     key = ec.generate_private_key(ec.SECP256R1())
     options = await service.begin_registration(PRINCIPAL, ORIGIN, binding="session", user_name="alice")
@@ -141,7 +157,7 @@ async def test_authentication_checks_binding_origin_user_verification_and_expiry
     """Challenge ownership failures leave the owner able to use their grant."""
     time = 100.0
     config = PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,), challenge_ttl_seconds=10)
-    service = PasskeyService(config, PasskeyMemoryStore(), clock=lambda: time)
+    service = PasskeyService(config, MemoryPasskeyStore(), clock=lambda: time)
     key = ec.generate_private_key(ec.SECP256R1())
     options = await service.begin_registration(PRINCIPAL, ORIGIN, binding="session", user_name="alice")
     credential = _registration(key, options.public_key.challenge)
@@ -179,7 +195,7 @@ async def test_authentication_checks_binding_origin_user_verification_and_expiry
 async def test_single_use_android_assertion_with_synced_zero_counter() -> None:
     """A configured native caller uses a stable opaque account handle and consumes its grant once."""
     android_origin = "android:apk-key-hash:" + _b64(hashlib.sha256(b"certificate").digest())
-    store = PasskeyMemoryStore()
+    store = MemoryPasskeyStore()
     service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN, android_origin)), store)
     key = ec.generate_private_key(ec.SECP256R1())
     created = await service.begin_registration(PRINCIPAL, ORIGIN, binding="account", user_name="alice")
@@ -223,7 +239,7 @@ async def test_challenge_capacity_evicts_expired_and_rejects_when_full() -> None
     """A full challenge store refuses new ceremonies until outstanding grants expire."""
     time = 100.0
     config = PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,), challenge_ttl_seconds=10)
-    service = PasskeyService(config, PasskeyMemoryStore(max_pending=2), clock=lambda: time)
+    service = PasskeyService(config, MemoryPasskeyStore(max_pending=2), clock=lambda: time)
     await service.begin_authentication(ORIGIN, binding="login")
     time += 5
     await service.begin_authentication(ORIGIN, binding="login")
@@ -244,7 +260,7 @@ async def test_challenge_capacity_evicts_expired_and_rejects_when_full() -> None
 async def test_options_match_webauthn_json_encoding() -> None:
     """Issued options carry the fields and encodings of the WebAuthn library's own JSON form."""
     config = PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,), challenge_ttl_seconds=120)
-    service = PasskeyService(config, PasskeyMemoryStore())
+    service = PasskeyService(config, MemoryPasskeyStore())
 
     created = await service.begin_registration(
         PRINCIPAL, ORIGIN, binding="session", user_name="alice", display_name="Alice Example"
@@ -285,7 +301,7 @@ async def test_options_match_webauthn_json_encoding() -> None:
     assert decode_json(encode_json_bytes(requested.public_key)) == request
 
 
-class _CountingPasskeyStore(PasskeyMemoryStore):
+class _CountingPasskeyStore(MemoryPasskeyStore):
     """Passkey store that counts `aclose` calls."""
 
     def __init__(self) -> None:
@@ -334,6 +350,432 @@ async def test_passkey_plugin_wires_service_config_di_and_leaves_caller_store_op
 def test_passkey_plugin_rejects_service_combined_with_store() -> None:
     """A prebuilt PasskeyService already has its store, so passing a second one is refused."""
     config = PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,))
-    service = PasskeyService(config, PasskeyMemoryStore())
+    service = PasskeyService(config, MemoryPasskeyStore())
     with pytest.raises(ValueError, match="not both"):
-        PasskeyPlugin(service, PasskeyMemoryStore())
+        PasskeyPlugin(service, MemoryPasskeyStore())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_passkey_signup_lifecycle_and_handle_reuse(use_async: bool) -> None:
+    """Passwordless signup creates an account, authenticates with it, and reuses the signup user handle."""
+    store = MemoryPasskeyStore()
+    service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), store)
+    key = ec.generate_private_key(ec.SECP256R1())
+    started = await service.begin_signup(
+        ORIGIN,
+        binding="signup-session",
+        user_name="new-user",
+        display_name="New User",
+        tenant_id="company",
+    )
+    assert started.public_key.authenticator_selection.user_verification == "required"
+    assert started.public_key.authenticator_selection.resident_key == "required"
+    expected_handle = _bytes(started.public_key.user.id)
+    assert len(expected_handle) == 32
+
+    seen: list[tuple[bytes, PasskeyCredential]] = []
+
+    def create_sync(user_handle: bytes, provisional: PasskeyCredential) -> Principal:
+        seen.append((user_handle, provisional))
+        return Principal(subject="new-account-1", tenant_id="company")
+
+    async def create_async(user_handle: bytes, provisional: PasskeyCredential) -> Principal:
+        seen.append((user_handle, provisional))
+        return Principal(subject="new-account-1", tenant_id="company")
+
+    result = await service.finish_signup(
+        started.challenge_id,
+        _registration(key, started.public_key.challenge),
+        binding="signup-session",
+        create_account=create_async if use_async else create_sync,
+        tenant_id="company",
+    )
+    assert isinstance(result, PasskeySignupResult)
+    assert len(seen) == 1
+    assert seen[0][0] == expected_handle
+    assert seen[0][1].subject == ""
+    assert seen[0][1].tenant_id == "company"
+    assert seen[0][1].id == CREDENTIAL
+    assert result.principal == Principal(subject="new-account-1", tenant_id="company")
+    assert result.credential.subject == "new-account-1"
+    assert result.credential.tenant_id == "company"
+    assert result.credential.user_handle == expected_handle
+
+    auth_start = await service.begin_authentication(ORIGIN, binding="login", tenant_id="company")
+    proof = _assertion(key, auth_start.public_key.challenge, started.public_key.user.id, 1)
+    authenticated = await service.finish_authentication(
+        auth_start.challenge_id, proof, binding="login", tenant_id="company"
+    )
+    assert authenticated == Principal(subject="new-account-1", tenant_id="company")
+
+    second_device = await service.begin_registration(
+        result.principal, ORIGIN, binding="second-device", user_name="new-user"
+    )
+    assert second_device.public_key.user.id == started.public_key.user.id
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("origin", "binding", "user_name"),
+    [
+        (ORIGIN, "signup-session", ""),
+        (ORIGIN, "signup-session", "   "),
+        ("https://other.example.test", "signup-session", "alice"),
+        (ORIGIN, "", "alice"),
+    ],
+)
+async def test_begin_signup_rejects_invalid_inputs(origin: str, binding: str, user_name: str) -> None:
+    """Signup option issuance requires a configured origin, session binding, and non-blank user name."""
+    service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), MemoryPasskeyStore())
+    with pytest.raises(PasskeyError):
+        await service.begin_signup(origin, binding=binding, user_name=user_name)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["invalid_attestation", "unverified_user", "wrong_origin", "cross_origin", "expired", "duplicate_credential"],
+)
+async def test_signup_rejects_invalid_proof_without_creating_account(failure_mode: str) -> None:
+    """Attestation, origin, expiry, or duplicate credential failures never invoke create_account."""
+    now = 100.0
+    store = MemoryPasskeyStore()
+    config = PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,), challenge_ttl_seconds=10)
+    service = PasskeyService(config, store, clock=lambda: now)
+    key = ec.generate_private_key(ec.SECP256R1())
+
+    if failure_mode == "duplicate_credential":
+        existing = await service.begin_registration(PRINCIPAL, ORIGIN, binding="existing", user_name="alice")
+        await service.finish_registration(
+            existing.challenge_id, _registration(key, existing.public_key.challenge), PRINCIPAL, binding="existing"
+        )
+
+    started = await service.begin_signup(ORIGIN, binding="signup-session", user_name="bob", tenant_id="company")
+    credential = _registration(
+        key,
+        started.public_key.challenge,
+        origin="https://other.example.test" if failure_mode == "wrong_origin" else ORIGIN,
+        verified=failure_mode != "unverified_user",
+        cross_origin=failure_mode == "cross_origin",
+        corrupt_attestation=failure_mode == "invalid_attestation",
+    )
+    if failure_mode == "expired":
+        now += 10.0
+
+    calls = 0
+
+    def create_account(_handle: bytes, _credential: PasskeyCredential) -> Principal:
+        nonlocal calls
+        calls += 1
+        return Principal(subject="orphan-account", tenant_id="company")
+
+    with pytest.raises(PasskeyError):
+        await service.finish_signup(
+            started.challenge_id,
+            credential,
+            binding="signup-session",
+            create_account=create_account,
+            tenant_id="company",
+        )
+    assert calls == 0
+
+    if failure_mode == "invalid_attestation":
+        with pytest.raises(PasskeyError):
+            await service.finish_signup(
+                started.challenge_id,
+                _registration(key, started.public_key.challenge),
+                binding="signup-session",
+                create_account=create_account,
+                tenant_id="company",
+            )
+        assert calls == 0
+
+
+@pytest.mark.anyio
+async def test_signup_challenge_is_single_use_under_concurrency() -> None:
+    """Two concurrent finish_signup calls on one challenge let exactly one succeed."""
+    service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), MemoryPasskeyStore())
+    key = ec.generate_private_key(ec.SECP256R1())
+    started = await service.begin_signup(ORIGIN, binding="signup-session", user_name="alice", tenant_id="company")
+    credential = _registration(key, started.public_key.challenge)
+
+    created_count = 0
+    succeeded: list[PasskeySignupResult] = []
+    rejected = 0
+
+    async def create_account(_handle: bytes, _credential: PasskeyCredential) -> Principal:
+        nonlocal created_count
+        created_count += 1
+        return Principal(subject=f"acct-{created_count}", tenant_id="company")
+
+    async def attempt() -> None:
+        nonlocal rejected
+        try:
+            outcome = await service.finish_signup(
+                started.challenge_id,
+                credential,
+                binding="signup-session",
+                create_account=create_account,
+                tenant_id="company",
+            )
+        except PasskeyError:
+            rejected += 1
+        else:
+            succeeded.append(outcome)
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(attempt)
+        tasks.start_soon(attempt)
+
+    assert len(succeeded) == 1
+    assert rejected == 1
+    assert created_count == 1
+
+
+@pytest.mark.anyio
+async def test_signup_rejects_concurrent_duplicate_credential_race() -> None:
+    """If the same credential ID is persisted concurrently during create_account, add_credential rejects it."""
+    store = MemoryPasskeyStore()
+    service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), store)
+    key = ec.generate_private_key(ec.SECP256R1())
+    reg_start = await service.begin_registration(PRINCIPAL, ORIGIN, binding="reg-session", user_name="alice")
+    signup_start = await service.begin_signup(ORIGIN, binding="signup-session", user_name="bob", tenant_id="company")
+
+    async def racing_create(_handle: bytes, _credential: PasskeyCredential) -> Principal:
+        await service.finish_registration(
+            reg_start.challenge_id,
+            _registration(key, reg_start.public_key.challenge),
+            PRINCIPAL,
+            binding="reg-session",
+        )
+        return Principal(subject="bob-racer", tenant_id="company")
+
+    with pytest.raises(PasskeyError, match="proof is invalid"):
+        await service.finish_signup(
+            signup_start.challenge_id,
+            _registration(key, signup_start.public_key.challenge),
+            binding="signup-session",
+            create_account=racing_create,
+            tenant_id="company",
+        )
+
+    stored = await store.get_credential(RP_ID, CREDENTIAL)
+    assert stored is not None and stored.subject == PRINCIPAL.subject
+
+
+@pytest.mark.anyio
+async def test_signup_cross_operation_and_ownership_guards() -> None:
+    """Wrong ceremony type, binding, or tenant fails without consuming the real owner's challenge."""
+    service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), MemoryPasskeyStore())
+    reg_key = ec.generate_private_key(ec.SECP256R1())
+    signup_key = ec.generate_private_key(ec.SECP256R1())
+
+    reg_start = await service.begin_registration(PRINCIPAL, ORIGIN, binding="reg-session", user_name="alice")
+    signup_start = await service.begin_signup(ORIGIN, binding="signup-session", user_name="bob", tenant_id="company")
+
+    calls = 0
+
+    def create_account(_handle: bytes, _credential: PasskeyCredential) -> Principal:
+        nonlocal calls
+        calls += 1
+        return Principal(subject="bob-account", tenant_id="company")
+
+    with pytest.raises(PasskeyError):
+        await service.finish_signup(
+            reg_start.challenge_id,
+            _registration(reg_key, reg_start.public_key.challenge, credential_id=b"reg-cred-id"),
+            binding="reg-session",
+            create_account=create_account,
+            tenant_id="company",
+        )
+    assert calls == 0
+
+    with pytest.raises(PasskeyError):
+        await service.finish_registration(
+            signup_start.challenge_id,
+            _registration(signup_key, signup_start.public_key.challenge, credential_id=b"signup-cred-id"),
+            PRINCIPAL,
+            binding="signup-session",
+        )
+
+    for bad_binding, bad_tenant in (("wrong-session", "company"), ("signup-session", "other")):
+        with pytest.raises(PasskeyError):
+            await service.finish_signup(
+                signup_start.challenge_id,
+                _registration(signup_key, signup_start.public_key.challenge, credential_id=b"signup-cred-id"),
+                binding=bad_binding,
+                create_account=create_account,
+                tenant_id=bad_tenant,
+            )
+    assert calls == 0
+
+    reg_saved = await service.finish_registration(
+        reg_start.challenge_id,
+        _registration(reg_key, reg_start.public_key.challenge, credential_id=b"reg-cred-id"),
+        PRINCIPAL,
+        binding="reg-session",
+    )
+    assert reg_saved.subject == PRINCIPAL.subject
+
+    signup_result = await service.finish_signup(
+        signup_start.challenge_id,
+        _registration(signup_key, signup_start.public_key.challenge, credential_id=b"signup-cred-id"),
+        binding="signup-session",
+        create_account=create_account,
+        tenant_id="company",
+    )
+    assert calls == 1
+    assert signup_result.principal == Principal(subject="bob-account", tenant_id="company")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["anonymous_principal", "mismatched_tenant", "callback_exception"])
+async def test_signup_callback_errors_and_invalid_principals_do_not_persist(case: str) -> None:
+    """Failed or invalid account creation leaves no stored credential or bound user handle."""
+    store = MemoryPasskeyStore()
+    service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), store)
+    key = ec.generate_private_key(ec.SECP256R1())
+    started = await service.begin_signup(ORIGIN, binding="signup-session", user_name="carol", tenant_id="company")
+    signup_handle = _bytes(started.public_key.user.id)
+
+    def create_account(_handle: bytes, _credential: PasskeyCredential) -> Principal:
+        if case == "anonymous_principal":
+            return Principal.anonymous()
+        if case == "mismatched_tenant":
+            return Principal(subject="carol-1", tenant_id="other")
+        msg = "database write failed"
+        raise RuntimeError(msg)
+
+    if case == "callback_exception":
+        with pytest.raises(RuntimeError, match="database write failed"):
+            await service.finish_signup(
+                started.challenge_id,
+                _registration(key, started.public_key.challenge),
+                binding="signup-session",
+                create_account=create_account,
+                tenant_id="company",
+            )
+    else:
+        with pytest.raises(PasskeyError, match="account creation failed"):
+            await service.finish_signup(
+                started.challenge_id,
+                _registration(key, started.public_key.challenge),
+                binding="signup-session",
+                create_account=create_account,
+                tenant_id="company",
+            )
+
+    assert await store.get_credential(RP_ID, CREDENTIAL) is None
+    await store.bind_user_handle(RP_ID, "company", "unrelated-subject", signup_handle)
+
+
+@pytest.mark.anyio
+async def test_memory_passkey_store_bind_user_handle_invariants() -> None:
+    """bind_user_handle is idempotent, enforces uniqueness per relying party and tenant, and validates bounds."""
+    store = MemoryPasskeyStore()
+    handle_a = b"a" * 32
+    handle_b = b"b" * 32
+
+    await store.bind_user_handle(RP_ID, "company", "alice", handle_a)
+    await store.bind_user_handle(RP_ID, "company", "alice", handle_a)
+    assert await store.get_or_create_user_handle(RP_ID, "company", "alice") == handle_a
+
+    with pytest.raises(PasskeyError, match="conflict"):
+        await store.bind_user_handle(RP_ID, "company", "alice", handle_b)
+
+    with pytest.raises(PasskeyError, match="conflict"):
+        await store.bind_user_handle(RP_ID, "company", "bob", handle_a)
+
+    await store.bind_user_handle(RP_ID, "other-tenant", "bob", handle_a)
+    await store.bind_user_handle(RP_ID, "company", "min-handle", b"x")
+    await store.bind_user_handle(RP_ID, "company", "max-handle", b"y" * 64)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("subject", "user_handle"),
+    [
+        ("", b"a" * 32),
+        ("alice", b""),
+        ("alice", b"z" * 65),
+    ],
+)
+async def test_memory_passkey_store_bind_user_handle_rejects_invalid_values(subject: str, user_handle: bytes) -> None:
+    """Empty subjects and handles outside 1..64 bytes are rejected."""
+    store = MemoryPasskeyStore()
+    with pytest.raises(PasskeyError, match="invalid"):
+        await store.bind_user_handle(RP_ID, "company", subject, user_handle)
+
+
+@pytest.mark.anyio
+async def test_signup_telemetry_and_lazy_export(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Signup ceremonies emit OpenTelemetry counter data and PasskeySignupResult lazily re-exports from auth."""
+    assert PasskeySignupResult is DirectPasskeySignupResult
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    monkeypatch.setattr(opentelemetry.metrics, "get_meter", provider.get_meter)
+    try:
+        service = PasskeyService(
+            PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), MemoryPasskeyStore()
+        )
+        key = ec.generate_private_key(ec.SECP256R1())
+
+        with pytest.raises(PasskeyError):
+            await service.begin_signup(ORIGIN, binding="signup-session", user_name="   ")
+
+        started_ok = await service.begin_signup(ORIGIN, binding="signup-session", user_name="alice")
+        await service.finish_signup(
+            started_ok.challenge_id,
+            _registration(key, started_ok.public_key.challenge, credential_id=b"telemetry-ok"),
+            binding="signup-session",
+            create_account=lambda _handle, _cred: Principal(subject="alice-1"),
+        )
+
+        started_bad = await service.begin_signup(ORIGIN, binding="signup-session", user_name="bob")
+        with pytest.raises(PasskeyError):
+            await service.finish_signup(
+                started_bad.challenge_id,
+                _registration(key, started_bad.public_key.challenge, corrupt_attestation=True),
+                binding="signup-session",
+                create_account=lambda _handle, _cred: Principal(subject="bob-1"),
+            )
+
+        started_err = await service.begin_signup(ORIGIN, binding="signup-session", user_name="carol")
+
+        def fail_create(_handle: bytes, _cred: PasskeyCredential) -> Principal:
+            msg = "storage unavailable"
+            raise RuntimeError(msg)
+
+        with pytest.raises(RuntimeError, match="storage unavailable"):
+            await service.finish_signup(
+                started_err.challenge_id,
+                _registration(key, started_err.public_key.challenge, credential_id=b"telemetry-err"),
+                binding="signup-session",
+                create_account=fail_create,
+            )
+
+        metrics_data = reader.get_metrics_data()
+        assert metrics_data is not None
+        counts: dict[tuple[str, str], int | float] = {}
+        for resource_metrics in metrics_data.resource_metrics:
+            for scope_metrics in resource_metrics.scope_metrics:
+                for metric in scope_metrics.metrics:
+                    if metric.name == "vertebra.auth.passkeys.ceremonies":
+                        for point in metric.data.data_points:
+                            assert isinstance(point, NumberDataPoint)
+                            assert point.attributes is not None
+                            ceremony = str(point.attributes.get("ceremony"))
+                            outcome = str(point.attributes.get("outcome"))
+                            counts[(ceremony, outcome)] = point.value
+
+        assert counts == {
+            ("signup_options", "rejected"): 1,
+            ("signup_options", "success"): 3,
+            ("signup_verify", "success"): 1,
+            ("signup_verify", "rejected"): 1,
+            ("signup_verify", "error"): 1,
+        }
+    finally:
+        provider.shutdown()

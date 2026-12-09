@@ -30,7 +30,7 @@ use crate::client::{
     AsyncOracleClient, BindArgs, ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED, OraclePipelineOutcome,
     OutBindSpec, SyncOracleClient, WorkerCommand, WorkerReply,
 };
-use crate::config::{NativeOracleConfig, RawOracleOptions};
+use crate::config::{OracleClientConfig, RawOracleOptions};
 use crate::cursor::OracleOutBindVar;
 use crate::errors::OracleError;
 use crate::notify::{AsyncOracleListener, OracleNotification, SyncOracleListener};
@@ -44,7 +44,7 @@ pub use vertebra_db::py_broker::FREE_THREADED;
 /// Whether this extension requires the Python GIL (`false` for free-threaded safety).
 pub const GIL_USED: bool = false;
 
-fn parse_oracle_broker_dsn(dsn: &str) -> Result<NativeOracleConfig, String> {
+fn parse_oracle_broker_dsn(dsn: &str) -> Result<OracleClientConfig, String> {
     let trimmed = dsn.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("Oracle DSN must not be empty or contain NUL bytes".to_string());
@@ -138,7 +138,7 @@ fn parse_oracle_broker_dsn(dsn: &str) -> Result<NativeOracleConfig, String> {
         raw.dsn = Some(trimmed.to_string());
     }
 
-    NativeOracleConfig::validate(raw).map_err(|e| e.to_string())
+    OracleClientConfig::validate(raw).map_err(|e| e.to_string())
 }
 
 fn scalar_to_oracle_cell(scalar: &DbRpcScalar) -> OracleCellValue {

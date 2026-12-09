@@ -16,22 +16,22 @@ import pytest
 
 import vertebra.db.dialer as dialer_pkg
 from vertebra._vertebra import (
-    AwsAuroraDsqlDialer,
-    AwsRdsDialer,
+    AWSAuroraDSQLDialer,
+    AWSRDSDialer,
     AzureEntraDialer,
     aws_rds_root_ca_pem,
 )
 from vertebra.db.dialer import (
-    AsyncAwsAuroraDsqlDialer,
-    AsyncAwsRdsDialer,
+    AsyncAWSAuroraDSQLDialer,
+    AsyncAWSRDSDialer,
     AsyncAzureEntraDialer,
-    SyncAwsAuroraDsqlDialer,
-    SyncAwsRdsDialer,
+    SyncAWSAuroraDSQLDialer,
+    SyncAWSRDSDialer,
     SyncAzureEntraDialer,
 )
 from vertebra.db.driver import (
-    AwsAuroraDsqlIamTokenProvider,
-    AwsRdsIamTokenProvider,
+    AWSAuroraDSQLIAMTokenProvider,
+    AWSRDSIAMTokenProvider,
 )
 from vertebra.db.driver._aws_auth import _sign_sigv4_presigned_token
 from vertebra.typing import ImproperConfigurationError
@@ -137,8 +137,8 @@ def test_native_aws_rds_dialer_endpoint_parsing(
     expected_cluster: bool,
     expected_proxy: bool,
 ) -> None:
-    """Verify AwsRdsDialer parses RDS, Aurora, RDS Proxy, China, GovCloud, and explicit endpoints."""
-    dialer = AwsRdsDialer(endpoint_host, port=port, region=region, username=username)
+    """Verify AWSRDSDialer parses RDS, Aurora, RDS Proxy, China, GovCloud, and explicit endpoints."""
+    dialer = AWSRDSDialer(endpoint_host, port=port, region=region, username=username)
     assert dialer.endpoint_host == expected_host
     assert dialer.port == expected_port
     assert dialer.server_port == expected_port
@@ -209,8 +209,8 @@ def test_native_aws_aurora_dsql_dialer_endpoint_parsing(
     expected_cluster: str | None,
     expected_action: str,
 ) -> None:
-    """Verify AwsAuroraDsqlDialer parses DSQL cluster endpoints, default port 5432, and admin actions."""
-    dialer = AwsAuroraDsqlDialer(endpoint_host, port=port, region=region, admin=admin)
+    """Verify AWSAuroraDSQLDialer parses DSQL cluster endpoints, default port 5432, and admin actions."""
+    dialer = AWSAuroraDSQLDialer(endpoint_host, port=port, region=region, admin=admin)
     assert dialer.endpoint_host == expected_host
     assert dialer.hostname == expected_host
     assert dialer.port == expected_port
@@ -224,23 +224,23 @@ def test_native_aws_aurora_dsql_dialer_endpoint_parsing(
 @pytest.mark.parametrize(
     ("factory", "kwargs"),
     [
-        (AwsRdsDialer, {"endpoint_host": "https://mydb.c1.us-east-1.rds.amazonaws.com"}),
-        (AwsRdsDialer, {"endpoint_host": "postgres://mydb.c1.us-east-1.rds.amazonaws.com"}),
-        (AwsRdsDialer, {"endpoint_host": " mydb.c1.us-east-1.rds.amazonaws.com"}),
-        (AwsRdsDialer, {"endpoint_host": "my db.c1.us-east-1.rds.amazonaws.com"}),
-        (AwsRdsDialer, {"endpoint_host": "mydb.c1.us-east-1.rds.amazonaws.com", "port": 0}),
-        (AwsRdsDialer, {"endpoint_host": "mydb.c1.us-east-1.rds.amazonaws.com", "port": -1}),
-        (AwsRdsDialer, {"endpoint_host": "mydb.c1.us-east-1.rds.amazonaws.com", "port": 70000}),
-        (AwsRdsDialer, {"endpoint_host": "mydb.c1.us-east-1.rds.amazonaws.com:0"}),
-        (AwsRdsDialer, {"endpoint_host": "mydb.us-east-1.rds.amazonaws.com"}),
-        (AwsRdsDialer, {"endpoint_host": "custom.internal.corp"}),
-        (AwsRdsDialer, {"endpoint_host": "mydb.c1.us-east-1.rds.amazonaws.com", "username": "   "}),
-        (AwsAuroraDsqlDialer, {"endpoint_host": "https://abc123.dsql.us-east-1.on.aws"}),
-        (AwsAuroraDsqlDialer, {"endpoint_host": " abc123.dsql.us-east-1.on.aws"}),
-        (AwsAuroraDsqlDialer, {"endpoint_host": "abc123.dsql.us-east-1.on.aws", "port": 0}),
-        (AwsAuroraDsqlDialer, {"endpoint_host": "abc123.s3.us-east-1.on.aws"}),
-        (AwsAuroraDsqlDialer, {"endpoint_host": "dsql.us-east-1.on.aws"}),
-        (AwsAuroraDsqlDialer, {"endpoint_host": "custom.internal.corp"}),
+        (AWSRDSDialer, {"endpoint_host": "https://mydb.c1.us-east-1.rds.amazonaws.com"}),
+        (AWSRDSDialer, {"endpoint_host": "postgres://mydb.c1.us-east-1.rds.amazonaws.com"}),
+        (AWSRDSDialer, {"endpoint_host": " mydb.c1.us-east-1.rds.amazonaws.com"}),
+        (AWSRDSDialer, {"endpoint_host": "my db.c1.us-east-1.rds.amazonaws.com"}),
+        (AWSRDSDialer, {"endpoint_host": "mydb.c1.us-east-1.rds.amazonaws.com", "port": 0}),
+        (AWSRDSDialer, {"endpoint_host": "mydb.c1.us-east-1.rds.amazonaws.com", "port": -1}),
+        (AWSRDSDialer, {"endpoint_host": "mydb.c1.us-east-1.rds.amazonaws.com", "port": 70000}),
+        (AWSRDSDialer, {"endpoint_host": "mydb.c1.us-east-1.rds.amazonaws.com:0"}),
+        (AWSRDSDialer, {"endpoint_host": "mydb.us-east-1.rds.amazonaws.com"}),
+        (AWSRDSDialer, {"endpoint_host": "custom.internal.corp"}),
+        (AWSRDSDialer, {"endpoint_host": "mydb.c1.us-east-1.rds.amazonaws.com", "username": "   "}),
+        (AWSAuroraDSQLDialer, {"endpoint_host": "https://abc123.dsql.us-east-1.on.aws"}),
+        (AWSAuroraDSQLDialer, {"endpoint_host": " abc123.dsql.us-east-1.on.aws"}),
+        (AWSAuroraDSQLDialer, {"endpoint_host": "abc123.dsql.us-east-1.on.aws", "port": 0}),
+        (AWSAuroraDSQLDialer, {"endpoint_host": "abc123.s3.us-east-1.on.aws"}),
+        (AWSAuroraDSQLDialer, {"endpoint_host": "dsql.us-east-1.on.aws"}),
+        (AWSAuroraDSQLDialer, {"endpoint_host": "custom.internal.corp"}),
         (AzureEntraDialer, {"endpoint_host": "https://pg.postgres.database.azure.com"}),
         (AzureEntraDialer, {"endpoint_host": "pg.postgres.database.azure.com "}),
         (AzureEntraDialer, {"endpoint_host": "pg.postgres.database.azure.com", "port": 0}),
@@ -301,8 +301,8 @@ def test_native_aws_rds_sigv4_vectors_match_python_identically(
     ttl_seconds: int,
     now_ts: float,
 ) -> None:
-    """Verify Rust AwsRdsDialer.sign_iam_token matches Python SigV4 vectors byte-for-byte."""
-    dialer = AwsRdsDialer(endpoint_host, port=port, region=region, username=username)
+    """Verify Rust AWSRDSDialer.sign_iam_token matches Python SigV4 vectors byte-for-byte."""
+    dialer = AWSRDSDialer(endpoint_host, port=port, region=region, username=username)
     rust_token = dialer.sign_iam_token(
         access_key_id="test-access-key-placeholder",
         secret_access_key="test-secret-key-placeholder",
@@ -322,7 +322,7 @@ def test_native_aws_rds_sigv4_vectors_match_python_identically(
         session_token=session_token,
         db_user=username,
     )
-    provider = AwsRdsIamTokenProvider(
+    provider = AWSRDSIAMTokenProvider(
         endpoint_host=dialer.endpoint_host,
         port=dialer.port,
         region=dialer.region,
@@ -364,8 +364,8 @@ def test_native_aws_aurora_dsql_sigv4_vectors_match_python_identically(
     ttl_seconds: int,
     now_ts: float,
 ) -> None:
-    """Verify Rust AwsAuroraDsqlDialer.sign_iam_token omits DBUser and matches Python SigV4 vectors."""
-    dialer = AwsAuroraDsqlDialer(endpoint_host, admin=admin)
+    """Verify Rust AWSAuroraDSQLDialer.sign_iam_token omits DBUser and matches Python SigV4 vectors."""
+    dialer = AWSAuroraDSQLDialer(endpoint_host, admin=admin)
     rust_token = dialer.sign_iam_token(
         access_key_id="test-access-key-placeholder",
         secret_access_key="test-secret-key-placeholder",
@@ -387,7 +387,7 @@ def test_native_aws_aurora_dsql_sigv4_vectors_match_python_identically(
     assert "DBUser=" not in rust_token
     assert rust_token == py_token
     if ttl_seconds <= 900:
-        provider = AwsAuroraDsqlIamTokenProvider(
+        provider = AWSAuroraDSQLIAMTokenProvider(
             hostname=dialer.hostname,
             region=dialer.region,
             admin=admin,
@@ -490,7 +490,7 @@ def _make_cloud_dialer_pair(
             "refresh_margin_seconds": 60.0,
             "clock": now_fn,
         }
-        return SyncAwsRdsDialer(endpoint_host, **common_rds), AsyncAwsRdsDialer(endpoint_host, **common_rds)
+        return SyncAWSRDSDialer(endpoint_host, **common_rds), AsyncAWSRDSDialer(endpoint_host, **common_rds)
     if kind == "aws_dsql":
         common_dsql: dict[str, Any] = {
             "port": port,
@@ -504,8 +504,8 @@ def _make_cloud_dialer_pair(
             "clock": now_fn,
         }
         return (
-            SyncAwsAuroraDsqlDialer(endpoint_host, **common_dsql),
-            AsyncAwsAuroraDsqlDialer(endpoint_host, **common_dsql),
+            SyncAWSAuroraDSQLDialer(endpoint_host, **common_dsql),
+            AsyncAWSAuroraDSQLDialer(endpoint_host, **common_dsql),
         )
     seq = [0]
 
@@ -725,7 +725,7 @@ async def test_aws_and_azure_dialers_pre_expiry_token_rotation(
 
 def test_aws_dialers_connection_kwargs_and_lazy_package_exports() -> None:
     """Verify AWS RDS Postgres/MySQL and DSQL connection_kwargs plus vertebra.db.dialer lazy exports."""
-    rds_pg = SyncAwsRdsDialer(
+    rds_pg = SyncAWSRDSDialer(
         "orders.c9akciq32.us-east-1.rds.amazonaws.com",
         username="iam_pg",
         database="appdb",
@@ -740,7 +740,7 @@ def test_aws_dialers_connection_kwargs_and_lazy_package_exports() -> None:
     assert pg_kwargs["ca_pem"] == aws_rds_root_ca_pem()
     assert pg_kwargs["token_provider"] is rds_pg.token_provider
 
-    rds_mysql = SyncAwsRdsDialer(
+    rds_mysql = SyncAWSRDSDialer(
         "orders.c9akciq32.us-east-1.rds.amazonaws.com",
         engine="mysql",
         username="iam_mysql",
@@ -754,7 +754,7 @@ def test_aws_dialers_connection_kwargs_and_lazy_package_exports() -> None:
     assert mysql_kwargs["ssl_ca"] == aws_rds_root_ca_pem()
     assert mysql_kwargs["user"] == "iam_mysql"
 
-    dsql = SyncAwsAuroraDsqlDialer(
+    dsql = SyncAWSAuroraDSQLDialer(
         "abc123def456.dsql.us-east-1.on.aws",
         admin=False,
         access_key_id="test-access-key-placeholder",
@@ -769,10 +769,10 @@ def test_aws_dialers_connection_kwargs_and_lazy_package_exports() -> None:
     assert "ca_pem" not in dsql_kwargs
 
     expected_exports = {
-        "SyncAwsRdsDialer": SyncAwsRdsDialer,
-        "AsyncAwsRdsDialer": AsyncAwsRdsDialer,
-        "SyncAwsAuroraDsqlDialer": SyncAwsAuroraDsqlDialer,
-        "AsyncAwsAuroraDsqlDialer": AsyncAwsAuroraDsqlDialer,
+        "SyncAWSRDSDialer": SyncAWSRDSDialer,
+        "AsyncAWSRDSDialer": AsyncAWSRDSDialer,
+        "SyncAWSAuroraDSQLDialer": SyncAWSAuroraDSQLDialer,
+        "AsyncAWSAuroraDSQLDialer": AsyncAWSAuroraDSQLDialer,
         "SyncAzureEntraDialer": SyncAzureEntraDialer,
         "AsyncAzureEntraDialer": AsyncAzureEntraDialer,
         "aws_rds_root_ca_pem": aws_rds_root_ca_pem,
@@ -783,7 +783,7 @@ def test_aws_dialers_connection_kwargs_and_lazy_package_exports() -> None:
         assert getattr(dialer_pkg, symbol_name) is symbol_obj
 
     with pytest.raises(ImproperConfigurationError):
-        SyncAwsRdsDialer("orders.c9akciq32.us-east-1.rds.amazonaws.com", ca_pem="   ")
+        SyncAWSRDSDialer("orders.c9akciq32.us-east-1.rds.amazonaws.com", ca_pem="   ")
     with pytest.raises(ImproperConfigurationError):
         SyncAzureEntraDialer("contoso-pg.postgres.database.azure.com", port=True)
 
@@ -797,7 +797,7 @@ _AWS_TEST_KEYS: dict[str, Any] = {
 }
 
 
-@pytest.mark.parametrize("dialer_cls", [SyncAwsAuroraDsqlDialer, AsyncAwsAuroraDsqlDialer])
+@pytest.mark.parametrize("dialer_cls", [SyncAWSAuroraDSQLDialer, AsyncAWSAuroraDSQLDialer])
 @pytest.mark.parametrize("native_admin", [True, False])
 @pytest.mark.parametrize("rebuild_port", [None, 5433], ids=["reuse-native", "rebuild-native"])
 def test_aws_aurora_dsql_dialer_wrapping_inherits_native_admin(
@@ -805,8 +805,8 @@ def test_aws_aurora_dsql_dialer_wrapping_inherits_native_admin(
     native_admin: bool,
     rebuild_port: int | None,
 ) -> None:
-    """Verify wrapping a native `AwsAuroraDsqlDialer` keeps its `admin` flag on the dialer and its token provider."""
-    native = AwsAuroraDsqlDialer(_DSQL_TEST_ENDPOINT, admin=native_admin)
+    """Verify wrapping a native `AWSAuroraDSQLDialer` keeps its `admin` flag on the dialer and its token provider."""
+    native = AWSAuroraDSQLDialer(_DSQL_TEST_ENDPOINT, admin=native_admin)
     dialer = dialer_cls(native, port=rebuild_port, **_AWS_TEST_KEYS)
 
     assert dialer.admin is native_admin
@@ -816,7 +816,7 @@ def test_aws_aurora_dsql_dialer_wrapping_inherits_native_admin(
     assert dialer_cls(native, admin=native_admin, port=rebuild_port, **_AWS_TEST_KEYS).admin is native_admin
 
 
-@pytest.mark.parametrize("dialer_cls", [SyncAwsAuroraDsqlDialer, AsyncAwsAuroraDsqlDialer])
+@pytest.mark.parametrize("dialer_cls", [SyncAWSAuroraDSQLDialer, AsyncAWSAuroraDSQLDialer])
 @pytest.mark.parametrize(
     ("native_admin", "provider_admin", "explicit_admin"),
     [
@@ -835,12 +835,12 @@ def test_aws_aurora_dsql_dialer_rejects_conflicting_admin_sources(
 ) -> None:
     """Verify an `admin` argument, wrapped dialer, and DSQL token provider that disagree fail instead of one winning."""
     endpoint: Any = (
-        _DSQL_TEST_ENDPOINT if native_admin is None else AwsAuroraDsqlDialer(_DSQL_TEST_ENDPOINT, admin=native_admin)
+        _DSQL_TEST_ENDPOINT if native_admin is None else AWSAuroraDSQLDialer(_DSQL_TEST_ENDPOINT, admin=native_admin)
     )
     kwargs: dict[str, Any] = dict(_AWS_TEST_KEYS)
     if provider_admin is not None:
         kwargs = {
-            "token_provider": AwsAuroraDsqlIamTokenProvider(
+            "token_provider": AWSAuroraDSQLIAMTokenProvider(
                 hostname=_DSQL_TEST_ENDPOINT,
                 region="us-east-1",
                 admin=provider_admin,
@@ -853,11 +853,11 @@ def test_aws_aurora_dsql_dialer_rejects_conflicting_admin_sources(
         dialer_cls(endpoint, **kwargs)
 
 
-@pytest.mark.parametrize("dialer_cls", [SyncAwsAuroraDsqlDialer, AsyncAwsAuroraDsqlDialer])
+@pytest.mark.parametrize("dialer_cls", [SyncAWSAuroraDSQLDialer, AsyncAWSAuroraDSQLDialer])
 @pytest.mark.parametrize("provider_admin", [True, False])
 def test_aws_aurora_dsql_dialer_admin_defaults_to_token_provider(dialer_cls: Any, provider_admin: bool) -> None:
-    """Verify an omitted `admin` argument follows a supplied `AwsAuroraDsqlIamTokenProvider`."""
-    provider = AwsAuroraDsqlIamTokenProvider(
+    """Verify an omitted `admin` argument follows a supplied `AWSAuroraDSQLIAMTokenProvider`."""
+    provider = AWSAuroraDSQLIAMTokenProvider(
         hostname=_DSQL_TEST_ENDPOINT,
         region="us-east-1",
         admin=provider_admin,
@@ -868,7 +868,7 @@ def test_aws_aurora_dsql_dialer_admin_defaults_to_token_provider(dialer_cls: Any
     assert dialer.token_provider is provider
 
 
-@pytest.mark.parametrize("dialer_cls", [SyncAwsRdsDialer, AsyncAwsRdsDialer])
+@pytest.mark.parametrize("dialer_cls", [SyncAWSRDSDialer, AsyncAWSRDSDialer])
 @pytest.mark.parametrize(
     ("endpoint_host", "port", "engine", "expected_engine", "expected_port", "expected_user", "expected_db"),
     [

@@ -30,7 +30,8 @@ from vertebra.typing import (
 )
 from vertebra.utils.serializers import (
     MsgPackSerializer,
-    ZeroCopyCodecRegistry,
+    TypeCodecPlan,
+    TypeCodecRegistry,
     decode_grpc_frame,
     decode_grpc_frames,
     decode_json,
@@ -411,7 +412,8 @@ def test_zero_copy_grpc_lpm_framing_and_codec_registry() -> None:
     assert isinstance(proto_msg, _DummyProtobufMessage)
     assert proto_msg.payload == b"raw-proto-bytes"
 
-    dc_plan = ZeroCopyCodecRegistry.compile(MyData)
+    dc_plan = TypeCodecRegistry.compile(MyData)
+    assert isinstance(dc_plan, TypeCodecPlan)
     dc_req = Request.from_parts("POST", "/dc", body=b'{"name":"ada","age":36}')
     dc_val = dc_plan.decode_request(dc_req, format="json")
     assert dc_val == MyData(name="ada", age=36)

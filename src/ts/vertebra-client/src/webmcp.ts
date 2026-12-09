@@ -1,4 +1,4 @@
-import { McpClient, type McpClientOptions } from "./agent/index";
+import { MCPClient, type MCPClientOptions } from "./agent/index";
 
 export interface WebMCPToolDescriptor {
   name: string;
@@ -55,8 +55,8 @@ export interface RegisterWebMCPOptions {
   headers?: Record<string, string>;
   signal?: AbortSignal;
   onConfirm?: WebMCPConfirmationHandler;
-  clientCapabilities?: McpClientOptions["clientCapabilities"];
-  inputHandlers?: McpClientOptions["inputHandlers"];
+  clientCapabilities?: MCPClientOptions["clientCapabilities"];
+  inputHandlers?: MCPClientOptions["inputHandlers"];
 }
 
 export interface WebMCPRegistrationError {
@@ -147,13 +147,13 @@ async function loadWebMCPManifest(
 function createMcpClientResolver(
   resolvedOptions: RegisterWebMCPOptions,
   fetchFn: typeof fetch,
-): { clientFor: (endpoint: string) => McpClient; clear: () => void } {
-  const clients = new Map<string, McpClient>();
-  const clientFor = (endpoint: string): McpClient => {
+): { clientFor: (endpoint: string) => MCPClient; clear: () => void } {
+  const clients = new Map<string, MCPClient>();
+  const clientFor = (endpoint: string): MCPClient => {
     const resolved = new URL(endpoint, globalThis.location?.href).href;
     let client = clients.get(resolved);
     if (!client) {
-      client = new McpClient({
+      client = new MCPClient({
         endpoint: resolved,
         headers: resolvedOptions.headers,
         clientCapabilities: resolvedOptions.clientCapabilities,
@@ -178,7 +178,7 @@ function buildCandidateTool(
   defaultEndpoint: string,
   handleSignal: AbortSignal,
   resolvedOptions: RegisterWebMCPOptions,
-  clientFor: (endpoint: string) => McpClient,
+  clientFor: (endpoint: string) => MCPClient,
 ): CandidateWebMCPTool {
   const endpoint = descriptor.endpoint || defaultEndpoint;
   const toolController = new AbortController();

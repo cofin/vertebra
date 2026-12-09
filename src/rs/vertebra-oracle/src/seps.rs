@@ -23,7 +23,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::NativeOracleConfig;
+use crate::config::OracleClientConfig;
 use crate::errors::OracleError;
 
 const ORACLE_SSO_MAGIC_BE: [u8; 4] = [0xA1, 0xF8, 0x4E, 0x37];
@@ -1260,7 +1260,7 @@ fn read_seps_from_dir(dir: &Path) -> Result<Option<(Vec<u8>, SepsWalletCacheSour
 }
 
 fn discover_seps_wallet(
-    cfg: &NativeOracleConfig,
+    cfg: &OracleClientConfig,
 ) -> Result<(Vec<u8>, SepsWalletCacheSource), OracleError> {
     if let Some(ref raw) = cfg.cwallet_sso_data
         && !raw.is_empty()
@@ -1323,7 +1323,7 @@ fn discover_seps_wallet(
     ))
 }
 
-fn load_cached_seps_store(cfg: &NativeOracleConfig) -> Result<SepsCredentialStore, OracleError> {
+fn load_cached_seps_store(cfg: &OracleClientConfig) -> Result<SepsCredentialStore, OracleError> {
     let (wallet_bytes, source) = discover_seps_wallet(cfg)?;
     let password = cfg.wallet_password.as_deref();
     let password_digest: [u8; 32] = Sha256::digest(password.unwrap_or("").as_bytes()).into();
@@ -1349,7 +1349,7 @@ fn load_cached_seps_store(cfg: &NativeOracleConfig) -> Result<SepsCredentialStor
 
 /// Resolve Oracle SEPS `(user, password)` credentials for `cfg` and `resolved_connect_string`.
 pub fn resolve_seps_credentials(
-    cfg: &NativeOracleConfig,
+    cfg: &OracleClientConfig,
     resolved_connect_string: &str,
 ) -> Result<SepsCredential, OracleError> {
     let store = load_cached_seps_store(cfg)?;
@@ -1387,7 +1387,7 @@ mod tests {
     use sha1::Sha1;
     use sha2::Sha256;
 
-    use crate::config::{NativeOracleConfig, RawOracleOptions};
+    use crate::config::{OracleClientConfig, RawOracleOptions};
     use crate::errors::OracleError;
 
     use super::{
@@ -1811,7 +1811,7 @@ mod tests {
         );
         let pfx = der_indefinite(0x30, &[der_int(3), auth_safe].concat());
 
-        let cfg = NativeOracleConfig::validate(RawOracleOptions {
+        let cfg = OracleClientConfig::validate(RawOracleOptions {
             dsn: Some("unknown_alias".to_owned()),
             cwallet_sso_data: Some(pfx),
             externalauth: true,
@@ -1829,7 +1829,7 @@ mod tests {
 
     #[test]
     fn missing_wallet_returns_auth_error_never_system_fallback() {
-        let cfg = NativeOracleConfig::validate(RawOracleOptions {
+        let cfg = OracleClientConfig::validate(RawOracleOptions {
             dsn: Some("mydb".to_owned()),
             wallet_location: Some("/nonexistent/vtb-seps-wallet-dir".to_owned()),
             externalauth: true,

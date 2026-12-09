@@ -28,7 +28,7 @@ from vertebra.db.dialer import aws_rds_root_ca_pem
 from vertebra.db.dialer.cloudsql import AsyncCloudSQLDialer, CloudSQLConfig, SyncCloudSQLDialer
 from vertebra.db.driver import (
     AZURE_MYSQL_SCOPE,
-    AwsRdsIamTokenProvider,
+    AWSRDSIAMTokenProvider,
     AzureEntraTokenProvider,
 )
 from vertebra.typing import ImproperConfigurationError
@@ -214,7 +214,7 @@ def test_mysql_tls_handshake_with_inline_and_path_ssl_ca(
 
 def test_mysql_config_token_provider_redaction_and_ssl_defaults() -> None:
     """Verify MySQLConfig redacts RDS credentials, defaults TLS to verify-full, and preserves explicit ssl_mode."""
-    provider = AwsRdsIamTokenProvider(
+    provider = AWSRDSIAMTokenProvider(
         endpoint_host="db.example.us-east-1.rds.amazonaws.com",
         port=3306,
         region="us-east-1",
@@ -242,7 +242,7 @@ def test_mysql_config_token_provider_redaction_and_ssl_defaults() -> None:
         assert "test-secret-key-placeholder" not in rendered
         assert "test-session-placeholder" not in rendered
         assert "X-Amz-Signature" not in rendered
-        assert "AwsRdsIamTokenProvider" in rendered
+        assert "AWSRDSIAMTokenProvider" in rendered
 
     explicit_verify = MySQLConfig.from_url(
         "mysql://iam_user@db.example.us-east-1.rds.amazonaws.com:3306/appdb?ssl_mode=verify-ca",
@@ -257,7 +257,7 @@ def test_mysql_config_token_provider_redaction_and_ssl_defaults() -> None:
     )
     assert explicit_disable.parse_dsn_params_sync()["ssl_mode"] == "disable"
 
-    other_provider = AwsRdsIamTokenProvider(
+    other_provider = AWSRDSIAMTokenProvider(
         endpoint_host="db2.example.us-east-1.rds.amazonaws.com",
         port=3306,
         region="us-east-1",
@@ -332,7 +332,7 @@ def test_mysql_cloud_auth_rds_ca_attachment_and_remote_tls_enforcement(
     """Verify MySQLConfig blocks remote ssl_mode='disable', attaches RDS Root CAs, and allows loopback plaintext."""
     provider: Any
     if provider_kind == "aws_rds":
-        provider = AwsRdsIamTokenProvider(
+        provider = AWSRDSIAMTokenProvider(
             endpoint_host="db.example.us-east-1.rds.amazonaws.com",
             port=3306,
             region="us-east-1",
@@ -393,7 +393,7 @@ class _StaticMySQLTokenProvider:
 def _mysql_token_provider(provider_kind: str) -> Any:
     """Build a deterministic AWS RDS, Azure Entra, or static token provider for SSL-mode tests."""
     if provider_kind == "aws_rds":
-        return AwsRdsIamTokenProvider(
+        return AWSRDSIAMTokenProvider(
             endpoint_host="db.example.us-east-1.rds.amazonaws.com",
             port=3306,
             region="us-east-1",

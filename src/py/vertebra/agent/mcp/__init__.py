@@ -93,7 +93,7 @@ from vertebra.agent.mcp.skills import (
     SkillCatalog,
     SkillFile,
     SkillIntegrityError,
-    SkillSource,
+    SyncSkillSource,
     parse_skill_frontmatter,
 )
 from vertebra.agent.mcp.stdio import run_stdio_server
@@ -194,7 +194,7 @@ __all__ = [
     "SkillController",
     "SkillFile",
     "SkillIntegrityError",
-    "SkillSource",
+    "SyncSkillSource",
     "TaskLookupError",
     "TaskRecord",
     "TaskStateError",

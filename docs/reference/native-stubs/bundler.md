@@ -42,7 +42,7 @@ server-side rendering, and isolated `.d.ts` declaration generation. Applications
       members: false
       show_signature: false
 
-::: vertebra._bundler.IsolatedDeclarationsGenerator
+::: vertebra._bundler.TypeDeclarationGenerator
     options:
       heading_level: 4
       members: false

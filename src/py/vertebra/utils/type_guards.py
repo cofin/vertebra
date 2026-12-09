@@ -22,7 +22,7 @@ from vertebra.typing import (
 )
 
 if TYPE_CHECKING:
-    from vertebra.typing import BaseModelStub
+    from vertebra.typing import BaseModel
 
 __all__ = (
     "AsyncReadable",
@@ -90,7 +90,7 @@ def is_dataclass(obj: Any) -> TypeGuard[type[DataclassProtocol]]:
     return dataclasses_is_dataclass(obj)
 
 
-def is_pydantic_model(obj: Any) -> TypeGuard[BaseModelStub]:
+def is_pydantic_model(obj: Any) -> TypeGuard[BaseModel]:
     """Check if a value is a Pydantic BaseModel class or instance."""
     if not PYDANTIC_INSTALLED:
         return False
@@ -103,7 +103,7 @@ def is_pydantic_model(obj: Any) -> TypeGuard[BaseModelStub]:
     return isinstance(obj, base_model)
 
 
-def is_pydantic_model_type(obj: Any) -> TypeGuard[type[BaseModelStub]]:
+def is_pydantic_model_type(obj: Any) -> TypeGuard[type[BaseModel]]:
     """Check if ``obj`` is a Pydantic BaseModel subclass rather than an instance."""
     if not isinstance(obj, type):
         return False

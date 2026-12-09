@@ -23,7 +23,7 @@ from vertebra.extensions.sqlspec.provider.arrow import (
     _unlink_arrow_shm,
     _write_vtbarrow_cursor,
 )
-from vertebra.extensions.sqlspec.provider.rpc import BrokerRpcRequest, BrokerRpcResponse
+from vertebra.extensions.sqlspec.provider.rpc import BrokerRPCRequest, BrokerRPCResponse
 from vertebra.typing import VertebraError
 
 __all__ = ("SQLSpecSyncProvider",)
@@ -56,7 +56,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
     )
     _UPSTREAM_TYPE_LABEL: ClassVar[str] = "SyncDatabaseConfig, NoPoolSyncConfig, or SyncDriverAdapterBase"
     _op_handlers: ClassVar[
-        Mapping[str, Callable[[SQLSpecSyncProvider, BrokerRpcRequest, tuple[int, int]], BrokerRpcResponse]]
+        Mapping[str, Callable[[SQLSpecSyncProvider, BrokerRPCRequest, tuple[int, int]], BrokerRPCResponse]]
     ]
 
     def __init__(
@@ -77,12 +77,12 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
             arrow_threshold_bytes=arrow_threshold_bytes,
         )
 
-    def handle_request(self, request: BrokerRpcRequest) -> BrokerRpcResponse:
-        """Execute a synchronous BrokerRpcRequest and return a BrokerRpcResponse."""
+    def handle_request(self, request: BrokerRPCRequest) -> BrokerRPCResponse:
+        """Execute a synchronous BrokerRPCRequest and return a BrokerRPCResponse."""
         key = (request.slot_idx, request.generation)
         handler = self._op_handlers.get(request.op)
         if handler is None:
-            msg = f"Unsupported BrokerRpcRequest operation: {request.op!r}"
+            msg = f"Unsupported BrokerRPCRequest operation: {request.op!r}"
             return self._error_response(request, key, VertebraError(msg))
         try:
             return handler(self, request, key)
@@ -91,7 +91,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
             return self._error_response(request, key, exc)
 
     def handle_raw_frame(self, frame: bytes | bytearray | memoryview) -> bytes:
-        """Decode a msgpack or JSON BrokerRpcRequest frame, execute synchronously, and encode the response."""
+        """Decode a msgpack or JSON BrokerRPCRequest frame, execute synchronously, and encode the response."""
         req, is_json = self._decode_raw_frame(frame)
         resp = self.handle_request(req)
         return self._encode_raw_response(resp, is_json=is_json)
@@ -106,13 +106,13 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         for name, cursor in arrow_items:
             _unlink_arrow_shm(name, cursor)
 
-    def _op_arrow_release(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_arrow_release(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Release and unlink an active VTBARROW SHM segment referenced by request."""
         if request.arrow_shm_name:
             self._release_arrow_buffer(request.arrow_shm_name, key=key)
         return self._ok_response(request, in_tx=self._tx_state_for(key, request.in_tx))
 
-    def _op_acquire(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_acquire(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Acquire a lease slot and check out an upstream session."""
         slot_idx, generation = self._acquire_slot(request)
         lease_key = (slot_idx, generation)
@@ -130,12 +130,12 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
             raise
         return self._ok_response(request, slot_idx=slot_idx, generation=generation, in_tx=False)
 
-    def _op_release(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_release(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Release the pinned session and associated resources for key."""
         self._release_session(key, request.in_tx)
         return self._ok_response(request, in_tx=False)
 
-    def _op_commit(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_commit(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Commit an active transaction on the leased session for key."""
         session: SyncDriverAdapterBase | None = self.get_leased_session(key[0], key[1])
         if session is None:
@@ -145,7 +145,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         self._clear_tx_state_if_leased(key)
         return self._ok_response(request, in_tx=False)
 
-    def _op_rollback(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_rollback(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Roll back an active transaction and close open streams for key."""
         self._close_lease_streams(key)
         session: SyncDriverAdapterBase | None = self.get_leased_session(key[0], key[1])
@@ -155,7 +155,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         self._exec_rollback(session, key)
         return self._ok_response(request, in_tx=False)
 
-    def _op_stream_close(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_stream_close(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Close and unregister a specific stream for key."""
         stream = self._remove_stream(key, request.stream_id)
         if stream is not None:
@@ -167,7 +167,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
             has_more=False,
         )
 
-    def _op_stream_fetch(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_stream_fetch(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Fetch the next chunk from an active stream, closing on exhaustion or error."""
         if request.chunk_rows < 0:
             msg = "chunk_rows must be greater than 0"
@@ -195,14 +195,14 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
             has_more=has_more,
         )
 
-    def _op_begin(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_begin(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Begin a transaction on the leased session for key."""
         session = self._ensure_session(key, request.pool_name)
         session.begin()
         self._set_tx_state(key, True)
         return self._ok_response(request, in_tx=True)
 
-    def _op_execute(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_execute(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute a SQL statement synchronously and return rows, columns, and rowcount."""
         session = self._ensure_session(key, request.pool_name)
         raw_res = session.execute(*self._prepare_sql_args(request.sql, request.params))
@@ -215,7 +215,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
             rowcount=rowcount,
         )
 
-    def _op_execute_many(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_execute_many(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute a batch DML operation synchronously and return the affected row count."""
         session = self._ensure_session(key, request.pool_name)
         res = session.execute_many(request.sql, list(request.many_params))
@@ -223,38 +223,38 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         rowcount = affected if affected >= 0 else len(request.many_params)
         return self._ok_response(request, in_tx=self._tx_state_for(key, request.in_tx), rowcount=rowcount)
 
-    def _op_select(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_select(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute a select query synchronously, spilling to Arrow SHM when thresholds are met."""
         session = self._ensure_session(key, request.pool_name)
         raw_res = session.execute(*self._prepare_sql_args(request.sql, request.params))
         rows, columns, _ = self._extract_sql_result(raw_res)
         return self._build_select_response(request, key, rows, columns)
 
-    def _op_select_one(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_select_one(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute select_one synchronously and return the single row."""
         session = self._ensure_session(key, request.pool_name)
         row = session.select_one(*self._prepare_sql_args(request.sql, request.params))
         return self._ok_select_one_response(request, key, row)
 
-    def _op_select_one_or_none(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_select_one_or_none(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute select_one_or_none synchronously and return zero or one row."""
         session = self._ensure_session(key, request.pool_name)
         row = session.select_one_or_none(*self._prepare_sql_args(request.sql, request.params))
         return self._ok_select_one_response(request, key, row)
 
-    def _op_select_value(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_select_value(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute select_value synchronously and return a scalar value."""
         session = self._ensure_session(key, request.pool_name)
         scalar = session.select_value(*self._prepare_sql_args(request.sql, request.params))
         return self._ok_select_value_response(request, key, scalar)
 
-    def _op_select_value_or_none(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_select_value_or_none(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute select_value_or_none synchronously and return an optional scalar value."""
         session = self._ensure_session(key, request.pool_name)
         scalar = session.select_value_or_none(*self._prepare_sql_args(request.sql, request.params))
         return self._ok_select_value_response(request, key, scalar)
 
-    def _op_select_to_arrow(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_select_to_arrow(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Execute select_to_arrow synchronously and spill the result table into a VTBARROW ArrowCursor."""
         session = self._ensure_session(key, request.pool_name)
         arrow_res = session.select_to_arrow(*self._prepare_sql_args(request.sql, request.params))
@@ -270,7 +270,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
             arrow_byte_len=byte_len,
         )
 
-    def _op_stream_open(self, request: BrokerRpcRequest, key: tuple[int, int]) -> BrokerRpcResponse:
+    def _op_stream_open(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Validate chunk_rows, open a paged synchronous stream, and return the first chunk."""
         if request.chunk_rows <= 0:
             msg = "chunk_rows must be greater than 0"
@@ -289,7 +289,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
             has_more=has_more,
         )
 
-    def _acquire_slot(self, request: BrokerRpcRequest) -> tuple[int, int]:
+    def _acquire_slot(self, request: BrokerRPCRequest) -> tuple[int, int]:
         """Acquire a (slot_idx, generation) pair synchronously from broker or internal counter."""
         if request.generation > 0:
             return request.slot_idx, request.generation
@@ -375,12 +375,12 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
 
     def _build_select_response(
         self,
-        request: BrokerRpcRequest,
+        request: BrokerRPCRequest,
         key: tuple[int, int],
         rows: list[dict[str, Any] | list[Any]],
         columns: list[str],
-    ) -> BrokerRpcResponse:
-        """Construct a BrokerRpcResponse for select, spilling to a VTBARROW ArrowCursor when thresholds are met."""
+    ) -> BrokerRPCResponse:
+        """Construct a BrokerRPCResponse for select, spilling to a VTBARROW ArrowCursor when thresholds are met."""
         in_tx = self._tx_state_for(key, request.in_tx)
         row_count = len(rows)
         if rows and self._should_spill_select(rows):

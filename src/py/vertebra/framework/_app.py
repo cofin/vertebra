@@ -61,7 +61,7 @@ from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security._principal import AuthorizationSnapshot
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.server._mounts import resolve_mount_target, validate_mount_target_spec
-from vertebra.server._offload import OffloadPlan
+from vertebra.server._offload import OffloadPlan, StaticMountOffloadSpec
 from vertebra.typing import LifecycleHook
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_grpc_frame_into
@@ -136,6 +136,7 @@ class Vertebra:
         "_shutdown_hooks",
         "_startup_hooks",
         "_state",
+        "_static_mounts",
         "_stores",
         "_tags",
         "_type_encoders",
@@ -174,6 +175,7 @@ class Vertebra:
         on_app_init: Sequence[Callable[[AppConfig], AppConfig]] = (),
         discovery_documents: Sequence[Any] = (),
         on_app_ready: Sequence[Callable[[Any], None]] = (),
+        static_mounts: Sequence[StaticMountOffloadSpec] = (),
         debug: bool = False,
         cross_origin_isolation: CrossOriginIsolationMode | CrossOriginIsolationPolicy = "off",
     ) -> None:
@@ -211,6 +213,7 @@ class Vertebra:
             on_app_init=list(on_app_init),
             discovery_documents=list(discovery_documents),
             on_app_ready=list(on_app_ready),
+            static_mounts=list(static_mounts),
         )
 
         if not any(isinstance(plugin, MsgspecDIPlugin) for plugin in app_config.plugins):
@@ -298,6 +301,7 @@ class Vertebra:
         self._opt: dict[str, Any] = dict(app_config.opt)
         self._parameters: LayerParameters = coerce_layer_parameters(app_config.parameters)
         self._tags: tuple[str, ...] = tuple(app_config.tags)
+        self._static_mounts: tuple[StaticMountOffloadSpec, ...] = tuple(app_config.static_mounts)
 
         self._procedure_router = ProcedureRouter(
             guards=self._guards,
@@ -479,6 +483,11 @@ class Vertebra:
         return tuple(self._mounts)
 
     @property
+    def static_mounts(self) -> tuple[StaticMountOffloadSpec, ...]:
+        """All configured static file mounts emitted to Rust offload."""
+        return self._static_mounts
+
+    @property
     def discovery_documents(self) -> tuple[DiscoveryDocument, ...]:
         """Published discovery documents in first-publication order, one per path."""
         return tuple(self._discovery_documents.values())
@@ -521,12 +530,13 @@ class Vertebra:
             and proxy_spec is None
             and hosts_spec is None
             and logging_spec is None
+            and not self._static_mounts
         ):
             return None
         return OffloadPlan(
             compression=compression_spec,
             cors=cors_spec,
-            static_mounts=(),
+            static_mounts=self._static_mounts,
             openapi=None,
             proxy_headers=proxy_spec,
             allowed_hosts=hosts_spec,
@@ -1140,6 +1150,7 @@ class Vertebra:
         is_dev = bool(force_dev or self._debug or dev_env)
         has_user_get_root = any(route.path == "/" and route.method.upper() in {"GET", "ANY"} for route in self._routes)
         has_root_mount = any(prefix in {"", "/"} for prefix, _, _ in self._mounts)
+        has_root_static_mount = any(mount.path_prefix == "/" for mount in self._static_mounts)
         has_frontend_root = (
             self._cross_origin_isolation.mode != "off"
             and self._cross_origin_isolation.frontend_prefix == "/"
@@ -1147,7 +1158,7 @@ class Vertebra:
         )
         welcome_id = _make_handler_id("GET", "/")
 
-        if not is_dev or has_user_get_root or has_root_mount or has_frontend_root:
+        if not is_dev or has_user_get_root or has_root_mount or has_root_static_mount or has_frontend_root:
             if self._welcome_route_active:
                 if not any(route.path == "/" and route.method.upper() == "GET" for route in self._routes):
                     self._handler_index.pop(welcome_id, None)

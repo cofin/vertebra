@@ -37,10 +37,10 @@ from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver.capabilities import AsyncPipelineCapable, SyncPipelineCapable
 from vertebra.db.rls import TenantPredicate
 from vertebra.extensions.sqlspec._driver.config import AsyncAdapterConfig, SyncAdapterConfig
-from vertebra.extensions.sqlspec._driver.contexts import _NativeAsyncCursorContext, _NativeSyncCursorContext
+from vertebra.extensions.sqlspec._driver.contexts import _DriverAsyncCursorContext, _DriverSyncCursorContext
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, ensure_pyarrow, import_optional
-from vertebra.utils.serializers import ZeroCopyCodecRegistry
+from vertebra.utils.serializers import TypeCodecRegistry
 
 try:
     from sqlspec import SQLResult, StackResult, StatementStack
@@ -146,7 +146,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
 
     def with_cursor(self, connection: Any) -> AbstractContextManager[Any]:
         """Return a native cursor context opening one cursor on `connection`."""
-        return _NativeSyncCursorContext(connection)
+        return _DriverSyncCursorContext(connection)
 
     def dispatch_execute(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute a single compiled statement against the Vertebra native cursor."""
@@ -190,7 +190,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
             return None
         effective_config = getattr(statement, "statement_config", None) or self.statement_config
         sql, params = self._compiled_sql(statement, effective_config)
-        return SyncRowStream(_VertebraSyncRowSource(self.connection, sql, params or None, chunk_size))
+        return SyncRowStream(_DriverSyncRowSource(self.connection, sql, params or None, chunk_size))
 
     def execute_many(
         self,
@@ -829,7 +829,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
         first = rows[0]
         if isinstance(first, schema_type):
             return rows
-        plan = ZeroCopyCodecRegistry.compile(schema_type)
+        plan = TypeCodecRegistry.compile(schema_type)
         if type(first) is dict or isinstance(first, dict):
             cols = tuple(first.keys())
             tuple_rows = [tuple(row.get(col) for col in cols) for row in rows]
@@ -887,7 +887,7 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
 
     def with_cursor(self, connection: Any) -> AbstractAsyncContextManager[Any]:
         """Return a native async cursor context opening one cursor on `connection`."""
-        return _NativeAsyncCursorContext(connection)
+        return _DriverAsyncCursorContext(connection)
 
     async def dispatch_execute(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute a single compiled statement asynchronously against the Vertebra native cursor."""
@@ -931,7 +931,7 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
             return None
         effective_config = getattr(statement, "statement_config", None) or self.statement_config
         sql, params = self._compiled_sql(statement, effective_config)
-        return AsyncRowStream(_VertebraAsyncRowSource(self.connection, sql, params or None, chunk_size))
+        return AsyncRowStream(_DriverAsyncRowSource(self.connection, sql, params or None, chunk_size))
 
     async def execute_many(
         self,
@@ -1363,7 +1363,7 @@ class _DeferredAsyncExceptionHandler(BaseAsyncExceptionHandler):
         return True
 
 
-class _VertebraSyncRowSource:
+class _DriverSyncRowSource:
     """Chunked row source consuming batches from a synchronous Vertebra driver."""
 
     __slots__ = ("_chunk_size", "_driver", "_iterator", "_params", "_sql")
@@ -1399,7 +1399,7 @@ class _VertebraSyncRowSource:
         self._iterator = None
 
 
-class _VertebraAsyncRowSource:
+class _DriverAsyncRowSource:
     """Chunked row source consuming batches from an asynchronous Vertebra driver."""
 
     __slots__ = ("_chunk_size", "_driver", "_iterator", "_params", "_sql")

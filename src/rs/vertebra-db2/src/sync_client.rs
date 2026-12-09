@@ -1,4 +1,4 @@
-//! Synchronous PyO3 `SyncDb2Client`, `SyncDb2LobReader`, and `SyncDb2ArrowStream` backed by
+//! Synchronous PyO3 `SyncDB2Client`, `SyncDB2LobReader`, and `SyncDB2ArrowStream` backed by
 //! `vertebra_db::py_async::run_sync_with_completion_queue` and `vertebra_db::lease_guard::LeaseSlot`.
 
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use vertebra_db::py_async::db_runtime_handle;
 
-use crate::cursor::SyncDb2Cursor;
+use crate::cursor::SyncDB2Cursor;
 use crate::errors::{Db2Error, db2_error_to_py};
 use crate::py_codecs::{extract_py_param_sets, extract_py_params};
 use crate::py_common::{
@@ -25,16 +25,16 @@ struct SyncLobInner {
     owner: Option<Arc<Db2ClientCore>>,
 }
 
-/// Synchronous progressive LOB chunk reader (`vertebra._db2.SyncDb2LobReader`).
+/// Synchronous progressive LOB chunk reader (`vertebra._db2.SyncDB2LobReader`).
 #[pyclass(module = "vertebra._db2", frozen, immutable_type)]
-pub struct SyncDb2LobReader {
+pub struct SyncDB2LobReader {
     is_binary: bool,
     total_length: u64,
     closed: Arc<AtomicBool>,
     state: Arc<tokio::sync::Mutex<SyncLobInner>>,
 }
 
-impl SyncDb2LobReader {
+impl SyncDB2LobReader {
     pub(crate) fn new(channel: Db2LobChannel, owner: Option<Arc<Db2ClientCore>>) -> Self {
         let is_binary = channel.is_binary();
         let total_length = channel.byte_length();
@@ -156,7 +156,7 @@ impl SyncDb2LobReader {
     }
 }
 
-impl Drop for SyncDb2LobReader {
+impl Drop for SyncDB2LobReader {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
         if let Ok(mut guard) = self.state.try_lock() {
@@ -175,7 +175,7 @@ impl Drop for SyncDb2LobReader {
 }
 
 #[pymethods]
-impl SyncDb2LobReader {
+impl SyncDB2LobReader {
     #[getter]
     fn is_binary(&self) -> bool {
         self.is_binary
@@ -270,14 +270,14 @@ struct SyncArrowInner {
     owner: Option<Arc<Db2ClientCore>>,
 }
 
-/// Lazy synchronous Arrow IPC batch stream (`vertebra._db2.SyncDb2ArrowStream`).
+/// Lazy synchronous Arrow IPC batch stream (`vertebra._db2.SyncDB2ArrowStream`).
 #[pyclass(module = "vertebra._db2", frozen, immutable_type)]
-pub struct SyncDb2ArrowStream {
+pub struct SyncDB2ArrowStream {
     closed: Arc<AtomicBool>,
     state: Arc<tokio::sync::Mutex<SyncArrowInner>>,
 }
 
-impl SyncDb2ArrowStream {
+impl SyncDB2ArrowStream {
     pub(crate) fn new(channel: Db2ArrowBatchChannel, owner: Option<Arc<Db2ClientCore>>) -> Self {
         Self {
             closed: Arc::new(AtomicBool::new(false)),
@@ -300,7 +300,7 @@ impl SyncDb2ArrowStream {
     }
 }
 
-impl Drop for SyncDb2ArrowStream {
+impl Drop for SyncDB2ArrowStream {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
         if let Ok(mut guard) = self.state.try_lock() {
@@ -318,7 +318,7 @@ impl Drop for SyncDb2ArrowStream {
 }
 
 #[pymethods]
-impl SyncDb2ArrowStream {
+impl SyncDB2ArrowStream {
     #[getter]
     fn closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -406,13 +406,13 @@ impl SyncDb2ArrowStream {
     }
 }
 
-/// Synchronous pure-Rust IBM Db2 LUW (DRDA) client (`vertebra._db2.SyncDb2Client`).
+/// Synchronous pure-Rust IBM Db2 LUW (DRDA) client (`vertebra._db2.SyncDB2Client`).
 #[pyclass(module = "vertebra._db2", frozen, immutable_type)]
-pub struct SyncDb2Client {
+pub struct SyncDB2Client {
     core: Arc<Db2ClientCore>,
 }
 
-impl SyncDb2Client {
+impl SyncDB2Client {
     pub(crate) fn from_core(core: Arc<Db2ClientCore>) -> Self {
         Self { core }
     }
@@ -423,7 +423,7 @@ impl SyncDb2Client {
 }
 
 #[pymethods]
-impl SyncDb2Client {
+impl SyncDB2Client {
     #[new]
     #[pyo3(
         signature = (dsn = None, **kwargs),
@@ -495,7 +495,7 @@ impl SyncDb2Client {
     }
 
     fn __repr__(&self) -> String {
-        redacted_repr("SyncDb2Client", &self.core.config)
+        redacted_repr("SyncDB2Client", &self.core.config)
     }
 
     fn connect(&self, py: Python<'_>) -> PyResult<()> {
@@ -537,11 +537,11 @@ impl SyncDb2Client {
     }
 
     #[pyo3(signature = (*, lazy_begin = false))]
-    fn cursor(&self, py: Python<'_>, lazy_begin: bool) -> PyResult<SyncDb2Cursor> {
+    fn cursor(&self, py: Python<'_>, lazy_begin: bool) -> PyResult<SyncDB2Cursor> {
         self.core
             .check_usable()
             .map_err(|err| db2_error_to_py(py, err))?;
-        Ok(SyncDb2Cursor::new(
+        Ok(SyncDB2Cursor::new(
             Arc::clone(&self.core.conn),
             Arc::clone(&self.core.config),
             Arc::clone(&self.core.secrets),
@@ -723,7 +723,7 @@ impl SyncDb2Client {
         sql: &str,
         parameters: Option<&Bound<'_, PyAny>>,
         batch_size: usize,
-    ) -> PyResult<SyncDb2ArrowStream> {
+    ) -> PyResult<SyncDB2ArrowStream> {
         self.core
             .check_usable()
             .map_err(|err| db2_error_to_py(py, err))?;
@@ -735,7 +735,7 @@ impl SyncDb2Client {
             core.open_arrow_stream_async(sql.to_string(), bound, batch_size.max(1)),
         )
         .map_err(|err| db2_error_to_py(py, err))?;
-        Ok(SyncDb2ArrowStream::new(channel, Some(owner)))
+        Ok(SyncDB2ArrowStream::new(channel, Some(owner)))
     }
 
     #[pyo3(signature = (sql, parameters = None, column_index = 0))]
@@ -745,7 +745,7 @@ impl SyncDb2Client {
         sql: &str,
         parameters: Option<&Bound<'_, PyAny>>,
         column_index: usize,
-    ) -> PyResult<SyncDb2LobReader> {
+    ) -> PyResult<SyncDB2LobReader> {
         self.core
             .check_usable()
             .map_err(|err| db2_error_to_py(py, err))?;
@@ -757,7 +757,7 @@ impl SyncDb2Client {
             core.open_lob_stream_async(sql.to_string(), bound, column_index),
         )
         .map_err(|err| db2_error_to_py(py, err))?;
-        Ok(SyncDb2LobReader::new(channel, Some(owner)))
+        Ok(SyncDB2LobReader::new(channel, Some(owner)))
     }
 
     fn lease_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -826,13 +826,14 @@ mod tests {
     fn test_sync_client_repr_redacts_password_and_token() {
         Python::initialize();
         Python::attach(|py| {
-            let client = SyncDb2Client::new(
+            let client = SyncDB2Client::new(
                 py,
                 Some("db2://alice:my_secret_pw@db2.local:50000/SAMPLE"),
                 None,
             )
             .expect("client");
             let r = client.__repr__();
+            assert!(r.starts_with("SyncDB2Client("));
             assert!(!r.contains("my_secret_pw"));
             assert!(r.contains("db2.local"));
 
@@ -841,9 +842,10 @@ mod tests {
                 .set_item("krb_token", b"secret_krb_bytes".as_slice())
                 .expect("tok");
             let tok_client =
-                SyncDb2Client::new(py, Some("db2://db2.local:50000/SAMPLE"), Some(&kwargs))
+                SyncDB2Client::new(py, Some("db2://db2.local:50000/SAMPLE"), Some(&kwargs))
                     .expect("tok client");
             let r2 = tok_client.__repr__();
+            assert!(r2.starts_with("SyncDB2Client("));
             assert!(!r2.contains("secret_krb_bytes"));
         });
     }
@@ -855,7 +857,7 @@ mod tests {
         let calls_cb = Arc::clone(&calls);
         Python::attach(|py| {
             let client =
-                SyncDb2Client::new(py, Some("db2://alice:pw@127.0.0.1:50000/SAMPLE"), None)
+                SyncDB2Client::new(py, Some("db2://alice:pw@127.0.0.1:50000/SAMPLE"), None)
                     .expect("client");
             let cb =
                 PyCFunction::new_closure(py, None, None, move |_args: &Bound<'_, PyTuple>, _| {
@@ -878,7 +880,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let client =
-                SyncDb2Client::new(py, Some("db2://alice:pw@127.0.0.1:50000/SAMPLE"), None)
+                SyncDB2Client::new(py, Some("db2://alice:pw@127.0.0.1:50000/SAMPLE"), None)
                     .expect("client");
             client.close(py).expect("close");
             assert!(client.closed());
@@ -903,7 +905,7 @@ mod tests {
             drop(tx);
 
             let chan = Db2LobChannel::from_channels(rx, 11, true, conn_rx);
-            let reader = SyncDb2LobReader::new(chan, None);
+            let reader = SyncDB2LobReader::new(chan, None);
             assert!(reader.is_binary());
             assert_eq!(reader.total_length(), Some(11));
             assert!(!reader.closed());
@@ -937,7 +939,7 @@ mod tests {
                 }
             });
             let early_reader =
-                SyncDb2LobReader::new(Db2LobChannel::from_channels(prx, 256, true, pconn_rx), None);
+                SyncDB2LobReader::new(Db2LobChannel::from_channels(prx, 256, true, pconn_rx), None);
             let first = early_reader.read(py, None).expect("first chunk");
             assert_eq!(first.as_bytes(py).len(), 32);
             drop(early_reader);
@@ -978,7 +980,7 @@ mod tests {
                 }
             });
             assert_eq!(pool.metrics().borrowed_size, 1);
-            let stream = SyncDb2ArrowStream::new(channel, None);
+            let stream = SyncDB2ArrowStream::new(channel, None);
             assert!(!stream.closed());
 
             stream.close(py).expect("early close");
@@ -1005,7 +1007,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let client =
-                SyncDb2Client::new(py, Some("db2://alice:pw@127.0.0.1:50000/SAMPLE"), None)
+                SyncDB2Client::new(py, Some("db2://alice:pw@127.0.0.1:50000/SAMPLE"), None)
                     .expect("client");
             assert!(!client.cancel_supported());
             let err = client.cancel(py).expect_err("no interrupt token");

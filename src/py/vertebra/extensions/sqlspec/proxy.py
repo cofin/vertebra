@@ -60,8 +60,8 @@ from vertebra.extensions.sqlspec._leases import (
     release_lease_async,
 )
 from vertebra.extensions.sqlspec.provider import (
-    BrokerRpcRequest,
-    BrokerRpcResponse,
+    BrokerRPCRequest,
+    BrokerRPCResponse,
     SQLSpecAsyncProvider,
     SQLSpecSyncProvider,
     _coerce_pyarrow_table,
@@ -119,9 +119,9 @@ class _BaseProxyDriverMixin:
         generation: int | None = None,
         in_tx: bool | None = None,
         **extra: Any,
-    ) -> BrokerRpcRequest:
+    ) -> BrokerRPCRequest:
         driver = cast("Any", self)
-        return BrokerRpcRequest(
+        return BrokerRPCRequest(
             request_id=driver._next_request_id(),
             op=op,
             pool_name=driver.pool_name,
@@ -133,7 +133,7 @@ class _BaseProxyDriverMixin:
         )
 
     @staticmethod
-    def _raise_for_error(response: BrokerRpcResponse) -> None:
+    def _raise_for_error(response: BrokerRPCResponse) -> None:
         """Raise typed exception when response.ok is False."""
         _raise_for_error(response)
 
@@ -161,7 +161,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
 
     def __init__(
         self,
-        provider: SQLSpecSyncProvider | Callable[[BrokerRpcRequest], BrokerRpcResponse] | Callable[[bytes], bytes],
+        provider: SQLSpecSyncProvider | Callable[[BrokerRPCRequest], BrokerRPCResponse] | Callable[[bytes], bytes],
         broker: Any = None,
         *,
         pool_name: str = "default",
@@ -209,7 +209,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         self.worker_pid = worker_pid if worker_pid is not None else os.getpid()
         self.slot_idx = slot_idx
         self.generation = generation
-        self.last_response: BrokerRpcResponse | None = None
+        self.last_response: BrokerRPCResponse | None = None
         self._broker_lease: Any = None
         self._leased: bool = generation > 0
         self._context_entered: bool = False
@@ -379,7 +379,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         """Collect normalized dictionary rows and column names from fetched proxy results."""
         columns = (
             list(cursor.columns)
-            if isinstance(cursor, BrokerRpcResponse)
+            if isinstance(cursor, BrokerRPCResponse)
             else (list(fetched[0].keys()) if fetched and isinstance(fetched[0], dict) else [])
         )
         rows = self._rows_to_dicts(fetched, columns)
@@ -390,7 +390,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
     def resolve_rowcount(self, cursor: Any) -> int:
         """Resolve affected row count from a proxy cursor or last RPC response."""
         raw: Any
-        if isinstance(cursor, BrokerRpcResponse):
+        if isinstance(cursor, BrokerRPCResponse):
             raw = cursor.rowcount
         elif self.last_response is not None:
             raw = self.last_response.rowcount
@@ -665,7 +665,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         tuple_rows = [tuple(row.get(c) for c in cols) for row in dict_rows]
         return ArrowCursor(b"", rows=tuple_rows, columns=cols)
 
-    def _unpack_select_rows(self, resp: BrokerRpcResponse) -> tuple[list[dict[str, Any]], list[str]]:
+    def _unpack_select_rows(self, resp: BrokerRPCResponse) -> tuple[list[dict[str, Any]], list[str]]:
         if resp.is_arrow_shm:
             try:
                 cursor = self._read_arrow_shm_cursor(
@@ -767,8 +767,8 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
                 arrow_data = table.to_reader(max_chunksize=batch_size)
         return ArrowResult(statement=prepared, data=arrow_data, rows_affected=num_rows)
 
-    def _send_rpc(self, request: BrokerRpcRequest, *, record_last: bool = True) -> BrokerRpcResponse:
-        """Dispatch a BrokerRpcRequest over the configured provider or raw transport."""
+    def _send_rpc(self, request: BrokerRPCRequest, *, record_last: bool = True) -> BrokerRPCResponse:
+        """Dispatch a BrokerRPCRequest over the configured provider or raw transport."""
         if self._transport_mode == "raw":
             res = self._transport_fn(encode_msgpack_bytes(request))
         elif self._transport_mode == "rpc":
@@ -776,20 +776,20 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncDriverAdapterBase):
         else:
             try:
                 res = self._transport_fn(request)
-                if isinstance(res, (BrokerRpcResponse, bytes, bytearray, memoryview)):
+                if isinstance(res, (BrokerRPCResponse, bytes, bytearray, memoryview)):
                     self._transport_mode = "rpc"
             except TypeError:
                 res = self._transport_fn(encode_msgpack_bytes(request))
-                if isinstance(res, (BrokerRpcResponse, bytes, bytearray, memoryview)):
+                if isinstance(res, (BrokerRPCResponse, bytes, bytearray, memoryview)):
                     self._transport_mode = "raw"
 
         if isinstance(res, (bytes, bytearray, memoryview)):
             try:
-                resp = cast("BrokerRpcResponse", decode_msgpack(res, type=BrokerRpcResponse))
+                resp = cast("BrokerRPCResponse", decode_msgpack(res, type=BrokerRPCResponse))
             except (msgspec.DecodeError, msgspec.ValidationError, TypeError, ValueError) as exc:
                 msg = f"Malformed broker RPC response frame: {exc}"
                 raise DataError(msg) from exc
-        elif isinstance(res, BrokerRpcResponse):
+        elif isinstance(res, BrokerRPCResponse):
             resp = res
         else:
             msg = f"Unexpected RPC transport response type: {type(res).__name__}"
@@ -877,7 +877,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
 
     def __init__(
         self,
-        provider: SQLSpecAsyncProvider | Callable[[BrokerRpcRequest], Any] | Callable[[bytes], Any],
+        provider: SQLSpecAsyncProvider | Callable[[BrokerRPCRequest], Any] | Callable[[bytes], Any],
         broker: Any = None,
         *,
         pool_name: str = "default",
@@ -927,7 +927,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         self.worker_pid = worker_pid if worker_pid is not None else os.getpid()
         self.slot_idx = slot_idx
         self.generation = generation
-        self.last_response: BrokerRpcResponse | None = None
+        self.last_response: BrokerRPCResponse | None = None
         self._broker_lease: Any = None
         self._leased: bool = generation > 0
         self._context_entered: bool = False
@@ -1107,7 +1107,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         """Collect normalized dictionary rows and column names from fetched async proxy results."""
         columns = (
             list(cursor.columns)
-            if isinstance(cursor, BrokerRpcResponse)
+            if isinstance(cursor, BrokerRPCResponse)
             else (list(fetched[0].keys()) if fetched and isinstance(fetched[0], dict) else [])
         )
         rows = ProxySyncDriver._rows_to_dicts(fetched, columns)
@@ -1118,7 +1118,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
     def resolve_rowcount(self, cursor: Any) -> int:
         """Resolve affected row count from an async proxy cursor or last RPC response."""
         raw: Any
-        if isinstance(cursor, BrokerRpcResponse):
+        if isinstance(cursor, BrokerRPCResponse):
             raw = cursor.rowcount
         elif self.last_response is not None:
             raw = self.last_response.rowcount
@@ -1331,7 +1331,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
                 columns = list(table.column_names)
         return dict_rows, columns
 
-    async def _unpack_select_rows(self, resp: BrokerRpcResponse) -> tuple[list[dict[str, Any]], list[str]]:
+    async def _unpack_select_rows(self, resp: BrokerRPCResponse) -> tuple[list[dict[str, Any]], list[str]]:
         if resp.is_arrow_shm:
             try:
                 return await SyncPool.default().submit_async(
@@ -1386,8 +1386,8 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
         msg = f"Unsupported stack operation method: {operation.method}"
         raise ValueError(msg)
 
-    async def _send_rpc(self, request: BrokerRpcRequest, *, record_last: bool = True) -> BrokerRpcResponse:
-        """Dispatch a BrokerRpcRequest asynchronously over the configured provider or raw transport."""
+    async def _send_rpc(self, request: BrokerRPCRequest, *, record_last: bool = True) -> BrokerRPCResponse:
+        """Dispatch a BrokerRPCRequest asynchronously over the configured provider or raw transport."""
         if self._transport_mode == "raw":
             res = self._transport_fn(encode_msgpack_bytes(request))
             if isinstance(res, Awaitable):
@@ -1401,22 +1401,22 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncDriverAdapterBase):
                 res = self._transport_fn(request)
                 if isinstance(res, Awaitable):
                     res = await res
-                if isinstance(res, (BrokerRpcResponse, bytes, bytearray, memoryview)):
+                if isinstance(res, (BrokerRPCResponse, bytes, bytearray, memoryview)):
                     self._transport_mode = "rpc"
             except TypeError:
                 res = self._transport_fn(encode_msgpack_bytes(request))
                 if isinstance(res, Awaitable):
                     res = await res
-                if isinstance(res, (BrokerRpcResponse, bytes, bytearray, memoryview)):
+                if isinstance(res, (BrokerRPCResponse, bytes, bytearray, memoryview)):
                     self._transport_mode = "raw"
 
         if isinstance(res, (bytes, bytearray, memoryview)):
             try:
-                resp = cast("BrokerRpcResponse", decode_msgpack(res, type=BrokerRpcResponse))
+                resp = cast("BrokerRPCResponse", decode_msgpack(res, type=BrokerRPCResponse))
             except (msgspec.DecodeError, msgspec.ValidationError, TypeError, ValueError) as exc:
                 msg = f"Malformed broker RPC response frame: {exc}"
                 raise DataError(msg) from exc
-        elif isinstance(res, BrokerRpcResponse):
+        elif isinstance(res, BrokerRPCResponse):
             resp = res
         else:
             msg = f"Unexpected RPC transport response type: {type(res).__name__}"
@@ -1457,7 +1457,7 @@ class ProxySyncSessionContext:
 
     def __init__(
         self,
-        provider: SQLSpecSyncProvider | Callable[[BrokerRpcRequest], BrokerRpcResponse],
+        provider: SQLSpecSyncProvider | Callable[[BrokerRPCRequest], BrokerRPCResponse],
         broker: Any = None,
         *,
         pool_name: str = "default",
@@ -1505,7 +1505,7 @@ class ProxyAsyncSessionContext:
 
     def __init__(
         self,
-        provider: SQLSpecAsyncProvider | Callable[[BrokerRpcRequest], Any],
+        provider: SQLSpecAsyncProvider | Callable[[BrokerRPCRequest], Any],
         broker: Any = None,
         *,
         pool_name: str = "default",
@@ -1573,7 +1573,7 @@ _SQLSPEC_ERROR_MAP: dict[str, type[SQLSpecError]] = {
 }
 
 
-def _raise_for_error(response: BrokerRpcResponse) -> None:
+def _raise_for_error(response: BrokerRPCResponse) -> None:
     """Raise a broker quarantine or typed SQLSpec exception when response.ok is False."""
     if response.ok:
         return
@@ -1585,7 +1585,7 @@ def _raise_for_error(response: BrokerRpcResponse) -> None:
     err_cls = _SQLSPEC_ERROR_MAP.get(response.error_type)
     if err_cls is not None:
         raise err_cls(response.error_message or response.error_type)
-    err_type = response.error_type or "BrokerRpcError"
+    err_type = response.error_type or "BrokerRPCError"
     msg = f"{err_type}: {response.error_message}" if response.error_message else err_type
     raise SQLSpecError(msg)
 

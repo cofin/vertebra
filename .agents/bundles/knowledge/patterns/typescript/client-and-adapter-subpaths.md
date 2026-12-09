@@ -82,7 +82,7 @@ sources:
 
 <!-- truth: start -->
 - `@vertebra/client` is an ESM-only package (`"type": "module"`, `"sideEffects": false`, zero runtime `dependencies`) shipped in the `vertebra-core` Python wheel under `src/py/vertebra/server/_js/bundle/`.
-- `src/index.ts` re-exports `HttpClient`, `SseClient`, `WebSocketClient`, `SessionStore`, `LiveStateClient`, `HotReloadClient`, `RouteDefinition`/`RouteRegistry`/`routeUrl`/`wsUrl`, `registerWebMCPTools`, `ArrowStreamClient`, `WASMClient`, `TraceContext`, `ApexRegion`, and `McpClient`/`A2aClient`.
+- `src/index.ts` re-exports `HttpClient`, `SseClient`, `WebSocketClient`, `SessionStore`, `LiveStateClient`, `HotReloadClient`, `RouteDefinition`/`RouteRegistry`/`routeUrl`/`wsUrl`, `registerWebMCPTools`, `ArrowStreamClient`, `WASMClient`, `TraceContext`, `ApexRegion`, and `MCPClient`/`A2AClient`.
 - Subpath exports (`./react`, `./vue`, `./svelte`, `./angular`, `./htmx`, `./vite`, `./store`, `./hmr`, `./live`, `./apex`, `./telemetry`, `./wasm`, `./arrow`, `./router`, `./webmcp`, and `./agent`) stay in lockstep across `package.json` `exports` and `tsup.config.ts` `entry`.
 - Peer framework imports (`react`, `vue`, `svelte`, `@angular/core`, `vite`) are declared in `peerDependencies` with `peerDependenciesMeta` `optional: true`, live strictly in their subpath modules, and are marked `external` in `tsup.config.ts`.
 - Type safety enforces `strict`, `noUncheckedIndexedAccess`, `noUnusedLocals`, `noUnusedParameters`, `noImplicitOverride`, `noFallthroughCasesInSwitch`, and `noImplicitReturns` in `tsconfig.json` / `tsconfig.test.json` and Biome `noExplicitAny`, `noExcessiveCognitiveComplexity <= 25`, `noEmptyBlockStatements`, and `noConsole` (allowing `warn`/`error`), while route types and `fnv1aStateId` / `fnv1aFieldId` stay synchronized with `src/py/vertebra/build/codegen/` and `LiveState`.
@@ -95,7 +95,7 @@ sources:
 The root entry re-exports the core client and every feature module. Framework adapters are subpath-only.
 
 ```typescript
-export { A2aClient, type A2aClientOptions, AgentStreamClient, type AgentStreamClientOptions, encodeMcpHeaderValue, MCP_PROTOCOL_VERSION, McpClient, type McpClientOptions, type WorkflowLiveStatePayload, WorkflowLiveSubscriber } from "./agent/index";
+export { A2AClient, type A2AClientOptions, AgentStreamClient, type AgentStreamClientOptions, encodeMcpHeaderValue, MCP_PROTOCOL_VERSION, MCPClient, type MCPClientOptions, type WorkflowLiveStatePayload, WorkflowLiveSubscriber } from "./agent/index";
 export { type ApexGlobalNamespace, type ApexItemHandle, type ApexOfflineMutationEntry, type ApexOfflineOperation, ApexOfflineOutbox, ApexRegion, type ApexRegionBridgeOptions, type IslandDescriptor } from "./apex/index";
 export { ARROW_CONTINUATION_MARKER, ARROW_FILE_MAGIC, ARROW_STREAM_MIME, ArrowStreamClient, type ArrowStreamOptions } from "./arrow";
 export { HttpClient } from "./client/client";
@@ -137,7 +137,7 @@ export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions } fr
 | `./arrow` | `src/arrow.ts` | `ArrowStreamClient`, `ARROW_*` constants | yes |
 | `./router` | `src/router.ts` | `RouteDefinition`, `RouteRegistry`, `routeUrl`, `wsUrl`, `interpolateRoutePath`, `RouteUrlOptions` | yes |
 | `./webmcp` | `src/webmcp.ts` | `registerWebMCPTools`, `WebMCPConfirmationHandler` (fail-closed `requiresConfirmation`), `WebMCPRegistrationHandle`, `WebMCPManifest`, `WebMCPToolDescriptor`, `RegisterWebMCPOptions` | yes |
-| `./agent` | `src/agent/index.ts` | `McpClient`, `A2aClient`, `AgentStreamClient`, `WorkflowLiveSubscriber`, `parseMcpJsonRpcResponse` | yes |
+| `./agent` | `src/agent/index.ts` | `MCPClient`, `A2AClient`, `AgentStreamClient`, `WorkflowLiveSubscriber`, `parseMcpJsonRpcResponse` | yes |
 
 `bun run build` runs `tsup` and then [`scripts/sync-bundle.mjs`](../../../../../src/ts/vertebra-client/scripts/sync-bundle.mjs)[^src-sync-bundle-mjs], which replaces `src/py/vertebra/server/_js/bundle/` (ignored by Git) with the full `dist/` directory for `DevMiddleware` and `ImportMapGenerator.sync_wheel_client`. tsup places shared declarations in hashed chunk files such as `index-<hash>.d.ts`, and `index.d.ts` re-exports from them. `ImportMapGenerator.load_client_subpaths` derives `_CLIENT_SUBPATHS` dynamically from `src/ts/vertebra-client/package.json` `exports` so subpath additions never drift. When `src/py/vertebra/server/_js/bundle/` is absent in source checkouts (such as `make py-test` running before `make ts-build`), `DevMiddleware` and `ImportMapGenerator.sync_wheel_client` fall back to `src/ts/vertebra-client/dist/` or `src/ts/vertebra-client/src/`.
 
@@ -164,7 +164,7 @@ Provenance sources: [^src-biome-json], [^src-src-index-ts], [^src-src-router-ts]
 - **Sync ordering**: on connect [`LiveStateClient`](../../../../../src/ts/vertebra-client/src/live/index.ts)[^src-live-index-ts] flushes `OfflineDeltaQueue` and then sends `SyncRequest`. Each request pushes the packed HLC onto a first-in, first-out list of sync marks. A snapshot removes the oldest mark, keeps the local value of every field stamped after it, and sends one more `SyncRequest` when it kept a field. A disconnect clears the list, and a snapshot that finds no mark replaces state in full.
 - **Offline queue**: `OfflineDeltaQueue` holds one delta per field and at most `maxOfflineDeltas` entries (default 256, matching Python `LiveState._max_pending_deltas`). The newest timestamp wins per field, and a new field at capacity evicts the oldest entry.
 - **Event streams**: [`internal/sse_events.ts`](../../../../../src/ts/vertebra-client/src/internal/sse_events.ts)[^src-internal-sse-events-ts] exports `readSseEvents`, which serves `AgentStreamClient.streamChat` and the MCP and A2A JSON-RPC streams. It follows the WHATWG line and field rules, takes an `AbortSignal`, and releases the reader on every exit. Chat passes `flushAtEnd` so a final unterminated event is delivered; JSON-RPC streams discard it. An empty `data:` event reaches chat `onFrame` as `""`.
-- **Per-request work**: `McpClient` filters reserved headers once and walks each tool schema once. `registerWebMCPTools` keeps one `McpClient` per resolved endpoint, and `fetchImpl` receives the `Request`'s own signal, which follows the caller's signal. `HttpClient` parses its base URL once.
+- **Per-request work**: `MCPClient` filters reserved headers once and walks each tool schema once. `registerWebMCPTools` keeps one `MCPClient` per resolved endpoint, and `fetchImpl` receives the `Request`'s own signal, which follows the caller's signal. `HttpClient` parses its base URL once.
 
 [^src-package-json]: `src/ts/vertebra-client/package.json` — TypeScript package manifest (src/ts/vertebra-client/package.json).
 [^src-tsup-config-ts]: `src/ts/vertebra-client/tsup.config.ts` — TypeScript client module (src/ts/vertebra-client/tsup.config.ts).

@@ -402,7 +402,7 @@ class SyncPostgreSQLDriver(
         pinned = self._tx_conn or self._tenant_conn
         if pinned is not None:
             return SyncPostgresPipeline(pinned, prepare=PostgreSQLCore.prepare_query, release=None)
-        lease = _PooledSyncPipelineLease(
+        lease = _SyncPipelineLease(
             self._acquire_pool_client,
             lambda client, evict: self._release_pooled_client(client, evict=evict),
         )
@@ -877,7 +877,7 @@ _FETCH_VALUE = attrgetter("fetch_value")
 _EXECUTE_DML = attrgetter("execute_dml")
 
 
-class _PooledSyncPipelineLease:
+class _SyncPipelineLease:
     """Lazy pooled client adapter binding ``SyncPostgresPipeline`` to one released lease."""
 
     __slots__ = ("_acquire", "_client", "_release")

@@ -10,7 +10,7 @@ import msgspec
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import (
-    ZeroCopyCodecRegistry,
+    TypeCodecRegistry,
     decode_json,
     decode_msgpack,
     encode_json_into,
@@ -256,7 +256,7 @@ class WASMPluginHost:
             if isinstance(raw_out, bytes | bytearray | memoryview | str):
                 if isinstance(raw_out, str):
                     return decode_json(raw_out, type=return_type)
-                plan = ZeroCopyCodecRegistry.compile(return_type)
+                plan = TypeCodecRegistry.compile(return_type)
                 return plan.decode_buffer(raw_out, format="json")
             if return_type is not Any and not isinstance(raw_out, return_type):
                 return msgspec.convert(raw_out, type=return_type)
@@ -264,7 +264,7 @@ class WASMPluginHost:
 
         raw_res = self.call_export(module_name, export_name, bytes(mv), fuel_cost=fuel_cost)
         if isinstance(raw_res, bytes | bytearray | memoryview):
-            plan = ZeroCopyCodecRegistry.compile(return_type)
+            plan = TypeCodecRegistry.compile(return_type)
             return plan.decode_buffer(raw_res, format="json")
         return decode_json(str(raw_res), type=return_type)
 
@@ -293,7 +293,7 @@ class WASMPluginHost:
                 raise WASMExecutionError(msg)
             raw_out = fn(mv)
             if isinstance(raw_out, bytes | bytearray | memoryview):
-                plan = ZeroCopyCodecRegistry.compile(return_type)
+                plan = TypeCodecRegistry.compile(return_type)
                 return plan.decode_buffer(raw_out, format="msgpack")
             if return_type is not Any and not isinstance(raw_out, return_type):
                 return msgspec.convert(raw_out, type=return_type)
@@ -301,7 +301,7 @@ class WASMPluginHost:
 
         raw_res = self.call_export(module_name, export_name, bytes(mv), fuel_cost=fuel_cost)
         if isinstance(raw_res, bytes | bytearray | memoryview):
-            plan = ZeroCopyCodecRegistry.compile(return_type)
+            plan = TypeCodecRegistry.compile(return_type)
             return plan.decode_buffer(raw_res, format="msgpack")
         return decode_msgpack(bytes(raw_res), type=return_type)
 
@@ -373,11 +373,14 @@ def _validate_policy_support(policy: WASMSandboxPolicy, *, exports_mode: bool = 
         msg = "Active WASM runtime cannot enforce WASMSandboxPolicy.env_vars"
         raise ImproperConfigurationError(msg)
 
-    if policy.epoch_timeout_ms != 500 and (
-        exports_mode
-        or not _has_runtime_attr(config_cls, "epoch_interruption", instantiate_if_missing=True)
-        or not _has_runtime_attr(engine_cls, "increment_epoch")
-        or not _has_runtime_attr(store_cls, "set_epoch_deadline")
+    if (
+        not exports_mode
+        and policy.epoch_timeout_ms != 500
+        and (
+            not _has_runtime_attr(config_cls, "epoch_interruption", instantiate_if_missing=True)
+            or not _has_runtime_attr(engine_cls, "increment_epoch")
+            or not _has_runtime_attr(store_cls, "set_epoch_deadline")
+        )
     ):
         msg = "Active WASM runtime cannot enforce custom WASMSandboxPolicy.epoch_timeout_ms"
         raise ImproperConfigurationError(msg)

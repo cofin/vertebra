@@ -1,4 +1,4 @@
-"""Unit tests for SQLAlchemy Vector, MsgspecJSON, and Oracle JSONB column types."""
+"""Unit tests for SQLAlchemy Vector, StructuredJSON, and Oracle JSONB column types."""
 
 from __future__ import annotations
 
@@ -38,11 +38,11 @@ from vertebra.db.dbapi import (
 )
 from vertebra.extensions.sqlalchemy import (
     HalfVector,
-    MsgspecJSON,
     OracleVector,
     PgVector,
     SpannerVector,
     SparseVector,
+    StructuredJSON,
     SyncMySQLDialect,
     SyncOracleDialect,
     SyncPostgreSQLDialect,
@@ -50,7 +50,7 @@ from vertebra.extensions.sqlalchemy import (
     Vector,
 )
 from vertebra.extensions.sqlalchemy.async_adapter import (
-    SQLAlchemyAsyncDBAPI,
+    AsyncSQLAlchemyDBAPI,
 )
 from vertebra.extensions.sqlalchemy.dialects import (
     AsyncMSSQLDialect,
@@ -98,7 +98,7 @@ if _HAS_SQLALCHEMY_GCP:
 
 
 def test_vector_and_msgspec_json_types_across_dialects() -> None:
-    """Verify Vector and MsgspecJSON DDL compilation, bind processing, and Core distance expressions."""
+    """Verify Vector and StructuredJSON DDL compilation, bind processing, and Core distance expressions."""
     vec_type = Vector(768, precision="float32", column_name="embedding")
     assert vec_type.get_col_spec("postgresql+vtb") == "VECTOR(768)"
     assert vec_type.get_col_spec("oracle+vtb") == "VECTOR(768, FLOAT32)"
@@ -133,7 +133,7 @@ def test_vector_and_msgspec_json_types_across_dialects() -> None:
     )
     assert "DISTANCE_COSINE(items.embedding," in mysql_sql
 
-    mjson = MsgspecJSON()
+    mjson = StructuredJSON()
     assert mjson.get_col_spec("postgresql+vtb") == "JSONB"
     assert mjson.get_col_spec("sqlite+vtb") == "JSONB"
     assert mjson.get_col_spec("oracle+vtb") == "JSON"
@@ -358,8 +358,8 @@ def test_vector_spangres_ddl_compilation(dialect_cls: type[Any]) -> None:
 
 
 def test_msgspec_json_dialect_impls_and_sqlite_jsonb_roundtrip() -> None:
-    """Verify MsgspecJSON dialect impl mapping, str bind encoding, and live SQLite JSONB round-trips."""
-    mjson = MsgspecJSON()
+    """Verify StructuredJSON dialect impl mapping, str bind encoding, and live SQLite JSONB round-trips."""
+    mjson = StructuredJSON()
     assert isinstance(mjson.load_dialect_impl(cast("Any", SyncPostgreSQLDialect)()), sa_postgresql.JSONB)
     assert isinstance(mjson.load_dialect_impl(SyncSQLiteDialect()), sa_sqlite.JSONB)
     mssql_dialect = cast("Any", SyncMSSQLDialect)()
@@ -379,7 +379,7 @@ def test_msgspec_json_dialect_impls_and_sqlite_jsonb_roundtrip() -> None:
 
     engine = create_engine("sqlite+vtb:///:memory:")
     meta = MetaData()
-    items = Table("json_items", meta, Column("id", Integer, primary_key=True), Column("data", MsgspecJSON()))
+    items = Table("json_items", meta, Column("id", Integer, primary_key=True), Column("data", StructuredJSON()))
     ddl_sql = str(CreateTable(items).compile(engine))
     assert "JSONB" in ddl_sql
     with engine.begin() as conn:
@@ -419,7 +419,7 @@ def test_msgspec_json_dialect_impls_and_sqlite_jsonb_roundtrip() -> None:
 def test_sqlalchemy_dialects_type_descriptor(dialect_cls: type[Any]) -> None:
     """SQLAlchemy dialects adapt colspecs via instance type_descriptor."""
     vec = Vector(4)
-    mjson = MsgspecJSON()
+    mjson = StructuredJSON()
     generic_json = SAJSON()
     generic_uuid = SAUuid()
     inst = dialect_cls()
@@ -525,7 +525,7 @@ async def test_advanced_alchemy_1130b2_oracle_jsonb_blob_transport_and_returning
     """Verify Advanced Alchemy 1.13.0b2 ORA_JSONB/JsonB DDL, DBAPI BLOB types, and RETURNING round-trips."""
     sync_dbapi = SyncDBAPIModule(dialect="oracle")
     async_dbapi = AsyncDBAPIModule(dialect="oracle")
-    sa_async_dbapi = SQLAlchemyAsyncDBAPI(dialect="oracle")
+    sa_async_dbapi = AsyncSQLAlchemyDBAPI(dialect="oracle")
     for mod in (sync_dbapi, async_dbapi, sa_async_dbapi):
         assert mod.BLOB is BLOB
         assert mod.BFILE is BFILE

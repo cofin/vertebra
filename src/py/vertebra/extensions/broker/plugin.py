@@ -6,9 +6,9 @@ from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions.broker.engines import BrokerEngineDiscovery
 from vertebra.extensions.broker.transport import (
-    AsyncSHMBrokerTransport,
+    AsyncBrokerTransport,
     BrokerConfig,
-    SyncSHMBrokerTransport,
+    SyncBrokerTransport,
 )
 from vertebra.framework._config import AppConfig
 from vertebra.framework._plugins import InitPlugin
@@ -38,8 +38,8 @@ class BrokerPlugin(InitPlugin):
         self.otel_recorder = otel_recorder
         self.async_mode = async_mode
 
-        self._transport: SyncSHMBrokerTransport | AsyncSHMBrokerTransport = (
-            AsyncSHMBrokerTransport(self.config) if self.async_mode else SyncSHMBrokerTransport(self.config)
+        self._transport: SyncBrokerTransport | AsyncBrokerTransport = (
+            AsyncBrokerTransport(self.config) if self.async_mode else SyncBrokerTransport(self.config)
         )
         self._partition_id: int | None = None
 
@@ -47,7 +47,7 @@ class BrokerPlugin(InitPlugin):
             self.register_zpages(self.zpages)
 
     @property
-    def transport(self) -> SyncSHMBrokerTransport | AsyncSHMBrokerTransport:
+    def transport(self) -> SyncBrokerTransport | AsyncBrokerTransport:
         """Return the active broker transport."""
         return self._transport
 
@@ -56,7 +56,7 @@ class BrokerPlugin(InitPlugin):
         """Return the partition this plugin registered on the broker, or None before registration."""
         return self._partition_id
 
-    def install_state(self, state_mapping: dict[str, Any]) -> SyncSHMBrokerTransport | AsyncSHMBrokerTransport:
+    def install_state(self, state_mapping: dict[str, Any]) -> SyncBrokerTransport | AsyncBrokerTransport:
         """Register the broker transport and metrics snapshot in state_mapping."""
         state_mapping[self.config.state_key] = self._transport
         state_mapping[self.config.metrics_state_key] = self._transport.metrics()
@@ -177,7 +177,7 @@ class BrokerPlugin(InitPlugin):
                 )
             else:
 
-                def provide_broker() -> SyncSHMBrokerTransport | AsyncSHMBrokerTransport:
+                def provide_broker() -> SyncBrokerTransport | AsyncBrokerTransport:
                     return transport
 
                 dependencies.setdefault(self.config.state_key, provide_broker)

@@ -27,11 +27,11 @@ if TYPE_CHECKING:
 __all__ = (
     "BigQueryGeography",
     "HalfVector",
-    "MsgspecJSON",
     "OracleVector",
     "PgVector",
     "SpannerVector",
     "SparseVector",
+    "StructuredJSON",
     "Vector",
     "VectorDistanceMetric",
     "VectorStorageFormat",
@@ -601,7 +601,7 @@ class BigQueryGeography(UserDefinedType[Any]):
         return _coerce_geography_wkt
 
 
-class MsgspecJSON(TypeDecorator[Any]):
+class StructuredJSON(TypeDecorator[Any]):
     """Cross-database JSON/JSONB column type serialized through centralized msgspec encode/decode."""
 
     impl = JSON

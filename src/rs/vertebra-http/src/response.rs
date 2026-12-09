@@ -648,18 +648,16 @@ async fn try_intercept_static_mounts<'r>(
         if let Some(rel_path) = mount.match_relative_path(req_path) {
             let is_frontend = policy.enabled() && mount.path_prefix == policy.frontend_prefix;
             let confine_to_root = !mount.follow_symlinks;
-            let allow_spa_fallback = if mount.path_prefix == "/" {
-                matches!(
+            let allow_spa_fallback = mount.html_mode
+                && accepts_spa_fallback(rel_path, &parts.headers)
+                && matches!(
                     cached_route.get_or_insert_with(|| resolve_route(
                         state,
                         &parts.method,
                         req_path
                     )),
                     RouteResolution::NotFound
-                )
-            } else {
-                true
-            };
+                );
             for manager in &mount.managers {
                 if let Some(asset) = manager
                     .serve_static_representation(
@@ -2471,6 +2469,7 @@ mod tests {
         let mount = StaticMountConfig {
             path_prefix: "/site".into(),
             directories: vec![directory.path().to_string_lossy().into_owned()],
+            html_mode: true,
             headers: [("cross-origin-embedder-policy".into(), "unsafe-none".into())].into(),
             ..StaticMountConfig::default()
         };
@@ -3417,5 +3416,248 @@ mod tests {
             response_headers: None,
         });
         assert_eq!(formatted, "method=POST path=/orders status=201");
+    }
+
+    #[tokio::test]
+    async fn static_mount_disk_spa_enforces_exclusions_accept_metadata_and_cache_options() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let app_dir = tempfile::tempdir().unwrap();
+        std::fs::write(root_dir.path().join("index.html"), "<html>Root SPA</html>").unwrap();
+        std::fs::write(root_dir.path().join("module.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        std::fs::write(root_dir.path().join("module.wasm.gz"), b"compressed-wasm").unwrap();
+        std::fs::create_dir_all(root_dir.path().join("assets")).unwrap();
+        std::fs::write(
+            root_dir.path().join("assets/app-12345678.js"),
+            "console.log('ok');",
+        )
+        .unwrap();
+        std::fs::write(
+            root_dir.path().join("tauri.conf.json"),
+            r#"{"productName":"secret"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root_dir.path().join(".vertebra")).unwrap();
+        std::fs::write(
+            root_dir.path().join(".vertebra/secret.json"),
+            r#"{"token":"secret"}"#,
+        )
+        .unwrap();
+        std::fs::write(app_dir.path().join("index.html"), "<html>App SPA</html>").unwrap();
+
+        let ping_handler = handler_id("GET", "/app/api/ping");
+        let router = Router::from_entries(vec![RouteEntry {
+            method: "GET".to_string(),
+            path: "/app/api/ping".to_string(),
+            handler_id: ping_handler,
+        }])
+        .unwrap();
+        let (dispatcher, _batch_rx) = Dispatcher::new_direct(16);
+        let (collector_tx, mut collector_rx) = mpsc::channel(16);
+        let state = Arc::new(ServerState::new(
+            Arc::new(router),
+            Arc::new(dispatcher),
+            Arc::new(ServerConfig {
+                static_mounts: vec![
+                    StaticMountConfig {
+                        path_prefix: "/app".to_string(),
+                        directories: vec![app_dir.path().to_string_lossy().into_owned()],
+                        html_mode: true,
+                        ..StaticMountConfig::default()
+                    },
+                    StaticMountConfig {
+                        path_prefix: "/".to_string(),
+                        directories: vec![root_dir.path().to_string_lossy().into_owned()],
+                        html_mode: true,
+                        exclude_prefixes: vec!["/api".to_string()],
+                        precompressed: false,
+                        immutable_max_age_secs: 7_200,
+                        default_max_age_secs: 90,
+                        ..StaticMountConfig::default()
+                    },
+                ],
+                ..ServerConfig::default()
+            }),
+            vec![collector_tx],
+        ));
+
+        for path in ["/", "/dashboard", "/dashboard/", "/apiv2/page"] {
+            let req = Request::builder()
+                .uri(path)
+                .header(header::ACCEPT, "text/html")
+                .body(Bytes::new())
+                .unwrap();
+            let resp = handle_buffered(req, Arc::clone(&state)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                read_http_body(resp).await.as_ref(),
+                b"<html>Root SPA</html>"
+            );
+        }
+
+        for (path, accept) in [
+            ("/api/missing", Some("text/html")),
+            ("/assets/missing.js", Some("text/html")),
+            ("/dashboard", Some("application/json")),
+            ("/dashboard", Some("*/*")),
+            ("/tauri.conf.json", Some("text/html")),
+            ("/.vertebra/secret.json", Some("text/html")),
+        ] {
+            let mut builder = Request::builder().uri(path);
+            if let Some(accept_val) = accept {
+                builder = builder.header(header::ACCEPT, accept_val);
+            }
+            let resp = handle_buffered(builder.body(Bytes::new()).unwrap(), Arc::clone(&state))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} ({accept:?})");
+        }
+
+        let ping_req = Request::builder()
+            .uri("/app/api/ping")
+            .header(header::ACCEPT, "text/html")
+            .body(Bytes::new())
+            .unwrap();
+        let ping_task = tokio::spawn(handle_buffered(ping_req, Arc::clone(&state)));
+        let pending = collector_rx
+            .recv()
+            .await
+            .expect("registered route under non-root SPA must bypass fallback");
+        assert_eq!(pending.handler_id, ping_handler);
+        pending
+            .reply
+            .send(PendingResponse::unary(
+                200,
+                Bytes::new(),
+                Bytes::from_static(b"pong"),
+            ))
+            .unwrap();
+        let ping_resp = ping_task.await.unwrap().unwrap();
+        assert_eq!(ping_resp.status(), StatusCode::OK);
+        assert_eq!(read_http_body(ping_resp).await.as_ref(), b"pong");
+
+        let wasm_req = Request::builder()
+            .uri("/module.wasm")
+            .header(header::ACCEPT_ENCODING, "gzip, br")
+            .body(Bytes::new())
+            .unwrap();
+        let wasm_resp = handle_buffered(wasm_req, Arc::clone(&state)).await.unwrap();
+        assert_eq!(wasm_resp.status(), StatusCode::OK);
+        assert_eq!(
+            wasm_resp.headers()[header::CONTENT_TYPE],
+            "application/wasm"
+        );
+        assert!(!wasm_resp.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(
+            wasm_resp.headers()[header::CACHE_CONTROL],
+            "public, max-age=90"
+        );
+        assert_eq!(read_http_body(wasm_resp).await.as_ref(), b"\0asm\x01\0\0\0");
+
+        let js_req = Request::builder()
+            .uri("/assets/app-12345678.js")
+            .body(Bytes::new())
+            .unwrap();
+        let js_resp = handle_buffered(js_req, Arc::clone(&state)).await.unwrap();
+        assert_eq!(js_resp.status(), StatusCode::OK);
+        assert_eq!(
+            js_resp.headers()[header::CACHE_CONTROL],
+            "public, max-age=7200, immutable"
+        );
+        assert!(collector_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn static_mount_dynamic_shell_offload_serves_assets_and_delegates_shell_routes() {
+        let dist_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dist_dir.path().join("index.html"),
+            "<html>Disk Shell</html>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dist_dir.path().join("assets")).unwrap();
+        std::fs::write(
+            dist_dir.path().join("assets/app-12345678.js"),
+            "export const ok = true;",
+        )
+        .unwrap();
+
+        let root_handler = handler_id("GET", "/");
+        let spa_handler = handler_id("GET", "/*spa_path");
+        let router = Router::from_entries(vec![
+            RouteEntry {
+                method: "GET".to_string(),
+                path: "/".to_string(),
+                handler_id: root_handler,
+            },
+            RouteEntry {
+                method: "GET".to_string(),
+                path: "/*spa_path".to_string(),
+                handler_id: spa_handler,
+            },
+        ])
+        .unwrap();
+        let (dispatcher, _batch_rx) = Dispatcher::new_direct(16);
+        let (collector_tx, mut collector_rx) = mpsc::channel(16);
+        let state = Arc::new(ServerState::new(
+            Arc::new(router),
+            Arc::new(dispatcher),
+            Arc::new(ServerConfig {
+                static_mounts: vec![StaticMountConfig {
+                    path_prefix: "/".to_string(),
+                    directories: vec![dist_dir.path().to_string_lossy().into_owned()],
+                    html_mode: false,
+                    exclude_prefixes: vec!["/index.html".to_string(), "/api".to_string()],
+                    ..StaticMountConfig::default()
+                }],
+                ..ServerConfig::default()
+            }),
+            vec![collector_tx],
+        ));
+
+        let asset_req = Request::builder()
+            .uri("/assets/app-12345678.js")
+            .body(Bytes::new())
+            .unwrap();
+        let asset_resp = handle_buffered(asset_req, Arc::clone(&state))
+            .await
+            .unwrap();
+        assert_eq!(asset_resp.status(), StatusCode::OK);
+        assert_eq!(
+            read_http_body(asset_resp).await.as_ref(),
+            b"export const ok = true;"
+        );
+        assert!(
+            collector_rx.try_recv().is_err(),
+            "hashed asset must be served directly in Rust"
+        );
+
+        for (path, expected_handler, body) in [
+            ("/", root_handler, b"dynamic-root".as_slice()),
+            ("/index.html", spa_handler, b"dynamic-index".as_slice()),
+            ("/dashboard", spa_handler, b"dynamic-dashboard".as_slice()),
+        ] {
+            let req = Request::builder()
+                .uri(path)
+                .header(header::ACCEPT, "text/html")
+                .body(Bytes::new())
+                .unwrap();
+            let task = tokio::spawn(handle_buffered(req, Arc::clone(&state)));
+            let pending = collector_rx
+                .recv()
+                .await
+                .unwrap_or_else(|| panic!("{path} must dispatch to registered fallback route"));
+            assert_eq!(pending.handler_id, expected_handler, "{path}");
+            pending
+                .reply
+                .send(PendingResponse::unary(
+                    200,
+                    Bytes::new(),
+                    Bytes::copy_from_slice(body),
+                ))
+                .unwrap();
+            let resp = task.await.unwrap().unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            assert_eq!(read_http_body(resp).await.as_ref(), body, "{path}");
+        }
     }
 }

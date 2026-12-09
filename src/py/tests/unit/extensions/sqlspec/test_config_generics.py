@@ -18,6 +18,7 @@ from litestar.di import NamedDependency
 from litestar.exceptions import LitestarDeprecationWarning
 from litestar.params import SkipValidation
 from litestar.testing import TestClient
+from sqlspec.extensions.litestar import SQLSpecPlugin as LitestarSQLSpecPlugin
 
 import vertebra.extensions.sqlspec as sqlspec_ext
 from vertebra.db.adapters.bigquery import AsyncBigQueryDriver, BigQueryConfig, SyncBigQueryDriver
@@ -36,7 +37,7 @@ from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfi
 from vertebra.db.adapters.spanner import AsyncSpannerDriver, SpannerConfig, SyncSpannerDriver
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 from vertebra.db.dialer import aws_rds_root_ca_pem
-from vertebra.db.driver._aws_auth import AwsRdsIamTokenProvider
+from vertebra.db.driver._aws_auth import AWSRDSIAMTokenProvider
 from vertebra.db.driver._cloud_auth import AZURE_MYSQL_SCOPE, DatabaseTokenProvider
 from vertebra.db.driver._entra_auth import AzureEntraTokenProvider
 from vertebra.extensions.sqlspec import (
@@ -81,9 +82,11 @@ from vertebra.extensions.sqlspec import (
     SyncAdapterConfig,
     create_sqlspec_plugin,
 )
-from vertebra.extensions.sqlspec.adapters.bigquery.core import BigQueryConnectionShim
+from vertebra.extensions.sqlspec.adapters.bigquery.core import BigQueryConnection
 from vertebra.extensions.sqlspec.adapters.mysql.core import build_connection_config as build_mysql_connection_config
-from vertebra.extensions.sqlspec.adapters.spanner.core import SpannerConnectionShim
+from vertebra.extensions.sqlspec.adapters.spanner.core import SpannerConnection
+from vertebra.extensions.sqlspec.events import ChangeFeedAsyncEventsBackend, ChangeFeedSyncEventsBackend
+from vertebra.extensions.sqlspec.provider import BrokerRPCRequest, BrokerRPCResponse
 from vertebra.typing import ImproperConfigurationError
 
 
@@ -137,7 +140,13 @@ def test_sqlspec_generic_configs_and_pool_defaults() -> None:
     assert proxy_async.provide_session() is async_driver
 
     spec_plugin = create_sqlspec_plugin(proxy_sync, proxy_async)
-    assert isinstance(spec_plugin, SQLSpecPlugin)
+    assert isinstance(spec_plugin, LitestarSQLSpecPlugin)
+
+    native_plugin = create_sqlspec_plugin(proxy_sync, proxy_async, framework="vertebra")
+    assert isinstance(native_plugin, SQLSpecPlugin)
+
+    with pytest.raises(ValueError, match="Unsupported framework host"):
+        create_sqlspec_plugin(proxy_sync, framework=cast("Any", "invalid"))
 
     app_config = AppConfig()
     spec_plugin.on_app_init(app_config)
@@ -298,22 +307,22 @@ def test_sqlspec_native_adapter_configs_wire_litestar_di(
         (
             BigQuerySyncConfig,
             SyncAdapterConfig,
-            (BigQueryConfig, BigQueryConnectionShim, SyncBigQueryDriver, BigQuerySyncDriver),
+            (BigQueryConfig, BigQueryConnection, SyncBigQueryDriver, BigQuerySyncDriver),
         ),
         (
             BigQueryAsyncConfig,
             AsyncAdapterConfig,
-            (BigQueryConfig, BigQueryConnectionShim, AsyncBigQueryDriver, BigQueryAsyncDriver),
+            (BigQueryConfig, BigQueryConnection, AsyncBigQueryDriver, BigQueryAsyncDriver),
         ),
         (
             SpannerSyncConfig,
             SyncAdapterConfig,
-            (SpannerConfig, SpannerConnectionShim, SyncSpannerDriver, SpannerSyncDriver),
+            (SpannerConfig, SpannerConnection, SyncSpannerDriver, SpannerSyncDriver),
         ),
         (
             SpannerAsyncConfig,
             AsyncAdapterConfig,
-            (SpannerConfig, SpannerConnectionShim, AsyncSpannerDriver, SpannerAsyncDriver),
+            (SpannerConfig, SpannerConnection, AsyncSpannerDriver, SpannerAsyncDriver),
         ),
     ],
     ids=[
@@ -568,7 +577,7 @@ def test_sqlspec_mysql_configs_forward_and_preserve_cloud_auth_across_derive_poo
     """Verify MySQLSyncConfig and MySQLAsyncConfig forward and preserve token_provider and ssl_ca on derive_pool."""
     raw_entra = AzureEntraTokenProvider()
     if provider_kind == "rds_iam":
-        provider: DatabaseTokenProvider = AwsRdsIamTokenProvider(
+        provider: DatabaseTokenProvider = AWSRDSIAMTokenProvider(
             endpoint_host="primary.internal",
             port=3306,
             region="us-east-1",
@@ -663,7 +672,7 @@ def test_sqlspec_mysql_build_connection_config_and_rds_default_ca_derive_pool(
     config_cls: type[MySQLSyncConfig | MySQLAsyncConfig],
 ) -> None:
     """Verify build_connection_config forwards cloud auth and RDS default ssl_ca survives or yields to URL query."""
-    rds_provider = AwsRdsIamTokenProvider(
+    rds_provider = AWSRDSIAMTokenProvider(
         endpoint_host="primary.rds.internal",
         port=3306,
         region="us-west-2",
@@ -719,7 +728,7 @@ def test_sqlspec_mysql_build_connection_config_and_rds_default_ca_derive_pool(
 def _mysql_cloud_token_provider(provider_kind: str) -> DatabaseTokenProvider:
     """Build an AWS RDS or Azure Entra token provider that never reaches the network."""
     if provider_kind == "rds_iam":
-        return AwsRdsIamTokenProvider(
+        return AWSRDSIAMTokenProvider(
             endpoint_host="primary.internal",
             port=3306,
             region="us-east-1",
@@ -792,3 +801,58 @@ def test_sqlspec_mysql_cloud_iam_ssl_mode_across_derive_pool_and_replicas(
     expected_ca = aws_rds_root_ca_pem() if provider_kind == "rds_iam" else None
     assert derived.driver_config.ssl_ca == expected_ca
     assert build_mysql_client_kwargs(derived.driver_config)["ssl_ca"] == expected_ca
+
+
+@pytest.mark.parametrize(
+    ("export_name", "expected_obj"),
+    [
+        ("BigQueryConnection", BigQueryConnection),
+        ("SpannerConnection", SpannerConnection),
+        ("BrokerRPCRequest", BrokerRPCRequest),
+        ("BrokerRPCResponse", BrokerRPCResponse),
+        ("ChangeFeedSyncEventsBackend", ChangeFeedSyncEventsBackend),
+        ("ChangeFeedAsyncEventsBackend", ChangeFeedAsyncEventsBackend),
+        ("SQLSpecPlugin", SQLSpecPlugin),
+    ],
+)
+def test_sqlspec_root_lazy_exports_canonical_names(export_name: str, expected_obj: object) -> None:
+    """Verify vertebra.extensions.sqlspec lazily exports canonical connection, RPC, and events classes."""
+    assert export_name in sqlspec_ext.__all__
+    assert export_name in dir(sqlspec_ext)
+    assert getattr(sqlspec_ext, export_name) is expected_obj
+
+
+@pytest.mark.parametrize(
+    ("framework", "expected_type"),
+    [
+        (None, LitestarSQLSpecPlugin),
+        ("litestar", LitestarSQLSpecPlugin),
+        ("vertebra", SQLSpecPlugin),
+    ],
+)
+def test_create_sqlspec_plugin_framework_selection(
+    framework: str | None,
+    expected_type: type[Any],
+) -> None:
+    """Verify create_sqlspec_plugin dispatches between Litestar and native Vertebra SQLSpecPlugin."""
+    cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
+    plugin = (
+        create_sqlspec_plugin(cfg)
+        if framework is None
+        else create_sqlspec_plugin(cfg, framework=cast("Any", framework))
+    )
+    assert isinstance(plugin, expected_type)
+
+
+@pytest.mark.parametrize("invalid_framework", ["flask", "starlette", "invalid", ""])
+def test_create_sqlspec_plugin_rejects_unsupported_framework(invalid_framework: str) -> None:
+    """Verify create_sqlspec_plugin rejects unsupported framework hosts with ValueError."""
+    cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
+    with pytest.raises(ValueError, match="Unsupported framework host"):
+        create_sqlspec_plugin(cfg, framework=cast("Any", invalid_framework))
+
+
+def test_create_sqlspec_plugin_vertebra_empty_config_raises() -> None:
+    """Verify create_sqlspec_plugin(framework='vertebra') with no configs raises ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError, match="at least one database configuration"):
+        create_sqlspec_plugin(framework="vertebra")

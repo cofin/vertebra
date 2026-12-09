@@ -27,7 +27,7 @@ from vertebra.server._fastpath import (
 )
 from vertebra.server._fastpath_core import (
     UNSET_DEFAULT,
-    DirectPlan,
+    CompiledHandlerPlan,
     QueryParamSpec,
     resolve_scalar_query_converter,
 )
@@ -56,7 +56,7 @@ _CUSTOM_RESPONSE_RETURN_NAMES: frozenset[str] = frozenset(
 def compile_direct_signature_plan(
     entry: ExtractedRoute,
     compiled: CompiledRoute,
-) -> DirectPlan | None:
+) -> CompiledHandlerPlan | None:
     """Compile a zero-Request direct invocation plan when the route signature is eligible."""
     handler = compiled.route_handler
     if (
@@ -156,7 +156,7 @@ def compile_direct_signature_plan(
 
     media_bytes = media_type.encode("latin-1")
     body_decoder = _build_body_decoder(body_type) if body_param is not None else None
-    return DirectPlan(
+    return CompiledHandlerPlan(
         fn=fn,
         is_async=is_coroutine_callable(fn),
         status_code=status_code,
@@ -216,7 +216,7 @@ async def resolve_request_body(
 
 
 async def execute_direct_signature_plan(
-    plan: DirectPlan,
+    plan: CompiledHandlerPlan,
     *,
     scope: Any,
     method: str = "GET",

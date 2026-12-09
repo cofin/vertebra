@@ -53,7 +53,7 @@ fn extract_and_project_parameters_and_query_result_across_lossless_wrappers() {
             .call1(("12345678-1234-5678-1234-567812345678",))
             .unwrap();
         let pg_json = types_mod
-            .getattr("PgJson")
+            .getattr("PgJSON")
             .unwrap()
             .call1((PyDict::new(py),))
             .unwrap();

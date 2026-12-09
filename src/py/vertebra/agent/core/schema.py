@@ -1291,7 +1291,7 @@ def _escape_json_pointer(segment: str) -> str:
     return segment.replace("~", "~0").replace("/", "~1")
 
 
-class _PySchemaDigestCache:
+class _FallbackSchemaDigestCache:
     """Pure-Python SchemaDigestCache used when the native extension is unavailable.
 
     The combined digest is the 64-bit wrapping sum of one FNV-1a contribution per
@@ -1345,7 +1345,7 @@ class _PySchemaDigestCache:
 
 if TYPE_CHECKING:
 
-    class SchemaDigestCache(_PySchemaDigestCache):
+    class SchemaDigestCache(_FallbackSchemaDigestCache):
         """Type-checking stub for SchemaDigestCache."""
 else:
-    SchemaDigestCache = _NativeSchemaDigestCache if _NativeSchemaDigestCache is not None else _PySchemaDigestCache
+    SchemaDigestCache = _NativeSchemaDigestCache if _NativeSchemaDigestCache is not None else _FallbackSchemaDigestCache

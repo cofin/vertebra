@@ -46,13 +46,13 @@ shared-memory cache that the server hands to Python workers. Applications reach 
 
 ## Shared-Memory Cache
 
-::: vertebra._vertebra.ShmCache
+::: vertebra._vertebra.SharedCache
     options:
       heading_level: 4
       members: false
       show_signature: false
 
-::: vertebra._vertebra.ShmCacheStats
+::: vertebra._vertebra.SharedCacheStats
     options:
       heading_level: 4
       members: false

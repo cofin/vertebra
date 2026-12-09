@@ -44,7 +44,7 @@ class WsgiAdapter:
 
     @property
     def __vertebra_fastpath_attached__(self) -> bool:
-        """Return True when a zero-copy FastPath wrapper is attached to this adapter."""
+        """Return True when a zero-copy DirectRouteDispatcher wrapper is attached to this adapter."""
         return bool(getattr(self._app, "__vertebra_fastpath_attached__", False))
 
     @property

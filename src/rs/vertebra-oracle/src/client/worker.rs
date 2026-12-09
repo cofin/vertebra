@@ -20,7 +20,7 @@ use super::{
     BindArgs, ORACLE_COMPLETION_DRAINER_ATTR, OutBindSpec, OutBindsPayload, PipelineOpSpec,
     WorkerPipelineStepOutcome, WorkerQueryOutcome,
 };
-use crate::config::NativeOracleConfig;
+use crate::config::OracleClientConfig;
 use crate::dialer::{connect_oracledb, connect_oracledb_session};
 use crate::errors::OracleError;
 use crate::types::{
@@ -36,7 +36,7 @@ pub(crate) type BreakCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Build an out-of-band break callback that cancels active SQL/PLSQL on `(sid, serial)` via a helper session.
 pub(crate) fn spawn_cancel_sql_callback(
-    cfg: Arc<NativeOracleConfig>,
+    cfg: Arc<OracleClientConfig>,
     sid: usize,
     serial: usize,
     fallback_socket: Option<Arc<TcpStream>>,
@@ -335,7 +335,7 @@ fn command_may_open_txn(cmd: &WorkerCommand) -> bool {
 }
 
 struct WorkerSession {
-    config: Arc<NativeOracleConfig>,
+    config: Arc<OracleClientConfig>,
     conn: Option<oracledb::Connection>,
     upstream_socket: Option<Arc<TcpStream>>,
     savepoints: Vec<String>,
@@ -1222,7 +1222,7 @@ impl Drop for CancelOnDrop {
 /// on their own thread, and a dedicated `"vtb-ora-worker"` OS thread that serves asynchronous callers.
 pub struct OracleWorkerHandle {
     id: u64,
-    config: Arc<NativeOracleConfig>,
+    config: Arc<OracleClientConfig>,
     session: Arc<Mutex<WorkerSession>>,
     sender: Mutex<Option<mpsc::Sender<WorkerEnvelope>>>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
@@ -1244,7 +1244,7 @@ pub struct OracleWorkerHandle {
 
 impl OracleWorkerHandle {
     /// Spawn a dedicated worker thread for `config` without opening a socket at construction time.
-    pub fn spawn(config: NativeOracleConfig) -> Result<Self, OracleError> {
+    pub fn spawn(config: OracleClientConfig) -> Result<Self, OracleError> {
         let id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         let initial_pending = if config.client_identifier.is_some()
@@ -1609,15 +1609,15 @@ impl OracleWorkerHandle {
             .clone()
     }
 
-    /// Return a reference to the validated [`NativeOracleConfig`].
+    /// Return a reference to the validated [`OracleClientConfig`].
     #[must_use]
-    pub fn config(&self) -> &NativeOracleConfig {
+    pub fn config(&self) -> &OracleClientConfig {
         &self.config
     }
 
-    /// Return a shared [`Arc<NativeOracleConfig>`] for this worker session.
+    /// Return a shared [`Arc<OracleClientConfig>`] for this worker session.
     #[must_use]
-    pub fn config_arc(&self) -> Arc<NativeOracleConfig> {
+    pub fn config_arc(&self) -> Arc<OracleClientConfig> {
         Arc::clone(&self.config)
     }
 
@@ -1940,12 +1940,12 @@ mod tests {
         BindArgs, OracleBreakHandle, OracleWorkerHandle, OutBindSpec, ReplyChannel, WorkerCommand,
         WorkerEnvelope, command_may_open_txn,
     };
-    use crate::config::{NativeOracleConfig, RawOracleOptions};
+    use crate::config::{OracleClientConfig, RawOracleOptions};
     use crate::errors::OracleError;
 
     #[test]
     fn worker_zero_io_spawn_session_attr_staging_and_break_handle_lifecycle() {
-        let cfg = NativeOracleConfig::validate(RawOracleOptions {
+        let cfg = OracleClientConfig::validate(RawOracleOptions {
             host: "localhost".to_owned(),
             ..Default::default()
         })
@@ -1993,7 +1993,7 @@ mod tests {
     }
 
     fn spawn_unconnected_worker() -> OracleWorkerHandle {
-        let cfg = NativeOracleConfig::validate(RawOracleOptions {
+        let cfg = OracleClientConfig::validate(RawOracleOptions {
             host: "localhost".to_owned(),
             ..Default::default()
         })

@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Self, cast, get_type_hints
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, WsgiInput
-from vertebra.extensions._web.wsgi_fastpath import WsgiFastPathBase
+from vertebra.extensions._web.wsgi_fastpath import WsgiDirectRouteBase
 from vertebra.extensions.flask.router import RouteCompiler
 from vertebra.server._fastpath import serialize_fastpath_special_result
 from vertebra.server._fastpath_core import CompiledRouteBase, coerce_path_param
@@ -20,7 +20,7 @@ from vertebra.utils.type_guards import (
 
 __all__ = (
     "CompiledRoute",
-    "FastPath",
+    "DirectRouteDispatcher",
     "compile_fastpath_routes",
     "dispatch_wsgi_direct",
     "vertebra_route",
@@ -58,14 +58,14 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
     """Whether the view opted into direct fastpath dispatch via ``@vertebra_route``."""
 
 
-class FastPath(WsgiFastPathBase[RouteCompiler, CompiledRoute]):
+class DirectRouteDispatcher(WsgiDirectRouteBase[RouteCompiler, CompiledRoute]):
     """Fastpath route table and dispatcher for opt-in Flask applications."""
 
     __slots__ = ()
 
     @classmethod
     def from_app(cls, app: Any, *, mount_prefix: str = "") -> Self:
-        """Construct a bound ``FastPath`` directly from a Flask application."""
+        """Construct a bound ``DirectRouteDispatcher`` directly from a Flask application."""
         return cls(RouteCompiler(app), mount_prefix=mount_prefix)
 
     def _compile_routes(self, compiler: RouteCompiler) -> dict[int, CompiledRoute]:

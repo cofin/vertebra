@@ -39,9 +39,9 @@ from vertebra.extensions.broker._stream import (
 )
 from vertebra.extensions.broker.dbrpc import (
     DBRPC_VERSION,
-    DbRpcOp,
-    DbRpcRequest,
-    DbRpcResponse,
+    DBRPCOp,
+    DBRPCRequest,
+    DBRPCResponse,
     decode_dbrpc_response,
     encode_dbrpc_request,
 )
@@ -60,8 +60,8 @@ if TYPE_CHECKING:
 __all__ = (
     "AsyncBrokerLeaseSource",
     "AsyncBrokerStream",
+    "AsyncBrokerTransport",
     "AsyncConnectionLease",
-    "AsyncSHMBrokerTransport",
     "BrokerConfig",
     "BrokerMetrics",
     "ChannelMessage",
@@ -69,12 +69,12 @@ __all__ = (
     "StatementPlan",
     "SyncBrokerLeaseSource",
     "SyncBrokerStream",
+    "SyncBrokerTransport",
     "SyncConnectionLease",
-    "SyncSHMBrokerTransport",
 )
 
 
-class _BaseSHMBrokerTransport:
+class _BaseBrokerTransport:
     """Shared base for shared-memory connection broker transports."""
 
     _DIALECT_TAGS = {
@@ -650,18 +650,18 @@ class _BaseSHMBrokerTransport:
         self,
         dialect_tag: int,
         engine_pool_id: int,
-        op: DbRpcOp,
+        op: DBRPCOp,
         *,
         sql: str = "",
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
         savepoint: str | None = None,
         lease: _BaseConnectionLease | None = None,
         chunk_rows: int = 0,
-    ) -> DbRpcResponse:
+    ) -> DBRPCResponse:
         if lease is not None:
             self._ensure_not_quarantined(lease, "cannot execute DBRPC on a quarantined lease")
         resolved_params = tuple(params.values()) if isinstance(params, dict) else tuple(params)
-        req = DbRpcRequest(
+        req = DBRPCRequest(
             version=DBRPC_VERSION,
             op=int(op),
             request_id=self._next_request_id(),
@@ -720,7 +720,7 @@ class _BaseSHMBrokerTransport:
             return lease
 
 
-class SyncSHMBrokerTransport(_BaseSHMBrokerTransport):
+class SyncBrokerTransport(_BaseBrokerTransport):
     """Production synchronous shared-memory connection broker and statement cache transport."""
 
     def acquire(
@@ -824,7 +824,7 @@ class SyncSHMBrokerTransport(_BaseSHMBrokerTransport):
         bind_key: str | None = None,
         partition: int | None = None,
     ) -> SyncConnectionLease:
-        """Pin a lease to an explicit transaction and optionally send ``DbRpcOp.BEGIN``."""
+        """Pin a lease to an explicit transaction and optionally send ``DBRPCOp.BEGIN``."""
         if isinstance(session_or_lease, str):
             lease = self.pin_session(session_or_lease, bind_key=bind_key, partition=partition)
             rebind_session = False
@@ -836,7 +836,7 @@ class SyncSHMBrokerTransport(_BaseSHMBrokerTransport):
             with self._lock:
                 self._pinned_sessions[lease._pinned_session_id] = lease
         if dialect_tag > 0 and engine_pool_id is not None:
-            self._execute_dbrpc_impl(dialect_tag, engine_pool_id, DbRpcOp.BEGIN, lease=lease)
+            self._execute_dbrpc_impl(dialect_tag, engine_pool_id, DBRPCOp.BEGIN, lease=lease)
         lease._in_transaction = True
         return lease
 
@@ -852,7 +852,7 @@ class SyncSHMBrokerTransport(_BaseSHMBrokerTransport):
         lease = self._resolve_tx_lease(session_or_lease)
         self._ensure_not_quarantined(lease, "cannot commit transaction on a quarantined lease")
         if dialect_tag > 0 and engine_pool_id is not None:
-            self._execute_dbrpc_impl(dialect_tag, engine_pool_id, DbRpcOp.COMMIT, lease=lease)
+            self._execute_dbrpc_impl(dialect_tag, engine_pool_id, DBRPCOp.COMMIT, lease=lease)
         lease._in_transaction = False
         if lease._pinned_session_id is not None:
             self.unpin_session(lease._pinned_session_id)
@@ -874,7 +874,7 @@ class SyncSHMBrokerTransport(_BaseSHMBrokerTransport):
         self._ensure_not_quarantined(lease, "cannot rollback transaction on a quarantined lease")
         if dialect_tag > 0 and engine_pool_id is not None:
             try:
-                self._execute_dbrpc_impl(dialect_tag, engine_pool_id, DbRpcOp.ROLLBACK, lease=lease)
+                self._execute_dbrpc_impl(dialect_tag, engine_pool_id, DBRPCOp.ROLLBACK, lease=lease)
             except Exception:
                 self.quarantine(lease)
                 raise
@@ -890,14 +890,14 @@ class SyncSHMBrokerTransport(_BaseSHMBrokerTransport):
         self,
         dialect_tag: int,
         engine_pool_id: int,
-        op: DbRpcOp,
+        op: DBRPCOp,
         *,
         sql: str = "",
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
         savepoint: str | None = None,
         lease: _BaseConnectionLease | None = None,
         chunk_rows: int = 0,
-    ) -> DbRpcResponse:
+    ) -> DBRPCResponse:
         """Execute a single binary DBRPC operation against a registered engine pool."""
         return self._execute_dbrpc_impl(
             dialect_tag,
@@ -919,8 +919,8 @@ class SyncSHMBrokerTransport(_BaseSHMBrokerTransport):
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
         lease: _BaseConnectionLease | None = None,
         chunk_size: int = 1024,
-        chunk_source: Iterable[DbRpcResponse | bytes | str]
-        | Callable[[], Iterator[DbRpcResponse | bytes | str]]
+        chunk_source: Iterable[DBRPCResponse | bytes | str]
+        | Callable[[], Iterator[DBRPCResponse | bytes | str]]
         | None = None,
         on_cancel: Callable[[], None] | None = None,
     ) -> SyncBrokerStream:
@@ -962,7 +962,7 @@ class SyncSHMBrokerTransport(_BaseSHMBrokerTransport):
         raise LookupError(f"no pinned lease found for session {session_or_lease!r}")
 
 
-class AsyncSHMBrokerTransport(_BaseSHMBrokerTransport):
+class AsyncBrokerTransport(_BaseBrokerTransport):
     """Production asynchronous shared-memory connection broker and statement cache transport."""
 
     def __init__(
@@ -1143,7 +1143,7 @@ class AsyncSHMBrokerTransport(_BaseSHMBrokerTransport):
                 self._execute_dbrpc_impl,
                 dialect_tag,
                 engine_pool_id,
-                DbRpcOp.BEGIN,
+                DBRPCOp.BEGIN,
                 lease=lease,
             )
         lease._in_transaction = True
@@ -1165,7 +1165,7 @@ class AsyncSHMBrokerTransport(_BaseSHMBrokerTransport):
                 self._execute_dbrpc_impl,
                 dialect_tag,
                 engine_pool_id,
-                DbRpcOp.COMMIT,
+                DBRPCOp.COMMIT,
                 lease=lease,
             )
         lease._in_transaction = False
@@ -1195,7 +1195,7 @@ class AsyncSHMBrokerTransport(_BaseSHMBrokerTransport):
                     self._execute_dbrpc_impl,
                     dialect_tag,
                     engine_pool_id,
-                    DbRpcOp.ROLLBACK,
+                    DBRPCOp.ROLLBACK,
                     lease=lease,
                 )
             except Exception:
@@ -1215,14 +1215,14 @@ class AsyncSHMBrokerTransport(_BaseSHMBrokerTransport):
         self,
         dialect_tag: int,
         engine_pool_id: int,
-        op: DbRpcOp,
+        op: DBRPCOp,
         *,
         sql: str = "",
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
         savepoint: str | None = None,
         lease: _BaseConnectionLease | None = None,
         chunk_rows: int = 0,
-    ) -> DbRpcResponse:
+    ) -> DBRPCResponse:
         """Execute a single binary DBRPC operation asynchronously off the event loop."""
         return await SyncPool.default().submit_async(
             self._execute_dbrpc_impl,
@@ -1245,8 +1245,8 @@ class AsyncSHMBrokerTransport(_BaseSHMBrokerTransport):
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
         lease: _BaseConnectionLease | None = None,
         chunk_size: int = 1024,
-        chunk_source: Iterable[DbRpcResponse | bytes | str]
-        | Callable[[], Iterator[DbRpcResponse | bytes | str]]
+        chunk_source: Iterable[DBRPCResponse | bytes | str]
+        | Callable[[], Iterator[DBRPCResponse | bytes | str]]
         | None = None,
         on_cancel: Callable[[], None] | None = None,
     ) -> AsyncBrokerStream:

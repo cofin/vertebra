@@ -23,7 +23,7 @@ use crate::tls::{MtlsConfig, ProxyHeadersOffloadConfig, TrustedProxyConfig};
 pub use crate::zpages::ZPagesConfig;
 
 /// Static asset mount specification offloaded from Python frameworks.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StaticMountConfig {
     pub path_prefix: String,
@@ -32,6 +32,27 @@ pub struct StaticMountConfig {
     pub send_as_attachment: bool,
     pub follow_symlinks: bool,
     pub headers: HashMap<String, String>,
+    pub exclude_prefixes: Vec<String>,
+    pub precompressed: bool,
+    pub immutable_max_age_secs: u64,
+    pub default_max_age_secs: u64,
+}
+
+impl Default for StaticMountConfig {
+    fn default() -> Self {
+        Self {
+            path_prefix: String::new(),
+            directories: Vec::new(),
+            html_mode: false,
+            send_as_attachment: false,
+            follow_symlinks: false,
+            headers: HashMap::new(),
+            exclude_prefixes: Vec::new(),
+            precompressed: true,
+            immutable_max_age_secs: 31_536_000,
+            default_max_age_secs: 0,
+        }
+    }
 }
 
 /// Pre-rendered OpenAPI JSON payload specification offloaded to Rust.
@@ -1206,10 +1227,56 @@ mod tests {
         assert_eq!(cfg.static_mounts.len(), 1);
         assert_eq!(cfg.static_mounts[0].path_prefix, "/static");
         assert!(cfg.static_mounts[0].html_mode);
+        assert!(cfg.static_mounts[0].exclude_prefixes.is_empty());
+        assert!(cfg.static_mounts[0].precompressed);
+        assert_eq!(cfg.static_mounts[0].immutable_max_age_secs, 31_536_000);
+        assert_eq!(cfg.static_mounts[0].default_max_age_secs, 0);
 
         let openapi = cfg.openapi_cache.expect("openapi cache populated");
         assert_eq!(openapi.schema_path, "/schema/openapi.json");
         assert_eq!(openapi.etag, "\"abc123\"");
+    }
+
+    #[test]
+    fn apply_offload_json_parses_static_mount_options_and_defaults() {
+        let payload = r#"{
+            "static_mounts": [
+                {
+                    "path_prefix": "/",
+                    "directories": ["/var/www/dist"],
+                    "html_mode": true,
+                    "exclude_prefixes": ["/api", "/index.html"],
+                    "precompressed": false,
+                    "immutable_max_age_secs": 86400,
+                    "default_max_age_secs": 120
+                },
+                {
+                    "path_prefix": "/assets",
+                    "directories": ["/var/www/assets"]
+                }
+            ]
+        }"#;
+
+        let mut cfg = ServerConfig::default();
+        cfg.apply_offload_json(payload)
+            .expect("valid static mount payload");
+
+        assert_eq!(cfg.static_mounts.len(), 2);
+        let explicit = &cfg.static_mounts[0];
+        assert_eq!(explicit.path_prefix, "/");
+        assert!(explicit.html_mode);
+        assert_eq!(explicit.exclude_prefixes, vec!["/api", "/index.html"]);
+        assert!(!explicit.precompressed);
+        assert_eq!(explicit.immutable_max_age_secs, 86_400);
+        assert_eq!(explicit.default_max_age_secs, 120);
+
+        let defaulted = &cfg.static_mounts[1];
+        assert_eq!(defaulted.path_prefix, "/assets");
+        assert!(!defaulted.html_mode);
+        assert!(defaulted.exclude_prefixes.is_empty());
+        assert!(defaulted.precompressed);
+        assert_eq!(defaulted.immutable_max_age_secs, 31_536_000);
+        assert_eq!(defaulted.default_max_age_secs, 0);
     }
 
     fn realtime_mount_json(prefix: &str) -> String {

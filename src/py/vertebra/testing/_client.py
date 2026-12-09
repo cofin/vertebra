@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import inspect
 import urllib.parse
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self, cast
 
@@ -52,6 +53,14 @@ from vertebra.server._responses import (
     _to_str_header_pairs,
 )
 from vertebra.server.worker import _build_exception_context
+from vertebra.testing._mounts import (
+    CompiledTestMount,
+    MountLifespanManager,
+    _dispatch_wsgi_mount,
+    compile_test_mounts,
+    dispatch_http_mount,
+    resolve_test_mount,
+)
 from vertebra.testing._response import TestResponse, apply_set_cookies
 from vertebra.testing._routing import (
     DiscoveryMatch,
@@ -59,6 +68,13 @@ from vertebra.testing._routing import (
     RouteMatch,
     RouteResolution,
     TestRouter,
+)
+from vertebra.testing._websocket import (
+    AsyncWebSocketTestSession,
+    SyncWebSocketTestSession,
+    WebSocketDenialError,
+    build_websocket_scope,
+    resolve_websocket_mount,
 )
 from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
 
@@ -69,7 +85,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "AsyncTestClient",
-    "TestClient",
+    "SyncTestClient",
     "create_async_test_client",
     "create_test_client",
 )
@@ -87,12 +103,20 @@ class _BaseTestClient:
         "_base_url",
         "_client",
         "_compiled_handlers",
+        "_compiled_mounts",
         "_cookies",
         "_exception_context",
         "_headers",
         "_lifespan_entered",
+        "_mount_cache",
+        "_mount_lifespans",
+        "_nested_clients",
+        "_nested_mount_caches",
+        "_parent_root_path",
         "_pending_background",
+        "_precompiled_mounts",
         "_raise_server_exceptions",
+        "_request_authority",
         "_router",
         "_run_lifespan",
         "_table_signature",
@@ -108,6 +132,9 @@ class _BaseTestClient:
         client: tuple[str, int] | None = ("127.0.0.1", 0),
         raise_server_exceptions: bool = False,
         run_lifespan: bool = True,
+        _parent_root_path: str = "",
+        _precompiled_mounts: tuple[CompiledTestMount, ...] | None = None,
+        _shared_cookies: dict[str, str] | None = None,
     ) -> None:
         """Initialize shared client state and compile the application's handler and route tables."""
         parsed = urllib.parse.urlsplit(base_url)
@@ -117,17 +144,29 @@ class _BaseTestClient:
         self._base_netloc: str = parsed.netloc
         self._base_path: str = parsed.path.rstrip("/") if parsed.path not in {"", "/"} else ""
         self._headers: dict[str, str] = {str(k): str(v) for k, v in headers.items()} if headers else {}
-        self._cookies: dict[str, str] = {str(k): str(v) for k, v in cookies.items()} if cookies else {}
+        self._cookies: dict[str, str] = (
+            _shared_cookies
+            if _shared_cookies is not None
+            else ({str(k): str(v) for k, v in cookies.items()} if cookies else {})
+        )
         self._client: tuple[str, int] | None = client
         self._raise_server_exceptions: bool = bool(raise_server_exceptions)
         self._run_lifespan: bool = bool(run_lifespan)
         self._lifespan_entered: bool = False
+        self._parent_root_path: str = _parent_root_path
+        self._precompiled_mounts: tuple[CompiledTestMount, ...] | None = _precompiled_mounts
+        self._mount_cache: dict[tuple[str, Any], CompiledTestMount] = {}
+        self._nested_mount_caches: dict[int, dict[tuple[str, Any], CompiledTestMount]] = {}
+        self._mount_lifespans: MountLifespanManager = MountLifespanManager()
+        self._request_authority: dict[int, tuple[str, str]] = {}
         self._pending_background: dict[int, tuple[Any, ...]] = {}
         self._exception_context: ExceptionDispatchContext
         self._compiled_handlers: dict[int, HandlerSpec]
+        self._compiled_mounts: tuple[CompiledTestMount, ...]
+        self._nested_clients: dict[int, _BaseTestClient]
         self._app_middleware_pipeline: NextHandler | None
         self._router: TestRouter
-        self._table_signature: tuple[int, int, bool]
+        self._table_signature: tuple[int, int, int, bool]
         self._compile_tables()
 
     @property
@@ -151,7 +190,7 @@ class _BaseTestClient:
         return self._headers
 
     def _compile_tables(self) -> None:
-        """Compile exception context, handler specs, middleware pipeline, and route trie once from the target app."""
+        """Compile exception context, handler specs, mounts, middleware pipeline, and route trie."""
         offload_active = is_rust_offload_active()
         self._exception_context = _build_exception_context(self._app, None)
         self._compiled_handlers = compile_handler_table(
@@ -160,6 +199,31 @@ class _BaseTestClient:
             raise_server_exceptions=self._raise_server_exceptions,
         )
         self._router = TestRouter.from_app(self._app)
+        if self._precompiled_mounts is not None:
+            self._compiled_mounts = self._precompiled_mounts
+        else:
+            new_cache: dict[tuple[str, Any], CompiledTestMount] = {}
+            self._compiled_mounts = compile_test_mounts(
+                self._app,
+                self._mount_cache,
+                _cache_out=new_cache,
+                _nested_caches=self._nested_mount_caches,
+            )
+            self._mount_cache = new_cache
+        nested_clients: dict[int, _BaseTestClient] = {}
+        for mount in self._compiled_mounts:
+            if mount.protocol == "vertebra":
+                nested_clients[id(mount)] = _BaseTestClient(
+                    mount.target,
+                    base_url=self._base_url,
+                    client=self._client,
+                    raise_server_exceptions=self._raise_server_exceptions,
+                    run_lifespan=False,
+                    _parent_root_path=f"{self._parent_root_path}{mount.prefix}",
+                    _precompiled_mounts=mount.children,
+                    _shared_cookies=self._cookies,
+                )
+        self._nested_clients = nested_clients
         builtin_mw = build_builtin_middlewares(
             proxy_headers_config=self._app.proxy_headers_config,
             allowed_hosts_config=self._app.allowed_hosts_config,
@@ -173,17 +237,43 @@ class _BaseTestClient:
         self._app_middleware_pipeline = (
             compile_middleware_chain(all_app_mw, self._dispatch_middleware_endpoint) if all_app_mw else None
         )
-        self._table_signature = (len(self._app._handlers), len(self._app.discovery_documents), offload_active)
+        self._table_signature = (
+            len(self._app._handlers),
+            len(self._app.discovery_documents),
+            len(self._app.mounts),
+            offload_active,
+        )
 
     def _refresh_tables_if_changed(self) -> None:
-        """Recompile dispatch tables if routes, discovery documents, or Rust offload state changed."""
+        """Recompile dispatch tables if routes, discovery documents, mounts, or Rust offload state changed."""
         current_signature = (
             len(self._app._handlers),
             len(self._app.discovery_documents),
+            len(self._app.mounts),
             is_rust_offload_active(),
         )
         if current_signature != self._table_signature:
             self._compile_tables()
+
+    async def _startup_lifespans(self) -> None:
+        """Start the target application and all compiled mounted sub-application lifespans."""
+        await self._app.startup()
+        try:
+            self._refresh_tables_if_changed()
+            await self._mount_lifespans.startup(self._compiled_mounts)
+        except BaseException:
+            try:
+                await self._mount_lifespans.shutdown()
+            finally:
+                await self._app.shutdown()
+            raise
+
+    async def _shutdown_lifespans(self) -> None:
+        """Shut down mounted sub-application lifespans in reverse order before the target application."""
+        try:
+            await self._mount_lifespans.shutdown()
+        finally:
+            await self._app.shutdown()
 
     def _should_reraise(self, exc: Exception) -> bool:
         """Return ``True`` when ``raise_server_exceptions`` should propagate ``exc`` directly."""
@@ -206,8 +296,8 @@ class _BaseTestClient:
         data: _FormDataInput = None,
         json: Any = None,
         client: tuple[str, int] | None = None,
-    ) -> tuple[str, RouteResolution, Request]:
-        """Build the resolved route match and native ``Request`` for one HTTP call."""
+    ) -> tuple[str, RouteResolution, Request, str, str]:
+        """Build the resolved route match, native ``Request``, and per-request URL authority."""
         self._refresh_tables_if_changed()
         method_upper = method.upper()
         scheme, netloc, path, path_with_query = self._resolve_url(url, params=params)
@@ -238,7 +328,79 @@ class _BaseTestClient:
             app=self._app,
             client=resolved_client,
         )
-        return method_upper, resolution, request
+        return method_upper, resolution, request, scheme, netloc
+
+    def _prepare_websocket_target(
+        self,
+        url: str,
+        *,
+        subprotocols: Sequence[str],
+        params: _QueryParamsInput,
+        headers: _HeadersInput,
+        cookies: _CookiesInput,
+        client: tuple[str, int] | None,
+        extensions: Mapping[str, Mapping[str, Any]] | None,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Resolve a mounted ASGI WebSocket target and build its ASGI 3.0 scope."""
+        self._refresh_tables_if_changed()
+        scheme, netloc, path, path_with_query = self._resolve_url(url, params=params)
+        match = resolve_websocket_mount(self._compiled_mounts, path)
+        if match is None:
+            raise WebSocketDenialError(404, body=b"Not Found")
+        mount, full_root_path, stripped_path = match
+        merged_headers = self._merge_headers(
+            netloc=netloc,
+            request_headers=headers,
+            request_cookies=cookies,
+            default_content_type=None,
+        )
+        _, _, raw_query = path_with_query.partition("?")
+        resolved_client = client if client is not None else self._client
+        scope = build_websocket_scope(
+            scheme=scheme,
+            netloc=netloc,
+            stripped_path=stripped_path,
+            raw_query=raw_query,
+            full_root_path=full_root_path,
+            headers=merged_headers,
+            client=resolved_client,
+            subprotocols=subprotocols,
+            lifespan_state=mount.lifespan_state,
+            extensions=extensions,
+        )
+        return mount.target, scope
+
+    def _prepare_nested_request(
+        self,
+        method_upper: str,
+        stripped_path: str,
+        request: Request,
+        *,
+        scheme: str,
+    ) -> tuple[RouteResolution, Request]:
+        """Build a resolved route match and stripped ``Request`` for a nested ``Vertebra`` mount."""
+        self._refresh_tables_if_changed()
+        stripped_with_query = f"{stripped_path}?{request.query}" if request.query else stripped_path
+        resolution = self._router.resolve(method_upper, stripped_path)
+        if isinstance(resolution, RouteMatch):
+            handler_id = resolution.handler_id
+            raw_path_params: dict[str, str] | None = resolution.raw_path_params or None
+        else:
+            handler_id = 0
+            raw_path_params = None
+        nested_request = Request.from_parts(
+            method_upper,
+            stripped_with_query,
+            body=request.body,
+            request_id=request.request_id,
+            handler_id=handler_id,
+            headers=request.headers.items(),
+            tls=(scheme == "https"),
+            path_params=raw_path_params,
+            app=self._app,
+            client=request.client,
+        )
+        return resolution, nested_request
 
     def _resolve_url(self, url: str, *, params: _QueryParamsInput) -> tuple[str, str, str, str]:
         """Resolve a relative or absolute URL against ``base_url`` and merge query parameters."""
@@ -369,6 +531,50 @@ class _BaseTestClient:
             )
 
         if not isinstance(resolution, RouteMatch):
+            matched_mount = resolve_test_mount(self._compiled_mounts, request.path)
+            if matched_mount is not None:
+                mount, stripped_path = matched_mount
+                scheme, netloc = self._request_authority.get(
+                    request.request_id,
+                    (self._base_scheme, self._base_netloc),
+                )
+                request.state["_vertebra_mount_matched"] = True
+                if mount.protocol == "vertebra":
+                    nested_client = self._nested_clients[id(mount)]
+                    nested_resolution, nested_request = nested_client._prepare_nested_request(
+                        method_upper,
+                        stripped_path,
+                        request,
+                        scheme=scheme,
+                    )
+                    nested_response = await nested_client._dispatch_async(
+                        method_upper,
+                        nested_resolution,
+                        nested_request,
+                        scheme=scheme,
+                        netloc=netloc,
+                    )
+                    return Response(
+                        status=nested_response.status_code,
+                        body=nested_response.content,
+                        headers=list(nested_response.raw_headers) or None,
+                        request_id=request.request_id,
+                    )
+                status, mount_headers, mount_body, mount_chunks = await dispatch_http_mount(
+                    mount,
+                    request,
+                    scheme=scheme,
+                    netloc=netloc,
+                    parent_root_path=self._parent_root_path,
+                    raise_server_exceptions=self._raise_server_exceptions,
+                )
+                body = mount_body if mount_chunks is None else (mount_body or b"".join(mount_chunks))
+                return Response(
+                    status=status,
+                    body=body,
+                    headers=mount_headers or None,
+                    request_id=request.request_id,
+                )
             exc = NotFoundException()
             coercer = functools.partial(
                 self._coerce_buffered_response,
@@ -539,6 +745,9 @@ class _BaseTestClient:
         method_upper: str,
         resolution: RouteResolution,
         request: Request,
+        *,
+        scheme: str,
+        netloc: str,
     ) -> TestResponse:
         """Execute one request asynchronously through the full Vertebra dispatch pipeline."""
         if self._app_middleware_pipeline is not None:
@@ -547,6 +756,7 @@ class _BaseTestClient:
                 type_encoders=self._exception_context.type_encoders,
             )
             req_key = request.request_id
+            self._request_authority[req_key] = (scheme, netloc)
             try:
                 try:
                     mw_response = await self._app_middleware_pipeline(request)
@@ -577,6 +787,7 @@ class _BaseTestClient:
                 test_response = self._finalize_native_response(mw_response, method=method_upper)
                 bg_tasks = self._pending_background.pop(req_key, ())
             finally:
+                self._request_authority.pop(req_key, None)
                 self._pending_background.pop(req_key, None)
             if bg_tasks:
                 await _run_background_tasks_async(bg_tasks)
@@ -605,6 +816,17 @@ class _BaseTestClient:
             return self._finalize_native_response(err_response, method=method_upper)
 
         if not isinstance(resolution, RouteMatch):
+            matched_mount = resolve_test_mount(self._compiled_mounts, request.path)
+            if matched_mount is not None:
+                mount, stripped_path = matched_mount
+                return await self._dispatch_mount_async(
+                    mount,
+                    stripped_path,
+                    method_upper,
+                    request,
+                    scheme=scheme,
+                    netloc=netloc,
+                )
             exc = NotFoundException()
             coercer = functools.partial(
                 self._coerce_buffered_response,
@@ -750,20 +972,117 @@ class _BaseTestClient:
             await _notify_direct_submit_async(effective_ctx, request, materialized.status)
         return test_response
 
+    async def _dispatch_mount_async(
+        self,
+        mount: CompiledTestMount,
+        stripped_path: str,
+        method_upper: str,
+        request: Request,
+        *,
+        scheme: str,
+        netloc: str,
+    ) -> TestResponse:
+        """Dispatch a matched mount asynchronously and apply ``Set-Cookie`` updates."""
+        if mount.protocol == "vertebra":
+            nested_client = self._nested_clients[id(mount)]
+            nested_resolution, nested_request = nested_client._prepare_nested_request(
+                method_upper,
+                stripped_path,
+                request,
+                scheme=scheme,
+            )
+            return await nested_client._dispatch_async(
+                method_upper,
+                nested_resolution,
+                nested_request,
+                scheme=scheme,
+                netloc=netloc,
+            )
+        status, mount_headers, mount_body, mount_chunks = await dispatch_http_mount(
+            mount,
+            request,
+            scheme=scheme,
+            netloc=netloc,
+            parent_root_path=self._parent_root_path,
+            raise_server_exceptions=self._raise_server_exceptions,
+        )
+        if method_upper == "HEAD":
+            return self._build_test_response(status, mount_headers, b"", None)
+        return self._build_test_response(status, mount_headers, mount_body, mount_chunks)
+
+    def _dispatch_mount_sync(
+        self,
+        mount: CompiledTestMount,
+        stripped_path: str,
+        method_upper: str,
+        request: Request,
+        run_coro: _CoroRunner,
+        *,
+        scheme: str,
+        netloc: str,
+    ) -> TestResponse:
+        """Dispatch a matched mount synchronously, delegating async drivers to ``run_coro``."""
+        if mount.protocol == "vertebra":
+            nested_client = self._nested_clients[id(mount)]
+            nested_resolution, nested_request = nested_client._prepare_nested_request(
+                method_upper,
+                stripped_path,
+                request,
+                scheme=scheme,
+            )
+            return nested_client._dispatch_sync(
+                method_upper,
+                nested_resolution,
+                nested_request,
+                run_coro,
+                scheme=scheme,
+                netloc=netloc,
+            )
+        if mount.protocol == "wsgi":
+            status, mount_headers, mount_body, mount_chunks = _dispatch_wsgi_mount(
+                mount,
+                request,
+                scheme=scheme,
+                netloc=netloc,
+                parent_root_path=self._parent_root_path,
+                raise_server_exceptions=self._raise_server_exceptions,
+            )
+        else:
+            status, mount_headers, mount_body, mount_chunks = run_coro(
+                dispatch_http_mount(
+                    mount,
+                    request,
+                    scheme=scheme,
+                    netloc=netloc,
+                    parent_root_path=self._parent_root_path,
+                    raise_server_exceptions=self._raise_server_exceptions,
+                )
+            )
+        if method_upper == "HEAD":
+            return self._build_test_response(status, mount_headers, b"", None)
+        return self._build_test_response(status, mount_headers, mount_body, mount_chunks)
+
     def _dispatch_sync(
         self,
         method_upper: str,
         resolution: RouteResolution,
         request: Request,
         run_coro: _CoroRunner,
+        *,
+        scheme: str,
+        netloc: str,
     ) -> TestResponse:
         """Execute one request synchronously when possible, delegating async pipelines to ``run_coro``."""
         if self._app_middleware_pipeline is not None:
-            return run_coro(self._dispatch_async(method_upper, resolution, request))
+            return run_coro(
+                self._dispatch_async(method_upper, resolution, request, scheme=scheme, netloc=netloc),
+            )
 
         if isinstance(resolution, DiscoveryMatch):
             if self._exception_context.has_async_before_send:
-                return run_coro(self._dispatch_async(method_upper, resolution, request))
+                return run_coro(
+                    self._dispatch_async(method_upper, resolution, request, scheme=scheme, netloc=netloc),
+                )
             if_none_match = request.headers.get("if-none-match") or ""
             status, doc_headers, doc_body = resolution.document.response(method_upper, if_none_match)
             response: Any = Response(
@@ -778,7 +1097,9 @@ class _BaseTestClient:
 
         if isinstance(resolution, MethodNotAllowedMatch):
             if self._exception_context.has_async_exception_hooks:
-                return run_coro(self._dispatch_async(method_upper, resolution, request))
+                return run_coro(
+                    self._dispatch_async(method_upper, resolution, request, scheme=scheme, netloc=netloc),
+                )
             exc: Exception = MethodNotAllowedException(headers={"allow": ", ".join(resolution.allowed)})
             coercer = functools.partial(
                 self._coerce_buffered_response,
@@ -788,8 +1109,22 @@ class _BaseTestClient:
             return self._finalize_native_response(err_response, method=method_upper)
 
         if not isinstance(resolution, RouteMatch):
+            matched_mount = resolve_test_mount(self._compiled_mounts, request.path)
+            if matched_mount is not None:
+                mount, stripped_path = matched_mount
+                return self._dispatch_mount_sync(
+                    mount,
+                    stripped_path,
+                    method_upper,
+                    request,
+                    run_coro,
+                    scheme=scheme,
+                    netloc=netloc,
+                )
             if self._exception_context.has_async_exception_hooks:
-                return run_coro(self._dispatch_async(method_upper, resolution, request))
+                return run_coro(
+                    self._dispatch_async(method_upper, resolution, request, scheme=scheme, netloc=netloc),
+                )
             exc = NotFoundException()
             coercer = functools.partial(
                 self._coerce_buffered_response,
@@ -801,7 +1136,9 @@ class _BaseTestClient:
         spec = self._compiled_handlers[resolution.handler_id]
         effective_ctx = spec.exception_context if spec.exception_context is not None else self._exception_context
         if spec.is_async or effective_ctx.has_async_exception_hooks or effective_ctx.has_async_before_send:
-            return run_coro(self._dispatch_async(method_upper, resolution, request))
+            return run_coro(
+                self._dispatch_async(method_upper, resolution, request, scheme=scheme, netloc=netloc),
+            )
 
         coercer = functools.partial(self._coerce_buffered_response, type_encoders=effective_ctx.type_encoders)
         try:
@@ -1180,7 +1517,7 @@ class _BaseTestClient:
         return [(str(name), str(value)) for name, value in headers]
 
 
-class TestClient(_BaseTestClient):
+class SyncTestClient(_BaseTestClient):
     """Synchronous in-process HTTP test client driving Vertebra's compiled dispatch pipeline."""
 
     __test__: ClassVar[bool] = False
@@ -1197,7 +1534,7 @@ class TestClient(_BaseTestClient):
         raise_server_exceptions: bool = False,
         run_lifespan: bool = True,
     ) -> None:
-        """Initialize a synchronous ``TestClient`` for ``app``."""
+        """Initialize a synchronous ``SyncTestClient`` for ``app``."""
         super().__init__(
             app,
             base_url=base_url,
@@ -1216,7 +1553,7 @@ class TestClient(_BaseTestClient):
         except RuntimeError:
             pass
         else:
-            msg = "Cannot enter synchronous TestClient inside a running event loop; use AsyncTestClient instead"
+            msg = "Cannot enter synchronous SyncTestClient inside a running event loop; use AsyncTestClient instead"
             raise RuntimeError(msg)
         if self._runner is None:
             runner = asyncio.Runner()
@@ -1224,13 +1561,12 @@ class TestClient(_BaseTestClient):
             self._runner = runner
         if self._run_lifespan and not self._lifespan_entered:
             try:
-                self._runner.run(self._app.startup())
+                self._runner.run(self._startup_lifespans())
             except BaseException:
                 self._runner.close()
                 self._runner = None
                 raise
             self._lifespan_entered = True
-            self._refresh_tables_if_changed()
         return self
 
     def __exit__(
@@ -1239,12 +1575,12 @@ class TestClient(_BaseTestClient):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        """Run ``app.shutdown()`` (if started) and close the dedicated event loop runner."""
+        """Run mount and application shutdown (if started) and close the dedicated event loop runner."""
         del exc_type, exc, tb
         self.close()
 
     def close(self) -> None:
-        """Shut down the application lifespan (if entered) and release the event loop runner."""
+        """Shut down mount and application lifespans (if entered) and release the event loop runner."""
         runner = self._runner
         lifespan_entered = self._lifespan_entered
         self._lifespan_entered = False
@@ -1252,9 +1588,9 @@ class TestClient(_BaseTestClient):
         try:
             if lifespan_entered:
                 if runner is not None:
-                    runner.run(self._app.shutdown())
+                    runner.run(self._shutdown_lifespans())
                 else:
-                    asyncio.run(self._app.shutdown())
+                    asyncio.run(self._shutdown_lifespans())
         finally:
             if runner is not None:
                 runner.close()
@@ -1273,7 +1609,7 @@ class TestClient(_BaseTestClient):
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Dispatch a single HTTP request synchronously and return a ``TestResponse``."""
-        method_upper, resolution, request = self._prepare_request(
+        method_upper, resolution, request, scheme, netloc = self._prepare_request(
             method,
             url,
             params=params,
@@ -1284,7 +1620,14 @@ class TestClient(_BaseTestClient):
             json=json,
             client=client,
         )
-        return self._dispatch_sync(method_upper, resolution, request, self._run_coro)
+        return self._dispatch_sync(
+            method_upper,
+            resolution,
+            request,
+            self._run_coro,
+            scheme=scheme,
+            netloc=netloc,
+        )
 
     def get(
         self,
@@ -1422,6 +1765,62 @@ class TestClient(_BaseTestClient):
         """Send an HTTP ``OPTIONS`` request."""
         return self.request("OPTIONS", url, params=params, headers=headers, cookies=cookies, client=client)
 
+    @contextlib.contextmanager
+    def websocket_connect(
+        self,
+        url: str,
+        *,
+        subprotocols: Sequence[str] = (),
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
+        client: tuple[str, int] | None = None,
+        extensions: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> Iterator[SyncWebSocketTestSession]:
+        """Open a synchronous in-process ASGI WebSocket session against a mounted sub-application."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            msg = "Cannot open synchronous WebSocket session inside a running event loop; use AsyncTestClient instead"
+            raise RuntimeError(msg)
+        target, scope = self._prepare_websocket_target(
+            url,
+            subprotocols=subprotocols,
+            params=params,
+            headers=headers,
+            cookies=cookies,
+            client=client,
+            extensions=extensions,
+        )
+        temp_runner: asyncio.Runner | None = None
+        runner = self._runner
+        if runner is None:
+            temp_runner = asyncio.Runner()
+            temp_runner.__enter__()
+            runner = temp_runner
+        try:
+            async_session = AsyncWebSocketTestSession(
+                target,
+                scope,
+                cookie_jar=self._cookies,
+                raise_server_exceptions=self._raise_server_exceptions,
+            )
+            runner.run(async_session.connect())
+            sync_session = SyncWebSocketTestSession(async_session, runner)
+            caller_failed = False
+            try:
+                yield sync_session
+            except BaseException:
+                caller_failed = True
+                raise
+            finally:
+                runner.run(async_session.aclose(suppress_server_error=caller_failed))
+        finally:
+            if temp_runner is not None:
+                temp_runner.close()
+
     def _run_coro[T](self, coro: Coroutine[Any, Any, T], /) -> T:
         """Run ``coro`` on the context-scoped ``asyncio.Runner`` or an ephemeral loop outside ``with``."""
         if self._runner is not None:
@@ -1431,7 +1830,7 @@ class TestClient(_BaseTestClient):
         except RuntimeError:
             return asyncio.run(coro)
         coro.close()
-        msg = "Cannot run async handler via synchronous TestClient inside an active event loop; use AsyncTestClient"
+        msg = "Cannot run async handler via synchronous SyncTestClient inside an active event loop; use AsyncTestClient"
         raise RuntimeError(msg)
 
 
@@ -1441,11 +1840,10 @@ class AsyncTestClient(_BaseTestClient):
     __slots__ = ()
 
     async def __aenter__(self) -> Self:
-        """Execute ``app.startup()`` when ``run_lifespan=True`` and return ``self``."""
+        """Execute application and mount startups when ``run_lifespan=True`` and return ``self``."""
         if self._run_lifespan and not self._lifespan_entered:
-            await self._app.startup()
+            await self._startup_lifespans()
             self._lifespan_entered = True
-            self._refresh_tables_if_changed()
         return self
 
     async def __aexit__(
@@ -1454,15 +1852,15 @@ class AsyncTestClient(_BaseTestClient):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        """Execute ``app.shutdown()`` when lifespan was entered."""
+        """Execute mount and application shutdowns when lifespan was entered."""
         del exc_type, exc, tb
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Shut down the application lifespan if it was entered by this client."""
+        """Shut down mount and application lifespans if entered by this client."""
         if self._lifespan_entered:
             self._lifespan_entered = False
-            await self._app.shutdown()
+            await self._shutdown_lifespans()
 
     async def request(
         self,
@@ -1478,7 +1876,7 @@ class AsyncTestClient(_BaseTestClient):
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Dispatch a single HTTP request asynchronously and return a ``TestResponse``."""
-        method_upper, resolution, request = self._prepare_request(
+        method_upper, resolution, request, scheme, netloc = self._prepare_request(
             method,
             url,
             params=params,
@@ -1489,7 +1887,13 @@ class AsyncTestClient(_BaseTestClient):
             json=json,
             client=client,
         )
-        return await self._dispatch_async(method_upper, resolution, request)
+        return await self._dispatch_async(
+            method_upper,
+            resolution,
+            request,
+            scheme=scheme,
+            netloc=netloc,
+        )
 
     async def get(
         self,
@@ -1627,6 +2031,44 @@ class AsyncTestClient(_BaseTestClient):
         """Send an asynchronous HTTP ``OPTIONS`` request."""
         return await self.request("OPTIONS", url, params=params, headers=headers, cookies=cookies, client=client)
 
+    @contextlib.asynccontextmanager
+    async def websocket_connect(
+        self,
+        url: str,
+        *,
+        subprotocols: Sequence[str] = (),
+        params: _QueryParamsInput = None,
+        headers: _HeadersInput = None,
+        cookies: _CookiesInput = None,
+        client: tuple[str, int] | None = None,
+        extensions: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> AsyncIterator[AsyncWebSocketTestSession]:
+        """Open an asynchronous in-process ASGI WebSocket session against a mounted sub-application."""
+        target, scope = self._prepare_websocket_target(
+            url,
+            subprotocols=subprotocols,
+            params=params,
+            headers=headers,
+            cookies=cookies,
+            client=client,
+            extensions=extensions,
+        )
+        session = AsyncWebSocketTestSession(
+            target,
+            scope,
+            cookie_jar=self._cookies,
+            raise_server_exceptions=self._raise_server_exceptions,
+        )
+        await session.connect()
+        caller_failed = False
+        try:
+            yield session
+        except BaseException:
+            caller_failed = True
+            raise
+        finally:
+            await session.aclose(suppress_server_error=caller_failed)
+
 
 def create_test_client(
     app: Vertebra,
@@ -1637,9 +2079,9 @@ def create_test_client(
     client: tuple[str, int] | None = ("127.0.0.1", 0),
     raise_server_exceptions: bool = False,
     run_lifespan: bool = True,
-) -> TestClient:
-    """Create a synchronous in-process ``TestClient`` bound to ``app``."""
-    return TestClient(
+) -> SyncTestClient:
+    """Create a synchronous in-process ``SyncTestClient`` bound to ``app``."""
+    return SyncTestClient(
         app,
         base_url=base_url,
         headers=headers,

@@ -200,7 +200,9 @@ class RealtimeConnections:
                 return await self._open(request, conn_id, view)
             if op == _OP_CLOSE:
                 with self._lock:
-                    self._entries.pop(conn_id, None)
+                    closed = self._entries.pop(conn_id, None)
+                if closed is not None:
+                    closed.mount.close_socket(closed.socket)
                 return 204, _EMPTY
             if op not in {_OP_FRAME, _OP_RECHECK}:
                 return 400, _EMPTY
@@ -222,6 +224,7 @@ class RealtimeConnections:
         return None
 
     def _prune(self, now: float) -> None:
+        pruned: list[_Entry] = []
         with self._lock:
             for _ in range(_PRUNE_BATCH):
                 if not self._expiry or self._expiry[0][0] > now:
@@ -230,9 +233,12 @@ class RealtimeConnections:
                 entry = self._entries.get(conn_id)
                 if entry is not None and entry.expires_at == expires_at:
                     del self._entries[conn_id]
+                    pruned.append(entry)
             if len(self._expiry) > 2 * len(self._entries) + _PRUNE_BATCH:
                 self._expiry = [(entry.expires_at, conn_id) for conn_id, entry in self._entries.items()]
                 heapq.heapify(self._expiry)
+        for entry in pruned:
+            entry.mount.close_socket(entry.socket)
 
     async def _open(self, request: RealtimeRequest, conn_id: int, view: memoryview) -> tuple[int, bytes]:
         matched = self._match(request.path)
@@ -261,11 +267,16 @@ class RealtimeConnections:
             return result, _EMPTY
         expires_at = result.session.expires_at
         entry = _Entry(mount=mount, socket=result, loop=asyncio.get_running_loop(), expires_at=expires_at)
+        duplicate = False
         with self._lock:
             if conn_id in self._entries:
-                return 409, _EMPTY
-            self._entries[conn_id] = entry
-            heapq.heappush(self._expiry, (expires_at, conn_id))
+                duplicate = True
+            else:
+                self._entries[conn_id] = entry
+                heapq.heappush(self._expiry, (expires_at, conn_id))
+        if duplicate:
+            mount.close_socket(result)
+            return 409, _EMPTY
         return 200, encode_reply(topic=mount.room_topic(result), expires_at_ms=int(expires_at * 1000))
 
     async def _frame(self, entry: _Entry, payload: bytes) -> tuple[int, bytes]:

@@ -13,7 +13,7 @@ from vertebra.framework import Vertebra
 from vertebra.framework.fragments import ComponentResponse, FragmentEngine, vite_fragment
 from vertebra.framework.ssr import CircuitBreakerOpenError, CircuitState, SSRCircuitBreaker, SSRConfig, SSRResult
 from vertebra.framework.vite import ViteBridge, ViteConfig, clear_vite_bridges, register_vite_bridge
-from vertebra.testing import TestClient
+from vertebra.testing import SyncTestClient
 
 
 class _CardProps(msgspec.Struct, rename="camel"):
@@ -191,7 +191,7 @@ def test_component_response_fastpath_and_live_test_client() -> None:
             mode="island",
         )
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         resp = client.get("/fragments/card")
         assert resp.status_code == 201
         assert resp.headers["content-type"] == "text/html; charset=utf-8"

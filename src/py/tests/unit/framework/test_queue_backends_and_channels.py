@@ -43,7 +43,7 @@ from vertebra.db.driver import AsyncQueueStore, QueueEntry, QueueReservation, Sy
 from vertebra.db.driver._resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
 from vertebra.db.driver.capabilities import AsyncQueueReleaseCapable, SyncQueueReleaseCapable
 from vertebra.extensions.litestar.queues.backend import StoreQueueBackend, StoreQueueBackendConfig
-from vertebra.extensions.litestar.queues.shm_backend import SHMQueueBackendConfig
+from vertebra.extensions.litestar.queues.shm_backend import SharedQueueBackendConfig
 from vertebra.framework.queues import (
     AsyncRESPStreamClient,
     MemoryQueueBackend,
@@ -53,7 +53,7 @@ from vertebra.framework.queues import (
     QueueConfig,
     QueueService,
     RedisQueueBackend,
-    SHMQueueBackend,
+    SharedQueueBackend,
     SpannerQueueBackend,
     TaskEnvelope,
     ValkeyQueueBackend,
@@ -433,11 +433,11 @@ async def test_native_queue_store_settings_and_dlq_replay(
 
 @pytest.mark.anyio
 async def test_litestar_store_and_shm_queue_backend_configs_and_fenced_lifecycle() -> None:
-    """StoreQueueBackendConfig and SHMQueueBackendConfig are frozen and StoreQueueBackend enforces retry fencing."""
+    """StoreQueueBackendConfig and SharedQueueBackendConfig are frozen and StoreQueueBackend enforces retry fencing."""
     store = StatefulAsyncQueueStore()
     notif = InMemoryAsyncNotificationSource()
     store_cfg = StoreQueueBackendConfig(store=store, notification_source=notif)
-    shm_cfg = SHMQueueBackendConfig()
+    shm_cfg = SharedQueueBackendConfig()
 
     store_cfg_any: Any = store_cfg
     shm_cfg_any: Any = shm_cfg
@@ -979,8 +979,10 @@ async def test_memory_queue_backend_release_keeps_attempt_and_stale_settlement_s
 
 @pytest.mark.anyio
 async def test_shm_queue_backend_release_keeps_attempt_and_stale_settlement_skips_dlq() -> None:
-    """Verify SHMQueueBackend releases without burning an attempt and ignores settlement of a lost claim."""
-    backend = SHMQueueBackend(QueueConfig(backend_url=f"shm://vtb-test-q-{uuid.uuid4().hex[:8]}", consumer_name="w-1"))
+    """Verify SharedQueueBackend releases without burning an attempt and ignores settlement of a lost claim."""
+    backend = SharedQueueBackend(
+        QueueConfig(backend_url=f"shm://vtb-test-q-{uuid.uuid4().hex[:8]}", consumer_name="w-1")
+    )
     try:
         await backend.enqueue(TaskEnvelope(task_id="shm-1", task_name="work", lane="io", max_retries=1))
         claimed = await backend.dequeue(["io"], batch_size=1)
@@ -1339,7 +1341,7 @@ async def test_resp_stream_adapters_share_identical_members_and_valkey_aclose_aw
         def close(self) -> None:
             self.closed = True
 
-    for adapter_cls in (redis_queue_mod._RedisStreamAdapter, valkey_queue_mod._ValkeyStreamAdapter):
+    for adapter_cls in (redis_queue_mod._AsyncRedisStreamAdapter, valkey_queue_mod._AsyncValkeyStreamAdapter):
         raw_async = _FakeAsyncRESPClient()
         adapter = adapter_cls(raw_async)
         assert await adapter.xgroup_create("lane:io", "workers", id="0", mkstream=True) is True

@@ -65,7 +65,7 @@ const _: () = assert!(std::mem::size_of::<ShmCacheHeader>() == 128);
 const _: () = assert!(std::mem::align_of::<ShmCacheHeader>() == 64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ShmCacheStats {
+pub struct SharedCacheStats {
     pub capacity: u32,
     pub max_entries: u32,
     pub capacity_bytes: u64,
@@ -78,7 +78,7 @@ pub struct ShmCacheStats {
     pub arena_bytes: u64,
 }
 
-pub struct ShmCache {
+pub struct SharedCache {
     header: *mut ShmCacheHeader,
     slots: *mut ShmCacheSlot,
     capacity: usize,
@@ -116,12 +116,12 @@ enum CacheSlotSnapshot {
 
 // SAFETY: All `ShmCacheHeader`, `ShmCacheSlot`, and overflow arena words accessed after
 // initialization use atomics, and `capacity`, `max_value_bytes`, and `arena_size` are validated
-// once and stored immutably on `ShmCache`.
-unsafe impl Send for ShmCache {}
+// once and stored immutably on `SharedCache`.
+unsafe impl Send for SharedCache {}
 // SAFETY: Shared references only perform atomic operations or read immutable layout fields.
-unsafe impl Sync for ShmCache {}
+unsafe impl Sync for SharedCache {}
 
-impl ShmCache {
+impl SharedCache {
     #[inline]
     fn compute_key_hash(key: &[u8]) -> u64 {
         let mut hash = 0xcbf29ce484222325u64;
@@ -1381,7 +1381,7 @@ impl ShmCache {
 
     /// Report whether `key` holds a live entry without copying its value.
     ///
-    /// Counts toward `hits` and `misses` like [`ShmCache::get`]. An overflow arena entry is
+    /// Counts toward `hits` and `misses` like [`SharedCache::get`]. An overflow arena entry is
     /// checked against the arena cursor only; its payload digest is verified on `get`.
     pub fn has_key(&self, key: &[u8]) -> bool {
         let hdr = self.header();
@@ -1731,9 +1731,9 @@ impl ShmCache {
         self.publish_invalidation(b"");
     }
 
-    pub fn stats(&self) -> ShmCacheStats {
+    pub fn stats(&self) -> SharedCacheStats {
         let hdr = self.header();
-        ShmCacheStats {
+        SharedCacheStats {
             capacity: self.capacity as u32,
             max_entries: hdr.max_entries,
             capacity_bytes: hdr.capacity_bytes,
@@ -1773,7 +1773,7 @@ mod tests {
     fn test_shm_cache_lifecycle() {
         let name = unique_test_shm_name("test-shm-cache");
         let (cache, created) =
-            ShmCache::open_or_create_named(&name, 1024 * 32, 32, SHM_CACHE_MAX_VALUE_BYTES, 0)
+            SharedCache::open_or_create_named(&name, 1024 * 32, 32, SHM_CACHE_MAX_VALUE_BYTES, 0)
                 .unwrap();
         assert!(created);
         assert!(cache.set(b"key1", b"val1", None));
@@ -1804,9 +1804,9 @@ mod tests {
 
     #[test]
     fn test_shm_cache_attach_validates_capacity_and_corrupted_slot_lengths() {
-        let req_size = ShmCache::required_size(16, 0);
+        let req_size = SharedCache::required_size(16, 0);
         let region = Arc::new(ShmRegion::create(req_size).unwrap());
-        let cache = ShmCache::from_region_at_offset(
+        let cache = SharedCache::from_region_at_offset(
             Arc::clone(&region),
             0,
             16,
@@ -1826,7 +1826,7 @@ mod tests {
             hdr.capacity = 0;
         }
         assert_eq!(
-            ShmCache::from_region_at_offset(
+            SharedCache::from_region_at_offset(
                 Arc::clone(&region),
                 0,
                 16,
@@ -1843,7 +1843,7 @@ mod tests {
             hdr.capacity = 24;
         }
         assert_eq!(
-            ShmCache::from_region_at_offset(
+            SharedCache::from_region_at_offset(
                 Arc::clone(&region),
                 0,
                 16,
@@ -1860,7 +1860,7 @@ mod tests {
             hdr.capacity = 64;
         }
         assert!(matches!(
-            ShmCache::from_region_at_offset(
+            SharedCache::from_region_at_offset(
                 Arc::clone(&region),
                 0,
                 16,
@@ -1882,7 +1882,7 @@ mod tests {
         slot0.val_len.store(u32::MAX, Ordering::Relaxed);
         slot0
             .key_hash
-            .store(ShmCache::compute_key_hash(b"probe"), Ordering::Relaxed);
+            .store(SharedCache::compute_key_hash(b"probe"), Ordering::Relaxed);
         slot0.seq.store(4, Ordering::Release);
 
         assert_eq!(cache.get(b"probe"), None);
@@ -1893,9 +1893,9 @@ mod tests {
 
     #[test]
     fn test_shm_cache_tombstone_monotonicity_and_expired_collision_probing() {
-        let req_size = ShmCache::required_size(16, 0);
+        let req_size = SharedCache::required_size(16, 0);
         let region = ShmRegion::create(req_size).unwrap();
-        let cache = ShmCache::from_region_at_offset(
+        let cache = SharedCache::from_region_at_offset(
             Arc::new(region),
             0,
             16,
@@ -1906,12 +1906,12 @@ mod tests {
         .unwrap();
 
         // Find three distinct keys hashing to the same bucket index (`hash & 15`).
-        let target_bucket = (ShmCache::compute_key_hash(b"k0") as usize) & 15;
+        let target_bucket = (SharedCache::compute_key_hash(b"k0") as usize) & 15;
         let mut colliding = vec![b"k0".to_vec()];
         let mut candidate = 1u64;
         while colliding.len() < 3 {
             let k = format!("cand-{candidate}").into_bytes();
-            if ((ShmCache::compute_key_hash(&k) as usize) & 15) == target_bucket {
+            if ((SharedCache::compute_key_hash(&k) as usize) & 15) == target_bucket {
                 colliding.push(k);
             }
             candidate += 1;
@@ -1949,10 +1949,10 @@ mod tests {
 
     #[test]
     fn test_shm_cache_concurrent_atomic_add_and_incr_preserves_ttl() {
-        let req_size = ShmCache::required_size(64, 0);
+        let req_size = SharedCache::required_size(64, 0);
         let region = ShmRegion::create(req_size).unwrap();
         let cache = Arc::new(
-            ShmCache::from_region_at_offset(
+            SharedCache::from_region_at_offset(
                 Arc::new(region),
                 0,
                 64,
@@ -1979,7 +1979,7 @@ mod tests {
         assert_eq!(wins, 1);
 
         assert!(cache.set(b"ttl-counter", b"10", Some(60_000_000_000)));
-        let bucket = (ShmCache::compute_key_hash(b"ttl-counter") as usize) & 63;
+        let bucket = (SharedCache::compute_key_hash(b"ttl-counter") as usize) & 63;
         let orig_expiry = cache.slot(bucket).expiry_ns.load(Ordering::Acquire);
         assert!(orig_expiry > 0);
 
@@ -2006,9 +2006,9 @@ mod tests {
 
     #[test]
     fn add_no_evict_refuses_when_probe_window_is_live() {
-        let req_size = ShmCache::required_size(16, 0);
+        let req_size = SharedCache::required_size(16, 0);
         let region = ShmRegion::create(req_size).unwrap();
-        let cache = ShmCache::from_region_at_offset(
+        let cache = SharedCache::from_region_at_offset(
             Arc::new(region),
             0,
             16,
@@ -2045,11 +2045,17 @@ mod tests {
         let cap = 64u32;
         let max_val = 65_536usize;
         let arena_bytes = 256 * 1024usize;
-        let req_size = ShmCache::required_size(cap, arena_bytes);
+        let req_size = SharedCache::required_size(cap, arena_bytes);
         let region = ShmRegion::create(req_size).unwrap();
-        let cache =
-            ShmCache::from_region_at_offset(Arc::new(region), 0, cap, max_val, arena_bytes, true)
-                .unwrap();
+        let cache = SharedCache::from_region_at_offset(
+            Arc::new(region),
+            0,
+            cap,
+            max_val,
+            arena_bytes,
+            true,
+        )
+        .unwrap();
 
         assert_eq!(cache.max_value_bytes(), max_val);
         assert_eq!(cache.arena_bytes(), arena_bytes);
@@ -2100,7 +2106,7 @@ mod tests {
         let bucket_1k = (0..cache.capacity() as usize)
             .find(|&idx| {
                 let slot = cache.slot(idx);
-                slot.key_hash.load(Ordering::Acquire) == ShmCache::compute_key_hash(b"k:1k")
+                slot.key_hash.load(Ordering::Acquire) == SharedCache::compute_key_hash(b"k:1k")
             })
             .unwrap();
         cache.set_slot_expiry_for_test(bucket_1k, 1);
@@ -2126,11 +2132,17 @@ mod tests {
         let cap = 64u32;
         let max_val = 4096usize;
         let arena_bytes = 16_384usize;
-        let req_size = ShmCache::required_size(cap, arena_bytes);
+        let req_size = SharedCache::required_size(cap, arena_bytes);
         let region = ShmRegion::create(req_size).unwrap();
-        let cache =
-            ShmCache::from_region_at_offset(Arc::new(region), 0, cap, max_val, arena_bytes, true)
-                .unwrap();
+        let cache = SharedCache::from_region_at_offset(
+            Arc::new(region),
+            0,
+            cap,
+            max_val,
+            arena_bytes,
+            true,
+        )
+        .unwrap();
 
         let v0 = vec![0xA0u8; 4096];
         assert!(cache.set(b"wrap:0", &v0, None));
@@ -2170,9 +2182,9 @@ mod tests {
 
         let cap = 64u32;
         let arena_bytes = 32_768usize;
-        let region = ShmRegion::create(ShmCache::required_size(cap, arena_bytes)).unwrap();
+        let region = ShmRegion::create(SharedCache::required_size(cap, arena_bytes)).unwrap();
         let cache = Arc::new(
-            ShmCache::from_region_at_offset(Arc::new(region), 0, cap, 4096, arena_bytes, true)
+            SharedCache::from_region_at_offset(Arc::new(region), 0, cap, 4096, arena_bytes, true)
                 .unwrap(),
         );
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2246,9 +2258,9 @@ mod tests {
 
     #[test]
     fn test_shm_cache_arena_read_misses_after_lapped_writer_overwrites_published_payload() {
-        let region = ShmRegion::create(ShmCache::required_size(16, 2048)).unwrap();
+        let region = ShmRegion::create(SharedCache::required_size(16, 2048)).unwrap();
         let cache =
-            ShmCache::from_region_at_offset(Arc::new(region), 0, 16, 1024, 2048, true).unwrap();
+            SharedCache::from_region_at_offset(Arc::new(region), 0, 16, 1024, 2048, true).unwrap();
         let stalled_payload = vec![0xA1u8; 1024];
         let published_payload: Vec<u8> = (0..1024usize).map(|i| (i % 251) as u8).collect();
 
@@ -2281,15 +2293,17 @@ mod tests {
 
     #[test]
     fn test_shm_cache_attach_rejects_corrupted_arena_header_fields() {
-        let req_size = ShmCache::required_size(16, 16_384);
+        let req_size = SharedCache::required_size(16, 16_384);
         let region = Arc::new(ShmRegion::create(req_size).unwrap());
-        let cache = ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, 4096, 16_384, true)
-            .unwrap();
+        let cache =
+            SharedCache::from_region_at_offset(Arc::clone(&region), 0, 16, 4096, 16_384, true)
+                .unwrap();
         let large = vec![0x5Au8; 2048];
         assert!(cache.set(b"large", &large, None));
 
         let attach_err = || {
-            ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, 4096, 16_384, false).err()
+            SharedCache::from_region_at_offset(Arc::clone(&region), 0, 16, 4096, 16_384, false)
+                .err()
         };
         // SAFETY: `region` holds a valid `ShmCacheHeader` at offset 0 and this test is the only writer.
         let header = || unsafe { &mut *(region.as_ptr() as *mut ShmCacheHeader) };
@@ -2345,15 +2359,15 @@ mod tests {
 
     #[test]
     fn test_shm_cache_arena_slot_with_out_of_range_ticket_or_length_reads_as_absent() {
-        let region = ShmRegion::create(ShmCache::required_size(16, 16_384)).unwrap();
-        let cache =
-            ShmCache::from_region_at_offset(Arc::new(region), 0, 16, 4096, 16_384, true).unwrap();
+        let region = ShmRegion::create(SharedCache::required_size(16, 16_384)).unwrap();
+        let cache = SharedCache::from_region_at_offset(Arc::new(region), 0, 16, 4096, 16_384, true)
+            .unwrap();
         let large = vec![0x3Cu8; 2048];
         assert!(cache.set(b"large", &large, None));
         let idx = (0..cache.capacity() as usize)
             .find(|&idx| {
                 cache.slot(idx).key_hash.load(Ordering::Acquire)
-                    == ShmCache::compute_key_hash(b"large")
+                    == SharedCache::compute_key_hash(b"large")
             })
             .unwrap();
         let slot = cache.slot(idx);
@@ -2385,7 +2399,7 @@ mod tests {
     fn test_shm_cache_named_cross_handle_attach_adopts_creator_limits() {
         let name_large = unique_test_shm_name("test-shm-large");
         let (creator, created) =
-            ShmCache::open_or_create_named(&name_large, 65_536, 64, 65_536, 0).unwrap();
+            SharedCache::open_or_create_named(&name_large, 65_536, 64, 65_536, 0).unwrap();
         assert!(created);
         assert_eq!(creator.max_value_bytes(), 65_536);
         assert_eq!(creator.arena_bytes(), SHM_CACHE_DEFAULT_ARENA_MIN_BYTES);
@@ -2394,9 +2408,14 @@ mod tests {
         assert!(creator.set(b"shared:large", &large_val, None));
 
         // Attacher using inline-only limits must adopt creator's arena & value limit.
-        let (attacher, attacher_created) =
-            ShmCache::open_or_create_named(&name_large, 16_384, 16, SHM_CACHE_MAX_VALUE_BYTES, 0)
-                .unwrap();
+        let (attacher, attacher_created) = SharedCache::open_or_create_named(
+            &name_large,
+            16_384,
+            16,
+            SHM_CACHE_MAX_VALUE_BYTES,
+            0,
+        )
+        .unwrap();
         assert!(!attacher_created);
         assert_eq!(attacher.max_value_bytes(), 65_536);
         assert_eq!(attacher.arena_bytes(), SHM_CACHE_DEFAULT_ARENA_MIN_BYTES);
@@ -2408,16 +2427,21 @@ mod tests {
 
         // Reverse direction: inline-only creator, large-value attacher adopts creator's 856B limit.
         let name_inline = unique_test_shm_name("test-shm-inline");
-        let (inline_creator, inline_created) =
-            ShmCache::open_or_create_named(&name_inline, 16_384, 16, SHM_CACHE_MAX_VALUE_BYTES, 0)
-                .unwrap();
+        let (inline_creator, inline_created) = SharedCache::open_or_create_named(
+            &name_inline,
+            16_384,
+            16,
+            SHM_CACHE_MAX_VALUE_BYTES,
+            0,
+        )
+        .unwrap();
         assert!(inline_created);
         assert_eq!(inline_creator.max_value_bytes(), SHM_CACHE_MAX_VALUE_BYTES);
         assert_eq!(inline_creator.arena_bytes(), 0);
         assert!(inline_creator.set(b"small", b"ok", None));
 
         let (large_attacher, large_attacher_created) =
-            ShmCache::open_or_create_named(&name_inline, 65_536, 64, 65_536, 0).unwrap();
+            SharedCache::open_or_create_named(&name_inline, 65_536, 64, 65_536, 0).unwrap();
         assert!(!large_attacher_created);
         assert_eq!(large_attacher.max_value_bytes(), SHM_CACHE_MAX_VALUE_BYTES);
         assert_eq!(large_attacher.arena_bytes(), 0);
@@ -2428,14 +2452,14 @@ mod tests {
 
     #[test]
     fn test_shm_cache_rejects_invalid_value_and_arena_limits() {
-        let req_size = ShmCache::required_size(16, 16_384);
+        let req_size = SharedCache::required_size(16, 16_384);
         let region = Arc::new(ShmRegion::create(req_size).unwrap());
         assert_eq!(
-            ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, 0, 0, true).err(),
+            SharedCache::from_region_at_offset(Arc::clone(&region), 0, 16, 0, 0, true).err(),
             Some(BrokerError::InvalidCapacity)
         );
         assert_eq!(
-            ShmCache::from_region_at_offset(
+            SharedCache::from_region_at_offset(
                 Arc::clone(&region),
                 0,
                 16,
@@ -2447,11 +2471,11 @@ mod tests {
             Some(BrokerError::InvalidCapacity)
         );
         assert_eq!(
-            ShmCache::from_region_at_offset(Arc::clone(&region), 0, 16, 4096, 4096, true).err(),
+            SharedCache::from_region_at_offset(Arc::clone(&region), 0, 16, 4096, 4096, true).err(),
             Some(BrokerError::InvalidCapacity)
         );
         assert_eq!(
-            ShmCache::from_region_at_offset(
+            SharedCache::from_region_at_offset(
                 Arc::clone(&region),
                 0,
                 16,

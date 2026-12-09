@@ -994,7 +994,7 @@ impl Drop for PersistentLoopReader {
 }
 
 #[cfg(unix)]
-#[pyclass(frozen, immutable_type)]
+#[pyclass(name = "_PgLoopDetachSignal", frozen, immutable_type)]
 struct PgLoopDetachSignal {
     loop_weakref: Py<PyWeakrefReference>,
     fd: i32,

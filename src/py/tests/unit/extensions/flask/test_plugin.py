@@ -26,7 +26,7 @@ from advanced_alchemy.extensions.flask import (
 )
 from flask import Blueprint, Flask, jsonify, make_response, request, session
 from flask import Response as FlaskResponse
-from flask.json.provider import JSONProvider
+from flask.json.provider import JSONProvider as FlaskJSONProvider
 from flask.sessions import SessionInterface
 from flask_caching import Cache as FlaskCache
 from flask_caching.backends.base import BaseCache
@@ -55,16 +55,16 @@ from vertebra.extensions.flask import (
     CacheBackend,
     CacheSessionInterface,
     ChannelsBackend,
-    FastPath,
+    DirectRouteDispatcher,
     FlaskCachingBackend,
     FlaskPluginState,
+    JSONProvider,
     JWTAuthGuard,
     MailBackend,
     MailConfig,
     MailMessage,
     MCPConfig,
     MemoryConfig,
-    MsgspecJSONProvider,
     OpenAPIConfig,
     QueueBackend,
     RateLimitGuard,
@@ -341,7 +341,7 @@ async def test_flask_ecosystem_bridges() -> None:
 
 @pytest.mark.anyio
 async def test_flask_fastpath_async_views_wrap_asgi_and_wsgi_send_raw_response() -> None:
-    """Verify Flask FastPath skips async views on WSGI without double-execution, runs sync via send_raw_response, and runs async via wrap_asgi."""
+    """Verify Flask DirectRouteDispatcher skips async views on WSGI without double-execution, runs sync via send_raw_response, and runs async via wrap_asgi."""
     app = _MockFlaskApp()
     async_calls = {"count": 0}
 
@@ -371,7 +371,7 @@ async def test_flask_fastpath_async_views_wrap_asgi_and_wsgi_send_raw_response()
     )
 
     compiler = RouteCompiler(app)
-    fastpath = FastPath.from_app(app)
+    fastpath = DirectRouteDispatcher.from_app(app)
     wrapped_wsgi = fastpath.wrap_wsgi()
     assert getattr(wrapped_wsgi, "__vertebra_fastpath__", None) is fastpath
     assert len(compiler.entries) == len(fastpath.routes)
@@ -458,7 +458,7 @@ def test_flask_fastpath_wsgi_uses_standard_http_status_lines() -> None:
     app.add_url_rule("/missing", endpoint="missing_item", view_func=missing_item, methods=["GET"])
     app.add_url_rule("/created", endpoint="created_item", view_func=created_item, methods=["POST"])
 
-    fastpath = FastPath.from_app(app)
+    fastpath = DirectRouteDispatcher.from_app(app)
     recorded_statuses: list[str] = []
 
     def _start_response(status_line: str, _headers: list[tuple[str, str]]) -> None:
@@ -495,7 +495,7 @@ async def test_flask_fastpath_dispatch_async_preserves_query_and_headers() -> No
         return {"ok": True, "item_id": item_id}
 
     app.add_url_rule("/items/<int:item_id>", endpoint="inspect_async", view_func=inspect_async, methods=["GET"])
-    fastpath = FastPath.from_app(app)
+    fastpath = DirectRouteDispatcher.from_app(app)
 
     scope = {
         "type": "http",
@@ -1075,7 +1075,7 @@ def test_flask_subprocess_import_isolation_and_missing_dependencies(blocked_modu
         "        lambda: pkg.attach_vite(fake_app),\n"
         "        lambda: pkg.MailBackend().init_app(fake_app),\n"
         "        lambda: pkg.QueueBackend().init_app(fake_app),\n"
-        "        lambda: getattr(pkg, 'MsgspecJSONProvider'),\n"
+        "        lambda: getattr(pkg, 'JSONProvider'),\n"
         "        lambda: getattr(pkg, 'CacheSession'),\n"
         "        lambda: getattr(pkg, 'CacheSessionInterface'),\n"
         "    ):\n"
@@ -1198,14 +1198,14 @@ def test_flask_fastpath_opt_in_default_and_multi_app_isolation() -> None:
 
 
 def test_flask_json_provider_and_session_interface() -> None:
-    """MsgspecJSONProvider uses msgspec for Flask JSON and CacheSessionInterface manages signed cache sessions."""
+    """JSONProvider uses msgspec for Flask JSON and CacheSessionInterface manages signed cache sessions."""
     store = SyncCacheStore("memory://", key_prefix="sess:")
     app = Flask("json_sess_app")
     app.secret_key = "top-secret-signing-key"
     VertebraPlugin(app, config=VertebraConfig(session_store=store))
 
-    assert isinstance(app.json, MsgspecJSONProvider)
     assert isinstance(app.json, JSONProvider)
+    assert isinstance(app.json, FlaskJSONProvider)
     assert isinstance(app.session_interface, CacheSessionInterface)
     assert isinstance(app.session_interface, SessionInterface)
 

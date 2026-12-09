@@ -12,7 +12,7 @@ from vertebra.extensions.litestar.cli import build_litestar_run_command
 from vertebra.extensions.litestar.config import VertebraConfig
 from vertebra.extensions.litestar.fastpath import (
     CompiledRoute,
-    FastPath,
+    DirectRouteDispatcher,
     compile_fastpath_routes,
 )
 from vertebra.extensions.litestar.mcp.a2a import LitestarA2AMount
@@ -148,7 +148,7 @@ class VertebraPlugin:
                 self._router_table = extract_routes(app_config)
             except (AttributeError, TypeError, ValueError, KeyError):
                 self._router_table = None
-            app_config.state[FASTPATH_ATTR] = FastPath(self._router_table)
+            app_config.state[FASTPATH_ATTR] = DirectRouteDispatcher(self._router_table)
 
         self._offload_plan = offload_middlewares(
             app_config,
@@ -232,13 +232,13 @@ class VertebraPlugin:
             except (AttributeError, TypeError, ValueError, KeyError):
                 self._router_table = None
 
-            bypass: FastPath | None = None
+            bypass: DirectRouteDispatcher | None = None
             existing = get_attached_fastpath(app)
-            if isinstance(existing, FastPath):
+            if isinstance(existing, DirectRouteDispatcher):
                 bypass = existing
 
             if bypass is None:
-                bypass = FastPath(
+                bypass = DirectRouteDispatcher(
                     self._router_table,
                     app=app,
                     compiled_routes=self._compiled_routes or None,

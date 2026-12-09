@@ -13,7 +13,7 @@ from vertebra.db.adapters.postgres.types import (
     PgBitString,
     PgComposite,
     PgInterval,
-    PgJson,
+    PgJSON,
     PgParameter,
     PgTemporal,
     PgVector,
@@ -202,10 +202,10 @@ def test_pg_temporal_sentinel_and_wire_text_exclusivity() -> None:
 
 
 def test_pg_json_parameter_pipeline_and_public_row_projection() -> None:
-    """Verify PgJson, PgParameter, PostgresPipelineOperation, PostgresPipelineOutcome, and _project_public_row."""
-    j_null = PgJson(None)
-    j_str_null = PgJson("null")
-    j_obj = PgJson({"a": [1, None, True, "ok"]})
+    """Verify PgJSON, PgParameter, PostgresPipelineOperation, PostgresPipelineOutcome, and _project_public_row."""
+    j_null = PgJSON(None)
+    j_str_null = PgJSON("null")
+    j_obj = PgJSON({"a": [1, None, True, "ok"]})
     assert j_null.value is None
     assert j_str_null.value == "null"
     assert j_obj.value == {"a": [1, None, True, "ok"]}
@@ -213,15 +213,15 @@ def test_pg_json_parameter_pipeline_and_public_row_projection() -> None:
     projected = _project_public_row((j_null, j_str_null, {"k": None}, None, PgBitString(b"\x80", 1)))
     assert projected == (None, j_str_null, {"k": None}, None, PgBitString(b"\x80", 1))
 
-    with pytest.raises(TypeError, match="Unsupported PgJson"):
-        PgJson(cast("Any", Decimal("1.23")))
+    with pytest.raises(TypeError, match="Unsupported PgJSON"):
+        PgJSON(cast("Any", Decimal("1.23")))
     with pytest.raises(ValueError, match="finite"):
-        PgJson(float("nan"))
+        PgJSON(float("nan"))
 
     cyclic: list[Any] = []
     cyclic.append(cyclic)
     with pytest.raises(ValueError, match="cyclic"):
-        PgJson(cyclic)
+        PgJSON(cyclic)
 
     p = PgParameter(value=42, type_oid=23)
     assert p.type_oid == 23

@@ -29,11 +29,11 @@ from vertebra.db import (
     CloudSQLInstanceURI,
 )
 from vertebra.db.dialer import (
-    AsyncAwsAuroraDsqlDialer,
-    AsyncAwsRdsDialer,
+    AsyncAWSAuroraDSQLDialer,
+    AsyncAWSRDSDialer,
     AsyncAzureEntraDialer,
-    SyncAwsAuroraDsqlDialer,
-    SyncAwsRdsDialer,
+    SyncAWSAuroraDSQLDialer,
+    SyncAWSRDSDialer,
     SyncAzureEntraDialer,
 )
 from vertebra.db.dialer.alloydb import AlloyDBAuthType, AlloyDBConfig, SyncAlloyDBDialer
@@ -595,10 +595,10 @@ async def test_cloud_dialers_async_connect_uses_cached_cert_bundle() -> None:
 @pytest.mark.parametrize(
     ("symbol_name", "expected_symbol"),
     [
-        ("SyncAwsRdsDialer", SyncAwsRdsDialer),
-        ("AsyncAwsRdsDialer", AsyncAwsRdsDialer),
-        ("SyncAwsAuroraDsqlDialer", SyncAwsAuroraDsqlDialer),
-        ("AsyncAwsAuroraDsqlDialer", AsyncAwsAuroraDsqlDialer),
+        ("SyncAWSRDSDialer", SyncAWSRDSDialer),
+        ("AsyncAWSRDSDialer", AsyncAWSRDSDialer),
+        ("SyncAWSAuroraDSQLDialer", SyncAWSAuroraDSQLDialer),
+        ("AsyncAWSAuroraDSQLDialer", AsyncAWSAuroraDSQLDialer),
         ("SyncAzureEntraDialer", SyncAzureEntraDialer),
         ("AsyncAzureEntraDialer", AsyncAzureEntraDialer),
         ("aws_rds_root_ca_pem", aws_rds_root_ca_pem),
@@ -619,19 +619,19 @@ def test_vertebra_db_lazy_cloud_dialer_resolution_in_fresh_interpreter() -> None
         "for mod in ('vertebra.db.dialer', 'vertebra.db.dialer.aws', 'vertebra.db.dialer.azure'):\n"
         "    assert mod not in sys.modules, f'{mod} loaded eagerly'\n"
         "from vertebra.db import (\n"
-        "    SyncAwsRdsDialer,\n"
-        "    AsyncAwsRdsDialer,\n"
-        "    SyncAwsAuroraDsqlDialer,\n"
-        "    AsyncAwsAuroraDsqlDialer,\n"
+        "    SyncAWSRDSDialer,\n"
+        "    AsyncAWSRDSDialer,\n"
+        "    SyncAWSAuroraDSQLDialer,\n"
+        "    AsyncAWSAuroraDSQLDialer,\n"
         "    SyncAzureEntraDialer,\n"
         "    AsyncAzureEntraDialer,\n"
         "    aws_rds_root_ca_pem,\n"
         ")\n"
         "expected = {\n"
-        "    'SyncAwsRdsDialer': SyncAwsRdsDialer,\n"
-        "    'AsyncAwsRdsDialer': AsyncAwsRdsDialer,\n"
-        "    'SyncAwsAuroraDsqlDialer': SyncAwsAuroraDsqlDialer,\n"
-        "    'AsyncAwsAuroraDsqlDialer': AsyncAwsAuroraDsqlDialer,\n"
+        "    'SyncAWSRDSDialer': SyncAWSRDSDialer,\n"
+        "    'AsyncAWSRDSDialer': AsyncAWSRDSDialer,\n"
+        "    'SyncAWSAuroraDSQLDialer': SyncAWSAuroraDSQLDialer,\n"
+        "    'AsyncAWSAuroraDSQLDialer': AsyncAWSAuroraDSQLDialer,\n"
         "    'SyncAzureEntraDialer': SyncAzureEntraDialer,\n"
         "    'AsyncAzureEntraDialer': AsyncAzureEntraDialer,\n"
         "    'aws_rds_root_ca_pem': aws_rds_root_ca_pem,\n"

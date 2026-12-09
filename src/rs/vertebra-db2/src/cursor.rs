@@ -1,4 +1,4 @@
-//! Native immutable PEP 249 `SyncDb2Cursor` and `AsyncDb2Cursor` backed by `Db2StatementRunner`
+//! Native immutable PEP 249 `SyncDB2Cursor` and `AsyncDB2Cursor` backed by `Db2StatementRunner`
 //! and `vertebra_db::py_cursor` shared guards.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -109,7 +109,7 @@ fn apply_statement_outcome(
 }
 
 /// Shared non-I/O cursor state, PEP 249 accessors, and connection plumbing owned by both
-/// [`SyncDb2Cursor`] and [`AsyncDb2Cursor`].
+/// [`SyncDB2Cursor`] and [`AsyncDB2Cursor`].
 #[derive(Clone)]
 struct Db2CursorCore {
     conn: SharedConnection,
@@ -319,13 +319,13 @@ impl Db2CursorCore {
     }
 }
 
-/// Synchronous PEP 249 cursor backed by [`Db2StatementRunner`] (`vertebra._db2.SyncDb2Cursor`).
+/// Synchronous PEP 249 cursor backed by [`Db2StatementRunner`] (`vertebra._db2.SyncDB2Cursor`).
 #[pyclass(module = "vertebra._db2", frozen, immutable_type)]
-pub struct SyncDb2Cursor {
+pub struct SyncDB2Cursor {
     core: Db2CursorCore,
 }
 
-impl SyncDb2Cursor {
+impl SyncDB2Cursor {
     #[allow(
         clippy::too_many_arguments,
         reason = "cursor constructor receives client-owned shared Arcs for lock-free state and cancel coordination"
@@ -358,7 +358,7 @@ impl SyncDb2Cursor {
 }
 
 #[pymethods]
-impl SyncDb2Cursor {
+impl SyncDB2Cursor {
     #[getter]
     fn arraysize(&self) -> usize {
         self.core.arraysize()
@@ -488,13 +488,13 @@ impl SyncDb2Cursor {
     }
 }
 
-/// Asynchronous PEP 249 cursor backed by [`Db2StatementRunner`] (`vertebra._db2.AsyncDb2Cursor`).
+/// Asynchronous PEP 249 cursor backed by [`Db2StatementRunner`] (`vertebra._db2.AsyncDB2Cursor`).
 #[pyclass(module = "vertebra._db2", frozen, immutable_type)]
-pub struct AsyncDb2Cursor {
+pub struct AsyncDB2Cursor {
     core: Db2CursorCore,
 }
 
-impl AsyncDb2Cursor {
+impl AsyncDB2Cursor {
     #[allow(
         clippy::too_many_arguments,
         reason = "cursor constructor receives client-owned shared Arcs for lock-free state and cancel coordination"
@@ -527,7 +527,7 @@ impl AsyncDb2Cursor {
 }
 
 #[pymethods]
-impl AsyncDb2Cursor {
+impl AsyncDB2Cursor {
     #[getter]
     fn arraysize(&self) -> usize {
         self.core.arraysize()
@@ -693,10 +693,10 @@ impl AsyncDb2Cursor {
     }
 }
 
-/// Register `SyncDb2Cursor` and `AsyncDb2Cursor` on `vertebra._db2`.
+/// Register `SyncDB2Cursor` and `AsyncDB2Cursor` on `vertebra._db2`.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<SyncDb2Cursor>()?;
-    m.add_class::<AsyncDb2Cursor>()?;
+    m.add_class::<SyncDB2Cursor>()?;
+    m.add_class::<AsyncDB2Cursor>()?;
     Ok(())
 }
 

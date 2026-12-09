@@ -247,7 +247,7 @@ def attach_framework_fastpath(
     mount_prefix: str = "",
     protocol: str = "auto",
 ) -> Any:
-    """Idempotently detect and attach a framework FastPath wrapper to an ASGI or WSGI application."""
+    """Idempotently detect and attach a framework DirectRouteDispatcher wrapper to an ASGI or WSGI application."""
     if app is None:
         return app
     norm_prefix = mount_prefix.rstrip("/")

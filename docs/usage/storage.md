@@ -340,7 +340,7 @@ app = Vertebra(
 
 The default alias resolves by type (`AsyncObjectStore`, `SyncObjectStore`) and by the names `storage` and `sync_storage`. Every other alias resolves by name as `<alias>_storage` and `<alias>_sync_storage`. The default alias is the one named `default`, or the name passed as `default_name=`. When no alias has that name, the first registered alias is the default.
 
-`ObjectStoreLitestarStore` implements Litestar's Store interface with persisted TTLs, child namespaces, and scoped deletion.
+`ObjectKVStore` implements Litestar's Store interface with persisted TTLs, child namespaces, and scoped deletion.
 
 Serve static GET and HEAD assets with `ObjectStoreFileSystemAdapter`:
 

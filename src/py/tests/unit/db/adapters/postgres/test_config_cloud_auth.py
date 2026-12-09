@@ -27,8 +27,8 @@ from vertebra.db.adapters.postgres.options import PostgresClientOptions, build_n
 from vertebra.db.dialer import aws_rds_root_ca_pem
 from vertebra.db.driver import (
     AZURE_POSTGRES_SCOPE,
-    AwsAuroraDsqlIamTokenProvider,
-    AwsRdsIamTokenProvider,
+    AWSAuroraDSQLIAMTokenProvider,
+    AWSRDSIAMTokenProvider,
     AzureEntraTokenProvider,
 )
 from vertebra.typing import ImproperConfigurationError
@@ -44,7 +44,7 @@ def _read_pg_message(conn: socket.socket) -> tuple[bytes, bytes]:
 
 def test_postgres_config_token_provider_redaction_and_dsql_sslmode_rejection() -> None:
     """Verify PostgreSQLConfig redacts credentials in repr, resolves token_provider, and blocks DSQL sslmode=disable."""
-    rds_provider = AwsRdsIamTokenProvider(
+    rds_provider = AWSRDSIAMTokenProvider(
         endpoint_host="db.example.us-east-1.rds.amazonaws.com",
         region="us-east-1",
         username="iam_user",
@@ -64,7 +64,7 @@ def test_postgres_config_token_provider_redaction_and_dsql_sslmode_rejection() -
     assert "AKIAEXAMPLEKEY1234" not in rendered
     assert "test-secret-key-placeholder" not in rendered
     assert "test-session-placeholder" not in rendered
-    assert "AwsRdsIamTokenProvider" in rendered
+    assert "AWSRDSIAMTokenProvider" in rendered
 
     opts = build_native_client_options(cfg, env={})
     assert opts.password == "inline-secret"
@@ -76,7 +76,7 @@ def test_postgres_config_token_provider_redaction_and_dsql_sslmode_rejection() -
     opts_token = build_native_client_options(cfg_no_pw, env={})
     assert opts_token.password == rds_provider.resolve_sync()
 
-    dsql_provider = AwsAuroraDsqlIamTokenProvider(
+    dsql_provider = AWSAuroraDSQLIAMTokenProvider(
         hostname="cluster.dsql.us-east-1.on.aws",
         region="us-east-1",
         access_key_id="AKIAEXAMPLEKEY1234",
@@ -108,7 +108,7 @@ async def test_postgres_drivers_token_provider_refresh_and_auth_retry(mode: str)
         issued.append(token)
         return token
 
-    provider = AwsRdsIamTokenProvider(
+    provider = AWSRDSIAMTokenProvider(
         endpoint_host="127.0.0.1",
         region="us-east-1",
         username="iam_user",
@@ -290,8 +290,8 @@ def test_postgres_cloud_auth_rds_ca_bundle_and_ca_pem_normalization(
     explicit_sslmode: str | None,
     expected_sslmode: str,
 ) -> None:
-    """Verify remote AwsRdsIamTokenProvider attaches aws_rds_root_ca_pem and normalizes custom ca_pem/sslrootcert."""
-    rds_provider = AwsRdsIamTokenProvider(
+    """Verify remote AWSRDSIAMTokenProvider attaches aws_rds_root_ca_pem and normalizes custom ca_pem/sslrootcert."""
+    rds_provider = AWSRDSIAMTokenProvider(
         endpoint_host="orders.c9akciq32.us-east-1.rds.amazonaws.com",
         region="us-east-1",
         username="iam_user",
@@ -358,7 +358,7 @@ def test_postgres_cloud_auth_remote_tls_enforcement_and_loopback_exemption(
     """Verify AWS and Azure token providers block sslmode='disable' on remote hosts while allowing loopback stands."""
     provider: Any
     if provider_kind == "aws_rds":
-        provider = AwsRdsIamTokenProvider(
+        provider = AWSRDSIAMTokenProvider(
             endpoint_host="orders.c9akciq32.us-east-1.rds.amazonaws.com",
             region="us-east-1",
             username="iam_user",
@@ -367,7 +367,7 @@ def test_postgres_cloud_auth_remote_tls_enforcement_and_loopback_exemption(
             clock=lambda: 1_794_873_600.0,
         )
     elif provider_kind == "aws_dsql":
-        provider = AwsAuroraDsqlIamTokenProvider(
+        provider = AWSAuroraDSQLIAMTokenProvider(
             hostname="cluster.dsql.us-east-1.on.aws",
             region="us-east-1",
             access_key_id="test-token-placeholder-akid",
@@ -503,7 +503,7 @@ def test_postgres_cockroach_cluster_wire_startup_forwarding() -> None:
 def _make_cloud_token_provider(provider_kind: str) -> Any:
     """Build an offline AWS RDS, Aurora DSQL, or Azure Entra token provider for TLS policy tests."""
     if provider_kind == "aws_rds":
-        return AwsRdsIamTokenProvider(
+        return AWSRDSIAMTokenProvider(
             endpoint_host="pg.remote.example",
             region="us-east-1",
             username="iam_user",
@@ -512,7 +512,7 @@ def _make_cloud_token_provider(provider_kind: str) -> Any:
             clock=lambda: 1_794_873_600.0,
         )
     if provider_kind == "aws_dsql":
-        return AwsAuroraDsqlIamTokenProvider(
+        return AWSAuroraDSQLIAMTokenProvider(
             hostname="pg.remote.example",
             region="us-east-1",
             access_key_id="test-token-placeholder-akid",

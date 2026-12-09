@@ -28,11 +28,11 @@ use vertebra_db::new_broker_engine_pycapsule;
 
 pub use vertebra_db::py_broker::FREE_THREADED;
 
-use crate::async_client::{AsyncDb2ArrowStream, AsyncDb2Client, AsyncDb2LobReader};
-use crate::async_pool::AsyncDb2Pool;
+use crate::async_client::{AsyncDB2ArrowStream, AsyncDB2Client, AsyncDB2LobReader};
+use crate::async_pool::AsyncDB2Pool;
 use crate::broker::Db2BrokerBackend;
-use crate::sync_client::{SyncDb2ArrowStream, SyncDb2Client, SyncDb2LobReader};
-use crate::sync_pool::SyncDb2Pool;
+use crate::sync_client::{SyncDB2ArrowStream, SyncDB2Client, SyncDB2LobReader};
+use crate::sync_pool::SyncDB2Pool;
 
 /// Indicates that `vertebra._db2` declares `gil_used = false` for free-threaded CPython.
 pub const GIL_USED: bool = false;
@@ -49,14 +49,14 @@ pub fn _db2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("FREE_THREADED", FREE_THREADED)?;
     m.add("GIL_USED", GIL_USED)?;
     m.add_function(wrap_pyfunction!(broker_engine_capsule, m)?)?;
-    m.add_class::<SyncDb2Client>()?;
-    m.add_class::<AsyncDb2Client>()?;
-    m.add_class::<SyncDb2Pool>()?;
-    m.add_class::<AsyncDb2Pool>()?;
-    m.add_class::<SyncDb2LobReader>()?;
-    m.add_class::<AsyncDb2LobReader>()?;
-    m.add_class::<SyncDb2ArrowStream>()?;
-    m.add_class::<AsyncDb2ArrowStream>()?;
+    m.add_class::<SyncDB2Client>()?;
+    m.add_class::<AsyncDB2Client>()?;
+    m.add_class::<SyncDB2Pool>()?;
+    m.add_class::<AsyncDB2Pool>()?;
+    m.add_class::<SyncDB2LobReader>()?;
+    m.add_class::<AsyncDB2LobReader>()?;
+    m.add_class::<SyncDB2ArrowStream>()?;
+    m.add_class::<AsyncDB2ArrowStream>()?;
     cursor::register(m)?;
     Ok(())
 }
@@ -77,21 +77,28 @@ mod tests {
                 "FREE_THREADED",
                 "GIL_USED",
                 "broker_engine_capsule",
-                "SyncDb2Client",
-                "AsyncDb2Client",
-                "SyncDb2Pool",
-                "AsyncDb2Pool",
-                "SyncDb2Cursor",
-                "AsyncDb2Cursor",
-                "SyncDb2LobReader",
-                "AsyncDb2LobReader",
-                "SyncDb2ArrowStream",
-                "AsyncDb2ArrowStream",
+                "SyncDB2Client",
+                "AsyncDB2Client",
+                "SyncDB2Pool",
+                "AsyncDB2Pool",
+                "SyncDB2Cursor",
+                "AsyncDB2Cursor",
+                "SyncDB2LobReader",
+                "AsyncDB2LobReader",
+                "SyncDB2ArrowStream",
+                "AsyncDB2ArrowStream",
             ];
             for name in expected {
                 assert!(
                     module.hasattr(name).expect("hasattr"),
                     "missing expected export `{name}` on vertebra._db2"
+                );
+            }
+            for key in module.dict().keys() {
+                let attr: String = key.extract().expect("attr name");
+                assert!(
+                    !attr.contains("Db2"),
+                    "unexpected legacy Db2 export `{attr}` on vertebra._db2"
                 );
             }
 

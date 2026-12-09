@@ -45,6 +45,7 @@ from vertebra.framework.security import (
     JWKSConfig,
     JWKSVerifier,
     JWTAuthGuard,
+    KVRateLimitStore,
     KVSessionStore,
     MemoryAccessTokenRevocationStore,
     MemoryRateLimitStore,
@@ -67,7 +68,6 @@ from vertebra.framework.security import (
     SessionBindingConfig,
     SQLSpecRateLimitStore,
     SQLSpecSessionStore,
-    StoreRateLimiter,
     ValkeyRateLimitStore,
     any_of,
     composite_rate_limit_key,
@@ -81,7 +81,7 @@ from vertebra.framework.security import (
 from vertebra.framework.sessions import ServerSideSessionConfig, Session, SessionPlugin
 from vertebra.framework.stores import MemoryStore, StoresPlugin
 from vertebra.server._handler_spec import compile_handler_spec
-from vertebra.testing import AsyncTestClient, TestClient
+from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -389,7 +389,7 @@ def test_rate_limit_key_extractors() -> None:
 
 @pytest.mark.anyio
 async def test_shared_rate_limit_stores_and_fail_closed_vs_fail_open(tmp_path: Any) -> None:
-    """Memory, StoreRateLimiter, Redis/Valkey Lua, and SQLSpec SQLite stores enforce limits and fail-closed/open modes."""
+    """Memory, KVRateLimitStore, Redis/Valkey Lua, and SQLSpec SQLite stores enforce limits and fail-closed/open modes."""
     now = [1000.0]
     mem_store = MemoryRateLimitStore(clock=lambda: now[0])
     assert (await mem_store.hit("k1", limit=2, window_seconds=10.0)).allowed is True
@@ -400,7 +400,9 @@ async def test_shared_rate_limit_stores_and_fail_closed_vs_fail_open(tmp_path: A
     now[0] += 11.0
     assert (await mem_store.hit("k1", limit=2, window_seconds=10.0)).allowed is True
 
-    kv_limiter = StoreRateLimiter(MemoryStore(), clock=lambda: now[0])
+    with pytest.raises(ImproperConfigurationError, match="KVRateLimitStore.key_prefix must be non-empty"):
+        KVRateLimitStore(MemoryStore(), key_prefix="   ")
+    kv_limiter = KVRateLimitStore(MemoryStore(), clock=lambda: now[0])
     assert (await kv_limiter.hit("k2", limit=1, window_seconds=30.0)).allowed is True
     assert (await kv_limiter.hit("k2", limit=1, window_seconds=30.0)).allowed is False
 
@@ -551,7 +553,7 @@ def test_security_headers_csp_nonce_inertia_and_per_route_override() -> None:
         plugins=[SecurityPlugin(SecurityConfig(headers=headers_cfg))],
     )
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         r1 = client.get("/page")
         assert r1.status_code == 200
         assert r1.headers["x-content-type-options"] == "nosniff"

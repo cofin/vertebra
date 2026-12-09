@@ -32,7 +32,7 @@ from tests.unit.extensions.sqlspec._doubles import (
 )
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
-from vertebra.extensions.broker.transport import AsyncSHMBrokerTransport, BrokerConfig
+from vertebra.extensions.broker.transport import AsyncBrokerTransport, BrokerConfig
 from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteAsyncConfig,
     SQLiteAsyncDriver,
@@ -41,8 +41,8 @@ from vertebra.extensions.sqlspec.adapters.sqlite import (
 )
 from vertebra.extensions.sqlspec.provider import (
     AsyncBrokerLeaseSource,
-    BrokerRpcRequest,
-    BrokerRpcResponse,
+    BrokerRPCRequest,
+    BrokerRPCResponse,
     SQLSpecAsyncProvider,
     SQLSpecSyncProvider,
     SyncBrokerLeaseSource,
@@ -56,9 +56,9 @@ from vertebra.extensions.sqlspec.proxy import (
 
 @pytest.mark.anyio
 async def test_proxy_async_driver_and_provider_reclaim_async_broker_leases() -> None:
-    """Verify ProxyAsyncDriver and SQLSpecAsyncProvider await async lease releases on AsyncSHMBrokerTransport."""
+    """Verify ProxyAsyncDriver and SQLSpecAsyncProvider await async lease releases on AsyncBrokerTransport."""
     cfg = await make_async_items_config(bind_key="single_slot_async")
-    async_broker = AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=50))
+    async_broker = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=50))
     provider = SQLSpecAsyncProvider(cfg, broker=async_broker, pool_name="single_slot_async")
     try:
         with warnings.catch_warnings(record=True) as caught:
@@ -99,11 +99,11 @@ async def test_provider_dispatches_sqlspec_sqlite_sequence_params(
     sync_cfg = make_sync_items_config()
     try:
         sync_provider = SQLSpecSyncProvider(sync_cfg)
-        acq = sync_provider.handle_request(BrokerRpcRequest(request_id=1, op="acquire", slot_idx=0))
+        acq = sync_provider.handle_request(BrokerRPCRequest(request_id=1, op="acquire", slot_idx=0))
         assert acq.ok is True
 
         ins = sync_provider.handle_request(
-            BrokerRpcRequest(
+            BrokerRPCRequest(
                 request_id=2,
                 op="execute",
                 slot_idx=acq.slot_idx,
@@ -116,7 +116,7 @@ async def test_provider_dispatches_sqlspec_sqlite_sequence_params(
         assert ins.rowcount == 1
 
         sel = sync_provider.handle_request(
-            BrokerRpcRequest(
+            BrokerRPCRequest(
                 request_id=3,
                 op="select",
                 slot_idx=acq.slot_idx,
@@ -134,11 +134,11 @@ async def test_provider_dispatches_sqlspec_sqlite_sequence_params(
     async_cfg = await make_async_items_config()
     try:
         async_provider = SQLSpecAsyncProvider(async_cfg)
-        acq_async = await async_provider.handle_request(BrokerRpcRequest(request_id=10, op="acquire", slot_idx=0))
+        acq_async = await async_provider.handle_request(BrokerRPCRequest(request_id=10, op="acquire", slot_idx=0))
         assert acq_async.ok is True
 
         ins_async = await async_provider.handle_request(
-            BrokerRpcRequest(
+            BrokerRPCRequest(
                 request_id=11,
                 op="execute",
                 slot_idx=acq_async.slot_idx,
@@ -151,7 +151,7 @@ async def test_provider_dispatches_sqlspec_sqlite_sequence_params(
         assert ins_async.rowcount == 1
 
         sel_async = await async_provider.handle_request(
-            BrokerRpcRequest(
+            BrokerRPCRequest(
                 request_id=12,
                 op="select",
                 slot_idx=acq_async.slot_idx,
@@ -192,13 +192,13 @@ async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync"
     lazy_driver = lazy_driver_cls[mode](lazy_conn)
     lazy_provider = provider_cls[mode](lazy_driver)
     try:
-        acq = await settle(mode, provider.handle_request(BrokerRpcRequest(request_id=1, op="acquire", slot_idx=0)))
+        acq = await settle(mode, provider.handle_request(BrokerRPCRequest(request_id=1, op="acquire", slot_idx=0)))
         assert acq.ok is True
 
         bad_open = await settle(
             mode,
             provider.handle_request(
-                BrokerRpcRequest(
+                BrokerRPCRequest(
                     request_id=2,
                     op="stream_open",
                     slot_idx=acq.slot_idx,
@@ -214,7 +214,7 @@ async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync"
         open_resp = await settle(
             mode,
             provider.handle_request(
-                BrokerRpcRequest(
+                BrokerRPCRequest(
                     request_id=3,
                     op="stream_open",
                     slot_idx=acq.slot_idx,
@@ -234,7 +234,7 @@ async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync"
         fetch_1 = await settle(
             mode,
             provider.handle_request(
-                BrokerRpcRequest(
+                BrokerRPCRequest(
                     request_id=4,
                     op="stream_fetch",
                     slot_idx=acq.slot_idx,
@@ -251,7 +251,7 @@ async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync"
         fetch_2 = await settle(
             mode,
             provider.handle_request(
-                BrokerRpcRequest(
+                BrokerRPCRequest(
                     request_id=5,
                     op="stream_fetch",
                     slot_idx=acq.slot_idx,
@@ -269,7 +269,7 @@ async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync"
         fetch_after_close = await settle(
             mode,
             provider.handle_request(
-                BrokerRpcRequest(
+                BrokerRPCRequest(
                     request_id=6,
                     op="stream_fetch",
                     slot_idx=acq.slot_idx,
@@ -285,7 +285,7 @@ async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync"
         missing_fetch = await settle(
             mode,
             provider.handle_request(
-                BrokerRpcRequest(
+                BrokerRPCRequest(
                     request_id=7,
                     op="stream_fetch",
                     slot_idx=acq.slot_idx,
@@ -300,12 +300,12 @@ async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync"
 
         lazy_acq = await settle(
             mode,
-            lazy_provider.handle_request(BrokerRpcRequest(request_id=10, op="acquire", slot_idx=0)),
+            lazy_provider.handle_request(BrokerRPCRequest(request_id=10, op="acquire", slot_idx=0)),
         )
         lazy_open = await settle(
             mode,
             lazy_provider.handle_request(
-                BrokerRpcRequest(
+                BrokerRPCRequest(
                     request_id=11,
                     op="stream_open",
                     slot_idx=lazy_acq.slot_idx,
@@ -327,7 +327,7 @@ async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync"
         lazy_close = await settle(
             mode,
             lazy_provider.handle_request(
-                BrokerRpcRequest(
+                BrokerRPCRequest(
                     request_id=12,
                     op="stream_close",
                     slot_idx=lazy_acq.slot_idx,
@@ -344,7 +344,7 @@ async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync"
         lazy_fetch_closed = await settle(
             mode,
             lazy_provider.handle_request(
-                BrokerRpcRequest(
+                BrokerRPCRequest(
                     request_id=13,
                     op="stream_fetch",
                     slot_idx=lazy_acq.slot_idx,
@@ -360,7 +360,7 @@ async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync"
         lazy_open_2 = await settle(
             mode,
             lazy_provider.handle_request(
-                BrokerRpcRequest(
+                BrokerRPCRequest(
                     request_id=14,
                     op="stream_open",
                     slot_idx=lazy_acq.slot_idx,
@@ -376,7 +376,7 @@ async def test_provider_stream_paging_and_lifecycle_cleanup(mode: Literal["sync"
         rel = await settle(
             mode,
             lazy_provider.handle_request(
-                BrokerRpcRequest(
+                BrokerRPCRequest(
                     request_id=15,
                     op="release",
                     slot_idx=lazy_acq.slot_idx,
@@ -401,7 +401,7 @@ def test_sync_provider_stream_open_rejects_nonpositive_chunk_rows(bad_chunk_rows
     provider = SQLSpecSyncProvider(cfg)
     try:
         resp = provider.handle_request(
-            BrokerRpcRequest(
+            BrokerRPCRequest(
                 request_id=1,
                 op="stream_open",
                 slot_idx=0,
@@ -424,13 +424,13 @@ def test_sync_provider_closes_active_streams_on_lifecycle_cleanup(cleanup_op: st
     driver = LazySyncStreamDriver(conn, raise_on_close=True)
     provider = SQLSpecSyncProvider(driver)
     try:
-        acq = provider.handle_request(BrokerRpcRequest(request_id=1, op="acquire", slot_idx=0))
+        acq = provider.handle_request(BrokerRPCRequest(request_id=1, op="acquire", slot_idx=0))
         if cleanup_op == "rollback":
             provider.handle_request(
-                BrokerRpcRequest(request_id=2, op="begin", slot_idx=acq.slot_idx, generation=acq.generation)
+                BrokerRPCRequest(request_id=2, op="begin", slot_idx=acq.slot_idx, generation=acq.generation)
             )
         open_resp = provider.handle_request(
-            BrokerRpcRequest(
+            BrokerRPCRequest(
                 request_id=3,
                 op="stream_open",
                 slot_idx=acq.slot_idx,
@@ -446,7 +446,7 @@ def test_sync_provider_closes_active_streams_on_lifecycle_cleanup(cleanup_op: st
             provider.close()
         else:
             cleanup_resp = provider.handle_request(
-                BrokerRpcRequest(
+                BrokerRPCRequest(
                     request_id=4,
                     op=cleanup_op,
                     slot_idx=acq.slot_idx,
@@ -840,9 +840,9 @@ async def test_proxy_and_provider_post_failed_commit_transaction_release_and_rol
     sync_upstream_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False, statement_config=sqlite_cfg)
     sync_provider = SQLSpecSyncProvider(sync_upstream_cfg)
 
-    def sync_failing_commit(req: BrokerRpcRequest) -> BrokerRpcResponse:
+    def sync_failing_commit(req: BrokerRPCRequest) -> BrokerRPCResponse:
         if req.op == "commit":
-            return BrokerRpcResponse(
+            return BrokerRPCResponse(
                 request_id=req.request_id,
                 ok=False,
                 slot_idx=req.slot_idx,
@@ -869,9 +869,9 @@ async def test_proxy_and_provider_post_failed_commit_transaction_release_and_rol
     async_upstream_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False, statement_config=sqlite_cfg)
     async_provider = SQLSpecAsyncProvider(async_upstream_cfg)
 
-    async def async_failing_commit(req: BrokerRpcRequest) -> BrokerRpcResponse:
+    async def async_failing_commit(req: BrokerRPCRequest) -> BrokerRPCResponse:
         if req.op == "commit":
-            return BrokerRpcResponse(
+            return BrokerRPCResponse(
                 request_id=req.request_id,
                 ok=False,
                 slot_idx=req.slot_idx,
@@ -913,10 +913,10 @@ async def test_cancelled_error_propagates_unwrapped_from_release_lease_and_provi
             _ = lease
             self.quarantined += 1
 
-    async def _cancel_on_release_transport(req: BrokerRpcRequest) -> BrokerRpcResponse:
+    async def _cancel_on_release_transport(req: BrokerRPCRequest) -> BrokerRPCResponse:
         if req.op == "release":
             raise asyncio.CancelledError("loop cancelled")
-        return BrokerRpcResponse(request_id=req.request_id, ok=True, slot_idx=0, generation=1)
+        return BrokerRPCResponse(request_id=req.request_id, ok=True, slot_idx=0, generation=1)
 
     proxy_broker = _CancelBrokerDouble()
     proxy_driver = ProxyAsyncDriver(_cancel_on_release_transport, broker=proxy_broker)
@@ -938,11 +938,11 @@ async def test_cancelled_error_propagates_unwrapped_from_release_lease_and_provi
     provider = SQLSpecAsyncProvider(upstream, broker=provider_broker)
     try:
         acq_resp = await provider.handle_request(
-            BrokerRpcRequest(request_id=1, op="acquire", pool_name="default", worker_pid=os.getpid())
+            BrokerRPCRequest(request_id=1, op="acquire", pool_name="default", worker_pid=os.getpid())
         )
         assert acq_resp.ok is True
         begin_resp = await provider.handle_request(
-            BrokerRpcRequest(
+            BrokerRPCRequest(
                 request_id=2,
                 op="begin",
                 pool_name="default",
@@ -954,7 +954,7 @@ async def test_cancelled_error_propagates_unwrapped_from_release_lease_and_provi
         assert begin_resp.ok is True
         with pytest.raises(asyncio.CancelledError):
             await provider.handle_request(
-                BrokerRpcRequest(
+                BrokerRPCRequest(
                     request_id=3,
                     op="release",
                     pool_name="default",
@@ -978,7 +978,7 @@ async def test_sqlspec_provider_idle_commit_cancelled_quarantine_and_stack_cance
     sync_provider = SQLSpecSyncProvider(sync_cfg)
     try:
         sync_commit = sync_provider.handle_request(
-            BrokerRpcRequest(request_id=1, op="commit", pool_name="default", worker_pid=os.getpid())
+            BrokerRPCRequest(request_id=1, op="commit", pool_name="default", worker_pid=os.getpid())
         )
         assert sync_commit.ok is False
         assert "Cannot commit without an active leased session" in sync_commit.error_message
@@ -1003,17 +1003,17 @@ async def test_sqlspec_provider_idle_commit_cancelled_quarantine_and_stack_cance
     async_provider = SQLSpecAsyncProvider(_BoomRollbackDriver(boom_conn), broker=_CancelQuarantineBroker())
     try:
         idle_resp = await async_provider.handle_request(
-            BrokerRpcRequest(request_id=2, op="commit", pool_name="default", worker_pid=os.getpid())
+            BrokerRPCRequest(request_id=2, op="commit", pool_name="default", worker_pid=os.getpid())
         )
         assert idle_resp.ok is False
         assert "Cannot commit without an active leased session" in idle_resp.error_message
 
         acq = await async_provider.handle_request(
-            BrokerRpcRequest(request_id=3, op="acquire", pool_name="default", worker_pid=os.getpid())
+            BrokerRPCRequest(request_id=3, op="acquire", pool_name="default", worker_pid=os.getpid())
         )
         assert acq.ok is True
         beg = await async_provider.handle_request(
-            BrokerRpcRequest(
+            BrokerRPCRequest(
                 request_id=4,
                 op="begin",
                 pool_name="default",
@@ -1025,7 +1025,7 @@ async def test_sqlspec_provider_idle_commit_cancelled_quarantine_and_stack_cance
         assert beg.ok is True
         with pytest.raises(asyncio.CancelledError):
             await async_provider.handle_request(
-                BrokerRpcRequest(
+                BrokerRPCRequest(
                     request_id=5,
                     op="release",
                     pool_name="default",
@@ -1041,11 +1041,11 @@ async def test_sqlspec_provider_idle_commit_cancelled_quarantine_and_stack_cance
 
     sync_ops: list[str] = []
 
-    def _sync_cancel_transport(req: BrokerRpcRequest) -> BrokerRpcResponse:
+    def _sync_cancel_transport(req: BrokerRPCRequest) -> BrokerRPCResponse:
         sync_ops.append(req.op)
         if req.op == "select":
             raise KeyboardInterrupt("interrupted mid-stack")
-        return BrokerRpcResponse(request_id=req.request_id, ok=True, slot_idx=0, generation=1)
+        return BrokerRPCResponse(request_id=req.request_id, ok=True, slot_idx=0, generation=1)
 
     stack_proxy = ProxySyncDriver(_sync_cancel_transport)
     try:
@@ -1062,11 +1062,11 @@ async def test_sqlspec_provider_idle_commit_cancelled_quarantine_and_stack_cance
 
     async_ops: list[str] = []
 
-    async def _async_cancel_transport(req: BrokerRpcRequest) -> BrokerRpcResponse:
+    async def _async_cancel_transport(req: BrokerRPCRequest) -> BrokerRPCResponse:
         async_ops.append(req.op)
         if req.op == "select":
             raise asyncio.CancelledError("cancelled mid-stack")
-        return BrokerRpcResponse(request_id=req.request_id, ok=True, slot_idx=0, generation=1)
+        return BrokerRPCResponse(request_id=req.request_id, ok=True, slot_idx=0, generation=1)
 
     async_stack_proxy = ProxyAsyncDriver(_async_cancel_transport)
     try:
@@ -1080,3 +1080,27 @@ async def test_sqlspec_provider_idle_commit_cancelled_quarantine_and_stack_cance
         assert async_stack_proxy._in_tx is False
     finally:
         await async_stack_proxy.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlspec_provider_unsupported_rpc_operation_message(mode: Literal["sync", "async"]) -> None:
+    """Verify unsupported RPC operations report BrokerRPCRequest in the error message."""
+    if mode == "sync":
+        cfg = make_sync_items_config()
+        provider = SQLSpecSyncProvider(cfg)
+        try:
+            resp = provider.handle_request(BrokerRPCRequest(request_id=99, op="bogus_op"))
+        finally:
+            provider.close()
+            cfg.close_pool()
+    else:
+        async_cfg = await make_async_items_config()
+        async_provider = SQLSpecAsyncProvider(async_cfg)
+        try:
+            resp = await async_provider.handle_request(BrokerRPCRequest(request_id=99, op="bogus_op"))
+        finally:
+            await async_provider.close()
+            await async_cfg.close_pool()
+    assert resp.ok is False
+    assert resp.error_message == "Unsupported BrokerRPCRequest operation: 'bogus_op'"

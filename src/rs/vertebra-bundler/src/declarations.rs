@@ -10,11 +10,11 @@ use pyo3::prelude::*;
 /// Fast `.d.ts` declaration generator powered by `oxc_parser` AST analysis.
 #[pyclass(immutable_type)]
 #[derive(Clone, Debug, Default)]
-pub struct IsolatedDeclarationsGenerator {
+pub struct TypeDeclarationGenerator {
     strip_internal: bool,
 }
 
-impl IsolatedDeclarationsGenerator {
+impl TypeDeclarationGenerator {
     /// Create a new generator instance.
     #[must_use]
     pub const fn new(strip_internal: bool) -> Self {
@@ -140,7 +140,7 @@ fn infer_type(source: &str, span: Span) -> &'static str {
 }
 
 #[pymethods]
-impl IsolatedDeclarationsGenerator {
+impl TypeDeclarationGenerator {
     #[new]
     #[pyo3(signature = (strip_internal=true))]
     fn py_new(strip_internal: bool) -> Self {
@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn test_emit_dts_extracts_exported_signatures() {
-        let generator = IsolatedDeclarationsGenerator::new(true);
+        let generator = TypeDeclarationGenerator::new(true);
         let src = r#"
 export type UserId = string;
 export function greet(name: string): string {
@@ -177,7 +177,7 @@ export const VERSION: string = "1.0.0";
 
     #[test]
     fn test_emit_dts_multiline_function_and_interface() {
-        let generator = IsolatedDeclarationsGenerator::new(true);
+        let generator = TypeDeclarationGenerator::new(true);
         let src = r#"
 export function greet(
   name: string,

@@ -3,7 +3,7 @@
 import asyncio
 import hashlib
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any
 
 import anyio
@@ -234,7 +234,14 @@ async def test_policy_revocation_cancels_blocked_actions_and_publications() -> N
     published = anyio.Event()
 
     class WaitingRoom(LiveStateRoom):
-        async def handle_client_frame(self, raw_bytes: bytes) -> list[bytes]:
+        async def handle_client_frame(
+            self,
+            raw_bytes: bytes,
+            *,
+            principal: Principal[Any] | None = None,
+            publish_fn: Callable[[str, bytes], Awaitable[None]] | None = None,
+        ) -> list[bytes]:
+            del raw_bytes, principal, publish_fn
             entered.set()
             try:
                 await anyio.sleep_forever()

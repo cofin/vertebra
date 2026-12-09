@@ -63,21 +63,21 @@ Use the AWS dialers to combine full-verification TLS with cached SigV4 IAM auth 
 
 ```python
 from vertebra.db import (
-    SyncAwsAuroraDsqlDialer,
-    SyncAwsRdsDialer,
+    SyncAWSAuroraDSQLDialer,
+    SyncAWSRDSDialer,
     aws_rds_root_ca_pem,
 )
 from vertebra.db.adapters.mysql import MySQLConfig
 from vertebra.db.adapters.postgres import PostgreSQLConfig
 
-rds_pg = SyncAwsRdsDialer(
+rds_pg = SyncAWSRDSDialer(
     "orders.c9akciq32.us-east-1.rds.amazonaws.com",
     username="iam_user",
     database="orders",
 )
 pg_rds_config = PostgreSQLConfig(**rds_pg.connection_kwargs())
 
-rds_mysql = SyncAwsRdsDialer(
+rds_mysql = SyncAWSRDSDialer(
     "catalog.cluster-abc123xyz.us-east-1.rds.amazonaws.com",
     engine="mysql",
     username="iam_catalog",
@@ -85,7 +85,7 @@ rds_mysql = SyncAwsRdsDialer(
 )
 mysql_rds_config = MySQLConfig(**rds_mysql.connection_kwargs())
 
-dsql = SyncAwsAuroraDsqlDialer(
+dsql = SyncAWSAuroraDSQLDialer(
     "abc123def456.dsql.us-east-1.on.aws",
     admin=True,
 )

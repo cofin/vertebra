@@ -25,7 +25,7 @@ from vertebra.agent.mcp.protocol import stateless_request_meta
 from vertebra.db.adapters.postgres import PostgresEmbeddingPushdown, PostgresNotifyConfig
 from vertebra.db.cdc import ChangeFeed
 from vertebra.db.driver import EmbeddingPushdown
-from vertebra.embeddings import PushdownEmbedder
+from vertebra.embeddings import DatabaseEmbedder
 from vertebra.framework.security import PermissionDeniedError
 from vertebra.server._exception_policy import ExceptionDispatchContext, handle_exception_sync
 from vertebra.server._handler_spec import compile_handler_table
@@ -571,7 +571,7 @@ def test_sql_embedding_guide_constructs_engine_owned_capability() -> None:
     assert callable(factory)
     driver = object()
     embedder = factory(driver)
-    assert isinstance(embedder, PushdownEmbedder)
+    assert isinstance(embedder, DatabaseEmbedder)
     assert isinstance(embedder.pushdown, PostgresEmbeddingPushdown)
     assert isinstance(embedder.pushdown, EmbeddingPushdown)
     assert embedder.pushdown.driver is driver

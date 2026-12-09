@@ -52,8 +52,8 @@ from vertebra.typing import ImproperConfigurationError
 __all__ = (
     "BIGQUERY_DEFAULT_SCOPES",
     "BIGQUERY_STATEMENT_CONFIG",
+    "BigQueryConnection",
     "BigQueryConnectionQueryJob",
-    "BigQueryConnectionShim",
     "bigquery_partition_clauses",
     "build_profile",
     "build_statement_config",
@@ -526,7 +526,7 @@ def map_bigquery_exception(exc: BaseException) -> SQLSpecError | None:
 
 
 class BigQueryConnectionQueryJob:
-    """Lightweight query job handle returned by ``BigQueryConnectionShim.query()``."""
+    """Lightweight query job handle returned by ``BigQueryConnection.query()``."""
 
     __slots__ = ("_arrow_cursor", "_metadata", "_rows")
 
@@ -591,8 +591,8 @@ class BigQueryConnectionQueryJob:
         return len(self._rows)
 
 
-class BigQueryConnectionShim:
-    """Zero-SDK connection shim exposing ``.query()`` with ``job_config`` parameter forwarding."""
+class BigQueryConnection:
+    """Zero-SDK connection wrapper exposing ``.query()`` with ``job_config`` parameter forwarding."""
 
     __slots__ = ("driver",)
 

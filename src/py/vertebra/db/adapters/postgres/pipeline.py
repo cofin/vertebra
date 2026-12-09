@@ -17,7 +17,7 @@ from vertebra.db.adapters.postgres.types import (
     PgBitString,
     PgComposite,
     PgInterval,
-    PgJson,
+    PgJSON,
     PgParameter,
     PgTemporal,
     PgVector,
@@ -29,12 +29,12 @@ from vertebra.db.adapters.postgres.types import (
 from vertebra.db.driver import DataError, InterfaceError
 
 __all__ = (
-    "AsyncPipelineClientProtocol",
     "AsyncPostgresPipeline",
+    "AsyncPostgresPipelineClientProtocol",
     "PostgresPipelineParameters",
     "PreparePostgresQuery",
-    "SyncPipelineClientProtocol",
     "SyncPostgresPipeline",
+    "SyncPostgresPipelineClientProtocol",
 )
 
 _logger = logging.getLogger(__name__)
@@ -49,7 +49,7 @@ type PreparePostgresQuery = Callable[
 
 
 @runtime_checkable
-class SyncPipelineClientProtocol(Protocol):
+class SyncPostgresPipelineClientProtocol(Protocol):
     """Structural protocol satisfied by ``SyncPostgresClient`` and deterministic test doubles."""
 
     def pipeline_begin(self) -> int:
@@ -70,7 +70,7 @@ class SyncPipelineClientProtocol(Protocol):
 
 
 @runtime_checkable
-class AsyncPipelineClientProtocol(Protocol):
+class AsyncPostgresPipelineClientProtocol(Protocol):
     """Structural protocol satisfied by ``AsyncPostgresClient`` and deterministic test doubles."""
 
     def pipeline_begin(self) -> Awaitable[int]:
@@ -222,7 +222,7 @@ class _PostgresPipelineBase[ClientT, ReleaseT]:
         return PostgresPipelineOperation(sql=prepared_sql, parameters=snap_params, kind=kind)
 
 
-class SyncPostgresPipeline(_PostgresPipelineBase[SyncPipelineClientProtocol, Callable[[], None]]):
+class SyncPostgresPipeline(_PostgresPipelineBase[SyncPostgresPipelineClientProtocol, Callable[[], None]]):
     """Synchronous transactional single-Sync PostgreSQL pipeline context manager."""
 
     __slots__ = ()
@@ -321,7 +321,7 @@ class SyncPostgresPipeline(_PostgresPipelineBase[SyncPipelineClientProtocol, Cal
         self._release()
 
 
-class AsyncPostgresPipeline(_PostgresPipelineBase[AsyncPipelineClientProtocol, Callable[[], Awaitable[None]]]):
+class AsyncPostgresPipeline(_PostgresPipelineBase[AsyncPostgresPipelineClientProtocol, Callable[[], Awaitable[None]]]):
     """Asynchronous transactional single-Sync PostgreSQL pipeline context manager."""
 
     __slots__ = ()
@@ -437,7 +437,7 @@ def _snapshot_json_tree(value: object, ancestors: frozenset[int]) -> PostgresJso
     if isinstance(value, float):
         fval = float(value) if type(value) is not float else value
         if not math.isfinite(fval):
-            msg = "PgJson float values must be finite"
+            msg = "PgJSON float values must be finite"
             raise DataError(msg)
         return fval
     if isinstance(value, str):
@@ -499,12 +499,12 @@ def _snapshot_sql_value(value: object, ancestors: frozenset[int]) -> PostgresVal
         (Decimal, UUID, date, datetime, time, PgInterval, PgBitString, PgVector, PgTemporal),
     ):
         return value
-    if isinstance(value, PgJson):
+    if isinstance(value, PgJSON):
         obj_id = id(value)
         if obj_id in ancestors:
-            msg = "Pipeline PgJson parameter contains a reference cycle"
+            msg = "Pipeline PgJSON parameter contains a reference cycle"
             raise DataError(msg)
-        return PgJson(_snapshot_json_tree(value.value, ancestors | {obj_id}))
+        return PgJSON(_snapshot_json_tree(value.value, ancestors | {obj_id}))
     if isinstance(value, PgArray):
         obj_id = id(value)
         if obj_id in ancestors:
@@ -558,10 +558,10 @@ def _snapshot_outer_parameter(param: object) -> PostgresValue | PgParameter:
 
 
 def _project_public_row(row: tuple[PostgresValue, ...]) -> tuple[PostgresValue, ...]:
-    """Map only top-level PgJson(None) cells to None for high-level public driver rows."""
-    if not any(isinstance(cell, PgJson) and cell.value is None for cell in row):
+    """Map only top-level PgJSON(None) cells to None for high-level public driver rows."""
+    if not any(isinstance(cell, PgJSON) and cell.value is None for cell in row):
         return row
-    return tuple(None if isinstance(cell, PgJson) and cell.value is None else cell for cell in row)
+    return tuple(None if isinstance(cell, PgJSON) and cell.value is None else cell for cell in row)
 
 
 def _project_pipeline_outcomes(

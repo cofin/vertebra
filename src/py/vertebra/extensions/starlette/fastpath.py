@@ -9,7 +9,7 @@ import msgspec
 
 from vertebra.extensions._web.asgi_headers import set_content_length
 from vertebra.extensions._web.fastpath_base import (
-    AsgiFastPathBase,
+    AsgiDirectRouteBase,
     get_buffered_response_types,
     get_starlette_request_cls,
     preseed_request_body,
@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 __all__ = (
     "BUFFERED_RESPONSE_TYPES",
     "CompiledRoute",
-    "FastPath",
+    "DirectRouteDispatcher",
     "compile_fastpath_routes",
     "dispatch_handler_direct",
     "get_starlette_request_cls",
@@ -68,7 +68,7 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
         return not self.has_middleware and not self.has_custom_exception_handlers
 
 
-class FastPath(AsgiFastPathBase[RouterTable, CompiledRoute]):
+class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
     """Fast-path bypass router dispatching directly to compiled Starlette routes."""
 
     __slots__ = ("_app_router", "_sync_to_thread")
@@ -97,7 +97,7 @@ class FastPath(AsgiFastPathBase[RouterTable, CompiledRoute]):
 
     @classmethod
     def from_app(cls, app: Any, *, mount_prefix: str = "", sync_to_thread: bool = False) -> Self:
-        """Construct a bound FastPath directly from a Starlette application."""
+        """Construct a bound DirectRouteDispatcher directly from a Starlette application."""
         instance = super().from_app(app, mount_prefix=mount_prefix)
         instance._sync_to_thread = sync_to_thread
         return instance

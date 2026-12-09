@@ -27,8 +27,8 @@ from vertebra.cache import AsyncCacheStore, CacheStats, SyncCacheStore
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig, SyncRedisDriver
 from vertebra.extensions.alchemy import (
     AsyncCacheRegion,
+    SchemaServiceMixin,
     SyncCacheRegion,
-    ZeroCopyServiceMixin,
     create_async_alchemy_config,
     create_cache_config,
     create_sync_alchemy_config,
@@ -68,7 +68,7 @@ class _AsyncUserRepository(SQLAlchemyAsyncRepository[_CachedUser]):
     model_type = _CachedUser
 
 
-class _AsyncUserService(ZeroCopyServiceMixin, SQLAlchemyAsyncRepositoryService[_CachedUser, _AsyncUserRepository]):
+class _AsyncUserService(SchemaServiceMixin, SQLAlchemyAsyncRepositoryService[_CachedUser, _AsyncUserRepository]):
     repository_type = _AsyncUserRepository
 
 
@@ -76,7 +76,7 @@ class _SyncUserRepository(SQLAlchemySyncRepository[_CachedUser]):
     model_type = _CachedUser
 
 
-class _SyncUserService(ZeroCopyServiceMixin, SQLAlchemySyncRepositoryService[_CachedUser, _SyncUserRepository]):
+class _SyncUserService(SchemaServiceMixin, SQLAlchemySyncRepositoryService[_CachedUser, _SyncUserRepository]):
     repository_type = _SyncUserRepository
 
 
@@ -249,7 +249,7 @@ def test_msgspec_model_serializer_and_deserializer_roundtrip(fmt: Literal["msgpa
 
 @pytest.mark.anyio
 async def test_zero_copy_service_mixin_async_repository_pagination() -> None:
-    """ZeroCopyServiceMixin with SQLAlchemyAsyncRepositoryService returns OffsetPagination and single schemas."""
+    """SchemaServiceMixin with SQLAlchemyAsyncRepositoryService returns OffsetPagination and single schemas."""
     engine = create_async_engine("sqlite+vtb_async:///:memory:")
     try:
         async with engine.begin() as conn:
@@ -316,7 +316,7 @@ def test_zero_copy_service_mixin_sync_repository_empty_and_dict_fallback(
     expected_limit: int,
     expected_offset: int,
 ) -> None:
-    """ZeroCopyServiceMixin with SQLAlchemySyncRepositoryService preserves total on empty pages and delegates dicts."""
+    """SchemaServiceMixin with SQLAlchemySyncRepositoryService preserves total on empty pages and delegates dicts."""
     engine = create_engine("sqlite:///:memory:")
     try:
         _CacheBase.metadata.create_all(engine)
@@ -421,7 +421,7 @@ def test_django_cache_module_does_not_import_alchemy() -> None:
 
 
 def test_zero_copy_service_mixin_delegates_pydantic_dataclass_validation() -> None:
-    """ZeroCopyServiceMixin skips zero-copy projection for Pydantic dataclasses so ResultConverter enforces validation."""
+    """SchemaServiceMixin skips zero-copy projection for Pydantic dataclasses so ResultConverter enforces validation."""
     engine = create_engine("sqlite:///:memory:")
     try:
         _CacheBase.metadata.create_all(engine)

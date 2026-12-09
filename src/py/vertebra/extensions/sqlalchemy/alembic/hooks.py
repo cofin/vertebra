@@ -10,11 +10,11 @@ from sqlalchemy import types as sqltypes
 
 from vertebra.extensions.sqlalchemy.types import (
     HalfVector,
-    MsgspecJSON,
     OracleVector,
     PgVector,
     SpannerVector,
     SparseVector,
+    StructuredJSON,
     Vector,
 )
 
@@ -41,7 +41,7 @@ def compare_column_types(
     conn_col: Column[Any],
     metadata_col: Column[Any],
 ) -> PriorityDispatchResult:
-    """Compare column types for Vertebra Vector and MsgspecJSON using Alembic 1.18+ column dispatch."""
+    """Compare column types for Vertebra Vector and StructuredJSON using Alembic 1.18+ column dispatch."""
     _ = (schema, tname, cname)
     conn_type = conn_col.type
     metadata_type = metadata_col.type
@@ -50,11 +50,11 @@ def compare_column_types(
         alter_column_op.existing_type = conn_type
         return _compare_vector_types(autogen_context, alter_column_op, conn_type, metadata_type)
 
-    if isinstance(metadata_type, MsgspecJSON):
+    if isinstance(metadata_type, StructuredJSON):
         alter_column_op.existing_type = conn_type
         return _compare_json_types(autogen_context, alter_column_op, conn_type, metadata_type)
 
-    if isinstance(conn_type, (*_VECTOR_TYPES, MsgspecJSON)):
+    if isinstance(conn_type, (*_VECTOR_TYPES, StructuredJSON)):
         alter_column_op.existing_type = conn_type
         alter_column_op.modify_type = metadata_type
         return PriorityDispatchResult.STOP
@@ -80,7 +80,7 @@ def render_item(
     obj: Any,
     autogen_context: Any,
 ) -> str | Literal[False]:
-    """Alembic render_item hook rendering Vector and MsgspecJSON column types."""
+    """Alembic render_item hook rendering Vector and StructuredJSON column types."""
     if type_ != "type":
         return False
     imports = getattr(autogen_context, "imports", None)
@@ -98,10 +98,10 @@ def render_item(
                 imports.add(f"from vertebra.extensions.sqlalchemy import {cls_name}")
             dim = obj.dimensions
             return f"{cls_name}({dim!r})" if dim is not None else f"{cls_name}()"
-    if isinstance(obj, MsgspecJSON):
+    if isinstance(obj, StructuredJSON):
         if isinstance(imports, set):
-            imports.add("from vertebra.extensions.sqlalchemy import MsgspecJSON")
-        return "MsgspecJSON()"
+            imports.add("from vertebra.extensions.sqlalchemy import StructuredJSON")
+        return "StructuredJSON()"
     return False
 
 
@@ -167,7 +167,7 @@ def _compare_json_types(
     conn_type: Any,
     metadata_type: Any,
 ) -> PriorityDispatchResult:
-    if isinstance(conn_type, MsgspecJSON):
+    if isinstance(conn_type, StructuredJSON):
         return PriorityDispatchResult.STOP
     inspected_str = str(conn_type).upper()
     dialect = getattr(autogen_context, "dialect", None)

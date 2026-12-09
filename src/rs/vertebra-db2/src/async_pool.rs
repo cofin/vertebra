@@ -1,4 +1,4 @@
-//! Asynchronous PyO3 `AsyncDb2Pool` wrapping [`Db2PoolCore`] on `DB2_COMPLETION_DRAINER_ATTR`.
+//! Asynchronous PyO3 `AsyncDB2Pool` wrapping [`Db2PoolCore`] on `DB2_COMPLETION_DRAINER_ATTR`.
 
 use std::sync::Arc;
 
@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use vertebra_db::py_async::{ReadyAwaitable, ready_err, ready_ok, spawn_rust_db_task_with_attr};
 
-use crate::async_client::{AsyncDb2ArrowStream, AsyncDb2Client};
+use crate::async_client::{AsyncDB2ArrowStream, AsyncDB2Client};
 use crate::cursor::DB2_COMPLETION_DRAINER_ATTR;
 use crate::errors::{Db2Error, db2_error_to_py};
 use crate::pool::{Db2PoolCore, Db2PoolSettings};
@@ -18,13 +18,13 @@ use crate::py_common::{
 use crate::runner::Db2StatementRunner;
 use crate::streaming::{Db2OwnedConn, open_arrow_batch_stream, run_to_arrow_shm};
 
-/// Asynchronous bounded IBM Db2 connection pool (`vertebra._db2.AsyncDb2Pool`).
+/// Asynchronous bounded IBM Db2 connection pool (`vertebra._db2.AsyncDB2Pool`).
 #[pyclass(module = "vertebra._db2", frozen, immutable_type)]
-pub struct AsyncDb2Pool {
+pub struct AsyncDB2Pool {
     pool: Db2PoolCore,
 }
 
-impl AsyncDb2Pool {
+impl AsyncDB2Pool {
     fn check_open(&self) -> Result<(), Db2Error> {
         if self.pool.metrics().closed {
             return Err(Db2Error::config("pool is closed"));
@@ -34,7 +34,7 @@ impl AsyncDb2Pool {
 }
 
 #[pymethods]
-impl AsyncDb2Pool {
+impl AsyncDB2Pool {
     #[new]
     #[pyo3(
         signature = (dsn = None, **kwargs),
@@ -93,7 +93,7 @@ impl AsyncDb2Pool {
             async move { pool.acquire().await },
             move |py, pooled| {
                 let core = Db2ClientCore::from_pooled(config, secrets, pooled);
-                Ok(Py::new(py, AsyncDb2Client::from_core(core))?.into_any())
+                Ok(Py::new(py, AsyncDB2Client::from_core(core))?.into_any())
             },
             db2_error_to_py,
             DB2_COMPLETION_DRAINER_ATTR,
@@ -101,7 +101,7 @@ impl AsyncDb2Pool {
         Ok(Py::new(py, aw)?.into_any())
     }
 
-    fn release(&self, py: Python<'_>, client: &AsyncDb2Client) -> PyResult<Py<PyAny>> {
+    fn release(&self, py: Python<'_>, client: &AsyncDB2Client) -> PyResult<Py<PyAny>> {
         client.core().lease.release(py);
         let core = Arc::clone(client.core());
         let aw = spawn_rust_db_task_with_attr(
@@ -316,7 +316,7 @@ impl AsyncDb2Pool {
                 open_arrow_batch_stream(Db2OwnedConn::Pooled(pooled), sql_owned, bound, eff_batch)
                     .await
             },
-            |py, chan| Ok(Py::new(py, AsyncDb2ArrowStream::new(chan, None))?.into_any()),
+            |py, chan| Ok(Py::new(py, AsyncDB2ArrowStream::new(chan, None))?.into_any()),
             db2_error_to_py,
             DB2_COMPLETION_DRAINER_ATTR,
         )?;
@@ -375,7 +375,7 @@ mod tests {
             kwargs
                 .set_item("pool_max_size", 8_i64)
                 .expect("pool_max_size");
-            let pool = AsyncDb2Pool::new(py, Some("db2://127.0.0.1:50000/SAMPLE"), Some(&kwargs))
+            let pool = AsyncDB2Pool::new(py, Some("db2://127.0.0.1:50000/SAMPLE"), Some(&kwargs))
                 .expect("pool");
             assert_eq!(pool.max_size(), 1);
             assert_eq!(pool.size(), 0);
@@ -389,7 +389,7 @@ mod tests {
         Python::attach(|py| {
             let pool = Py::new(
                 py,
-                AsyncDb2Pool::new(py, Some("db2://db2inst1:pw@127.0.0.1:50000/SAMPLE"), None)
+                AsyncDB2Pool::new(py, Some("db2://db2inst1:pw@127.0.0.1:50000/SAMPLE"), None)
                     .expect("pool"),
             )
             .expect("py pool");

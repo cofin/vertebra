@@ -19,9 +19,9 @@ use pyo3::prelude::*;
 pub use bundler::Bundler;
 pub use config::{BundleConfig, BundleDevConfig, BundleEntrySpec, BundleOutput, BundleResult};
 pub use css::minify_css;
-pub use declarations::IsolatedDeclarationsGenerator;
+pub use declarations::TypeDeclarationGenerator;
 pub use errors::BundlerError;
-pub use hmr::{HmrEvent, PySourceWatcher, SourceWatcher};
+pub use hmr::{HmrEvent, SourceWatcher, SourceWatcherHandle};
 pub use npm::{
     NpmInstallConfig, NpmInstallResult, NpmResolvedPackage, install_npm_packages, read_js_lockfile,
 };
@@ -40,10 +40,10 @@ fn _bundler(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BundleEntrySpec>()?;
     m.add_class::<BundleResult>()?;
     m.add_class::<BundleOutput>()?;
-    m.add_class::<PySourceWatcher>()?;
+    m.add_class::<SourceWatcherHandle>()?;
     m.add_class::<SSRPool>()?;
     m.add_class::<SSRResult>()?;
-    m.add_class::<IsolatedDeclarationsGenerator>()?;
+    m.add_class::<TypeDeclarationGenerator>()?;
     m.add_class::<NpmInstallConfig>()?;
     m.add_class::<NpmResolvedPackage>()?;
     m.add_class::<NpmInstallResult>()?;

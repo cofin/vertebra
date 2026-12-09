@@ -28,7 +28,7 @@ from vertebra.extensions.sqlspec.store import SQLSpecStore
 from vertebra.framework.middleware import MiddlewareProtocol
 from vertebra.framework.sessions import ServerSideSessionMiddleware
 from vertebra.framework.stores import KeyValueStoreProtocol, MemoryStore, StoresPlugin
-from vertebra.testing import AsyncTestClient, TestClient
+from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 
 _TEST_SECRET = "super-secret-session-signing-key-2026"
@@ -351,11 +351,11 @@ def test_server_side_session_config_rejects_invalid_options(kwargs: dict[str, An
 
 
 def test_memory_store_end_to_end_sync_test_client() -> None:
-    """Exercise full session lifecycle in TestClient backed by MemoryStore."""
+    """Exercise full session lifecycle in SyncTestClient backed by MemoryStore."""
     spy = _SpyStore()
     app = _build_session_app(spy, secure=True, renew_on_access=True, max_age=3600)
 
-    with TestClient(app, base_url="https://testserver") as client:
+    with SyncTestClient(app, base_url="https://testserver") as client:
         empty_resp = client.get("/noop")
         assert empty_resp.status_code == 200
         assert empty_resp.json() == {"empty": True, "sid": None}
@@ -436,7 +436,7 @@ def test_emptying_existing_session_deletes_store_key_and_expires_cookie() -> Non
     spy = _SpyStore()
     app = _build_session_app(spy, secure=False, renew_on_access=False)
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         client.post("/login")
         sid = client.get("/me").json()["sid"]
         assert isinstance(sid, str)
@@ -473,7 +473,7 @@ def test_tampered_and_malformed_cookies_ignored_without_store_lookup(cookie_case
     spy = _SpyStore()
     app = _build_session_app(spy, secure=False)
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         client.post("/login")
         valid_cookie = client.cookies["session"]
         valid_sid, _dot, valid_sig = valid_cookie.rpartition(".")
@@ -499,7 +499,7 @@ def test_exclude_paths_skips_session_loading_and_writes() -> None:
     spy = _SpyStore()
     app = _build_session_app(spy, secure=False, exclude_paths=("/healthz", "/static/*"))
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         client.post("/login")
         spy.get_calls.clear()
         spy.set_calls.clear()
@@ -523,7 +523,7 @@ def test_multiple_set_cookie_headers_preserved() -> None:
     store = MemoryStore()
     app = _build_session_app(store, secure=False)
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         resp = client.post("/multi-cookie")
         assert resp.status_code == 200
         set_cookies = resp.get_headers("set-cookie")
@@ -566,7 +566,7 @@ def test_di_injection_supports_typedependency_nameddependency_and_dependency_mar
         plugins=[SessionPlugin(config)],
     )
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         set_resp = client.post("/set")
         assert set_resp.status_code == 200
         assert set_resp.json() == {"modified": True}
@@ -603,7 +603,7 @@ def test_cookie_attributes_domain_path_samesite_and_httponly() -> None:
 
     app = Vertebra(route_handlers=[start, stop], plugins=[SessionPlugin(config)])
 
-    with TestClient(app, base_url="https://app.example.com") as client:
+    with SyncTestClient(app, base_url="https://app.example.com") as client:
         start_resp = client.post("/portal/start")
         assert start_resp.status_code == 200
         set_header = start_resp.get_headers("set-cookie")[0]
@@ -656,7 +656,7 @@ def test_plugin_registration_ordering_and_missing_store_errors() -> None:
     )
 
     for app in (app_before, app_after, app_direct_stores):
-        with TestClient(app) as client:
+        with SyncTestClient(app) as client:
             assert client.post("/set").status_code == 200
             assert client.get("/get").json() == {"k": "v"}
 

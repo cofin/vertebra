@@ -77,7 +77,7 @@ fn resolve_python_types(py: Python<'_>) -> Result<&'static CachedPythonTypes, Po
                 pg_array: get_ty(&pg_types, "PgArray")?,
                 pg_composite: get_ty(&pg_types, "PgComposite")?,
                 pg_temporal: get_ty(&pg_types, "PgTemporal")?,
-                pg_json: get_ty(&pg_types, "PgJson")?,
+                pg_json: get_ty(&pg_types, "PgJSON")?,
                 pg_bit_string: get_ty(&pg_types, "PgBitString")?,
                 pg_vector: get_ty(&pg_types, "PgVector")?,
                 pg_parameter: get_ty(&pg_types, "PgParameter")?,
@@ -509,7 +509,7 @@ pub fn extract_pg_value(
             && oid != JSONB_OID
         {
             return Err(PostgresError::Data(format!(
-                "cannot bind PgJson to non-JSON target OID {oid}"
+                "cannot bind PgJSON to non-JSON target OID {oid}"
             )));
         }
         let val = obj

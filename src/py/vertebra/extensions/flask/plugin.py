@@ -10,7 +10,7 @@ from vertebra._vertebra import Request, Response, WsgiEnviron, run_wsgi_callable
 from vertebra.extensions.flask import json_provider as flask_json_provider
 from vertebra.extensions.flask import sessions as flask_sessions
 from vertebra.extensions.flask.config import VertebraConfig
-from vertebra.extensions.flask.fastpath import FastPath
+from vertebra.extensions.flask.fastpath import DirectRouteDispatcher
 from vertebra.extensions.flask.mcp import ToolRegistry, WsgiMCPApp, attach_mcp_routes
 from vertebra.extensions.flask.offload import offload_middlewares
 from vertebra.extensions.flask.openapi import attach_openapi_docs
@@ -52,7 +52,7 @@ class FlaskPluginState:
     def __init__(self, plugin: VertebraPlugin) -> None:
         self.plugin = plugin
         self.compiler: RouteCompiler | None = None
-        self.fastpath: FastPath | None = None
+        self.fastpath: DirectRouteDispatcher | None = None
         self.offload_bundle: OffloadPlan | None = None
         self.openapi_schema: dict[str, Any] | None = None
         self.mcp_registry: ToolRegistry | None = None
@@ -88,7 +88,7 @@ class VertebraPlugin:
         self._app: Any = None
         self._app_states: weakref.WeakKeyDictionary[Any, FlaskPluginState] = weakref.WeakKeyDictionary()
         self._compiler: RouteCompiler | None = None
-        self._fastpath: FastPath | None = None
+        self._fastpath: DirectRouteDispatcher | None = None
         self._offload_bundle: OffloadPlan | None = None
         self._openapi_schema: dict[str, Any] | None = None
         self._mcp_registry: ToolRegistry | None = None
@@ -114,8 +114,8 @@ class VertebraPlugin:
         return self._compiler.router if self._compiler is not None else None
 
     @property
-    def fastpath(self) -> FastPath | None:
-        """``FastPath`` dispatcher for the most recently bound application."""
+    def fastpath(self) -> DirectRouteDispatcher | None:
+        """``DirectRouteDispatcher`` for the most recently bound application."""
         return self._fastpath
 
     @property
@@ -159,7 +159,7 @@ class VertebraPlugin:
             state.plugin = self
 
         if self._config.use_msgspec_json and hasattr(app, "json"):
-            provider_cls = flask_json_provider.MsgspecJSONProvider
+            provider_cls = flask_json_provider.JSONProvider
             if not isinstance(app.json, provider_cls):
                 with contextlib.suppress(AttributeError, TypeError):
                     app.json = provider_cls(app)
@@ -184,7 +184,7 @@ class VertebraPlugin:
             state.compiler = compiler
             if self._config.enable_fastpath:
                 prev_prefix = state.fastpath._mount_prefix if state.fastpath is not None else ""
-                state.fastpath = FastPath(compiler, mount_prefix=prev_prefix)
+                state.fastpath = DirectRouteDispatcher(compiler, mount_prefix=prev_prefix)
                 with contextlib.suppress(TypeError):
                     set_attached_fastpath(app, state.fastpath)
             else:
@@ -259,7 +259,7 @@ class VertebraPlugin:
     def _sync_wsgi_fastpath_attrs(
         app: Any,
         wrapped_wsgi: Callable[..., Iterable[bytes]],
-        fastpath: FastPath | None,
+        fastpath: DirectRouteDispatcher | None,
     ) -> None:
         dyn_wsgi = cast("Any", wrapped_wsgi)
         dyn_wsgi.__vertebra_fastpath_attached__ = True

@@ -1,9 +1,11 @@
-"""End-to-end integration tests exercising all Spec 4 Security Platform pillars inside TestClient and AsyncTestClient."""
+"""End-to-end integration tests exercising all Spec 4 Security Platform pillars inside SyncTestClient and AsyncTestClient."""
 
 from __future__ import annotations
 
 import json
 import re
+import sys
+import types
 from collections.abc import AsyncIterator, MutableMapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -12,8 +14,10 @@ from urllib.parse import parse_qs, urlsplit
 
 import msgspec
 import pytest
+from click.testing import CliRunner
 
-from vertebra._vertebra import Request
+from vertebra._vertebra import Request, Response
+from vertebra.cli import cli
 from vertebra.framework import NotAuthorizedException, Vertebra, get, post
 from vertebra.framework.auth.accounts import (
     LifecycleAccepted,
@@ -77,6 +81,7 @@ from vertebra.framework.security import (
     JWTAuthGuard,
     KeyRing,
     MemoryAccessTokenRevocationStore,
+    MemoryRefreshTokenStore,
     MemorySecurityEpochStore,
     MemorySessionStore,
     MemoryStepUpStore,
@@ -84,6 +89,9 @@ from vertebra.framework.security import (
     NoCredentials,
     Principal,
     PublicController,
+    RefreshRotationOutcome,
+    RefreshRotationResult,
+    RefreshTokenService,
     ResourcePermission,
     RevocationUnavailable,
     SecretProtectorKey,
@@ -95,11 +103,15 @@ from vertebra.framework.security import (
     SessionAuthMechanism,
     SessionBindingConfig,
     StepUpService,
+    TokenCookieConfig,
+    TokenPair,
+    TokenPairService,
     WebSocketConnectTokenIssuer,
     WebSocketSecurityConfig,
     any_of,
     extract_websocket_handshake,
     public,
+    required,
     requires_assurance,
     requires_resource_permission,
     requires_scope,
@@ -107,7 +119,7 @@ from vertebra.framework.security import (
 )
 from vertebra.framework.sessions import ServerSideSessionConfig, Session, SessionPlugin
 from vertebra.framework.stores import MemoryStore, StoresPlugin
-from vertebra.testing import AsyncTestClient, TestClient
+from vertebra.testing import AsyncTestClient, SyncTestClient
 
 _JWT_SECRET_BYTES = b"vertebra-e2e-jwt-signing-secret-32b!"
 _CSRF_SECRET = "vertebra-e2e-csrf-signing-secret-32b!"
@@ -151,6 +163,12 @@ class _StepUpRequestBody(msgspec.Struct, frozen=True):
     """Request payload specifying the action purpose for a step-up grant."""
 
     purpose: str
+
+
+class _RefreshRequestBody(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Optional JSON body carrying an explicit refresh token."""
+
+    refresh_token: str | None = None
 
 
 class _ToggleableRevocationStore:
@@ -635,7 +653,7 @@ async def test_e2e_policy_driven_csrf_browser_and_hybrid_api_flows() -> None:
 
 
 def test_e2e_hardened_headers_csp_nonce_inertia_and_session_rotation() -> None:
-    """Exercise SecurityHeadersConfig.hardened(), CSPNonce DI, Inertia HTML nonce, and session rotate_id() in TestClient."""
+    """Exercise SecurityHeadersConfig.hardened(), CSPNonce DI, Inertia HTML nonce, and session rotate_id() in SyncTestClient."""
     kv_store = MemoryStore()
     csp = ContentSecurityPolicy(
         directives={"default-src": ("'self'",), "script-src": ("'self'",)},
@@ -677,7 +695,7 @@ def test_e2e_hardened_headers_csp_nonce_inertia_and_session_rotation() -> None:
         ],
     )
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         seed_res = client.post("/seed")
         assert seed_res.status_code == 200
         initial_cookie = client.cookies["session"]
@@ -748,7 +766,7 @@ def test_e2e_inertia_csp_nonce_populated_without_di_and_ignores_spoofed_header()
         ],
     )
 
-    with TestClient(app) as client:
+    with SyncTestClient(app) as client:
         res = client.get("/dashboard", headers={"X-CSP-Nonce": "spoofed-client-nonce"})
         assert res.status_code == 200
         csp_header = res.headers["content-security-policy"]
@@ -1175,3 +1193,349 @@ async def test_e2e_oauth_account_linking_final_method_and_websocket_connect_toke
     )
     assert sent[0]["status"] == 200
     assert "ticket" in json.loads(sent[1]["body"])
+
+
+@pytest.mark.anyio
+async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise dual cookie and Bearer JWT auth, CSRF separation, refresh replay containment, and vtb security routes."""
+    token_issuer = LocalAccessTokenIssuer(KeyRing(_JWT_SECRET_BYTES), issuer=_ISSUER, audience=_AUDIENCE)
+    refresh_store = MemoryRefreshTokenStore()
+    epoch_store = MemorySecurityEpochStore()
+    revocation_store = MemoryAccessTokenRevocationStore()
+    refresh_service = RefreshTokenService(refresh_store, epoch_store=epoch_store)
+    token_cookies = TokenCookieConfig(
+        access_cookie_name="vtb_access",
+        refresh_cookie_name="vtb_refresh",
+        secure=False,
+        allow_insecure=True,
+    )
+    token_pair_service = TokenPairService(
+        token_issuer,
+        refresh_service,
+        cookie_config=token_cookies,
+        revocation_store=revocation_store,
+    )
+    jwt_guard = JWTAuthGuard(_JWT_SECRET_BYTES, issuer=_ISSUER, audience=_AUDIENCE)
+    csrf_cfg = CsrfConfig(secret=_CSRF_SECRET, secure=False, allow_insecure=True)
+
+    @get("/auth/csrf", auth=public(issue_csrf_cookie=True))
+    async def bootstrap_csrf() -> dict[str, bool]:
+        return {"csrf_bootstrapped": True}
+
+    @post("/auth/login", auth=public())
+    async def login(request: Request) -> TokenPair:
+        principal = Principal(subject="dual-auth-user", scopes=frozenset({"orders:write"}))
+        issued = await token_pair_service.issue_pair(
+            principal,
+            request=request,
+            set_cookies=True,
+        )
+        assert isinstance(issued, TokenPair)
+        return issued
+
+    @post("/auth/refresh", auth=public())
+    async def refresh(request: Request) -> TokenPair | Response:
+        body_token: str | None = None
+        raw_body = request.body
+        if raw_body:
+            parsed = msgspec.json.decode(raw_body, type=_RefreshRequestBody)
+            body_token = parsed.refresh_token
+        raw_refresh = token_pair_service.extract_refresh_token(request, body_token=body_token)
+        assert raw_refresh is not None
+        result = await token_pair_service.refresh_pair(
+            raw_refresh,
+            request=request,
+            set_cookies=True,
+        )
+        if isinstance(result, TokenPair):
+            return result
+        assert isinstance(result, RefreshRotationResult)
+        return Response(
+            status=401,
+            body=msgspec.json.encode(
+                {
+                    "outcome": result.outcome.value,
+                    "family_revoked": result.family_revoked,
+                    "epoch_bumped": result.epoch_bumped,
+                }
+            ),
+            headers={"content-type": "application/json"},
+        )
+
+    @get("/api/me", auth=required())
+    async def get_me(
+        ctx: TypeDependency[SecurityContext],
+        principal: TypeDependency[Principal[Any] | None],
+    ) -> dict[str, Any]:
+        assert principal is not None
+        return {
+            "subject": principal.subject,
+            "mechanism": ctx.evidence[0].mechanism if ctx.evidence else None,
+        }
+
+    @post("/api/orders", auth=required())
+    async def create_order(
+        ctx: TypeDependency[SecurityContext],
+        principal: TypeDependency[Principal[Any] | None],
+    ) -> dict[str, Any]:
+        assert principal is not None
+        return {
+            "created": True,
+            "subject": principal.subject,
+            "mechanism": ctx.evidence[0].mechanism if ctx.evidence else None,
+        }
+
+    app = Vertebra(
+        route_handlers=[bootstrap_csrf, login, refresh, get_me, create_order],
+        plugins=[
+            SecurityPlugin(
+                SecurityConfig(
+                    csrf=csrf_cfg,
+                    csrf_exempt_header_credentials=True,
+                    token_cookies=token_cookies,
+                    revocation_store=revocation_store,
+                    require_default=True,
+                ),
+                jwt_auth=jwt_guard,
+            )
+        ],
+    )
+
+    async with AsyncTestClient(app) as browser_client, AsyncTestClient(app) as api_client:
+        csrf_res = await browser_client.get("/auth/csrf")
+        assert csrf_res.status_code == 200
+        csrf_token = browser_client.cookies["vtb_csrf"]
+
+        login_res = await browser_client.post("/auth/login")
+        assert login_res.status_code == 200
+        login_payload = login_res.json()
+        initial_access = login_payload["access_token"]
+        initial_refresh = login_payload["refresh_token"]
+        family_id = login_payload["family_id"]
+        assert initial_access
+        assert initial_refresh
+        assert family_id
+        assert login_payload["token_type"] == "Bearer"
+
+        login_set_cookies = login_res.get_headers("set-cookie")
+        access_cookie_headers = [hdr for hdr in login_set_cookies if hdr.startswith("vtb_access=")]
+        refresh_cookie_headers = [hdr for hdr in login_set_cookies if hdr.startswith("vtb_refresh=")]
+        assert len(access_cookie_headers) == 1
+        assert len(refresh_cookie_headers) == 1
+        assert "HttpOnly" in access_cookie_headers[0]
+        assert "HttpOnly" in refresh_cookie_headers[0]
+        assert browser_client.cookies["vtb_access"] == initial_access
+        assert browser_client.cookies["vtb_refresh"] == initial_refresh
+
+        me_res = await browser_client.get("/api/me")
+        assert me_res.status_code == 200
+        assert me_res.json() == {"subject": "dual-auth-user", "mechanism": "jwt_cookie"}
+
+        order_no_csrf = await browser_client.post("/api/orders")
+        assert order_no_csrf.status_code == 403
+
+        order_with_csrf = await browser_client.post("/api/orders", headers={"x-csrf-token": csrf_token})
+        assert order_with_csrf.status_code == 200
+        assert order_with_csrf.json() == {
+            "created": True,
+            "subject": "dual-auth-user",
+            "mechanism": "jwt_cookie",
+        }
+
+        api_order = await api_client.post(
+            "/api/orders",
+            headers={"authorization": f"Bearer {initial_access}"},
+        )
+        assert api_order.status_code == 200
+        assert api_order.json() == {
+            "created": True,
+            "subject": "dual-auth-user",
+            "mechanism": "bearer",
+        }
+
+        rotated_res = await browser_client.post("/auth/refresh")
+        assert rotated_res.status_code == 200
+        rotated_payload = rotated_res.json()
+        rotated_access = rotated_payload["access_token"]
+        rotated_refresh = rotated_payload["refresh_token"]
+        assert rotated_access != initial_access
+        assert rotated_refresh != initial_refresh
+        assert rotated_payload["family_id"] == family_id
+        assert browser_client.cookies["vtb_access"] == rotated_access
+        assert browser_client.cookies["vtb_refresh"] == rotated_refresh
+
+        replay_res = await browser_client.post(
+            "/auth/refresh",
+            json={"refresh_token": initial_refresh},
+        )
+        assert replay_res.status_code == 401
+        assert replay_res.json() == {
+            "outcome": RefreshRotationOutcome.REPLAY_DETECTED.value,
+            "family_revoked": True,
+            "epoch_bumped": True,
+        }
+        assert await epoch_store.current_epoch("dual-auth-user") == 1
+        assert await refresh_store.is_family_revoked(family_id) is True
+
+        replay_set_cookies = replay_res.get_headers("set-cookie")
+        cleared_access = [hdr for hdr in replay_set_cookies if hdr.startswith("vtb_access=")]
+        cleared_refresh = [hdr for hdr in replay_set_cookies if hdr.startswith("vtb_refresh=")]
+        assert len(cleared_access) == 1
+        assert len(cleared_refresh) == 1
+        assert "Max-Age=0" in cleared_access[0]
+        assert "Max-Age=0" in cleared_refresh[0]
+
+        child_res = await api_client.post(
+            "/auth/refresh",
+            json={"refresh_token": rotated_refresh},
+        )
+        assert child_res.status_code == 401
+        assert child_res.json() == {
+            "outcome": RefreshRotationOutcome.REVOKED.value,
+            "family_revoked": True,
+            "epoch_bumped": False,
+        }
+
+    mod = types.ModuleType("_vtb_dual_auth_e2e_app")
+    mod.__dict__["app"] = app
+    monkeypatch.setitem(sys.modules, "_vtb_dual_auth_e2e_app", mod)
+
+    runner = CliRunner()
+    table_result = runner.invoke(cli, ["security", "routes", "_vtb_dual_auth_e2e_app:app"])
+    assert table_result.exit_code == 0, table_result.output
+    for heading in ("Path", "Method", "Policy", "Auth", "Modes", "CSRF", "Guards"):
+        assert heading in table_result.output
+    assert "bearer (header), jwt_cookie (cookie)" in table_result.output
+
+    json_result = runner.invoke(cli, ["security", "routes", "_vtb_dual_auth_e2e_app:app", "--json"])
+    assert json_result.exit_code == 0, json_result.output
+    payload = json.loads(json_result.output)
+    by_path = {entry["path"]: entry for entry in payload["routes"]}
+    assert by_path["/api/me"]["auth_modes"] == ["bearer", "jwt_cookie"]
+    assert by_path["/api/me"]["transports"] == ["header", "cookie"]
+    assert by_path["/api/orders"]["auth_modes"] == ["bearer", "jwt_cookie"]
+    assert by_path["/api/orders"]["transports"] == ["header", "cookie"]
+    assert by_path["/auth/csrf"]["auth_modes"] == []
+    assert by_path["/auth/csrf"]["transports"] == []
+    assert by_path["/auth/login"]["auth_modes"] == []
+    assert by_path["/auth/login"]["transports"] == []
+    assert by_path["/auth/refresh"]["auth_modes"] == []
+    assert by_path["/auth/refresh"]["transports"] == []
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_modes", "expected_transports", "expected_table_fragment"),
+    [
+        ("no_plugin", [], [], "/bare"),
+        ("missing_plugin_state", ["bearer", "jwt_cookie"], [], "bearer, jwt_cookie"),
+        (
+            "custom_and_duplicate_transports",
+            ["api_key", "bearer", "cookie_scheme", "mtls"],
+            ["header", "cookie", "custom"],
+            "api_key (header), bearer (header), cookie_scheme (cookie), mtls (custom)",
+        ),
+    ],
+)
+def test_vtb_security_routes_cli_modes_and_transports_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    expected_modes: list[str],
+    expected_transports: list[str],
+    expected_table_fragment: str,
+) -> None:
+    """vtb security routes handles missing SecurityPlugin, absent app.state plugin, and custom/deduped transports."""
+    if scenario == "no_plugin":
+
+        @get("/bare")
+        def bare_route() -> dict[str, bool]:
+            return {"ok": True}
+
+        target_app = Vertebra(route_handlers=[bare_route])
+        route_path = "/bare"
+    elif scenario == "missing_plugin_state":
+        jwt_guard = JWTAuthGuard(_JWT_SECRET_BYTES, issuer=_ISSUER, audience=_AUDIENCE)
+        token_cookies = TokenCookieConfig(
+            access_cookie_name="vtb_access",
+            refresh_cookie_name="vtb_refresh",
+            secure=False,
+            allow_insecure=True,
+        )
+
+        @get("/protected", auth=required())
+        def protected_route() -> dict[str, bool]:
+            return {"ok": True}
+
+        target_app = Vertebra(
+            route_handlers=[protected_route],
+            plugins=[
+                SecurityPlugin(
+                    SecurityConfig(token_cookies=token_cookies, require_default=True),
+                    jwt_auth=jwt_guard,
+                )
+            ],
+        )
+        target_app.state.pop("security_plugin", None)
+        route_path = "/protected"
+    else:
+        api_key_mech = AuthenticationMechanism(
+            name="api_key",
+            authenticate=lambda _req: None,
+            header_credential=True,
+        )
+        bearer_mech = AuthenticationMechanism(
+            name="bearer",
+            authenticate=lambda _req: None,
+            header_credential=True,
+        )
+        cookie_scheme_mech = AuthenticationMechanism(
+            name="cookie_scheme",
+            authenticate=lambda _req: None,
+            security_scheme_in="cookie",
+        )
+        mtls_mech = AuthenticationMechanism(
+            name="mtls",
+            authenticate=lambda _req: None,
+        )
+
+        @get("/multi", auth=any_of("api_key", "bearer", "cookie_scheme", "mtls"))
+        def multi_route() -> dict[str, bool]:
+            return {"ok": True}
+
+        target_app = Vertebra(
+            route_handlers=[multi_route],
+            plugins=[
+                SecurityPlugin(
+                    SecurityConfig(
+                        mechanisms=(api_key_mech, bearer_mech, cookie_scheme_mech, mtls_mech),
+                        require_default=True,
+                    )
+                )
+            ],
+        )
+        route_path = "/multi"
+
+    module_name = f"_vtb_sec_cli_edge_{scenario}"
+    mod = types.ModuleType(module_name)
+    mod.__dict__["app"] = target_app
+    monkeypatch.setitem(sys.modules, module_name, mod)
+
+    runner = CliRunner()
+    table_result = runner.invoke(cli, ["security", "routes", f"{module_name}:app"])
+    assert table_result.exit_code == 0, table_result.output
+    assert expected_table_fragment in table_result.output
+    if scenario == "no_plugin":
+        bare_lines = [line for line in table_result.output.splitlines() if line.startswith("/bare")]
+        assert len(bare_lines) == 1
+        assert bare_lines[0].split() == ["/bare", "GET", "unknown", "no", "-", "-", "-"]
+    if scenario == "missing_plugin_state":
+        assert "bearer (header)" not in table_result.output
+        assert "jwt_cookie (cookie)" not in table_result.output
+
+    json_result = runner.invoke(cli, ["security", "routes", f"{module_name}:app", "--json"])
+    assert json_result.exit_code == 0, json_result.output
+    payload = json.loads(json_result.output)
+    by_path = {entry["path"]: entry for entry in payload["routes"]}
+    assert by_path[route_path]["auth_modes"] == expected_modes
+    assert by_path[route_path]["transports"] == expected_transports

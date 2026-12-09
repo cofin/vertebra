@@ -151,14 +151,16 @@ app = Vertebra(
 
 A sync handler declares `db_sync_driver: NamedDependency[Any]` and calls `db_sync_driver.select_one(...)` without `await`.
 
-For Litestar applications, pass an adapter config to `create_sqlspec_plugin` to wire connection pooling, statement caching, and dependency injection:
+For SQLSpec-backed Vertebra applications, register `SQLSpecPlugin` directly on `Vertebra` to manage pool lifecycle, request-scoped transaction commit/rollback, dependency injection, and the `vtb sqlspec` CLI without importing Litestar:
 
 ```python
-from litestar import Litestar, get
+from typing import Any
+
+from vertebra import TypeDependency, Vertebra, get
 from vertebra.extensions.sqlspec import (
     PostgresAsyncConfig,
     PostgresAsyncDriver,
-    create_sqlspec_plugin,
+    SQLSpecPlugin,
 )
 
 db_config = PostgresAsyncConfig(
@@ -167,14 +169,12 @@ db_config = PostgresAsyncConfig(
     max_size=20,
 )
 
-plugin = create_sqlspec_plugin(db_config)
-
 
 @get("/orders/{order_id:int}")
 async def get_order(
     order_id: int,
-    db_session: PostgresAsyncDriver,
-) -> dict:
+    db_session: TypeDependency[PostgresAsyncDriver],
+) -> dict[str, Any]:
     """Fetch order record using injected SQLSpec driver session."""
     rows = await db_session.select(
         "SELECT id, customer_id, total_cents FROM orders WHERE id = :id",
@@ -183,10 +183,20 @@ async def get_order(
     return rows[0] if rows else {}
 
 
-app = Litestar(
+app = Vertebra(
     route_handlers=[get_order],
-    plugins=[plugin],
+    plugins=[SQLSpecPlugin(db_config)],
 )
+```
+
+For Litestar applications, pass `framework="litestar"` to `create_sqlspec_plugin`:
+
+```python
+from litestar import Litestar
+from vertebra.extensions.sqlspec import create_sqlspec_plugin
+
+plugin = create_sqlspec_plugin(db_config, framework="litestar")
+litestar_app = Litestar(route_handlers=[...], plugins=[plugin])
 ```
 
 ## Supported Engines
@@ -266,13 +276,13 @@ Install the `postgres` extra for native PostgreSQL support, including pipelining
 import msgspec
 from vertebra.db.adapters.postgres import (
     AsyncPostgreSQLDriver,
-    PgJson,
+    PgJSON,
     PgParameter,
     PgVector,
     PostgreSQLConfig,
 )
 from vertebra.db.adapters.postgres.embeddings import PostgresEmbeddingPushdown
-from vertebra.embeddings import PushdownEmbedder
+from vertebra.embeddings import DatabaseEmbedder
 
 
 class ArticleRow(msgspec.Struct):
@@ -292,7 +302,7 @@ async with AsyncPostgreSQLDriver(config) as driver:
             "INSERT INTO articles (id, metadata, embedding) VALUES ($1, $2, $3)",
             (
                 1,
-                PgJson({"tier": "prod"}),
+                PgJSON({"tier": "prod"}),
                 PgVector((0.12, 0.48, 0.87), kind="vector"),
             ),
         )
@@ -307,7 +317,7 @@ async with AsyncPostgreSQLDriver(config) as driver:
         (1,),
         schema_type=ArticleRow,
     )
-    embedder = PushdownEmbedder(
+    embedder = DatabaseEmbedder(
         PostgresEmbeddingPushdown(driver, dimensions=768),
         dimensions=768,
     )
@@ -326,7 +336,7 @@ Install the `oracle` extra to connect to Oracle without Instant Client:
 ```python
 import msgspec
 from vertebra.db.adapters.oracle import AsyncOraclePool, OracleConfig
-from vertebra.db.adapters.oracle.config import OracleDrcpConfig
+from vertebra.db.adapters.oracle.config import OracleDRCPConfig
 from vertebra.db.adapters.oracle.notify import OracleNotifyConfig
 from vertebra.db.rls import AsyncTenantConnectionScope, TenantScopeConfig
 
@@ -343,7 +353,7 @@ async with AsyncOraclePool(
         tns_alias="appdb_high",
         user="app_user",
         password="secret",
-        drcp=OracleDrcpConfig(cclass="APP_POOL", purity="SELF"),
+        drcp=OracleDRCPConfig(cclass="APP_POOL", purity="SELF"),
         context_namespace="APP_CTX",
         context_package_proc="APP_SEC.CTX_PKG.SET_TENANT",
         context_clear_proc="APP_SEC.CTX_PKG.CLEAR_TENANT",

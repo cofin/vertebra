@@ -7,7 +7,7 @@ from collections.abc import Callable
 from typing import Any, Final
 from urllib.parse import quote
 
-from vertebra._vertebra import AwsAuroraDsqlDialer, AwsRdsDialer, aws_rds_root_ca_pem
+from vertebra._vertebra import AWSAuroraDSQLDialer, AWSRDSDialer, aws_rds_root_ca_pem
 from vertebra.db.dialer._base import (
     _AsyncTokenDialerMixin,
     _BaseTokenDialerMixin,
@@ -17,20 +17,20 @@ from vertebra.db.dialer._base import (
     validate_dialer_non_empty,
     validate_dialer_port,
 )
-from vertebra.db.driver._aws_auth import AwsAuroraDsqlIamTokenProvider, AwsRdsIamTokenProvider
+from vertebra.db.driver._aws_auth import AWSAuroraDSQLIAMTokenProvider, AWSRDSIAMTokenProvider
 from vertebra.db.driver._cloud_auth import DatabaseTokenProvider
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
-    "AsyncAwsAuroraDsqlDialer",
-    "AsyncAwsRdsDialer",
-    "SyncAwsAuroraDsqlDialer",
-    "SyncAwsRdsDialer",
+    "AsyncAWSAuroraDSQLDialer",
+    "AsyncAWSRDSDialer",
+    "SyncAWSAuroraDSQLDialer",
+    "SyncAWSRDSDialer",
     "aws_rds_root_ca_pem",
 )
 
 
-class _BaseAwsRdsDialer(_BaseTokenDialerMixin):
+class _BaseAWSRDSDialer(_BaseTokenDialerMixin):
     """Shared metadata, RDS Root CA `verify-full` TLS context, and SigV4 IAM token provider wrapper."""
 
     __slots__ = (
@@ -42,20 +42,20 @@ class _BaseAwsRdsDialer(_BaseTokenDialerMixin):
         "_token_provider",
     )
 
-    _native: AwsRdsDialer
+    _native: AWSRDSDialer
     _ca_pem: str | None
     _token_provider: DatabaseTokenProvider
 
     def __init__(
         self,
-        endpoint_host: str | AwsRdsDialer,
+        endpoint_host: str | AWSRDSDialer,
         *,
         port: int | None = None,
         region: str | None = None,
         username: str | None = None,
         database: str | None = None,
         engine: str | None = None,
-        token_provider: AwsRdsIamTokenProvider | DatabaseTokenProvider | None = None,
+        token_provider: AWSRDSIAMTokenProvider | DatabaseTokenProvider | None = None,
         ca_pem: str | None = None,
         access_key_id: str | None = None,
         secret_access_key: str | None = None,
@@ -79,7 +79,7 @@ class _BaseAwsRdsDialer(_BaseTokenDialerMixin):
         provider_user = getattr(token_provider, "username", None) if token_provider is not None else None
         provider_region = getattr(token_provider, "region", None) if token_provider is not None else None
 
-        if isinstance(endpoint_host, AwsRdsDialer):
+        if isinstance(endpoint_host, AWSRDSDialer):
             if port is None and region is None and username is None:
                 native = endpoint_host
             else:
@@ -89,7 +89,7 @@ class _BaseAwsRdsDialer(_BaseTokenDialerMixin):
                     else (str(provider_user) if provider_user else endpoint_host.username)
                 )
                 try:
-                    native = AwsRdsDialer(
+                    native = AWSRDSDialer(
                         endpoint_host.endpoint_host,
                         port=port if port is not None else endpoint_host.port,
                         region=region if region is not None else endpoint_host.region,
@@ -123,7 +123,7 @@ class _BaseAwsRdsDialer(_BaseTokenDialerMixin):
             ):
                 effective_region = _ambient_aws_region()
             try:
-                native = AwsRdsDialer(
+                native = AWSRDSDialer(
                     endpoint_host,
                     port=effective_port,
                     region=effective_region,
@@ -148,7 +148,7 @@ class _BaseAwsRdsDialer(_BaseTokenDialerMixin):
         resolved_provider: DatabaseTokenProvider = (
             token_provider
             if token_provider is not None
-            else AwsRdsIamTokenProvider(
+            else AWSRDSIAMTokenProvider(
                 endpoint_host=native.endpoint_host,
                 port=native.port,
                 region=native.region,
@@ -181,8 +181,8 @@ class _BaseAwsRdsDialer(_BaseTokenDialerMixin):
         )
 
     @property
-    def native_dialer(self) -> AwsRdsDialer:
-        """Return the underlying Rust `AwsRdsDialer` metadata instance."""
+    def native_dialer(self) -> AWSRDSDialer:
+        """Return the underlying Rust `AWSRDSDialer` metadata instance."""
         return self._native
 
     @property
@@ -276,19 +276,19 @@ class _BaseAwsRdsDialer(_BaseTokenDialerMixin):
         return int(raw_port) if raw_port.isascii() and raw_port.isdigit() else None
 
 
-class SyncAwsRdsDialer(_SyncTokenDialerMixin, _BaseAwsRdsDialer):
+class SyncAWSRDSDialer(_SyncTokenDialerMixin, _BaseAWSRDSDialer):
     """Synchronous AWS RDS, Aurora, and RDS Proxy `verify-full` TLS and SigV4 IAM dialer."""
 
     __slots__ = ()
 
 
-class AsyncAwsRdsDialer(_AsyncTokenDialerMixin, _BaseAwsRdsDialer):
+class AsyncAWSRDSDialer(_AsyncTokenDialerMixin, _BaseAWSRDSDialer):
     """Asynchronous AWS RDS, Aurora, and RDS Proxy `verify-full` TLS and SigV4 IAM dialer."""
 
     __slots__ = ()
 
 
-class _BaseAwsAuroraDsqlDialer(_BaseTokenDialerMixin):
+class _BaseAWSAuroraDSQLDialer(_BaseTokenDialerMixin):
     """Shared metadata, WebPKI `verify-full` TLS context, and SigV4 `dsql` token provider wrapper."""
 
     __slots__ = (
@@ -300,19 +300,19 @@ class _BaseAwsAuroraDsqlDialer(_BaseTokenDialerMixin):
         "_username",
     )
 
-    _native: AwsAuroraDsqlDialer
+    _native: AWSAuroraDSQLDialer
     _token_provider: DatabaseTokenProvider
 
     def __init__(
         self,
-        endpoint_host: str | AwsAuroraDsqlDialer,
+        endpoint_host: str | AWSAuroraDSQLDialer,
         *,
         port: int | None = None,
         region: str | None = None,
         admin: bool | None = None,
         username: str | None = None,
         database: str = "postgres",
-        token_provider: AwsAuroraDsqlIamTokenProvider | DatabaseTokenProvider | None = None,
+        token_provider: AWSAuroraDSQLIAMTokenProvider | DatabaseTokenProvider | None = None,
         ca_pem: str | None = None,
         access_key_id: str | None = None,
         secret_access_key: str | None = None,
@@ -335,12 +335,12 @@ class _BaseAwsAuroraDsqlDialer(_BaseTokenDialerMixin):
         provider_region = getattr(token_provider, "region", None) if token_provider is not None else None
         effective_admin = self._resolve_admin(admin, endpoint_host, token_provider)
 
-        if isinstance(endpoint_host, AwsAuroraDsqlDialer):
+        if isinstance(endpoint_host, AWSAuroraDSQLDialer):
             if port is None and region is None:
                 native = endpoint_host
             else:
                 try:
-                    native = AwsAuroraDsqlDialer(
+                    native = AWSAuroraDSQLDialer(
                         endpoint_host.endpoint_host,
                         port=port if port is not None else endpoint_host.port,
                         region=region if region is not None else endpoint_host.region,
@@ -354,7 +354,7 @@ class _BaseAwsAuroraDsqlDialer(_BaseTokenDialerMixin):
             if effective_region is None and not lower_host.endswith(".on.aws") and lower_host != "on.aws":
                 effective_region = _ambient_aws_region()
             try:
-                native = AwsAuroraDsqlDialer(
+                native = AWSAuroraDSQLDialer(
                     endpoint_host,
                     port=port,
                     region=effective_region,
@@ -374,7 +374,7 @@ class _BaseAwsAuroraDsqlDialer(_BaseTokenDialerMixin):
         resolved_provider: DatabaseTokenProvider = (
             token_provider
             if token_provider is not None
-            else AwsAuroraDsqlIamTokenProvider(
+            else AWSAuroraDSQLIAMTokenProvider(
                 hostname=native.hostname,
                 region=native.region,
                 admin=native.admin,
@@ -406,13 +406,13 @@ class _BaseAwsAuroraDsqlDialer(_BaseTokenDialerMixin):
         )
 
     @property
-    def native_dialer(self) -> AwsAuroraDsqlDialer:
-        """Return the underlying Rust `AwsAuroraDsqlDialer` metadata instance."""
+    def native_dialer(self) -> AWSAuroraDSQLDialer:
+        """Return the underlying Rust `AWSAuroraDSQLDialer` metadata instance."""
         return self._native
 
     @property
     def hostname(self) -> str:
-        """Alias for `endpoint_host` matching `AwsAuroraDsqlIamTokenProvider`."""
+        """Alias for `endpoint_host` matching `AWSAuroraDSQLIAMTokenProvider`."""
         return self._native.hostname
 
     @property
@@ -468,7 +468,7 @@ class _BaseAwsAuroraDsqlDialer(_BaseTokenDialerMixin):
     @staticmethod
     def _resolve_admin(
         admin: bool | None,
-        endpoint_host: str | AwsAuroraDsqlDialer,
+        endpoint_host: str | AWSAuroraDSQLDialer,
         token_provider: DatabaseTokenProvider | None,
     ) -> bool:
         """Return the `admin` flag agreed by the argument, a wrapped native dialer, and a DSQL token provider.
@@ -479,9 +479,9 @@ class _BaseAwsAuroraDsqlDialer(_BaseTokenDialerMixin):
         declared: dict[str, bool] = {}
         if admin is not None:
             declared["admin argument"] = admin
-        if isinstance(endpoint_host, AwsAuroraDsqlDialer):
-            declared["wrapped AwsAuroraDsqlDialer"] = endpoint_host.admin
-        if isinstance(token_provider, AwsAuroraDsqlIamTokenProvider):
+        if isinstance(endpoint_host, AWSAuroraDSQLDialer):
+            declared["wrapped AWSAuroraDSQLDialer"] = endpoint_host.admin
+        if isinstance(token_provider, AWSAuroraDSQLIAMTokenProvider):
             declared["token_provider"] = token_provider.admin
         if len(set(declared.values())) > 1:
             detail = ", ".join(f"{source} admin={value}" for source, value in declared.items())
@@ -490,13 +490,13 @@ class _BaseAwsAuroraDsqlDialer(_BaseTokenDialerMixin):
         return next(iter(declared.values()), False)
 
 
-class SyncAwsAuroraDsqlDialer(_SyncTokenDialerMixin, _BaseAwsAuroraDsqlDialer):
+class SyncAWSAuroraDSQLDialer(_SyncTokenDialerMixin, _BaseAWSAuroraDSQLDialer):
     """Synchronous AWS Aurora DSQL `verify-full` TLS and SigV4 IAM dialer."""
 
     __slots__ = ()
 
 
-class AsyncAwsAuroraDsqlDialer(_AsyncTokenDialerMixin, _BaseAwsAuroraDsqlDialer):
+class AsyncAWSAuroraDSQLDialer(_AsyncTokenDialerMixin, _BaseAWSAuroraDSQLDialer):
     """Asynchronous AWS Aurora DSQL `verify-full` TLS and SigV4 IAM dialer."""
 
     __slots__ = ()

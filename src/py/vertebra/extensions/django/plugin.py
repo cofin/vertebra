@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 from vertebra._vertebra import Request, Response, WsgiEnviron, run_wsgi_callable
 from vertebra.extensions.django.config import VertebraConfig
 from vertebra.extensions.django.drf import apply_drf_acceleration
-from vertebra.extensions.django.fastpath import FastPath, dispatch_django_direct, http_status_line
+from vertebra.extensions.django.fastpath import DirectRouteDispatcher, dispatch_django_direct, http_status_line
 from vertebra.extensions.django.mcp import ToolRegistry, WsgiMCPApp, attach_mcp_routes, dispatch_mcp_request
 from vertebra.extensions.django.ninja import apply_ninja_acceleration
 from vertebra.extensions.django.offload import offload_middlewares
@@ -60,7 +60,7 @@ class VertebraPlugin:
         self._settings = settings
         self._wsgi_app = wsgi_app
         self._compiler: RouteCompiler | None = None
-        self._fastpath: FastPath | None = None
+        self._fastpath: DirectRouteDispatcher | None = None
         self._offload_bundle: OffloadPlan | None = None
         self._openapi_schema: dict[str, Any] | None = None
         self._mcp_registry: ToolRegistry | None = None
@@ -86,13 +86,13 @@ class VertebraPlugin:
         return self._compiler.router if self._compiler is not None else None
 
     @property
-    def fastpath(self) -> FastPath | None:
-        """``FastPath`` dispatcher."""
+    def fastpath(self) -> DirectRouteDispatcher | None:
+        """``DirectRouteDispatcher`` dispatcher."""
         return self._fastpath
 
     @property
-    def __vertebra_fastpath__(self) -> FastPath | None:
-        """``FastPath`` dispatcher exposed via the canonical attachment attribute."""
+    def __vertebra_fastpath__(self) -> DirectRouteDispatcher | None:
+        """``DirectRouteDispatcher`` dispatcher exposed via the canonical attachment attribute."""
         return self._fastpath
 
     @property
@@ -150,7 +150,7 @@ class VertebraPlugin:
                 compiler.compile_urlconf(self._config.root_urlconf)
             self._compiler = compiler
             if self._config.enable_fastpath:
-                self._fastpath = FastPath(compiler)
+                self._fastpath = DirectRouteDispatcher(compiler)
 
         if self._config.accelerate_drf and active_settings is not None:
             apply_drf_acceleration(active_settings)

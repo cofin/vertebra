@@ -25,8 +25,8 @@ if TYPE_CHECKING:
 
 __all__ = (
     "MemoryStore",
+    "ObjectKVStore",
     "ObjectStoreFileSystemAdapter",
-    "ObjectStoreLitestarStore",
     "RedisStore",
     "ResponseCacheStore",
     "ValkeyStore",
@@ -458,7 +458,7 @@ class _ResponseCacheStoreImpl(_MemoryStoreImpl):
     __slots__ = ()
 
 
-class _ObjectStoreLitestarStoreImpl:
+class _ObjectKVStoreImpl:
     """Litestar key/value store with persistent, versioned wall-clock expiration."""
 
     __slots__ = ("_prefix", "_store")
@@ -469,11 +469,11 @@ class _ObjectStoreLitestarStoreImpl:
         if namespace is not None:
             self._prefix += validate_identifier(namespace, "namespace", allow_dots=False, allow_hyphens=True) + "/"
 
-    def with_namespace(self, namespace: str) -> ObjectStoreLitestarStore:
+    def with_namespace(self, namespace: str) -> ObjectKVStore:
         """Return an isolated child sharing this store's backend."""
         child = type(self)(self._store, namespace=namespace)
         child._prefix = self._prefix + child._prefix.removeprefix("vertebra-store/")
-        return cast("ObjectStoreLitestarStore", child)
+        return cast("ObjectKVStore", child)
 
     async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
         """Store bytes and their optional deadline in one authoritative envelope."""
@@ -565,7 +565,7 @@ if TYPE_CHECKING:
     class ResponseCacheStore(_ResponseCacheStoreImpl, MemoryStore):
         """Litestar response cache store backed by AsyncCacheStore fast memory/SHM cache."""
 
-    class ObjectStoreLitestarStore(_ObjectStoreLitestarStoreImpl, _LitestarStore):
+    class ObjectKVStore(_ObjectKVStoreImpl, _LitestarStore):
         """Litestar key/value store with persistent, versioned wall-clock expiration."""
 
 
@@ -593,8 +593,8 @@ __getattr__, __dir__ = make_host_binder(
             package="litestar",
             slots=(),
         ),
-        "ObjectStoreLitestarStore": HostBindingSpec(
-            impl_cls=_ObjectStoreLitestarStoreImpl,
+        "ObjectKVStore": HostBindingSpec(
+            impl_cls=_ObjectKVStoreImpl,
             host_module="litestar.stores.base",
             host_attr="Store",
             package="litestar",

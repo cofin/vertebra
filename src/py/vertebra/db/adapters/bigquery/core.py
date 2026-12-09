@@ -14,7 +14,7 @@ from vertebra.db.adapters.bigquery.config import (
     BigQueryDryRunResult,
 )
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, write_arrow_shm
-from vertebra.db.driver._gcp import ArrowArrayCapsuleProxy, ArrowStreamCapsuleProxy, hydrate_query_rows
+from vertebra.db.driver._gcp import ArrowArrayView, ArrowStreamView, hydrate_query_rows
 from vertebra.telemetry.db_propagation import SqlTracePropagator
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import ImproperConfigurationError
@@ -308,7 +308,7 @@ class BigQueryCore:
         if pa is not None:
             if type(data).__name__ == "PyCapsule":
                 return cls._serialize_pyarrow_for_append(
-                    pa, pa.RecordBatchReader.from_stream(ArrowStreamCapsuleProxy(data)).read_all()
+                    pa, pa.RecordBatchReader.from_stream(ArrowStreamView(data)).read_all()
                 )
             if (
                 isinstance(data, tuple)
@@ -316,7 +316,7 @@ class BigQueryCore:
                 and type(data[0]).__name__ == "PyCapsule"
                 and type(data[1]).__name__ == "PyCapsule"
             ):
-                return cls._serialize_pyarrow_for_append(pa, pa.table(ArrowArrayCapsuleProxy(data)))
+                return cls._serialize_pyarrow_for_append(pa, pa.table(ArrowArrayView(data)))
             if hasattr(data, "schema") and (hasattr(data, "to_batches") or isinstance(data, pa.RecordBatch)):
                 return cls._serialize_pyarrow_for_append(pa, data)
             if hasattr(data, "__arrow_c_stream__"):

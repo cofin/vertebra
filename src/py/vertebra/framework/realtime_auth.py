@@ -10,7 +10,7 @@ import re
 import secrets
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, Protocol
+from typing import TYPE_CHECKING, Annotated, Any, Protocol, cast
 from urllib.parse import urlsplit
 
 import anyio
@@ -20,7 +20,7 @@ from vertebra._vertebra import realtime_grant_put
 from vertebra.framework._expiry import ExpiringStore
 from vertebra.framework._plugins import InitPlugin
 from vertebra.framework.di import Provider
-from vertebra.framework.live import LiveStateRoom, StateOpcode
+from vertebra.framework.live import LiveStateRoom, StateDeltaFrame, StateOpcode
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext
 from vertebra.framework.security.websocket import (
     WebSocketCloseCodes,
@@ -30,6 +30,7 @@ from vertebra.framework.security.websocket import (
 )
 from vertebra.server._channels import pubsub_publish
 from vertebra.server._offload import CorsOffloadSpec, evaluate_cors_preflight, evaluate_cors_response_headers
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, decode_msgpack, encode_json_bytes, encode_msgpack_bytes
 
 if TYPE_CHECKING:
@@ -200,6 +201,7 @@ class RoomSocket(msgspec.Struct, frozen=True, gc=False):
     context: SecurityContext
     session: RealtimeSession
     topic: str
+    viewer_channel: str | None = None
 
     def __repr__(self) -> str:
         """Omit the principal and request headers from diagnostics."""
@@ -222,7 +224,9 @@ class LiveStateTicketMount:
         authenticate: _Authenticate,
         resolve_room: _ResolveRoom,
         socket_authenticate: _Authenticate | None = None,
-        subscribe: Callable[[LiveStateRoom], AsyncIterator[bytes]] | None = None,
+        subscribe: Callable[[LiveStateRoom], AsyncIterator[bytes]]
+        | Callable[[LiveStateRoom, str], AsyncIterator[bytes]]
+        | None = None,
         protocols: tuple[str, ...] = (),
         ticket_ttl: float = 30,
         recheck_seconds: float = 30,
@@ -242,7 +246,7 @@ class LiveStateTicketMount:
             authenticate: Resolves a bearer credential to a session on the ticket POST.
             resolve_room: Returns the room a security context may join, or `None`.
             socket_authenticate: Resolves socket credentials when no ticket is offered.
-            subscribe: Room publication stream for the ASGI WebSocket path.
+            subscribe: Room or viewer-channel publication stream for the ASGI WebSocket path.
             protocols: Application subprotocols, in server preference order.
             ticket_ttl: Ticket lifetime in seconds, at most 300.
             recheck_seconds: Interval between room authorization rechecks.
@@ -281,6 +285,7 @@ class LiveStateTicketMount:
         self._socket_authenticate = socket_authenticate
         self._resolve_room = resolve_room
         self._subscribe = subscribe
+        self._subscribe_accepts_channel = _subscribe_accepts_channel(subscribe) if subscribe is not None else False
         self._protocols = (*protocols, LIVE_STATE_PROTOCOL)
         self._ticket_ttl = ticket_ttl
         self._recheck_seconds = recheck_seconds
@@ -398,43 +403,93 @@ class LiveStateTicketMount:
         room = await self._authorized_room(context, topic)
         if room is None or not _active(realtime_session, self._clock()):
             return 403
-        return RoomSocket(room=room, context=context, session=realtime_session, topic=topic)
+        viewer_channel = room.attach_viewer(realtime_session.principal)
+        return RoomSocket(
+            room=room,
+            context=context,
+            session=realtime_session,
+            topic=topic,
+            viewer_channel=viewer_channel,
+        )
+
+    def close_socket(self, socket: RoomSocket) -> None:
+        """Detach the viewer subscription recorded when the socket opened."""
+        channel = (
+            socket.viewer_channel
+            if socket.viewer_channel is not None
+            else socket.room.viewer_channel(socket.context.principal)
+        )
+        socket.room.detach_viewer(channel)
 
     async def socket_frame(self, socket: RoomSocket, payload: bytes) -> tuple[list[bytes], list[bytes]]:
         """Handle one client frame and split the replies into direct sends and room publications.
 
         A room with a publish function has already published its frames, so only rooms without
-        one return publications.
+        one return publications. Projected rooms attached to an ingress publish per-viewer
+        frames through `self.publish` when no explicit room publisher is configured.
 
         Raises:
             ValueError: When the frame is malformed.
         """
-        frames = await socket.room.handle_client_frame(payload)
-        direct: list[bytes] = []
-        publications: list[bytes] = []
-        publish = not socket.room.has_publisher
+        if not socket.room.is_projected:
+            frames = await socket.room.handle_client_frame(payload)
+            direct: list[bytes] = []
+            publications: list[bytes] = []
+            publish = not socket.room.has_publisher
+            for frame in frames:
+                if _is_direct_frame(frame):
+                    direct.append(frame)
+                elif publish:
+                    publications.append(frame)
+            return direct, publications
+        if socket.room.has_publisher:
+            frames = await socket.room.handle_client_frame(payload, principal=socket.context.principal)
+            return [frame for frame in frames if _is_direct_frame(frame)], []
+        publish_fn = self.publish if self._ingress_prefix is not None else None
+        frames = await socket.room.handle_client_frame(
+            payload,
+            principal=socket.context.principal,
+            publish_fn=publish_fn,
+        )
+        if publish_fn is not None:
+            return [frame for frame in frames if _is_direct_frame(frame)], []
+        direct = []
+        publications = []
         for frame in frames:
             if _is_direct_frame(frame):
                 direct.append(frame)
-            elif publish:
+            else:
                 publications.append(frame)
         return direct, publications
 
     async def recheck_socket(self, socket: RoomSocket) -> bool:
-        """Return whether the session is active, matches epoch, and still grants a room with the same channel."""
+        """Return whether the session is active, matches epoch, and keeps the same room and viewer channel."""
         if not _active(socket.session, self._clock()):
             return False
         if await self._check_security_epoch(socket.session) is not None:
             return False
-        return _same_room(socket.room, await self._authorized_room(socket.context, socket.topic))
+        resolved = await self._authorized_room(socket.context, socket.topic)
+        if resolved is None or not _same_room(socket.room, resolved):
+            return False
+        expected_channel = (
+            socket.viewer_channel
+            if socket.viewer_channel is not None
+            else socket.room.viewer_channel(socket.context.principal)
+        )
+        return resolved.viewer_channel(socket.context.principal) == expected_channel
 
     def room_topic(self, socket: RoomSocket) -> str:
-        """Return the private ingress pub/sub topic of the socket's room.
+        """Return the private ingress pub/sub topic of the socket's room or viewer channel.
 
         Raises:
             RuntimeError: When the mount is not attached to a Vertebra ingress.
         """
-        return self._room_topic(socket.room.channel)
+        channel = (
+            socket.viewer_channel
+            if socket.viewer_channel is not None
+            else socket.room.viewer_channel(socket.context.principal)
+        )
+        return self._room_topic(channel)
 
     async def _http(self, scope: _Message, root: str, path: str, receive: _Receive, send: _Send) -> None:
         upgrade = _upgrade_headers(scope)
@@ -580,38 +635,70 @@ class LiveStateTicketMount:
         if room is None or not _active(session, self._clock()):
             await _deny(scope, send, 403, close_codes=self._close_codes)
             return
+        if (
+            self._subscribe is not None
+            and not self._subscribe_accepts_channel
+            and room.is_projected
+            and room.has_publisher
+        ):
+            msg = (
+                "Projected LiveStateRoom with publish_fn requires a two-argument "
+                "subscribe(room, viewer_channel) callback"
+            )
+            raise ImproperConfigurationError(msg)
         await send({"type": "websocket.accept", "subprotocol": protocol})
+        viewer_channel = room.attach_viewer(session.principal)
         revoked_status: int | None = None
-        with anyio.move_on_after(max(0, session.expires_at - self._clock())) as validity:
-            async with anyio.create_task_group() as tasks:
+        try:
+            with anyio.move_on_after(max(0, session.expires_at - self._clock())) as validity:
+                async with anyio.create_task_group() as tasks:
 
-                async def watch_authority() -> None:
-                    nonlocal revoked_status
-                    while True:
-                        await anyio.sleep(self._recheck_seconds)
-                        recheck_epoch = await self._check_security_epoch(session)
-                        if recheck_epoch is not None:
-                            revoked_status = recheck_epoch
-                            tasks.cancel_scope.cancel()
-                            return
-                        if not _same_room(room, await self._authorized_room(context, topic)):
-                            revoked_status = 403
-                            tasks.cancel_scope.cancel()
-                            return
+                    async def watch_authority() -> None:
+                        nonlocal revoked_status
+                        while True:
+                            await anyio.sleep(self._recheck_seconds)
+                            recheck_epoch = await self._check_security_epoch(session)
+                            if recheck_epoch is not None:
+                                revoked_status = recheck_epoch
+                                tasks.cancel_scope.cancel()
+                                return
+                            resolved = await self._authorized_room(context, topic)
+                            if (
+                                resolved is None
+                                or not _same_room(room, resolved)
+                                or resolved.viewer_channel(session.principal) != viewer_channel
+                            ):
+                                revoked_status = 403
+                                tasks.cancel_scope.cancel()
+                                return
 
-                tasks.start_soon(watch_authority)
-                if self._subscribe is not None:
-                    tasks.start_soon(self._forward_publications, room, send)
-                try:
-                    await self._handle_frames(room, receive, send)
-                finally:
-                    tasks.cancel_scope.cancel()
+                    tasks.start_soon(watch_authority)
+                    if self._subscribe is not None:
+                        tasks.start_soon(
+                            self._forward_publications,
+                            room,
+                            send,
+                            viewer_channel,
+                            session.principal,
+                        )
+                    try:
+                        await self._handle_frames(room, session.principal, receive, send)
+                    finally:
+                        tasks.cancel_scope.cancel()
+        finally:
+            room.detach_viewer(viewer_channel)
         if revoked_status is not None:
             await send({"type": "websocket.close", "code": _status_to_close_code(revoked_status, self._close_codes)})
         elif validity.cancelled_caught:
             await send({"type": "websocket.close", "code": _status_to_close_code(401, self._close_codes)})
 
-    async def _handle_frames(self, room: LiveStateRoom, receive: _Receive, send: _Send) -> None:
+    async def _handle_frames(
+        self,
+        room: LiveStateRoom,
+        principal: Principal,
+        receive: _Receive,
+        send: _Send,
+    ) -> None:
         while True:
             event = await receive()
             if event["type"] == "websocket.disconnect":
@@ -621,7 +708,11 @@ class LiveStateTicketMount:
                 await send({"type": "websocket.close", "code": 1003})
                 return
             try:
-                frames = await room.handle_client_frame(payload)
+                frames = (
+                    await room.handle_client_frame(payload, principal=principal)
+                    if room.is_projected
+                    else await room.handle_client_frame(payload)
+                )
             except ValueError:
                 await send({"type": "websocket.close", "code": 1007})
                 return
@@ -629,10 +720,30 @@ class LiveStateTicketMount:
                 if self._subscribe is None or _is_direct_frame(frame):
                     await send({"type": "websocket.send", "bytes": frame})
 
-    async def _forward_publications(self, room: LiveStateRoom, send: _Send) -> None:
-        if self._subscribe is not None:
-            async for payload in self._subscribe(room):
+    async def _forward_publications(
+        self,
+        room: LiveStateRoom,
+        send: _Send,
+        viewer_channel: str | None = None,
+        principal: Principal | None = None,
+    ) -> None:
+        if self._subscribe is None:
+            return
+        if self._subscribe_accepts_channel:
+            channel = viewer_channel if viewer_channel is not None else room.viewer_channel(principal)
+            channel_subscribe = cast("_ChannelSubscribe", self._subscribe)
+            async for payload in channel_subscribe(room, channel):
                 await send({"type": "websocket.send", "bytes": payload})
+            return
+        room_subscribe = cast("_RoomSubscribe", self._subscribe)
+        if not room.is_projected:
+            async for payload in room_subscribe(room):
+                await send({"type": "websocket.send", "bytes": payload})
+            return
+        async for payload in room_subscribe(room):
+            projected = room.project_frame(StateDeltaFrame.decode(payload), principal)
+            if projected is not None:
+                await send({"type": "websocket.send", "bytes": projected.encode()})
 
     async def _check_security_epoch(self, session: RealtimeSession) -> int | None:
         if self._current_security_epoch is None:
@@ -735,6 +846,9 @@ type _Send = Callable[[_Message], Awaitable[None]]
 type _Authenticate = Callable[[Mapping[str, str]], Awaitable["RealtimeSession | None"]]
 type _ResolveRoom = Callable[[SecurityContext, str], Awaitable[LiveStateRoom | None]]
 type _SecurityEpochLookup = Callable[[str], Awaitable[int | None] | int | None]
+type _RoomSubscribe = Callable[[LiveStateRoom], AsyncIterator[bytes]]
+type _ChannelSubscribe = Callable[[LiveStateRoom, str], AsyncIterator[bytes]]
+type _Subscribe = _RoomSubscribe | _ChannelSubscribe
 
 
 class _TicketRequest(msgspec.Struct, frozen=True, gc=False, forbid_unknown_fields=True):
@@ -810,6 +924,18 @@ def _split_headers(pairs: Iterable[tuple[str, str]]) -> _UpgradeHeaders:
         elif name != "sec-websocket-protocol":
             fields[name] = value
     return _UpgradeHeaders(origin, authorization or "", cookie, fields)
+
+
+def _subscribe_accepts_channel(subscribe: _Subscribe) -> bool:
+    positional = 0
+    for param in inspect.signature(subscribe).parameters.values():
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            positional += 1
+            if positional >= 2:
+                return True
+    return False
 
 
 def _is_direct_frame(frame: bytes) -> bool:

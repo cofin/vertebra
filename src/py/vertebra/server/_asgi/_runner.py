@@ -338,7 +338,7 @@ class AsgiRunner:
 
     @property
     def __vertebra_fastpath_attached__(self) -> bool:
-        """Return True when a zero-copy FastPath wrapper is attached to this runner."""
+        """Return True when a zero-copy DirectRouteDispatcher wrapper is attached to this runner."""
         return bool(
             getattr(self._dispatch_app, "__vertebra_fastpath_attached__", False)
             or getattr(self._app, "__vertebra_fastpath_attached__", False)

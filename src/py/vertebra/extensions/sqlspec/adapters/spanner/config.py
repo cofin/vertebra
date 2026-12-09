@@ -38,7 +38,7 @@ from vertebra.extensions.sqlspec.adapters.spanner._typing import (
 )
 from vertebra.extensions.sqlspec.adapters.spanner.core import (
     ADAPTER_NAME,
-    SpannerConnectionShim,
+    SpannerConnection,
     default_statement_config,
     normalize_spanner_dialect,
     resolve_spanner_config,
@@ -100,8 +100,8 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](_Ada
         package="litestar",
     )
     _SIGNATURE_NAMESPACE_TYPES: ClassVar[dict[str, Any]] = {
+        "SpannerConnection": SpannerConnection,
         "SpannerConnectionParams": SpannerConnectionParams,
-        "SpannerConnectionShim": SpannerConnectionShim,
         "SpannerDriverFeatures": SpannerDriverFeatures,
         "SpannerPoolParams": SpannerPoolParams,
     }
@@ -589,7 +589,7 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](_Ada
 
 class SpannerSyncConfig(
     _SpannerConfigMixin[SpannerSyncDriver],
-    SyncAdapterConfig[SpannerConfig, SpannerConnectionShim, SyncSpannerDriver, SpannerSyncDriver],
+    SyncAdapterConfig[SpannerConfig, SpannerConnection, SyncSpannerDriver, SpannerSyncDriver],
 ):
     """Synchronous SQLSpec adapter configuration for Cloud Spanner GoogleSQL and Spangres."""
 
@@ -632,9 +632,9 @@ class SpannerSyncConfig(
         _cached_core: SyncSpannerDriver | None
 
     def create_connection(self) -> Any:
-        """Return a ``SpannerConnectionShim`` over the synchronous core driver."""
+        """Return a ``SpannerConnection`` over the synchronous core driver."""
         core = self._resolve_core_driver()
-        return SpannerConnectionShim(core) if isinstance(core, SyncSpannerDriver) else core
+        return SpannerConnection(core) if isinstance(core, SyncSpannerDriver) else core
 
     def provide_session(
         self,
@@ -681,7 +681,7 @@ class SpannerSyncConfig(
         """Return the active synchronous native Spanner driver, instantiating one lazily when needed."""
         conn: object = self.connection_instance
         if conn is not None:
-            if isinstance(conn, SpannerConnectionShim):
+            if isinstance(conn, SpannerConnection):
                 return conn.driver
             return conn
         if self._cached_core is None:
@@ -691,7 +691,7 @@ class SpannerSyncConfig(
 
 class SpannerAsyncConfig(
     _SpannerConfigMixin[SpannerAsyncDriver],
-    AsyncAdapterConfig[SpannerConfig, SpannerConnectionShim, AsyncSpannerDriver, SpannerAsyncDriver],
+    AsyncAdapterConfig[SpannerConfig, SpannerConnection, AsyncSpannerDriver, SpannerAsyncDriver],
 ):
     """Asynchronous SQLSpec adapter configuration for Cloud Spanner GoogleSQL and Spangres."""
 
@@ -736,9 +736,9 @@ class SpannerAsyncConfig(
         _cached_sync_core: SyncSpannerDriver | None
 
     def create_connection(self) -> Any:
-        """Return a ``SpannerConnectionShim`` for synchronous SQLSpec tooling."""
+        """Return a ``SpannerConnection`` for synchronous SQLSpec tooling."""
         core = self._resolve_sync_core_driver()
-        return SpannerConnectionShim(core) if isinstance(core, SyncSpannerDriver) else core
+        return SpannerConnection(core) if isinstance(core, SyncSpannerDriver) else core
 
     def provide_session(
         self,
@@ -791,7 +791,7 @@ class SpannerAsyncConfig(
 
     def _adapt_async_connection(self, conn: Any) -> Any:
         """Wrap synchronous Spanner drivers in an async thread-offloading proxy when supplied to async config."""
-        if isinstance(conn, SpannerConnectionShim):
+        if isinstance(conn, SpannerConnection):
             return _SyncSpannerAsyncProxy(conn.driver)
         if isinstance(conn, SyncSpannerDriver):
             return _SyncSpannerAsyncProxy(conn)
@@ -810,7 +810,7 @@ class SpannerAsyncConfig(
         conn: object = self.connection_instance
         if isinstance(conn, SyncSpannerDriver):
             return conn
-        if isinstance(conn, SpannerConnectionShim):
+        if isinstance(conn, SpannerConnection):
             return conn.driver
         if self._cached_sync_core is None:
             self._cached_sync_core = SyncSpannerDriver(self.resolve_spanner_config())

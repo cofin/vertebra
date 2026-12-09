@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Any, Self
 from anyio import CancelScope
 
 from vertebra._vertebra import InterfaceError
-from vertebra.db.adapters.db2._base import _Db2DriverBase
-from vertebra.db.adapters.db2.config import Db2Config, resolve_driver_config
-from vertebra.db.adapters.db2.core import Db2Core
+from vertebra.db.adapters.db2._base import _DB2DriverBase
+from vertebra.db.adapters.db2.config import DB2Config, resolve_driver_config
+from vertebra.db.adapters.db2.core import DB2Core
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.utils.schema import to_value_type
@@ -18,49 +18,49 @@ from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from vertebra._db2 import (
-        AsyncDb2Client,
-        AsyncDb2Cursor,
-        AsyncDb2LobReader,
+        AsyncDB2Client,
+        AsyncDB2Cursor,
+        AsyncDB2LobReader,
     )
     from vertebra._db2 import (
-        AsyncDb2Pool as NativeAsyncDb2Pool,
+        AsyncDB2Pool as NativeAsyncDB2Pool,
     )
     from vertebra.db.driver._common import DriverBroker
 
 __all__ = (
-    "AsyncDb2Driver",
-    "AsyncDb2Pool",
+    "AsyncDB2Driver",
+    "AsyncDB2Pool",
 )
 
 
-class AsyncDb2Pool:
-    """Asynchronous physical IBM Db2 connection pool backed by ``vertebra._db2.AsyncDb2Pool``."""
+class AsyncDB2Pool:
+    """Asynchronous physical IBM Db2 connection pool backed by ``vertebra._db2.AsyncDB2Pool``."""
 
     __slots__ = ("_config", "_pool")
 
-    _config: Db2Config
-    _pool: NativeAsyncDb2Pool
+    _config: DB2Config
+    _pool: NativeAsyncDB2Pool
 
     def __init__(
         self,
-        config: Db2Config | str | None = None,
+        config: DB2Config | str | None = None,
         *,
-        native_pool: NativeAsyncDb2Pool | None = None,
+        native_pool: NativeAsyncDB2Pool | None = None,
         **overrides: Any,
     ) -> None:
         """Create an asynchronous Db2 connection pool from ``config`` or an injected native pool."""
         resolved = resolve_driver_config(config, overrides)
         self._config = resolved
-        self._pool = native_pool if native_pool is not None else Db2Core.create_async_rust_pool(resolved)
+        self._pool = native_pool if native_pool is not None else DB2Core.create_async_rust_pool(resolved)
 
     @property
-    def config(self) -> Db2Config:
-        """Return the ``Db2Config`` governing this pool."""
+    def config(self) -> DB2Config:
+        """Return the ``DB2Config`` governing this pool."""
         return self._config
 
     @property
-    def native_pool(self) -> NativeAsyncDb2Pool:
-        """Return the underlying native ``AsyncDb2Pool`` instance."""
+    def native_pool(self) -> NativeAsyncDB2Pool:
+        """Return the underlying native ``AsyncDB2Pool`` instance."""
         return self._pool
 
     @property
@@ -101,14 +101,14 @@ class AsyncDb2Pool:
         """Close the pool upon exiting the asynchronous context."""
         await self.close()
 
-    async def acquire(self, *, broker: DriverBroker | None = None) -> AsyncDb2Driver:
-        """Borrow a pooled connection and return an ``AsyncDb2Driver`` bound to this pool."""
+    async def acquire(self, *, broker: DriverBroker | None = None) -> AsyncDB2Driver:
+        """Borrow a pooled connection and return an ``AsyncDB2Driver`` bound to this pool."""
         if self._pool.closed:
-            msg = "AsyncDb2Pool is closed"
+            msg = "AsyncDB2Pool is closed"
             raise InterfaceError(msg)
         resolved_broker = broker if broker is not None else self._config.broker
         client = await self._pool.acquire()
-        driver = AsyncDb2Driver(self._config, broker=resolved_broker, client=client, pool=self)
+        driver = AsyncDB2Driver(self._config, broker=resolved_broker, client=client, pool=self)
         if driver.broker is not None:
             try:
                 await driver._attach_checkout_lease_async(client)
@@ -118,8 +118,8 @@ class AsyncDb2Pool:
                 raise
         return driver
 
-    async def release(self, driver: AsyncDb2Driver) -> None:
-        """Return a borrowed ``AsyncDb2Driver`` connection back to the pool."""
+    async def release(self, driver: AsyncDB2Driver) -> None:
+        """Return a borrowed ``AsyncDB2Driver`` connection back to the pool."""
         await driver.close()
 
     async def close(self) -> None:
@@ -127,13 +127,13 @@ class AsyncDb2Pool:
         with CancelScope(shield=True):
             await self._pool.close()
 
-    async def _release_client(self, client: AsyncDb2Client) -> None:
+    async def _release_client(self, client: AsyncDB2Client) -> None:
         """Return a native client back to the underlying pool."""
         await self._pool.release(client)
 
 
-class AsyncDb2Driver(_Db2DriverBase["AsyncDb2Client"], AsyncDatabaseDriver[Db2Config]):
-    """Asynchronous IBM Db2 LUW DRDA driver backed by ``vertebra._db2.AsyncDb2Client``."""
+class AsyncDB2Driver(_DB2DriverBase["AsyncDB2Client"], AsyncDatabaseDriver[DB2Config]):
+    """Asynchronous IBM Db2 LUW DRDA driver backed by ``vertebra._db2.AsyncDB2Client``."""
 
     __slots__ = (
         "_client",
@@ -142,18 +142,18 @@ class AsyncDb2Driver(_Db2DriverBase["AsyncDb2Client"], AsyncDatabaseDriver[Db2Co
         "_pool",
     )
 
-    _client: AsyncDb2Client | None
+    _client: AsyncDB2Client | None
     _in_transaction: bool
     _owns_pool: bool
-    _pool: AsyncDb2Pool | None
+    _pool: AsyncDB2Pool | None
 
     def __init__(
         self,
-        config: Db2Config | str | None = None,
+        config: DB2Config | str | None = None,
         *,
         broker: DriverBroker | None = None,
-        client: AsyncDb2Client | None = None,
-        pool: AsyncDb2Pool | None = None,
+        client: AsyncDB2Client | None = None,
+        pool: AsyncDB2Pool | None = None,
         **overrides: Any,
     ) -> None:
         """Initialize an asynchronous Db2 driver without performing network I/O."""
@@ -161,12 +161,12 @@ class AsyncDb2Driver(_Db2DriverBase["AsyncDb2Client"], AsyncDatabaseDriver[Db2Co
         super().__init__(resolved, broker=broker, client=client, pool=pool, owns_pool=False)
 
     async def connect(self) -> Self:
-        """Ensure the native ``AsyncDb2Client`` is connected and attach any configured broker lease."""
+        """Ensure the native ``AsyncDB2Client`` is connected and attach any configured broker lease."""
         self._check_not_closed()
         existing = self._client
         if existing is None or existing.closed:
             created = True
-            client = Db2Core.create_async_rust_client(self.config)
+            client = DB2Core.create_async_rust_client(self.config)
             self._client = client
         else:
             created = False
@@ -210,8 +210,8 @@ class AsyncDb2Driver(_Db2DriverBase["AsyncDb2Client"], AsyncDatabaseDriver[Db2Co
             else:
                 await client.close()
 
-    def cursor(self, *, lazy_begin: bool = False) -> AsyncDb2Cursor:
-        """Return a native PEP 249 ``AsyncDb2Cursor`` bound to this driver's client."""
+    def cursor(self, *, lazy_begin: bool = False) -> AsyncDB2Cursor:
+        """Return a native PEP 249 ``AsyncDB2Cursor`` bound to this driver's client."""
         return self._ensure_client_sync().cursor(lazy_begin=lazy_begin)
 
     async def execute(
@@ -371,8 +371,8 @@ class AsyncDb2Driver(_Db2DriverBase["AsyncDb2Client"], AsyncDatabaseDriver[Db2Co
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
         *,
         column_index: int = 0,
-    ) -> AsyncDb2LobReader:
-        """Open an asynchronous progressive ``AsyncDb2LobReader`` for ``column_index``."""
+    ) -> AsyncDB2LobReader:
+        """Open an asynchronous progressive ``AsyncDB2LobReader`` for ``column_index``."""
         client = await self._ensure_client()
         return await client.stream_lob(sql, parameters, column_index)
 
@@ -382,12 +382,12 @@ class AsyncDb2Driver(_Db2DriverBase["AsyncDb2Client"], AsyncDatabaseDriver[Db2Co
         if self._client is not None:
             self._client.cancel()
 
-    async def _ensure_client(self) -> AsyncDb2Client:
+    async def _ensure_client(self) -> AsyncDB2Client:
         """Return an open native client, creating it lazily and attaching any broker lease."""
         self._check_not_closed()
         client = self._client
         if client is None:
-            client = Db2Core.create_async_rust_client(self.config)
+            client = DB2Core.create_async_rust_client(self.config)
             self._client = client
             if self._broker is not None:
                 try:
@@ -403,12 +403,12 @@ class AsyncDb2Driver(_Db2DriverBase["AsyncDb2Client"], AsyncDatabaseDriver[Db2Co
             raise InterfaceError(msg)
         return client
 
-    def _ensure_client_sync(self) -> AsyncDb2Client:
+    def _ensure_client_sync(self) -> AsyncDB2Client:
         """Return an open native client for synchronous handle creation (``cursor()``)."""
         self._check_not_closed()
         client = self._client
         if client is None:
-            client = Db2Core.create_async_rust_client(self.config)
+            client = DB2Core.create_async_rust_client(self.config)
             self._client = client
             return client
         if client.closed:

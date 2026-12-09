@@ -258,7 +258,7 @@ pub async fn await_pending_python_token(mut rx: PendingPythonTokenRx) -> Result<
 
 #[cfg(feature = "pyo3")]
 #[pyclass(
-    name = "_RespTokenDoneCallback",
+    name = "_TokenDoneCallback",
     module = "vertebra._valkey",
     frozen,
     immutable_type

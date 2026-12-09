@@ -68,7 +68,7 @@ from vertebra.extensions.sqlspec.adapters.spanner import (
     SpannerAsyncConfig,
     SpannerAsyncDataDictionary,
     SpannerAsyncDriver,
-    SpannerConnectionShim,
+    SpannerConnection,
     SpannerEventQueueStore,
     SpannerLitestarStore,
     SpannerSyncADKArtifactStore,
@@ -107,7 +107,7 @@ class _ClosableFakeAsyncSpannerClient(FakeAsyncSpannerClient):
 
 
 def test_spanner_sync_config_sessions_connection_shim_and_data_dictionary() -> None:
-    """Verify SpannerSyncConfig ReadOnly vs ReadWrite sessions, SpannerConnectionShim, and SpannerDataDictionary."""
+    """Verify SpannerSyncConfig ReadOnly vs ReadWrite sessions, SpannerConnection, and SpannerDataDictionary."""
     core_driver = SyncSpannerDriver(
         SpannerConfig(
             project_id="test-proj",
@@ -948,7 +948,7 @@ def test_spanner_lazy_exports_and_no_adk_eager_import() -> None:
 def test_spanner_and_spangres_config_and_store_resolution() -> None:
     """Verify GoogleSQL and Spangres SQLSpec dialect wiring, adapter resolution, and shim unwrapping."""
     native = _RecordingSpannerSyncNative(dialect="googlesql")
-    shim = SpannerConnectionShim(cast("Any", native))
+    shim = SpannerConnection(cast("Any", native))
     assert shim.project_id == "proj-spanner"
     assert shim.database_path == "projects/proj-spanner/instances/inst-spanner/databases/db-spanner"
 

@@ -465,7 +465,7 @@ class R2Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         native_mod = import_optional("vertebra._storage")
         if native_mod is None:
             raise MissingDependencyError("vertebra._storage", install_package="vertebra-storage", extra="storage")
-        return [bytes(part) for part in native_mod.py_chunk_r2_uniform_parts(raw, part_size)]
+        return [bytes(part) for part in native_mod.chunk_r2_uniform_parts(raw, part_size)]
 
     def resolved_endpoint(self) -> str:
         """Resolve the Cloudflare R2 jurisdiction or custom endpoint URL."""

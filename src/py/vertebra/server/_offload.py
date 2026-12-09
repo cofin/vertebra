@@ -65,6 +65,10 @@ class StaticMountOffloadSpec(msgspec.Struct, frozen=True):
     send_as_attachment: bool
     headers: dict[str, str]
     follow_symlinks: bool = False
+    exclude_prefixes: tuple[str, ...] = ()
+    precompressed: bool = True
+    immutable_max_age: int = 31_536_000
+    default_max_age: int = 0
 
 
 class OpenApiOffloadSpec(msgspec.Struct, frozen=True, gc=False):
@@ -182,6 +186,10 @@ class OffloadPlan(msgspec.Struct, frozen=True, gc=False):
                 "send_as_attachment": mount.send_as_attachment,
                 "headers": dict(mount.headers),
                 "follow_symlinks": mount.follow_symlinks,
+                "exclude_prefixes": list(mount.exclude_prefixes),
+                "precompressed": mount.precompressed,
+                "immutable_max_age_secs": mount.immutable_max_age,
+                "default_max_age_secs": mount.default_max_age,
             }
             for mount in self.static_mounts
         ]

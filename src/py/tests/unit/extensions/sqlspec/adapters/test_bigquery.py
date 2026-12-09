@@ -54,8 +54,8 @@ from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQueryAsyncConfig,
     BigQueryAsyncDataDictionary,
     BigQueryAsyncDriver,
+    BigQueryConnection,
     BigQueryConnectionQueryJob,
-    BigQueryConnectionShim,
     BigQueryEventQueueStore,
     BigQueryLitestarStore,
     BigQueryMetadataScope,
@@ -80,7 +80,7 @@ from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
 
 def test_bigquery_sync_config_driver_data_dictionary_and_connection_shim() -> None:
-    """Verify BigQuerySyncConfig, BigQuerySyncDriver, BigQueryDataDictionary, and BigQueryConnectionShim."""
+    """Verify BigQuerySyncConfig, BigQuerySyncDriver, BigQueryDataDictionary, and BigQueryConnection."""
     engine = InMemoryBigQueryEngine()
     core_sync = SimulatedSyncCoreDriver(engine)
     storage = ObjectStoreBackend("memory://bq-stage")
@@ -141,7 +141,7 @@ def test_bigquery_sync_config_driver_data_dictionary_and_connection_shim() -> No
     assert len(stack_out) == 2
 
     conn = cfg.create_connection()
-    assert isinstance(conn, BigQueryConnectionShim)
+    assert isinstance(conn, BigQueryConnection)
     assert conn.project == "test-proj"
     assert conn.dataset_id == "app_ds"
     job = conn.query("SELECT id, name FROM metrics")
@@ -933,7 +933,7 @@ def test_bigquery_config_identity_connection_instance_and_tenant_rejection() -> 
     assert isinstance(drv, BigQuerySyncDriver)
     assert drv.connection is native
     shim = sync_cfg.create_connection()
-    assert isinstance(shim, BigQueryConnectionShim)
+    assert isinstance(shim, BigQueryConnection)
     job = shim.query("SELECT @id AS id", {"id": 1})
     assert isinstance(job, BigQueryConnectionQueryJob)
     assert job.job_id == "job-123"

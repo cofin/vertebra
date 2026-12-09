@@ -21,7 +21,7 @@ __all__ = (
     "BaseRESPConfig",
     "ClusterRedirect",
     "PubSubMessage",
-    "Resp3Error",
+    "RESP3Error",
     "crc16_xmodem",
     "hash_slot",
     "is_resp_auth_rejection",
@@ -83,7 +83,7 @@ class PubSubMessage(FrozenBaseStruct, frozen=True, gc=False):
     pattern: str | None = None
 
 
-class Resp3Error(DatabaseError):
+class RESP3Error(DatabaseError):
     """Exception raised when a RESP3 server returns an error frame."""
 
     def __init__(self, message: str, *, next_offset: int = 0) -> None:

@@ -18,7 +18,7 @@ from vertebra._vertebra import LeaseBroker
 from vertebra.db.adapters.bigquery.config import BigQueryConfig
 from vertebra.db.adapters.databricks.config import DatabricksConfig
 from vertebra.db.adapters.datafusion.config import DataFusionConfig
-from vertebra.db.adapters.db2.config import Db2Config
+from vertebra.db.adapters.db2.config import DB2Config
 from vertebra.db.adapters.duckdb.config import DuckDBConfig
 from vertebra.db.adapters.mongodb.config import MongoDBConfig
 from vertebra.db.adapters.mssql.config import MSSQLConfig
@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.bigquery.driver import AsyncBigQueryDriver, SyncBigQueryDriver
     from vertebra.db.adapters.databricks.driver import AsyncDatabricksDriver, SyncDatabricksDriver
     from vertebra.db.adapters.datafusion.driver import DataFusionEngine
-    from vertebra.db.adapters.db2.driver import AsyncDb2Driver, SyncDb2Driver
+    from vertebra.db.adapters.db2.driver import AsyncDB2Driver, SyncDB2Driver
     from vertebra.db.adapters.duckdb.driver import AsyncDuckDBDriver, SyncDuckDBDriver
     from vertebra.db.adapters.mongodb.driver import AsyncMongoDBDriver, SyncMongoDBDriver
     from vertebra.db.adapters.mssql.driver import AsyncMSSQLDriver, SyncMSSQLDriver
@@ -83,7 +83,7 @@ type AnyDatabaseConfig = (
     | BigQueryConfig
     | DatabricksConfig
     | MongoDBConfig
-    | Db2Config
+    | DB2Config
     | SpannerConfig
     | RedisConfig
     | ValkeyConfig
@@ -103,7 +103,7 @@ type AnyDatabaseDriver = (
     | AsyncBigQueryDriver
     | AsyncDatabricksDriver
     | AsyncMongoDBDriver
-    | AsyncDb2Driver
+    | AsyncDB2Driver
     | AsyncSpannerDriver
     | AsyncRedisDriver
     | AsyncValkeyDriver
@@ -123,7 +123,7 @@ type AnySyncDatabaseDriver = (
     | SyncBigQueryDriver
     | SyncDatabricksDriver
     | SyncMongoDBDriver
-    | SyncDb2Driver
+    | SyncDB2Driver
     | SyncSpannerDriver
     | SyncRedisDriver
     | SyncValkeyDriver
@@ -143,7 +143,7 @@ REGISTERED_CONFIG_TYPES: tuple[type[AnyDatabaseConfig], ...] = (
     BigQueryConfig,
     DatabricksConfig,
     MongoDBConfig,
-    Db2Config,
+    DB2Config,
     SpannerConfig,
     RedisConfig,
     ValkeyConfig,

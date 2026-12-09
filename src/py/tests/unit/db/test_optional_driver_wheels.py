@@ -29,7 +29,7 @@ from tools.scripts.verify_wheels import (
 
 from vertebra import _vertebra
 from vertebra.db.adapters.databricks import AsyncDatabricksDriver, DatabricksConfig, SyncDatabricksDriver
-from vertebra.db.adapters.db2 import AsyncDb2Driver, Db2Config, SyncDb2Driver
+from vertebra.db.adapters.db2 import AsyncDB2Driver, DB2Config, SyncDB2Driver
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
 from vertebra.framework.queues.postgres import PostgreSQLQueueBackend
@@ -275,8 +275,8 @@ def test_vertebra_databricks_runtime_module_surface() -> None:
 @pytest.mark.parametrize(
     ("driver_cls", "is_async"),
     [
-        (SyncDb2Driver, False),
-        (AsyncDb2Driver, True),
+        (SyncDB2Driver, False),
+        (AsyncDB2Driver, True),
     ],
     ids=["sync_driver", "async_driver"],
 )
@@ -285,10 +285,10 @@ def test_db2_drivers_raise_missing_dependency_error_when_wheel_absent(
     is_async: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`SyncDb2Driver` and `AsyncDb2Driver` raise `MissingDependencyError` naming `vertebra-core[db2]`."""
+    """`SyncDB2Driver` and `AsyncDB2Driver` raise `MissingDependencyError` naming `vertebra-core[db2]`."""
     monkeypatch.setitem(sys.modules, "vertebra._db2", None)
     reset_dependency_cache("vertebra._db2")
-    cfg = Db2Config(host="127.0.0.1", port=50000, database="testdb", user="db2inst1")
+    cfg = DB2Config(host="127.0.0.1", port=50000, database="testdb", user="db2inst1")
     try:
         driver = driver_cls(cfg)
         with pytest.raises(MissingDependencyError, match=r"vertebra-core\[db2\]") as exc_info:

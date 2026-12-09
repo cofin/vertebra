@@ -13,7 +13,7 @@ use std::time::Duration;
 use vertebra_core::gcp_auth::{DEFAULT_GCP_SCOPES, GcpAuthSource, GcpTokenCache};
 use vertebra_db::oracle::tns::{OracleConnectDescriptor, parse_tnsnames_ora, resolve_tns_alias};
 
-use crate::config::{DEFAULT_ORACLE_DSN, NativeOracleConfig, OracleAuthMode, OracleProtocol};
+use crate::config::{DEFAULT_ORACLE_DSN, OracleAuthMode, OracleClientConfig, OracleProtocol};
 use crate::errors::OracleError;
 
 /// In-memory Oracle Autonomous Database Cloud Wallet material (`tnsnames.ora`, `sqlnet.ora`, `ewallet.pem`, `cwallet.sso`).
@@ -343,7 +343,7 @@ fn lookup_alias_in_sources(
     Ok(None)
 }
 
-fn resolve_bearer_token(cfg: &NativeOracleConfig) -> Result<Option<String>, OracleError> {
+fn resolve_bearer_token(cfg: &OracleClientConfig) -> Result<Option<String>, OracleError> {
     if cfg.auth_mode != OracleAuthMode::Token {
         return Ok(None);
     }
@@ -395,7 +395,7 @@ fn resolve_bearer_token(cfg: &NativeOracleConfig) -> Result<Option<String>, Orac
 }
 
 /// Resolve the effective Oracle connect string, wallet mTLS material, and IAM/OAuth2 bearer token.
-pub fn resolve_endpoint(cfg: &NativeOracleConfig) -> Result<ResolvedOracleEndpoint, OracleError> {
+pub fn resolve_endpoint(cfg: &OracleClientConfig) -> Result<ResolvedOracleEndpoint, OracleError> {
     let wallet = if let Some(ref loc) = cfg.wallet_location {
         Some(OracleWalletMaterial::from_location(Path::new(loc))?)
     } else if cfg.pem_cert_data.is_some() || cfg.cwallet_sso_data.is_some() {
@@ -925,7 +925,7 @@ fn relay_target(
 }
 
 fn dial_oracledb_inner(
-    cfg: &NativeOracleConfig,
+    cfg: &OracleClientConfig,
     enable_reset_relay: bool,
 ) -> Result<DialedOracleSession, OracleError> {
     let resolved = resolve_endpoint(cfg)?;
@@ -1037,13 +1037,13 @@ fn dial_oracledb_inner(
 
 /// Establish a cancellable [`DialedOracleSession`] wrapping TNS `MARKER_TYPE_RESET` recovery over TCP.
 pub fn connect_oracledb_session(
-    cfg: &NativeOracleConfig,
+    cfg: &OracleClientConfig,
 ) -> Result<DialedOracleSession, OracleError> {
     dial_oracledb_inner(cfg, cfg.enable_reset_relay)
 }
 
-/// Establish a direct physical `oracledb::Connection` from a validated [`NativeOracleConfig`].
-pub fn connect_oracledb(cfg: &NativeOracleConfig) -> Result<oracledb::Connection, OracleError> {
+/// Establish a direct physical `oracledb::Connection` from a validated [`OracleClientConfig`].
+pub fn connect_oracledb(cfg: &OracleClientConfig) -> Result<oracledb::Connection, OracleError> {
     dial_oracledb_inner(cfg, false).map(|s| s.conn)
 }
 
@@ -1060,7 +1060,7 @@ mod tests {
         TNS_PACKET_MARKER, parse_single_tcp_target, relay_target, relay_tns_connection,
         resolve_endpoint, rewrite_target_to_local_port,
     };
-    use crate::config::{NativeOracleConfig, OracleProtocol, RawOracleOptions};
+    use crate::config::{OracleClientConfig, OracleProtocol, RawOracleOptions};
     use crate::errors::OracleError;
 
     const SAMPLE_EWALLET_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\n\
@@ -1125,7 +1125,7 @@ lM2nO3pQ4rS5tU6v\n\
         let zip_path = temp_dir.join("Wallet_MYDB.zip");
         std::fs::write(&zip_path, build_synthetic_wallet_zip()).expect("write zip");
 
-        let cfg = NativeOracleConfig::validate(RawOracleOptions {
+        let cfg = OracleClientConfig::validate(RawOracleOptions {
             dsn: Some("mydb_high".to_owned()),
             wallet_location: Some(zip_path.to_string_lossy().into_owned()),
             ..Default::default()
@@ -1139,7 +1139,7 @@ lM2nO3pQ4rS5tU6v\n\
                 .contains("g1_mydb_high.adb.oraclecloud.com")
         );
 
-        let bad_cfg = NativeOracleConfig::validate(RawOracleOptions {
+        let bad_cfg = OracleClientConfig::validate(RawOracleOptions {
             dsn: Some("unknown_alias".to_owned()),
             wallet_location: Some(zip_path.to_string_lossy().into_owned()),
             ..Default::default()
@@ -1152,7 +1152,7 @@ lM2nO3pQ4rS5tU6v\n\
 
     #[test]
     fn resolve_endpoint_supports_token_auth_and_rejects_empty_token() {
-        let ok_cfg = NativeOracleConfig::validate(RawOracleOptions {
+        let ok_cfg = OracleClientConfig::validate(RawOracleOptions {
             auth_mode: "token".to_owned(),
             access_token: Some("mock-oauth-token".to_owned()),
             ..Default::default()
@@ -1161,7 +1161,7 @@ lM2nO3pQ4rS5tU6v\n\
         let resolved = resolve_endpoint(&ok_cfg).expect("resolved");
         assert_eq!(resolved.bearer_token.as_deref(), Some("mock-oauth-token"));
 
-        let missing_cfg = NativeOracleConfig::validate(RawOracleOptions {
+        let missing_cfg = OracleClientConfig::validate(RawOracleOptions {
             auth_mode: "token".to_owned(),
             access_token: None,
             ..Default::default()

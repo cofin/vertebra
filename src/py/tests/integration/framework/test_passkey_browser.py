@@ -14,9 +14,9 @@ from websockets.asyncio.client import connect
 
 from vertebra._vertebra import AsyncHttpClient
 from vertebra.framework.auth.passkeys import (
+    MemoryPasskeyStore,
     PasskeyAssertion,
     PasskeyConfig,
-    PasskeyMemoryStore,
     PasskeyRegistrationCredential,
     PasskeyService,
 )
@@ -66,7 +66,7 @@ async def test_browser_virtual_authenticator_signs_in(tmp_path: Path) -> None:
         origin = f"http://localhost:{port}"
         service = PasskeyService(
             PasskeyConfig(rp_id="localhost", rp_name="Vertebra browser test", origins=(origin,)),
-            PasskeyMemoryStore(),
+            MemoryPasskeyStore(),
         )
 
         async def app(scope: Any, receive: Any, send: Any) -> None:

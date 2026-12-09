@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema
-from vertebra.utils.serializers import ZeroCopyCodecRegistry
+from vertebra.utils.serializers import TypeCodecRegistry
 
 __all__ = ("_hydrate_rows_with_schema",)
 
@@ -29,7 +29,7 @@ def _hydrate_rows_with_schema(
         return _rows_to_dicts(rows, columns)
     if can_vectorcall_hydrate_schema(schema_type):
         try:
-            plan = ZeroCopyCodecRegistry.compile(schema_type)
+            plan = TypeCodecRegistry.compile(schema_type)
             if first_is_mapping:
                 col_tuple = tuple(columns) if columns else tuple(first.keys())
                 tuple_rows = [tuple(r.get(c) for c in col_tuple) for r in rows]

@@ -74,7 +74,7 @@ from vertebra.db.driver._common import (
 from vertebra.db.driver.capabilities import AsyncChangeSource, SyncChangeSource
 from vertebra.db.registry import REGISTERED_CONFIG_TYPES
 from vertebra.extensions.sqlalchemy import dialects
-from vertebra.extensions.sqlalchemy.async_adapter import AsyncAdapt_vertebra_connection, SQLAlchemyAsyncDBAPI
+from vertebra.extensions.sqlalchemy.async_adapter import AsyncSQLAlchemyDBAPI, SQLAlchemyAsyncConnection
 from vertebra.extensions.sqlspec.adapters import (
     MSSQLSyncConfig,
     OracleSyncConfig,
@@ -822,7 +822,7 @@ async def test_cloud_dbapi_preserves_statement_autocommit(engine: str) -> None:
     sync_conn = SyncDBAPIConnection(url, driver=sync_driver, broker=None, share_pool=False)
     async_conn = AsyncDBAPIConnection(url, driver=async_driver, broker=None, share_pool=False)
     try:
-        adapted = AsyncAdapt_vertebra_connection(SQLAlchemyAsyncDBAPI(dialect=engine), cast("Any", async_conn))
+        adapted = SQLAlchemyAsyncConnection(AsyncSQLAlchemyDBAPI(dialect=engine), cast("Any", async_conn))
         if _HAS_SQLALCHEMY_GCP:
             sync_dialect = getattr(dialects, f"Sync{dialect_name}Dialect")()
             async_dialect = getattr(dialects, f"Async{dialect_name}Dialect")()

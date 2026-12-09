@@ -13,9 +13,9 @@ from urllib.parse import urlsplit
 from tools.benchmarks.apps._data_backend import DataBackendConfig, WorldRow
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.broker import (
-    AsyncSHMBrokerTransport,
+    AsyncBrokerTransport,
     BrokerConfig,
-    SyncSHMBrokerTransport,
+    SyncBrokerTransport,
 )
 from vertebra.utils.module_loader import ensure_module
 
@@ -180,32 +180,32 @@ def resolve_sync_broker_transport(
     broker_mode: str,
     *,
     pool_size: int = 40,
-) -> SyncSHMBrokerTransport | None:
+) -> SyncBrokerTransport | None:
     """Resolve a single sync SHM broker transport when ``broker_mode == 'shm_broker'``."""
     if broker_mode.strip().lower() != "shm_broker":
         return None
     shm_name = os.environ.get("VERTEBRA_BROKER_SHM", "").strip()
     shm_fd = os.environ.get("VERTEBRA_BROKER_SHM_FD", "").strip()
     if shm_name and not shm_fd:
-        return SyncSHMBrokerTransport(_worker_broker_config(shm_name, pool_size=pool_size))
+        return SyncBrokerTransport(_worker_broker_config(shm_name, pool_size=pool_size))
     native_broker = DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
-    return SyncSHMBrokerTransport(native=native_broker)
+    return SyncBrokerTransport(native=native_broker)
 
 
 def resolve_async_broker_transport(
     broker_mode: str,
     *,
     pool_size: int = 40,
-) -> AsyncSHMBrokerTransport | None:
+) -> AsyncBrokerTransport | None:
     """Resolve a single async SHM broker transport when ``broker_mode == 'shm_broker'``."""
     if broker_mode.strip().lower() != "shm_broker":
         return None
     shm_name = os.environ.get("VERTEBRA_BROKER_SHM", "").strip()
     shm_fd = os.environ.get("VERTEBRA_BROKER_SHM_FD", "").strip()
     if shm_name and not shm_fd:
-        return AsyncSHMBrokerTransport(_worker_broker_config(shm_name, pool_size=pool_size))
+        return AsyncBrokerTransport(_worker_broker_config(shm_name, pool_size=pool_size))
     native_broker = DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
-    return AsyncSHMBrokerTransport(native=native_broker)
+    return AsyncBrokerTransport(native=native_broker)
 
 
 def resolve_benchmark_broker(broker_mode: str, *, pool_size: int = 40) -> Any:
@@ -215,7 +215,7 @@ def resolve_benchmark_broker(broker_mode: str, *, pool_size: int = 40) -> Any:
     shm_name = os.environ.get("VERTEBRA_BROKER_SHM", "").strip()
     shm_fd = os.environ.get("VERTEBRA_BROKER_SHM_FD", "").strip()
     if shm_name and not shm_fd:
-        return SyncSHMBrokerTransport(_worker_broker_config(shm_name, pool_size=pool_size))
+        return SyncBrokerTransport(_worker_broker_config(shm_name, pool_size=pool_size))
     return DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
 
 
@@ -223,7 +223,7 @@ def resolve_broker_transports(
     broker_mode: str,
     *,
     pool_size: int = 40,
-) -> tuple[SyncSHMBrokerTransport | None, AsyncSHMBrokerTransport | None]:
+) -> tuple[SyncBrokerTransport | None, AsyncBrokerTransport | None]:
     """Resolve paired sync and async SHM broker transports for SQLAlchemy ``SyncBrokerPool``."""
     if broker_mode.strip().lower() != "shm_broker":
         return None, None
@@ -231,11 +231,11 @@ def resolve_broker_transports(
     shm_fd = os.environ.get("VERTEBRA_BROKER_SHM_FD", "").strip()
     if shm_name and not shm_fd:
         broker_cfg = _worker_broker_config(shm_name, pool_size=pool_size)
-        return SyncSHMBrokerTransport(broker_cfg), AsyncSHMBrokerTransport(broker_cfg)
+        return SyncBrokerTransport(broker_cfg), AsyncBrokerTransport(broker_cfg)
     native_broker = DatabaseRegistry.default_broker(pool_size=max(1, pool_size))
     return (
-        SyncSHMBrokerTransport(native=native_broker),
-        AsyncSHMBrokerTransport(native=native_broker),
+        SyncBrokerTransport(native=native_broker),
+        AsyncBrokerTransport(native=native_broker),
     )
 
 

@@ -22,7 +22,7 @@ typed extraction run in Rust. Import these names from `vertebra.utils.http_clien
     options:
       heading_level: 3
 
-::: vertebra._vertebra.AwsSigV4
+::: vertebra._vertebra.AWSSigV4
     options:
       heading_level: 3
 
@@ -55,5 +55,5 @@ typed extraction run in Rust. Import these names from `vertebra.utils.http_clien
 | `HttpAddressDeniedError` | `HttpClientError`, `ValueError` | The address policy rejects every resolved address |
 | `HttpResponseTooLargeError` | `HttpClientError`, `ValueError` | A buffered body exceeds `max_response_bytes` |
 | `HttpStatusError` | `HttpClientError` | `raise_for_status` on a 4xx or 5xx response |
-| `ProviderHTTPError` | `HttpClientError` | A provider stream returns a non-2xx status or a mapped error event |
+| `ProviderHttpError` | `HttpClientError` | A provider stream returns a non-2xx status or a mapped error event |
 | `ProviderStreamError` | `HttpClientError`, `ValueError` | A provider stream violates its protocol or a frame bound |

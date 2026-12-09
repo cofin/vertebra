@@ -8,7 +8,7 @@ import pytest
 
 from vertebra._vertebra import (
     SimilarityMatch,
-    StaticEmbedderCore,
+    StaticTextEmbedder,
     VectorBatchView,
     VectorCache,
     VectorView,
@@ -148,7 +148,7 @@ def test_shm_named_vector_batch_roundtrip() -> None:
 
 
 def test_seqlock_vector_cache_and_static_embedder_and_gemma_splicer() -> None:
-    """Verify VectorCache seqlock hit/miss, Gemma prompt formatter/token splicer, and StaticEmbedderCore."""
+    """Verify VectorCache seqlock hit/miss, Gemma prompt formatter/token splicer, and StaticTextEmbedder."""
     cache = VectorCache(capacity=64, dimensions=8)
     v0 = VectorView.from_f32([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], normalize=True)
     v1 = VectorView.from_f32([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], normalize=True)
@@ -173,7 +173,7 @@ def test_seqlock_vector_cache_and_static_embedder_and_gemma_splicer() -> None:
     spliced = splice_prefix_tokens([10, 11, 12], [20, 21, 22, 23], eos_id=2, max_seq_len=6)
     assert spliced == [10, 11, 12, 20, 21, 2]
 
-    static_emb = StaticEmbedderCore(
+    static_emb = StaticTextEmbedder(
         vocab={"futex": 0, "shm": 1, "ring": 2},
         weights=[
             [1.0, 0.0, 0.0, 0.0],

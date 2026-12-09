@@ -24,6 +24,9 @@ __all__ = [
     "STREAM_FLAG_HEADERS_SENT",
     "STREAM_FLAG_STREAMING",
     "STREAM_FLAG_TRAILERS",
+    "AWSAuroraDSQLDialer",
+    "AWSRDSDialer",
+    "AWSSigV4",
     "AlloyDBDialer",
     "ArrowCursor",
     "AsgiProtocol",
@@ -32,9 +35,6 @@ __all__ = [
     "AsyncGcpIdTokenCache",
     "AsyncGcpTokenCache",
     "AsyncHttpClient",
-    "AwsAuroraDsqlDialer",
-    "AwsRdsDialer",
-    "AwsSigV4",
     "AzureEntraDialer",
     "BigQueryError",
     "BigQueryRowError",
@@ -77,7 +77,7 @@ __all__ = [
     "PoolExhaustedError",
     "ProgrammingError",
     "ProviderDeltaBatch",
-    "ProviderHTTPError",
+    "ProviderHttpError",
     "ProviderStream",
     "ProviderStreamError",
     "ProviderStreamSummary",
@@ -95,17 +95,17 @@ __all__ = [
     "RsgiTransport",
     "SchemaDigestCache",
     "SerializationFailure",
-    "ShmCache",
-    "ShmCacheStats",
-    "ShmQueueRing",
+    "SharedCache",
+    "SharedCacheStats",
+    "SharedQueue",
     "SimilarityMatch",
-    "SpanRing",
+    "SpanBuffer",
     "SpannerAbortedError",
     "SpannerError",
     "StatementCache",
     "StatementCacheStats",
     "StatementPlan",
-    "StaticEmbedderCore",
+    "StaticTextEmbedder",
     "SyncGcpIdTokenCache",
     "SyncGcpTokenCache",
     "SyncHttpClient",
@@ -742,8 +742,8 @@ class LogSink:
     def metrics(self, /) -> tuple[int, int, int]: ...
 
 @final
-class SpanRing:
-    def __new__(cls, capacity: int = 4096) -> SpanRing: ...
+class SpanBuffer:
+    def __new__(cls, capacity: int = 4096) -> SpanBuffer: ...
     def __len__(self, /) -> int: ...
     @property
     def capacity(self) -> int: ...
@@ -1282,8 +1282,8 @@ class StatementCache:
     def capacity(self) -> int: ...
 
 @final
-class ShmCacheStats:
-    """Hit/miss, set, and eviction counters for a shared-memory ShmCache."""
+class SharedCacheStats:
+    """Hit/miss, set, and eviction counters for a shared-memory SharedCache."""
 
     capacity: int
     """Total slot capacity of the cache."""
@@ -1307,7 +1307,7 @@ class ShmCacheStats:
     """Overflow ring arena size in bytes (0 when inline-only)."""
 
 @final
-class ShmCache:
+class SharedCache:
     """Cross-worker POSIX shared-memory key-value cache with optimistic seqlock reads and CLOCK eviction."""
 
     def __new__(
@@ -1338,7 +1338,7 @@ class ShmCache:
     def has_key(self, key: str | bytes) -> bool: ...
     def invalidate_prefix(self, prefix: str | bytes) -> int: ...
     def clear(self) -> None: ...
-    def stats(self) -> ShmCacheStats: ...
+    def stats(self) -> SharedCacheStats: ...
     def close(self) -> None: ...
     def unlink(self) -> bool: ...
     def attach_lease_table(self, broker: LeaseBroker) -> None: ...
@@ -1351,7 +1351,7 @@ class ShmCache:
     def arena_bytes(self) -> int: ...
 
 @final
-class ShmQueueRing:
+class SharedQueue:
     def __new__(
         cls,
         name: str,
@@ -1462,7 +1462,7 @@ class AlloyDBDialer:
     ) -> bytes: ...
 
 @final
-class AwsRdsDialer:
+class AWSRDSDialer:
     def __new__(
         cls,
         endpoint_host: str,
@@ -1500,7 +1500,7 @@ class AwsRdsDialer:
     ) -> str: ...
 
 @final
-class AwsAuroraDsqlDialer:
+class AWSAuroraDSQLDialer:
     def __new__(
         cls,
         endpoint_host: str,
@@ -1777,7 +1777,7 @@ class VectorCache:
     ) -> list[SimilarityMatch]: ...
 
 @final
-class StaticEmbedderCore:
+class StaticTextEmbedder:
     def __new__(
         cls,
         vocab: dict[str, int] | None = None,
@@ -2244,7 +2244,7 @@ class HttpStatusError(HttpClientError):
     status_code: int
     def __init__(self, message: str, status_code: int) -> None: ...
 
-class ProviderHTTPError(HttpClientError):
+class ProviderHttpError(HttpClientError):
     """Provider HTTP failure with an observable retry status and redacted message."""
 
     status_code: int
@@ -2300,7 +2300,7 @@ class HttpResponseStream:
     ) -> Awaitable[None]: ...
 
 @final
-class AwsSigV4:
+class AWSSigV4:
     """AWS Signature Version 4 credentials applied at send time."""
 
     def __new__(
@@ -2432,7 +2432,7 @@ class AsyncHttpClient:
         body: Buffer,
         dialect: _ProviderDialect,
         variant: str | None = None,
-        aws_sigv4: AwsSigV4 | None = None,
+        aws_sigv4: AWSSigV4 | None = None,
         max_frame_bytes: int = 16777216,
         max_buffered_bytes: int = 1048576,
         timeout_s: float | None = None,

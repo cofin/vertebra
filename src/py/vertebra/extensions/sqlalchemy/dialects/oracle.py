@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlalchemy import exc
 from sqlalchemy.dialects.oracle.base import OracleDialect as BaseOracleDialect
-from sqlalchemy.dialects.oracle.base import OracleExecutionContext
+from sqlalchemy.dialects.oracle.base import OracleExecutionContext as _BaseOracleExecutionContext
 from sqlalchemy.engine import cursor as _cursor
 from sqlalchemy.sql.compiler import SQLCompiler
 from sqlalchemy.types import Boolean
@@ -20,11 +20,11 @@ from vertebra.extensions.sqlalchemy.dialects._base import (
     _AsyncDialectMixin,
     _SyncDialectMixin,
 )
-from vertebra.extensions.sqlalchemy.types import MsgspecJSON, OracleVector
+from vertebra.extensions.sqlalchemy.types import OracleVector, StructuredJSON
 
 __all__ = (
     "AsyncOracleDialect",
-    "OracleExecutionContext_vtb",
+    "OracleExecutionContext",
     "SyncOracleDialect",
 )
 
@@ -96,7 +96,7 @@ def _extract_out_var_values(var: Any, *, rowcount: int) -> list[Any]:
     return []
 
 
-class OracleExecutionContext_vtb(OracleExecutionContext):
+class OracleExecutionContext(_BaseOracleExecutionContext):
     """Execution context for Vertebra Oracle dialects supporting RETURNING ... INTO out binds."""
 
     out_parameters: dict[str, Any] | None = None
@@ -206,7 +206,7 @@ class _OracleDialectMixin:
     ischema_names = dict(BaseOracleDialect.ischema_names)
     ischema_names.update(
         {
-            "JSON": MsgspecJSON,
+            "JSON": StructuredJSON,
             "VECTOR": OracleVector,
         }
     )
@@ -253,7 +253,7 @@ class SyncOracleDialect(_OracleDialectMixin, _SyncDialectMixin, BaseOracleDialec
 
     driver = "vtb"
     supports_statement_cache = True
-    execution_ctx_cls = OracleExecutionContext_vtb
+    execution_ctx_cls = OracleExecutionContext
 
 
 class AsyncOracleDialect(_OracleDialectMixin, _AsyncDialectMixin, BaseOracleDialect):
@@ -262,4 +262,4 @@ class AsyncOracleDialect(_OracleDialectMixin, _AsyncDialectMixin, BaseOracleDial
     driver = "vtb_async"
     is_async = True
     supports_statement_cache = True
-    execution_ctx_cls = OracleExecutionContext_vtb
+    execution_ctx_cls = OracleExecutionContext

@@ -171,7 +171,7 @@ class PooledBridgeTransport:
         status = response.status
         resp_headers = dict(response.headers)
         if status < 400 and _streams_sse(upper_method, headers, _header_ci(resp_headers, "content-type") or ""):
-            return BridgeResponse(status=status, headers=resp_headers, body=b"", stream=_NativeStream(response))
+            return BridgeResponse(status=status, headers=resp_headers, body=b"", stream=_ResponseByteStream(response))
         try:
             resp_bytes = await response.read()
         finally:
@@ -253,7 +253,7 @@ class _CallableTokenSource:
         return None
 
 
-class _NativeStream:
+class _ResponseByteStream:
     """SSE byte stream that closes its native response when it ends or is closed."""
 
     def __init__(self, response: HttpResponseStream) -> None:

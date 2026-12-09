@@ -1209,13 +1209,14 @@ for adapter in adapters:
 for mod_name in modules:
     importlib.import_module(mod_name)
 
+import vertebra.extensions.sqlspec as sqlspec_ext
 import vertebra.extensions.sqlspec.plugin as plugin_mod
 from vertebra.extensions.sqlspec.adapters.oracle.config import OracleSyncConfig
 from vertebra.extensions.sqlspec.adapters.oracle.events import OracleEventQueueStore
 from vertebra.extensions.sqlspec.adapters.postgres.config import PostgresSyncConfig
 from vertebra.extensions.sqlspec.adapters.postgres.events import PostgresEventQueueStore
 from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteSyncConfig
-from vertebra.typing import MissingDependencyError
+from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
 oracle_idx = OracleEventQueueStore(
     OracleSyncConfig(dsn="oracle://scott:tiger@localhost:1521/FREEPDB1", share_pool=False)
@@ -1227,6 +1228,27 @@ pg_idx = PostgresEventQueueStore(
 ).get_companion_indexes()
 assert len(pg_idx) == 1 and pg_idx[0].table and pg_idx[0].ddl
 
+assert sqlspec_ext.SQLSpecPlugin is plugin_mod.SQLSpecPlugin
+native_plugin = plugin_mod.create_sqlspec_plugin(
+    SQLiteSyncConfig(path=":memory:", share_pool=False),
+    framework="vertebra",
+)
+assert isinstance(native_plugin, sqlspec_ext.SQLSpecPlugin)
+
+try:
+    plugin_mod.create_sqlspec_plugin(framework="vertebra")
+except ImproperConfigurationError:
+    pass
+else:
+    raise AssertionError("Expected ImproperConfigurationError for empty framework='vertebra'")
+
+try:
+    plugin_mod.create_sqlspec_plugin(framework="flask")
+except ValueError as exc:
+    assert "Unsupported framework host" in str(exc), str(exc)
+else:
+    raise AssertionError("Expected ValueError for unsupported framework='flask'")
+
 probes = (
     (lambda: SQLiteSyncConfig.adk_store_class, "google-adk", "google-adk"),
     (lambda: OracleSyncConfig.adk_store_class, "google-adk", "google-adk"),
@@ -1234,8 +1256,8 @@ probes = (
     (lambda: SQLiteSyncConfig.litestar_store_class, "litestar", "litestar"),
     (lambda: OracleSyncConfig.litestar_store_class, "litestar", "litestar"),
     (lambda: PostgresSyncConfig.litestar_store_class, "litestar", "litestar"),
-    (lambda: plugin_mod.SQLSpecPlugin, "litestar", "litestar"),
     (lambda: plugin_mod.create_sqlspec_plugin(), "litestar", "litestar"),
+    (lambda: plugin_mod.create_sqlspec_plugin(framework="litestar"), "litestar", "litestar"),
 )
 for probe, expected_install, expected_pkg in probes:
     try:

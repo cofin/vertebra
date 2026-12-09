@@ -18,7 +18,7 @@ uv add "vertebra-core[embeddings]"
 | `Embedder` | `gemini-embedding-001` (768 dims) | Delegates to `VertexEmbedder` | None |
 | `VertexEmbedder` | `gemini-embedding-001` (768 dims) | Vertex AI HTTP/2 REST | None |
 | `GeminiEmbedder` | `gemini-embedding-001` (768 dims) | Gemini HTTP/2 gRPC (API key or ADC) | None |
-| `PushdownEmbedder` | `gemini-embedding-001` (768 dims) | BigQuery, Spanner, PostgreSQL/AlloyDB, or Oracle SQL | Matching DB extra |
+| `DatabaseEmbedder` | `gemini-embedding-001` (768 dims) | BigQuery, Spanner, PostgreSQL/AlloyDB, or Oracle SQL | Matching DB extra |
 | `StaticEmbedder` | `potion-base-8M` (512 dims) | Memory-mapped static token lookup | None |
 | `GemmaEmbedder` | `embeddinggemma-2-270m` (768 dims) | Local broker (`int8`, `q4`, `bf16`, `fp32`) | `[embeddings]` |
 | `FastEmbedder` | `BAAI/bge-small-en-v1.5` (384 dims) | Local broker (ONNX Runtime) | `[embeddings]` |
@@ -55,7 +55,7 @@ remote_emb = RemoteEmbedder(
 )
 ```
 
-To generate embeddings inside your database, pass a sync or async driver to the matching pushdown adapter (BigQuery, Spanner, PostgreSQL/AlloyDB, or Oracle), then wrap it in `PushdownEmbedder`. Wrapping adds shared-memory caching, batch embedding, Arrow output, and in-memory similarity search:
+To generate embeddings inside your database, pass a sync or async driver to the matching pushdown adapter (BigQuery, Spanner, PostgreSQL/AlloyDB, or Oracle), then wrap it in `DatabaseEmbedder`. Wrapping adds shared-memory caching, batch embedding, Arrow output, and in-memory similarity search:
 
 ```python
 from vertebra.db.adapters.postgres import (
@@ -63,14 +63,14 @@ from vertebra.db.adapters.postgres import (
     PostgresEmbeddingPushdown,
     SyncPostgreSQLDriver,
 )
-from vertebra.embeddings import PushdownEmbedder
+from vertebra.embeddings import DatabaseEmbedder
 
 
 def create_sql_embedder(
     driver: AsyncPostgreSQLDriver | SyncPostgreSQLDriver,
-) -> PushdownEmbedder:
+) -> DatabaseEmbedder:
     pushdown = PostgresEmbeddingPushdown(driver, dimensions=768)
-    return PushdownEmbedder(pushdown, dimensions=768)
+    return DatabaseEmbedder(pushdown, dimensions=768)
 ```
 
 - **Search**: Call `await embedder.vector_search("query", table="documents")` to search inside the database, or `embedder.similarity_search(query, candidates)` to search an in-memory batch. Both accept per-call `dimensions` and `normalize` options.

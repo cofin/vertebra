@@ -26,7 +26,7 @@ from vertebra.extensions.sqlalchemy import (
     CreateVectorIndexOp,
     CreateViewOp,
     DropVectorIndexOp,
-    MsgspecJSON,
+    StructuredJSON,
     SyncMySQLDialect,
     SyncOracleDialect,
     SyncPostgreSQLDialect,
@@ -114,9 +114,9 @@ def test_sqlalchemy_dialects_dbapi_and_alembic_integration() -> None:
     rendered_vec = render_item("type", Vector(1536), ctx)
     assert rendered_vec == "Vector(1536, storage_format='float32')"
     assert "from vertebra.extensions.sqlalchemy import Vector" in ctx.imports
-    rendered_json = render_item("type", MsgspecJSON(), ctx)
-    assert rendered_json == "MsgspecJSON()"
-    assert "from vertebra.extensions.sqlalchemy import MsgspecJSON" in ctx.imports
+    rendered_json = render_item("type", StructuredJSON(), ctx)
+    assert rendered_json == "StructuredJSON()"
+    assert "from vertebra.extensions.sqlalchemy import StructuredJSON" in ctx.imports
 
     view_op = CreateViewOp("active_users_v", "SELECT id FROM users WHERE active = 1", or_replace=True)
     assert (
@@ -169,7 +169,7 @@ def test_alembic_column_comparator_real_produce_migrations() -> None:
         base_meta,
         Column("id", Integer, primary_key=True),
         Column("embedding", Vector(3)),
-        Column("payload", MsgspecJSON()),
+        Column("payload", StructuredJSON()),
     )
     with engine.begin() as conn:
         base_meta.create_all(conn)

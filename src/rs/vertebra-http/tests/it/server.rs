@@ -529,6 +529,7 @@ async fn test_server_executes_rust_cors_compression_and_static_mounts() {
             send_as_attachment: false,
             follow_symlinks: false,
             headers: extra_headers,
+            ..StaticMountConfig::default()
         }],
         ..ServerConfig::default()
     });

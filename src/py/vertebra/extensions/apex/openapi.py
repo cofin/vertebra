@@ -17,15 +17,15 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
     "ApexOpenAPIGenerator",
-    "DualityViewMcpHandler",
+    "DualityViewMCPHandler",
     "DualityViewSpec",
-    "OrdsEndpointSpec",
-    "OrdsMcpSynthesizer",
-    "OrdsTransportProtocol",
+    "ORDSEndpointSpec",
+    "ORDSMCPSynthesizer",
+    "ORDSTransportProtocol",
 )
 
 
-class OrdsTransportProtocol(Protocol):
+class ORDSTransportProtocol(Protocol):
     """Protocol for sending HTTP requests to an Oracle REST Data Services (ORDS) endpoint."""
 
     async def send_request(
@@ -39,7 +39,7 @@ class OrdsTransportProtocol(Protocol):
         ...
 
 
-class OrdsEndpointSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ORDSEndpointSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Metadata for an Oracle REST Data Services (ORDS) endpoint."""
 
     module_name: str
@@ -60,14 +60,14 @@ class DualityViewSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     json_schema: dict[str, Any] = msgspec.field(default_factory=dict)
 
 
-class DualityViewMcpHandler:
+class DualityViewMCPHandler:
     """Handles CRUD operations over Oracle 26ai JSON Relational Duality Views with ETag checks."""
 
     def __init__(
         self,
         base_url: str,
         spec: DualityViewSpec,
-        transport: OrdsTransportProtocol | None = None,
+        transport: ORDSTransportProtocol | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.spec = spec
@@ -117,13 +117,13 @@ class DualityViewMcpHandler:
         return {"status": "updated", "view": self.spec.view_name, "id": str(id)}
 
 
-class OrdsMcpSynthesizer:
+class ORDSMCPSynthesizer:
     """Synthesizes executable Tool and ResourceEntry objects from ORDS and Duality View specs."""
 
     def __init__(
         self,
         generator: ApexOpenAPIGenerator,
-        transport: OrdsTransportProtocol | None = None,
+        transport: ORDSTransportProtocol | None = None,
     ) -> None:
         self.generator = generator
         self.transport = transport
@@ -135,7 +135,7 @@ class OrdsMcpSynthesizer:
 
         for ep in self.generator.endpoints:
 
-            def _create_endpoint_fn(endpoint: OrdsEndpointSpec) -> Callable[..., Any]:
+            def _create_endpoint_fn(endpoint: ORDSEndpointSpec) -> Callable[..., Any]:
                 async def _endpoint_fn(**kwargs: Any) -> Any:
                     path = endpoint.uri_template
                     path_params = re.findall(r"\{([a-zA-Z0-9_]+)\}", path)
@@ -178,9 +178,9 @@ class OrdsMcpSynthesizer:
             )
 
         for dv in self.generator.duality_views:
-            handler = DualityViewMcpHandler(base_url, dv, transport=self.transport)
+            handler = DualityViewMCPHandler(base_url, dv, transport=self.transport)
 
-            def _create_dv_fn(h: DualityViewMcpHandler) -> Callable[..., Any]:
+            def _create_dv_fn(h: DualityViewMCPHandler) -> Callable[..., Any]:
                 async def _dv_fn(
                     id: str | int = "",
                     document: dict[str, Any] | None = None,
@@ -227,9 +227,9 @@ class OrdsMcpSynthesizer:
         base_url = self.generator.base_ords_url
 
         for dv in self.generator.duality_views:
-            handler = DualityViewMcpHandler(base_url, dv, transport=self.transport)
+            handler = DualityViewMCPHandler(base_url, dv, transport=self.transport)
 
-            async def _dv_reader(_h: DualityViewMcpHandler = handler) -> str:
+            async def _dv_reader(_h: DualityViewMCPHandler = handler) -> str:
                 return encode_json_bytes(
                     {
                         "viewName": _h.spec.view_name,
@@ -259,11 +259,11 @@ class ApexOpenAPIGenerator:
 
     def __init__(self, base_ords_url: str) -> None:
         self.base_ords_url = base_ords_url.rstrip("/")
-        self._endpoints: list[OrdsEndpointSpec] = []
+        self._endpoints: list[ORDSEndpointSpec] = []
         self._duality_views: list[DualityViewSpec] = []
 
     @property
-    def endpoints(self) -> tuple[OrdsEndpointSpec, ...]:
+    def endpoints(self) -> tuple[ORDSEndpointSpec, ...]:
         """Registered ORDS endpoint specifications."""
         return tuple(self._endpoints)
 
@@ -272,7 +272,7 @@ class ApexOpenAPIGenerator:
         """Registered Oracle 26ai JSON Relational Duality View specifications."""
         return tuple(self._duality_views)
 
-    def register_endpoint(self, spec: OrdsEndpointSpec) -> None:
+    def register_endpoint(self, spec: ORDSEndpointSpec) -> None:
         """Register an ORDS REST endpoint specification."""
         self._endpoints.append(spec)
 
@@ -284,9 +284,9 @@ class ApexOpenAPIGenerator:
         self,
         module_name: str,
         openapi_doc: dict[str, Any],
-    ) -> list[OrdsEndpointSpec]:
+    ) -> list[ORDSEndpointSpec]:
         """Parse an ORDS OpenAPI 3.0 document and register discovered endpoints."""
-        discovered: list[OrdsEndpointSpec] = []
+        discovered: list[ORDSEndpointSpec] = []
         paths = openapi_doc.get("paths", {})
         if not isinstance(paths, dict):
             return discovered
@@ -339,7 +339,7 @@ class ApexOpenAPIGenerator:
                 if required_fields:
                     input_schema["required"] = sorted(set(required_fields))
 
-                spec = OrdsEndpointSpec(
+                spec = ORDSEndpointSpec(
                     module_name=module_name,
                     uri_template=path_template,
                     method=method_name.upper(),
@@ -352,14 +352,14 @@ class ApexOpenAPIGenerator:
                 discovered.append(spec)
         return discovered
 
-    def to_mcp_tools(self, transport: OrdsTransportProtocol | None = None) -> list[Tool]:
+    def to_mcp_tools(self, transport: ORDSTransportProtocol | None = None) -> list[Tool]:
         """Convert registered ORDS endpoints and Duality Views into executable MCP tools."""
-        synthesizer = OrdsMcpSynthesizer(self, transport=transport)
+        synthesizer = ORDSMCPSynthesizer(self, transport=transport)
         return synthesizer.build_tools()
 
-    def to_mcp_resources(self, transport: OrdsTransportProtocol | None = None) -> list[ResourceEntry]:
+    def to_mcp_resources(self, transport: ORDSTransportProtocol | None = None) -> list[ResourceEntry]:
         """Convert registered Duality Views into static MCP ResourceEntry descriptors."""
-        synthesizer = OrdsMcpSynthesizer(self, transport=transport)
+        synthesizer = ORDSMCPSynthesizer(self, transport=transport)
         return synthesizer.build_resources()
 
     def to_a2a_skills(self) -> list[AgentSkill]:

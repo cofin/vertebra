@@ -385,7 +385,18 @@ class ReviewSetupValidator:
         return issues
 
     def _check_python_imports(self) -> list[ReviewIssue]:
-        """Validate PY-07 domain naming rules and storage-plane native awaitable rules."""
+        """Validate PY-07 domain naming rules and storage-plane native awaitable rules.
+
+        Enforces clean domain naming across ``src/py/vertebra`` Python modules and
+        extension stubs: rejects forbidden class prefixes/suffixes (``Vertebra*``,
+        ``*Vtb*``, ``Native*``, public ``Shm*``/``SHM*``, ``ZeroCopy*``, ``*_vtb``,
+        and ``AsyncAdapt_vertebra_*``), top-level ``py_*`` functions in ``.pyi``
+        stubs, and top-level compatibility aliases matching forbidden names.
+        Explicitly allowlists ``SHMAllocationPolicy`` (OS ``/dev/shm`` and
+        ``memfd_create`` policy in ``vertebra.server.platform``) and
+        ``ZeroCopySendResponse`` (ASGI 3.0 ``http.response.zerocopysend`` wire
+        extension in ``vertebra.server._asgi._wire``).
+        """
         issues: list[ReviewIssue] = []
         pkg_root = self.repo_root / "src/py/vertebra"
         if not pkg_root.exists():
@@ -401,6 +412,8 @@ class ReviewSetupValidator:
             "VertebraGroup",
             "VertebraPlugin",
         }
+        allowed_shm_classes = {"SHMAllocationPolicy"}
+        allowed_zero_copy_classes = {"ZeroCopySendResponse"}
         storage_extension_files = {
             "src/py/vertebra/extensions/alchemy/storage.py",
             "src/py/vertebra/extensions/sqlspec/storage.py",
@@ -417,6 +430,7 @@ class ReviewSetupValidator:
             except SyntaxError:
                 continue
 
+            is_stub = py_file.suffix == ".pyi"
             in_storage_async_plane = (
                 rel_file.startswith("src/py/vertebra/storage/") or rel_file in storage_extension_files
             )
@@ -428,7 +442,14 @@ class ReviewSetupValidator:
                     and isinstance(stmt.value, ast.Name)
                 ):
                     alias_name = stmt.targets[0].id
-                    if alias_name.startswith(("Vertebra", "Native")) or "Vtb" in alias_name:
+                    if (
+                        alias_name.startswith(("Vertebra", "Native", "AsyncAdapt_vertebra_"))
+                        or "Vtb" in alias_name
+                        or alias_name.endswith("_vtb")
+                        or (alias_name.startswith(("Shm", "SHM")) and alias_name not in allowed_shm_classes)
+                        or (alias_name.startswith("ZeroCopy") and alias_name not in allowed_zero_copy_classes)
+                        or (is_stub and alias_name.startswith("py_"))
+                    ):
                         issues.append(
                             ReviewIssue(
                                 "python_imports",
@@ -437,6 +458,19 @@ class ReviewSetupValidator:
                                 f"top-level alias '{alias_name} = {stmt.value.id}' violates domain naming rules (PY-07)",
                             )
                         )
+                elif (
+                    is_stub
+                    and isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and stmt.name.startswith("py_")
+                ):
+                    issues.append(
+                        ReviewIssue(
+                            "python_imports",
+                            rel_file,
+                            stmt.lineno,
+                            f"stub function '{stmt.name}' uses forbidden 'py_*' prefix; expose a clean domain name (PY-07)",
+                        )
+                    )
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.ClassDef):
@@ -466,6 +500,46 @@ class ReviewSetupValidator:
                                 rel_file,
                                 node.lineno,
                                 f"class '{cls_name}' uses forbidden 'Native*' implementation prefix; use a clean domain name (PY-07)",
+                            )
+                        )
+                    elif (
+                        not cls_name.startswith("_")
+                        and cls_name.startswith(("Shm", "SHM"))
+                        and cls_name not in allowed_shm_classes
+                    ):
+                        issues.append(
+                            ReviewIssue(
+                                "python_imports",
+                                rel_file,
+                                node.lineno,
+                                f"class '{cls_name}' uses forbidden 'Shm*'/'SHM*' prefix; use a clean domain name (PY-07)",
+                            )
+                        )
+                    elif cls_name.startswith("ZeroCopy") and cls_name not in allowed_zero_copy_classes:
+                        issues.append(
+                            ReviewIssue(
+                                "python_imports",
+                                rel_file,
+                                node.lineno,
+                                f"class '{cls_name}' uses forbidden 'ZeroCopy*' prefix; use a clean domain name (PY-07)",
+                            )
+                        )
+                    elif cls_name.endswith("_vtb"):
+                        issues.append(
+                            ReviewIssue(
+                                "python_imports",
+                                rel_file,
+                                node.lineno,
+                                f"class '{cls_name}' uses forbidden '*_vtb' suffix; use a clean domain name (PY-07)",
+                            )
+                        )
+                    elif cls_name.startswith("AsyncAdapt_vertebra_"):
+                        issues.append(
+                            ReviewIssue(
+                                "python_imports",
+                                rel_file,
+                                node.lineno,
+                                f"class '{cls_name}' uses forbidden 'AsyncAdapt_vertebra_*' prefix; use a clean domain name (PY-07)",
                             )
                         )
                 elif in_storage_async_plane and (

@@ -40,19 +40,19 @@ from vertebra.extensions.django import (
     CacheBackend,
     ChannelFull,
     ChannelLayer,
+    DirectRouteDispatcher,
     DjangoStorage,
     EmailBackend,
-    FastPath,
+    JSONParser,
+    JSONRenderer,
     JWKSVerifier,
     MCPConfig,
-    MsgspecJSONParser,
-    MsgspecJSONRenderer,
-    MsgspecView,
-    NinjaMsgspecParser,
-    NinjaMsgspecRenderer,
+    NinjaJSONParser,
+    NinjaJSONRenderer,
     OpenAPIConfig,
     RouteCompiler,
     SecurityBridge,
+    StructuredView,
     SwaggerDocsConfig,
     SyncStorageRegistry,
     TaskBackend,
@@ -219,7 +219,7 @@ def test_django_route_compiler_fastpath_openapi_and_mcp(tmp_path: Any) -> None:
 
     vertebra_view(create_pydantic_view, methods=("POST",))
 
-    class DetailView(MsgspecView):
+    class DetailView(StructuredView):
         def get(self, request: Request, item_id: int) -> OrderRecord:
             return OrderRecord(id=item_id, sku="CBV-SKU", qty=5)
 
@@ -439,7 +439,7 @@ async def test_django_cache_storage_mail_channels_queues_security_and_templates(
 
 @pytest.mark.anyio
 async def test_django_fastpath_async_views_cached_msgspec_view_wrap_asgi_and_send_raw_response() -> None:
-    """Verify Django FastPath supports async def views, caches stateless MsgspecView, and uses send_raw_response."""
+    """Verify Django DirectRouteDispatcher supports async def views, caches stateless StructuredView, and uses send_raw_response."""
 
     async def create_async_order_view(
         request: Request,
@@ -452,7 +452,7 @@ async def test_django_fastpath_async_views_cached_msgspec_view_wrap_asgi_and_sen
 
     vertebra_view(create_async_order_view, methods=("POST",), status_code=201)
 
-    class CachedAsyncItemView(MsgspecView):
+    class CachedAsyncItemView(StructuredView):
         stateless: ClassVar[bool] = True
         init_count: ClassVar[int] = 0
 
@@ -483,7 +483,7 @@ async def test_django_fastpath_async_views_cached_msgspec_view_wrap_asgi_and_sen
         ),
     ]
     compiler = RouteCompiler(urlpatterns=urlpatterns)
-    fastpath = FastPath.from_app(SimpleNamespace(urlpatterns=urlpatterns))
+    fastpath = DirectRouteDispatcher.from_app(SimpleNamespace(urlpatterns=urlpatterns))
     assert fastpath is not None
     wrapped_wsgi = fastpath.wrap_wsgi()
     attached_fastpath: Any = getattr(wrapped_wsgi, "__vertebra_fastpath__", None)
@@ -870,17 +870,17 @@ def test_django_security_bridge_rejects_issuer_or_audience_without_jwt_secret(br
 async def test_django_fastpath_is_strictly_opt_in_and_returns_none_without_opt_in_routes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Regular Django views never bypass middleware and FastPath.from_app returns None when none opt in."""
+    """Regular Django views never bypass middleware and DirectRouteDispatcher.from_app returns None when none opt in."""
 
     def regular_view(request: Request) -> dict[str, str]:
         _ = request
         return {"bypassed": "should-not-run"}
 
     plain_patterns = [_MockURLPattern("secret/", regular_view, name="secret")]
-    assert FastPath.from_app(SimpleNamespace(urlpatterns=plain_patterns)) is None
+    assert DirectRouteDispatcher.from_app(SimpleNamespace(urlpatterns=plain_patterns)) is None
 
     compiler = RouteCompiler(urlpatterns=plain_patterns)
-    fp = FastPath(compiler)
+    fp = DirectRouteDispatcher(compiler)
     assert fp.dispatch(Request.from_parts(method="GET", path="/secret/")) is None
     assert fp.dispatch_wsgi({"REQUEST_METHOD": "GET", "PATH_INFO": "/secret/"}, lambda _s, _h: None) is None
     assert await fp.dispatch_async({"type": "http", "method": "GET", "path": "/secret/"}, None, None) is None
@@ -894,7 +894,7 @@ async def test_django_fastpath_is_strictly_opt_in_and_returns_none_without_opt_i
     cast("Any", urlconf_mod).urlpatterns = [_MockURLPattern("ping/", opted_in, name="ping")]
     monkeypatch.setitem(sys.modules, "test_fp_root_urlconf", urlconf_mod)
     monkeypatch.setattr(settings, "ROOT_URLCONF", "test_fp_root_urlconf", raising=False)
-    from_settings = FastPath.from_app(SimpleNamespace(urlconf=None))
+    from_settings = DirectRouteDispatcher.from_app(SimpleNamespace(urlconf=None))
     assert from_settings is not None
     resp = from_settings.dispatch(Request.from_parts(method="GET", path="/ping/"))
     assert resp is not None
@@ -914,7 +914,9 @@ async def test_django_fastpath_dispatch_async_preserves_headers_query_and_scheme
         captured["path"] = request.path
         return {"ok": True}
 
-    fp = FastPath.from_app(SimpleNamespace(urlpatterns=[_MockURLPattern("items/<int:item_id>/", inspect_view)]))
+    fp = DirectRouteDispatcher.from_app(
+        SimpleNamespace(urlpatterns=[_MockURLPattern("items/<int:item_id>/", inspect_view)])
+    )
     assert fp is not None
     scope = {
         "type": "http",
@@ -935,9 +937,9 @@ async def test_django_fastpath_dispatch_async_preserves_headers_query_and_scheme
 
 
 def test_msgspec_view_instantiates_per_request_by_default() -> None:
-    """MsgspecView creates a fresh instance per request unless stateless=True is set."""
+    """StructuredView creates a fresh instance per request unless stateless=True is set."""
 
-    class StatefulView(MsgspecView):
+    class StatefulView(StructuredView):
         instances: ClassVar[list[StatefulView]] = []
 
         def get(self, request: Request) -> dict[str, int]:
@@ -945,7 +947,9 @@ def test_msgspec_view_instantiates_per_request_by_default() -> None:
             type(self).instances.append(self)
             return {"count": len(type(self).instances)}
 
-    fp = FastPath.from_app(SimpleNamespace(urlpatterns=[_MockURLPattern("stateful/", StatefulView.as_view())]))
+    fp = DirectRouteDispatcher.from_app(
+        SimpleNamespace(urlpatterns=[_MockURLPattern("stateful/", StatefulView.as_view())])
+    )
     assert fp is not None
     assert fp.dispatch(Request.from_parts(method="GET", path="/stateful/")) is not None
     assert fp.dispatch(Request.from_parts(method="GET", path="/stateful/")) is not None
@@ -954,7 +958,7 @@ def test_msgspec_view_instantiates_per_request_by_default() -> None:
 
 
 def test_django_fastpath_preserves_set_cookie_skips_streaming_and_maps_decode_errors() -> None:
-    """FastPath emits all Set-Cookie headers, falls back on StreamingHttpResponse, and maps bad JSON to 400."""
+    """DirectRouteDispatcher emits all Set-Cookie headers, falls back on StreamingHttpResponse, and maps bad JSON to 400."""
 
     @vertebra_view(methods=("GET",))
     def cookie_view(request: Request) -> HttpResponse:
@@ -978,7 +982,7 @@ def test_django_fastpath_preserves_set_cookie_skips_streaming_and_maps_decode_er
         _MockURLPattern("stream/", stream_view),
         _MockURLPattern("create/", create_view),
     ]
-    fp = FastPath.from_app(SimpleNamespace(urlpatterns=patterns))
+    fp = DirectRouteDispatcher.from_app(SimpleNamespace(urlpatterns=patterns))
     assert fp is not None
 
     recorded_status: list[str] = []
@@ -1337,8 +1341,8 @@ def test_django_mcp_lazy_app_init_is_thread_safe() -> None:
 
 def test_django_drf_and_ninja_msgspec_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
     """DRF and django-ninja msgspec renderers/parsers encode, decode, and activate cleanly without deps."""
-    renderer = MsgspecJSONRenderer()
-    parser = MsgspecJSONParser()
+    renderer = JSONRenderer()
+    parser = JSONParser()
     assert renderer.render(None) == b""
     encoded = renderer.render({"sku": "X", "qty": 3})
     assert decode_json(encoded) == {"sku": "X", "qty": 3}
@@ -1357,33 +1361,36 @@ def test_django_drf_and_ninja_msgspec_adapters(monkeypatch: pytest.MonkeyPatch) 
         }
     }
     assert apply_drf_acceleration(drf_settings) is True
-    assert drf_settings["REST_FRAMEWORK"]["DEFAULT_RENDERER_CLASSES"] == [
-        "vertebra.extensions.django.drf.MsgspecJSONRenderer"
-    ]
-    assert drf_settings["REST_FRAMEWORK"]["DEFAULT_PARSER_CLASSES"] == [
-        "vertebra.extensions.django.drf.MsgspecJSONParser"
-    ]
+    assert drf_settings["REST_FRAMEWORK"]["DEFAULT_RENDERER_CLASSES"] == ["vertebra.extensions.django.drf.JSONRenderer"]
+    assert drf_settings["REST_FRAMEWORK"]["DEFAULT_PARSER_CLASSES"] == ["vertebra.extensions.django.drf.JSONParser"]
 
-    ninja_renderer = NinjaMsgspecRenderer()
-    ninja_parser = NinjaMsgspecParser()
+    ninja_renderer = NinjaJSONRenderer()
+    ninja_parser = NinjaJSONParser()
     ninja_bytes = ninja_renderer.render(None, {"ok": True}, response_status=200)
     assert decode_json(ninja_bytes) == {"ok": True}
     assert ninja_parser.parse_body(SimpleNamespace(body=ninja_bytes)) == {"ok": True}
     with pytest.raises(ValueError, match="Cannot parse request body"):
         ninja_parser.parse_body(SimpleNamespace(body=b"{bad"))
 
-    class JSONRenderer:
-        pass
+    default_renderer_cls = type("JSONRenderer", (), {})
 
     class Parser:
         pass
 
     class NinjaAPI:
         def __init__(self) -> None:
-            self.renderer: Any = JSONRenderer()
+            self.renderer: Any = default_renderer_cls()
             self.parser: Any = Parser()
 
     fake_api = NinjaAPI()
     assert apply_ninja_acceleration(api=fake_api) is True
-    assert isinstance(fake_api.renderer, NinjaMsgspecRenderer)
-    assert isinstance(fake_api.parser, NinjaMsgspecParser)
+    assert isinstance(fake_api.renderer, NinjaJSONRenderer)
+    assert isinstance(fake_api.parser, NinjaJSONParser)
+
+    monkeypatch.setitem(sys.modules, "ninja", ModuleType("ninja"))
+    ninja_dict_settings: dict[str, Any] = {}
+    assert apply_ninja_acceleration(settings=ninja_dict_settings) is True
+    assert ninja_dict_settings["NINJA_DEFAULT_RENDERER"] == "vertebra.extensions.django.ninja.NinjaJSONRenderer"
+    ninja_obj_settings = SimpleNamespace()
+    assert apply_ninja_acceleration(settings=ninja_obj_settings) is True
+    assert ninja_obj_settings.NINJA_DEFAULT_RENDERER == "vertebra.extensions.django.ninja.NinjaJSONRenderer"

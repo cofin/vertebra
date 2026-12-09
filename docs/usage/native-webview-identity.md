@@ -211,10 +211,10 @@ import msgspec
 
 from vertebra import FromHeader, JSONBody, TypeDependency, Vertebra, post
 from vertebra.framework.auth import (
+    MemoryPasskeyStore,
     PasskeyAssertion,
     PasskeyAuthenticationStart,
     PasskeyConfig,
-    PasskeyMemoryStore,
     PasskeyPlugin,
     PasskeyRegistrationCredential,
     PasskeyRegistrationStart,
@@ -305,7 +305,7 @@ app = Vertebra(
                 rp_name="Inventory",
                 origins=("https://login.example.com",),
             ),
-            PasskeyMemoryStore(),
+            MemoryPasskeyStore(),
         ),
     ],
 )
@@ -336,7 +336,7 @@ accepts zero counters for authenticators that do not maintain them. The
 configured relying party, origin, transaction, and account all participate
 in verification.
 
-`PasskeyMemoryStore` serves tests and a single process. An application can
+`MemoryPasskeyStore` serves tests and a single process. An application can
 implement `PasskeyStore` on shared storage. Persist the random user handle
 with a unique account key and reserve each relying-party credential ID once.
 Use one SQL conditional delete returning the grant or an atomic key-value

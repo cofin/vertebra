@@ -35,7 +35,7 @@ from vertebra.storage import (
 def test_signing_functions_default_to_current_utc_timestamp() -> None:
     """Verify signing functions default to current UTC timestamp rather than a static epoch."""
     before_ts = int(time.time())
-    hmac_url = native_storage_mod.py_sign_hmac_url(
+    hmac_url = native_storage_mod.sign_hmac_url(
         "https://cdn.example.com/assets/file.bin",
         "test-hmac-secret-key-32-bytes-ok",
         "GET",
@@ -44,14 +44,14 @@ def test_signing_functions_default_to_current_utc_timestamp() -> None:
     hmac_params = parse_qs(urlparse(hmac_url).query)
     hmac_expires = int(hmac_params["X-Vtb-Expires"][0])
     assert hmac_expires >= before_ts + 600
-    assert native_storage_mod.py_verify_hmac_url(
+    assert native_storage_mod.verify_hmac_url(
         hmac_url,
         "test-hmac-secret-key-32-bytes-ok",
         "GET",
         before_ts + 10,
     )
 
-    s3_url = native_storage_mod.py_sign_s3_v4_url(
+    s3_url = native_storage_mod.sign_s3_v4_url(
         "artifacts",
         "us-east-1",
         "AKIAIOSFODNN7EXAMPLE",
@@ -66,7 +66,7 @@ def test_signing_functions_default_to_current_utc_timestamp() -> None:
     assert s3_signed_ts >= before_ts - 2
 
     azure_key = base64.b64encode(b"0123456789abcdef0123456789abcdef").decode("ascii")
-    sas_url = native_storage_mod.py_sign_azure_sas_url(
+    sas_url = native_storage_mod.sign_azure_sas_url(
         "devstoreaccount1",
         "datasets",
         azure_key,
@@ -276,7 +276,7 @@ def test_signing_rejects_out_of_bounds_expiry(bad_expiry: int) -> None:
     """Verify S3 V4, Azure SAS, and HMAC signers reject expiry below 1 second or above 7 days."""
     azure_key = base64.b64encode(b"0123456789abcdef0123456789abcdef").decode("ascii")
     with pytest.raises(ValueError, match="expires_in_secs"):
-        native_storage_mod.py_sign_s3_v4_url(
+        native_storage_mod.sign_s3_v4_url(
             "assets",
             "auto",
             "r2-ak",
@@ -288,7 +288,7 @@ def test_signing_rejects_out_of_bounds_expiry(bad_expiry: int) -> None:
             "https://acct.r2.cloudflarestorage.com",
         )
     with pytest.raises(ValueError, match="expires_in_secs"):
-        native_storage_mod.py_sign_azure_sas_url(
+        native_storage_mod.sign_azure_sas_url(
             "acct1",
             "container",
             azure_key,
@@ -298,7 +298,7 @@ def test_signing_rejects_out_of_bounds_expiry(bad_expiry: int) -> None:
             1_794_009_600,
         )
     with pytest.raises(ValueError, match="expires_in_secs"):
-        native_storage_mod.py_sign_hmac_url(
+        native_storage_mod.sign_hmac_url(
             "https://cdn.example.com/assets/file.bin",
             "test-hmac-secret-key-32-bytes-ok",
             "GET",
@@ -310,7 +310,7 @@ def test_signing_rejects_out_of_bounds_expiry(bad_expiry: int) -> None:
 def test_signing_invalid_keys_and_rfc3986_paths() -> None:
     """Verify malformed keys raise ValueError and paths follow RFC 3986."""
     with pytest.raises(ValueError, match="base64"):
-        native_storage_mod.py_sign_azure_sas_url(
+        native_storage_mod.sign_azure_sas_url(
             "acct1",
             "container",
             "%%%not-valid-base64%%%",
@@ -320,7 +320,7 @@ def test_signing_invalid_keys_and_rfc3986_paths() -> None:
             1_794_009_600,
         )
 
-    r2_url = native_storage_mod.py_sign_s3_v4_url(
+    r2_url = native_storage_mod.sign_s3_v4_url(
         "assets",
         "auto",
         "r2-ak",
@@ -333,7 +333,7 @@ def test_signing_invalid_keys_and_rfc3986_paths() -> None:
     )
     assert r2_url.startswith("https://acct.r2.cloudflarestorage.com/assets/reports/2026%20Q4/summary%2Bfinal.parquet?")
     assert "X-Amz-Credential=r2-ak%2F20261107%2Fauto%2Fs3%2Faws4_request" in r2_url
-    assert native_storage_mod.py_verify_s3_v4_url(
+    assert native_storage_mod.verify_s3_v4_url(
         "assets",
         "auto",
         "r2-ak",
@@ -416,7 +416,7 @@ async def test_native_gcs_custom_endpoint_presign_and_capsule_validation(tmp_pat
     )
     sa_email = "emu-signer@test-gcp-proj.iam.gserviceaccount.com"
     ep = "http://127.0.0.1:4443/storage/v1"
-    signed_sync = native_storage_mod.py_sign_gcs_v4_iam_url(
+    signed_sync = native_storage_mod.sign_gcs_v4_iam_url(
         "my-bkt",
         sa_email,
         "GET",
@@ -441,7 +441,7 @@ async def test_native_gcs_custom_endpoint_presign_and_capsule_validation(tmp_pat
     assert "host:127.0.0.1:4443\n" in c_req
     assert c_qs in signed_sync
 
-    signed_async = await native_storage_mod.py_sign_gcs_v4_iam_url_async(
+    signed_async = await native_storage_mod.sign_gcs_v4_iam_url_async(
         "my-bkt",
         sa_email,
         "GET",
@@ -500,7 +500,7 @@ async def test_native_gcs_custom_endpoint_presign_and_capsule_validation(tmp_pat
             options={"application_credentials": str(adc_file)},
             allow_ambient_adc=False,
         )
-        iam_url = native_storage_mod.py_sign_gcs_v4_iam_url(
+        iam_url = native_storage_mod.sign_gcs_v4_iam_url(
             "my-bkt",
             sa_email,
             "GET",
@@ -729,8 +729,8 @@ async def test_gcs_config_custom_endpoint_store_sign_preserves_no_proxy_env(
     ],
 )
 def test_s3_sigv4_virtual_hosted_style_py_bindings(endpoint: str | None, expected_prefix: str) -> None:
-    """Verify py_sign_s3_v4_url and py_verify_s3_v4_url support virtual_hosted_style URLs and host verification."""
-    signed = native_storage_mod.py_sign_s3_v4_url(
+    """Verify sign_s3_v4_url and verify_s3_v4_url support virtual_hosted_style URLs and host verification."""
+    signed = native_storage_mod.sign_s3_v4_url(
         "my-bkt",
         "us-east-1",
         "AKIAIOSFODNN7EXAMPLE",
@@ -743,7 +743,7 @@ def test_s3_sigv4_virtual_hosted_style_py_bindings(endpoint: str | None, expecte
         virtual_hosted_style=True,
     )
     assert signed.startswith(expected_prefix)
-    assert native_storage_mod.py_verify_s3_v4_url(
+    assert native_storage_mod.verify_s3_v4_url(
         "my-bkt",
         "us-east-1",
         "AKIAIOSFODNN7EXAMPLE",
@@ -754,7 +754,7 @@ def test_s3_sigv4_virtual_hosted_style_py_bindings(endpoint: str | None, expecte
         endpoint,
         virtual_hosted_style=True,
     )
-    assert not native_storage_mod.py_verify_s3_v4_url(
+    assert not native_storage_mod.verify_s3_v4_url(
         "my-bkt",
         "us-east-1",
         "AKIAIOSFODNN7EXAMPLE",
@@ -1008,3 +1008,27 @@ def test_verify_presigned_url_gcs_missing_key_raises_value_error() -> None:
         store.verify_presigned_url(
             "https://storage.googleapis.com/ml-artifacts/test.bin?X-Goog-Algorithm=GOOG4-RSA-SHA256"
         )
+
+
+@pytest.mark.parametrize(
+    "fn_name",
+    [
+        "sign_hmac_url",
+        "verify_hmac_url",
+        "sign_s3_v4_url",
+        "verify_s3_v4_url",
+        "sign_gcs_v4_iam_url",
+        "sign_gcs_v4_iam_url_async",
+        "sign_oci_cavage_headers",
+        "sign_azure_sas_url",
+        "verify_gcs_v4_url",
+        "verify_azure_sas_url",
+        "verify_oci_par_url",
+        "chunk_r2_uniform_parts",
+        "sign_aws_sigv4_headers",
+    ],
+)
+def test_storage_exports_unprefixed_functions_without_py_aliases(fn_name: str) -> None:
+    """Verify vertebra._storage exports unprefixed signing/chunking functions with no py_* aliases."""
+    assert callable(getattr(native_storage_mod, fn_name))
+    assert not hasattr(native_storage_mod, f"py_{fn_name}")

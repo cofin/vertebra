@@ -2,22 +2,34 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from enum import IntEnum
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import msgspec
 
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
+if TYPE_CHECKING:
+    from vertebra.framework.security import Principal
+
+type SnapshotProjector = Callable[[dict[str, Any], Principal | None], dict[str, Any]]
+type DeltaProjector = Callable[[StateDeltaFrame, Principal | None], StateDeltaFrame | None]
+type ViewerKeyFn = Callable[[Principal | None], str]
+
 __all__ = (
+    "DeltaProjector",
     "HybridLogicalClock",
     "LiveState",
     "LiveStateRoom",
+    "SnapshotProjector",
     "StateDeltaFrame",
     "StateOpcode",
+    "ViewerKeyFn",
     "live_action",
 )
 
@@ -288,7 +300,7 @@ class LiveState:
         fid = self._field_ids.get(name) or self.compute_field_id(name)
         ts = self._hlc.tick()
         self._field_timestamps[fid] = ts
-        if hasattr(self, name):
+        with contextlib.suppress(AttributeError):
             object.__delattr__(self, name)
         frame = StateDeltaFrame(
             opcode=StateOpcode.FIELD_DELETE,
@@ -314,6 +326,10 @@ class LiveState:
     def drain_encoded_deltas(self) -> list[bytes]:
         """Drain and encode all pending state deltas as MessagePack frames."""
         return [frame.encode() for frame in self.drain_deltas()]
+
+    def field_name(self, field_id: int) -> str | None:
+        """Resolve a 32-bit FNV-1a field identifier to its registered field name."""
+        return self._field_names.get(field_id)
 
     def snapshot(self) -> dict[str, Any]:
         """Return a dictionary snapshot of all current reactive fields."""
@@ -352,9 +368,28 @@ class LiveState:
             self._hlc.receive(frame.timestamp_ns)
             self._field_timestamps[frame.field_id] = frame.timestamp_ns
             field_name = self._field_names.get(frame.field_id)
-            if field_name is not None and hasattr(self, field_name):
-                object.__delattr__(self, field_name)
+            if field_name is not None:
+                with contextlib.suppress(AttributeError):
+                    object.__delattr__(self, field_name)
             return True
+        if frame.opcode == StateOpcode.BATCH_PATCH:
+            if not isinstance(frame.value, dict):
+                return False
+            self._hlc.receive(frame.timestamp_ns)
+            accepted = False
+            for name, field_val in frame.value.items():
+                if not isinstance(name, str) or name.startswith("_"):
+                    continue
+                fid = self._field_ids.get(name)
+                if fid is None:
+                    fid = self.compute_field_id(name)
+                if frame.timestamp_ns < self._field_timestamps.get(fid, 0):
+                    continue
+                self._field_timestamps[fid] = frame.timestamp_ns
+                self._field_names[fid] = name
+                object.__setattr__(self, name, field_val)
+                accepted = True
+            return accepted
         return False
 
     async def dispatch_action(self, frame: StateDeltaFrame) -> StateDeltaFrame:
@@ -385,22 +420,55 @@ def live_action[F: Callable[..., Any]](fn: F) -> F:
     return fn
 
 
+class _ViewerBucket:
+    """Reference-counted viewer visibility group tracked by a projected LiveStateRoom."""
+
+    __slots__ = ("principal", "refcount")
+
+    def __init__(self, principal: Principal | None, refcount: int = 1) -> None:
+        self.principal = principal
+        self.refcount = refcount
+
+
 class LiveStateRoom:
     """Synchronizes a LiveState across connected WebSocket or Litestar Channels subscribers."""
 
-    __slots__ = ("_history", "_publish_fn", "channel", "state")
+    __slots__ = (
+        "_history",
+        "_project_delta",
+        "_project_snapshot",
+        "_publish_fn",
+        "_viewer_key",
+        "_viewer_lock",
+        "_viewers",
+        "channel",
+        "state",
+    )
 
     def __init__(
         self,
         channel: str,
         state: LiveState,
         publish_fn: Callable[[str, bytes], Awaitable[None]] | None = None,
+        *,
+        project_snapshot: SnapshotProjector | None = None,
+        project_delta: DeltaProjector | None = None,
+        viewer_key: ViewerKeyFn | None = None,
     ) -> None:
         """Initialize live state room for channel and backing state instance."""
         self.channel = channel
         self.state = state
         self._publish_fn = publish_fn
         self._history: list[bytes] = []
+        self._project_snapshot = project_snapshot
+        self._project_delta = project_delta
+        self._viewer_key = viewer_key
+        if project_snapshot is not None or project_delta is not None:
+            self._viewers: dict[str, _ViewerBucket] | None = {}
+            self._viewer_lock: threading.Lock | None = threading.Lock()
+        else:
+            self._viewers = None
+            self._viewer_lock = None
 
     @property
     def has_publisher(self) -> bool:
@@ -408,35 +476,185 @@ class LiveStateRoom:
         return self._publish_fn is not None
 
     @property
+    def is_projected(self) -> bool:
+        """Whether snapshot or delta projection is configured on this room."""
+        return self._project_snapshot is not None or self._project_delta is not None
+
+    @property
+    def active_viewer_channels(self) -> tuple[str, ...]:
+        """Tuple of currently attached viewer-specific channel topics."""
+        if self._viewers is None or self._viewer_lock is None:
+            return ()
+        with self._viewer_lock:
+            return tuple(f"{self.channel}#{key}" for key in self._viewers)
+
+    @property
     def published_frames(self) -> list[bytes]:
         """Shallow copy of encoded MessagePack delta frames broadcast to the room."""
         return list(self._history)
 
-    async def broadcast_pending(self) -> list[bytes]:
-        """Drain pending mutations from state and broadcast them to channel."""
-        frames = self.state.drain_encoded_deltas()
-        for payload in frames:
-            self._history.append(payload)
-            if self._publish_fn is not None:
-                await self._publish_fn(self.channel, payload)
-        return frames
+    def resolve_viewer_key(self, principal: Principal | None = None) -> str:
+        """Resolve and validate the visibility-group key for a viewer principal."""
+        if self._viewer_key is not None:
+            raw_key: Any = self._viewer_key(principal)
+            if not isinstance(raw_key, str) or not raw_key or "\x00" in raw_key:
+                msg = "viewer_key must return a non-empty string without null bytes"
+                raise ValueError(msg)
+            return raw_key
+        if principal is None:
+            return "anonymous"
+        key = (
+            f"{principal.tenant_id}:{principal.subject}" if principal.tenant_id else (principal.subject or "anonymous")
+        )
+        if "\x00" in key:
+            msg = "viewer_key must not contain null bytes"
+            raise ValueError(msg)
+        return key
 
-    async def handle_client_frame(self, raw_bytes: bytes) -> list[bytes]:
+    def viewer_channel(self, principal: Principal | None = None) -> str:
+        """Return the broadcast channel for a viewer principal."""
+        if not self.is_projected:
+            return self.channel
+        return f"{self.channel}#{self.resolve_viewer_key(principal)}"
+
+    def attach_viewer(self, principal: Principal | None) -> str:
+        """Register a viewer subscription and return the channel topic it should subscribe to."""
+        if not self.is_projected or self._viewers is None or self._viewer_lock is None:
+            return self.channel
+        key = self.resolve_viewer_key(principal)
+        with self._viewer_lock:
+            bucket = self._viewers.get(key)
+            if bucket is None:
+                self._viewers[key] = _ViewerBucket(principal=principal, refcount=1)
+            else:
+                bucket.refcount += 1
+        return f"{self.channel}#{key}"
+
+    def detach_viewer(self, viewer_channel: str) -> None:
+        """Decrement the reference count for a previously attached viewer channel or key."""
+        if (
+            not self.is_projected
+            or self._viewers is None
+            or self._viewer_lock is None
+            or viewer_channel == self.channel
+        ):
+            return
+        prefix = f"{self.channel}#"
+        key = viewer_channel[len(prefix) :] if viewer_channel.startswith(prefix) else viewer_channel
+        with self._viewer_lock:
+            bucket = self._viewers.get(key)
+            if bucket is None:
+                return
+            bucket.refcount -= 1
+            if bucket.refcount <= 0:
+                del self._viewers[key]
+
+    def encode_sync_response(self, principal: Principal | None = None) -> bytes:
+        """Encode a SYNC_RESPONSE frame, applying snapshot projection when configured."""
+        if self._project_snapshot is None:
+            return self.state.encode_sync_response()
+        projected = self._project_snapshot(self.state.snapshot(), principal)
+        return StateDeltaFrame(
+            opcode=StateOpcode.SYNC_RESPONSE,
+            state_id=self.state.state_id,
+            value=projected,
+        ).encode()
+
+    def project_frame(
+        self,
+        frame: StateDeltaFrame,
+        principal: Principal | None = None,
+    ) -> StateDeltaFrame | None:
+        """Project or suppress a delta frame for a viewer principal."""
+        if self._project_delta is None or frame.opcode not in _DELTA_OPCODES:
+            return frame
+        return self._project_delta(frame, principal)
+
+    async def _publish_projected_frames(
+        self,
+        frames: list[StateDeltaFrame],
+        publish_fn: Callable[[str, bytes], Awaitable[None]],
+    ) -> None:
+        if self._viewers is None or self._viewer_lock is None:
+            return
+        with self._viewer_lock:
+            viewers = list(self._viewers.items())
+        if not viewers:
+            return
+        for frame in frames:
+            for vkey, bucket in viewers:
+                projected = self.project_frame(frame, bucket.principal)
+                if projected is None:
+                    continue
+                await publish_fn(f"{self.channel}#{vkey}", projected.encode())
+
+    async def broadcast_pending(
+        self,
+        *,
+        publish_fn: Callable[[str, bytes], Awaitable[None]] | None = None,
+    ) -> list[bytes]:
+        """Drain pending mutations from state and broadcast them to channel or attached viewer channels."""
+        effective_publish_fn = publish_fn if publish_fn is not None else self._publish_fn
+        if not self.is_projected:
+            frames = self.state.drain_encoded_deltas()
+            for payload in frames:
+                self._history.append(payload)
+                if effective_publish_fn is not None:
+                    await effective_publish_fn(self.channel, payload)
+            return frames
+        drained = self.state.drain_deltas()
+        canonical: list[bytes] = []
+        for frame in drained:
+            payload = frame.encode()
+            canonical.append(payload)
+            self._history.append(payload)
+        if drained and effective_publish_fn is not None:
+            await self._publish_projected_frames(drained, effective_publish_fn)
+        return canonical
+
+    async def handle_client_frame(
+        self,
+        raw_bytes: bytes,
+        *,
+        principal: Principal | None = None,
+        publish_fn: Callable[[str, bytes], Awaitable[None]] | None = None,
+    ) -> list[bytes]:
         """Process an incoming client delta or action frame and return outbound response frames."""
+        effective_publish_fn = publish_fn if publish_fn is not None else self._publish_fn
         frame = StateDeltaFrame.decode(raw_bytes)
         if frame.opcode == StateOpcode.SYNC_REQUEST:
-            return [self.state.encode_sync_response()]
+            return [self.encode_sync_response(principal=principal)]
         if frame.opcode == StateOpcode.ACTION_CALL:
             result_frame = await self.state.dispatch_action(frame)
-            outbound = await self.broadcast_pending()
-            outbound.append(result_frame.encode())
-            return outbound
+            if not self.is_projected:
+                outbound = await self.broadcast_pending(publish_fn=effective_publish_fn)
+                outbound.append(result_frame.encode())
+                return outbound
+            drained = self.state.drain_deltas()
+            for delta in drained:
+                self._history.append(delta.encode())
+            if drained and effective_publish_fn is not None:
+                await self._publish_projected_frames(drained, effective_publish_fn)
+            caller_outbound: list[bytes] = []
+            for delta in drained:
+                projected = self.project_frame(delta, principal)
+                if projected is not None:
+                    caller_outbound.append(projected.encode())
+            caller_outbound.append(result_frame.encode())
+            return caller_outbound
         if self.state.apply_delta(frame):
             encoded = frame.encode()
             self._history.append(encoded)
-            if self._publish_fn is not None:
-                await self._publish_fn(self.channel, encoded)
-            return [encoded]
+            if not self.is_projected:
+                if effective_publish_fn is not None:
+                    await effective_publish_fn(self.channel, encoded)
+                return [encoded]
+            if effective_publish_fn is not None:
+                await self._publish_projected_frames([frame], effective_publish_fn)
+            caller_projected = self.project_frame(frame, principal)
+            if caller_projected is None:
+                return []
+            return [caller_projected.encode()]
         return []
 
 
@@ -448,6 +666,15 @@ _FNV32_OFFSET = 0x811C9DC5
 _FNV32_PRIME = 0x01000193
 _FNV32_MASK = 0xFFFFFFFF
 _HLC_WALL_MASK = 0x0000FFFFFFFFFFFF
+
+_DELTA_OPCODES: frozenset[StateOpcode] = frozenset(
+    {
+        StateOpcode.FIELD_SET,
+        StateOpcode.FIELD_DELETE,
+        StateOpcode.OBJECT_REPLACE,
+        StateOpcode.BATCH_PATCH,
+    }
+)
 
 _OPCODE_ARITY: dict[StateOpcode, int] = {
     StateOpcode.FIELD_SET: 5,

@@ -1,4 +1,4 @@
-"""Msgspec JSONProvider for Flask applications."""
+"""JSONProvider for Flask applications."""
 
 from __future__ import annotations
 
@@ -16,11 +16,11 @@ from vertebra.utils.serializers import (
 if TYPE_CHECKING:
     from flask.json.provider import JSONProvider as _BaseJSONProvider
 
-__all__ = ("MsgspecJSONProvider",)
+__all__ = ("JSONProvider",)
 
 
-class _MsgspecJSONProviderMixin:
-    """Shared msgspec encoding and decoding implementation for ``MsgspecJSONProvider``."""
+class _JSONProviderMixin:
+    """Shared msgspec encoding and decoding implementation for ``JSONProvider``."""
 
     ensure_ascii: bool = False
     sort_keys: bool = False
@@ -66,15 +66,15 @@ class _MsgspecJSONProviderMixin:
 
 if TYPE_CHECKING:
 
-    class MsgspecJSONProvider(_MsgspecJSONProviderMixin, _BaseJSONProvider):
+    class JSONProvider(_JSONProviderMixin, _BaseJSONProvider):
         """Flask ``JSONProvider`` backed by Vertebra's centralized msgspec serializer."""
 
 
 __getattr__, __dir__ = make_host_binder(
     __name__,
     {
-        "MsgspecJSONProvider": HostBindingSpec(
-            impl_cls=_MsgspecJSONProviderMixin,
+        "JSONProvider": HostBindingSpec(
+            impl_cls=_JSONProviderMixin,
             host_module="flask.json.provider",
             host_attr="JSONProvider",
             package="flask",

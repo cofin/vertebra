@@ -101,16 +101,16 @@ _ORACLE_CLASSES: tuple[str, ...] = (
     "AsyncOracleListener",
 )
 _DB2_CLASSES: tuple[str, ...] = (
-    "SyncDb2Client",
-    "AsyncDb2Client",
-    "SyncDb2Pool",
-    "AsyncDb2Pool",
-    "SyncDb2Cursor",
-    "AsyncDb2Cursor",
-    "SyncDb2LobReader",
-    "AsyncDb2LobReader",
-    "SyncDb2ArrowStream",
-    "AsyncDb2ArrowStream",
+    "SyncDB2Client",
+    "AsyncDB2Client",
+    "SyncDB2Pool",
+    "AsyncDB2Pool",
+    "SyncDB2Cursor",
+    "AsyncDB2Cursor",
+    "SyncDB2LobReader",
+    "AsyncDB2LobReader",
+    "SyncDB2ArrowStream",
+    "AsyncDB2ArrowStream",
 )
 _IMMUTABLE_PYCLASSES: tuple[tuple[str, str], ...] = (
     *(

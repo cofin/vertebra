@@ -16,7 +16,7 @@ from vertebra.utils.http_client import (
     AsyncHttpClient,
     HttpClientError,
     HttpPoolTimeoutError,
-    ProviderHTTPError,
+    ProviderHttpError,
     ProviderStreamError,
 )
 from vertebra.utils.serializers import encode_json
@@ -65,7 +65,7 @@ async def test_provider_stream_http_error_is_redacted() -> None:
     async with WireServer(lambda _: WireResponse(status=429, chunks=(b"private provider response",))) as server:
         transport = ProviderTransport(AsyncHttpClient(trust_env=False))
         stream = transport.open(f"{server.url}/chat?key=secret", headers={}, payload={}, dialect="openai_chat")
-        with pytest.raises(ProviderHTTPError) as error:
+        with pytest.raises(ProviderHttpError) as error:
             await stream.next_batch()
     assert error.value.status_code == 429
     assert str(error.value) == "Model provider returned HTTP 429"

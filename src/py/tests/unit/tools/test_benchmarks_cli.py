@@ -20,7 +20,7 @@ from tools.benchmarks.micro import (
 from tools.benchmarks.targets import _ft_run
 
 from vertebra._vertebra import submit_batch_raw
-from vertebra.extensions.starlette.fastpath import FastPath as StarletteFastPath
+from vertebra.extensions.starlette.fastpath import DirectRouteDispatcher as StarletteDirectRouteDispatcher
 from vertebra.server import _dispatch, _responses
 
 
@@ -215,14 +215,14 @@ def test_cache_memory_and_broker_lease_benchmarks() -> None:
 def test_host_fastpath_dispatch_returns_response_tuple(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify host_fastpath_dispatch returns (status, headers, body) tuples rather than None."""
     outcomes: list[Any] = []
-    real_dispatch = StarletteFastPath.dispatch
+    real_dispatch = StarletteDirectRouteDispatcher.dispatch
 
-    async def spy_dispatch(self: StarletteFastPath, *args: Any, **kwargs: Any) -> Any:
+    async def spy_dispatch(self: StarletteDirectRouteDispatcher, *args: Any, **kwargs: Any) -> Any:
         outcome = await real_dispatch(self, *args, **kwargs)
         outcomes.append(outcome)
         return outcome
 
-    monkeypatch.setattr(StarletteFastPath, "dispatch", spy_dispatch)
+    monkeypatch.setattr(StarletteDirectRouteDispatcher, "dispatch", spy_dispatch)
     sample = benchmark_host_fastpath_dispatch(iterations=1)
 
     assert sample.name == "host_fastpath_dispatch"

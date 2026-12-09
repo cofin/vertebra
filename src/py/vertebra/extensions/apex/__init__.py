@@ -22,11 +22,11 @@ from vertebra.extensions.apex.gateway import (
 )
 from vertebra.extensions.apex.openapi import (
     ApexOpenAPIGenerator,
-    DualityViewMcpHandler,
+    DualityViewMCPHandler,
     DualityViewSpec,
-    OrdsEndpointSpec,
-    OrdsMcpSynthesizer,
-    OrdsTransportProtocol,
+    ORDSEndpointSpec,
+    ORDSMCPSynthesizer,
+    ORDSTransportProtocol,
 )
 from vertebra.extensions.apex.session import (
     ApexHandoffClaims,
@@ -55,13 +55,13 @@ __all__ = (
     "ApexSessionAuth",
     "ApexSessionContext",
     "ConfirmationGate",
-    "DualityViewMcpHandler",
+    "DualityViewMCPHandler",
     "DualityViewSpec",
+    "ORDSEndpointSpec",
+    "ORDSMCPSynthesizer",
+    "ORDSTransportProtocol",
     "OracleConnectionLike",
     "OraclePoolLike",
     "OracleSessionManager",
-    "OrdsEndpointSpec",
-    "OrdsMcpSynthesizer",
     "OrdsRestTransport",
-    "OrdsTransportProtocol",
 )

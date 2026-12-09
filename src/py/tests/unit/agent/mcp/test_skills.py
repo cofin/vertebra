@@ -1648,7 +1648,7 @@ async def test_skill_from_content_async_source_shadowing_duplicates_and_integrit
 
 @pytest.mark.anyio
 async def test_hybrid_skill_catalog_loads_static_sources_alongside_manual_and_async_sources() -> None:
-    """Hybrid SkillCatalog loads static SkillSource entries when manual skills and AsyncSkillSource are combined."""
+    """Hybrid SkillCatalog loads static SyncSkillSource entries when manual skills and AsyncSkillSource are combined."""
     manual_only = Skill.build("manual-only", "Manual skill", body="Manual body")
     manual_override = Skill.build("shared-name", "Manual override", body="Manual wins")
     static_only = Skill.build("static-only", "Static source skill", body="Static body", files={"note.txt": "static"})

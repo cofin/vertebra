@@ -5,14 +5,14 @@ from __future__ import annotations
 import asyncio
 import struct
 import time
-from collections.abc import Mapping, MutableMapping
+from collections.abc import AsyncIterator, Mapping, MutableMapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx2
 import pytest
 
-from vertebra.framework.live import LiveState, LiveStateRoom
+from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.realtime_auth import (
     LIVE_STATE_PROTOCOL,
     LiveStateTicketMount,
@@ -45,6 +45,7 @@ from vertebra.server._asgi._ws_bridge import (
     AsgiWebSocketRequest,
     AsgiWebSocketTarget,
 )
+from vertebra.typing import ImproperConfigurationError
 
 BASE_TIME = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
 
@@ -53,6 +54,20 @@ class _SampleState(LiveState):
     """Minimal LiveState model for native origin mount verification."""
 
     label: str = "ready"
+
+
+class _ProjectedRoomState(LiveState):
+    """LiveState model with public and confidential fields plus a state-mutating action."""
+
+    title: str = "Initial"
+    secret: str = "vault-key"
+
+    @live_action
+    def update_both(self, title: str, secret: str) -> str:
+        """Mutate both public and confidential fields and return a status tag."""
+        self.title = title
+        self.secret = secret
+        return f"ok:{title}"
 
 
 class _FailingStore:
@@ -910,3 +925,384 @@ async def test_livestate_ticket_post_and_socket_fail_closed_on_missing_stale_or_
         session=None,
     )
     assert open_result == 401
+
+
+def _ws_scope(path: str, token: str) -> dict[str, Any]:
+    return {
+        "type": "websocket",
+        "scheme": "wss",
+        "path": path,
+        "root_path": "/live",
+        "client": ("127.0.0.1", 9000),
+        "headers": [(b"origin", b"myapp://app"), (b"authorization", f"Bearer {token}".encode("ascii"))],
+        "subprotocols": [LIVE_STATE_PROTOCOL],
+    }
+
+
+@pytest.mark.anyio
+async def test_livestate_asgi_two_viewers_projected_pubsub_no_double_projection_or_overwrite() -> None:
+    """Two concurrent ASGI viewers receive distinct projected frames once with zero double-projection."""
+    state = _ProjectedRoomState()
+    title_fid = _ProjectedRoomState.compute_field_id("title")
+    secret_fid = _ProjectedRoomState.compute_field_id("secret")
+    subscribers: dict[str, list[asyncio.Queue[bytes]]] = {}
+    subscribed_channels: list[str] = []
+    projection_calls: list[tuple[str, int]] = []
+
+    async def broker_publish(channel: str, payload: bytes) -> None:
+        for queue in list(subscribers.get(channel, ())):
+            await queue.put(payload)
+
+    async def broker_subscribe(_room: LiveStateRoom, viewer_channel: str) -> AsyncIterator[bytes]:
+        queue: asyncio.Queue[bytes] = asyncio.Queue()
+        subscribers.setdefault(viewer_channel, []).append(queue)
+        subscribed_channels.append(viewer_channel)
+        try:
+            while True:
+                yield await queue.get()
+        finally:
+            bucket = subscribers.get(viewer_channel)
+            if bucket is not None and queue in bucket:
+                bucket.remove(queue)
+
+    def viewer_key(principal: Principal | None) -> str:
+        return "admin" if principal is not None and "admin" in principal.roles else "guest"
+
+    def project_snapshot(snapshot: dict[str, Any], principal: Principal | None) -> dict[str, Any]:
+        if principal is not None and "admin" in principal.roles:
+            return dict(snapshot)
+        return {k: v for k, v in snapshot.items() if k != "secret"}
+
+    def project_delta(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+        subject = principal.subject if principal is not None else "anonymous"
+        projection_calls.append((subject, frame.field_id))
+        if principal is not None and "admin" in principal.roles:
+            return frame
+        if frame.field_id == secret_fid:
+            return None
+        if frame.field_id == title_fid:
+            return StateDeltaFrame(
+                opcode=frame.opcode,
+                state_id=frame.state_id,
+                field_id=frame.field_id,
+                timestamp_ns=frame.timestamp_ns,
+                value=f"masked[{frame.value}]",
+            )
+        return frame
+
+    room = LiveStateRoom(
+        "team:notes",
+        state,
+        publish_fn=broker_publish,
+        project_snapshot=project_snapshot,
+        project_delta=project_delta,
+        viewer_key=viewer_key,
+    )
+
+    tokens = {
+        "Bearer admin-test-token-placeholder": Principal(subject="alice", tenant_id="team", roles=frozenset({"admin"})),
+        "Bearer guest-test-token-placeholder": Principal(subject="bob", tenant_id="team", roles=frozenset({"guest"})),
+    }
+
+    async def authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
+        principal = tokens.get(headers.get("authorization", ""))
+        if principal is None:
+            return None
+        return RealtimeSession(principal, time.time() + 60)
+
+    async def resolve(context: SecurityContext, topic: str) -> LiveStateRoom | None:
+        return room if context.principal and topic == "notes" else None
+
+    mount = LiveStateTicketMount(
+        audience="app",
+        origins=WebViewOriginPolicy(allowed_native_origins=("myapp://app",)),
+        authenticate=authenticate,
+        socket_authenticate=authenticate,
+        resolve_room=resolve,
+        subscribe=broker_subscribe,
+        close_codes=WebSocketCloseCodes(),
+    )
+
+    admin_in: asyncio.Queue[MutableMapping[str, Any]] = asyncio.Queue()
+    admin_out: asyncio.Queue[MutableMapping[str, Any]] = asyncio.Queue()
+    guest_in: asyncio.Queue[MutableMapping[str, Any]] = asyncio.Queue()
+    guest_out: asyncio.Queue[MutableMapping[str, Any]] = asyncio.Queue()
+
+    admin_in.put_nowait({"type": "websocket.connect"})
+    guest_in.put_nowait({"type": "websocket.connect"})
+
+    admin_task = asyncio.create_task(
+        mount(_ws_scope("/notes", "admin-test-token-placeholder"), admin_in.get, admin_out.put)
+    )
+    guest_task = asyncio.create_task(
+        mount(_ws_scope("/notes", "guest-test-token-placeholder"), guest_in.get, guest_out.put)
+    )
+
+    assert (await asyncio.wait_for(admin_out.get(), timeout=2.0))["type"] == "websocket.accept"
+    assert (await asyncio.wait_for(guest_out.get(), timeout=2.0))["type"] == "websocket.accept"
+    while len(subscribed_channels) < 2:
+        await asyncio.sleep(0.005)
+    assert set(subscribed_channels) == {"team:notes#admin", "team:notes#guest"}
+    assert set(room.active_viewer_channels) == {"team:notes#admin", "team:notes#guest"}
+
+    sync_bytes = StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=state.state_id).encode()
+    await admin_in.put({"type": "websocket.receive", "bytes": sync_bytes})
+    await guest_in.put({"type": "websocket.receive", "bytes": sync_bytes})
+
+    admin_sync = StateDeltaFrame.decode((await asyncio.wait_for(admin_out.get(), timeout=2.0))["bytes"])
+    guest_sync = StateDeltaFrame.decode((await asyncio.wait_for(guest_out.get(), timeout=2.0))["bytes"])
+    assert admin_sync.opcode == StateOpcode.SYNC_RESPONSE
+    assert admin_sync.value == {"title": "Initial", "secret": "vault-key"}
+    assert guest_sync.opcode == StateOpcode.SYNC_RESPONSE
+    assert guest_sync.value == {"title": "Initial"}
+
+    projection_calls.clear()
+    base_ts = time.time_ns() + 1_000_000_000
+    title_delta = StateDeltaFrame(
+        opcode=StateOpcode.FIELD_SET,
+        state_id=state.state_id,
+        field_id=title_fid,
+        timestamp_ns=base_ts,
+        value="Launch",
+    ).encode()
+    await admin_in.put({"type": "websocket.receive", "bytes": title_delta})
+
+    admin_msg = StateDeltaFrame.decode((await asyncio.wait_for(admin_out.get(), timeout=2.0))["bytes"])
+    guest_msg = StateDeltaFrame.decode((await asyncio.wait_for(guest_out.get(), timeout=2.0))["bytes"])
+    assert admin_msg.value == "Launch"
+    assert guest_msg.value == "masked[Launch]"
+    await asyncio.sleep(0.02)
+    assert admin_out.empty()
+    assert guest_out.empty()
+
+    secret_delta = StateDeltaFrame(
+        opcode=StateOpcode.FIELD_SET,
+        state_id=state.state_id,
+        field_id=secret_fid,
+        timestamp_ns=base_ts + 1,
+        value="restricted",
+    ).encode()
+    await admin_in.put({"type": "websocket.receive", "bytes": secret_delta})
+
+    admin_secret = StateDeltaFrame.decode((await asyncio.wait_for(admin_out.get(), timeout=2.0))["bytes"])
+    assert admin_secret.value == "restricted"
+    await asyncio.sleep(0.02)
+    assert guest_out.empty()
+
+    action_bytes = StateDeltaFrame(
+        opcode=StateOpcode.ACTION_CALL,
+        state_id=state.state_id,
+        field_id=_ProjectedRoomState.compute_field_id("update_both"),
+        call_id=11,
+        value={"title": "GoLive", "secret": "vault-v2"},
+    ).encode()
+    await admin_in.put({"type": "websocket.receive", "bytes": action_bytes})
+
+    admin_action_frames = [
+        StateDeltaFrame.decode((await asyncio.wait_for(admin_out.get(), timeout=2.0))["bytes"]) for _ in range(3)
+    ]
+    guest_action_frame = StateDeltaFrame.decode((await asyncio.wait_for(guest_out.get(), timeout=2.0))["bytes"])
+    assert guest_action_frame.opcode == StateOpcode.FIELD_SET
+    assert guest_action_frame.field_id == title_fid
+    assert guest_action_frame.value == "masked[GoLive]"
+
+    action_results = [f for f in admin_action_frames if f.opcode == StateOpcode.ACTION_RESULT]
+    action_deltas = {f.field_id: f.value for f in admin_action_frames if f.opcode == StateOpcode.FIELD_SET}
+    assert len(action_results) == 1
+    assert action_results[0].value == "ok:GoLive"
+    assert action_deltas == {title_fid: "GoLive", secret_fid: "vault-v2"}
+    await asyncio.sleep(0.02)
+    assert admin_out.empty()
+    assert guest_out.empty()
+
+    await admin_in.put({"type": "websocket.disconnect", "code": 1000})
+    await guest_in.put({"type": "websocket.disconnect", "code": 1000})
+    await asyncio.gather(admin_task, guest_task)
+    assert room.active_viewer_channels == ()
+
+
+@pytest.mark.anyio
+async def test_livestate_asgi_one_arg_subscribe_contract_for_projected_rooms() -> None:
+    """One-arg subscribe rejects projected rooms with publish_fn and projects raw frames once without publish_fn."""
+    state = _ProjectedRoomState()
+    title_fid = _ProjectedRoomState.compute_field_id("title")
+    secret_fid = _ProjectedRoomState.compute_field_id("secret")
+
+    def project_delta(frame: StateDeltaFrame, _principal: Principal | None) -> StateDeltaFrame | None:
+        if frame.field_id == secret_fid:
+            return None
+        if frame.field_id == title_fid:
+            return StateDeltaFrame(
+                opcode=frame.opcode,
+                state_id=frame.state_id,
+                field_id=frame.field_id,
+                timestamp_ns=frame.timestamp_ns,
+                value=f"masked[{frame.value}]",
+            )
+        return frame
+
+    async def noop_publish(_channel: str, _payload: bytes) -> None:
+        return None
+
+    async def authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
+        if headers.get("authorization") != "Bearer test-token-placeholder":
+            return None
+        return RealtimeSession(Principal(subject="guest", tenant_id="team"), time.time() + 60)
+
+    raw_stream: asyncio.Queue[bytes] = asyncio.Queue()
+
+    async def one_arg_subscribe(_room: LiveStateRoom) -> AsyncIterator[bytes]:
+        while True:
+            yield await raw_stream.get()
+
+    published_room = LiveStateRoom(
+        "team:notes",
+        state,
+        publish_fn=noop_publish,
+        project_delta=project_delta,
+    )
+
+    async def resolve_published(_ctx: SecurityContext, _topic: str) -> LiveStateRoom:
+        return published_room
+
+    misconfigured_mount = LiveStateTicketMount(
+        audience="app",
+        origins=WebViewOriginPolicy(allowed_native_origins=("myapp://app",)),
+        authenticate=authenticate,
+        socket_authenticate=authenticate,
+        resolve_room=resolve_published,
+        subscribe=one_arg_subscribe,
+    )
+
+    sent_misconfigured: list[MutableMapping[str, Any]] = []
+
+    async def receive_connect() -> MutableMapping[str, Any]:
+        return {"type": "websocket.connect"}
+
+    async def send_capture(message: MutableMapping[str, Any]) -> None:
+        sent_misconfigured.append(message)
+
+    with pytest.raises(ImproperConfigurationError, match="subscribe"):
+        await misconfigured_mount(_ws_scope("/notes", "test-token-placeholder"), receive_connect, send_capture)
+    assert sent_misconfigured == []
+    assert published_room.active_viewer_channels == ()
+
+    unpub_room = LiveStateRoom(
+        "team:notes",
+        state,
+        project_delta=project_delta,
+    )
+
+    async def resolve_unpub(_ctx: SecurityContext, _topic: str) -> LiveStateRoom:
+        return unpub_room
+
+    external_stream_mount = LiveStateTicketMount(
+        audience="app",
+        origins=WebViewOriginPolicy(allowed_native_origins=("myapp://app",)),
+        authenticate=authenticate,
+        socket_authenticate=authenticate,
+        resolve_room=resolve_unpub,
+        subscribe=one_arg_subscribe,
+    )
+
+    incoming: asyncio.Queue[MutableMapping[str, Any]] = asyncio.Queue()
+    outgoing: asyncio.Queue[MutableMapping[str, Any]] = asyncio.Queue()
+    incoming.put_nowait({"type": "websocket.connect"})
+
+    task = asyncio.create_task(
+        external_stream_mount(_ws_scope("/notes", "test-token-placeholder"), incoming.get, outgoing.put)
+    )
+    assert (await asyncio.wait_for(outgoing.get(), timeout=2.0))["type"] == "websocket.accept"
+
+    ts = time.time_ns() + 1_000_000_000
+    await raw_stream.put(
+        StateDeltaFrame(
+            opcode=StateOpcode.FIELD_SET,
+            state_id=state.state_id,
+            field_id=secret_fid,
+            timestamp_ns=ts,
+            value="dropped",
+        ).encode()
+    )
+    await raw_stream.put(
+        StateDeltaFrame(
+            opcode=StateOpcode.FIELD_SET,
+            state_id=state.state_id,
+            field_id=title_fid,
+            timestamp_ns=ts + 1,
+            value="External",
+        ).encode()
+    )
+
+    delivered = StateDeltaFrame.decode((await asyncio.wait_for(outgoing.get(), timeout=2.0))["bytes"])
+    assert delivered.field_id == title_fid
+    assert delivered.value == "masked[External]"
+    await asyncio.sleep(0.02)
+    assert outgoing.empty()
+
+    await incoming.put({"type": "websocket.disconnect", "code": 1000})
+    await task
+    assert unpub_room.active_viewer_channels == ()
+
+
+@pytest.mark.anyio
+async def test_livestate_asgi_visibility_group_downgrade_revokes_4403_and_preserves_public_bucket() -> None:
+    """Visibility-group downgrade closes with 4403 and detaches only the originally attached staff bucket."""
+    groups = {"alice": "staff", "bob": "public"}
+    room = LiveStateRoom(
+        "team:notes",
+        _ProjectedRoomState(),
+        project_snapshot=lambda snap, _p: snap,
+        viewer_key=lambda p: groups[p.subject] if p is not None else "public",
+    )
+
+    tokens = {
+        "Bearer staff-test-token-placeholder": Principal(subject="alice", tenant_id="team"),
+        "Bearer public-test-token-placeholder": Principal(subject="bob", tenant_id="team"),
+    }
+
+    async def authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
+        principal = tokens.get(headers.get("authorization", ""))
+        if principal is None:
+            return None
+        return RealtimeSession(principal, time.time() + 60)
+
+    async def resolve(context: SecurityContext, topic: str) -> LiveStateRoom | None:
+        return room if context.principal and topic == "notes" else None
+
+    mount = LiveStateTicketMount(
+        audience="app",
+        origins=WebViewOriginPolicy(allowed_native_origins=("myapp://app",)),
+        authenticate=authenticate,
+        socket_authenticate=authenticate,
+        resolve_room=resolve,
+        recheck_seconds=0.02,
+        close_codes=WebSocketCloseCodes(),
+    )
+
+    alice_in: asyncio.Queue[MutableMapping[str, Any]] = asyncio.Queue()
+    alice_out: asyncio.Queue[MutableMapping[str, Any]] = asyncio.Queue()
+    bob_in: asyncio.Queue[MutableMapping[str, Any]] = asyncio.Queue()
+    bob_out: asyncio.Queue[MutableMapping[str, Any]] = asyncio.Queue()
+
+    alice_in.put_nowait({"type": "websocket.connect"})
+    bob_in.put_nowait({"type": "websocket.connect"})
+
+    alice_task = asyncio.create_task(
+        mount(_ws_scope("/notes", "staff-test-token-placeholder"), alice_in.get, alice_out.put)
+    )
+    bob_task = asyncio.create_task(mount(_ws_scope("/notes", "public-test-token-placeholder"), bob_in.get, bob_out.put))
+
+    assert (await asyncio.wait_for(alice_out.get(), timeout=2.0))["type"] == "websocket.accept"
+    assert (await asyncio.wait_for(bob_out.get(), timeout=2.0))["type"] == "websocket.accept"
+    assert set(room.active_viewer_channels) == {"team:notes#staff", "team:notes#public"}
+
+    groups["alice"] = "public"
+    close_event = await asyncio.wait_for(alice_out.get(), timeout=2.0)
+    assert close_event == {"type": "websocket.close", "code": 4403}
+    await asyncio.wait_for(alice_task, timeout=2.0)
+    assert list(room.active_viewer_channels) == ["team:notes#public"]
+
+    await bob_in.put({"type": "websocket.disconnect", "code": 1000})
+    await asyncio.wait_for(bob_task, timeout=2.0)
+    assert room.active_viewer_channels == ()

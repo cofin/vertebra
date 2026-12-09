@@ -33,12 +33,12 @@ __all__ = (
     "AsyncMCPContinuationStore",
     "CacheMRTRStore",
     "MCPContinuationRecord",
-    "MCPContinuationStore",
     "MCPInputRequest",
     "MCPInputRequired",
     "MCPStepContinuation",
     "MRTRManager",
     "RedisMRTRStore",
+    "SyncMCPContinuationStore",
     "confirm_tool_call",
 )
 
@@ -86,7 +86,7 @@ class MCPContinuationRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True)
     """Issued follow-up descriptor preserved for redemption validation."""
 
 
-class MCPContinuationStore(Protocol):
+class SyncMCPContinuationStore(Protocol):
     """Support bounded storage and atomic one-time consumption."""
 
     def save(self, identifier: str, record: MCPContinuationRecord, now: float) -> bool:
@@ -356,7 +356,7 @@ class MRTRManager:
         self,
         *,
         signing_key: bytes | None = None,
-        store: MCPContinuationStore | AsyncMCPContinuationStore | None = None,
+        store: SyncMCPContinuationStore | AsyncMCPContinuationStore | None = None,
         namespace: str = "",
         ttl_seconds: float = 300,
         capacity: int = 4096,
@@ -371,7 +371,7 @@ class MRTRManager:
         self._key = signing_key if signing_key is not None else secrets.token_bytes(32)
         self._namespace = namespace
         self._key_prefix = f"{hashlib.sha256(namespace.encode('utf-8')).hexdigest()[:32]}:" if namespace else ""
-        self._sync_store: MCPContinuationStore | None
+        self._sync_store: SyncMCPContinuationStore | None
         self._async_store: AsyncMCPContinuationStore | None
         if store is None:
             self._sync_store = _MemoryStore(capacity)
@@ -383,7 +383,7 @@ class MRTRManager:
             self._sync_store = None
             self._async_store = store
         else:
-            msg = "store must implement MCPContinuationStore or AsyncMCPContinuationStore"
+            msg = "store must implement SyncMCPContinuationStore or AsyncMCPContinuationStore"
             raise TypeError(msg)
         self._clock = clock
         self._ttl_seconds = ttl_seconds
@@ -583,7 +583,7 @@ def _compare_hash_digest(actual: str, expected: str) -> bool:
     return hmac.compare_digest(actual.encode("utf-8"), expected.encode("utf-8"))
 
 
-def _is_sync_continuation_store(store: Any) -> TypeGuard[MCPContinuationStore]:
+def _is_sync_continuation_store(store: Any) -> TypeGuard[SyncMCPContinuationStore]:
     return (
         callable(getattr(store, "save", None))
         and callable(getattr(store, "get", None))

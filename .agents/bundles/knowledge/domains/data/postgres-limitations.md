@@ -28,8 +28,8 @@ sources:
     resource: src/rs/vertebra-postgres/src/replication/supervisor.rs::ReplicationSupervisor
     title: Multi-generation verified reconnect supervisor and pooler/identity checks
   - id: pg-change-stream
-    resource: src/py/vertebra/db/adapters/postgres/change_stream.py::PostgresChangeSource
-    title: Durable CAS checkpoint-before-ack change stream coordinator and SqlPostgresCheckpointStore
+    resource: src/py/vertebra/db/adapters/postgres/change_stream.py::AsyncPostgresChangeStreamSource
+    title: Durable CAS checkpoint-before-ack change stream coordinator and SQLPostgresCheckpointStore
   - id: pg-queue-py
     resource: src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend
     title: Native PostgreSQL queue store integration
@@ -52,7 +52,7 @@ sources:
 <!-- truth: start -->
 - **Queue Backend & Stores**: `PostgreSQLQueueBackend` uses native queue stores (`vertebra.db.adapters.postgres.queue`); without an explicit driver or store, it probes `vertebra._postgres` and raises `ImproperConfigurationError` if no non-placeholder DSN is configured [^pg-queue-py].
 - **External Poolers (`PgBouncer`, `PgCat`, `pgdog`)**: `PoolerMode::Statement` disables statement caching (`effective_capacity = 0`), `Transaction`/`Auto` disables named prepared statements unless `protocol_level_pooler_cache=True`, and `ReplicationSupervisor` rejects non-session poolers before dialing (`LISTEN/NOTIFY`, migrations, and replication require `direct_dsn` / `derive_direct_config()`) [^pg-config-py] [^pg-supervisor].
-- **Logical Replication (`pgoutput` v1)**: Neither `ReplicationSupervisor` nor `PostgresChangeSource` creates or drops slots or publications. Both fail closed on identity mismatch, WAL gap, or CAS conflict (pending commits cap at 1,024; queues `1..=1024` / 8 MiB). `SqlPostgresCheckpointStore` persists checkpoints in a caller-managed table [^pg-supervisor] [^pg-change-stream].
+- **Logical Replication (`pgoutput` v1)**: Neither `ReplicationSupervisor` nor `AsyncPostgresChangeStreamSource` creates or drops slots or publications. Both fail closed on identity mismatch, WAL gap, or CAS conflict (pending commits cap at 1,024; queues `1..=1024` / 8 MiB). `SQLPostgresCheckpointStore` persists checkpoints in a caller-managed table [^pg-supervisor] [^pg-change-stream].
 - **Arrow Conversion & Validation**: `ArrowCursor` exports `__arrow_c_schema__`, lazy `__arrow_c_stream__` over both SHM and inline IPC buffers (no casting on `requested_schema`), `buffer_view()`, and Rust `to_pylist()` (unsupported on union/REE arrays) without `pyarrow`. `load_from_arrow` / `copy_from_arrow` / `CopyIn.write_arrow` accept Arrow C Data Interface producers directly without `pyarrow` IPC serialization, enforce `max_batch_bytes` against logical slice size (`record_batch_logical_memory_size`), and surface stream-producer failures as `OSError`. `to_pyarrow()` / `from_rows()` / `write_arrow_shm()` require `[arrow]`, and `to_polars()` requires `[polars]`. Pre-decode buffer-range validation scales with `batches * buffers` and skips element-width checks for unsupported compressed batches [^pg-arrow-py].
 - **Broker Leases & Rewriting**: PostgreSQL drivers take one broker lease at pool checkout and return it on release. Named (`%(name)s`) and `pyformat` (`%s`) bind rewriting runs in Rust (`vertebra._postgres.compile_binds`).
 - **SQLSpec & Mock Verification**: `PostgresSyncConfig` / `PostgresAsyncConfig` execute via `ParameterStyle.NUMERIC` (`adapter_name = "vertebra_postgres"`) [^pg-sqlspec-py]. CockroachDB wire paths, AlloyDB `v1beta`/`v1alpha` fallback, extended queue stores, and SQLSpec cursor dispatch are verified against fakes or loopback mocks in unit runs; Docker-backed suites (`test_postgres_command_deadlines.py`, `test_postgres_replication_live.py`) require a running Docker daemon [^pg-session-rs].
@@ -81,7 +81,7 @@ sources:
 
 [^pg-config-py]: `src/py/vertebra/db/adapters/postgres/config.py::PostgreSQLConfig` — Pooler mode gating, `derive_direct_config`, and `direct_dsn` resolution.
 [^pg-supervisor]: `src/rs/vertebra-postgres/src/replication/supervisor.rs::ReplicationSupervisor` — Multi-generation verified reconnect supervisor and pooler/identity checks.
-[^pg-change-stream]: `src/py/vertebra/db/adapters/postgres/change_stream.py::PostgresChangeSource` — Durable CAS checkpoint-before-ack change stream coordinator and `SqlPostgresCheckpointStore`.
+[^pg-change-stream]: `src/py/vertebra/db/adapters/postgres/change_stream.py::AsyncPostgresChangeStreamSource` — Durable CAS checkpoint-before-ack change stream coordinator and `SQLPostgresCheckpointStore`.
 [^pg-queue-py]: `src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend` — Native PostgreSQL queue store integration.
 [^pg-sqlspec-py]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py::PostgresSyncConfig` — PostgreSQL SQLSpec adapter configs and `ParameterStyle.NUMERIC` driver.
 [^pg-arrow-py]: `src/py/vertebra/db/arrow.py::ArrowCursor` — Zero-copy `VTBARROW` cursor, Arrow C Stream export, and optional `pyarrow`/`polars` conversion.

@@ -214,12 +214,12 @@ import {
 
 ```typescript
 import {
-  McpClient,
-  type McpClientOptions,
+  MCPClient,
+  type MCPClientOptions,
   MCP_PROTOCOL_VERSION,
   encodeMcpHeaderValue,
-  A2aClient,
-  type A2aClientOptions,
+  A2AClient,
+  type A2AClientOptions,
   AgentStreamClient,
   type AgentStreamClientOptions,
   WorkflowLiveSubscriber,
@@ -236,17 +236,17 @@ import {
 
 | Export | Kind | Description |
 | --- | --- | --- |
-| `McpClient` | Class | Streamable HTTP client for invoking MCP tools, reading resources, and fetching prompts. |
-| `McpClientOptions` | Type | Endpoint, protocol mode, per-request capabilities, bearer supplier, and input handlers. |
-| `McpCallOptions` | Type | Cancellation and interaction settings for a call. |
-| `McpClientError` | Class | MCP transport or JSON-RPC error retaining status and protocol error data. |
-| `McpInputHandler` | Type | Host callback that supplies a typed response for a continuation request. |
-| `McpInputPending` | Class | Carries an incomplete result that requires application input. |
-| `McpTask` | Type | Polled task state and any outstanding input or terminal result. |
+| `MCPClient` | Class | Streamable HTTP client for invoking MCP tools, reading resources, and fetching prompts. |
+| `MCPClientOptions` | Type | Endpoint, protocol mode, per-request capabilities, bearer supplier, and input handlers. |
+| `MCPCallOptions` | Type | Cancellation and interaction settings for a call. |
+| `MCPClientError` | Class | MCP transport or JSON-RPC error retaining status and protocol error data. |
+| `MCPInputHandler` | Type | Host callback that supplies a typed response for a continuation request. |
+| `MCPInputPending` | Class | Carries an incomplete result that requires application input. |
+| `MCPTask` | Type | Polled task state and any outstanding input or terminal result. |
 | `MCP_PROTOCOL_VERSION` | Const | Supported Model Context Protocol version constant. |
 | `encodeMcpHeaderValue` | Function | Encodes values requiring the MCP UTF-8 Base64 routing header envelope. |
-| `A2aClient` | Class | Agent-to-Agent client for fetching `AgentCard` metadata and managing remote tasks. |
-| `A2aClientOptions` | Type | Configuration options for `A2aClient`. |
+| `A2AClient` | Class | Agent-to-Agent client for fetching `AgentCard` metadata and managing remote tasks. |
+| `A2AClientOptions` | Type | Configuration options for `A2AClient`. |
 | `AgentStreamClient` | Class | Streams token deltas, tool call events, and confirmation tickets from `AgentRuntime`. `streamChat(request, onFrame, { signal })` accepts an `AbortSignal`. |
 | `AgentStreamClientOptions` | Type | Connection and replay options for `AgentStreamClient`. |
 | `WorkflowLiveSubscriber` | Class | Subscribes to step transitions emitted by `vertebra.agent.workflow.WorkflowEngine`. `dispose()` releases its `LiveStateClient` subscription and drops every listener. |
@@ -263,7 +263,7 @@ import {
 
 `AgentStreamClient.streamChat` reads the response as a WHATWG event stream: lines end with LF, CR, or CRLF, and consecutive `data:` lines join with a newline. Each event's data is parsed as JSON and passed to `onFrame`; data that is not JSON arrives as the raw string, and an event with an empty `data:` field arrives as `""`. A final event that the stream ends without terminating is still delivered. Aborting `signal` rejects the promise with `signal.reason`. The stream reader is released on every exit, including when `onFrame` throws.
 
-`registerWebMCPTools` keeps one `McpClient` per resolved tool endpoint for the life of the registration. The signal that `fetchImpl` receives follows the caller's signal and is a different object, so compare its `aborted` state and not its identity.
+`registerWebMCPTools` keeps one `MCPClient` per resolved tool endpoint for the life of the registration. The signal that `fetchImpl` receives follows the caller's signal and is a different object, so compare its `aborted` state and not its identity.
 
 ## Oracle APEX Island Bridge
 

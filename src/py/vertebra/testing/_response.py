@@ -60,7 +60,7 @@ class ResponseHeaders(Mapping[str, str]):
 
 
 class TestResponse:
-    """Ergonomic immutable response returned by ``TestClient`` and ``AsyncTestClient``."""
+    """Ergonomic immutable response returned by ``SyncTestClient`` and ``AsyncTestClient``."""
 
     __test__: ClassVar[bool] = False
     __slots__ = ("_chunks", "_content", "_cookies", "_headers", "_raw_headers", "_status_code")

@@ -29,8 +29,8 @@ from vertebra.db.driver import (
     AZURE_MYSQL_SCOPE,
     AZURE_POSTGRES_SCOPE,
     AZURE_REDIS_SCOPE,
-    AwsAuroraDsqlIamTokenProvider,
-    AwsRdsIamTokenProvider,
+    AWSAuroraDSQLIAMTokenProvider,
+    AWSRDSIAMTokenProvider,
     AzureEntraTokenProvider,
     DatabaseTokenProvider,
 )
@@ -86,7 +86,7 @@ def test_aws_rds_iam_token_provider_signing_and_scheme_stripping(
     fixed_ts = 1_794_873_600.0
     access_key = "test-access-key-placeholder"
     secret_key = "test-secret-access-key-placeholder"
-    provider = AwsRdsIamTokenProvider(
+    provider = AWSRDSIAMTokenProvider(
         endpoint_host=endpoint_host,
         port=5432,
         region="us-east-1",
@@ -98,6 +98,7 @@ def test_aws_rds_iam_token_provider_signing_and_scheme_stripping(
     )
     assert isinstance(provider, DatabaseTokenProvider)
     rendered = repr(provider)
+    assert rendered.startswith("AWSRDSIAMTokenProvider(")
     assert access_key not in rendered
     assert secret_key not in rendered
     if session_token is not None:
@@ -146,7 +147,7 @@ async def test_aws_iam_token_provider_caching_refresh_and_env_fallback(
         minted_calls += 1
         return f"https://{endpoint_host}:{port}/?Action=connect&call={minted_calls}&ts={int(now_ts)}"
 
-    provider = AwsRdsIamTokenProvider(
+    provider = AWSRDSIAMTokenProvider(
         endpoint_host="db.internal",
         port=5432,
         region="us-west-2",
@@ -182,7 +183,7 @@ async def test_aws_iam_token_provider_caching_refresh_and_env_fallback(
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIATESTENV12345")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-env-secret-placeholder")
     monkeypatch.setenv("AWS_SESSION_TOKEN", "test-env-session-placeholder")
-    env_provider = AwsRdsIamTokenProvider(
+    env_provider = AWSRDSIAMTokenProvider(
         endpoint_host="db.env.internal",
         region="eu-west-1",
         username="env_user",
@@ -209,7 +210,7 @@ def test_aws_aurora_dsql_iam_token_provider_actions_and_signing(
     fixed_ts = 1_794_873_600.0
     access_key = "AKIADSQLKEY12345"
     secret_key = "test-dsql-secret-placeholder"
-    provider = AwsAuroraDsqlIamTokenProvider(
+    provider = AWSAuroraDSQLIAMTokenProvider(
         hostname="https://example.dsql.us-east-1.on.aws/",
         region="us-east-1",
         admin=admin,
@@ -219,6 +220,7 @@ def test_aws_aurora_dsql_iam_token_provider_actions_and_signing(
         clock=lambda: fixed_ts,
     )
     rendered = repr(provider)
+    assert rendered.startswith("AWSAuroraDSQLIAMTokenProvider(")
     assert access_key not in rendered
     assert secret_key not in rendered
     assert "test-token-placeholder" not in rendered
@@ -248,29 +250,29 @@ def test_aws_aurora_dsql_iam_token_provider_actions_and_signing(
 @pytest.mark.parametrize(
     ("factory", "kwargs"),
     [
-        (AwsRdsIamTokenProvider, {"endpoint_host": "", "region": "us-east-1", "username": "u"}),
-        (AwsRdsIamTokenProvider, {"endpoint_host": "db.local", "port": 0, "region": "us-east-1", "username": "u"}),
-        (AwsRdsIamTokenProvider, {"endpoint_host": "db.local", "region": "", "username": "u"}),
-        (AwsRdsIamTokenProvider, {"endpoint_host": "db.local", "region": "us-east-1", "username": ""}),
+        (AWSRDSIAMTokenProvider, {"endpoint_host": "", "region": "us-east-1", "username": "u"}),
+        (AWSRDSIAMTokenProvider, {"endpoint_host": "db.local", "port": 0, "region": "us-east-1", "username": "u"}),
+        (AWSRDSIAMTokenProvider, {"endpoint_host": "db.local", "region": "", "username": "u"}),
+        (AWSRDSIAMTokenProvider, {"endpoint_host": "db.local", "region": "us-east-1", "username": ""}),
         (
-            AwsRdsIamTokenProvider,
+            AWSRDSIAMTokenProvider,
             {"endpoint_host": "db.local", "region": "us-east-1", "username": "u", "token_ttl_seconds": 0},
         ),
         (
-            AwsRdsIamTokenProvider,
+            AWSRDSIAMTokenProvider,
             {"endpoint_host": "db.local", "region": "us-east-1", "username": "u", "refresh_margin_seconds": -1.0},
         ),
         (
-            AwsRdsIamTokenProvider,
+            AWSRDSIAMTokenProvider,
             {"endpoint_host": "db.local", "region": "us-east-1", "username": "u", "refresh_margin_seconds": 900.0},
         ),
-        (AwsAuroraDsqlIamTokenProvider, {"hostname": "", "region": "us-east-1"}),
-        (AwsAuroraDsqlIamTokenProvider, {"hostname": "c.dsql.on.aws", "region": ""}),
-        (AwsAuroraDsqlIamTokenProvider, {"hostname": "c.dsql.on.aws", "region": "us-east-1", "token_ttl_seconds": -5}),
+        (AWSAuroraDSQLIAMTokenProvider, {"hostname": "", "region": "us-east-1"}),
+        (AWSAuroraDSQLIAMTokenProvider, {"hostname": "c.dsql.on.aws", "region": ""}),
+        (AWSAuroraDSQLIAMTokenProvider, {"hostname": "c.dsql.on.aws", "region": "us-east-1", "token_ttl_seconds": -5}),
     ],
 )
 def test_aws_iam_token_provider_validation_errors(
-    factory: type[AwsRdsIamTokenProvider] | type[AwsAuroraDsqlIamTokenProvider],
+    factory: type[AWSRDSIAMTokenProvider] | type[AWSAuroraDSQLIAMTokenProvider],
     kwargs: dict[str, Any],
 ) -> None:
     """Verify invalid host, region, username, port, TTL, and refresh margin raise ImproperConfigurationError."""
@@ -286,7 +288,7 @@ async def test_aws_iam_token_provider_missing_credentials_fails_closed(
     for env_key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
         monkeypatch.delenv(env_key, raising=False)
 
-    rds_provider = AwsRdsIamTokenProvider(
+    rds_provider = AWSRDSIAMTokenProvider(
         endpoint_host="db.example.internal",
         region="us-east-1",
         username="iam_user",
@@ -296,7 +298,7 @@ async def test_aws_iam_token_provider_missing_credentials_fails_closed(
     with pytest.raises(ImproperConfigurationError):
         await rds_provider.resolve_async()
 
-    dsql_provider = AwsAuroraDsqlIamTokenProvider(
+    dsql_provider = AWSAuroraDSQLIAMTokenProvider(
         hostname="cluster.dsql.us-east-1.on.aws",
         region="us-east-1",
     )
@@ -684,9 +686,9 @@ def test_aws_rds_and_dsql_ttl_bounds_and_ambient_region_fallback(
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "missing-config"))
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-west-2")
 
-    def _build() -> AwsRdsIamTokenProvider | AwsAuroraDsqlIamTokenProvider:
+    def _build() -> AWSRDSIAMTokenProvider | AWSAuroraDSQLIAMTokenProvider:
         if provider_kind == "rds":
-            return AwsRdsIamTokenProvider(
+            return AWSRDSIAMTokenProvider(
                 endpoint_host="rds.internal",
                 username="app_user",
                 access_key_id="AKIATESTPLACEHOLDER",
@@ -695,7 +697,7 @@ def test_aws_rds_and_dsql_ttl_bounds_and_ambient_region_fallback(
                 refresh_margin_seconds=refresh_margin_seconds,
                 clock=lambda: 1_794_873_600.0,
             )
-        return AwsAuroraDsqlIamTokenProvider(
+        return AWSAuroraDSQLIAMTokenProvider(
             hostname="cluster.dsql.us-west-2.on.aws",
             admin=True,
             access_key_id="AKIATESTPLACEHOLDER",
@@ -762,7 +764,7 @@ async def test_aws_shared_credentials_and_config_profiles_and_precedence(
     if profile_name != "default":
         monkeypatch.setenv("AWS_PROFILE", profile_name)
 
-    provider = AwsRdsIamTokenProvider(
+    provider = AWSRDSIAMTokenProvider(
         endpoint_host="db.profile.internal",
         username="iam_reader",
         clock=lambda: 1_794_873_600.0,
@@ -789,7 +791,7 @@ async def test_aws_shared_credentials_and_config_profiles_and_precedence(
     env_qs = parse_qs(urlsplit(f"https://{env_token}").query)
     assert env_qs["X-Amz-Credential"][0].startswith("AKIAENVOVERRIDE/")
 
-    explicit_provider = AwsRdsIamTokenProvider(
+    explicit_provider = AWSRDSIAMTokenProvider(
         endpoint_host="db.profile.internal",
         username="iam_reader",
         region="ap-south-1",
@@ -868,9 +870,9 @@ async def test_aws_web_identity_sts_rotation_expiry_clamping_and_off_loop_async(
         monkeypatch.setenv("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/vertebra-db-role")
         monkeypatch.setenv("AWS_ENDPOINT_URL_STS", f"http://127.0.0.1:{port}/")
 
-        provider: AwsRdsIamTokenProvider | AwsAuroraDsqlIamTokenProvider
+        provider: AWSRDSIAMTokenProvider | AWSAuroraDSQLIAMTokenProvider
         if provider_kind == "rds":
-            provider = AwsRdsIamTokenProvider(
+            provider = AWSRDSIAMTokenProvider(
                 endpoint_host="rds.sts.internal",
                 username="sts_user",
                 token_ttl_seconds=900,
@@ -878,7 +880,7 @@ async def test_aws_web_identity_sts_rotation_expiry_clamping_and_off_loop_async(
                 clock=lambda: now[0],
             )
         else:
-            provider = AwsAuroraDsqlIamTokenProvider(
+            provider = AWSAuroraDSQLIAMTokenProvider(
                 hostname="cluster.dsql.us-east-1.on.aws",
                 token_ttl_seconds=3600,
                 refresh_margin_seconds=60.0,
@@ -941,7 +943,7 @@ def test_aws_ecs_container_credentials_rejects_disallowed_uris(
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-config"))
     monkeypatch.setenv(uri_env_name, uri_value)
 
-    provider = AwsRdsIamTokenProvider(
+    provider = AWSRDSIAMTokenProvider(
         endpoint_host="rds.ecs.internal",
         region="us-east-1",
         username="ecs_user",
@@ -964,7 +966,7 @@ def test_aws_ecs_container_credentials_rejects_disallowed_uris(
 )
 def test_aws_ecs_endpoint_allowlist_accepts_documented_hosts(allowed_endpoint: str) -> None:
     """Verify documented loopback, 169.254.170.2, fd00:ec2::/32, and HTTPS ECS endpoints pass validation."""
-    provider = AwsRdsIamTokenProvider(
+    provider = AWSRDSIAMTokenProvider(
         endpoint_host="rds.ecs.internal",
         region="us-east-1",
         username="ecs_user",
@@ -1079,7 +1081,7 @@ async def test_aws_ecs_and_imdsv2_credential_chains_and_clamping(
         monkeypatch.setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", str(auth_file))
         if uri_mode == "relative":
             monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials/task")
-            ecs_provider = AwsRdsIamTokenProvider(
+            ecs_provider = AWSRDSIAMTokenProvider(
                 endpoint_host="rds.ecs.internal",
                 region="us-east-1",
                 username="ecs_user",
@@ -1090,7 +1092,7 @@ async def test_aws_ecs_and_imdsv2_credential_chains_and_clamping(
             )
         else:
             monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", f"http://127.0.0.1:{port}/v2/credentials/task")
-            ecs_provider = AwsRdsIamTokenProvider(
+            ecs_provider = AWSRDSIAMTokenProvider(
                 endpoint_host="rds.ecs.internal",
                 region="us-east-1",
                 username="ecs_user",
@@ -1114,7 +1116,7 @@ async def test_aws_ecs_and_imdsv2_credential_chains_and_clamping(
         recorded.clear()
 
         monkeypatch.setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", f"http://127.0.0.1:{port}")
-        imds_provider = AwsRdsIamTokenProvider(
+        imds_provider = AWSRDSIAMTokenProvider(
             endpoint_host="rds.imds.internal",
             region="us-west-2",
             username="ec2_user",
@@ -1339,7 +1341,7 @@ def _build_credential_chain_provider(
     tmp_path: Path,
     chain: str,
     port: int,
-) -> AwsRdsIamTokenProvider | AzureEntraTokenProvider:
+) -> AWSRDSIAMTokenProvider | AzureEntraTokenProvider:
     """Configure one ambient credential chain against a loopback endpoint and return its provider."""
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-creds"))
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-config"))
@@ -1356,7 +1358,7 @@ def _build_credential_chain_provider(
             monkeypatch.setenv("AWS_ENDPOINT_URL_STS", f"{base}/")
         else:
             monkeypatch.setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", base)
-        return AwsRdsIamTokenProvider(
+        return AWSRDSIAMTokenProvider(
             endpoint_host="rds.redirect.internal",
             region="us-east-1",
             username="iam_user",
@@ -1644,7 +1646,7 @@ def test_aws_assume_role_profile_falls_through_to_next_credential_source(
 
     with _loopback_http_server(_EcsHandler) as port:
         monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", f"http://127.0.0.1:{port}/v2/credentials/task")
-        provider = AwsRdsIamTokenProvider(
+        provider = AWSRDSIAMTokenProvider(
             endpoint_host="rds.profile.internal",
             username="iam_user",
             clock=lambda: 1_794_873_600.0,
@@ -1676,7 +1678,7 @@ def test_aws_incomplete_web_identity_profile_still_raises(
     monkeypatch.setenv("AWS_CONFIG_FILE", str(config_file))
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-creds"))
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
-    provider = AwsRdsIamTokenProvider(endpoint_host="rds.profile.internal", username="iam_user")
+    provider = AWSRDSIAMTokenProvider(endpoint_host="rds.profile.internal", username="iam_user")
     with pytest.raises(ImproperConfigurationError, match="Web Identity requires both"):
         provider.resolve_sync()
 

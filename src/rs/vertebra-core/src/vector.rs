@@ -1479,13 +1479,13 @@ impl VectorCache {
 
 /// Pure-Rust static token embedding table (`Model2Vec` / static hash projection) executing in `< 10 us`.
 #[derive(Debug)]
-pub struct StaticEmbedderCore {
+pub struct StaticTextEmbedder {
     vocab: Option<HashMap<String, usize>>,
     weights: Arc<VectorSlab>,
     dimensions: usize,
 }
 
-impl StaticEmbedderCore {
+impl StaticTextEmbedder {
     pub fn new(vocab_size: usize, dimensions: usize, seed: u64) -> Result<Self, String> {
         if vocab_size == 0 || dimensions == 0 {
             return Err("vocab_size and dimensions must be > 0".to_string());
@@ -1550,7 +1550,7 @@ impl StaticEmbedderCore {
         vocab: Option<HashMap<String, usize>>,
     ) -> Result<Self, String> {
         if weights.dtype() != VectorDtype::Float32 {
-            return Err("StaticEmbedderCore requires Float32 VectorSlab".to_string());
+            return Err("StaticTextEmbedder requires Float32 VectorSlab".to_string());
         }
         let dimensions = weights.dimensions();
         Ok(Self {
@@ -1578,7 +1578,7 @@ impl StaticEmbedderCore {
     ) -> Result<(), String> {
         if target_dim == 0 || target_dim > self.dimensions || out.len() != target_dim {
             return Err(format!(
-                "invalid target_dim {target_dim} for StaticEmbedderCore of dimensions {}",
+                "invalid target_dim {target_dim} for StaticTextEmbedder of dimensions {}",
                 self.dimensions
             ));
         }

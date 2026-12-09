@@ -35,7 +35,8 @@ from sqlalchemy.pool import NullPool
 from starlette.authentication import AuthCredentials, AuthenticationBackend, requires
 from starlette.background import BackgroundTask
 from starlette.middleware.authentication import AuthenticationMiddleware
-from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.responses import JSONResponse as StarletteJSONResponse
+from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
@@ -50,12 +51,12 @@ from vertebra.extensions.alchemy import (
     create_sync_alchemy_config,
 )
 from vertebra.extensions.broker import (
-    AsyncSHMBrokerTransport,
+    AsyncBrokerTransport,
     BrokerConfig,
-    SyncSHMBrokerTransport,
+    SyncBrokerTransport,
 )
 from vertebra.extensions.django import (
-    MsgspecView as DjangoMsgspecView,
+    StructuredView as DjangoStructuredView,
 )
 from vertebra.extensions.django import (
     VertebraPlugin as DjangoVertebraPlugin,
@@ -65,16 +66,16 @@ from vertebra.extensions.fastapi import (
     AuthenticatedPrincipal,
     CacheStore,
     ChannelsBackend,
+    DirectRouteDispatcher,
     FastAPIOffloadMiddleware,
-    FastPath,
+    JSONResponse,
     JWTAuthBackend,
     JWTAuthGuard,
     MemoryConfig,
-    MsgspecJSONResponse,
     OpenAPIConfig,
     RateLimitGuard,
     RouteCompiler,
-    SHMQueueBackend,
+    SharedQueueBackend,
     SwaggerDocsConfig,
     SyncStorageRegistry,
     VertebraConfig,
@@ -113,7 +114,7 @@ from vertebra.extensions.fastapi.queues import (
 from vertebra.extensions.flask import VertebraPlugin as FlaskVertebraPlugin
 from vertebra.extensions.flask import vertebra_route
 from vertebra.extensions.litestar.fastpath import (
-    FastPath as LitestarFastPath,
+    DirectRouteDispatcher as LitestarDirectRouteDispatcher,
 )
 from vertebra.extensions.litestar.router import ExtractedRoute as LitestarExtractedRoute
 from vertebra.extensions.litestar.router import RouterTable as LitestarRouterTable
@@ -212,7 +213,7 @@ async def test_fastapi_plugin_compiled_dependant_and_zero_copy_fastpath() -> Non
         ),
     )
 
-    assert app.router.default_response_class is MsgspecJSONResponse
+    assert app.router.default_response_class is JSONResponse
     assert plugin.offload_plan is not None
     initial_openapi = plugin.offload_plan.openapi
     assert initial_openapi is None
@@ -231,7 +232,7 @@ async def test_fastapi_plugin_compiled_dependant_and_zero_copy_fastpath() -> Non
     assert compiled_route.dependant_plan.has_generator_dependencies is False
     assert len(compiled_route.dependant_plan.nodes) == 2
 
-    fastpath: FastPath = app.__vertebra_fastpath__
+    fastpath: DirectRouteDispatcher = app.__vertebra_fastpath__
     scope = AsgiScope.from_parts(
         method="POST",
         path="/orders/77",
@@ -295,7 +296,7 @@ async def test_compiled_dependant_generator_and_overrides() -> None:
         assert events == ["open"]
     assert events == ["open", "close"]
 
-    resp = MsgspecJSONResponse({"hello": "world"}, status_code=202)
+    resp = JSONResponse({"hello": "world"}, status_code=202)
     assert resp.status_code == 202
     assert resp.body == b'{"hello":"world"}'
     offloaded = offload_middlewares(_make_mock_fastapi_app()[0])
@@ -306,7 +307,7 @@ async def test_compiled_dependant_generator_and_overrides() -> None:
 async def test_fastapi_fastpath_lazy_request_inline_sync_and_send_raw_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify FastAPI FastPath skips Request instantiation when unneeded, runs sync in threadpool by default, supports inline opt-out, and uses send_raw_response."""
+    """Verify FastAPI DirectRouteDispatcher skips Request instantiation when unneeded, runs sync in threadpool by default, supports inline opt-out, and uses send_raw_response."""
     caller_tid = threading.get_ident()
     observed_tids: dict[str, int] = {}
 
@@ -353,7 +354,7 @@ async def test_fastapi_fastpath_lazy_request_inline_sync_and_send_raw_response(
         router=SimpleNamespace(routes=routes, default_response_class=None),
     )
     plugin = VertebraPlugin(app)
-    fastpath: FastPath = app.__vertebra_fastpath__
+    fastpath: DirectRouteDispatcher = app.__vertebra_fastpath__
 
     inline_route = next(r for r in plugin.compiled_routes.values() if r.path_template == "/inline/{item_id:int}")
     assert inline_route.needs_request is False
@@ -433,7 +434,7 @@ async def test_multi_framework_stacked_app_mount_auto_attaches_fastpath() -> Non
     async def litestar_app(_scope: Any, _receive: Any, _send: Any) -> None:
         raise AssertionError("Litestar fallback must not be called")
 
-    cast("Any", litestar_app).__vertebra_fastpath__ = LitestarFastPath(ls_table)
+    cast("Any", litestar_app).__vertebra_fastpath__ = LitestarDirectRouteDispatcher(ls_table)
 
     fastapi_app, _ = _make_mock_fastapi_app()
     VertebraPlugin(fastapi_app)
@@ -497,7 +498,7 @@ async def test_multi_framework_stacked_app_mount_auto_attaches_fastpath() -> Non
     flask_app = _FlaskApp()
     FlaskVertebraPlugin(flask_app)
 
-    class _DjangoItemView(DjangoMsgspecView):
+    class _DjangoItemView(DjangoStructuredView):
         def get(self, request: Request, item_id: int) -> dict[str, Any]:
             assert request.method == "GET"
             return {"fw": "django", "id": item_id}
@@ -619,21 +620,21 @@ def test_fastapi_compiled_route_base_attachment_and_buffered_response_types() ->
     VertebraPlugin(app)
     assert get_attached_fastpath(app) is not None
 
-    assert MsgspecJSONResponse in BUFFERED_RESPONSE_TYPES
     assert JSONResponse in BUFFERED_RESPONSE_TYPES
+    assert StarletteJSONResponse in BUFFERED_RESPONSE_TYPES
     assert Response in BUFFERED_RESPONSE_TYPES
 
-    msgspec_resp = MsgspecJSONResponse({"fast": True}, status_code=201)
-    serialized = serialize_buffered_response(msgspec_resp)
+    json_resp = JSONResponse({"fast": True}, status_code=201)
+    serialized = serialize_buffered_response(json_resp)
     assert serialized is not None
     assert serialized[0] == 201
-    assert serialized[2] is msgspec_resp.body
+    assert serialized[2] is json_resp.body
 
-    class _CustomMsgspecJSONResponse(MsgspecJSONResponse):
+    class _CustomJSONResponse(JSONResponse):
         pass
 
-    assert _CustomMsgspecJSONResponse not in BUFFERED_RESPONSE_TYPES
-    assert serialize_buffered_response(_CustomMsgspecJSONResponse({"fast": False})) is None
+    assert _CustomJSONResponse not in BUFFERED_RESPONSE_TYPES
+    assert serialize_buffered_response(_CustomJSONResponse({"fast": False})) is None
 
 
 @pytest.mark.anyio
@@ -720,9 +721,9 @@ def test_alchemy_config_rejects_unknown_framework(is_async: bool) -> None:
 def test_alchemy_config_preserves_explicit_pool_settings_with_broker(is_async: bool) -> None:
     """Verify explicit pool_pre_ping, pool_recycle=None, and poolclass survive even when a broker is provided."""
     broker = (
-        AsyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+        AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
         if is_async
-        else SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
+        else SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
     )
     explicit_engine_cfg = EngineConfig(pool_pre_ping=False, pool_recycle=cast("Any", None), poolclass=NullPool)
     try:
@@ -746,7 +747,7 @@ def test_alchemy_config_preserves_explicit_pool_settings_with_broker(is_async: b
         assert pool_recycle is None
         assert cfg.engine_config.poolclass is NullPool
     finally:
-        if isinstance(broker, AsyncSHMBrokerTransport):
+        if isinstance(broker, AsyncBrokerTransport):
             asyncio.run(broker.close())
         else:
             broker.close()
@@ -826,8 +827,8 @@ def test_fastapi_plugin_real_app_testclient_lifespan_cors_openapi_and_idempotenc
         raise ValueError("custom failure")
 
     @app.exception_handler(ValueError)
-    async def handle_value_error(_request: Any, exc: ValueError) -> JSONResponse:
-        return JSONResponse({"error": str(exc)}, status_code=418)
+    async def handle_value_error(_request: Any, exc: ValueError) -> StarletteJSONResponse:
+        return StarletteJSONResponse({"error": str(exc)}, status_code=418)
 
     plugin = VertebraPlugin()
     plugin.init_app(app)
@@ -877,8 +878,8 @@ def test_fastapi_plugin_real_app_testclient_lifespan_cors_openapi_and_idempotenc
 
 
 def test_fastapi_plugin_testclient_fastpath_direct_dispatch() -> None:
-    """Verify TestClient dispatches middleware-free FastAPI routes through FastPath and OpenAPI ETag cache."""
-    app = FastAPI(title="FastPath Direct App")
+    """Verify TestClient dispatches middleware-free FastAPI routes through DirectRouteDispatcher and OpenAPI ETag cache."""
+    app = FastAPI(title="DirectRouteDispatcher Direct App")
     plugin = VertebraPlugin()
     plugin.init_app(app)
 
@@ -949,13 +950,13 @@ def test_fastapi_subprocess_import_isolation_and_missing_dependency(submodule: s
         "assert sub is not None\n"
         "fastpath_base = importlib.import_module('vertebra.extensions._web.fastpath_base')\n"
         "assert isinstance(fastpath_base.BUFFERED_RESPONSE_TYPES, frozenset)\n"
-        "assert hasattr(pkg, 'SHMQueueBackend')\n"
+        "assert hasattr(pkg, 'SharedQueueBackend')\n"
         "cross = [m for m in sys.modules if m.startswith(('vertebra.extensions.starlette', 'vertebra.extensions.litestar')) and sys.modules[m] is not None]\n"
         "assert not cross, f'Unexpected cross-imports: {cross}'\n"
         "docs_mod = importlib.import_module('vertebra.extensions._web.docs')\n"
         "for fn in (\n"
         "    lambda: pkg.mount_mcp_routes(SimpleNamespace()),\n"
-        "    lambda: getattr(pkg, 'MsgspecJSONResponse'),\n"
+        "    lambda: getattr(pkg, 'JSONResponse'),\n"
         "    lambda: pkg.mount_docs_routes(SimpleNamespace(routes=[])),\n"
         "    lambda: docs_mod.mount_starlette_health_endpoint(SimpleNamespace(routes=[]), '/health'),\n"
         "):\n"
@@ -1052,7 +1053,7 @@ async def test_fastapi_feature_adapters_neutral_roundtrips(tmp_path: Path) -> No
         assert received == [b"ping"]
     finally:
         await channels.on_shutdown()
-    assert SHMQueueBackend is not None
+    assert SharedQueueBackend is not None
 
 
 @pytest.mark.parametrize(
@@ -1099,7 +1100,7 @@ class _UserInDB(_UserPublic):
 
 
 def test_fastapi_fastpath_response_model_filtering_strips_private_fields() -> None:
-    """FastPath enforces response_model validation and include/exclude/alias/none/unset/defaults filters."""
+    """DirectRouteDispatcher enforces response_model validation and include/exclude/alias/none/unset/defaults filters."""
     app = FastAPI()
 
     @app.get("/dict-user", response_model=_UserPublic, response_model_exclude={"role"})
@@ -1208,14 +1209,14 @@ async def test_fastapi_offload_middleware_streaming_single_execution_and_cors(
     assert next_calls == 0
 
     dispatch_calls = 0
-    orig_dispatch = FastPath.dispatch
+    orig_dispatch = DirectRouteDispatcher.dispatch
 
-    async def _counting_dispatch(self_fp: FastPath, *args: Any, **kwargs: Any) -> Any:
+    async def _counting_dispatch(self_fp: DirectRouteDispatcher, *args: Any, **kwargs: Any) -> Any:
         nonlocal dispatch_calls
         dispatch_calls += 1
         return await orig_dispatch(self_fp, *args, **kwargs)
 
-    monkeypatch.setattr(FastPath, "dispatch", _counting_dispatch)
+    monkeypatch.setattr(DirectRouteDispatcher, "dispatch", _counting_dispatch)
     outer = fp.wrap_asgi(mw)
     proto_miss = AsgiProtocol(b"")
     await outer(AsgiScope.from_parts(method="GET", path="/does-not-exist"), proto_miss.receive, proto_miss.send)
@@ -1303,7 +1304,7 @@ def test_fastapi_fastpath_rejects_unsupported_parameter_shapes(case_name: str) -
         async def _h_list_query(tags: list[str] = list_query) -> dict[str, list[str]]:
             return {"tags": tags}
 
-    fp = FastPath.from_app(app)
+    fp = DirectRouteDispatcher.from_app(app)
     method = "POST" if case_name in {"multi_body", "embed_body", "form_field", "file_field", "upload_file"} else "GET"
     assert fp.router_table is not None
     entry = fp.router_table.match(method, "/t")
@@ -1312,7 +1313,7 @@ def test_fastapi_fastpath_rejects_unsupported_parameter_shapes(case_name: str) -
 
 
 def test_fastapi_fastpath_validation_422_http_exception_json_and_none_return() -> None:
-    """FastPath returns 422 JSON on bad params/body, JSON HTTPException, 204 empty, and 200 null."""
+    """DirectRouteDispatcher returns 422 JSON on bad params/body, JSON HTTPException, 204 empty, and 200 null."""
     app = FastAPI()
 
     @app.get("/search")
@@ -1377,10 +1378,10 @@ def test_fastapi_fastpath_validation_422_http_exception_json_and_none_return() -
 
 
 def test_fastapi_msgspec_json_response_starlette_compat_and_cookies() -> None:
-    """MsgspecJSONResponse subclasses Starlette JSONResponse, preserves multiple Set-Cookie headers, and deduplicates CT."""
-    resp = MsgspecJSONResponse({"ok": True}, headers={"Content-Type": "application/problem+json"})
+    """JSONResponse subclasses Starlette JSONResponse, preserves multiple Set-Cookie headers, and deduplicates CT."""
+    resp = JSONResponse({"ok": True}, headers={"Content-Type": "application/problem+json"})
     assert isinstance(resp, Response)
-    assert isinstance(resp, JSONResponse)
+    assert isinstance(resp, StarletteJSONResponse)
     ct_headers = [v for k, v in resp.raw_headers if k.lower() == b"content-type"]
     assert ct_headers == [b"application/problem+json"]
 
@@ -1436,7 +1437,7 @@ async def test_fastapi_dependencies_uncached_slots_and_generator_overrides() -> 
     async def gen_to_plain_route(val: Any = gen_dep) -> dict[str, Any]:
         return {"val": val}
 
-    fp = FastPath.from_app(app)
+    fp = DirectRouteDispatcher.from_app(app)
     res = await fp.dispatch(AsgiScope.from_parts(method="GET", path="/uncached"), lambda: None, lambda _m: None)
     assert res is not None
     assert decode_json(bytes(res[2])) == {"first": 1, "second": 2, "cached": 3}
@@ -1596,9 +1597,9 @@ def test_fastapi_fastpath_import_does_not_load_starlette_extension_and_registers
         "assert 'vertebra.extensions.starlette' not in sys.modules\n"
         "assert 'vertebra.extensions.starlette.responses' not in sys.modules\n"
         "responses_mod = importlib.import_module('vertebra.extensions.fastapi.responses')\n"
-        "msgspec_cls = responses_mod.MsgspecJSONResponse\n"
-        "resp = msgspec_cls({'fast': True}, status_code=201)\n"
-        "assert msgspec_cls in fastpath_mod.BUFFERED_RESPONSE_TYPES\n"
+        "json_cls = responses_mod.JSONResponse\n"
+        "resp = json_cls({'fast': True}, status_code=201)\n"
+        "assert json_cls in fastpath_mod.BUFFERED_RESPONSE_TYPES\n"
         "fastpath_base = importlib.import_module('vertebra.extensions._web.fastpath_base')\n"
         "serialized = fastpath_base.serialize_buffered_response(resp, default_status=200)\n"
         "assert serialized is not None\n"

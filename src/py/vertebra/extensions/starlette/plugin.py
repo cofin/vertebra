@@ -20,7 +20,7 @@ from vertebra.extensions._web.state import ensure_app_state, get_state_item, set
 from vertebra.extensions.starlette.config import VertebraConfig
 from vertebra.extensions.starlette.fastpath import (
     CompiledRoute,
-    FastPath,
+    DirectRouteDispatcher,
     compile_fastpath_routes,
 )
 from vertebra.extensions.starlette.mcp import mount_mcp_routes
@@ -266,7 +266,7 @@ class VertebraPlugin:
         self._offload_plan: OffloadPlan | None = None
         self._compiled_routes: dict[int, CompiledRoute] = {}
         self._router_table: RouterTable | None = None
-        self._fastpath: FastPath | None = None
+        self._fastpath: DirectRouteDispatcher | None = None
         self._finalized_app: Any = None
         self._python_middleware_stripped = False
         self._cached_openapi_specs: dict[str, OpenApiOffloadSpec] = {}
@@ -299,8 +299,8 @@ class VertebraPlugin:
         return self._router_table
 
     @property
-    def fastpath(self) -> FastPath | None:
-        """Active FastPath dispatcher when bypass is enabled."""
+    def fastpath(self) -> DirectRouteDispatcher | None:
+        """Active DirectRouteDispatcher when bypass is enabled."""
         return self._fastpath
 
     def resolve_openapi_spec(self, path: str, plan: OffloadPlan | None = None) -> OpenApiOffloadSpec | None:
@@ -393,7 +393,7 @@ class VertebraPlugin:
             self._compiled_routes = compile_fastpath_routes(app, router_table=self._router_table)
 
         if self._config.enable_fastpath_bypass:
-            bypass = FastPath(
+            bypass = DirectRouteDispatcher(
                 self._router_table,
                 app=app,
                 compiled_routes=self._compiled_routes or None,

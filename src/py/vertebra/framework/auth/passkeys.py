@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import inspect
 import re
 import secrets
 import threading
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from vertebra.framework._config import AppConfig
 
 __all__ = (
+    "MemoryPasskeyStore",
     "PasskeyAssertion",
     "PasskeyAssertionResponse",
     "PasskeyAuthenticationStart",
@@ -36,12 +38,12 @@ __all__ = (
     "PasskeyConfig",
     "PasskeyCredential",
     "PasskeyError",
-    "PasskeyMemoryStore",
     "PasskeyPlugin",
     "PasskeyRegistrationCredential",
     "PasskeyRegistrationResponse",
     "PasskeyRegistrationStart",
     "PasskeyService",
+    "PasskeySignupResult",
     "PasskeyStore",
 )
 
@@ -160,11 +162,28 @@ class PasskeyCredential(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     revision: int = 0
 
 
+class PasskeySignupResult(msgspec.Struct, frozen=True, kw_only=True):
+    """Verified account principal and persisted passkey credential produced by signup."""
+
+    principal: Principal
+    credential: PasskeyCredential
+
+
 class PasskeyStore(Protocol):
     """Persistence contract for shareable challenge and credential storage."""
 
     async def get_or_create_user_handle(self, rp_id: str, tenant_id: str | None, subject: str) -> bytes:
         """Atomically return the stable random handle for an account in this relying party."""
+        ...
+
+    async def bind_user_handle(
+        self,
+        rp_id: str,
+        tenant_id: str | None,
+        subject: str,
+        user_handle: bytes,
+    ) -> None:
+        """Bind a subject to the opaque user handle issued during passkey signup."""
         ...
 
     async def put_challenge(self, challenge: PasskeyChallenge, *, now: float) -> None:
@@ -195,7 +214,7 @@ class PasskeyStore(Protocol):
         ...
 
 
-class PasskeyMemoryStore:
+class MemoryPasskeyStore:
     """Process-local passkey storage for testing and single-process applications."""
 
     def __init__(self, *, max_pending: int = 4096) -> None:
@@ -216,6 +235,32 @@ class PasskeyMemoryStore:
                 handle = secrets.token_bytes(32)
                 self._user_handles[key] = handle
             return handle
+
+    async def bind_user_handle(
+        self,
+        rp_id: str,
+        tenant_id: str | None,
+        subject: str,
+        user_handle: bytes,
+    ) -> None:
+        """Bind a subject to the opaque user handle issued during passkey signup."""
+        if not subject or not (1 <= len(user_handle) <= 64):
+            raise PasskeyError("Passkey user handle is invalid")
+        key = (rp_id, tenant_id, subject)
+        with self._lock:
+            existing = self._user_handles.get(key)
+            if existing is not None:
+                if hmac.compare_digest(existing, user_handle):
+                    return
+                raise PasskeyError("Passkey user handle conflict")
+            for (stored_rp_id, stored_tenant_id, _stored_subject), stored_handle in self._user_handles.items():
+                if (
+                    stored_rp_id == rp_id
+                    and stored_tenant_id == tenant_id
+                    and hmac.compare_digest(stored_handle, user_handle)
+                ):
+                    raise PasskeyError("Passkey user handle conflict")
+            self._user_handles[key] = user_handle
 
     async def put_challenge(self, challenge: PasskeyChallenge, *, now: float) -> None:
         """Reserve a slot after expired grants leave in expiry order."""
@@ -294,7 +339,7 @@ class PasskeyPlugin(InitPlugin):
                 raise ValueError(msg)
             self._service = service_or_config
         else:
-            resolved_store = store if store is not None else PasskeyMemoryStore()
+            resolved_store = store if store is not None else MemoryPasskeyStore()
             self._service = PasskeyService(service_or_config, resolved_store, clock=clock)
         self._dependency_key = dependency_key
         self._state_key = state_key
@@ -401,21 +446,7 @@ class PasskeyService:
         grant = self._challenge("registration", origin, binding, principal.tenant_id, principal.subject)
         user_handle = await self._store.get_or_create_user_handle(grant.rp_id, principal.tenant_id, principal.subject)
         grant = msgspec.structs.replace(grant, user_handle=user_handle)
-        options = self._webauthn.generate_registration_options(
-            rp_id=grant.rp_id,
-            rp_name=self._config.rp_name,
-            user_name=user_name,
-            user_display_name=display_name,
-            user_id=user_handle,
-            challenge=grant.challenge,
-            timeout=self._config.challenge_ttl_seconds * 1000,
-            authenticator_selection=self._webauthn_types.AuthenticatorSelectionCriteria(
-                resident_key=self._webauthn_types.ResidentKeyRequirement.REQUIRED,
-                require_resident_key=True,
-                user_verification=self._webauthn_types.UserVerificationRequirement.REQUIRED,
-            ),
-        )
-        result = self._creation_options(options)
+        result = self._build_creation_options(grant, user_handle, user_name, display_name)
         await self._store.put_challenge(grant, now=self._clock())
         return PasskeyRegistrationStart(grant.challenge_id, result)
 
@@ -427,23 +458,7 @@ class PasskeyService:
         grant = await self._consume(challenge_id, "registration", binding, principal.tenant_id, principal.subject)
         if grant.user_handle is None:
             raise PasskeyError("Passkey challenge is invalid or expired")
-        try:
-            self._validate_client_data(credential.response.client_data_json)
-            credential_id = self._decode_base64url(credential.raw_id, max_length=1364)
-            verified = await to_thread.run_sync(
-                partial(
-                    self._webauthn.verify_registration_response,
-                    credential=msgspec.to_builtins(credential),
-                    expected_challenge=grant.challenge,
-                    expected_rp_id=grant.rp_id,
-                    expected_origin=grant.origin,
-                    require_user_verification=True,
-                )
-            )
-        except (self._invalid_proof, ValueError, TypeError):
-            raise PasskeyError("Passkey registration proof is invalid") from None
-        if verified.credential_id != credential_id:
-            raise PasskeyError("Passkey registration proof is invalid")
+        verified = await self._verify_registration_proof(grant, credential)
         saved = PasskeyCredential(
             id=verified.credential_id,
             rp_id=grant.rp_id,
@@ -458,6 +473,64 @@ class PasskeyService:
         if not await self._store.add_credential(saved):
             raise PasskeyError("Passkey registration proof is invalid")
         return saved
+
+    @_record_ceremony("signup_options")
+    async def begin_signup(
+        self,
+        origin: str,
+        *,
+        binding: str,
+        user_name: str,
+        display_name: str | None = None,
+        tenant_id: str | None = None,
+    ) -> PasskeyRegistrationStart:
+        """Issue creation options to start a passwordless account signup ceremony."""
+        if not user_name.strip():
+            raise PasskeyError("Passkey signup requires a user name")
+        grant = self._challenge("signup", origin, binding, tenant_id, None)
+        user_handle = secrets.token_bytes(32)
+        grant = msgspec.structs.replace(grant, user_handle=user_handle)
+        result = self._build_creation_options(grant, user_handle, user_name, display_name)
+        await self._store.put_challenge(grant, now=self._clock())
+        return PasskeyRegistrationStart(grant.challenge_id, result)
+
+    @_record_ceremony("signup_verify")
+    async def finish_signup(
+        self,
+        challenge_id: str,
+        credential: PasskeyRegistrationCredential,
+        *,
+        binding: str,
+        create_account: Callable[[bytes, PasskeyCredential], Awaitable[Principal] | Principal],
+        tenant_id: str | None = None,
+    ) -> PasskeySignupResult:
+        """Consume a signup grant, verify attestation, create the account, and persist the credential."""
+        grant = await self._consume(challenge_id, "signup", binding, tenant_id, None)
+        if grant.user_handle is None:
+            raise PasskeyError("Passkey challenge is invalid or expired")
+        verified = await self._verify_registration_proof(grant, credential)
+        if await self._store.get_credential(grant.rp_id, verified.credential_id) is not None:
+            raise PasskeyError("Passkey registration proof is invalid")
+        provisional = PasskeyCredential(
+            id=verified.credential_id,
+            rp_id=grant.rp_id,
+            tenant_id=grant.tenant_id,
+            subject="",
+            user_handle=grant.user_handle,
+            public_key=verified.credential_public_key,
+            sign_count=verified.sign_count,
+            device_type=verified.credential_device_type.value,
+            backed_up=verified.credential_backed_up,
+        )
+        created = create_account(grant.user_handle, provisional)
+        principal = await created if inspect.isawaitable(created) else created
+        if not principal.subject or principal.tenant_id != grant.tenant_id:
+            raise PasskeyError("Passkey signup account creation failed")
+        saved = msgspec.structs.replace(provisional, subject=principal.subject, tenant_id=principal.tenant_id)
+        await self._store.bind_user_handle(grant.rp_id, principal.tenant_id, principal.subject, grant.user_handle)
+        if not await self._store.add_credential(saved):
+            raise PasskeyError("Passkey registration proof is invalid")
+        return PasskeySignupResult(principal=principal, credential=saved)
 
     @_record_ceremony("authentication_options")
     async def begin_authentication(
@@ -527,6 +600,47 @@ class PasskeyService:
         if not await self._store.update_credential(saved, updated):
             raise PasskeyError("Passkey assertion is invalid")
         return Principal(subject=saved.subject, tenant_id=saved.tenant_id)
+
+    def _build_creation_options(
+        self, grant: PasskeyChallenge, user_handle: bytes, user_name: str, display_name: str | None
+    ) -> _CreationOptions:
+        options = self._webauthn.generate_registration_options(
+            rp_id=grant.rp_id,
+            rp_name=self._config.rp_name,
+            user_name=user_name,
+            user_display_name=display_name,
+            user_id=user_handle,
+            challenge=grant.challenge,
+            timeout=self._config.challenge_ttl_seconds * 1000,
+            authenticator_selection=self._webauthn_types.AuthenticatorSelectionCriteria(
+                resident_key=self._webauthn_types.ResidentKeyRequirement.REQUIRED,
+                require_resident_key=True,
+                user_verification=self._webauthn_types.UserVerificationRequirement.REQUIRED,
+            ),
+        )
+        return self._creation_options(options)
+
+    async def _verify_registration_proof(
+        self, grant: PasskeyChallenge, credential: PasskeyRegistrationCredential
+    ) -> Any:
+        try:
+            self._validate_client_data(credential.response.client_data_json)
+            credential_id = self._decode_base64url(credential.raw_id, max_length=1364)
+            verified = await to_thread.run_sync(
+                partial(
+                    self._webauthn.verify_registration_response,
+                    credential=msgspec.to_builtins(credential),
+                    expected_challenge=grant.challenge,
+                    expected_rp_id=grant.rp_id,
+                    expected_origin=grant.origin,
+                    require_user_verification=True,
+                )
+            )
+        except (self._invalid_proof, ValueError, TypeError):
+            raise PasskeyError("Passkey registration proof is invalid") from None
+        if verified.credential_id != credential_id:
+            raise PasskeyError("Passkey registration proof is invalid")
+        return verified
 
     def _count(self, ceremony: str, outcome: str) -> None:
         if self._counter is not None:
@@ -655,7 +769,7 @@ _RP_ID = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z
 _ANDROID_ORIGIN = re.compile(r"android:apk-key-hash:[A-Za-z0-9_-]{43}")
 _BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
 
-type _Operation = Literal["registration", "authentication"]
+type _Operation = Literal["registration", "authentication", "signup"]
 _ClientData = Annotated[str, msgspec.Meta(min_length=2, max_length=8192)]
 _CredentialID = Annotated[str, msgspec.Meta(min_length=2, max_length=1364)]
 

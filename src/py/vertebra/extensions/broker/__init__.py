@@ -22,10 +22,10 @@ from vertebra.extensions.broker._stream import (
 from vertebra.extensions.broker.dbrpc import (
     DBRPC_HEADER_SIZE,
     DBRPC_VERSION,
-    DbRpcHeader,
-    DbRpcOp,
-    DbRpcRequest,
-    DbRpcResponse,
+    DBRPCHeader,
+    DBRPCOp,
+    DBRPCRequest,
+    DBRPCResponse,
 )
 from vertebra.extensions.broker.engines import BrokerEngineDiscovery
 from vertebra.extensions.broker.errors import (
@@ -37,8 +37,8 @@ from vertebra.extensions.broker.errors import (
 from vertebra.extensions.broker.host import BrokerHost, ShutdownReport
 from vertebra.extensions.broker.plugin import BrokerPlugin
 from vertebra.extensions.broker.transport import (
-    AsyncSHMBrokerTransport,
-    SyncSHMBrokerTransport,
+    AsyncBrokerTransport,
+    SyncBrokerTransport,
 )
 
 __all__ = (
@@ -46,8 +46,8 @@ __all__ = (
     "DBRPC_VERSION",
     "AsyncBrokerLeaseSource",
     "AsyncBrokerStream",
+    "AsyncBrokerTransport",
     "AsyncConnectionLease",
-    "AsyncSHMBrokerTransport",
     "BrokerAttachError",
     "BrokerAuthenticationError",
     "BrokerConfig",
@@ -57,16 +57,16 @@ __all__ = (
     "BrokerPlugin",
     "BrokerSegmentInUseError",
     "ChannelMessage",
-    "DbRpcHeader",
-    "DbRpcOp",
-    "DbRpcRequest",
-    "DbRpcResponse",
+    "DBRPCHeader",
+    "DBRPCOp",
+    "DBRPCRequest",
+    "DBRPCResponse",
     "LeaseQuarantinedError",
     "PoolMetrics",
     "ShutdownReport",
     "StatementPlan",
     "SyncBrokerLeaseSource",
     "SyncBrokerStream",
+    "SyncBrokerTransport",
     "SyncConnectionLease",
-    "SyncSHMBrokerTransport",
 )

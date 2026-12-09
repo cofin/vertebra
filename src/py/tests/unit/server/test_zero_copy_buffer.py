@@ -270,7 +270,7 @@ async def test_storage_response_async_ranges(
 async def test_async_storage_handler_submits_native_fastpath_frames(
     range_header: str | None, expected_status: int, expected_body: bytes
 ) -> None:
-    """An explicit async handler resolves storage before native FastPath buffer submission."""
+    """An explicit async handler resolves storage before native DirectRouteDispatcher buffer submission."""
     store = AsyncObjectStore("memory://")
     await store.put("body", b"0123456789")
 

@@ -1,4 +1,4 @@
-"""Shared ASGI FastPath base class, Starlette request resolution, body preseeding, and response buffering."""
+"""Shared ASGI DirectRouteDispatcher base class, Starlette request resolution, body preseeding, and response buffering."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "BUFFERED_RESPONSE_TYPES",
-    "AsgiFastPathBase",
+    "AsgiDirectRouteBase",
     "get_buffered_response_types",
     "get_starlette_request_cls",
     "preseed_request_body",
@@ -30,8 +30,8 @@ _REQUEST_CLS_LOCK = threading.Lock()
 _CACHED_STARLETTE_REQUEST_CLS: Any | None = None
 
 
-class AsgiFastPathBase[RouterTableT, CompiledRouteT]:
-    """Shared ASGI FastPath lifecycle, route extraction, compilation, and wrapping base."""
+class AsgiDirectRouteBase[RouterTableT, CompiledRouteT]:
+    """Shared ASGI direct-route lifecycle, route extraction, compilation, and wrapping base."""
 
     __slots__ = ("_app", "_compiled_routes", "_mount_prefix", "_router_table")
 
@@ -76,7 +76,7 @@ class AsgiFastPathBase[RouterTableT, CompiledRouteT]:
 
     @classmethod
     def from_app(cls, app: Any, *, mount_prefix: str = "") -> Self:
-        """Construct a bound FastPath directly from an ASGI application."""
+        """Construct a bound DirectRouteDispatcher directly from an ASGI application."""
         table = cls._extract_routes(app)
         compiled = cls._compile_routes(table, app)
         return cls(
@@ -118,13 +118,13 @@ class AsgiFastPathBase[RouterTableT, CompiledRouteT]:
     @staticmethod
     def _extract_routes(app: Any) -> Any:
         """Extract a router table from ``app``."""
-        msg = "AsgiFastPathBase subclasses must implement _extract_routes"
+        msg = "AsgiDirectRouteBase subclasses must implement _extract_routes"
         raise NotImplementedError(msg)
 
     @staticmethod
     def _compile_routes(router_table: Any, app: Any) -> dict[int, Any]:
         """Compile routes from ``router_table`` and ``app``."""
-        msg = "AsgiFastPathBase subclasses must implement _compile_routes"
+        msg = "AsgiDirectRouteBase subclasses must implement _compile_routes"
         raise NotImplementedError(msg)
 
 

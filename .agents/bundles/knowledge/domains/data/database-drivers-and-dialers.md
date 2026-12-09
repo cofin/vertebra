@@ -76,7 +76,7 @@ sources:
     title: Shared _BaseGCPDialer, EphemeralCertBundle, and VALID_GCP_IP_TYPES primitives
   - id: src-dialer-aws-py
     resource: src/py/vertebra/db/dialer/aws.py
-    title: Python SyncAwsRdsDialer, AsyncAwsRdsDialer, SyncAwsAuroraDsqlDialer, and AsyncAwsAuroraDsqlDialer
+    title: Python SyncAWSRDSDialer, AsyncAWSRDSDialer, SyncAWSAuroraDSQLDialer, and AsyncAWSAuroraDSQLDialer
   - id: src-dialer-azure-py
     resource: src/py/vertebra/db/dialer/azure.py
     title: Python SyncAzureEntraDialer and AsyncAzureEntraDialer TLS and token dialers
@@ -148,7 +148,7 @@ sources:
     title: CommonDriverMixin shared checkout broker lease, trace annotation, and row hydration helpers
   - id: src-db-driver-resp-py
     resource: src/py/vertebra/db/driver/_resp.py
-    title: Shared RESP3 ClusterRedirect, PubSubMessage, CRC16-XMODEM, and Resp3Error helpers
+    title: Shared RESP3 ClusterRedirect, PubSubMessage, CRC16-XMODEM, and RESP3Error helpers
   - id: src-db-driver-resp-queue-scripts-py
     resource: src/py/vertebra/db/driver/_resp_queue_scripts.py
     title: Shared Redis and Valkey Lua scripts for RESP queue stores
@@ -160,7 +160,7 @@ sources:
     title: Cloud credential HTTP validation, redirect refusal, and AWS profile helpers
   - id: src-db-driver-aws-auth-py
     resource: src/py/vertebra/db/driver/_aws_auth.py
-    title: AwsRdsIamTokenProvider and AwsAuroraDsqlIamTokenProvider
+    title: AWSRDSIAMTokenProvider and AWSAuroraDSQLIAMTokenProvider
   - id: src-db-driver-entra-auth-py
     resource: src/py/vertebra/db/driver/_entra_auth.py
     title: AzureEntraTokenProvider OAuth2, WIF, Managed Identity, and IMDS provider
@@ -195,9 +195,9 @@ Related chapters: [PostgreSQL Native Extension](postgres-native-driver.md), [Goo
 
 - **URL Dispatch & Pool Deduplication**: [`DatabaseRegistry`](../../../../../src/py/vertebra/db/registry.py)[^src-db-registry-py] builds `SCHEME_REGISTRY` from `REGISTERED_CONFIG_TYPES` (`BaseDatabaseConfig.url_schemes`). `parse_url` resolves all ten engine schemes plus `datafusion`, `cloudsql`, and `alloydb`. `get_shared_driver` and `get_shared_sync_driver` deduplicate by `config.pool_key()` (`None` isolates `:memory:` SQLite/DuckDB), while `provide_driver` rejects `CloudSQLConfig` / `AlloyDBConfig` with `TypeError` (use `get_dialer`).
 - **Standard Driver Methods**: [`vertebra.db.driver`](../../../../../src/py/vertebra/db/driver/__init__.py)[^src-db-driver-init-py] standardizes `cursor()`, `execute`, `execute_dml`, `execute_many`, `execute_tuples`, `execute_with_description`, `select`, `select_one` (`NotFoundError`), `select_one_or_none`, `select_value`, `select_to_arrow`, `stream_arrow_batches`, `load_from_arrow`, `transaction()`, `cancel()`, and `close()`. [`capabilities.py`](../../../../../src/py/vertebra/db/driver/capabilities.py)[^src-db-driver-capabilities-py] defines runtime-checkable protocols for pipelines, notifications, change streams, queue stores, and embedding pushdown.
-- **Checkout Broker Leases**: [`CommonDriverMixin`](../../../../../src/py/vertebra/db/driver/_common.py)[^src-db-driver-common-py] classifies broker inputs against `LeaseBroker`, `*SHMBrokerTransport`, and `*BrokerLeaseSource` (`TypeError` on non-conforming inputs) and manages per-connection checkout leases (`_attach_checkout_lease`, `_acquire_broker_lease`) for network adapters (`postgres`, `mysql`, `mssql`, `oracle`). Embedded engines (`sqlite`, `duckdb`) take no broker lease.
+- **Checkout Broker Leases**: [`CommonDriverMixin`](../../../../../src/py/vertebra/db/driver/_common.py)[^src-db-driver-common-py] classifies broker inputs against `LeaseBroker`, `*BrokerTransport`, and `*BrokerLeaseSource` (`TypeError` on non-conforming inputs) and manages per-connection checkout leases (`_attach_checkout_lease`, `_acquire_broker_lease`) for network adapters (`postgres`, `mysql`, `mssql`, `oracle`). Embedded engines (`sqlite`, `duckdb`) take no broker lease.
 - **AWS & Azure IAM Token Providers**: [`_cloud_auth.py`](../../../../../src/py/vertebra/db/driver/_cloud_auth.py)[^src-db-driver-cloud-auth-py] defines `DatabaseTokenProvider`, `TokenSnapshot`, and Azure scope constants with pre-expiry refresh margins and temporary credential expiry clamping, backed by shared redirect-refusing HTTP and URL validation helpers in [`_auth_http.py`](../../../../../src/py/vertebra/db/driver/_auth_http.py)[^src-db-driver-auth-http-py]:
-  - [`_aws_auth.py`](../../../../../src/py/vertebra/db/driver/_aws_auth.py)[^src-db-driver-aws-auth-py] provides `AwsRdsIamTokenProvider` (`ttl <= 900s`) and `AwsAuroraDsqlIamTokenProvider` (`ttl <= 604800s`), resolving `AWS_*` env vars, `~/.aws/{credentials,config}`, Web Identity STS XML, allowlisted container credential endpoints, and EC2 IMDSv2 off-loop via `anyio.to_thread.run_sync`.
+  - [`_aws_auth.py`](../../../../../src/py/vertebra/db/driver/_aws_auth.py)[^src-db-driver-aws-auth-py] provides `AWSRDSIAMTokenProvider` (`ttl <= 900s`) and `AWSAuroraDSQLIAMTokenProvider` (`ttl <= 604800s`), resolving `AWS_*` env vars, `~/.aws/{credentials,config}`, Web Identity STS XML, allowlisted container credential endpoints, and EC2 IMDSv2 off-loop via `anyio.to_thread.run_sync`.
   - [`_entra_auth.py`](../../../../../src/py/vertebra/db/driver/_entra_auth.py)[^src-db-driver-entra-auth-py] provides `AzureEntraTokenProvider` (`AZURE_{POSTGRES,MYSQL,MSSQL,REDIS}_SCOPE`), supporting client secrets, ambient `AZURE_*` env vars, `AZURE_FEDERATED_TOKEN_FILE`, App Service `IDENTITY_ENDPOINT`, and VM IMDS.
 
 ### Single-Call Native Methods
@@ -254,7 +254,7 @@ Cross-engine parity is enforced by [`test_driver_conformance.py`](../../../../..
 [^src-vertebra-resp-src-py-commands-rs]: `src/rs/vertebra-resp/src/py_commands.rs` — Shared PyO3 RESP command builders, executors, and reply converters for Redis and Valkey.
 [^src-vertebra-db-src-dialer-rs]: `src/rs/vertebra-db/src/dialer.rs` — Cloud SQL, AlloyDB, AWS RDS, Aurora DSQL, and Azure Entra dialers plus AWS RDS Root CAs.
 [^src-dialer-base-py]: `src/py/vertebra/db/dialer/_base.py` — Shared `_BaseGCPDialer`, `EphemeralCertBundle`, and `VALID_GCP_IP_TYPES` primitives.
-[^src-dialer-aws-py]: `src/py/vertebra/db/dialer/aws.py` — Python `SyncAwsRdsDialer`, `AsyncAwsRdsDialer`, `SyncAwsAuroraDsqlDialer`, and `AsyncAwsAuroraDsqlDialer`.
+[^src-dialer-aws-py]: `src/py/vertebra/db/dialer/aws.py` — Python `SyncAWSRDSDialer`, `AsyncAWSRDSDialer`, `SyncAWSAuroraDSQLDialer`, and `AsyncAWSAuroraDSQLDialer`.
 [^src-dialer-azure-py]: `src/py/vertebra/db/dialer/azure.py` — Python `SyncAzureEntraDialer` and `AsyncAzureEntraDialer` TLS and token dialers.
 [^src-vertebra-postgres-src-lib-rs]: `src/rs/vertebra-postgres/src/lib.rs` — Standalone `vertebra._postgres` extension exports.
 [^src-postgres-driver-py]: `src/py/vertebra/db/adapters/postgres/driver.py` — PostgreSQL `SyncPostgreSQLDriver` and `AsyncPostgreSQLDriver` re-exports.
@@ -278,11 +278,11 @@ Cross-engine parity is enforced by [`test_driver_conformance.py`](../../../../..
 [^src-db-registry-py]: `src/py/vertebra/db/registry.py` — Declarative `DatabaseRegistry` URL parsing and pool deduplication.
 [^src-db-driver-init-py]: `src/py/vertebra/db/driver/__init__.py` — `SyncDatabaseDriver` and `AsyncDatabaseDriver` base hierarchy.
 [^src-db-driver-common-py]: `src/py/vertebra/db/driver/_common.py` — `CommonDriverMixin` shared checkout broker lease, trace annotation, and row hydration helpers.
-[^src-db-driver-resp-py]: `src/py/vertebra/db/driver/_resp.py` — Shared RESP3 `ClusterRedirect`, `PubSubMessage`, CRC16-XMODEM, and `Resp3Error` helpers.
+[^src-db-driver-resp-py]: `src/py/vertebra/db/driver/_resp.py` — Shared RESP3 `ClusterRedirect`, `PubSubMessage`, CRC16-XMODEM, and `RESP3Error` helpers.
 [^src-db-driver-resp-queue-scripts-py]: `src/py/vertebra/db/driver/_resp_queue_scripts.py` — Shared Redis and Valkey Lua scripts for RESP queue stores.
 [^src-db-driver-cloud-auth-py]: `src/py/vertebra/db/driver/_cloud_auth.py` — `DatabaseTokenProvider`, `TokenSnapshot`, and Azure scope constants.
 [^src-db-driver-auth-http-py]: `src/py/vertebra/db/driver/_auth_http.py` — Cloud credential HTTP validation, redirect refusal, and AWS profile helpers.
-[^src-db-driver-aws-auth-py]: `src/py/vertebra/db/driver/_aws_auth.py` — `AwsRdsIamTokenProvider` and `AwsAuroraDsqlIamTokenProvider`.
+[^src-db-driver-aws-auth-py]: `src/py/vertebra/db/driver/_aws_auth.py` — `AWSRDSIAMTokenProvider` and `AWSAuroraDSQLIAMTokenProvider`.
 [^src-db-driver-entra-auth-py]: `src/py/vertebra/db/driver/_entra_auth.py` — `AzureEntraTokenProvider` OAuth2, WIF, Managed Identity, and IMDS provider.
 [^src-db-driver-capabilities-py]: `src/py/vertebra/db/driver/capabilities.py` — Runtime-checkable driver capability protocols.
 [^src-tests-integration-db-conformance-py]: `src/py/tests/integration/db/test_driver_conformance.py` — Cross-driver acceptance and conformance suite.

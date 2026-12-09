@@ -12,7 +12,7 @@ from vertebra.utils.module_loader import ensure_module
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Sequence
 
-    from vertebra._vertebra import ShmCache
+    from vertebra._vertebra import SharedCache
     from vertebra.cache._memory import _MemoryState
     from vertebra.db.adapters.redis._async import AsyncRedisDriver
     from vertebra.db.adapters.redis._sync import SyncRedisDriver
@@ -25,12 +25,12 @@ __all__ = (
     "_AsyncMemoryBackend",
     "_AsyncObjectBackend",
     "_AsyncRespBackend",
-    "_AsyncShmBackend",
+    "_AsyncSharedBackend",
     "_SyncCacheBackend",
     "_SyncMemoryBackend",
     "_SyncObjectBackend",
     "_SyncRespBackend",
-    "_SyncShmBackend",
+    "_SyncSharedBackend",
 )
 
 
@@ -437,14 +437,14 @@ class _AsyncMemoryBackend(_BaseMemoryBackend):
         """No-op close for in-memory cache backend."""
 
 
-class _BaseShmBackend:
+class _BaseSharedBackend:
     """Shared POSIX shared-memory key encoding, operations, and stats helpers."""
 
     __slots__ = ("_capacity", "_default_ttl", "_key_prefix", "_max_value_bytes", "_ns_prefix", "_shm")
 
     def __init__(
         self,
-        shm: ShmCache,
+        shm: SharedCache,
         *,
         key_prefix: str,
         ns_prefix: bytes,
@@ -536,23 +536,23 @@ class _BaseShmBackend:
         self._shm.invalidate_prefix(self._ns_prefix)
 
 
-class _SyncShmBackend(_BaseShmBackend):
-    """Synchronous POSIX shared-memory cache backend holding a non-optional ``ShmCache``."""
+class _SyncSharedBackend(_BaseSharedBackend):
+    """Synchronous POSIX shared-memory cache backend holding a non-optional ``SharedCache``."""
 
     __slots__ = ()
 
-    get = _BaseShmBackend._get_sync
-    get_with_ttl = _BaseShmBackend._get_with_ttl_sync
-    set = _BaseShmBackend._set_sync
-    add = _BaseShmBackend._add_sync
-    delete = _BaseShmBackend._delete_sync
-    has = _BaseShmBackend._has_sync
-    touch = _BaseShmBackend._touch_sync
-    incr = _BaseShmBackend._incr_sync
-    get_many = _BaseShmBackend._get_many_sync
-    delete_many = _BaseShmBackend._delete_many_sync
-    delete_prefix = _BaseShmBackend._delete_prefix_sync
-    clear = _BaseShmBackend._clear_sync
+    get = _BaseSharedBackend._get_sync
+    get_with_ttl = _BaseSharedBackend._get_with_ttl_sync
+    set = _BaseSharedBackend._set_sync
+    add = _BaseSharedBackend._add_sync
+    delete = _BaseSharedBackend._delete_sync
+    has = _BaseSharedBackend._has_sync
+    touch = _BaseSharedBackend._touch_sync
+    incr = _BaseSharedBackend._incr_sync
+    get_many = _BaseSharedBackend._get_many_sync
+    delete_many = _BaseSharedBackend._delete_many_sync
+    delete_prefix = _BaseSharedBackend._delete_prefix_sync
+    clear = _BaseSharedBackend._clear_sync
 
     def append_capped(
         self,
@@ -582,8 +582,8 @@ class _SyncShmBackend(_BaseShmBackend):
         self._shm.close()
 
 
-class _AsyncShmBackend(_BaseShmBackend):
-    """Asynchronous POSIX shared-memory cache backend holding a non-optional ``ShmCache``."""
+class _AsyncSharedBackend(_BaseSharedBackend):
+    """Asynchronous POSIX shared-memory cache backend holding a non-optional ``SharedCache``."""
 
     __slots__ = ()
 
@@ -1642,7 +1642,7 @@ class _AsyncObjectBackend(_BaseObjectBackend):
 
 
 def _incr_shm_handle(
-    shm: ShmCache,
+    shm: SharedCache,
     key_prefix: str,
     default_ttl: float | None,
     key: str,

@@ -92,7 +92,7 @@ class SigningConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         """Compute OCI draft-cavage-http-signatures-08 RSA-SHA256 signed headers."""
         native_mod = _ensure_native_module()
         return dict(
-            native_mod.py_sign_oci_cavage_headers(
+            native_mod.sign_oci_cavage_headers(
                 tenancy_ocid,
                 user_ocid,
                 fingerprint,
@@ -121,7 +121,7 @@ class SigningConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         resolved_ts = int(time.time()) if now_ts is None else now_ts
         native_mod = _ensure_native_module()
         return str(
-            native_mod.py_sign_azure_sas_url(
+            native_mod.sign_azure_sas_url(
                 account,
                 container,
                 access_key,
@@ -346,7 +346,7 @@ class _ObjectStoreSigner:
         native_mod = self._store._ensure_native_module()
         norm_key = self._store._key(object_path) if object_path is not None else None
         return bool(
-            native_mod.py_verify_oci_par_url(
+            native_mod.verify_oci_par_url(
                 bucket,
                 namespace,
                 region,
@@ -370,7 +370,7 @@ class _ObjectStoreSigner:
         base = (self._config.endpoint or "https://storage.vertebra.local").rstrip("/")
         native_mod = self._store._ensure_native_module()
         return str(
-            native_mod.py_sign_hmac_url(
+            native_mod.sign_hmac_url(
                 f"{base}/{key}",
                 self._config.hmac_secret,
                 method,
@@ -382,7 +382,7 @@ class _ObjectStoreSigner:
     def _verify_hmac(self, signed_url: str, *, method: str, now_ts: int) -> bool:
         native_mod = self._store._ensure_native_module()
         return bool(
-            native_mod.py_verify_hmac_url(
+            native_mod.verify_hmac_url(
                 signed_url,
                 self._config.hmac_secret,
                 method,
@@ -400,7 +400,7 @@ class _ObjectStoreSigner:
     ) -> str:
         native_mod = self._store._ensure_native_module()
         return str(
-            native_mod.py_sign_s3_v4_url(
+            native_mod.sign_s3_v4_url(
                 self._config.bucket,
                 self._config.region,
                 self._config.access_key_id,
@@ -417,7 +417,7 @@ class _ObjectStoreSigner:
     def _verify_s3_v4(self, signed_url: str, *, method: str, now_ts: int) -> bool:
         native_mod = self._store._ensure_native_module()
         return bool(
-            native_mod.py_verify_s3_v4_url(
+            native_mod.verify_s3_v4_url(
                 self._config.bucket,
                 self._config.region,
                 self._config.access_key_id,
@@ -446,7 +446,7 @@ class _ObjectStoreSigner:
             else (self._config.verify_key_pem or self._config.private_key_pem)
         )
         return bool(
-            native_mod.py_verify_gcs_v4_url(
+            native_mod.verify_gcs_v4_url(
                 self._config.bucket,
                 effective_email,
                 method,
@@ -462,7 +462,7 @@ class _ObjectStoreSigner:
     def _verify_azure_sas(self, signed_url: str, *, method: str, now_ts: int) -> bool:
         native_mod = self._store._ensure_native_module()
         return bool(
-            native_mod.py_verify_azure_sas_url(
+            native_mod.verify_azure_sas_url(
                 self._config.account,
                 self._config.container,
                 self._config.azure_access_key,
@@ -532,7 +532,7 @@ class _ObjectStoreSigner:
 
         native_mod = self._store._ensure_native_module()
         return str(
-            native_mod.py_sign_gcs_v4_iam_url(
+            native_mod.sign_gcs_v4_iam_url(
                 self._config.bucket,
                 effective_email,
                 method,
@@ -568,7 +568,7 @@ class _ObjectStoreSigner:
 
         native_mod = self._store._ensure_native_module()
         return str(
-            await native_mod.py_sign_gcs_v4_iam_url_async(
+            await native_mod.sign_gcs_v4_iam_url_async(
                 self._config.bucket,
                 effective_email,
                 method,

@@ -955,7 +955,7 @@ impl AssetManager {
         confine_to_root: bool,
         head_only: bool,
     ) -> Option<StaticAssetResponse> {
-        let clean = path.trim_start_matches('/');
+        let clean = path.trim_matches('/');
         if has_parent_segment(clean) {
             return None;
         }
@@ -1183,15 +1183,20 @@ impl AssetManager {
         accept_encoding: &str,
         want_sidecar: bool,
     ) -> Option<Target<'a>> {
-        let key = if clean.is_empty() {
-            "index.html"
+        let asset = if clean.is_empty() {
+            if self.config.spa_fallback && allow_spa_fallback {
+                index.get("index.html").or(index.spa_index.as_ref())?
+            } else {
+                return None;
+            }
         } else {
-            clean
-        };
-        let asset = match index.get(key) {
-            Some(asset) => asset,
-            None if self.config.spa_fallback && allow_spa_fallback => index.spa_index.as_ref()?,
-            None => return None,
+            match index.get(clean) {
+                Some(asset) => asset,
+                None if self.config.spa_fallback && allow_spa_fallback => {
+                    index.spa_index.as_ref()?
+                }
+                None => return None,
+            }
         };
         let sidecar = if want_sidecar {
             asset
@@ -1387,11 +1392,14 @@ fn resolve_live(
         let resolved = std::fs::canonicalize(path).ok()?;
         resolved.starts_with(canonical_root?).then_some(resolved)
     };
-    let requested = root.join(if clean.is_empty() {
-        "index.html"
+    let requested = if clean.is_empty() {
+        if !allow_spa_fallback {
+            return None;
+        }
+        root.join("index.html")
     } else {
-        clean
-    });
+        root.join(clean)
+    };
     let (effective, meta, spa_fallback) = match std::fs::metadata(&requested) {
         Ok(meta) if meta.is_file() => (requested, meta, false),
         _ if allow_spa_fallback => {
@@ -1482,7 +1490,9 @@ pub(crate) fn is_protected_build_metadata(clean_path: &str) -> bool {
         "hot",
         ".vertebra/importmap.json",
         ".litestar.json",
+        "tauri.conf.json",
     ];
+    let clean_path = clean_path.trim_matches('/');
     if clean_path.is_empty() {
         return false;
     }
@@ -1498,6 +1508,7 @@ pub(crate) fn is_protected_build_metadata(clean_path: &str) -> bool {
         if segment.is_empty()
             || segment == "."
             || segment == ".."
+            || segment.eq_ignore_ascii_case(".vertebra")
             || segment.contains(':')
             || is_windows_reserved_device_name(segment)
         {
@@ -2400,6 +2411,67 @@ mod tests {
                 .collect();
             actual.sort();
             assert_eq!(actual, expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn protected_build_metadata_blocks_tauri_and_vertebra_and_allows_trailing_slash() {
+        for blocked in [
+            "tauri.conf.json",
+            "TAURI.CONF.JSON",
+            "sub/tauri.conf.json.gz",
+            "sub/tauri.conf.json.br",
+            ".vertebra",
+            ".vertebra/foo.json",
+            ".vertebra/foo.zst",
+            "nested/.vertebra/bar",
+            ".VERTEBRA/x",
+            ".VERTEBRA/ownership.json",
+            "a//b",
+        ] {
+            assert!(
+                is_protected_build_metadata(blocked),
+                "expected blocked: {blocked}"
+            );
+        }
+        for allowed in ["assets/app-12345678.wasm", "/dashboard/", "dashboard/", "/"] {
+            assert!(
+                !is_protected_build_metadata(allowed),
+                "expected allowed: {allowed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_spa_manager_never_serves_index_html_on_root() {
+        let dir = tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            Some(HASHED_MANIFEST),
+            &["index.html", "assets/app-12345678.js"],
+        );
+        let headers = HeaderMap::new();
+        for directory_mode in [AssetDirectoryMode::Live, AssetDirectoryMode::Indexed] {
+            let mgr = AssetManager::with_config(
+                Some(dir.path().to_str().unwrap()),
+                None,
+                StaticAssetServeConfig {
+                    spa_fallback: false,
+                    directory_mode,
+                    ..StaticAssetServeConfig::default()
+                },
+            );
+            assert!(
+                mgr.serve_static_representation("/", &headers, true, true, false)
+                    .await
+                    .is_none(),
+                "root must return None when spa_fallback is false ({directory_mode:?})"
+            );
+            let asset = mgr
+                .serve_static_representation("/assets/app-12345678.js", &headers, true, true, false)
+                .await
+                .expect("direct asset still served");
+            assert_eq!(asset.response.status(), StatusCode::OK);
         }
     }
 }

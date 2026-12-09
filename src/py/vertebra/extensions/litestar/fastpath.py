@@ -8,7 +8,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from vertebra.extensions._web.fastpath_base import AsgiFastPathBase
+from vertebra.extensions._web.fastpath_base import AsgiDirectRouteBase
 from vertebra.extensions.litestar._direct_plan import (
     compile_direct_signature_plan,
     execute_direct_signature_plan,
@@ -37,8 +37,8 @@ from vertebra.extensions.litestar.offload import (
 from vertebra.extensions.litestar.router import RouterTable, extract_routes
 from vertebra.server._fastpath import resolve_relative_path
 from vertebra.server._fastpath_core import (
+    CompiledHandlerPlan,
     CompiledRouteBase,
-    DirectPlan,
     has_custom_exception_handlers,
     serialize_litestar_http_exception,
 )
@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "CompiledRoute",
-    "FastPath",
+    "DirectRouteDispatcher",
     "compile_fastpath_routes",
     "dispatch_handler_direct",
     "preseed_scope_body",
@@ -106,12 +106,12 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
         )
 
 
-class FastPath(AsgiFastPathBase[RouterTable, CompiledRoute]):
+class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
     """Fast-path bypass router dispatching directly to compiled Litestar routes."""
 
     __slots__ = ("_direct_plans",)
 
-    _direct_plans: dict[int, DirectPlan]
+    _direct_plans: dict[int, CompiledHandlerPlan]
     _router_table_cls: ClassVar[type[Any] | None] = RouterTable
 
     async def dispatch(
@@ -217,7 +217,7 @@ class FastPath(AsgiFastPathBase[RouterTable, CompiledRoute]):
             raise
 
     def _after_bind_app(self) -> None:
-        plans: dict[int, DirectPlan] = {}
+        plans: dict[int, CompiledHandlerPlan] = {}
         if self._router_table is not None:
             for handler_id, entry in self._router_table.routes.items():
                 compiled = self._compiled_routes.get(handler_id)

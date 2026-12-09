@@ -13,9 +13,9 @@ import anyio.to_thread
 
 from vertebra._vertebra import Request, Response
 from vertebra.extensions.alchemy.config import (
-    AlchemyAsyncConfig,
     AlchemyConfig,
-    AlchemySyncConfig,
+    AsyncAlchemyConfig,
+    SyncAlchemyConfig,
 )
 from vertebra.extensions.alchemy.exceptions import create_repository_exception_handler
 from vertebra.framework._plugins import CLIPlugin, FieldDefinition, InitPlugin, OpenAPISchemaPlugin
@@ -95,7 +95,7 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
 
     @property
     def config(self) -> tuple[AlchemyConfig, ...]:
-        """Tuple of normalized ``AlchemyAsyncConfig`` and ``AlchemySyncConfig`` instances."""
+        """Tuple of normalized ``AsyncAlchemyConfig`` and ``SyncAlchemyConfig`` instances."""
         return self._configs
 
     @property
@@ -128,7 +128,7 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
                     fk_status_code = cfg.foreign_key_error_status_code
                 configure_exc_handler = True
 
-            is_async = isinstance(cfg, AlchemyAsyncConfig)
+            is_async = isinstance(cfg, AsyncAlchemyConfig)
             is_default_kind = idx == (default_async_idx if is_async else default_sync_idx)
             active_bucket = self._active_sessions[idx]
 
@@ -222,7 +222,7 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
         """Run startup for every configured engine and attach handles to ``app.state``."""
         state = self._resolve_state()
         for cfg in self._configs:
-            if isinstance(cfg, AlchemyAsyncConfig):
+            if isinstance(cfg, AsyncAlchemyConfig):
                 await cfg.startup(state)
             else:
                 cfg.startup(state)
@@ -236,7 +236,7 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
                 lingering = list(bucket.values())
                 bucket.clear()
             for session in lingering:
-                if isinstance(cfg, AlchemyAsyncConfig):
+                if isinstance(cfg, AsyncAlchemyConfig):
                     await finalize_async_session(session, should_commit=False, logger=logger, close=True)
                 else:
                     await finalize_sync_session_async(
@@ -248,23 +248,23 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
                     )
 
         for cfg in reversed(self._configs):
-            if isinstance(cfg, AlchemyAsyncConfig):
+            if isinstance(cfg, AsyncAlchemyConfig):
                 await cfg.shutdown(state)
             else:
                 cfg.shutdown(state)
 
 
 def _adapt_base_config(config: object) -> AlchemyConfig:
-    """Return an AlchemyAsyncConfig or AlchemySyncConfig, adapting base Advanced Alchemy configs in place."""
-    if isinstance(config, (AlchemyAsyncConfig, AlchemySyncConfig)):
+    """Return an AsyncAlchemyConfig or SyncAlchemyConfig, adapting base Advanced Alchemy configs in place."""
+    if isinstance(config, (AsyncAlchemyConfig, SyncAlchemyConfig)):
         return config
     if isinstance(config, SQLAlchemyAsyncConfig):
-        target_cls: Callable[..., AlchemyConfig] = AlchemyAsyncConfig
+        target_cls: Callable[..., AlchemyConfig] = AsyncAlchemyConfig
     elif isinstance(config, SQLAlchemySyncConfig):
-        target_cls = AlchemySyncConfig
+        target_cls = SyncAlchemyConfig
     else:
         msg = (
-            f"Expected AlchemyAsyncConfig, AlchemySyncConfig, SQLAlchemyAsyncConfig, or SQLAlchemySyncConfig, "
+            f"Expected AsyncAlchemyConfig, SyncAlchemyConfig, SQLAlchemyAsyncConfig, or SQLAlchemySyncConfig, "
             f"got {type(config).__name__!r}"
         )
         raise ImproperConfigurationError(msg)
@@ -331,7 +331,7 @@ def _validate_multi_config(configs: tuple[AlchemyConfig, ...]) -> None:
 
 def _select_default_index(configs: tuple[AlchemyConfig, ...], *, is_async: bool) -> int | None:
     """Return the index of the default config of the given async/sync kind for type-keyed DI registration."""
-    matching = [idx for idx, cfg in enumerate(configs) if isinstance(cfg, AlchemyAsyncConfig) is is_async]
+    matching = [idx for idx, cfg in enumerate(configs) if isinstance(cfg, AsyncAlchemyConfig) is is_async]
     if not matching:
         return None
     if len(matching) == 1:
@@ -372,7 +372,7 @@ def _build_aa_type_encoders() -> dict[Any, Callable[[Any], Any]]:
 
 def _make_engine_provider(cfg: AlchemyConfig) -> Provider:
     """Create an app-scoped named DI provider returning the SQLAlchemy engine for ``cfg``."""
-    engine_type: type[Any] = AsyncEngine if isinstance(cfg, AlchemyAsyncConfig) else Engine
+    engine_type: type[Any] = AsyncEngine if isinstance(cfg, AsyncAlchemyConfig) else Engine
 
     def _provide_engine() -> Any:
         return cfg.get_engine()
@@ -423,7 +423,7 @@ def _make_session_provider(
     lock: threading.Lock,
 ) -> Provider:
     """Create a request-scoped dual HTTP and non-HTTP session generator provider for ``cfg``."""
-    if isinstance(cfg, AlchemyAsyncConfig):
+    if isinstance(cfg, AsyncAlchemyConfig):
 
         async def _provide_async_session(
             request: Request | None = None,
@@ -537,7 +537,7 @@ def _make_before_send_hook(
     lock: threading.Lock,
 ) -> Callable[[Response, Request | _AsyncErrorStub], Any]:
     """Create a before_send hook preserving same-thread finalization for sync sessions."""
-    is_async = isinstance(cfg, AlchemyAsyncConfig)
+    is_async = isinstance(cfg, AsyncAlchemyConfig)
 
     if is_async:
 
@@ -595,7 +595,7 @@ def _make_after_exception_hook(
     lock: threading.Lock,
 ) -> Callable[[Exception, Request | _AsyncErrorStub], Any]:
     """Create an after_exception hook rolling back and closing any un-finalized request session."""
-    is_async = isinstance(cfg, AlchemyAsyncConfig)
+    is_async = isinstance(cfg, AsyncAlchemyConfig)
 
     if is_async:
 

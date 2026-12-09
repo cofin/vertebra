@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from vertebra._mongodb import AsyncMongoDBClient, SyncMongoDBClient
     from vertebra.db.adapters.mongodb.config import MongoDBConfig
 
-    class _MongoDBNativeModule(Protocol):
+    class _MongoDBModule(Protocol):
         """Typed view of the lazily imported ``vertebra._mongodb`` native extension module."""
 
         SyncMongoDBClient: type[SyncMongoDBClient]
@@ -175,7 +175,7 @@ def is_mongodb_auth_error(exc: BaseException) -> bool:
 
 def encode_bson(document: Mapping[str, Any]) -> bytes:
     """Encode ``document`` to BSON bytes via ``vertebra._mongodb``."""
-    native = cast("_MongoDBNativeModule", load_native_mongodb())
+    native = cast("_MongoDBModule", load_native_mongodb())
     return native.encode_bson(document)
 
 
@@ -187,7 +187,7 @@ def decode_bson(
     uuid_representation: str = "standard",
 ) -> dict[str, Any]:
     """Decode BSON ``data`` bytes into a Python dictionary via ``vertebra._mongodb``."""
-    native = cast("_MongoDBNativeModule", load_native_mongodb())
+    native = cast("_MongoDBModule", load_native_mongodb())
     return native.decode_bson(
         data,
         preserve_int_types=preserve_int_types,
@@ -198,13 +198,13 @@ def decode_bson(
 
 def bson_size(document: Mapping[str, Any]) -> int:
     """Return the exact BSON wire byte length of ``document`` via ``vertebra._mongodb``."""
-    native = cast("_MongoDBNativeModule", load_native_mongodb())
+    native = cast("_MongoDBModule", load_native_mongodb())
     return native.bson_size(document)
 
 
 def bson_type_name(value: Any) -> str:
     """Return the MongoDB ``$type`` alias for ``value`` via ``vertebra._mongodb``."""
-    native = cast("_MongoDBNativeModule", load_native_mongodb())
+    native = cast("_MongoDBModule", load_native_mongodb())
     return native.bson_type_name(value)
 
 

@@ -19,7 +19,7 @@ from vertebra.framework.params._markers import (
     _constraint_signature,
     _parse_msgspec_error,
 )
-from vertebra.utils.serializers import ZeroCopyCodecRegistry
+from vertebra.utils.serializers import TypeCodecRegistry
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from vertebra._vertebra import Request
     from vertebra.framework.params._declaration import ParamDeclaration
     from vertebra.framework.params._markers import ParameterKwarg, ParamKey
-    from vertebra.utils.serializers import TypeAdapterPlan
+    from vertebra.utils.serializers import TypeCodecPlan
 
 __all__ = (
     "RequestParams",
@@ -78,7 +78,7 @@ class RequestParams:
         field_names_by_key: Mapping[ParamKey, str],
         validation_struct: type[msgspec.Struct] | None,
         body_declaration: ParamDeclaration | None,
-        body_plan: TypeAdapterPlan | None,
+        body_plan: TypeCodecPlan | None,
     ) -> None:
         """Initialize the precompiled parameter extraction and validation plan."""
         self.declarations = declarations
@@ -217,7 +217,7 @@ class RequestParams:
         return kwargs
 
     def _decode_body(self, request: Request) -> Any:
-        """Decode and validate the request body using the precompiled ZeroCopyCodecRegistry plan."""
+        """Decode and validate the request body using the precompiled TypeCodecRegistry plan."""
         decl = self.body_declaration
         plan = self._body_plan
         if decl is None:
@@ -290,16 +290,16 @@ def compile_request_params(
     field_names_by_key: dict[ParamKey, str] = {}
     struct_fields: list[tuple[Any, ...]] = []
     body_declaration: ParamDeclaration | None = None
-    body_plan: TypeAdapterPlan | None = None
+    body_plan: TypeCodecPlan | None = None
 
     for idx, decl in enumerate(canonical_decls):
         if decl.location == "body":
             body_declaration = decl
             if decl.annotation is RawBody or decl.annotation in _RAW_BUFFER_TYPES:
-                body_plan = ZeroCopyCodecRegistry.compile(bytes)
+                body_plan = TypeCodecRegistry.compile(bytes)
             else:
                 target_type = Any if decl.skip_validation else decl.annotation
-                body_plan = ZeroCopyCodecRegistry.compile(target_type)
+                body_plan = TypeCodecRegistry.compile(target_type)
             continue
 
         if decl.skip_validation:

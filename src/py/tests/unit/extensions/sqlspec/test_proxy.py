@@ -49,14 +49,14 @@ from vertebra._vertebra import LeaseBroker
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.db.driver import InterfaceError
 from vertebra.extensions.alchemy import (
-    AsyncSHMSessionBroker,
+    AsyncSessionBroker,
     BrokerPlugin,
-    SyncSHMSessionBroker,
+    SyncSessionBroker,
     create_alchemy_plugin,
     create_sync_alchemy_config,
 )
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
-from vertebra.extensions.broker.transport import AsyncSHMBrokerTransport, BrokerConfig, SyncSHMBrokerTransport
+from vertebra.extensions.broker.transport import AsyncBrokerTransport, BrokerConfig, SyncBrokerTransport
 from vertebra.extensions.sqlspec._leases import quarantine_lease
 from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteAsyncConfig,
@@ -66,8 +66,8 @@ from vertebra.extensions.sqlspec.adapters.sqlite import (
 from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig, ProxySyncConfig
 from vertebra.extensions.sqlspec.provider import (
     AsyncBrokerLeaseSource,
-    BrokerRpcRequest,
-    BrokerRpcResponse,
+    BrokerRPCRequest,
+    BrokerRPCResponse,
     SQLSpecAsyncProvider,
     SQLSpecSyncProvider,
     SyncBrokerLeaseSource,
@@ -115,7 +115,7 @@ async def test_proxy_driver_small_inline_results(mode: Literal["sync", "async"])
         "sync": ProxySyncSessionContext,
         "async": ProxyAsyncSessionContext,
     }
-    broker = SyncSHMBrokerTransport(BrokerConfig(pool_size=4, max_overflow=2))
+    broker = SyncBrokerTransport(BrokerConfig(pool_size=4, max_overflow=2))
     provider = provider_cls[mode](cfg, broker=broker, pool_name=pool_name, arrow_threshold_rows=256)
     try:
         async with enter_context(mode, context_cls[mode](provider, broker=broker, pool_name=pool_name)) as driver:
@@ -193,7 +193,7 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
     batch = [(idx, f"item-{idx}") for idx in range(1, 301)]
     sync_cfg = make_sync_items_config(path=db_path, seed_rows=batch)
     async_cfg = SQLiteAsyncConfig(path=db_path, share_pool=False)
-    broker = SyncSHMBrokerTransport(BrokerConfig(pool_size=4, max_overflow=1))
+    broker = SyncBrokerTransport(BrokerConfig(pool_size=4, max_overflow=1))
     provider = SQLSpecSyncProvider(sync_cfg, broker=broker, arrow_threshold_rows=256)
     async_provider = SQLSpecAsyncProvider(async_cfg, broker=broker, arrow_threshold_rows=256)
     try:
@@ -238,7 +238,7 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
             assert len(provider.active_arrow_buffers) == 0
 
         direct_resp = provider.handle_request(
-            BrokerRpcRequest(
+            BrokerRPCRequest(
                 request_id=700,
                 op="select_to_arrow",
                 slot_idx=5,
@@ -250,7 +250,7 @@ async def test_large_result_sets_and_select_to_arrow_zero_copy_shm_spill_and_cle
         assert shm_exists(direct_resp.arrow_shm_name)
         assert read_shm_bytes(direct_resp.arrow_shm_name)[:8] == b"VTBARROW"
         provider.handle_request(
-            BrokerRpcRequest(
+            BrokerRPCRequest(
                 request_id=701,
                 op="release",
                 slot_idx=5,
@@ -297,7 +297,7 @@ async def test_multi_statement_transaction_pinning_sync_and_async(tmp_path: Path
     db_path = str(tmp_path / "tx_pin.db")
     sync_cfg = make_sync_items_config(path=db_path)
     async_cfg = SQLiteAsyncConfig(path=db_path, share_pool=False)
-    broker = SyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=1))
+    broker = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=1))
     provider = SQLSpecSyncProvider(sync_cfg, broker=broker)
     async_provider = SQLSpecAsyncProvider(async_cfg, broker=broker)
     try:
@@ -357,9 +357,9 @@ def test_raw_frame_serialization_and_error_handling() -> None:
     cfg = make_sync_items_config()
     provider = SQLSpecSyncProvider(cfg)
     try:
-        acq_req = BrokerRpcRequest(request_id=1, op="acquire", pool_name="default", worker_pid=1234)
+        acq_req = BrokerRPCRequest(request_id=1, op="acquire", pool_name="default", worker_pid=1234)
         raw_resp = provider.handle_raw_frame(encode_json_bytes(acq_req))
-        parsed_resp = msgspec.json.decode(raw_resp, type=BrokerRpcResponse)
+        parsed_resp = msgspec.json.decode(raw_resp, type=BrokerRPCResponse)
         assert parsed_resp.ok is True
         assert parsed_resp.generation >= 1
 
@@ -373,10 +373,10 @@ def test_raw_frame_serialization_and_error_handling() -> None:
 
 @pytest.mark.anyio
 async def test_alchemy_plugin_and_shm_session_broker_proxied_sessions() -> None:
-    """Verify AlchemyPlugin and SHMSessionBroker acquire leases, roll back on error, and release cleanly."""
-    transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=3, max_overflow=1))
-    session_broker = SyncSHMSessionBroker(transport=transport, capacity=3, bind_key="primary")
-    async_session_broker = AsyncSHMSessionBroker(transport=transport, capacity=3, bind_key="primary_async")
+    """Verify AlchemyPlugin and SessionBroker acquire leases, roll back on error, and release cleanly."""
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=3, max_overflow=1))
+    session_broker = SyncSessionBroker(transport=transport, capacity=3, bind_key="primary")
+    async_session_broker = AsyncSessionBroker(transport=transport, capacity=3, bind_key="primary_async")
 
     class FakeSession:
         def __init__(self) -> None:
@@ -480,8 +480,8 @@ async def test_alchemy_plugin_and_shm_session_broker_proxied_sessions() -> None:
     if sa_mod is not None:
         engine = sa_mod.create_engine("sqlite:///:memory:")
         broker_plugin = BrokerPlugin(BrokerConfig(pool_size=4, max_overflow=1))
-        assert isinstance(broker_plugin.transport, SyncSHMBrokerTransport)
-        sa_session_broker = SyncSHMSessionBroker(transport=broker_plugin.transport, bind_key="sa_engine")
+        assert isinstance(broker_plugin.transport, SyncBrokerTransport)
+        sa_session_broker = SyncSessionBroker(transport=broker_plugin.transport, bind_key="sa_engine")
         sa_session_broker.attach_to_engine(engine)
 
         sa_sync_config = create_sync_alchemy_config(
@@ -504,7 +504,7 @@ async def test_alchemy_plugin_and_shm_session_broker_proxied_sessions() -> None:
 @pytest.mark.anyio
 async def test_proxy_sync_driver_releases_and_quarantines_async_shm_transport_synchronously() -> None:
     """Verify ProxySyncDriver releases via lease.release_sync() and rejects sync transport quarantine."""
-    async_broker = AsyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=100))
+    async_broker = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=100))
     sync_cfg = make_sync_items_config()
     provider = SQLSpecSyncProvider(sync_cfg)
     try:
@@ -516,9 +516,9 @@ async def test_proxy_sync_driver_releases_and_quarantines_async_shm_transport_sy
             assert async_broker.metrics().active_leases == 0
 
             bad_lease = await async_broker.acquire(bind_key="sync_quarantine")
-            with pytest.raises(InterfaceError, match="AsyncSHMBrokerTransport cannot quarantine leases synchronously"):
+            with pytest.raises(InterfaceError, match="AsyncBrokerTransport cannot quarantine leases synchronously"):
                 driver._quarantine_broker_lease(bad_lease)
-            with pytest.raises(InterfaceError, match="AsyncSHMBrokerTransport cannot quarantine leases synchronously"):
+            with pytest.raises(InterfaceError, match="AsyncBrokerTransport cannot quarantine leases synchronously"):
                 quarantine_lease(async_broker, bad_lease)
             await async_broker.quarantine(bad_lease)
             assert bad_lease.quarantined is True
@@ -550,7 +550,7 @@ async def test_proxy_sync_driver_releases_and_quarantines_async_shm_transport_sy
 )
 def test_proxy_raise_for_error_mapping(error_type: str, expected_cls: type[Exception]) -> None:
     """Verify _raise_for_error separates broker quarantine from typed sqlspec exceptions and falls back cleanly."""
-    resp = BrokerRpcResponse(
+    resp = BrokerRPCResponse(
         request_id=1,
         ok=False,
         slot_idx=2,
@@ -564,6 +564,8 @@ def test_proxy_raise_for_error_mapping(error_type: str, expected_cls: type[Excep
         if isinstance(exc_info.value, LeaseQuarantinedError):
             assert exc_info.value.slot_index == 2
             assert exc_info.value.generation == 3
+        elif error_type == "":
+            assert str(exc_info.value) == "BrokerRPCError: remote failure"
 
 
 @pytest.mark.anyio
@@ -574,7 +576,7 @@ async def test_proxy_sync_and_async_chunked_streaming_and_early_close() -> None:
     sync_provider = SQLSpecSyncProvider(sync_driver_upstream)
     sync_ops: list[str] = []
 
-    def sync_spy(req: BrokerRpcRequest) -> BrokerRpcResponse:
+    def sync_spy(req: BrokerRPCRequest) -> BrokerRPCResponse:
         sync_ops.append(req.op)
         return sync_provider.handle_request(req)
 
@@ -609,7 +611,7 @@ async def test_proxy_sync_and_async_chunked_streaming_and_early_close() -> None:
     async_provider = SQLSpecAsyncProvider(async_driver_upstream)
     async_ops: list[str] = []
 
-    async def async_spy(req: BrokerRpcRequest) -> BrokerRpcResponse:
+    async def async_spy(req: BrokerRPCRequest) -> BrokerRPCResponse:
         async_ops.append(req.op)
         return await async_provider.handle_request(req)
 
@@ -659,7 +661,7 @@ async def test_proxy_malformed_rpc_frame_raises_data_error() -> None:
 @pytest.mark.anyio
 async def test_proxy_configs_provide_connection_leasing_arg_forwarding_and_savepoints() -> None:
     """Verify ProxySyncConfig/ProxyAsyncConfig provide_connection leases via broker, forwards args, and honors savepoints."""
-    broker = SyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    broker = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     wrapped = SimpleNamespace(
         dialect="sqlite",
         bind_key="primary",
@@ -707,7 +709,7 @@ async def test_proxy_configs_provide_connection_leasing_arg_forwarding_and_savep
     assert async_delegating_cfg.provide_session("a1", opt=True) == (("a1",), {"opt": True})
     assert async_delegating_cfg.provide_connection("a2", opt=False) == (("a2",), {"opt": False})
 
-    async_broker = AsyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    async_broker = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     async_proxied_inner = await make_async_items_config(bind_key="async_primary")
     async_proxied_cfg = ProxyAsyncConfig(async_proxied_inner, broker=async_broker)
     try:
@@ -761,7 +763,7 @@ def test_proxy_config_deep_merges_extension_config_and_exposes_replica_hooks() -
         extension_config=wrapped_ext,
         share_pool=False,
     )
-    replica_broker = SyncSHMBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    replica_broker = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
     replica_inner = make_sync_items_config(bind_key="analytics_ro", seed_rows=[(42, "from-replica")])
     async_replica_inner = SQLiteAsyncConfig(path=":memory:", bind_key="analytics_ro_async", share_pool=False)
     async_primary_inner = SQLiteAsyncConfig(
@@ -831,12 +833,12 @@ def test_proxy_config_deep_merges_extension_config_and_exposes_replica_hooks() -
 )
 def test_proxy_drivers_resolve_rowcount_and_last_inserted_id(raw_rowcount: Any, expected: int) -> None:
     """ProxySyncDriver and ProxyAsyncDriver reject bool/negative rowcounts and return None for last_inserted_id."""
-    response = BrokerRpcResponse(rowcount=raw_rowcount)
+    response = BrokerRPCResponse(rowcount=raw_rowcount)
 
-    def _sync_transport(_req: BrokerRpcRequest) -> BrokerRpcResponse:
+    def _sync_transport(_req: BrokerRPCRequest) -> BrokerRPCResponse:
         return response
 
-    async def _async_transport(_req: BrokerRpcRequest) -> BrokerRpcResponse:
+    async def _async_transport(_req: BrokerRPCRequest) -> BrokerRPCResponse:
         return response
 
     sync_driver = ProxySyncDriver(_sync_transport)
@@ -867,9 +869,7 @@ def test_proxy_sync_config_real_lease_broker_release_and_quarantine() -> None:
 
     shm_name = unique_shm_name("sqlspec")
     native_broker = LeaseBroker.create_named(shm_name, 2, 0)
-    transport = SyncSHMBrokerTransport(
-        BrokerConfig(pool_size=2, max_overflow=0, shm_name=shm_name), native=native_broker
-    )
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, shm_name=shm_name), native=native_broker)
     inner_cfg = _FlakyRollbackConfig(path=":memory:", bind_key="named_pool", share_pool=False)
     proxy_cfg = ProxySyncConfig(inner_cfg, broker=transport)
     try:
@@ -1015,8 +1015,8 @@ def test_proxy_drivers_subclass_sqlspec_bases_and_preserve_statement_config(
     assert sync_driver.dialect == dialect_name
     assert async_driver.dialect == dialect_name
 
-    assert BrokerRpcRequest.__struct_config__.gc is True
-    assert BrokerRpcResponse.__struct_config__.gc is True
+    assert BrokerRPCRequest.__struct_config__.gc is True
+    assert BrokerRPCResponse.__struct_config__.gc is True
     assert sync_driver.data_dictionary is None
     assert async_driver.data_dictionary is None
     assert sync_driver.provider is not None
@@ -1275,7 +1275,7 @@ async def test_proxy_drivers_streams_arrow_formats_stacks_nested_tx_and_rpc_type
         sync_upstream_cfg.close_pool()
 
     non_shm_proxy = ProxySyncDriver(
-        lambda req: BrokerRpcResponse(
+        lambda req: BrokerRPCResponse(
             request_id=req.request_id,
             ok=True,
             slot_idx=req.slot_idx,
@@ -1294,7 +1294,7 @@ async def test_proxy_drivers_streams_arrow_formats_stacks_nested_tx_and_rpc_type
 
     call_count = 0
 
-    def _bad_rpc_transport(_req: BrokerRpcRequest) -> int:
+    def _bad_rpc_transport(_req: BrokerRPCRequest) -> int:
         nonlocal call_count
         call_count += 1
         return 42
@@ -1321,7 +1321,7 @@ async def test_proxy_drivers_streams_arrow_formats_stacks_nested_tx_and_rpc_type
 
     worker_broker = WorkerBrokerDouble()
     err_driver = ProxySyncDriver(
-        lambda req: BrokerRpcResponse(
+        lambda req: BrokerRPCResponse(
             request_id=req.request_id,
             ok=req.op != "release",
             slot_idx=1,
@@ -1395,8 +1395,8 @@ async def test_proxy_drivers_streams_arrow_formats_stacks_nested_tx_and_rpc_type
 
 @pytest.mark.anyio
 async def test_proxy_async_driver_contended_sync_shm_broker_does_not_block_event_loop() -> None:
-    """Verify ProxyAsyncDriver offloads contended SyncSHMBrokerTransport and SyncBrokerLeaseSource without blocking."""
-    transport = SyncSHMBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
+    """Verify ProxyAsyncDriver offloads contended SyncBrokerTransport and SyncBrokerLeaseSource without blocking."""
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
     async_upstream_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False)
     async_provider = SQLSpecAsyncProvider(async_upstream_cfg)
     proxy_async = ProxyAsyncDriver(async_provider, broker=transport, pool_name="shared")

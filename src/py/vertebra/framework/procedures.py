@@ -43,7 +43,7 @@ from vertebra.framework.security import (
 )
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import (
-    ZeroCopyCodecRegistry,
+    TypeCodecRegistry,
     decode_grpc_frame,
     decode_json,
 )
@@ -1066,7 +1066,7 @@ def _coerce_procedure_payload(
 
     if payload is None and request is not None:
         if len(request.body_view) > 0:
-            plan = ZeroCopyCodecRegistry.compile(input_type)
+            plan = TypeCodecRegistry.compile(input_type)
             return plan.decode_request(request, format=content_type)
         return None
 
@@ -1078,7 +1078,7 @@ def _coerce_procedure_payload(
     if isinstance(payload, input_type):
         return payload
 
-    plan = ZeroCopyCodecRegistry.compile(input_type)
+    plan = TypeCodecRegistry.compile(input_type)
     if isinstance(payload, Request):
         return plan.decode_request(payload, format=content_type)
 

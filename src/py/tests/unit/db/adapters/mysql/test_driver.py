@@ -63,7 +63,7 @@ from vertebra.db.adapters.mysql import (
 from vertebra.db.dbapi import AsyncDBAPIConnection, SyncDBAPIConnection
 from vertebra.db.driver import (
     AZURE_MYSQL_SCOPE,
-    AwsRdsIamTokenProvider,
+    AWSRDSIAMTokenProvider,
     AzureEntraTokenProvider,
 )
 from vertebra.extensions.sqlalchemy import (
@@ -447,7 +447,7 @@ def test_dbapi_connection_routes_mysql_and_dialect_compilation(
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_mysql_drivers_rds_iam_wire_auth_and_close_isolation(mode: str) -> None:
     """Verify Sync and Async MySQL drivers authenticate with SigV4 RDS tokens and isolate close state."""
-    provider_a = AwsRdsIamTokenProvider(
+    provider_a = AWSRDSIAMTokenProvider(
         endpoint_host="db.example.us-east-1.rds.amazonaws.com",
         port=3306,
         region="us-east-1",
@@ -464,7 +464,7 @@ async def test_mysql_drivers_rds_iam_wire_auth_and_close_isolation(mode: str) ->
             dsn=f"mysql://vtb@127.0.0.1:{srv.port}/vtb?ssl_mode=disable",
             token_provider=provider_a,
         )
-        provider_b = AwsRdsIamTokenProvider(
+        provider_b = AWSRDSIAMTokenProvider(
             endpoint_host="db.example.us-east-1.rds.amazonaws.com",
             port=3306,
             region="us-east-1",
@@ -539,7 +539,7 @@ async def test_mysql_drivers_token_provider_refresh_and_auth_retry(mode: str) ->
         await asyncio.sleep(0)
         return _sync_mint(now_ts=now_ts)
 
-    provider = AwsRdsIamTokenProvider(
+    provider = AWSRDSIAMTokenProvider(
         endpoint_host="127.0.0.1",
         port=3306,
         region="us-east-1",
@@ -1239,7 +1239,7 @@ async def test_mysql_driver_lease_across_auth_refresh(mode: str) -> None:
         await asyncio.sleep(0)
         return _sync_mint(now_ts=now_ts)
 
-    provider = AwsRdsIamTokenProvider(
+    provider = AWSRDSIAMTokenProvider(
         endpoint_host="127.0.0.1",
         port=3306,
         region="us-east-1",

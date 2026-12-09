@@ -37,8 +37,8 @@ from vertebra._vertebra import Request as NativeRequest
 from vertebra.build import BuildOrchestrator
 from vertebra.extensions.litestar import (
     MemoryStore,
+    ObjectKVStore,
     ObjectStoreFileSystemAdapter,
-    ObjectStoreLitestarStore,
     ResponseCacheStore,
     VertebraConfig,
     VertebraPlugin,
@@ -587,11 +587,11 @@ def test_litestar_cli_run_rejects_unusable_tls_profile(
 
 
 @pytest.mark.parametrize("config", [None, ""])
-@pytest.mark.parametrize("adapter_name", ["ObjectStoreLitestarStore", "ObjectStoreFileSystemAdapter"])
+@pytest.mark.parametrize("adapter_name", ["ObjectKVStore", "ObjectStoreFileSystemAdapter"])
 def test_object_store_requires_explicit_config(config: Any, adapter_name: str) -> None:
     """Both public adapters fail closed without an explicit storage configuration."""
     adapters: dict[str, Callable[[Any], Any]] = {
-        "ObjectStoreLitestarStore": ObjectStoreLitestarStore,
+        "ObjectKVStore": ObjectKVStore,
         "ObjectStoreFileSystemAdapter": ObjectStoreFileSystemAdapter,
     }
     adapter = adapters[adapter_name]
@@ -602,7 +602,7 @@ def test_object_store_requires_explicit_config(config: Any, adapter_name: str) -
 @pytest.mark.parametrize("namespace", ["", "..", "a/b", "a\\b", "a.b", "équipe"])
 def test_object_store_rejects_invalid_namespace(namespace: str) -> None:
     """Each invalid namespace is rejected independently using a real native store."""
-    root = ObjectStoreLitestarStore(AsyncObjectStore(MemoryConfig()))
+    root = ObjectKVStore(AsyncObjectStore(MemoryConfig()))
     with pytest.raises(ValueError):
         root.with_namespace(namespace)
 
@@ -611,7 +611,7 @@ def test_object_store_rejects_invalid_namespace(namespace: str) -> None:
 async def test_object_store_crud_and_namespace_deletion() -> None:
     """Logical keys and descendant namespaces stay confined through multiple delete pages."""
     storage = AsyncObjectStore(MemoryConfig())
-    root = ObjectStoreLitestarStore(storage)
+    root = ObjectKVStore(storage)
     child = root.with_namespace("s1")
     sibling = root.with_namespace("s10")
     descendant = child.with_namespace("child")
@@ -648,7 +648,7 @@ async def test_object_store_crud_and_namespace_deletion() -> None:
 )
 async def test_object_store_round_trips_logical_keys(key: str, value: bytes | str, expected: bytes) -> None:
     """Each logical key round-trips byte-exact inside its namespace and is removed by namespace deletion."""
-    root = ObjectStoreLitestarStore(AsyncObjectStore(MemoryConfig()))
+    root = ObjectKVStore(AsyncObjectStore(MemoryConfig()))
     child = root.with_namespace("s1")
     await child.set(key, value)
     assert await child.get(key) == expected
@@ -663,14 +663,14 @@ async def test_object_store_local_ttl_survives_reconstruction(tmp_path: Path, mo
     clock = [1000.0]
     monkeypatch.setattr("vertebra.extensions.litestar.store.time.time", lambda: clock[0])
     config = LocalConfig(root=tmp_path)
-    cache = ObjectStoreLitestarStore(config)
+    cache = ObjectKVStore(config)
     await cache.set("ttl", b"value", expires_in=timedelta(milliseconds=1500))
-    cache = ObjectStoreLitestarStore(AsyncObjectStore(config))
+    cache = ObjectKVStore(AsyncObjectStore(config))
     assert await cache.expires_in("ttl") == 1
     clock[0] = 1000.6
     assert await cache.expires_in("ttl") == 0
     assert await cache.get("ttl", renew_for=2) == b"value"
-    cache = ObjectStoreLitestarStore(config)
+    cache = ObjectKVStore(config)
     clock[0] = 1001.5
     assert await cache.get("ttl") == b"value"
     clock[0] = 1002.6
@@ -683,7 +683,7 @@ async def test_object_store_local_ttl_survives_reconstruction(tmp_path: Path, mo
     await cache.set("overwrite", b"old", expires_in=1)
     await cache.set("overwrite", b"new")
     clock[0] += 100
-    assert await ObjectStoreLitestarStore(config).get("overwrite") == b"new"
+    assert await ObjectKVStore(config).get("overwrite") == b"new"
     assert await cache.expires_in("overwrite") is None
     await cache.set("fraction", b"rounded", expires_in=timedelta(microseconds=1))
     assert await cache.get("fraction") == b"rounded"
@@ -696,7 +696,7 @@ async def test_object_store_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     """Persistent metadata and the authoritative envelope are inspectable."""
     monkeypatch.setattr("vertebra.extensions.litestar.store.time.time", lambda: 1000.0)
     storage = AsyncObjectStore(MemoryConfig())
-    cache = ObjectStoreLitestarStore(storage)
+    cache = ObjectKVStore(storage)
     await cache.set("ttl", b"payload", expires_in=2)
     object_key = "vertebra-store/~74746c"
     metadata = await storage.head(object_key)
@@ -708,7 +708,7 @@ async def test_object_store_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize("ttl", [0, -1, timedelta(microseconds=-1)])
 async def test_object_store_immediate_expiry(tmp_path: Path, ttl: int | timedelta) -> None:
     """Each nonpositive duration immediately expires on the real Local backend."""
-    cache = ObjectStoreLitestarStore(LocalConfig(root=tmp_path))
+    cache = ObjectKVStore(LocalConfig(root=tmp_path))
     await cache.set("immediate", b"expired", expires_in=ttl)
     assert await cache.get("immediate") is None
 
@@ -722,7 +722,7 @@ async def test_object_store_immediate_expiry(tmp_path: Path, ttl: int | timedelt
 async def test_object_store_invalid_envelopes(corrupt: bytes) -> None:
     """Each malformed native payload fails explicitly at the public Store seam."""
     storage = AsyncObjectStore(MemoryConfig())
-    cache = ObjectStoreLitestarStore(storage)
+    cache = ObjectKVStore(storage)
     await storage.put("vertebra-store/~74746c", corrupt)
     with pytest.raises(ValueError):
         await cache.get("ttl")
@@ -828,10 +828,10 @@ async def test_litestar_store_and_fs_adapter_preserve_percent_and_tilde_keys(
     tmp_path: Path,
     backend_kind: str,
 ) -> None:
-    """ObjectStoreLitestarStore and ObjectStoreFileSystemAdapter preserve literal %25 and ~ keys without unquoting."""
+    """ObjectKVStore and ObjectStoreFileSystemAdapter preserve literal %25 and ~ keys without unquoting."""
     cfg = MemoryConfig() if backend_kind == "memory" else LocalConfig(root=tmp_path / "store")
     storage = AsyncObjectStore(cfg)
-    kv_store = ObjectStoreLitestarStore(storage, namespace="cache")
+    kv_store = ObjectKVStore(storage, namespace="cache")
 
     await kv_store.set("user~1%25a", b"ok-1")
     await kv_store.set("rate%25limit~bucket", b"ok-2")

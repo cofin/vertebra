@@ -1,4 +1,4 @@
-"""Zero-copy C-API fastpath, @vertebra_view decorator, and MsgspecView for Django."""
+"""Zero-copy C-API fastpath, @vertebra_view decorator, and StructuredView for Django."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any, ClassVar, Protocol, Self, cast, get_type_hints, overload
 import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, WsgiInput
-from vertebra.extensions._web.wsgi_fastpath import WsgiFastPathBase, http_status_line
+from vertebra.extensions._web.wsgi_fastpath import WsgiDirectRouteBase, http_status_line
 from vertebra.extensions.django.router import RouteCompiler
 from vertebra.server._fastpath import serialize_fastpath_special_result
 from vertebra.server._fastpath_core import (
@@ -27,8 +27,8 @@ from vertebra.utils.type_guards import (
 
 __all__ = (
     "CompiledRoute",
-    "FastPath",
-    "MsgspecView",
+    "DirectRouteDispatcher",
+    "StructuredView",
     "compile_fastpath_routes",
     "dispatch_django_direct",
     "http_status_line",
@@ -38,7 +38,7 @@ __all__ = (
 _DEFAULT_MAX_BODY_BYTES: int = 10 * 1024 * 1024
 
 
-class MsgspecView:
+class StructuredView:
     """Base class for Django class-based views using zero-copy msgspec/Pydantic DTOs.
 
     By default a fresh instance is created per request for thread safety. Set
@@ -105,14 +105,14 @@ class CompiledRoute(CompiledRouteBase, frozen=True, gc=False, kw_only=True):
     """Whether this route explicitly opted into direct fastpath dispatch."""
 
 
-class FastPath(WsgiFastPathBase[RouteCompiler, CompiledRoute]):
+class DirectRouteDispatcher(WsgiDirectRouteBase[RouteCompiler, CompiledRoute]):
     """Fastpath route table and dispatcher for Django applications."""
 
     __slots__ = ()
 
     @classmethod
     def from_app(cls, app: Any, *, mount_prefix: str = "") -> Self | None:
-        """Construct a bound ``FastPath`` from a Django handler or return ``None`` when no opt-in routes exist."""
+        """Construct a bound ``DirectRouteDispatcher`` from a Django handler or return ``None`` when no opt-in routes exist."""
         urlconf = getattr(app, "urlconf", None)
         urlpatterns = getattr(app, "urlpatterns", None)
         if urlconf is None and urlpatterns is None:

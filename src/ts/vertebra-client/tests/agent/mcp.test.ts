@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   encodeMcpHeaderValue,
   MCP_PROTOCOL_VERSION,
-  McpClient,
-  McpClientError,
+  MCPClient,
+  MCPClientError,
   parseMcpJsonRpcResponse,
 } from "../../src/agent/index";
 import { type BrowserModelContextTool, registerWebMCPTools } from "../../src/webmcp";
@@ -23,7 +23,7 @@ function countedHeaderSchema(): { schema: Record<string, unknown>; walks: () => 
   return { schema: { type: "object", properties }, walks: () => walks };
 }
 
-describe("McpClient and WebMCP", () => {
+describe("MCPClient and WebMCP", () => {
   it("encodes MCP headers correctly for ASCII, non-ASCII, and control/newline characters", () => {
     expect(encodeMcpHeaderValue("read_file")).toBe("read_file");
     expect(encodeMcpHeaderValue("tools/execute_query")).toBe("tools/execute_query");
@@ -45,7 +45,7 @@ describe("McpClient and WebMCP", () => {
     expect(encodedSpoof.startsWith("=?base64?")).toBe(true);
   });
 
-  it("McpClient sets protocol version, accept, _meta, and parses SSE JSON-RPC responses", async () => {
+  it("MCPClient sets protocol version, accept, _meta, and parses SSE JSON-RPC responses", async () => {
     const captured: {
       request: Request | null;
       body: { id?: unknown; params?: { _meta?: Record<string, unknown> } } | null;
@@ -70,7 +70,7 @@ describe("McpClient and WebMCP", () => {
       );
     };
 
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://agent.example.com",
       transport: mockTransport,
     });
@@ -98,9 +98,9 @@ describe("McpClient and WebMCP", () => {
     expect(client.getSessionId()).toBeUndefined();
   });
 
-  it("McpClient drives MRTR with request-local opaque state and mirrored parameters", async () => {
+  it("MCPClient drives MRTR with request-local opaque state and mirrored parameters", async () => {
     const ids = new Set<unknown>();
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       inputHandlers: { "roots/list": async () => ({ roots: [{ uri: "file:///root" }] }) },
       transport: async (req) => {
@@ -137,10 +137,10 @@ describe("McpClient and WebMCP", () => {
     expect(ids.size).toBe(2);
   });
 
-  it("McpClient rejects a named call to an excluded tool until its header annotation is repaired", async () => {
+  it("MCPClient rejects a named call to an excluded tool until its header annotation is repaired", async () => {
     let schemaType = "array";
     const called: string[] = [];
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       transport: async (req) => {
         const frame = await req.json();
@@ -163,9 +163,9 @@ describe("McpClient and WebMCP", () => {
     expect(called).toEqual(["lookup"]);
   });
 
-  it.each(["session", "auto"] as const)("McpClient initializes and terminates a session in %s mode", async (mode) => {
+  it.each(["session", "auto"] as const)("MCPClient initializes and terminates a session in %s mode", async (mode) => {
     const methods: string[] = [];
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       mode,
       transport: async (req) => {
@@ -208,15 +208,15 @@ describe("McpClient and WebMCP", () => {
     ]);
   });
 
-  it("McpClient rejects an unknown mode", () => {
-    expect(() => new McpClient({ baseUrl: "https://mcp.example", mode: "sessionless" as never })).toThrow(
+  it("MCPClient rejects an unknown mode", () => {
+    expect(() => new MCPClient({ baseUrl: "https://mcp.example", mode: "sessionless" as never })).toThrow(
       new TypeError("Unknown MCP client mode"),
     );
   });
 
-  it("McpClient preserves stateless 400 errors during automatic discovery", async () => {
+  it("MCPClient preserves stateless 400 errors during automatic discovery", async () => {
     const methods: string[] = [];
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       mode: "auto",
       transport: async (req) => {
@@ -233,6 +233,7 @@ describe("McpClient and WebMCP", () => {
       },
     });
     await expect(client.callTool("example")).rejects.toMatchObject({
+      name: "MCPClientError",
       code: -32020,
       status: 400,
       data: { header: "Mcp-Method" },
@@ -240,10 +241,10 @@ describe("McpClient and WebMCP", () => {
     expect(methods).toEqual(["server/discover"]);
   });
 
-  it("McpClient polls flat Tasks results and sends input once across eventual acknowledgements", async () => {
+  it("MCPClient polls flat Tasks results and sends input once across eventual acknowledgements", async () => {
     const methods: string[] = [];
     const statuses: string[] = [];
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       clientCapabilities: { extensions: { "io.modelcontextprotocol/tasks": {} } },
       inputHandlers: { "roots/list": () => ({ roots: [{ uri: "file:///root" }] }) },
@@ -281,11 +282,11 @@ describe("McpClient and WebMCP", () => {
     expect(statuses).toEqual(["input_required", "input_required", "completed"]);
   });
 
-  it("McpClient aborts the active SSE response without starting another request", async () => {
+  it("MCPClient aborts the active SSE response without starting another request", async () => {
     const caller = new AbortController();
     let closed = false;
     let sent = 0;
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       onNotification: () => caller.abort(new Error("caller stopped")),
       transport: async () => {
@@ -616,9 +617,9 @@ describe("McpClient and WebMCP", () => {
     }
   });
 
-  it("McpClient drops reserved configured headers and stamps a fresh trace span on every request", async () => {
+  it("MCPClient drops reserved configured headers and stamps a fresh trace span on every request", async () => {
     const requests: Request[] = [];
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       headers: { "Mcp-Method": "x", "Mcp-Param-Q": "spoofed", "Mcp-Session-Id": "spoofed", "X-App": "1" },
       transport: async (req) => {
@@ -643,9 +644,9 @@ describe("McpClient and WebMCP", () => {
     expect(spans[0]).not.toBe(spans[1]);
   });
 
-  it("McpClient walks a tool schema once per schema object", async () => {
+  it("MCPClient walks a tool schema once per schema object", async () => {
     const sent: Array<string | null> = [];
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       transport: async (req) => {
         sent.push(req.headers.get("mcp-param-q"));
@@ -664,9 +665,9 @@ describe("McpClient and WebMCP", () => {
     expect(sent).toEqual(["v", "v", "v", "v"]);
   });
 
-  it("McpClient rejects an invalid tool schema on every call", async () => {
+  it("MCPClient rejects an invalid tool schema on every call", async () => {
     let requests = 0;
-    const client = new McpClient({
+    const client = new MCPClient({
       baseUrl: "https://mcp.example",
       transport: async () => {
         requests++;
@@ -675,7 +676,9 @@ describe("McpClient and WebMCP", () => {
     });
     const inputSchema = { type: "object", properties: { q: { type: "array", "x-mcp-header": "Q" } } };
     for (let call = 0; call < 2; call++) {
-      await expect(client.callTool("lookup", { q: ["v"] }, { inputSchema })).rejects.toBeInstanceOf(McpClientError);
+      const error = await client.callTool("lookup", { q: ["v"] }, { inputSchema }).catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(MCPClientError);
+      expect((error as MCPClientError).name).toBe("MCPClientError");
     }
     expect(requests).toBe(0);
   });

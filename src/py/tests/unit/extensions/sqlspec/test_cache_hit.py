@@ -36,7 +36,7 @@ from vertebra._vertebra import (
 )
 from vertebra._vertebra import OperationalError as NativeOperationalError
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
-from vertebra.db.driver import ThreadOffloadAsyncDatabaseDriver
+from vertebra.db.driver import DelegatedAsyncDatabaseDriver
 from vertebra.extensions.sqlspec._driver import (
     BaseAsyncDriver,
     BaseSyncDriver,
@@ -900,9 +900,9 @@ async def test_base_execute_dml_runs_one_cursor_statement(mode: Literal["sync", 
 
 @pytest.mark.anyio
 async def test_thread_offload_execute_dml_delegates_to_sync_driver() -> None:
-    """ThreadOffloadAsyncDatabaseDriver.execute_dml runs the paired sync driver's execute_dml on a worker thread."""
+    """DelegatedAsyncDatabaseDriver.execute_dml runs the paired sync driver's execute_dml on a worker thread."""
     sync_native = RecordingSyncNativeDriver()
-    driver = ThreadOffloadAsyncDatabaseDriver(SQLiteConfig(path=":memory:"), sync_native)
+    driver = DelegatedAsyncDatabaseDriver(SQLiteConfig(path=":memory:"), sync_native)
     result = await driver.execute_dml("UPDATE t SET a = 2")
     assert result == (1, None)
     assert sync_native.calls == [("execute", "UPDATE t SET a = 2", ())]

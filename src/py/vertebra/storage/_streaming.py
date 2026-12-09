@@ -253,7 +253,7 @@ class StreamingStorageResponse(msgspec.Struct, frozen=True, gc=False):
         return status, headers, payload
 
     def to_fastpath_tuple(self) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview]:
-        """Serialize into a `(status_code, headers, body)` tuple for FastPath dispatch.
+        """Serialize into a `(status_code, headers, body)` tuple for DirectRouteDispatcher dispatch.
 
         Byte-range bodies are fetched with one `SyncObjectStore.get_range` call covering only the
         selected bytes; full bodies are returned as a zero-copy view over the native buffer. A direct

@@ -20,8 +20,8 @@ __all__ = (
     "InitializedConnections",
     "_AdapterAsyncSessionContext",
     "_AdapterSyncSessionContext",
-    "_NativeAsyncCursorContext",
-    "_NativeSyncCursorContext",
+    "_DriverAsyncCursorContext",
+    "_DriverSyncCursorContext",
     "_reset_connection_async",
     "_reset_connection_sync",
     "_rollback_connection_async",
@@ -784,7 +784,7 @@ class _AdapterAsyncSessionContext[DriverT]:
         return exc_type is not None or primary_exc is not None or pooled_state or reset_on_release
 
 
-class _NativeSyncCursorContext(AbstractContextManager[Any]):
+class _DriverSyncCursorContext(AbstractContextManager[Any]):
     """Context manager opening one native cursor on a driver and closing it on exit."""
 
     __slots__ = ("_cursor", "_driver")
@@ -809,7 +809,7 @@ class _NativeSyncCursorContext(AbstractContextManager[Any]):
             cursor.close()
 
 
-class _NativeAsyncCursorContext:
+class _DriverAsyncCursorContext:
     """Async context manager opening one native async cursor on a driver and closing it on exit."""
 
     __slots__ = ("_cursor", "_driver")

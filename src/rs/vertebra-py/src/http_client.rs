@@ -1,4 +1,4 @@
-//! `SyncHttpClient`, `AsyncHttpClient`, `HttpResponse`, `HttpResponseStream`, and `AwsSigV4`.
+//! `SyncHttpClient`, `AsyncHttpClient`, `HttpResponse`, `HttpResponseStream`, and `AWSSigV4`.
 //!
 //! Clients hold only an `Arc<OutboundClient>`, so one client serves any number of event loops
 //! and free-threaded threads. Tokio threads never attach to Python; Python objects are built in
@@ -569,7 +569,7 @@ impl PyHttpResponseStream {
 
 /// AWS Signature Version 4 credentials applied at send time.
 #[pyclass(
-    name = "AwsSigV4",
+    name = "AWSSigV4",
     module = "vertebra._vertebra",
     frozen,
     immutable_type
@@ -602,7 +602,7 @@ impl PyAwsSigV4 {
 
     fn __repr__(&self) -> String {
         format!(
-            "AwsSigV4(service={:?}, region={:?}, access_key_id={:?})",
+            "AWSSigV4(service={:?}, region={:?}, access_key_id={:?})",
             self.inner.service, self.inner.region, self.inner.access_key_id
         )
     }
