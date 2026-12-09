@@ -92,3 +92,5 @@ tools/pgo/.profiles/
 scratch/
 src/py/vertebra/server/_js/bundle/
 .litestar.json
+
+.vscode/
