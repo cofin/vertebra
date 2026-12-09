@@ -161,7 +161,7 @@ receives the replay-window signal (`event: resync`).
 ### Discovery documents on the ingress
 
 On a native `Vertebra` app, static discovery documents are published with
-`Vertebra.publish_discovery_document` and answered by the Rust ingress without
+`Vertebra.publish_discovery_document` and answered by the ingress without
 entering Python. The ingress serves each document with its ETag, `304` for a
 matching `If-None-Match`, `HEAD`, and the document's own CORS preflight. The
 published documents are app associations, MCP protected-resource and

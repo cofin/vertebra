@@ -536,7 +536,7 @@ ws_issuer = WebSocketConnectTokenIssuer(ws_config, store=ws_store)
 
 Register `AppAssociationsPlugin` on the HTTPS app that serves the relying-party
 domain. On native `Vertebra` apps, the plugin registers both sync routes and
-Rust ingress discovery documents with ETags for
+ingress discovery documents with ETags for
 `/.well-known/apple-app-site-association` and `/.well-known/assetlinks.json`.
 
 ```python

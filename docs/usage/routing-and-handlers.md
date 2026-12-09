@@ -1,6 +1,6 @@
 # Routing & Handlers
 
-Vertebra routes incoming HTTP requests through its Rust router directly to typed Python functions, controllers, modular routers, or RPC procedures.
+Vertebra routes incoming HTTP requests through its compiled router directly to typed Python functions, controllers, modular routers, or RPC procedures.
 
 ## Compose an application
 

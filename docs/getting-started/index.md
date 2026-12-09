@@ -1,6 +1,6 @@
 # Getting Started
 
-Vertebra pairs a typed Python web framework with a Rust HTTP server and a bundled TypeScript client.
+Vertebra pairs an HTTP server for ASGI, WSGI, and RSGI apps with a typed Python web framework and a bundled TypeScript client.
 
 ## Guides in This Section
 
@@ -16,5 +16,5 @@ Vertebra pairs a typed Python web framework with a Rust HTTP server and a bundle
 
 ## Worker Modes at a Glance
 
-- **Embedded mode (`--topology embedded`)**: Runs the Rust HTTP server and Python in one process. Used automatically for single-worker runs and on free-threaded Python.
+- **Embedded mode (`--topology embedded`)**: Runs the HTTP server and Python in one process. Used automatically for single-worker runs and on free-threaded Python.
 - **Shared-memory mode (`--topology shm`)**: Spawns separate Python worker processes connected over shared memory. Used automatically when `--workers > 1` on standard Python.

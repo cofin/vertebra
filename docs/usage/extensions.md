@@ -383,7 +383,7 @@ app = Vertebra(
 
 `grpc_unary_route` and `grpc_stream_route` serve protobuf methods from native routes. The endpoint decodes one
 Length-Prefixed request message with the protobuf class's `FromString`, calls your coroutine or async iterator,
-and returns a `GrpcResponseStream`. Rust frames each reply message and sends the response headers and the
+and returns a `GrpcResponseStream`. The server frames each reply message and sends the response headers and the
 `grpc-status` trailers, so Python handles only serialized bytes. Pass native gRPC routes directly to `GrpcPlugin(routes=[...])`:
 
 ```python

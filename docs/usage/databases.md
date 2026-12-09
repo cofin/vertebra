@@ -32,7 +32,7 @@ Core database configuration contracts ship in `vertebra-core`. Install only the 
     poetry add "vertebra-core[postgres]"
     ```
 
-Available extras cover PostgreSQL (`postgres`), MySQL (`mysql`), SQL Server (`mssql`), Oracle (`oracle`), SQLite (`sqlite`), DuckDB (`duckdb`), BigQuery (`bigquery`), Spanner (`spanner`), Redis (`redis`), and Valkey (`valkey`), plus optional SQLAlchemy dialect add-ons (`sqlalchemy-duckdb` and `sqlalchemy-gcp`).
+Available extras cover PostgreSQL (`postgres`), MySQL (`mysql`), SQL Server (`mssql`), Oracle (`oracle`), SQLite (`sqlite`), DuckDB (`duckdb`), BigQuery (`bigquery`), Spanner (`spanner`), Databricks (`databricks`), MongoDB (`mongodb`), IBM Db2 (`db2`), Sybase (`sybase`), Redis (`redis`), and Valkey (`valkey`).
 
 All native drivers work on standard and free-threaded Python without external C client libraries like libpq or Oracle Instant Client. SQLite bundles SQLite 3.45+. Requesting a driver whose extra is not installed raises `MissingDependencyError`.
 
@@ -191,6 +191,27 @@ app = Litestar(
 
 ## Supported Engines
 
+<!-- logos:databases -->
+<div class="vtb-logo-grid">
+  <a class="vtb-logo-card" href="#postgresql"><img src="../../assets/logos/databases/postgresql.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">PostgreSQL</span><span class="vtb-logo-card__meta">postgres</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/mysql.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">MySQL</span><span class="vtb-logo-card__meta">mysql</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/mariadb.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">MariaDB</span><span class="vtb-logo-card__meta">mysql</span></span></a>
+  <a class="vtb-logo-card" href="#sqlite"><img src="../../assets/logos/databases/sqlite.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">SQLite</span><span class="vtb-logo-card__meta">sqlite</span></span></a>
+  <a class="vtb-logo-card" href="#oracle-26ai"><img src="../../assets/logos/databases/oracle.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Oracle</span><span class="vtb-logo-card__meta">oracle</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/mssql.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">SQL Server</span><span class="vtb-logo-card__meta">mssql</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/duckdb.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">DuckDB</span><span class="vtb-logo-card__meta">duckdb</span></span></a>
+  <a class="vtb-logo-card" href="#spanner-and-bigquery"><img src="../../assets/logos/databases/bigquery.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">BigQuery</span><span class="vtb-logo-card__meta">bigquery</span></span></a>
+  <a class="vtb-logo-card" href="#spanner-and-bigquery"><img src="../../assets/logos/databases/spanner.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Spanner</span><span class="vtb-logo-card__meta">spanner</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/databricks.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Databricks</span><span class="vtb-logo-card__meta">databricks</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/mongodb.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">MongoDB</span><span class="vtb-logo-card__meta">mongodb</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/db2.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">IBM Db2</span><span class="vtb-logo-card__meta">db2</span></span></a>
+  <a class="vtb-logo-card" href="#supported-engines"><img src="../../assets/logos/databases/sybase.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Sybase</span><span class="vtb-logo-card__meta">sybase</span></span></a>
+  <a class="vtb-logo-card" href="#redis-and-valkey"><img src="../../assets/logos/databases/redis.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Redis</span><span class="vtb-logo-card__meta">redis</span></span></a>
+  <a class="vtb-logo-card" href="#redis-and-valkey"><img src="../../assets/logos/databases/valkey.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Valkey</span><span class="vtb-logo-card__meta">valkey</span></span></a>
+</div>
+<!-- /logos:databases -->
+
+
 | Engine | Extra | Native Config | Key Capabilities |
 | --- | --- | --- | --- |
 | **PostgreSQL** | `postgres` | `PostgreSQLConfig` | Pipelining, binary COPY, pgvector, JSONB, logical replication CDC, embedding pushdown, PgBouncer modes, IAM and Cloud SQL / AlloyDB dialers |
@@ -201,6 +222,10 @@ app = Litestar(
 | **DuckDB** | `duckdb` | `DuckDBConfig` | Single-writer/multi-reader OLAP, savepoints, pipelining, rotating GCS httpfs secrets, Arrow streaming and Appender |
 | **Google BigQuery** | `bigquery` | `BigQueryConfig` | Storage Read/Write API with Arrow streaming, Object Tables, dry-run cost ceilings, ADK and Litestar stores |
 | **Spanner** | `spanner` | `SpannerConfig` | GoogleSQL and Spangres, multiplexed sessions, automatic Aborted retry, BatchWrite, Data Boost partitioned Arrow reads, change streams |
+| **Databricks** | `databricks` | `DatabricksConfig` | Databricks SQL warehouses, token providers, zero-copy Arrow cursors |
+| **MongoDB** | `mongodb` | `MongoDBConfig` | Document driver, BSON codecs, Amazon DocumentDB helpers, OIDC auth, streaming BSON-to-Arrow export |
+| **IBM Db2** | `db2` | `Db2Config` | Db2 LUW over DRDA, connection pools, TLS and Kerberos, LOB readers, streaming Arrow, query cancellation |
+| **Sybase** | `sybase` | `SybaseConfig` | SAP Sybase over TDS 5.0 without FreeTDS or ODBC, TLS, placeholder rewriting, prepared statement cache, streaming Arrow |
 | **Redis** | `redis` | `RedisConfig` | RESP3, atomic pipelines, client-side tracking cache invalidation, Sentinel, Cluster |
 | **Valkey** | `valkey` | `ValkeyConfig` | RESP3 client-side caching, Valkey 9.0 hash-field expiration, redirect capability, Sentinel, Cluster, Memorystore IAM auth |
 | **DataFusion** | — | `DataFusionConfig` | Federated SQL across SQL engines and Parquet/CSV object storage |

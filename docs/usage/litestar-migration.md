@@ -1,6 +1,6 @@
 # Migrating from Litestar
 
-Move an existing Litestar application onto Vertebra's native Rust-backed runtime,
+Move an existing Litestar application onto Vertebra's native runtime,
 dependency injection graph, and ecosystem plugins. Start with the automated
 codemod (`vtb convert litestar`), then review any reported behavioral differences
 and plugin mappings below.
@@ -49,12 +49,12 @@ Diagnostics fall into three severity tiers:
 
 | Litestar | Vertebra | Notes |
 | --- | --- | --- |
-| `Litestar(...)` | `Vertebra(...)` | Native Rust HTTP ingress + Python workers |
+| `Litestar(...)` | `Vertebra(...)` | Native HTTP ingress + Python workers |
 | `Router(path=...)` | `Router(path=...)` | Layered `dependencies`, `guards`, `middleware`, `opt` |
 | `Controller` | `Controller` | Class-based route grouping with `path` |
 | `@get` / `@post` / `@put` / `@patch` / `@delete` / `@head` / `@options` / `@route` | Same decorators in `vertebra` | Pass `status_code=201` or `204` explicitly when needed |
 | `name=` / `route_reverse` / `request.url_for` | `name=` / `app.route_reverse` / `request.url_for` | Duplicates raise `RouteNameCollisionError` |
-| `Request` / `Response` | `vertebra._vertebra.Request` / `Response` | Final native Rust classes; no subclassing |
+| `Request` / `Response` | `vertebra._vertebra.Request` / `Response` | Final native classes; no subclassing |
 | `State` (`state.db`) | `State` (`state["db"]`) | Mapping subscripting only (`State` is not an attribute bag) |
 
 Before (Litestar):
@@ -197,7 +197,7 @@ app = Vertebra(route_handlers=[search, echo], dependencies={"repo": get_repo})
 
 ## Middleware, Sessions, Stores, and Telemetry
 
-Vertebra runs built-in transport middleware directly in Rust (`vertebra-http`)
+Vertebra runs built-in transport middleware natively (`vertebra-http`)
 with Python `TestClient` fallback, and supports native Python middleware chains
 on `Vertebra`, `Router`, `Controller`, and individual routes via `middleware=`
 and `MiddlewareProtocol`:
@@ -320,4 +320,4 @@ Review these differences after running `vtb convert litestar`:
 | Template engines | `TemplateConfig` (Jinja2, Mako, MiniJinja) | No server template engine | Use `InertiaPlugin`, `FragmentEngine`, or `HTMXPlugin` (`VTB302`). |
 | Middleware interface | ASGI `(scope, receive, send)` / `AbstractMiddleware` | Native `(request, call_next)` `MiddlewareProtocol` | Convert ASGI middleware to native callables or built-in configs (`VTB305`). |
 | Application lifespan | ASGI `lifespan=[ctx_manager]` | `on_startup` / `on_shutdown` hooks | Split context managers into startup and shutdown callbacks (`VTB203`). |
-| Custom `Request`/`Response` | `request_class=` / `response_class=` subclasses | Final Rust `Request` / `Response` | Use DI, helper functions, or response factories instead of subclassing (`VTB304`). |
+| Custom `Request`/`Response` | `request_class=` / `response_class=` subclasses | Final native `Request` / `Response` | Use DI, helper functions, or response factories instead of subclassing (`VTB304`). |

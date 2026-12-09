@@ -1,6 +1,6 @@
 # Bundler, Inertia v3, QuickJS SSR & HTMX
 
-Vertebra includes a built-in Rust JavaScript bundler, an embedded QuickJS server-side rendering pool, and server helpers for Inertia v3 and HTMX. See [TypeScript SDK & Framework Adapters](typescript-sdk.md) for `@vertebra/client` usage.
+Vertebra includes a built-in JavaScript bundler, an embedded QuickJS server-side rendering pool, and server helpers for Inertia v3 and HTMX. See [TypeScript SDK & Framework Adapters](typescript-sdk.md) for `@vertebra/client` usage.
 
 ## Embedded JavaScript Bundler
 
@@ -56,7 +56,7 @@ vtb js test
 vtb doctor
 ```
 
-- `vtb js install` resolves npm dependencies natively in Rust with SRI-verified
+- `vtb js install` resolves npm dependencies natively with SRI-verified
   caching and `vertebra-js.lock`, `package-lock.json`, or `bun.lock` support.
 - `vtb js typecheck` runs a managed, SHA-256-verified `tsgo` binary.
 - `vtb js test` executes unit tests with the embedded Oxc + QuickJS runner.

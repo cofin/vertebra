@@ -1,6 +1,6 @@
 # Dependency Injection, Security & OpenAPI
 
-Vertebra includes scoped dependency injection, native HTTP middleware with Rust ingress offload, structured request logging, declarative route guards, CSRF protection, rate limiting, key-value stores, server-side sessions, and OpenAPI and AsyncAPI schema builders. See [Queues, LiveState, Email & Telemetry](queues-and-realtime.md) for background tasks, real-time state, email, and observability.
+Vertebra includes scoped dependency injection, native HTTP middleware with ingress offload, structured request logging, declarative route guards, CSRF protection, rate limiting, key-value stores, server-side sessions, and OpenAPI and AsyncAPI schema builders. See [Queues, LiveState, Email & Telemetry](queues-and-realtime.md) for background tasks, real-time state, email, and observability.
 
 ## Dependency Injection
 
@@ -72,7 +72,7 @@ Configure built-in HTTP policies directly on `Vertebra(...)`:
 - **`AllowedHostsConfig`**: Host header validation with optional `www.` redirect (`allowed_hosts`, `exclude_paths`, `www_redirect`, `redirect_domains`).
 - **`RequestLoggingConfig`**: Structured JSON or text access logging with selectable `request_fields` and `response_fields`, case-insensitive redaction (`obfuscate_headers`, `obfuscate_cookies`, `obfuscate_body_fields`), precompiled `exclude_paths`, `x-request-id`, and W3C `trace_id` / `span_id` propagation.
 
-When serving under `vtb run`, `vertebra-http` executes CORS, compression, proxy-header parsing, host validation, and access logging off-GIL in Rust. Under `TestClient` or custom Python sinks, the matching Python middleware runs automatically with identical semantics.
+When serving under `vtb run`, `vertebra-http` executes CORS, compression, proxy-header parsing, host validation, and access logging off the GIL. Under `TestClient` or custom Python sinks, the matching Python middleware runs automatically with identical semantics.
 
 ```python
 from vertebra import (
@@ -395,7 +395,7 @@ app = Vertebra(
 ### Rate Limiting, Revocation & Step-Up
 
 - **Process-local & shared rate limiting**: By default `RateLimitConfig` uses a
-  process-local Rust token bucket keyed from `trusted_proxy_hops` on
+  process-local token bucket keyed from `trusted_proxy_hops` on
   `x-forwarded-for` (or `key_extractor` using `trusted_client_key`,
   `forwarded_client_key`, or `composite_rate_limit_key`), returning HTTP 429
   (`TooManyRequestsException`) with `Retry-After`. Supply `store=` with a

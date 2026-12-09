@@ -1,6 +1,20 @@
 # Server & Workers
 
-Vertebra connects its Rust HTTP server and transport layer to Python handlers, background queue workers, and ASGI, RSGI, and WSGI applications. See the [Server API Reference](../reference/server.md) for class and method signatures.
+Vertebra connects its HTTP server and transport layer to Python handlers, background queue workers, and ASGI, RSGI, and WSGI applications. See the [Server API Reference](../reference/server.md) for class and method signatures.
+
+<!-- logos:protocols -->
+<div class="vtb-logo-grid">
+  <a class="vtb-logo-card" href="#multi-protocol-adapters"><img src="../../assets/logos/protocols/http1.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">HTTP/1.1</span><span class="vtb-logo-card__meta">streaming responses</span></span></a>
+  <a class="vtb-logo-card" href="#multi-protocol-adapters"><img src="../../assets/logos/protocols/http2.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">HTTP/2</span><span class="vtb-logo-card__meta">streaming responses</span></span></a>
+  <a class="vtb-logo-card" href="#multi-protocol-adapters"><img src="../../assets/logos/protocols/http3.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">HTTP/3</span><span class="vtb-logo-card__meta">QUIC</span></span></a>
+  <a class="vtb-logo-card" href="../../getting-started/configuration/#tls-profile"><img src="../../assets/logos/protocols/tls.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">TLS</span><span class="vtb-logo-card__meta">TLS profiles</span></span></a>
+  <a class="vtb-logo-card" href="../queues-and-realtime/#livestate-pubsub-channels"><img src="../../assets/logos/protocols/websocket.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">WebSocket</span><span class="vtb-logo-card__meta">ASGI and RSGI</span></span></a>
+  <a class="vtb-logo-card" href="../agent-protocols/#agent-streams-on-the-ingress-sse-hub"><img src="../../assets/logos/protocols/sse.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">SSE</span><span class="vtb-logo-card__meta">server-sent events</span></span></a>
+  <a class="vtb-logo-card" href="../extensions/#grpc-services"><img src="../../assets/logos/protocols/grpc.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">gRPC</span><span class="vtb-logo-card__meta">native routes</span></span></a>
+  <a class="vtb-logo-card" href="../agent-protocols/"><img src="../../assets/logos/protocols/mcp.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">MCP</span><span class="vtb-logo-card__meta">tools and resources</span></span></a>
+  <a class="vtb-logo-card" href="../a2a-and-workflows/#agent-to-agent-protocol"><img src="../../assets/logos/protocols/a2a.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">A2A</span><span class="vtb-logo-card__meta">agent-to-agent</span></span></a>
+</div>
+<!-- /logos:protocols -->
 
 ## Runtime Topologies
 
@@ -47,6 +61,16 @@ Alongside native `Vertebra` routes and streaming iterables, the server runs stan
 - **ASGI 3.0**: Runs Litestar, FastAPI, and Starlette apps with startup/shutdown lifespans, SSE, WebSockets, file responses, and progressive HTTP/1.1 and HTTP/2 streaming. Live mounts flush response headers on the first non-final chunk and terminate cleanly if a stream raises mid-response.
 - **RSGI 1.6**: Runs RSGI HTTP (including streaming responses) and WebSocket apps directly.
 - **WSGI**: Runs synchronous Flask and Django applications inside the blocking thread pool.
+
+<!-- logos:frameworks -->
+<div class="vtb-logo-grid">
+  <a class="vtb-logo-card" href="../extensions/#litestar-integration"><img src="../../assets/logos/frameworks/litestar.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Litestar</span><span class="vtb-logo-card__meta">ASGI</span></span></a>
+  <a class="vtb-logo-card" href="#multi-protocol-adapters"><img src="../../assets/logos/frameworks/fastapi.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">FastAPI</span><span class="vtb-logo-card__meta">ASGI</span></span></a>
+  <a class="vtb-logo-card" href="#multi-protocol-adapters"><img src="../../assets/logos/frameworks/starlette.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Starlette</span><span class="vtb-logo-card__meta">ASGI</span></span></a>
+  <a class="vtb-logo-card" href="#multi-protocol-adapters"><img src="../../assets/logos/frameworks/flask.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Flask</span><span class="vtb-logo-card__meta">WSGI</span></span></a>
+  <a class="vtb-logo-card" href="../extensions/#django-integration"><img src="../../assets/logos/frameworks/django.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">Django</span><span class="vtb-logo-card__meta">WSGI · ASGI</span></span></a>
+</div>
+<!-- /logos:frameworks -->
 
 ```python
 from vertebra.server._asgi import AsgiLifespan, AsgiRunner

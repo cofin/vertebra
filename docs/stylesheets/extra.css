@@ -449,14 +449,14 @@ body:has(.vertebra-hero) .md-header__topic + .md-header__topic {
   color: var(--md-default-fg-color);
 }
 
-.md-typeset a:not(.headerlink):not(.md-button):not(.tabbed-labels > label > a):not(.md-nav__link):not(.vertebra-cta):not(:has(> code:only-child)):not(code a) {
+.md-typeset a:not(.headerlink):not(.md-button):not(.tabbed-labels > label > a):not(.md-nav__link):not(.vertebra-cta):not(.vtb-logo-card):not(:has(> code:only-child)):not(code a) {
   color: var(--md-typeset-a-color);
   text-decoration: underline;
   text-decoration-thickness: 1px;
   text-underline-offset: 0.18em;
 }
 
-.md-typeset a:not(.headerlink):not(.md-button):not(.tabbed-labels > label > a):not(.md-nav__link):not(.vertebra-cta):not(:has(> code:only-child)):not(code a):hover {
+.md-typeset a:not(.headerlink):not(.md-button):not(.tabbed-labels > label > a):not(.md-nav__link):not(.vertebra-cta):not(.vtb-logo-card):not(:has(> code:only-child)):not(code a):hover {
   color: var(--md-accent-fg-color);
   text-decoration-thickness: 2px;
 }
@@ -785,4 +785,68 @@ body:has(.vertebra-hero) .md-header__topic + .md-header__topic {
 
 .md-footer-meta:not(:has(.md-copyright__highlight, .md-social)) {
   display: none;
+}
+
+.md-typeset .vtb-logo-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr));
+  gap: 0.6rem;
+  margin: 1em 0 1.5em;
+}
+
+.md-typeset a.vtb-logo-card {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.55rem 0.75rem 0.55rem 0.55rem;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 0.6rem;
+  background: var(--md-default-bg-color--light);
+  color: var(--md-default-fg-color);
+  text-decoration: none;
+  transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.md-typeset a.vtb-logo-card:hover,
+.md-typeset a.vtb-logo-card:focus-visible {
+  border-color: var(--md-accent-fg-color);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
+  color: var(--md-default-fg-color);
+  transform: translateY(-1px);
+}
+
+.md-typeset .vtb-logo-card img {
+  flex: none;
+  width: 2.5rem;
+  height: 2.5rem;
+}
+
+.md-typeset .vtb-logo-card__text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.md-typeset .vtb-logo-card__name {
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.md-typeset .vtb-logo-card__meta {
+  overflow: hidden;
+  color: var(--md-default-fg-color--lighter);
+  font-size: 0.66rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-typeset .tabbed-labels > label {
+  color: var(--md-default-fg-color--light);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.md-typeset .tabbed-labels > label:hover {
+  color: var(--md-default-fg-color);
 }

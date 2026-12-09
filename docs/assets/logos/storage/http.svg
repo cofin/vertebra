@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><title>HTTP / WebDAV</title><rect x="0.5" y="0.5" width="63" height="63" rx="12" fill="#ffffff" stroke="#d0d7de"/><svg x="9.0" y="13.0" width="46" height="38" viewBox="0.984 0.984 22.031 22.031" xmlns:xlink="http://www.w3.org/1999/xlink"
+ 
+ 
+ 
+ 
+  fill="none"
+  stroke="#334155"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+><circle cx="12" cy="12" r="10" />
+  <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />
+  <path d="M2 12h20" /></svg></svg>
