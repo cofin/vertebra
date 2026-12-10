@@ -100,7 +100,7 @@ def build_minimal_review_tree(tmp_path: Path) -> Path:
     bundles_index = repo / ".agents/bundles/index.md"
     bundles_index.write_text(
         "---\n"
-        'okf_version: "0.2"\n'
+        'okf_version: "0.3"\n'
         "type: Index\n"
         "title: OKF Root Index\n"
         "description: Root index.\n"
@@ -403,6 +403,40 @@ def test_bundles_catches_completed_spec_and_broken_source(tmp_path: Path) -> Non
     validator = ReviewSetupValidator(repo)
     issues = validator.validate(frozenset({"bundles"}))
     assert any("resident spec has 'state: completed'" in i.message for i in issues)
+
+
+def test_bundles_resolves_okf_v03_source_paths(tmp_path: Path) -> None:
+    """Verify bundles rule resolves repo:, bundle-root, and file-relative sources and flags missing ones."""
+    repo = build_minimal_review_tree(tmp_path)
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src/module.py").write_text("class Symbol: ...\n", encoding="utf-8")
+    chapter = repo / ".agents/bundles/knowledge/patterns/rust/sources.md"
+    chapter.write_text(
+        "---\n"
+        "type: Pattern\n"
+        "title: Sources\n"
+        "description: Source resolution.\n"
+        "status: stable\n"
+        "sources:\n"
+        "  - {id: repo-file, resource: 'repo:src/module.py::Symbol', title: Repo file}\n"
+        "  - {id: repo-lines, resource: 'repo:src/module.py:1-2', title: Repo lines}\n"
+        "  - {id: bundle-root, resource: /index.md, title: Bundle root}\n"
+        "  - {id: relative, resource: sample.md, title: File relative}\n"
+        "  - {id: external, resource: 'https://example.com/spec', title: External}\n"
+        "  - {id: missing, resource: 'repo:src/absent.py', title: Missing}\n"
+        "  - {id: legacy, resource: src/module.py, title: Repo-root bare path}\n"
+        "---\n\n"
+        "# Sources\n",
+        encoding="utf-8",
+    )
+
+    issues = ReviewSetupValidator(repo).validate(frozenset({"bundles"}))
+    flagged = sorted(i.message for i in issues if i.path.endswith("sources.md"))
+
+    assert flagged == [
+        "source resource 'repo:src/absent.py' does not exist",
+        "source resource 'src/module.py' does not exist",
+    ]
 
 
 def test_bundles_allows_completed_nested_chapter_spec_inside_active_flow(tmp_path: Path) -> None:
