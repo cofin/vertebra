@@ -25,6 +25,7 @@ __all__ = (
     "ensure_pandas",
     "ensure_pyarrow",
     "import_app",
+    "import_module",
     "import_optional",
     "import_optional_attr",
     "import_string",
@@ -115,6 +116,14 @@ def import_app(app_path: str, *, call_factory: bool = True) -> Any:
     return getattr(module, attr_name)
 
 
+def import_module(module_name: str) -> Any:
+    """Import and return a required module, propagating ImportError directly without masking."""
+    cached = sys.modules.get(module_name)
+    if cached is not None and not getattr(getattr(cached, "__spec__", None), "_initializing", False):
+        return cached
+    return importlib.import_module(module_name)
+
+
 def import_optional(module_name: str) -> Any | None:
     """Import and return a cached module when available, or None if not installed."""
     cached = sys.modules.get(module_name)
@@ -126,6 +135,9 @@ def import_optional(module_name: str) -> Any | None:
         return importlib.import_module(module_name)
     except ImportError:
         return None
+
+
+_default_import_optional = import_optional
 
 
 def import_optional_attr(module_name: str, attr_name: str, default: Any = None) -> Any:
@@ -157,7 +169,37 @@ def ensure_module(
     extra: str | None = None,
     install_package: str | None = None,
 ) -> Any:
-    """Import and return a cached module, or raise MissingDependencyError if unavailable."""
+    """Import and return a cached module, or raise MissingDependencyError if unavailable.
+
+    First-party ``vertebra.*`` modules whose specification exists propagate real ``ImportError``
+    failures (such as broken native builds or internal import defects) directly instead of
+    masking them as missing optional dependencies. Missing third-party dependencies imported by
+    an optional ``vertebra.*`` integration wrapper raise ``MissingDependencyError`` with the
+    original ``ModuleNotFoundError`` chained as cause.
+    """
+    if import_optional is _default_import_optional and module_name.startswith("vertebra."):
+        cached = sys.modules.get(module_name)
+        if cached is not None and not getattr(getattr(cached, "__spec__", None), "_initializing", False):
+            return cached
+        if not module_available(module_name):
+            raise MissingDependencyError(
+                package or module_name,
+                install_package=install_package,
+                extra=extra,
+            )
+        try:
+            return importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            missing_name = exc.name or ""
+            is_optional_wrapper = package is not None or extra is not None or install_package is not None
+            is_missing_third_party = bool(missing_name) and not missing_name.startswith("vertebra.")
+            if missing_name == module_name or (is_optional_wrapper and is_missing_third_party):
+                raise MissingDependencyError(
+                    package or module_name,
+                    install_package=install_package,
+                    extra=extra,
+                ) from exc
+            raise
     mod = import_optional(module_name)
     if mod is None:
         raise MissingDependencyError(

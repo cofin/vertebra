@@ -1,11 +1,14 @@
 //! Response finalization, native return conversion, and unhandled exception logging.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PyString, PyTuple,
-    PyType,
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PyModule, PyString,
+    PyTuple, PyType,
 };
 
 use vertebra_core::transport::encode_headers_compact;
@@ -57,9 +60,32 @@ pub(crate) const ERROR_403_BODY: &[u8] = b"forbidden";
 pub(crate) const ERROR_500_HANDLER_BODY: &[u8] = b"internal server error";
 
 static ENCODE_JSON_BYTES_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static TRY_SUBMIT_NATIVE_SPECIAL_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static DISPATCH_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+static RESPONSES_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+static IS_DATACLASS_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static MSGSPEC_STRUCT_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static FORMAT_DEFAULT_NATIVE_ERROR_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+#[pyclass(name = "_TrackedSubmit", frozen, immutable_type)]
+struct TrackedSubmit {
+    inner: Py<PyAny>,
+    submitted: Arc<AtomicBool>,
+}
+
+#[pymethods]
+impl TrackedSubmit {
+    #[pyo3(signature = (*args, **kwargs))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let res = self.inner.bind(py).call(args, kwargs)?;
+        self.submitted.store(true, Ordering::Release);
+        Ok(res.unbind())
+    }
+}
 
 pub(super) enum SpecialOutcome<'py> {
     NotSpecial,
@@ -67,12 +93,17 @@ pub(super) enum SpecialOutcome<'py> {
     StreamCoro(Bound<'py, PyAny>),
 }
 
-pub(super) fn try_submit_native_special<'py>(
+enum SpecialSubmitError {
+    BeforeSubmit(PyErr),
+    AfterSubmit(PyErr),
+}
+
+fn try_submit_native_special_checked<'py>(
     py: Python<'py>,
     request_id: u64,
     default_status: u16,
     raw: &Bound<'py, PyAny>,
-) -> PyResult<SpecialOutcome<'py>> {
+) -> Result<SpecialOutcome<'py>, SpecialSubmitError> {
     if raw.is_none()
         || raw.is_instance_of::<PyBytes>()
         || raw.is_instance_of::<PyString>()
@@ -88,40 +119,160 @@ pub(super) fn try_submit_native_special<'py>(
         return Ok(SpecialOutcome::NotSpecial);
     }
     if let Ok(stream) = raw.cast::<crate::grpc::GrpcResponseStream>() {
-        stream.get().finish_unfinished(py)?;
+        stream
+            .get()
+            .finish_unfinished(py)
+            .map_err(SpecialSubmitError::AfterSubmit)?;
         return Ok(SpecialOutcome::SubmittedInline);
     }
-    let struct_type = MSGSPEC_STRUCT_TYPE.get_or_try_init(py, || -> PyResult<Py<PyType>> {
-        let msgspec_mod = py.import(pyo3::intern!(py, "msgspec"))?;
-        let struct_cls = msgspec_mod
-            .getattr(pyo3::intern!(py, "Struct"))?
-            .cast_into::<PyType>()?;
-        Ok(struct_cls.unbind())
-    })?;
-    let candidate = if raw.is_instance(struct_type.bind(py))? {
+    let struct_type = MSGSPEC_STRUCT_TYPE
+        .get_or_try_init(py, || -> PyResult<Py<PyType>> {
+            let msgspec_mod = py.import(pyo3::intern!(py, "msgspec"))?;
+            let struct_cls = msgspec_mod
+                .getattr(pyo3::intern!(py, "Struct"))?
+                .cast_into::<PyType>()?;
+            Ok(struct_cls.unbind())
+        })
+        .map_err(SpecialSubmitError::BeforeSubmit)?;
+    let is_struct = raw
+        .is_instance(struct_type.bind(py))
+        .map_err(SpecialSubmitError::BeforeSubmit)?;
+    let candidate = if is_struct {
         let raw_type = raw.get_type();
-        raw_type.hasattr(pyo3::intern!(py, "to_fastpath_tuple"))?
-            || raw_type.hasattr(pyo3::intern!(py, "iter_tasks"))?
+        raw_type
+            .hasattr(pyo3::intern!(py, "to_fastpath_tuple"))
+            .map_err(SpecialSubmitError::BeforeSubmit)?
+            || raw_type
+                .hasattr(pyo3::intern!(py, "iter_tasks"))
+                .map_err(SpecialSubmitError::BeforeSubmit)?
     } else {
         raw.is_instance_of::<PyTuple>()
-            || raw.hasattr(pyo3::intern!(py, "__aiter__"))?
-            || raw.hasattr(pyo3::intern!(py, "buffer_view"))?
-            || raw.hasattr(pyo3::intern!(py, "status_code"))?
-            || raw.hasattr(pyo3::intern!(py, "status"))?
+            || raw
+                .hasattr(pyo3::intern!(py, "__aiter__"))
+                .map_err(SpecialSubmitError::BeforeSubmit)?
+            || raw
+                .hasattr(pyo3::intern!(py, "buffer_view"))
+                .map_err(SpecialSubmitError::BeforeSubmit)?
+            || raw
+                .hasattr(pyo3::intern!(py, "status_code"))
+                .map_err(SpecialSubmitError::BeforeSubmit)?
+            || raw
+                .hasattr(pyo3::intern!(py, "status"))
+                .map_err(SpecialSubmitError::BeforeSubmit)?
     };
     if !candidate {
         return Ok(SpecialOutcome::NotSpecial);
     }
-    let helper_fn =
-        TRY_SUBMIT_NATIVE_SPECIAL_FN.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
-            let dispatch_mod = py.import(pyo3::intern!(py, "vertebra.server._dispatch"))?;
-            Ok(dispatch_mod
-                .getattr(pyo3::intern!(py, "_try_submit_native_special_return"))?
+    let dispatch_mod = DISPATCH_MODULE
+        .get_or_try_init(py, || -> PyResult<Py<PyModule>> {
+            Ok(py
+                .import(pyo3::intern!(py, "vertebra.server._dispatch"))?
                 .unbind())
-        })?;
-    let res = helper_fn
-        .bind(py)
-        .call1((raw, request_id, default_status))?;
+        })
+        .map_err(SpecialSubmitError::BeforeSubmit)?
+        .bind(py);
+    let is_bg = dispatch_mod
+        .getattr(pyo3::intern!(py, "_is_background_response"))
+        .and_then(|f| f.call1((raw,)))
+        .and_then(|v| v.is_truthy())
+        .map_err(SpecialSubmitError::BeforeSubmit)?;
+    if !is_bg {
+        let direct_types = dispatch_mod
+            .getattr(pyo3::intern!(py, "_DIRECT_SUBMIT_TYPES"))
+            .map_err(SpecialSubmitError::BeforeSubmit)?;
+        let is_direct = raw
+            .is_instance(&direct_types)
+            .map_err(SpecialSubmitError::BeforeSubmit)?;
+        if !is_direct {
+            if is_struct {
+                if !raw
+                    .get_type()
+                    .hasattr(pyo3::intern!(py, "to_fastpath_tuple"))
+                    .map_err(SpecialSubmitError::BeforeSubmit)?
+                {
+                    return Ok(SpecialOutcome::NotSpecial);
+                }
+            } else {
+                let is_dataclass = IS_DATACLASS_FN
+                    .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+                        let dc_mod = py.import(pyo3::intern!(py, "dataclasses"))?;
+                        Ok(dc_mod.getattr(pyo3::intern!(py, "is_dataclass"))?.unbind())
+                    })
+                    .map_err(SpecialSubmitError::BeforeSubmit)?
+                    .bind(py)
+                    .call1((raw,))
+                    .and_then(|v| v.is_truthy())
+                    .map_err(SpecialSubmitError::BeforeSubmit)?;
+                if is_dataclass {
+                    return Ok(SpecialOutcome::NotSpecial);
+                }
+            }
+        }
+    }
+
+    let submitted = Arc::new(AtomicBool::new(false));
+    let submit_fn = dispatch_mod
+        .getattr(pyo3::intern!(py, "submit_response"))
+        .map_err(SpecialSubmitError::BeforeSubmit)?;
+    let tracked_submit = Py::new(
+        py,
+        TrackedSubmit {
+            inner: submit_fn.unbind(),
+            submitted: Arc::clone(&submitted),
+        },
+    )
+    .map_err(SpecialSubmitError::BeforeSubmit)?;
+
+    let is_direct_async_stream = raw.hasattr(pyo3::intern!(py, "__aiter__")).unwrap_or(false)
+        || raw.cast::<PyTuple>().ok().is_some_and(|t| {
+            t.len() == 3
+                && t.get_item(2).ok().is_some_and(|item| {
+                    item.hasattr(pyo3::intern!(py, "__aiter__"))
+                        .unwrap_or(false)
+                })
+        });
+
+    let kwargs = PyDict::new(py);
+    kwargs
+        .set_item(pyo3::intern!(py, "status_code"), default_status)
+        .map_err(SpecialSubmitError::BeforeSubmit)?;
+    if !is_direct_async_stream {
+        let responses_mod = RESPONSES_MODULE
+            .get_or_try_init(py, || -> PyResult<Py<PyModule>> {
+                Ok(py
+                    .import(pyo3::intern!(py, "vertebra.server._responses"))?
+                    .unbind())
+            })
+            .map_err(SpecialSubmitError::BeforeSubmit)?
+            .bind(py);
+        let stream_fn = responses_mod
+            .getattr(pyo3::intern!(py, "submit_stream_frame"))
+            .map_err(SpecialSubmitError::BeforeSubmit)?;
+        let tracked_stream = Py::new(
+            py,
+            TrackedSubmit {
+                inner: stream_fn.unbind(),
+                submitted: Arc::clone(&submitted),
+            },
+        )
+        .map_err(SpecialSubmitError::BeforeSubmit)?;
+        kwargs
+            .set_item(pyo3::intern!(py, "stream_submitter"), tracked_stream)
+            .map_err(SpecialSubmitError::BeforeSubmit)?;
+    }
+
+    let dispatch_special_fn = dispatch_mod
+        .getattr(pyo3::intern!(py, "_dispatch_special_return"))
+        .map_err(SpecialSubmitError::BeforeSubmit)?;
+    let res = match dispatch_special_fn.call((raw, request_id, tracked_submit), Some(&kwargs)) {
+        Ok(res) => res,
+        Err(err) => {
+            if submitted.load(Ordering::Acquire) {
+                return Err(SpecialSubmitError::AfterSubmit(err));
+            }
+            return Err(SpecialSubmitError::BeforeSubmit(err));
+        }
+    };
     if res.is(PyBool::new(py, false)) {
         return Ok(SpecialOutcome::NotSpecial);
     }
@@ -129,6 +280,30 @@ pub(super) fn try_submit_native_special<'py>(
         return Ok(SpecialOutcome::SubmittedInline);
     }
     Ok(SpecialOutcome::StreamCoro(res))
+}
+
+pub(super) fn try_submit_native_special<'py>(
+    py: Python<'py>,
+    request_id: u64,
+    default_status: u16,
+    raw: &Bound<'py, PyAny>,
+) -> PyResult<SpecialOutcome<'py>> {
+    match try_submit_native_special_checked(py, request_id, default_status, raw) {
+        Ok(outcome) => Ok(outcome),
+        Err(SpecialSubmitError::BeforeSubmit(err)) => Err(err),
+        Err(SpecialSubmitError::AfterSubmit(err)) => {
+            log_app_exception(
+                py,
+                "Native",
+                &err,
+                AppExceptionContext {
+                    request_id: Some(request_id),
+                    ..AppExceptionContext::default()
+                },
+            );
+            Ok(SpecialOutcome::SubmittedInline)
+        }
+    }
 }
 
 pub(super) fn prepare_native_flushed_response(
@@ -319,30 +494,50 @@ impl ProtocolFinalizer {
                 default_status,
                 error_meta,
             } => {
-                let special =
-                    match try_submit_native_special(py, *request_id, *default_status, ret_val) {
-                        Ok(outcome) => outcome,
-                        Err(err) => {
-                            if let Some((method, path)) = error_meta {
-                                let flushed = prepare_native_error_response_logged(
-                                    py,
-                                    *request_id,
-                                    &err,
-                                    method,
-                                    path.as_str(),
-                                );
-                                ResponseSubmitter::submit_raw_inner(
-                                    py,
-                                    flushed.request_id,
-                                    flushed.status,
-                                    &flushed.headers_raw,
-                                    flushed.body.as_slice(py),
-                                )?;
-                                return Ok(None);
-                            }
-                            return Err(err);
+                let special = match try_submit_native_special_checked(
+                    py,
+                    *request_id,
+                    *default_status,
+                    ret_val,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(SpecialSubmitError::AfterSubmit(err)) => {
+                        let (method, path) = error_meta
+                            .as_ref()
+                            .map_or((None, None), |(m, p)| (Some(*m), Some(p.as_str())));
+                        log_app_exception(
+                            py,
+                            "Native",
+                            &err,
+                            AppExceptionContext {
+                                method,
+                                path,
+                                request_id: Some(*request_id),
+                            },
+                        );
+                        return Ok(None);
+                    }
+                    Err(SpecialSubmitError::BeforeSubmit(err)) => {
+                        if let Some((method, path)) = error_meta {
+                            let flushed = prepare_native_error_response_logged(
+                                py,
+                                *request_id,
+                                &err,
+                                method,
+                                path.as_str(),
+                            );
+                            ResponseSubmitter::submit_raw_inner(
+                                py,
+                                flushed.request_id,
+                                flushed.status,
+                                &flushed.headers_raw,
+                                flushed.body.as_slice(py),
+                            )?;
+                            return Ok(None);
                         }
-                    };
+                        return Err(err);
+                    }
+                };
                 match special {
                     SpecialOutcome::SubmittedInline => return Ok(None),
                     SpecialOutcome::StreamCoro(coro) => return Ok(Some(coro.unbind())),
@@ -671,6 +866,175 @@ def raise_base():
             assert_eq!(base_resp.status, 500);
             assert_eq!(base_resp.headers_raw, ERROR_500_HEADERS_RAW);
             assert_eq!(base_resp.body.as_slice(py), ERROR_500_HANDLER_BODY);
+        });
+    }
+
+    #[test]
+    fn native_finalizer_suppresses_fallback_error_when_special_return_already_submitted() {
+        let guard = crate::transport::lock_test_bridge();
+        let bridge = guard.bridge;
+        let fallback_unary: Arc<std::sync::Mutex<Vec<vertebra_core::bridge::BridgeResponse>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let unary_sink = Arc::clone(&fallback_unary);
+        bridge.set_response_sink(Arc::new(move |resp| {
+            unary_sink.lock().unwrap().push(resp);
+        }));
+
+        Python::attach(|py| {
+            let helper = PyModule::from_code(
+                py,
+                c_str!(
+                    r#"
+import msgspec
+import vertebra.server._dispatch as _dispatch
+import vertebra.server._responses as _responses
+from vertebra.framework.queues.background import BackgroundResponse
+
+class FailingFastpathStruct(msgspec.Struct, frozen=True, gc=False):
+    label: str
+
+    def to_fastpath_tuple(self):
+        raise ValueError("pre-submit failure")
+
+class PostSubmitBaseError(BaseException):
+    pass
+
+def fail_bg_base():
+    raise PostSubmitBaseError("post-submit boom")
+
+def make_pre_submit_error():
+    return FailingFastpathStruct(label="bad")
+
+def make_post_submit_background():
+    return BackgroundResponse(content=b"already-sent", background=fail_bg_base, status_code=202)
+
+def make_post_submit_sync_stream():
+    def _gen():
+        yield b"chunk-1"
+        raise PostSubmitBaseError("mid-stream boom")
+    return (200, [(b"content-type", b"text/plain")], _gen())
+
+submitted_unary = []
+submitted_streams = []
+_orig_submit = _dispatch.submit_response
+_orig_stream = _responses.submit_stream_frame
+
+def install_spies():
+    submitted_unary.clear()
+    submitted_streams.clear()
+    _dispatch.submit_response = submitted_unary.append
+    _responses.submit_stream_frame = lambda *args, **kwargs: submitted_streams.append(args)
+
+def restore_spies():
+    _dispatch.submit_response = _orig_submit
+    _responses.submit_stream_frame = _orig_stream
+"#
+                ),
+                c_str!("test_finalize_special_errors.py"),
+                c_str!("test_finalize_special_errors"),
+            )
+            .expect("compile special error helper");
+
+            helper.getattr("install_spies").unwrap().call0().unwrap();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Failure BEFORE submission must synthesize and submit one fallback error response.
+                let pre_err = helper
+                    .getattr("make_pre_submit_error")
+                    .unwrap()
+                    .call0()
+                    .unwrap();
+                let fin_pre = ProtocolFinalizer::Native {
+                    request_id: 301,
+                    default_status: 200,
+                    error_meta: Some(("GET", "/pre-submit".to_owned())),
+                };
+                assert!(fin_pre.on_return(py, &pre_err).unwrap().is_none());
+                assert_eq!(helper.getattr("submitted_unary").unwrap().len().unwrap(), 0);
+                {
+                    let sent = fallback_unary.lock().unwrap();
+                    assert_eq!(sent.len(), 1);
+                    assert_eq!(sent[0].request_id, 301);
+                    assert_eq!(sent[0].status, 500);
+                }
+                fallback_unary.lock().unwrap().clear();
+
+                // Failure AFTER BackgroundResponse submission must NOT submit a second 500 response.
+                let post_bg = helper
+                    .getattr("make_post_submit_background")
+                    .unwrap()
+                    .call0()
+                    .unwrap();
+                let fin_bg = ProtocolFinalizer::Native {
+                    request_id: 302,
+                    default_status: 200,
+                    error_meta: Some(("POST", "/post-bg".to_owned())),
+                };
+                assert!(fin_bg.on_return(py, &post_bg).unwrap().is_none());
+                assert!(
+                    fallback_unary.lock().unwrap().is_empty(),
+                    "must not synthesize duplicate 500 after special response was submitted"
+                );
+                let py_unary = helper.getattr("submitted_unary").unwrap();
+                assert_eq!(py_unary.len().unwrap(), 1);
+                let bg_resp = py_unary.get_item(0).unwrap();
+                assert_eq!(
+                    bg_resp
+                        .getattr("request_id")
+                        .unwrap()
+                        .extract::<u64>()
+                        .unwrap(),
+                    302
+                );
+                assert_eq!(
+                    bg_resp.getattr("status").unwrap().extract::<u16>().unwrap(),
+                    202
+                );
+                assert_eq!(
+                    bg_resp
+                        .getattr("body")
+                        .unwrap()
+                        .extract::<Vec<u8>>()
+                        .unwrap(),
+                    b"already-sent"
+                );
+
+                // Failure AFTER sync stream headers went out must NOT submit a unary 500 response.
+                let post_stream = helper
+                    .getattr("make_post_submit_sync_stream")
+                    .unwrap()
+                    .call0()
+                    .unwrap();
+                let fin_stream = ProtocolFinalizer::Native {
+                    request_id: 303,
+                    default_status: 200,
+                    error_meta: Some(("GET", "/post-stream".to_owned())),
+                };
+                assert!(fin_stream.on_return(py, &post_stream).unwrap().is_none());
+                assert!(
+                    fallback_unary.lock().unwrap().is_empty(),
+                    "must not synthesize unary 500 after stream headers were sent"
+                );
+                let py_streams = helper.getattr("submitted_streams").unwrap();
+                assert_eq!(py_streams.len().unwrap(), 2);
+                let first_frame = py_streams.get_item(0).unwrap();
+                assert_eq!(
+                    first_frame.get_item(0).unwrap().extract::<u64>().unwrap(),
+                    303
+                );
+                let second_frame = py_streams.get_item(1).unwrap();
+                assert_eq!(
+                    second_frame
+                        .get_item(4)
+                        .unwrap()
+                        .extract::<Vec<u8>>()
+                        .unwrap(),
+                    b"chunk-1"
+                );
+            }));
+            helper.getattr("restore_spies").unwrap().call0().unwrap();
+            if let Err(payload) = result {
+                std::panic::resume_unwind(payload);
+            }
         });
     }
 }

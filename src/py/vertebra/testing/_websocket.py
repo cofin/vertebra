@@ -99,10 +99,11 @@ def _resolve_websocket_mount_recursive(
         full_root_path = f"{parent_root_path}{mount.prefix}"
         if mount.protocol == "asgi":
             return mount, full_root_path, stripped
-        if mount.protocol == "vertebra" and mount.children:
-            nested = _resolve_websocket_mount_recursive(mount.children, stripped, full_root_path)
-            if nested is not None:
-                return nested
+        if mount.protocol == "vertebra":
+            if not mount.children:
+                return None
+            return _resolve_websocket_mount_recursive(mount.children, stripped, full_root_path)
+        return None
     return None
 
 
@@ -187,6 +188,7 @@ class AsyncWebSocketTestSession:
         "_closing",
         "_connect_delivered",
         "_cookie_jar",
+        "_default_timeout",
         "_handshake_future",
         "_incoming",
         "_outgoing",
@@ -209,12 +211,14 @@ class AsyncWebSocketTestSession:
         *,
         cookie_jar: dict[str, str],
         raise_server_exceptions: bool = False,
+        handshake_timeout: float | None = 5.0,
     ) -> None:
         """Initialize an unconnected asynchronous WebSocket session bound to ``app`` and ``scope``."""
         self._app = app
         self._scope = scope
         self._cookie_jar = cookie_jar
         self._raise_server_exceptions = raise_server_exceptions
+        self._default_timeout: float | None = handshake_timeout
         self._incoming: asyncio.Queue[dict[str, Any]] | None = None
         self._outgoing: asyncio.Queue[dict[str, Any]] | None = None
         self._handshake_future: asyncio.Future[_HandshakeOutcome] | None = None
@@ -269,7 +273,11 @@ class AsyncWebSocketTestSession:
         self._handshake_future = loop.create_future()
         self._task = loop.create_task(self._run_app())
         try:
-            outcome = await self._handshake_future
+            outcome = (
+                await self._handshake_future
+                if self._default_timeout is None
+                else await asyncio.wait_for(self._handshake_future, timeout=self._default_timeout)
+            )
         except BaseException:
             await self._finish_task(force_cancel=True)
             raise
@@ -545,8 +553,13 @@ class AsyncWebSocketTestSession:
             self._server_closed = True
             if not self._accepted and handshake is not None and not handshake.done():
                 handshake.set_result(_HandshakeOutcome(kind="close", close_code=code, close_reason=reason))
-            elif outgoing is not None:
-                await outgoing.put({"type": "websocket.close", "code": code, "reason": reason})
+            else:
+                if self._accepted:
+                    self._close_code = code
+                    self._close_reason = reason
+                    self._closed = True
+                if outgoing is not None:
+                    await outgoing.put({"type": "websocket.close", "code": code, "reason": reason})
             return
 
         msg = f"Unsupported ASGI WebSocket message type: {msg_type!r}"

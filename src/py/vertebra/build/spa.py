@@ -5,6 +5,7 @@ import contextlib
 import errno
 import hashlib
 import html
+import logging
 import os
 import re
 import shutil
@@ -24,6 +25,8 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = ("export_static_spa",)
+
+logger = logging.getLogger(__name__)
 
 _RUNTIME_FILE = "vertebra-config.js"
 _HMR_FILE = "vertebra-hmr.js"
@@ -52,6 +55,7 @@ import { dirname, relative, resolve } from "node:path";
 const { entry, outdir, assetBase, sdk, minify, workers = {} } = await Bun.stdin.json();
 const workerExts = ["", ".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs"];
 const workerUrlRe = /new\s+URL\(\s*(["'])(\.{1,2}\/[^"'\\]+)\1\s*,\s*import\.meta\.url\s*\)/g;
+const rewrittenWorkers = new Set();
 const loaderFor = (filePath) => {
   if (filePath.endsWith(".tsx")) return "tsx";
   if (filePath.endsWith(".ts") || filePath.endsWith(".mts") || filePath.endsWith(".cts")) return "ts";
@@ -74,6 +78,7 @@ if (Object.keys(workers).length > 0) {
           const candidate = resolve(baseDir, spec + ext);
           if (Object.hasOwn(workers, candidate)) {
             changed = true;
+            rewrittenWorkers.add(candidate);
             return `new URL(${JSON.stringify(workers[candidate])}, import.meta.url)`;
           }
         }
@@ -99,6 +104,7 @@ console.log(JSON.stringify({
   entry: result.outputs.filter(({ kind }) => kind === "entry-point").map(({ path }) => relative(outdir, path)),
   paths: result.outputs.map(({ path }) => relative(outdir, path)),
   graph: result.metafile.outputs,
+  rewrittenWorkers: Array.from(rewrittenWorkers),
 }));
 """
 _SW_BUN_DRIVER = """
@@ -218,6 +224,7 @@ def export_static_spa(
         aliases = _sdk_aliases(client)
         compiled_workers: list[_CompiledWorker] = []
         worker_urls: dict[str, str] = {}
+        hashed_worker_sources: dict[str, tuple[BuildEntryConfig, str]] = {}
         seen_worker_outputs: set[str] = set()
         for idx, (worker_cfg, worker_source) in enumerate(worker_entries):
             compiled = _compile_worker(
@@ -235,8 +242,12 @@ def export_static_spa(
                 raise ValueError(f"Worker output collides with another worker output: {compiled.rel_path}")
             seen_worker_outputs.add(compiled.rel_path)
             compiled_workers.append(compiled)
-            worker_urls[str(worker_source.resolve())] = f"{asset_base}{compiled.rel_path}"
-        manifest = _bundle(
+            resolved_worker_key = str(worker_source.resolve())
+            worker_urls[resolved_worker_key] = f"{asset_base}{compiled.rel_path}"
+            use_hash = worker_cfg.hash if worker_cfg.hash is not None else (worker_cfg.output is None)
+            if use_hash:
+                hashed_worker_sources[resolved_worker_key] = (worker_cfg, compiled.rel_path)
+        manifest, rewritten_workers = _bundle(
             bun,
             bundle_cwd,
             source,
@@ -246,6 +257,14 @@ def export_static_spa(
             minify=not development,
             workers=worker_urls,
         )
+        for worker_key, (worker_cfg, rel_path) in hashed_worker_sources.items():
+            if worker_key not in rewritten_workers:
+                logger.warning(
+                    "Configured hashed worker entry %r (emitted as %r) was not referenced by any "
+                    "'new URL(..., import.meta.url)' call in browser bundles",
+                    worker_cfg.src,
+                    rel_path,
+                )
         if compiled_workers or sw_entries:
             merged_entries = dict(manifest.entries)
             for compiled in compiled_workers:
@@ -423,7 +442,7 @@ def _bundle(
     *,
     minify: bool,
     workers: Mapping[str, str] | None = None,
-) -> AssetManifest:
+) -> tuple[AssetManifest, frozenset[str]]:
     request = {
         "entry": str(source),
         "outdir": str(stage),
@@ -443,7 +462,8 @@ def _bundle(
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "Bun did not finish the static frontend build")
     metadata = decode_json(result.stdout)
-    return _manifest(stage, metadata)
+    rewritten_workers = frozenset(str(item) for item in metadata.get("rewrittenWorkers", ()))
+    return _manifest(stage, metadata), rewritten_workers
 
 
 def _compile_worker(

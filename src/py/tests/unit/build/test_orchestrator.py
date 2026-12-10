@@ -158,7 +158,7 @@ def test_build_config_load_from_directory_and_vtb_section(tmp_path: Path) -> Non
 
 def test_codegen_only_writes_generated_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """codegen_only() should emit TypeScript, Zod, and manifest artifacts."""
-    app_module = tmp_path / "sample_app.py"
+    app_module = tmp_path / "codegen_only_sample_app.py"
     app_module.write_text(
         textwrap.dedent(
             """
@@ -180,7 +180,7 @@ def test_codegen_only_writes_generated_files(tmp_path: Path, monkeypatch: pytest
     )
     monkeypatch.syspath_prepend(str(tmp_path))
 
-    cfg = BuildConfig(app="sample_app:app", codegen=True, codegen_output="generated")
+    cfg = BuildConfig(app="codegen_only_sample_app:app", codegen=True, codegen_output="generated")
     orch = BuildOrchestrator(tmp_path, config=cfg)
 
     output_dir = orch.codegen_only()

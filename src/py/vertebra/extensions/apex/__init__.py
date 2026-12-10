@@ -18,7 +18,7 @@ from vertebra.extensions.apex.gateway import (
     ApexPolicyDecision,
     ApexPolicyEvaluator,
     ConfirmationGate,
-    OrdsRestTransport,
+    ORDSRestTransport,
 )
 from vertebra.extensions.apex.openapi import (
     ApexOpenAPIGenerator,
@@ -59,9 +59,9 @@ __all__ = (
     "DualityViewSpec",
     "ORDSEndpointSpec",
     "ORDSMCPSynthesizer",
+    "ORDSRestTransport",
     "ORDSTransportProtocol",
     "OracleConnectionLike",
     "OraclePoolLike",
     "OracleSessionManager",
-    "OrdsRestTransport",
 )

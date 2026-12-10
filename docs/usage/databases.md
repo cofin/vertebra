@@ -234,7 +234,7 @@ litestar_app = Litestar(route_handlers=[...], plugins=[plugin])
 | **Spanner** | `spanner` | `SpannerConfig` | GoogleSQL and Spangres, multiplexed sessions, automatic Aborted retry, BatchWrite, Data Boost partitioned Arrow reads, change streams |
 | **Databricks** | `databricks` | `DatabricksConfig` | Databricks SQL warehouses, token providers, zero-copy Arrow cursors |
 | **MongoDB** | `mongodb` | `MongoDBConfig` | Document driver, BSON codecs, Amazon DocumentDB helpers, OIDC auth, streaming BSON-to-Arrow export |
-| **IBM Db2** | `db2` | `Db2Config` | Db2 LUW over DRDA, connection pools, TLS and Kerberos, LOB readers, streaming Arrow, query cancellation |
+| **IBM Db2** | `db2` | `DB2Config` | Db2 LUW over DRDA, connection pools, TLS and Kerberos, LOB readers, streaming Arrow, query cancellation |
 | **Sybase** | `sybase` | `SybaseConfig` | SAP Sybase over TDS 5.0 without FreeTDS or ODBC, TLS, placeholder rewriting, prepared statement cache, streaming Arrow |
 | **Redis** | `redis` | `RedisConfig` | RESP3, atomic pipelines, client-side tracking cache invalidation, Sentinel, Cluster |
 | **Valkey** | `valkey` | `ValkeyConfig` | RESP3 client-side caching, Valkey 9.0 hash-field expiration, redirect capability, Sentinel, Cluster, Memorystore IAM auth |

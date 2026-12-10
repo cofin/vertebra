@@ -28,7 +28,7 @@ __all__ = (
 )
 
 
-class ACPSessionMetadata(msgspec.Struct, frozen=True, kw_only=True):
+class ACPSessionMetadata(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Persistent metadata for one ACP interactive session."""
 
     session_id: str
@@ -53,7 +53,7 @@ class ACPSessionMetadata(msgspec.Struct, frozen=True, kw_only=True):
         return info
 
 
-class ACPSessionPage(msgspec.Struct, frozen=True, kw_only=True):
+class ACPSessionPage(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Cursor-paginated slice of ``ACPSessionMetadata`` records."""
 
     sessions: tuple[ACPSessionMetadata, ...] = ()
@@ -89,32 +89,37 @@ class ACPSessionIndex(Protocol):
 
 
 class MemoryACPSessionIndex:
-    """In-memory owner-scoped ``ACPSessionIndex`` with bounded capacity."""
+    """In-memory owner-scoped ``ACPSessionIndex`` with bounded per-owner capacity."""
 
     def __init__(self, *, max_sessions: int = 4096) -> None:
         self._max_sessions = require_positive_int(max_sessions, "max_sessions")
-        self._entries: OrderedDict[tuple[str, str], ACPSessionMetadata] = OrderedDict()
+        self._entries_by_owner: dict[str, OrderedDict[str, ACPSessionMetadata]] = {}
         self._lock = anyio.Lock()
 
     async def put(self, metadata: ACPSessionMetadata) -> None:
-        """Upsert ``metadata`` and bump recency."""
-        key = (metadata.owner, metadata.session_id)
+        """Upsert ``metadata`` and bump recency within the owner's bounded bucket."""
         async with self._lock:
-            if key in self._entries:
-                self._entries.pop(key)
-            elif len(self._entries) >= self._max_sessions:
-                self._entries.popitem(last=False)
-            self._entries[key] = metadata
+            owner_entries = self._entries_by_owner.setdefault(metadata.owner, OrderedDict())
+            if metadata.session_id in owner_entries:
+                owner_entries.pop(metadata.session_id)
+            elif len(owner_entries) >= self._max_sessions:
+                owner_entries.popitem(last=False)
+            owner_entries[metadata.session_id] = metadata
 
     async def get(self, owner: str, session_id: str) -> ACPSessionMetadata | None:
         """Return stored metadata for ``(owner, session_id)`` or ``None``."""
         async with self._lock:
-            return self._entries.get((owner, session_id))
+            owner_entries = self._entries_by_owner.get(owner)
+            return owner_entries.get(session_id) if owner_entries is not None else None
 
     async def delete(self, owner: str, session_id: str) -> None:
         """Delete stored metadata for ``(owner, session_id)``."""
         async with self._lock:
-            self._entries.pop((owner, session_id), None)
+            owner_entries = self._entries_by_owner.get(owner)
+            if owner_entries is not None:
+                owner_entries.pop(session_id, None)
+                if not owner_entries:
+                    self._entries_by_owner.pop(owner, None)
 
     async def list_sessions(
         self,
@@ -128,11 +133,12 @@ class MemoryACPSessionIndex:
         page_limit = require_positive_int(limit, "limit")
         offset = _decode_offset_cursor(cursor)
         async with self._lock:
-            items = [
-                entry
-                for (entry_owner, _sid), entry in self._entries.items()
-                if entry_owner == owner and (cwd is None or entry.cwd == cwd)
-            ]
+            owner_entries = self._entries_by_owner.get(owner)
+            items = (
+                [entry for entry in owner_entries.values() if cwd is None or entry.cwd == cwd]
+                if owner_entries is not None
+                else []
+            )
         items.sort(key=lambda entry: (entry.updated_at, entry.created_at, entry.session_id), reverse=True)
         sliced = items[offset : offset + page_limit]
         next_cursor = _encode_offset_cursor(offset + page_limit) if offset + page_limit < len(items) else None
@@ -149,7 +155,7 @@ class KVACPSessionIndex:
         self._lock = anyio.Lock()
 
     async def put(self, metadata: ACPSessionMetadata) -> None:
-        """Persist session metadata and add the session ID to the owner's index."""
+        """Persist session metadata, prune expired owner IDs, and refresh the owner index."""
         async with self._lock:
             await self._store.set(
                 self._entry_key(metadata.owner, metadata.session_id),
@@ -157,13 +163,25 @@ class KVACPSessionIndex:
                 expires_in=self._ttl_seconds,
             )
             ids = await self._load_owner_ids(metadata.owner)
-            if metadata.session_id not in ids:
-                ids.append(metadata.session_id)
-                await self._store.set(
-                    self._owner_key(metadata.owner),
-                    encode_json_bytes(ids),
-                    expires_in=self._ttl_seconds,
-                )
+            live_ids: list[str] = []
+            seen: set[str] = set()
+            for sid in ids:
+                if sid in seen:
+                    continue
+                if sid == metadata.session_id:
+                    seen.add(sid)
+                    live_ids.append(sid)
+                    continue
+                if await self._store.get(self._entry_key(metadata.owner, sid)) is not None:
+                    seen.add(sid)
+                    live_ids.append(sid)
+            if metadata.session_id not in seen:
+                live_ids.append(metadata.session_id)
+            await self._store.set(
+                self._owner_key(metadata.owner),
+                encode_json_bytes(live_ids),
+                expires_in=self._ttl_seconds,
+            )
 
     async def get(self, owner: str, session_id: str) -> ACPSessionMetadata | None:
         """Load session metadata from the KV store."""
@@ -178,12 +196,15 @@ class KVACPSessionIndex:
             await self._store.delete(self._entry_key(owner, session_id))
             ids = await self._load_owner_ids(owner)
             if session_id in ids:
-                ids = [sid for sid in ids if sid != session_id]
-                await self._store.set(
-                    self._owner_key(owner),
-                    encode_json_bytes(ids),
-                    expires_in=self._ttl_seconds,
-                )
+                remaining = [sid for sid in ids if sid != session_id]
+                if remaining:
+                    await self._store.set(
+                        self._owner_key(owner),
+                        encode_json_bytes(remaining),
+                        expires_in=self._ttl_seconds,
+                    )
+                else:
+                    await self._store.delete(self._owner_key(owner))
 
     async def list_sessions(
         self,
@@ -193,15 +214,29 @@ class KVACPSessionIndex:
         cursor: str | None = None,
         limit: int = 50,
     ) -> ACPSessionPage:
-        """List owner sessions from the KV store."""
+        """List owner sessions from the KV store while pruning missing or expired entries."""
         page_limit = require_positive_int(limit, "limit")
         offset = _decode_offset_cursor(cursor)
-        ids = await self._load_owner_ids(owner)
-        items: list[ACPSessionMetadata] = []
-        for sid in ids:
-            meta = await self.get(owner, sid)
-            if meta is not None and (cwd is None or meta.cwd == cwd):
-                items.append(meta)
+        async with self._lock:
+            ids = await self._load_owner_ids(owner)
+            live_ids: list[str] = []
+            items: list[ACPSessionMetadata] = []
+            for sid in ids:
+                meta = await self.get(owner, sid)
+                if meta is None:
+                    continue
+                live_ids.append(sid)
+                if cwd is None or meta.cwd == cwd:
+                    items.append(meta)
+            if len(live_ids) != len(ids):
+                if live_ids:
+                    await self._store.set(
+                        self._owner_key(owner),
+                        encode_json_bytes(live_ids),
+                        expires_in=self._ttl_seconds,
+                    )
+                else:
+                    await self._store.delete(self._owner_key(owner))
         items.sort(key=lambda entry: (entry.updated_at, entry.created_at, entry.session_id), reverse=True)
         sliced = items[offset : offset + page_limit]
         next_cursor = _encode_offset_cursor(offset + page_limit) if offset + page_limit < len(items) else None

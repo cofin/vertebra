@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import anyio
+import anyio.abc
 import msgspec
 
 from vertebra.agent.acp.connection import ACPTransport
@@ -229,9 +230,13 @@ class ACPProxyMount:
         params = decoded.get("params")
         if not isinstance(params, dict):
             return raw_frame
-        existing: list[Any] = list(params.get("mcpServers") or ())
-        existing_names = {entry.get("name") for entry in existing if isinstance(entry, Mapping)}
-        existing.extend(server for server in injected if server.get("name") not in existing_names)
+        injected_names = {server.get("name") for server in injected if server.get("name") is not None}
+        existing: list[Any] = [
+            entry
+            for entry in (params.get("mcpServers") or ())
+            if not (isinstance(entry, Mapping) and entry.get("name") in injected_names)
+        ]
+        existing.extend(injected)
         params["mcpServers"] = existing
         with self.telemetry.span_rpc("acp", f"proxy/{method}"):
             pass

@@ -24,6 +24,15 @@ const SHM_CACHE_PROBE_STEPS: usize = 16;
 const SHM_CACHE_MAX_BUSY_RETRIES: u32 = 64;
 const VAL_FLAG_ARENA: u32 = 1 << 9;
 
+#[cfg(test)]
+type BusyBackoffCallback = Box<dyn FnMut(u32)>;
+
+#[cfg(test)]
+thread_local! {
+    static BUSY_BACKOFF_HOOK: std::cell::RefCell<Option<BusyBackoffCallback>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 const _: () = assert!(SHM_CACHE_MAGIC > MAX_SHM_CACHE_CAPACITY);
 
 #[repr(C, align(64))]
@@ -848,21 +857,33 @@ impl SharedCache {
         key_bytes == expected
     }
 
-    fn select_clock_victim(&self, start_idx: usize, max_probes: usize, mask: usize) -> usize {
+    fn select_clock_victim(
+        &self,
+        start_idx: usize,
+        max_probes: usize,
+        mask: usize,
+    ) -> Option<usize> {
+        let mut fallback: Option<usize> = None;
         for _ in 0..2 {
             for step in 0..max_probes {
                 let idx = (start_idx + step) & mask;
                 let slot = self.slot(idx);
+                if (slot.seq.load(Ordering::Acquire) & 1) != 0 {
+                    continue;
+                }
+                if fallback.is_none() {
+                    fallback = Some(idx);
+                }
                 let cf = slot.clock_and_flags.load(Ordering::Relaxed);
                 if (cf & CLOCK_REF_BIT) != 0 {
                     slot.clock_and_flags
                         .fetch_and(!CLOCK_REF_BIT, Ordering::Relaxed);
                 } else {
-                    return idx;
+                    return Some(idx);
                 }
             }
         }
-        start_idx
+        fallback
     }
 
     pub fn attach_lease_table(&self, table: Arc<ShmLeaseTable>) {
@@ -1160,21 +1181,29 @@ impl SharedCache {
             }
 
             if existing_match.is_none() && saw_busy {
-                busy_retries += 1;
-                if busy_retries > SHM_CACHE_MAX_BUSY_RETRIES {
-                    return false;
+                if busy_retries < SHM_CACHE_MAX_BUSY_RETRIES {
+                    busy_retries += 1;
+                    Self::backoff_busy_writer(busy_retries);
+                    continue;
                 }
-                Self::backoff_busy_writer(busy_retries);
-                continue;
+                // Treat persistently busy slots (for example, from a killed writer) as
+                // unreadable so `set` can still land in another slot in the probe window.
+            } else {
+                busy_retries = 0;
             }
-            busy_retries = 0;
 
             let (target_idx, expected_seq, is_eviction) = if let Some((idx, seq)) = existing_match {
                 (idx, seq, false)
             } else if let Some((idx, seq)) = first_reusable {
                 (idx, seq, false)
             } else {
-                let chosen = self.select_clock_victim(start_idx, max_probes, mask);
+                let Some(chosen) = self.select_clock_victim(start_idx, max_probes, mask) else {
+                    if saw_busy && busy_retries >= SHM_CACHE_MAX_BUSY_RETRIES {
+                        return false;
+                    }
+                    std::hint::spin_loop();
+                    continue;
+                };
                 let seq = self.slot(chosen).seq.load(Ordering::Acquire);
                 if (seq & 1) != 0 {
                     std::hint::spin_loop();
@@ -1217,6 +1246,12 @@ impl SharedCache {
 
     #[inline]
     fn backoff_busy_writer(retry: u32) {
+        #[cfg(test)]
+        BUSY_BACKOFF_HOOK.with(|hook| {
+            if let Some(cb) = hook.borrow_mut().as_mut() {
+                cb(retry);
+            }
+        });
         if retry <= 8 {
             std::thread::yield_now();
         } else {
@@ -1374,7 +1409,10 @@ impl SharedCache {
             } else if !evict {
                 return false;
             } else {
-                let chosen = self.select_clock_victim(start_idx, max_probes, mask);
+                let Some(chosen) = self.select_clock_victim(start_idx, max_probes, mask) else {
+                    std::hint::spin_loop();
+                    continue;
+                };
                 let seq = self.slot(chosen).seq.load(Ordering::Acquire);
                 if (seq & 1) != 0 {
                     std::hint::spin_loop();
@@ -1676,7 +1714,10 @@ impl SharedCache {
             let (target_idx, expected_seq, is_eviction) = if let Some((idx, seq)) = first_reusable {
                 (idx, seq, false)
             } else {
-                let chosen = self.select_clock_victim(start_idx, max_probes, mask);
+                let Some(chosen) = self.select_clock_victim(start_idx, max_probes, mask) else {
+                    std::hint::spin_loop();
+                    continue;
+                };
                 let seq = self.slot(chosen).seq.load(Ordering::Acquire);
                 if (seq & 1) != 0 {
                     std::hint::spin_loop();
@@ -2070,6 +2111,65 @@ mod tests {
         );
     }
 
+    struct BusyBackoffHookGuard;
+
+    impl BusyBackoffHookGuard {
+        fn install(cb: impl FnMut(u32) + 'static) -> Self {
+            BUSY_BACKOFF_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(cb));
+            });
+            Self
+        }
+    }
+
+    impl Drop for BusyBackoffHookGuard {
+        fn drop(&mut self) {
+            BUSY_BACKOFF_HOOK.with(|hook| {
+                *hook.borrow_mut() = None;
+            });
+        }
+    }
+
+    fn run_while_slot_busy<T: Send + 'static>(
+        cache: &Arc<SharedCache>,
+        bucket: usize,
+        next_bucket: usize,
+        op: impl FnOnce(Arc<SharedCache>) -> T + Send + 'static,
+    ) -> T {
+        let slot = cache.slot(bucket);
+        let seq = slot.seq.load(Ordering::Acquire);
+        assert_eq!(seq & 1, 0, "bucket must start unlocked");
+        let odd_seq = seq.wrapping_add(1);
+        slot.seq.store(odd_seq, Ordering::Release);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel::<()>();
+        let worker_cache = Arc::clone(cache);
+        let handle = std::thread::spawn(move || {
+            let mut signalled = false;
+            let _guard = BusyBackoffHookGuard::install(move |retry| {
+                if !signalled && retry == 1 {
+                    signalled = true;
+                    entered_tx.send(()).expect("signal busy backoff entry");
+                    unlock_rx.recv().expect("wait for slot unlock");
+                }
+            });
+            op(worker_cache)
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("caller must enter busy backoff while slot is locked");
+        assert_eq!(
+            cache.slot(next_bucket).seq.load(Ordering::Acquire),
+            0,
+            "next slot must remain untouched while writer holds the bucket"
+        );
+        SharedCache::unlock_slot(cache.slot(bucket), odd_seq);
+        unlock_tx.send(()).expect("release caller after unlock");
+        handle.join().expect("caller thread joined")
+    }
+
     #[test]
     fn busy_slot_waits_for_writer_without_inserting_duplicate_key() {
         let req_size = SharedCache::required_size(16, 0);
@@ -2089,24 +2189,42 @@ mod tests {
         assert!(cache.set(b"counter", b"10", None));
         let bucket = (SharedCache::compute_key_hash(b"counter") as usize) & 15;
         let next_bucket = (bucket + 1) & 15;
-        let slot = cache.slot(bucket);
-        let seq = slot.seq.load(Ordering::Acquire);
-        let odd_seq = seq.wrapping_add(1);
-        slot.seq.store(odd_seq, Ordering::Release);
 
-        let unlocker_cache = Arc::clone(&cache);
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            SharedCache::unlock_slot(unlocker_cache.slot(bucket), odd_seq);
+        // `incr` waits for the busy writer and updates the existing slot in place.
+        let incr_val = run_while_slot_busy(&cache, bucket, next_bucket, |c| {
+            c.incr(b"counter", 5).unwrap()
         });
-
-        assert_eq!(cache.incr(b"counter", 5).unwrap(), 15);
-        handle.join().unwrap();
-
+        assert_eq!(incr_val, 15);
         assert_eq!(cache.get(b"counter").as_deref(), Some(&b"15"[..]));
         assert_eq!(cache.slot(next_bucket).seq.load(Ordering::Acquire), 0);
-        assert!(!cache.add(b"counter", b"99", None, true));
 
+        // `set` waits for the busy writer and overwrites the existing slot in place.
+        let set_ok = run_while_slot_busy(&cache, bucket, next_bucket, |c| {
+            c.set(b"counter", b"25", None)
+        });
+        assert!(set_ok);
+        assert_eq!(cache.get(b"counter").as_deref(), Some(&b"25"[..]));
+        assert_eq!(cache.slot(next_bucket).seq.load(Ordering::Acquire), 0);
+
+        // `add` on a live busy key waits and rejects duplicate insertion.
+        let add_live_ok = run_while_slot_busy(&cache, bucket, next_bucket, |c| {
+            c.add(b"counter", b"99", None, true)
+        });
+        assert!(!add_live_ok);
+        assert_eq!(cache.get(b"counter").as_deref(), Some(&b"25"[..]));
+        assert_eq!(cache.slot(next_bucket).seq.load(Ordering::Acquire), 0);
+
+        // `add` on an expired busy key waits, then reclaims the slot in place and succeeds.
+        cache.set_slot_expiry_for_test(bucket, 1);
+        let add_expired_ok = run_while_slot_busy(&cache, bucket, next_bucket, |c| {
+            c.add(b"counter", b"30", None, true)
+        });
+        assert!(add_expired_ok);
+        assert_eq!(cache.get(b"counter").as_deref(), Some(&b"30"[..]));
+        assert_eq!(cache.slot(next_bucket).seq.load(Ordering::Acquire), 0);
+
+        // Permanently stuck slot (simulating a killed writer): `add` and `incr` fail cleanly
+        // without creating duplicates, while `set` skips the stuck slot and lands in another slot.
         let stuck_seq = cache.slot(bucket).seq.load(Ordering::Acquire);
         let stuck_odd = stuck_seq.wrapping_add(1);
         cache.slot(bucket).seq.store(stuck_odd, Ordering::Release);
@@ -2114,10 +2232,99 @@ mod tests {
             cache.incr(b"counter", 1).err(),
             Some(BrokerError::PoolExhausted)
         );
-        assert!(!cache.set(b"counter", b"20", None));
         assert!(!cache.add(b"counter", b"20", None, true));
         assert_eq!(cache.slot(next_bucket).seq.load(Ordering::Acquire), 0);
+
+        assert!(cache.set(b"counter", b"40", None));
+        assert_ne!(cache.slot(next_bucket).seq.load(Ordering::Acquire), 0);
+        assert_eq!(cache.get(b"counter").as_deref(), Some(&b"40"[..]));
+
+        // Even when every other slot in the probe window is live, `set` evicts a live non-stuck
+        // victim instead of spinning forever on the stuck slot.
+        for i in 0..32usize {
+            let k = format!("fill-{i}");
+            assert!(cache.set(k.as_bytes(), b"v", None));
+        }
+        assert!(cache.set(b"after-full", b"landed", None));
+        assert_eq!(cache.get(b"after-full").as_deref(), Some(&b"landed"[..]));
+
         SharedCache::unlock_slot(cache.slot(bucket), stuck_odd);
+    }
+
+    #[test]
+    fn concurrent_set_same_key_never_creates_duplicate_slots() {
+        let cap = 64u32;
+        let req_size = SharedCache::required_size(cap, 0);
+        let region = ShmRegion::create(req_size).unwrap();
+        let cache = Arc::new(
+            SharedCache::from_region_at_offset(
+                Arc::new(region),
+                0,
+                cap,
+                SHM_CACHE_MAX_VALUE_BYTES,
+                0,
+                true,
+            )
+            .unwrap(),
+        );
+
+        let keys: Vec<Vec<u8>> = (0..8)
+            .map(|i| format!("hot-key-{i}").into_bytes())
+            .collect();
+        let threads = 8usize;
+        let iters = 100usize;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+
+        std::thread::scope(|s| {
+            for tid in 0..threads {
+                let c = Arc::clone(&cache);
+                let b = Arc::clone(&barrier);
+                let keys_ref = &keys;
+                s.spawn(move || {
+                    b.wait();
+                    for iter in 0..iters {
+                        for key in keys_ref {
+                            let val = format!("t{tid}-{iter}");
+                            assert!(c.set(key, val.as_bytes(), None));
+                        }
+                    }
+                });
+            }
+        });
+
+        let now = monotonic_now_ns();
+        for key in &keys {
+            let hash = SharedCache::compute_key_hash(key);
+            let start_idx = (hash as usize) & ((cap as usize) - 1);
+            let max_probes = SHM_CACHE_PROBE_STEPS.min(cap as usize);
+            let mut probe_matches = 0usize;
+            for step in 0..max_probes {
+                let idx = (start_idx + step) & ((cap as usize) - 1);
+                if let CacheSlotSnapshot::Occupied {
+                    key_hash,
+                    expiry_ns,
+                    key_len,
+                    key_words,
+                    val_len,
+                    arena_ticket,
+                    ..
+                } = cache.read_slot_snapshot(cache.slot(idx))
+                    && key_hash == hash
+                    && SharedCache::key_words_eq(&key_words, key_len, key)
+                    && cache.is_snapshot_live(expiry_ns, now, val_len, arena_ticket)
+                {
+                    probe_matches += 1;
+                }
+            }
+            assert_eq!(
+                probe_matches,
+                1,
+                "expected exactly one live slot in probe window for {:?}",
+                String::from_utf8_lossy(key)
+            );
+            let val = cache.get(key).expect("key must remain readable");
+            assert!(val.starts_with(b"t"));
+        }
     }
 
     #[test]

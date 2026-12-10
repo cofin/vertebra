@@ -209,7 +209,7 @@ class ACPConfigOptionValue(msgspec.Struct, frozen=True, gc=False, kw_only=True, 
     description: str | None = None
 
 
-class ACPConfigOption(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
+class ACPConfigOption(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
     """Session configuration option advertised in ``session/new`` and ``config_option_update``."""
 
     id: str
@@ -237,7 +237,7 @@ class ACPAvailableCommand(msgspec.Struct, frozen=True, gc=False, kw_only=True, o
     input_hint: str | None = None
 
 
-class ACPMCPServerConfig(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
+class ACPMCPServerConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True, omit_defaults=True):
     """Client-supplied MCP server descriptor passed in ``session/new`` or ``session/load``."""
 
     name: str
@@ -290,7 +290,7 @@ class ACPSessionUpdate(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=
     updated_at: str | None = msgspec.field(default=None, name="updatedAt")
 
 
-class ACPMCPServerPolicy(msgspec.Struct, frozen=True, kw_only=True):
+class ACPMCPServerPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Fail-closed policy governing client-supplied ``mcpServers`` attachments."""
 
     allow_http: bool = False

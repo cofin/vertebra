@@ -31,8 +31,8 @@ fn shared_grants() -> Option<&'static SharedGrantTable> {
 /// writes it to the region named by `VERTEBRA_REALTIME_GRANTS`. Returns `True` when the grant is
 /// stored and `False` when the store is full or already holds the digest.
 ///
-/// Both paths are a short lock or a lock-free probe with one bounded copy, so the call keeps
-/// the GIL.
+/// The embedded bridge path takes a short lock and keeps the GIL; the shared-memory path releases
+/// the GIL via `py.detach` so backing off on a busy cache slot never stalls other Python threads.
 ///
 /// # Errors
 ///
@@ -83,7 +83,7 @@ pub fn realtime_grant_put(
     };
     let table = shared_grants()
         .ok_or_else(|| PyRuntimeError::new_err("no Vertebra ingress grant store is reachable"))?;
-    Ok(table.put(&record, unix_now_ms()) == GrantPut::Stored)
+    Ok(py.detach(|| table.put(&record, unix_now_ms())) == GrantPut::Stored)
 }
 
 /// Add the realtime functions to the `_vertebra` module.

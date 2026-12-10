@@ -13,7 +13,12 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 import anyio
 import msgspec
 
-from vertebra.framework.stores import ExpirableStoreProtocol, KeyValueStoreProtocol
+from vertebra.framework.stores import (
+    AtomicKeyValueStoreProtocol,
+    ExpirableStoreProtocol,
+    KeyValueStoreProtocol,
+    NamespacedStore,
+)
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_string
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -122,7 +127,11 @@ class RefreshTokenRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     tenant_id: str | None = None
     security_epoch: int = 0
     scopes: tuple[str, ...] = ()
+    roles: tuple[str, ...] = ()
+    email: str | None = None
+    auth_time: datetime | None = None
     amr: tuple[str, ...] = ()
+    security_traits: tuple[str, ...] = ()
     rotated_at: datetime | None = None
     revoked_at: datetime | None = None
     replaced_by_id: str | None = None
@@ -144,6 +153,9 @@ class RefreshTokenRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         if self.tenant_id is not None and not _is_strict_text(self.tenant_id):
             msg = "RefreshTokenRecord.tenant_id must be non-empty strict text when set"
             raise ValueError(msg)
+        if self.email is not None and not _is_strict_text(self.email):
+            msg = "RefreshTokenRecord.email must be non-empty strict text when set"
+            raise ValueError(msg)
         if self.replaced_by_id is not None and not _is_strict_text(self.replaced_by_id):
             msg = "RefreshTokenRecord.replaced_by_id must be non-empty strict text when set"
             raise ValueError(msg)
@@ -158,11 +170,13 @@ class RefreshTokenRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         if expires_utc <= issued_utc:
             msg = "RefreshTokenRecord.expires_at must be strictly after issued_at"
             raise ValueError(msg)
+        auth_time_utc = _aware_utc(self.auth_time) if self.auth_time is not None else None
         rotated_utc = _aware_utc(self.rotated_at) if self.rotated_at is not None else None
         revoked_utc = _aware_utc(self.revoked_at) if self.revoked_at is not None else None
 
         msgspec.structs.force_setattr(self, "issued_at", issued_utc)
         msgspec.structs.force_setattr(self, "expires_at", expires_utc)
+        msgspec.structs.force_setattr(self, "auth_time", auth_time_utc)
         msgspec.structs.force_setattr(self, "rotated_at", rotated_utc)
         msgspec.structs.force_setattr(self, "revoked_at", revoked_utc)
 
@@ -174,12 +188,28 @@ class RefreshTokenRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             msg = "RefreshTokenRecord.scopes must contain non-empty strict text entries"
             raise ValueError(msg)
 
+        raw_roles: Any = self.roles
+        if not isinstance(raw_roles, tuple):
+            raw_roles = tuple(raw_roles)
+            msgspec.structs.force_setattr(self, "roles", raw_roles)
+        if any(not isinstance(item, str) or not _is_strict_text(item) for item in raw_roles):
+            msg = "RefreshTokenRecord.roles must contain non-empty strict text entries"
+            raise ValueError(msg)
+
         raw_amr: Any = self.amr
         if not isinstance(raw_amr, tuple):
             raw_amr = tuple(raw_amr)
             msgspec.structs.force_setattr(self, "amr", raw_amr)
         if any(not isinstance(item, str) or not _is_strict_text(item) for item in raw_amr):
             msg = "RefreshTokenRecord.amr must contain non-empty strict text entries"
+            raise ValueError(msg)
+
+        raw_traits: Any = self.security_traits
+        if not isinstance(raw_traits, tuple):
+            raw_traits = tuple(raw_traits)
+            msgspec.structs.force_setattr(self, "security_traits", raw_traits)
+        if any(not isinstance(item, str) or not _is_strict_text(item) for item in raw_traits):
+            msg = "RefreshTokenRecord.security_traits must contain non-empty strict text entries"
             raise ValueError(msg)
 
     def __repr__(self) -> str:
@@ -313,20 +343,20 @@ class MemoryRefreshTokenStore:
             if record is None:
                 return RefreshRotationResult(outcome=RefreshRotationOutcome.INVALID)
 
-            if record.rotated_at is not None or record.replaced_by_id is not None:
-                self._revoke_family_locked(record.family_id, now_utc, min_expires_at=record.expires_at)
-                return RefreshRotationResult(
-                    outcome=RefreshRotationOutcome.REPLAY_DETECTED,
-                    prior_record=record,
-                    family_revoked=True,
-                )
-
             if record.revoked_at is not None or record.family_id in self._revoked_families:
                 self._ensure_family_revoked_locked(record.family_id, record.expires_at)
                 if record.revoked_at is None:
                     self._by_hash[token_hash] = msgspec.structs.replace(record, revoked_at=now_utc)
                 return RefreshRotationResult(
                     outcome=RefreshRotationOutcome.REVOKED,
+                    prior_record=record,
+                    family_revoked=True,
+                )
+
+            if record.rotated_at is not None or record.replaced_by_id is not None:
+                self._revoke_family_locked(record.family_id, now_utc, min_expires_at=record.expires_at)
+                return RefreshRotationResult(
+                    outcome=RefreshRotationOutcome.REPLAY_DETECTED,
                     prior_record=record,
                     family_revoked=True,
                 )
@@ -448,7 +478,15 @@ class MemoryRefreshTokenStore:
 
 
 class KVRefreshTokenStore:
-    """``RefreshTokenStore`` persisted over any ``KeyValueStoreProtocol`` backend."""
+    """``RefreshTokenStore`` persisted over any ``KeyValueStoreProtocol`` backend.
+
+    When the backing store implements ``AtomicKeyValueStoreProtocol`` (including
+    ``MemoryStore``, ``RedisStore``, ``ValkeyStore``, ``SQLSpecStore``, and
+    ``NamespacedStore`` wrapping an atomic store), cross-process single-use rotation
+    atomicity is enforced via ``set_if_absent`` on ``{key_prefix}:used:{token_hash}``
+    before persisting the replacement record. Backing stores that do not implement
+    ``AtomicKeyValueStoreProtocol`` fall back to the in-process ``anyio.Lock``.
+    """
 
     __slots__ = ("_clock", "_default_ttl", "_key_prefix", "_lock", "_store")
 
@@ -532,18 +570,6 @@ class KVRefreshTokenStore:
             if record is None:
                 return RefreshRotationResult(outcome=RefreshRotationOutcome.INVALID)
 
-            if record.rotated_at is not None or record.replaced_by_id is not None:
-                await self._revoke_family_locked(
-                    record.family_id,
-                    now_utc,
-                    known_records={token_hash: record},
-                )
-                return RefreshRotationResult(
-                    outcome=RefreshRotationOutcome.REPLAY_DETECTED,
-                    prior_record=record,
-                    family_revoked=True,
-                )
-
             family_revoked = await self._store.exists(self._family_revoked_key(record.family_id))
             if record.revoked_at is not None or family_revoked:
                 if not family_revoked:
@@ -565,6 +591,18 @@ class KVRefreshTokenStore:
                     family_revoked=True,
                 )
 
+            if record.rotated_at is not None or record.replaced_by_id is not None:
+                await self._revoke_family_locked(
+                    record.family_id,
+                    now_utc,
+                    known_records={token_hash: record},
+                )
+                return RefreshRotationResult(
+                    outcome=RefreshRotationOutcome.REPLAY_DETECTED,
+                    prior_record=record,
+                    family_revoked=True,
+                )
+
             if record.expires_at <= now_utc:
                 return RefreshRotationResult(
                     outcome=RefreshRotationOutcome.EXPIRED,
@@ -576,6 +614,24 @@ class KVRefreshTokenStore:
             if await self._store.exists(replacement_key):
                 msg = "Replacement refresh token hash already exists in store"
                 raise ValueError(msg)
+
+            if isinstance(self._store, AtomicKeyValueStoreProtocol) and _supports_atomic_claim(self._store):
+                claimed = await self._store.set_if_absent(
+                    self._used_key(token_hash),
+                    replacement.token_id.encode("utf-8"),
+                    expires_in=self._ttl_for(record.expires_at, now=now_utc),
+                )
+                if not claimed:
+                    await self._revoke_family_locked(
+                        record.family_id,
+                        now_utc,
+                        known_records={token_hash: record},
+                    )
+                    return RefreshRotationResult(
+                        outcome=RefreshRotationOutcome.REPLAY_DETECTED,
+                        prior_record=record,
+                        family_revoked=True,
+                    )
 
             updated_prior = msgspec.structs.replace(
                 record,
@@ -648,6 +704,9 @@ class KVRefreshTokenStore:
 
     def _token_key(self, token_hash: str) -> str:
         return f"{self._key_prefix}:t:{token_hash}"
+
+    def _used_key(self, token_hash: str) -> str:
+        return f"{self._key_prefix}:used:{token_hash}"
 
     def _family_revoked_key(self, family_id: str) -> str:
         family_digest = hashlib.sha256(family_id.encode("utf-8")).hexdigest()
@@ -840,6 +899,14 @@ class SQLSpecRefreshTokenStore(KVRefreshTokenStore):
     async def create_table(self) -> None:
         """Create the backing SQLSpec refresh-token table and expiry index if absent."""
         await self._store.create_table()
+
+
+def _supports_atomic_claim(store: KeyValueStoreProtocol) -> bool:
+    """Return True when ``store`` (unwrapping nested ``NamespacedStore`` views) supports atomic claims."""
+    current: Any = store
+    while isinstance(current, NamespacedStore):
+        current = current.store
+    return isinstance(current, AtomicKeyValueStoreProtocol)
 
 
 def _is_strict_text(value: str) -> bool:

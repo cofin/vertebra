@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import os
+import subprocess
 import sys
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
@@ -16,14 +18,14 @@ from vertebra import Vertebra
 from vertebra.agent.acp.connection import create_memory_acp_pair
 from vertebra.agent.acp.models import ACPConfig
 from vertebra.agent.acp.service import ACPService
-from vertebra.agent.acp.stdio import run_acp_stdio_server
+from vertebra.agent.acp.stdio import StdioACPTransport, run_acp_stdio_server
 from vertebra.agent.acp.stdio_bridge import run_acp_stdio_bridge_async
 from vertebra.agent.agents import Agent, AgentMessage
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import AgentRuntime, ModelDelta
-from vertebra.agent.stdio import is_acp_initialize_frame, run_agent_stdio
+from vertebra.agent.stdio import _PrefixedBinaryStream, is_acp_initialize_frame, run_agent_stdio
 from vertebra.cli import cli
 from vertebra.cli.ai.bridge import run_stdio_bridge
 from vertebra.typing import ImproperConfigurationError
@@ -138,18 +140,57 @@ async def test_run_acp_stdio_server_direct() -> None:
 
 
 @pytest.mark.parametrize(
-    "bad_flags",
+    ("bad_flags", "needs_file"),
     [
-        ["--stdio", "--worker-only"],
-        ["--stdio", "--oneshot-job", "job1"],
-        ["--stdio", "--mount", "/sub=pkg:app"],
+        (["--stdio", "--worker-only"], None),
+        (["--stdio", "--oneshot-job", "job1"], None),
+        (["--stdio", "--payload", "{}"], None),
+        (["--stdio", "--mount", "/sub=pkg:app"], None),
+        (["--stdio", "--tls-cert"], "cert.pem"),
+        (["--stdio", "--tls-key"], "key.pem"),
+        (["--stdio", "--with-workers"], None),
+        (["--stdio", "--workers", "2"], None),
+        (["--stdio", "--zpages"], None),
+        (["--stdio", "--zpages-token", "secret"], None),
+        (["--stdio", "--health-host", "127.0.0.1"], None),
+        (["--stdio", "--health-port", "8081"], None),
+        (["--stdio", "--concurrency", "4"], None),
+        (["--stdio", "--queues", "default"], None),
+        (["--stdio", "--lane-concurrency", "default=2"], None),
+        (["--stdio", "--config"], "cfg.toml"),
     ],
-    ids=["worker-only", "oneshot-job", "mount"],
+    ids=[
+        "worker-only",
+        "oneshot-job",
+        "payload",
+        "mount",
+        "tls-cert",
+        "tls-key",
+        "with-workers",
+        "workers",
+        "zpages",
+        "zpages-token",
+        "health-host",
+        "health-port",
+        "concurrency",
+        "queues",
+        "lane-concurrency",
+        "config",
+    ],
 )
-def test_vtb_run_stdio_rejects_incompatible_flags(bad_flags: list[str]) -> None:
-    """vtb run --stdio rejects mutually exclusive server/worker flags with exit code 2."""
+def test_vtb_run_stdio_rejects_incompatible_flags(
+    bad_flags: list[str],
+    needs_file: str | None,
+    tmp_path: Path,
+) -> None:
+    """vtb run --stdio rejects mutually exclusive server/worker/TLS flags with exit code 2."""
+    args = ["run", "demo:app", *bad_flags]
+    if needs_file is not None:
+        fixture_file = tmp_path / needs_file
+        fixture_file.write_text("placeholder", encoding="utf-8")
+        args.append(str(fixture_file))
     runner = CliRunner()
-    res = runner.invoke(cli, ["run", "demo:app", *bad_flags])
+    res = runner.invoke(cli, args)
     assert res.exit_code == 2
     assert "--stdio" in res.output
 
@@ -229,3 +270,205 @@ def test_vtb_ai_acp_connect_cli_runs_prompt_over_subprocess(
     payload = decode_json(res.output.encode("utf-8"))
     assert payload["text"] == "cli-reply"
     assert payload["result"]["stopReason"] == "end_turn"
+
+
+@pytest.mark.anyio
+async def test_acp_stdio_bridge_drains_inflight_responses_without_close_send() -> None:
+    """WebSocket-like transports lacking close_send drain pending request responses before closing."""
+
+    class _NoHalfCloseTransport:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        async def send(self, payload: bytes) -> None:
+            await self._inner.send(payload)
+
+        async def receive(self) -> AsyncIterator[bytes]:
+            async for frame in self._inner.receive():
+                yield frame
+
+        async def aclose(self) -> None:
+            await self._inner.aclose()
+
+    client_t, server_t = create_memory_acp_pair()
+    ws_like = _NoHalfCloseTransport(client_t)
+
+    async def delayed_server() -> None:
+        async for raw in server_t.receive():
+            req = decode_json(raw)
+            await anyio.sleep(0.05)
+            await server_t.send(
+                encode_json_bytes({"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": 1}})
+            )
+            break
+
+    out = io.StringIO()
+    with anyio.fail_after(2.0):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(delayed_server)
+            await run_acp_stdio_bridge_async(
+                url="wss://agent.example.com/acp",
+                stdin=io.StringIO('{"jsonrpc":"2.0","id":42,"method":"initialize","params":{"protocolVersion":1}}\n'),
+                stdout=out,
+                transport=ws_like,
+                drain_timeout_s=2.0,
+            )
+
+    decoded = decode_json(out.getvalue().strip().encode("utf-8"))
+    assert decoded["id"] == 42
+    assert decoded["result"] == {"protocolVersion": 1}
+
+
+def test_prefixed_binary_stream_readinto_prefers_read1() -> None:
+    """_PrefixedBinaryStream.readinto delegates to underlying.read1 to avoid blocking on pipes."""
+
+    class _Read1Stream:
+        def __init__(self, chunk: bytes) -> None:
+            self._chunk = chunk
+            self.read1_calls = 0
+            self.read_calls = 0
+
+        def read1(self, size: int) -> bytes:
+            self.read1_calls += 1
+            data, self._chunk = self._chunk[:size], self._chunk[size:]
+            return data
+
+        def read(self, _size: int) -> bytes:
+            self.read_calls += 1
+            raise AssertionError("read() must not be called when read1() is available")
+
+    underlying = _Read1Stream(b"second-frame\n")
+    stream = _PrefixedBinaryStream(b"first-frame\n", underlying)
+    buf = bytearray(64)
+
+    n1 = stream.readinto(buf)
+    assert bytes(buf[:n1]) == b"first-frame\n"
+    assert underlying.read1_calls == 0
+
+    n2 = stream.readinto(buf)
+    assert bytes(buf[:n2]) == b"second-frame\n"
+    assert underlying.read1_calls == 1
+    assert underlying.read_calls == 0
+
+
+@pytest.mark.anyio
+async def test_stdio_bounded_readline_rejects_oversized_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    """StdioACPTransport, run_agent_stdio, and run_acp_stdio_bridge_async enforce bounded line reads."""
+    valid_init = encode_json_bytes(
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}
+    )
+    oversized = b'{"jsonrpc":"2.0","id":9,"method":"ping","params":{"pad":"' + (b"x" * 256) + b'"}}'
+    raw_bytes = oversized + b"\n" + valid_init + b"\n"
+
+    fake_stdin = io.TextIOWrapper(io.BytesIO(raw_bytes), encoding="utf-8")
+    monkeypatch.setattr(sys, "stdin", fake_stdin)
+
+    transport = StdioACPTransport(max_message_bytes=128)
+    frames = [frame async for frame in transport.receive()]
+    assert len(frames) == 2
+    assert len(frames[0]) > 128
+    assert frames[1].strip() == valid_init
+
+    fake_stdin_2 = io.TextIOWrapper(io.BytesIO(oversized + b"\n"), encoding="utf-8")
+    monkeypatch.setattr(sys, "stdin", fake_stdin_2)
+    dual_app = Vertebra(
+        plugins=[
+            AgentPlugin(
+                AgentPluginConfig(
+                    runtime=AgentRuntime(agent=Agent(name="bounded"), model_provider=_EchoProvider()),
+                    acp=ACPConfig(agent_name="bounded"),
+                )
+            )
+        ]
+    )
+    err_frames: list[bytes] = []
+
+    async def capture_err(data: bytes) -> None:
+        err_frames.append(data)
+
+    assert await run_agent_stdio(dual_app, stdout=capture_err, max_message_bytes=128) == 1
+    assert decode_json(err_frames[0])["error"]["code"] == -32600
+
+    client_t, server_t = create_memory_acp_pair()
+    acp_service = ACPService(
+        runtime=AgentRuntime(agent=Agent(name="bounded-bridge"), model_provider=_EchoProvider()),
+        config=ACPConfig(agent_name="bounded-bridge"),
+    )
+    bridge_out = io.StringIO()
+    bridge_in = io.StringIO(raw_bytes.decode("utf-8"))
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(acp_service.serve_connection, server_t)
+        await run_acp_stdio_bridge_async(
+            url="wss://agent.example.com/acp",
+            stdin=bridge_in,
+            stdout=bridge_out,
+            transport=client_t,
+            max_message_bytes=128,
+        )
+    out_lines = [line for line in bridge_out.getvalue().splitlines() if line.strip()]
+    assert len(out_lines) == 2
+    assert decode_json(out_lines[0].encode("utf-8"))["error"]["code"] == -32600
+    assert decode_json(out_lines[1].encode("utf-8"))["result"]["agentInfo"]["name"] == "bounded-bridge"
+
+
+def test_vtb_run_stdio_isolates_protocol_stdout_from_stray_prints(tmp_path: Path) -> None:
+    """Real vtb run APP --stdio redirects print() to stderr while keeping JSON-RPC framing clean on stdout."""
+    app_file = tmp_path / "noisy_stdio_app.py"
+    app_file.write_text(
+        "\n".join(
+            [
+                "from vertebra import Vertebra",
+                "from vertebra.agent.acp import ACPConfig",
+                "from vertebra.agent.agents import Agent",
+                "from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig",
+                "from vertebra.agent.runtime import AgentRuntime, ModelDelta",
+                "print('stray-import-print')",
+                "class NoisyProvider:",
+                "    async def stream_chat(self, *args, **kwargs):",
+                "        print('stray-turn-print')",
+                "        yield ModelDelta(event_type='delta', text='clean-reply')",
+                "app = Vertebra(",
+                "    plugins=[",
+                "        AgentPlugin(",
+                "            AgentPluginConfig(",
+                "                runtime=AgentRuntime(agent=Agent(name='noisy'), model_provider=NoisyProvider()),",
+                "                acp=ACPConfig(agent_name='noisy'),",
+                "            )",
+                "        )",
+                "    ]",
+                ")",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    src_py = str(Path(__file__).resolve().parents[4])
+    env["PYTHONPATH"] = f"{tmp_path}{os.pathsep}{src_py}"
+    init_req = (
+        encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}).decode(
+            "utf-8"
+        )
+        + "\n"
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from vertebra.cli import cli; cli()",
+            "run",
+            "noisy_stdio_app:app",
+            "--stdio",
+        ],
+        input=init_req,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    stdout_lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    assert len(stdout_lines) == 1
+    assert decode_json(stdout_lines[0].encode("utf-8"))["result"]["agentInfo"]["name"] == "noisy"
+    assert "stray-import-print" not in proc.stdout
+    assert "stray-import-print" in proc.stderr

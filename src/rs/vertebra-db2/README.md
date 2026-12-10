@@ -23,7 +23,6 @@ Without it, the Db2 drivers raise `MissingDependencyError`.
 
 | | |
 | --- | --- |
-| SQLSpec configs (`vertebra.extensions.sqlspec`) | `Db2SyncConfig`, `Db2AsyncConfig` |
 | Native config (`vertebra.db.adapters.db2`) | `DB2Config` |
 | Drivers | `SyncDB2Driver`, `AsyncDB2Driver` |
 

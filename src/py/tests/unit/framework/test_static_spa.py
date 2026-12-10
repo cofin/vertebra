@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from pathlib import Path
@@ -934,3 +935,117 @@ def test_spa_missing_custom_index_and_symlink_escape_return_404(tmp_path: Path) 
     with SyncTestClient(strict_app) as client:
         assert client.get("/").status_code == 404
         assert client.get("/dashboard", headers={"Accept": "text/html"}).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "bypass_path",
+    [
+        "/static//api/ping",
+        "/static/%61pi/ping",
+    ],
+    ids=["double-slash", "percent-encoded"],
+)
+def test_static_canonical_exclusion_blocks_shadow_file_bypass(tmp_path: Path, bypass_path: str) -> None:
+    """Verify double-slash and percent-encoded paths cannot serve shadow files under excluded prefixes."""
+    (tmp_path / "api").mkdir()
+    (tmp_path / "api" / "ping").write_bytes(b"shadow-static-secret")
+
+    app = Vertebra(
+        plugins=[
+            StaticFilesPlugin(
+                StaticFilesConfig(
+                    path="/static",
+                    directories=(tmp_path,),
+                    exclude_prefixes=("/static/api",),
+                )
+            )
+        ]
+    )
+    with SyncTestClient(app) as client:
+        resp = client.get(bypass_path)
+    assert resp.status_code == 404
+    assert resp.content != b"shadow-static-secret"
+
+
+@pytest.mark.parametrize(
+    "bypass_url",
+    [
+        "http://testserver//api/ping",
+        "/%61pi/ping",
+    ],
+    ids=["double-slash", "percent-encoded"],
+)
+@pytest.mark.parametrize("dynamic_shell", [False, True], ids=["disk-spa", "manifest-spa"])
+def test_spa_canonical_exclusion_blocks_shadow_file_and_shell_bypass(
+    tmp_path: Path,
+    bypass_url: str,
+    dynamic_shell: bool,
+) -> None:
+    """Verify SPA middleware and dynamic shell reject canonical excluded paths after URL decoding."""
+    (tmp_path / "api").mkdir()
+    (tmp_path / "api" / "ping").write_bytes(b"shadow-spa-secret")
+    (tmp_path / "index.html").write_bytes(b"<html>spa-shell</html>")
+
+    manifest = (
+        AssetManifest(entries={"src/main.ts": ManifestEntry(file="assets/main-12345678.js", is_entry=True)})
+        if dynamic_shell
+        else None
+    )
+    app = Vertebra(
+        plugins=[
+            SPAPlugin(
+                SPAConfig(
+                    directory=tmp_path,
+                    path="/",
+                    exclude_prefixes=("/api",),
+                    manifest=manifest,
+                )
+            )
+        ]
+    )
+    with SyncTestClient(app) as client:
+        resp = client.get(bypass_url, headers={"Accept": "text/html"})
+    assert resp.status_code == 404
+    assert b"shadow-spa-secret" not in resp.content
+    assert b"spa-shell" not in resp.content
+    assert b"main-12345678.js" not in resp.content
+
+
+@pytest.mark.anyio
+async def test_spa_middleware_preserves_mount_404_without_test_client_state_flag(tmp_path: Path) -> None:
+    """Verify disk SPA middleware checks registered app mounts so non-test paths do not overwrite mount 404s."""
+    (tmp_path / "index.html").write_bytes(b"<html>disk-spa</html>")
+
+    async def sub_404_asgi(scope: dict[str, object], receive: object, send: object) -> None:
+        del scope, receive, send
+
+    app = Vertebra(plugins=[SPAPlugin(SPAConfig(directory=tmp_path, path="/"))])
+    app.mount("/sub", sub_404_asgi, protocol="asgi")
+    spa_middleware = app.middleware[-1]
+
+    async def mount_not_found(request: Request) -> Response:
+        return Response(404, b"mount-missing", [("content-type", "text/plain")], request.request_id)
+
+    mount_req = Request.from_parts(
+        "GET",
+        "/sub/missing",
+        b"",
+        handler_id=0,
+        headers=[("accept", "text/html")],
+    )
+    raw_mount_resp = spa_middleware(mount_req, mount_not_found)
+    mount_resp = await raw_mount_resp if inspect.isawaitable(raw_mount_resp) else raw_mount_resp
+    assert mount_resp.status == 404
+    assert bytes(mount_resp.body) == b"mount-missing"
+
+    unmounted_req = Request.from_parts(
+        "GET",
+        "/sub2/view",
+        b"",
+        handler_id=0,
+        headers=[("accept", "text/html")],
+    )
+    raw_fallback_resp = spa_middleware(unmounted_req, mount_not_found)
+    fallback_resp = await raw_fallback_resp if inspect.isawaitable(raw_fallback_resp) else raw_fallback_resp
+    assert fallback_resp.status == 200
+    assert bytes(fallback_resp.body) == b"<html>disk-spa</html>"

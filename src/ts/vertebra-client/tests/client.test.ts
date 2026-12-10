@@ -578,6 +578,46 @@ describe("HttpClient", () => {
     expect(mockFetch.mock.calls[3]?.[0]).toBe("http://api.test/users/7");
     expect(mockFetch.mock.calls[3]?.[1]?.body).toBe(JSON.stringify({ name: "ada", active: true }));
   });
+
+  it("omits request body when POST is called with an empty object on plain or placeholder paths", async () => {
+    const mockFetch = vi.mocked(fetch);
+    mockFetch
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } }),
+      );
+
+    await client.call("POST", "/items", {});
+    await client.call("POST", "/items/{id}", {});
+
+    expect(mockFetch.mock.calls[0]?.[0]).toBe("http://api.test/items");
+    expect(mockFetch.mock.calls[0]?.[1]?.body).toBeUndefined();
+    expect(mockFetch.mock.calls[1]?.[0]).toBe("http://api.test/items/{id}");
+    expect(mockFetch.mock.calls[1]?.[1]?.body).toBeUndefined();
+  });
+
+  it("validates default and per-request headers immediately as TypeError without retrying as NetworkError", async () => {
+    expect(() => new HttpClient({ baseURL: "http://api.test", headers: { "Bad Header": "value" } })).toThrow(TypeError);
+    expect(() => new HttpClient({ baseURL: "http://api.test", headers: { "X-Test": "line1\r\nline2" } })).toThrow(
+      TypeError,
+    );
+
+    const mockFetch = vi.mocked(fetch);
+    const retryingClient = new HttpClient({
+      baseURL: "http://api.test",
+      retry: { maxAttempts: 3, initialDelay: 1 },
+    });
+
+    await expect(
+      retryingClient.call("GET", "/items", undefined, { headers: { "Bad Header": "value" } }),
+    ).rejects.toThrow(TypeError);
+    await expect(
+      retryingClient.call("GET", "/items", undefined, { headers: { "X-Test": "bad\u0100value" } }),
+    ).rejects.toThrow(TypeError);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
 });
 
 describe("computeBackoffDelay", () => {

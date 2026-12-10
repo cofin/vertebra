@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import inspect
+import logging
 import re
 import secrets
 import threading
@@ -502,9 +503,36 @@ class PasskeyService:
         *,
         binding: str,
         create_account: Callable[[bytes, PasskeyCredential], Awaitable[Principal] | Principal],
+        discard_account: Callable[[Principal], Awaitable[None] | None] | None = None,
         tenant_id: str | None = None,
     ) -> PasskeySignupResult:
-        """Consume a signup grant, verify attestation, create the account, and persist the credential."""
+        """Consume a signup grant, verify attestation, create the account, and persist the credential.
+
+        If ``principal`` validation, ``bind_user_handle``, or ``add_credential`` fails after
+        ``create_account`` returns a ``Principal``, ``discard_account(principal)`` is invoked
+        (awaiting if awaitable) as a compensating cleanup action. Exceptions raised by
+        ``discard_account`` are logged and never mask the original signup error.
+
+        For SQL-backed stores sharing a database with the application's account table, prefer
+        executing account creation, handle binding, and credential insertion within a single
+        database transaction so partial failures roll back atomically; use ``discard_account``
+        when account and passkey storage span separate backends.
+
+        Args:
+            challenge_id: Single-use signup transaction identifier returned by ``begin_signup``.
+            credential: Browser or platform attestation credential payload.
+            binding: Session binding value matching the original ``begin_signup`` call.
+            create_account: Sync or async callback creating the application account and returning its ``Principal``.
+            discard_account: Optional sync or async compensating callback invoked to remove an orphaned account if
+                validation, handle binding, or credential persistence fails after ``create_account`` returns.
+            tenant_id: Optional tenant scope matching the original ``begin_signup`` call.
+
+        Returns:
+            ``PasskeySignupResult`` pairing the created ``Principal`` with the persisted ``PasskeyCredential``.
+
+        Raises:
+            PasskeyError: When the signup challenge, attestation, principal, handle binding, or credential fails.
+        """
         grant = await self._consume(challenge_id, "signup", binding, tenant_id, None)
         if grant.user_handle is None:
             raise PasskeyError("Passkey challenge is invalid or expired")
@@ -524,12 +552,21 @@ class PasskeyService:
         )
         created = create_account(grant.user_handle, provisional)
         principal = await created if inspect.isawaitable(created) else created
-        if not principal.subject or principal.tenant_id != grant.tenant_id:
-            raise PasskeyError("Passkey signup account creation failed")
-        saved = msgspec.structs.replace(provisional, subject=principal.subject, tenant_id=principal.tenant_id)
-        await self._store.bind_user_handle(grant.rp_id, principal.tenant_id, principal.subject, grant.user_handle)
-        if not await self._store.add_credential(saved):
-            raise PasskeyError("Passkey registration proof is invalid")
+        try:
+            saved = await self._finalize_signup_credential(grant, provisional, principal)
+        except BaseException:
+            if discard_account is not None:
+                try:
+                    cleanup = discard_account(principal)
+                    if inspect.isawaitable(cleanup):
+                        await cleanup
+                except Exception:
+                    _logger.warning(
+                        "Passkey signup account discard failed for subject %r",
+                        principal.subject,
+                        exc_info=True,
+                    )
+            raise
         return PasskeySignupResult(principal=principal, credential=saved)
 
     @_record_ceremony("authentication_options")
@@ -600,6 +637,22 @@ class PasskeyService:
         if not await self._store.update_credential(saved, updated):
             raise PasskeyError("Passkey assertion is invalid")
         return Principal(subject=saved.subject, tenant_id=saved.tenant_id)
+
+    async def _finalize_signup_credential(
+        self,
+        grant: PasskeyChallenge,
+        provisional: PasskeyCredential,
+        principal: Principal,
+    ) -> PasskeyCredential:
+        if not principal.subject or principal.tenant_id != grant.tenant_id:
+            raise PasskeyError("Passkey signup account creation failed")
+        if grant.user_handle is None:
+            raise PasskeyError("Passkey challenge is invalid or expired")
+        saved = msgspec.structs.replace(provisional, subject=principal.subject, tenant_id=principal.tenant_id)
+        await self._store.bind_user_handle(grant.rp_id, principal.tenant_id, principal.subject, grant.user_handle)
+        if not await self._store.add_credential(saved):
+            raise PasskeyError("Passkey registration proof is invalid")
+        return saved
 
     def _build_creation_options(
         self, grant: PasskeyChallenge, user_handle: bytes, user_name: str, display_name: str | None
@@ -765,6 +818,7 @@ class PasskeyService:
             raise ValueError("Cross-origin frames are not eligible for this passkey ceremony")
 
 
+_logger = logging.getLogger(__name__)
 _RP_ID = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _ANDROID_ORIGIN = re.compile(r"android:apk-key-hash:[A-Za-z0-9_-]{43}")
 _BASE64URL = re.compile(r"[A-Za-z0-9_-]+")

@@ -36,13 +36,21 @@ __all__ = (
     "NonRetryableError",
     "QueueBackend",
     "QueueBackendSettings",
+    "QueueCancelTaskCapable",
     "QueueConfig",
     "QueueControlCapable",
     "QueueEventCapable",
+    "QueueGetTaskCapable",
+    "QueueHasIdentityCapable",
     "QueueIdentityCapable",
     "QueueIntrospectionCapable",
+    "QueueListTasksCapable",
     "QueuePurgeCapable",
+    "QueueReserveIdentityCapable",
+    "QueueResetIdentityCapable",
+    "QueueRetryTaskCapable",
     "QueueStatistics",
+    "QueueStatisticsCapable",
     "TaskDef",
     "TaskEnvelope",
     "TaskIdentityError",
@@ -474,12 +482,17 @@ class QueueBackend(Protocol):
 
 
 @runtime_checkable
-class QueueIntrospectionCapable(Protocol):
-    """Optional backend capability protocol for task inspection, listing, and statistics."""
+class QueueGetTaskCapable(Protocol):
+    """Optional backend capability protocol for single-task inspection."""
 
     async def get_task(self, task_id: str) -> Any:
         """Retrieve metadata and current status for a single task."""
         ...
+
+
+@runtime_checkable
+class QueueListTasksCapable(Protocol):
+    """Optional backend capability protocol for paginated task listing."""
 
     async def list_tasks(
         self,
@@ -494,22 +507,51 @@ class QueueIntrospectionCapable(Protocol):
         """List tasks matching optional filters with pagination and total count."""
         ...
 
+
+@runtime_checkable
+class QueueStatisticsCapable(Protocol):
+    """Optional backend capability protocol for aggregated queue statistics."""
+
     async def get_statistics(self, queue: str | None = None) -> Any:
         """Return aggregated per-status and DLQ counts."""
         ...
 
 
 @runtime_checkable
-class QueueControlCapable(Protocol):
-    """Optional backend capability protocol for task cancellation and manual retries."""
+class QueueIntrospectionCapable(
+    QueueGetTaskCapable,
+    QueueListTasksCapable,
+    QueueStatisticsCapable,
+    Protocol,
+):
+    """Optional backend capability protocol for task inspection, listing, and statistics."""
+
+
+@runtime_checkable
+class QueueCancelTaskCapable(Protocol):
+    """Optional backend capability protocol for task cancellation."""
 
     async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
         """Cancel a pending, scheduled, or optionally running task."""
         ...
 
+
+@runtime_checkable
+class QueueRetryTaskCapable(Protocol):
+    """Optional backend capability protocol for manual task retries."""
+
     async def retry_task(self, task_id: str) -> TaskEnvelope | None:
         """Re-enqueue a failed, dead-lettered, cancelled, or expired task."""
         ...
+
+
+@runtime_checkable
+class QueueControlCapable(
+    QueueCancelTaskCapable,
+    QueueRetryTaskCapable,
+    Protocol,
+):
+    """Optional backend capability protocol for task cancellation and manual retries."""
 
 
 @runtime_checkable
@@ -526,8 +568,8 @@ class QueuePurgeCapable(Protocol):
 
 
 @runtime_checkable
-class QueueIdentityCapable(Protocol):
-    """Optional backend capability protocol for durable uniqueness identity reservations."""
+class QueueReserveIdentityCapable(Protocol):
+    """Optional backend capability protocol for reserving uniqueness identity keys."""
 
     async def reserve_identity(
         self,
@@ -539,13 +581,33 @@ class QueueIdentityCapable(Protocol):
         """Reserve a uniqueness identity key, returning True when newly acquired."""
         ...
 
+
+@runtime_checkable
+class QueueHasIdentityCapable(Protocol):
+    """Optional backend capability protocol for checking active uniqueness identity reservations."""
+
     async def has_identity(self, key: str) -> bool:
         """Return True when an active reservation exists for ``key``."""
         ...
 
+
+@runtime_checkable
+class QueueResetIdentityCapable(Protocol):
+    """Optional backend capability protocol for releasing uniqueness identity reservations."""
+
     async def reset_identity(self, key: str, *, expected_task_id: str | None = None) -> bool:
         """Release a uniqueness identity reservation."""
         ...
+
+
+@runtime_checkable
+class QueueIdentityCapable(
+    QueueReserveIdentityCapable,
+    QueueHasIdentityCapable,
+    QueueResetIdentityCapable,
+    Protocol,
+):
+    """Optional backend capability protocol for durable uniqueness identity reservations."""
 
 
 @runtime_checkable

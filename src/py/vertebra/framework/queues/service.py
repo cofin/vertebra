@@ -29,12 +29,16 @@ from vertebra.framework.queues.base import (
     JobCancelledError,
     NonRetryableError,
     QueueBackendSettings,
+    QueueCancelTaskCapable,
     QueueConfig,
-    QueueControlCapable,
-    QueueIdentityCapable,
-    QueueIntrospectionCapable,
+    QueueGetTaskCapable,
+    QueueListTasksCapable,
     QueuePurgeCapable,
+    QueueReserveIdentityCapable,
+    QueueResetIdentityCapable,
+    QueueRetryTaskCapable,
     QueueStatistics,
+    QueueStatisticsCapable,
     TaskDef,
     TaskEnvelope,
     TaskLane,
@@ -531,7 +535,7 @@ class QueueService:
 
     async def get_task(self, task_id: str) -> TaskRecord | None:
         """Retrieve a ``TaskRecord`` snapshot for ``task_id`` from the backend or local result cache."""
-        if isinstance(self._backend, QueueIntrospectionCapable):
+        if isinstance(self._backend, QueueGetTaskCapable):
             raw = await self._backend.get_task(task_id)
             if raw is not None:
                 return self._coerce_task_record(raw)
@@ -575,7 +579,7 @@ class QueueService:
         offset: int = 0,
     ) -> TaskListPage:
         """List tasks with optional filtering and pagination."""
-        if isinstance(self._backend, QueueIntrospectionCapable):
+        if isinstance(self._backend, QueueListTasksCapable):
             raw_res = await self._backend.list_tasks(
                 status=status,
                 queue=queue,
@@ -594,7 +598,7 @@ class QueueService:
 
     async def get_statistics(self, *, queue: str | None = None) -> QueueStatistics:
         """Return aggregated status and dead-letter queue statistics."""
-        if isinstance(self._backend, QueueIntrospectionCapable):
+        if isinstance(self._backend, QueueStatisticsCapable):
             raw = await self._backend.get_statistics(queue=queue)
             if isinstance(raw, QueueStatistics):
                 return raw
@@ -625,7 +629,7 @@ class QueueService:
                 running_task.cancel()
                 cancelled = True
 
-        if isinstance(self._backend, QueueControlCapable):
+        if isinstance(self._backend, QueueCancelTaskCapable):
             backend_cancelled = bool(await self._backend.cancel_task(task_id, include_running=include_running))
             cancelled = cancelled or backend_cancelled
 
@@ -640,7 +644,7 @@ class QueueService:
 
     async def retry_task(self, task_id: str) -> TaskEnvelope | None:
         """Retry a dead-lettered, failed, cancelled, or expired task."""
-        if isinstance(self._backend, QueueControlCapable):
+        if isinstance(self._backend, QueueRetryTaskCapable):
             replayed = await self._backend.retry_task(task_id)
         else:
             replayed = await self._backend.replay_dlq(task_id)
@@ -1057,7 +1061,7 @@ class QueueService:
         key = envelope.idempotency_key
         if key is None or (unique_by is None and unique_until != "forever"):
             return None, False
-        if isinstance(self._backend, QueueIdentityCapable):
+        if isinstance(self._backend, QueueReserveIdentityCapable):
             acquired = await self._backend.reserve_identity(key, envelope.task_id, ttl_seconds=None)
             if not acquired:
                 return await self._resolve_existing_owner_async(key, envelope), False
@@ -1158,7 +1162,7 @@ class QueueService:
         await self._reset_backend_identity_async(key, task_id)
 
     async def _reset_backend_identity_async(self, key: str, task_id: str) -> None:
-        if isinstance(self._backend, QueueIdentityCapable):
+        if isinstance(self._backend, QueueResetIdentityCapable):
             try:
                 await self._backend.reset_identity(key, expected_task_id=task_id)
             except Exception:
@@ -1304,7 +1308,7 @@ class QueueService:
         exc: JobCancelledError,
     ) -> None:
         backend_settled = False
-        if isinstance(self._backend, QueueControlCapable):
+        if isinstance(self._backend, QueueCancelTaskCapable):
             try:
                 backend_settled = bool(await self._backend.cancel_task(envelope.task_id, include_running=True))
             except Exception:

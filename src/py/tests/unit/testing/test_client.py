@@ -7,6 +7,7 @@ import sys
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from decimal import Decimal
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 
@@ -46,6 +47,7 @@ from vertebra import (
     route,
 )
 from vertebra._vertebra import HttpStatusError, Request, Response
+from vertebra.build._assets import AssetManifest, ManifestEntry
 from vertebra.framework._exceptions import WebSocketDisconnect
 from vertebra.framework.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode
 from vertebra.framework.realtime_auth import (
@@ -56,6 +58,7 @@ from vertebra.framework.realtime_auth import (
 )
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security.websocket import WebSocketCloseCodes
+from vertebra.framework.static import SPAConfig, SPAPlugin
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.testing import (
     AsyncTestClient,
@@ -2403,3 +2406,147 @@ async def test_sync_client_websocket_connect_inside_running_loop_raises() -> Non
     client = SyncTestClient(app)
     with pytest.raises(RuntimeError, match="AsyncTestClient"), client.websocket_connect("/ws/chat"):
         pass
+
+
+@pytest.mark.anyio
+async def test_websocket_post_accept_server_close_sets_state_before_receive() -> None:
+    """Verify post-accept server close updates close_code/closed and rejects send_* without calling receive_*."""
+    server_closed = asyncio.Event()
+
+    async def closing_ws(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            return
+        await receive()
+        await send({"type": "websocket.accept"})
+        await send({"type": "websocket.close", "code": 4401, "reason": "session-revoked"})
+        server_closed.set()
+
+    app = Vertebra()
+    app.mount("/ws", closing_ws, protocol="asgi")
+
+    async with AsyncTestClient(app) as client, client.websocket_connect("/ws/room") as ws:
+        await asyncio.wait_for(server_closed.wait(), timeout=1.0)
+        assert ws.closed is True
+        assert ws.close_code == 4401
+        assert ws.close_reason == "session-revoked"
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            await ws.send_text("too-late")
+        assert exc_info.value.code == 4401
+        assert exc_info.value.reason == "session-revoked"
+
+    assert ws.close_code == 4401
+    assert ws.close_reason == "session-revoked"
+
+
+@pytest.mark.parametrize("shadow_protocol", ["wsgi", "rsgi"])
+def test_websocket_mount_resolution_blocks_fallback_past_longer_non_asgi_mount(shadow_protocol: str) -> None:
+    """Verify a longer non-ASGI mount denies WebSocket upgrades with 404 instead of falling through to shorter ASGI."""
+
+    def wsgi_app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
+        del environ
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return [b"wsgi"]
+
+    async def rsgi_app(scope: Any, proto: Any) -> None:
+        del scope
+        proto.response_str(200, [("content-type", "text/plain")], "rsgi")
+
+    app = Vertebra()
+    app.mount("/api", _make_asgi_echo_app("ws-api"), protocol="asgi")
+    app.mount("/api/legacy", wsgi_app if shadow_protocol == "wsgi" else rsgi_app, protocol=shadow_protocol)
+
+    with SyncTestClient(app) as client:
+        with pytest.raises(WebSocketDenialError) as exc_info, client.websocket_connect("/api/legacy/ws"):
+            pass
+        assert exc_info.value.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_websocket_handshake_timeout_cancels_server_task() -> None:
+    """Verify hung ASGI WebSocket handshakes time out with TimeoutError and cancel the server task cleanly."""
+    cancelled = False
+
+    async def hung_ws(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        nonlocal cancelled
+        del send
+        if scope["type"] == "lifespan":
+            return
+        await receive()
+        try:
+            await asyncio.sleep(60.0)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    app = Vertebra()
+    app.mount("/hang", hung_ws, protocol="asgi")
+
+    async with AsyncTestClient(app) as client:
+        before_tasks = set(asyncio.all_tasks())
+        with pytest.raises(TimeoutError):
+            async with client.websocket_connect("/hang/ws", handshake_timeout=0.05):
+                pass
+        assert cancelled is True
+        assert set(asyncio.all_tasks()) == before_tasks
+
+
+def _build_dynamic_shell_spa_with_mount_app(tmp_path: Path) -> Vertebra:
+    """Build a Vertebra app combining a dynamic-shell SPAPlugin at ``/`` with a mounted sub-app at ``/sub``."""
+    manifest = AssetManifest(entries={"src/main.ts": ManifestEntry(file="assets/main-12345678.js", is_entry=True)})
+
+    sub = Vertebra()
+
+    @sub.get("/x")
+    def sub_get() -> dict[str, str]:
+        return {"method": "GET", "source": "sub"}
+
+    @sub.post("/x")
+    def sub_post() -> dict[str, str]:
+        return {"method": "POST", "source": "sub"}
+
+    app = Vertebra(plugins=[SPAPlugin(SPAConfig(directory=tmp_path, path="/", manifest=manifest))])
+    app.mount("/sub", sub)
+    return app
+
+
+def test_sync_client_dynamic_shell_spa_does_not_shadow_mounted_subapp(tmp_path: Path) -> None:
+    """Verify SyncTestClient dispatches GET and POST on mounted sub-apps without dynamic-shell SPA shadowing."""
+    app = _build_dynamic_shell_spa_with_mount_app(tmp_path)
+
+    with SyncTestClient(app) as sync_client:
+        get_resp = sync_client.get("/sub/x", headers={"Accept": "text/html"})
+        assert get_resp.status_code == 200
+        assert get_resp.json() == {"method": "GET", "source": "sub"}
+
+        post_resp = sync_client.post("/sub/x")
+        assert post_resp.status_code == 200
+        assert post_resp.json() == {"method": "POST", "source": "sub"}
+
+        spa_resp = sync_client.get("/dashboard", headers={"Accept": "text/html"})
+        assert spa_resp.status_code == 200
+        assert "main-12345678.js" in spa_resp.text
+
+        unmounted_post = sync_client.post("/dashboard")
+        assert unmounted_post.status_code == 405
+
+
+@pytest.mark.anyio
+async def test_async_client_dynamic_shell_spa_does_not_shadow_mounted_subapp(tmp_path: Path) -> None:
+    """Verify AsyncTestClient dispatches GET and POST on mounted sub-apps without dynamic-shell SPA shadowing."""
+    app = _build_dynamic_shell_spa_with_mount_app(tmp_path)
+
+    async with AsyncTestClient(app) as async_client:
+        async_get = await async_client.get("/sub/x", headers={"Accept": "text/html"})
+        assert async_get.status_code == 200
+        assert async_get.json() == {"method": "GET", "source": "sub"}
+
+        async_post = await async_client.post("/sub/x")
+        assert async_post.status_code == 200
+        assert async_post.json() == {"method": "POST", "source": "sub"}
+
+        spa_resp = await async_client.get("/dashboard", headers={"Accept": "text/html"})
+        assert spa_resp.status_code == 200
+        assert "main-12345678.js" in spa_resp.text
+
+        unmounted_post = await async_client.post("/dashboard")
+        assert unmounted_post.status_code == 405

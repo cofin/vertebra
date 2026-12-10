@@ -16,7 +16,7 @@ from vertebra.utils.validation import contains_control_or_whitespace, validate_h
 if TYPE_CHECKING:
     from vertebra._vertebra import Request
     from vertebra.framework.security.rate_limit import RateLimitStore
-    from vertebra.framework.security.revocation import AccessTokenRevocationStore
+    from vertebra.framework.security.revocation import AccessTokenRevocationStore, SecurityEpochStore
 
 __all__ = (
     "CsrfConfig",
@@ -304,6 +304,8 @@ class SecurityConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Optional sync or async callable resolving a request ``AuthorizationSnapshot``."""
     revocation_store: AccessTokenRevocationStore | None = None
     """Optional async access-token JTI revocation store wired into JWT/JWKS verification and DI."""
+    epoch_store: SecurityEpochStore | None = None
+    """Optional async security-epoch store enforcing per-subject ``se`` claims on built-in JWT authentication."""
     token_cookies: TokenCookieConfig | None = None
     """Optional RFC 6265bis HttpOnly cookie configuration for access and refresh JWTs."""
 

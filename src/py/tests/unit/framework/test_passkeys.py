@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import logging
 
 import anyio
 import cbor2
@@ -534,13 +535,22 @@ async def test_signup_challenge_is_single_use_under_concurrency() -> None:
 
 
 @pytest.mark.anyio
-async def test_signup_rejects_concurrent_duplicate_credential_race() -> None:
-    """If the same credential ID is persisted concurrently during create_account, add_credential rejects it."""
+@pytest.mark.parametrize("async_discard", [False, True], ids=["sync-discard", "async-discard"])
+async def test_signup_rejects_concurrent_duplicate_credential_race(async_discard: bool) -> None:
+    """If the same credential ID is persisted concurrently during create_account, add_credential rejects and discards."""
     store = MemoryPasskeyStore()
     service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), store)
     key = ec.generate_private_key(ec.SECP256R1())
     reg_start = await service.begin_registration(PRINCIPAL, ORIGIN, binding="reg-session", user_name="alice")
     signup_start = await service.begin_signup(ORIGIN, binding="signup-session", user_name="bob", tenant_id="company")
+
+    discarded: list[Principal] = []
+
+    def discard_sync(principal: Principal) -> None:
+        discarded.append(principal)
+
+    async def discard_async(principal: Principal) -> None:
+        discarded.append(principal)
 
     async def racing_create(_handle: bytes, _credential: PasskeyCredential) -> Principal:
         await service.finish_registration(
@@ -557,11 +567,80 @@ async def test_signup_rejects_concurrent_duplicate_credential_race() -> None:
             _registration(key, signup_start.public_key.challenge),
             binding="signup-session",
             create_account=racing_create,
+            discard_account=discard_async if async_discard else discard_sync,
             tenant_id="company",
         )
 
+    assert discarded == [Principal(subject="bob-racer", tenant_id="company")]
     stored = await store.get_credential(RP_ID, CREDENTIAL)
     assert stored is not None and stored.subject == PRINCIPAL.subject
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("failure_stage", "expected_match", "expect_discard"),
+    [
+        pytest.param("mismatched_tenant", "account creation failed", True, id="invalid-principal"),
+        pytest.param("handle_conflict", "conflict", True, id="bind-user-handle-conflict"),
+        pytest.param("discard_raises", "account creation failed", True, id="discard-error-logged-not-masked"),
+        pytest.param("create_raises", "account insert failed", False, id="create-account-exception"),
+    ],
+)
+async def test_signup_discard_account_compensation_and_error_isolation(
+    caplog: pytest.LogCaptureFixture,
+    failure_stage: str,
+    expected_match: str,
+    expect_discard: bool,
+) -> None:
+    """finish_signup invokes discard_account on post-creation failures without masking the original PasskeyError."""
+    store = MemoryPasskeyStore()
+    service = PasskeyService(PasskeyConfig(rp_id=RP_ID, rp_name="Inventory", origins=(ORIGIN,)), store)
+    key = ec.generate_private_key(ec.SECP256R1())
+    started = await service.begin_signup(ORIGIN, binding="signup-session", user_name="carol", tenant_id="company")
+
+    if failure_stage == "handle_conflict":
+        await store.bind_user_handle(RP_ID, "company", "carol-1", b"x" * 32)
+
+    discarded: list[Principal] = []
+
+    def create_account(_handle: bytes, _credential: PasskeyCredential) -> Principal:
+        if failure_stage == "create_raises":
+            msg = "account insert failed"
+            raise RuntimeError(msg)
+        if failure_stage in {"mismatched_tenant", "discard_raises"}:
+            return Principal(subject="carol-1", tenant_id="other")
+        return Principal(subject="carol-1", tenant_id="company")
+
+    async def discard_account(principal: Principal) -> None:
+        discarded.append(principal)
+        if failure_stage == "discard_raises":
+            msg = "compensation backend unavailable"
+            raise RuntimeError(msg)
+
+    expected_exc: type[Exception] = RuntimeError if failure_stage == "create_raises" else PasskeyError
+    with (
+        caplog.at_level(logging.WARNING, logger="vertebra.framework.auth.passkeys"),
+        pytest.raises(expected_exc, match=expected_match),
+    ):
+        await service.finish_signup(
+            started.challenge_id,
+            _registration(key, started.public_key.challenge),
+            binding="signup-session",
+            create_account=create_account,
+            discard_account=discard_account,
+            tenant_id="company",
+        )
+
+    if expect_discard:
+        assert len(discarded) == 1
+        assert discarded[0].subject == "carol-1"
+    else:
+        assert discarded == []
+
+    if failure_stage == "discard_raises":
+        warnings = [rec for rec in caplog.records if "Passkey signup account discard failed" in rec.getMessage()]
+        assert len(warnings) == 1
+        assert warnings[0].exc_info is not None
 
 
 @pytest.mark.anyio

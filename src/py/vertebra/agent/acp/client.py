@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol, Self, cast, runtime_checkable
 
 import anyio
+import anyio.to_thread
 import msgspec
 
 from vertebra.agent.acp.connection import ACPConnection, ACPProtocolError, ACPTransport
@@ -25,6 +28,7 @@ from vertebra.agent.acp.models import (
     ACPSessionUpdate,
 )
 from vertebra.agent.core._async import maybe_await
+from vertebra.agent.core._validation import require_positive_int
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -32,13 +36,20 @@ __all__ = (
     "ACPClient",
     "ACPFilesystemHandler",
     "ACPTerminalHandler",
+    "ACPTransportClosedError",
     "SubprocessACPTransport",
     "WebSocketACPTransport",
     "WorkspaceFilesystemHandler",
 )
 
+logger = logging.getLogger(__name__)
+
 type PermissionHandler = Callable[[ACPPermissionRequest], Awaitable[ACPPermissionOutcome] | ACPPermissionOutcome]
 type UpdateCallback = Callable[[ACPSessionUpdate], Awaitable[None] | None]
+
+
+class ACPTransportClosedError(RuntimeError):
+    """Raised when an operation is attempted on a closed ACP transport."""
 
 
 @runtime_checkable
@@ -142,6 +153,8 @@ class WorkspaceFilesystemHandler:
 class SubprocessACPTransport:
     """Subprocess stdio ``ACPTransport`` spawning an explicit argv tuple without a shell."""
 
+    _STDERR_BUFFER_LIMIT = 65_536
+
     def __init__(
         self,
         command: Sequence[str],
@@ -149,6 +162,8 @@ class SubprocessACPTransport:
         cwd: Path | str | None = None,
         env: Mapping[str, str] | None = None,
         shutdown_timeout_s: float = 5.0,
+        max_message_bytes: int = 4_194_304,
+        capture_stderr: bool = False,
     ) -> None:
         if not command:
             msg = "SubprocessACPTransport requires a non-empty command sequence"
@@ -157,35 +172,64 @@ class SubprocessACPTransport:
         self._cwd = str(cwd) if cwd is not None else None
         self._env = dict(env) if env is not None else None
         self._shutdown_timeout_s = shutdown_timeout_s
+        self._max_message_bytes = require_positive_int(max_message_bytes, "max_message_bytes")
+        self._capture_stderr = capture_stderr
         self._proc: asyncio.subprocess.Process | None = None
+        self._stderr_chunks: deque[bytes] = deque()
+        self._stderr_bytes = 0
+        self._stderr_task: asyncio.Task[None] | None = None
         self._closed = False
+
+    @property
+    def is_disconnected(self) -> bool:
+        """Return True once the transport is closed or the subprocess has exited."""
+        return self._closed or (self._proc is not None and self._proc.returncode is not None)
+
+    @property
+    def stderr_output(self) -> bytes:
+        """Return the bounded tail of captured subprocess stderr bytes."""
+        return b"".join(self._stderr_chunks)
 
     async def start(self) -> None:
         """Spawn the child ACP agent process if not already running."""
+        if self._closed:
+            msg = "ACP transport is closed"
+            raise ACPTransportClosedError(msg)
         if self._proc is not None:
             return
         resolved_env = os.environ.copy() if self._env is None else dict(self._env)
+        stderr_target = asyncio.subprocess.PIPE if self._capture_stderr else None
         self._proc = await asyncio.create_subprocess_exec(
             *self._command,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=stderr_target,
+            limit=self._max_message_bytes + 1,
             cwd=self._cwd,
             env=resolved_env,
         )
+        if self._capture_stderr and self._proc.stderr is not None:
+            self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
 
     async def send(self, payload: bytes) -> None:
         """Write one newline-delimited JSON-RPC frame to the subprocess stdin."""
+        if self._is_closed():
+            msg = "ACP transport is closed"
+            raise ACPTransportClosedError(msg)
         await self.start()
-        assert self._proc is not None and self._proc.stdin is not None
+        if self._is_closed() or self._proc is None or self._proc.stdin is None:
+            msg = "ACP transport is closed"
+            raise ACPTransportClosedError(msg)
         self._proc.stdin.write(payload + b"\n")
         await self._proc.stdin.drain()
 
     async def receive(self) -> AsyncIterator[bytes]:
         """Yield newline-delimited frames from the subprocess stdout until EOF."""
+        if self._is_closed():
+            return
         await self.start()
         assert self._proc is not None and self._proc.stdout is not None
-        while not self._closed:
+        while not self._is_closed():
             line = await self._proc.stdout.readline()
             if not line:
                 break
@@ -197,22 +241,48 @@ class SubprocessACPTransport:
             return
         self._closed = True
         proc, self._proc = self._proc, None
-        if proc is None:
-            return
-        if proc.stdin is not None:
-            with contextlib.suppress(Exception):
-                proc.stdin.close()
-        if proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.terminate()
-            try:
-                with anyio.CancelScope(shield=True), anyio.fail_after(self._shutdown_timeout_s):
-                    await proc.wait()
-            except TimeoutError:
+        stderr_task, self._stderr_task = self._stderr_task, None
+        if proc is not None:
+            if proc.stdin is not None:
+                with contextlib.suppress(OSError, RuntimeError):
+                    proc.stdin.close()
+            if proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-                with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
-                    await proc.wait()
+                    proc.terminate()
+                try:
+                    with anyio.CancelScope(shield=True), anyio.fail_after(self._shutdown_timeout_s):
+                        await proc.wait()
+                except TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    with anyio.CancelScope(shield=True), contextlib.suppress(OSError, ProcessLookupError):
+                        await proc.wait()
+        if stderr_task is not None and not stderr_task.done():
+            stderr_task.cancel()
+            with anyio.CancelScope(shield=True):
+                try:
+                    await stderr_task
+                except asyncio.CancelledError:
+                    pass
+                except OSError:
+                    logger.debug("Subprocess stderr drain ended with OSError during close", exc_info=True)
+
+    def _is_closed(self) -> bool:
+        return self._closed
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        try:
+            while True:
+                chunk = await stream.read(4096)
+                if not chunk:
+                    break
+                self._stderr_chunks.append(chunk)
+                self._stderr_bytes += len(chunk)
+                while self._stderr_bytes > self._STDERR_BUFFER_LIMIT and self._stderr_chunks:
+                    dropped = self._stderr_chunks.popleft()
+                    self._stderr_bytes -= len(dropped)
+        except OSError:
+            logger.debug("Subprocess stderr stream closed with OSError", exc_info=True)
 
 
 class WebSocketACPTransport:
@@ -233,12 +303,21 @@ class WebSocketACPTransport:
             merged_headers["Authorization"] = f"Bearer {bearer_token}"
         self._headers = merged_headers
         self._open_timeout_s = open_timeout_s
-        self._max_message_bytes = max_message_bytes
+        self._max_message_bytes = require_positive_int(max_message_bytes, "max_message_bytes")
         self._ws: Any = None
         self._closed = False
+        self._disconnected = False
+
+    @property
+    def is_disconnected(self) -> bool:
+        """Return True once the WebSocket has disconnected or been closed."""
+        return self._closed or self._disconnected
 
     async def connect(self) -> None:
         """Establish the outbound WebSocket connection if not already open."""
+        if self._closed:
+            msg = "ACP transport is closed"
+            raise ACPTransportClosedError(msg)
         if self._ws is not None:
             return
         ws_mod = ensure_module("websockets", package="websockets", extra="acp")
@@ -251,33 +330,51 @@ class WebSocketACPTransport:
 
     async def send(self, payload: bytes) -> None:
         """Send one UTF-8 JSON-RPC text frame over the WebSocket."""
+        if self._is_closed():
+            msg = "ACP transport is closed"
+            raise ACPTransportClosedError(msg)
         await self.connect()
+        if self._is_closed() or self._ws is None:
+            msg = "ACP transport is closed"
+            raise ACPTransportClosedError(msg)
         await self._ws.send(payload.decode("utf-8"))
 
     async def receive(self) -> AsyncIterator[bytes]:
         """Yield incoming WebSocket frames until the remote peer closes."""
+        if self._is_closed():
+            return
         await self.connect()
         try:
             async for message in self._ws:
-                if self._closed:
+                if self._is_closed():
                     break
                 if isinstance(message, str):
                     yield message.encode("utf-8")
                 else:
                     yield bytes(message)
         except Exception:
-            if not self._closed:
+            if not self._is_closed():
                 raise
+            logger.debug("ACP WebSocket receive stopped after transport close", exc_info=True)
+        finally:
+            self._disconnected = True
 
     async def aclose(self) -> None:
         """Close the outbound WebSocket connection."""
         if self._closed:
             return
         self._closed = True
+        self._disconnected = True
         ws, self._ws = self._ws, None
         if ws is not None:
-            with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
-                await ws.close()
+            with anyio.CancelScope(shield=True):
+                try:
+                    await ws.close()
+                except Exception:
+                    logger.debug("ACP WebSocket close raised during cleanup", exc_info=True)
+
+    def _is_closed(self) -> bool:
+        return self._closed
 
 
 class ACPClient:
@@ -325,9 +422,17 @@ class ACPClient:
         terminal_handler: ACPTerminalHandler | None = None,
         client_info: ACPImplementationInfo | None = None,
         timeout_s: float = 300.0,
+        max_message_bytes: int = 4_194_304,
+        capture_stderr: bool = False,
     ) -> ACPClient:
         """Create an ``ACPClient`` connected to a local ACP agent subprocess over stdio."""
-        transport = SubprocessACPTransport(command, cwd=cwd, env=env)
+        transport = SubprocessACPTransport(
+            command,
+            cwd=cwd,
+            env=env,
+            max_message_bytes=max_message_bytes,
+            capture_stderr=capture_stderr,
+        )
         return cls(
             transport,
             permission_handler=permission_handler,
@@ -335,6 +440,7 @@ class ACPClient:
             terminal_handler=terminal_handler,
             client_info=client_info,
             timeout_s=timeout_s,
+            max_message_bytes=max_message_bytes,
         )
 
     @classmethod
@@ -349,9 +455,16 @@ class ACPClient:
         terminal_handler: ACPTerminalHandler | None = None,
         client_info: ACPImplementationInfo | None = None,
         timeout_s: float = 300.0,
+        max_message_bytes: int = 4_194_304,
     ) -> ACPClient:
         """Create an ``ACPClient`` connected to a remote ACP WebSocket endpoint."""
-        transport = WebSocketACPTransport(url, headers=headers, bearer_token=bearer_token, open_timeout_s=timeout_s)
+        transport = WebSocketACPTransport(
+            url,
+            headers=headers,
+            bearer_token=bearer_token,
+            open_timeout_s=timeout_s,
+            max_message_bytes=max_message_bytes,
+        )
         return cls(
             transport,
             permission_handler=permission_handler,
@@ -359,6 +472,7 @@ class ACPClient:
             terminal_handler=terminal_handler,
             client_info=client_info,
             timeout_s=timeout_s,
+            max_message_bytes=max_message_bytes,
         )
 
     @property
@@ -382,8 +496,13 @@ class ACPClient:
         task, self._runner_task = self._runner_task, None
         if task is not None and not task.done():
             task.cancel()
-            with anyio.CancelScope(shield=True), contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+            with anyio.CancelScope(shield=True):
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.debug("ACP client reader task ended with error during close", exc_info=True)
 
     async def __aenter__(self) -> Self:
         await self.start()

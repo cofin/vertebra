@@ -1795,4 +1795,60 @@ describe("WebMCP -32003 confirmation loop and cross-realm AbortSignal handling",
       globalThis.fetch = prevGlobalFetch;
     }
   });
+
+  it.each(["https://other.example.org/mcp", "//other.example.org/mcp"])(
+    "rejects default relative confirmation POST for cross-origin MCP endpoint %s instead of posting to page origin",
+    async (crossOriginEndpoint) => {
+      const g = globalThis as Record<string, unknown>;
+      const prevLocation = g.location;
+      const prevCsrf = g.__VERTEBRA_CSRF_TOKEN__;
+      g.location = { href: "https://app.example.com/chat", origin: "https://app.example.com" };
+      g.__VERTEBRA_CSRF_TOKEN__ = "page-csrf-secret";
+
+      try {
+        const postedUrls: string[] = [];
+        let mcpCalls = 0;
+
+        const handle = await registerWebMCPTools(
+          {
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            mcpEndpoint: crossOriginEndpoint,
+            tools: [{ name: "delete_item", description: "Deletes an item", inputSchema: { type: "object" } }],
+          },
+          {
+            modelContext: null,
+            onConfirm: () => true,
+            fetchImpl: async (input, init) => {
+              const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+              if (url.includes("/agent/confirmations/")) {
+                postedUrls.push(url);
+                return Response.json({ status: "ok" });
+              }
+              mcpCalls += 1;
+              const payload = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
+              return Response.json({
+                jsonrpc: "2.0",
+                id: payload.id,
+                error: {
+                  code: MCP_CONFIRMATION_REQUIRED_CODE,
+                  message: "Confirm delete",
+                  data: { confirmationToken: "tok-cross-origin" },
+                },
+              });
+            },
+          },
+        );
+
+        await expect(handle.tools[0]?.execute({ id: 1 })).rejects.toThrow(MCPClientError);
+        expect(postedUrls).toEqual([]);
+        expect(mcpCalls).toBe(1);
+        handle.dispose();
+      } finally {
+        if (prevLocation === undefined) delete g.location;
+        else g.location = prevLocation;
+        if (prevCsrf === undefined) delete g.__VERTEBRA_CSRF_TOKEN__;
+        else g.__VERTEBRA_CSRF_TOKEN__ = prevCsrf;
+      }
+    },
+  );
 });

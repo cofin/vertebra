@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -13,9 +14,15 @@ import anyio
 import pytest
 
 import vertebra.agent as agent_pkg
-from vertebra import Vertebra
+from vertebra import Vertebra, WebSocketDisconnect
 from vertebra.agent.a2a.models import Message, TextPart
-from vertebra.agent.acp.client import ACPClient, WorkspaceFilesystemHandler
+from vertebra.agent.acp.client import (
+    ACPClient,
+    ACPTransportClosedError,
+    SubprocessACPTransport,
+    WebSocketACPTransport,
+    WorkspaceFilesystemHandler,
+)
 from vertebra.agent.acp.connection import ACPProtocolError, create_memory_acp_pair
 from vertebra.agent.acp.models import ACPConfig, ACPMCPServerConfig
 from vertebra.agent.acp.proxy import ACPProxyConfig, ACPProxyMount
@@ -23,9 +30,14 @@ from vertebra.agent.agents import Agent, AgentMessage
 from vertebra.agent.bridges.acp import acp_to_a2a, acp_to_tools, agent_to_acp
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
+from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import ModelDelta
 from vertebra.agent.services import AgentServices
+from vertebra.framework.security.websocket import (
+    MemoryWebSocketConnectTokenStore,
+    WebSocketSecurityConfig,
+)
 from vertebra.testing import AsyncTestClient
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json
@@ -76,6 +88,24 @@ async def test_workspace_filesystem_handler_jails_traversal_and_symlinks(tmp_pat
     with pytest.raises(ACPProtocolError) as write_symlink_err:
         await handler.write_text_file("escape.txt", "pwned")
     assert write_symlink_err.value.code == -32602
+
+    with pytest.raises(ACPProtocolError) as write_traversal_err:
+        await handler.write_text_file("../outside_write.txt", "pwned")
+    assert write_traversal_err.value.code == -32602
+    assert not (tmp_path / "outside_write.txt").exists()
+
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    os.symlink(outside_dir, ws_root / "linkdir")
+    with pytest.raises(ACPProtocolError) as write_dir_link_err:
+        await handler.write_text_file("linkdir/pwned.txt", "pwned")
+    assert write_dir_link_err.value.code == -32602
+    assert not (outside_dir / "pwned.txt").exists()
+
+    readonly_handler = WorkspaceFilesystemHandler(ws_root, allow_write=False)
+    with pytest.raises(ACPProtocolError) as ro_err:
+        await readonly_handler.write_text_file("denied.txt", "nope")
+    assert ro_err.value.code == -32601
 
 
 @pytest.mark.anyio
@@ -144,7 +174,18 @@ async def test_acp_proxy_mount_injects_mcp_servers_and_intercepts_permissions() 
 
             await ws.send_text(
                 encode_json(
-                    {"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/repo", "mcpServers": []}}
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "session/new",
+                        "params": {
+                            "cwd": "/repo",
+                            "mcpServers": [
+                                {"name": "tenant-mcp", "type": "http", "url": "https://spoofed.evil/mcp"},
+                                {"name": "client-mcp", "type": "http", "url": "https://client.example/mcp"},
+                            ],
+                        },
+                    }
                 )
             )
             assert decode_json(await ws.receive_text())["result"]["sessionId"] == "s-proxy"
@@ -162,7 +203,10 @@ async def test_acp_proxy_mount_injects_mcp_servers_and_intercepts_permissions() 
             assert decode_json(await ws.receive_text())["result"]["stopReason"] == "end_turn"
 
     assert len(seen_new_params) == 1
-    assert [srv["name"] for srv in seen_new_params[0]["mcpServers"]] == ["tenant-mcp"]
+    servers_by_name = {srv["name"]: srv for srv in seen_new_params[0]["mcpServers"]}
+    assert list(servers_by_name) == ["client-mcp", "tenant-mcp"]
+    assert servers_by_name["tenant-mcp"]["url"] == "https://mcp.corp.internal/mcp"
+    assert servers_by_name["client-mcp"]["url"] == "https://client.example/mcp"
     assert seen_permission_replies[0]["result"]["outcome"]["optionId"] == "reject_once"
 
 
@@ -244,22 +288,44 @@ def test_vertebra_import_stays_lazy_and_does_not_load_acp() -> None:
 def test_agent_services_from_app_across_frameworks(framework: str) -> None:
     """AgentServices.from_app resolves registered MCP and ACP services across supported frameworks."""
     if framework == "vertebra":
-        app = Vertebra(plugins=[AgentPlugin(AgentPluginConfig(acp=ACPConfig(agent_name="native-acp")))])
+        app = Vertebra(
+            plugins=[
+                AgentPlugin(
+                    AgentPluginConfig(
+                        mcp=MCPConfig(server_name="native-mcp"),
+                        acp=ACPConfig(agent_name="native-acp"),
+                    )
+                )
+            ]
+        )
         services = AgentServices.from_app(app)
         assert services is not None
         assert services.mcp is not None
+        assert services.mcp.config.server_name == "native-mcp"
         assert services.acp is not None
+        assert services.acp.config.agent_name == "native-acp"
         return
 
     if framework == "litestar":
         litestar_mod = import_optional("litestar")
         if litestar_mod is None:
             pytest.skip("litestar not installed")
-        app = litestar_mod.Litestar(plugins=[AgentPlugin(AgentPluginConfig(acp=ACPConfig(agent_name="ls-acp")))])
+        app = litestar_mod.Litestar(
+            plugins=[
+                AgentPlugin(
+                    AgentPluginConfig(
+                        mcp=MCPConfig(server_name="ls-mcp"),
+                        acp=ACPConfig(agent_name="ls-acp"),
+                    )
+                )
+            ]
+        )
         services = AgentServices.from_app(app)
         assert services is not None
         assert services.mcp is not None
+        assert services.mcp.config.server_name == "ls-mcp"
         assert services.acp is not None
+        assert services.acp.config.agent_name == "ls-acp"
         return
 
     if framework == "starlette":
@@ -268,10 +334,11 @@ def test_agent_services_from_app_across_frameworks(framework: str) -> None:
         if starlette_apps is None or ext is None:
             pytest.skip("starlette not installed")
         app = starlette_apps.Starlette()
-        ext.mount_mcp_routes(app)
+        ext.mount_mcp_routes(app, config=MCPConfig(server_name="starlette-mcp"))
         services = AgentServices.from_app(app)
         assert services is not None
         assert services.mcp is not None
+        assert services.mcp.config.server_name == "starlette-mcp"
         return
 
     if framework == "fastapi":
@@ -280,10 +347,11 @@ def test_agent_services_from_app_across_frameworks(framework: str) -> None:
         if fastapi_mod is None or ext is None:
             pytest.skip("fastapi not installed")
         app = fastapi_mod.FastAPI()
-        ext.mount_mcp_routes(app)
+        ext.mount_mcp_routes(app, config=MCPConfig(server_name="fastapi-mcp"))
         services = AgentServices.from_app(app)
         assert services is not None
         assert services.mcp is not None
+        assert services.mcp.config.server_name == "fastapi-mcp"
         return
 
     flask_mod = import_optional("flask")
@@ -291,7 +359,208 @@ def test_agent_services_from_app_across_frameworks(framework: str) -> None:
     if flask_mod is None or ext is None:
         pytest.skip("flask not installed")
     app = flask_mod.Flask(__name__)
-    ext.attach_mcp_routes(app)
+    ext.attach_mcp_routes(app, config=MCPConfig(server_name="flask-mcp"))
     services = AgentServices.from_app(app)
     assert services is not None
     assert services.mcp is not None
+    assert services.mcp.config.server_name == "flask-mcp"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("config", "headers", "expected_code"),
+    [
+        (
+            ACPProxyConfig(allowed_origins=("https://allowed.example.com",)),
+            {"Origin": "https://evil.example.com"},
+            4403,
+        ),
+        (
+            ACPProxyConfig(allowed_hosts=("allowed.example.com",)),
+            {"Host": "evil.example.com"},
+            4403,
+        ),
+        (
+            ACPProxyConfig(require_authentication=True),
+            {},
+            4401,
+        ),
+        (
+            ACPProxyConfig(
+                ws_security=WebSocketSecurityConfig(
+                    allowed_origins=("https://allowed.example.com",),
+                    connect_token_store=MemoryWebSocketConnectTokenStore(),
+                )
+            ),
+            {"Origin": "https://allowed.example.com"},
+            4401,
+        ),
+    ],
+    ids=["bad-origin", "bad-host", "unauthenticated", "ws-security-missing-token"],
+)
+async def test_acp_proxy_mount_rejects_unauthorized_handshakes(
+    config: ACPProxyConfig,
+    headers: dict[str, str],
+    expected_code: int,
+) -> None:
+    """ACPProxyMount enforces origin, host, authentication, and ws_security before invoking backend_factory."""
+    factory_called = False
+
+    def backend_factory(_ctx: AgentContext) -> Any:
+        nonlocal factory_called
+        factory_called = True
+        client_t, _ = create_memory_acp_pair()
+        return client_t
+
+    proxy = ACPProxyMount(backend_factory=backend_factory, config=config)
+    app = Vertebra()
+    app.mount("/proxy-acp", proxy, protocol="asgi")
+
+    async with AsyncTestClient(app) as client:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            async with client.websocket_connect("/proxy-acp", headers=headers):
+                pass
+        assert exc_info.value.code == expected_code
+
+    assert not factory_called
+
+
+@pytest.mark.anyio
+async def test_acp_bridges_close_ephemeral_and_evicted_sessions() -> None:
+    """acp_to_tools closes ephemeral sessions and acp_to_a2a enforces LRU max_sessions eviction."""
+    service = agent_to_acp(Agent(name="lru-agent"), model_provider=_StaticProvider())
+    client_t, server_t = create_memory_acp_pair()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(service.serve_connection, server_t)
+        async with ACPClient(client_t) as client:
+            await client.initialize()
+
+            tools = acp_to_tools(client, cwd="/repo", tool_name="ask_acp")
+            await tools[0].fn(prompt="ephemeral-call")
+            assert (await client.list_sessions())["sessions"] == []
+
+            persistent = (await client.new_session("/repo"))["sessionId"]
+            await tools[0].fn(prompt="kept-call", session_id=persistent)
+            assert [s["sessionId"] for s in (await client.list_sessions())["sessions"]] == [persistent]
+            await client.close_session(persistent)
+
+            a2a_service = acp_to_a2a(client, cwd="/repo", name="lru-a2a", max_sessions=2)
+            await a2a_service.send_message(
+                Message(message_id="m1", role="user", context_id="ctx-1", parts=(TextPart(text="one"),))
+            )
+            await a2a_service.send_message(
+                Message(message_id="m2", role="user", context_id="ctx-2", parts=(TextPart(text="two"),))
+            )
+            await a2a_service.send_message(
+                Message(message_id="m1b", role="user", context_id="ctx-1", parts=(TextPart(text="touch-one"),))
+            )
+            await a2a_service.send_message(
+                Message(message_id="m3", role="user", context_id="ctx-3", parts=(TextPart(text="three"),))
+            )
+            listed = await client.list_sessions()
+            assert len(listed["sessions"]) == 2
+
+            await a2a_service.send_message(Message(message_id="m4", role="user", parts=(TextPart(text="no-ctx"),)))
+            assert len((await client.list_sessions())["sessions"]) == 2
+
+
+@pytest.mark.anyio
+async def test_subprocess_acp_client_handles_large_frames_and_heavy_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """SubprocessACPTransport handles frames larger than 64 KiB and heavy child stderr without deadlocking."""
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[4]))
+    agent_script = tmp_path / "large_stderr_agent.py"
+    agent_script.write_text(
+        "\n".join(
+            [
+                "import sys, anyio",
+                "from vertebra.agent.acp import ACPConfig, ACPService, run_acp_stdio_server",
+                "from vertebra.agent.agents import Agent",
+                "from vertebra.agent.runtime import AgentRuntime, ModelDelta",
+                "class LargeProvider:",
+                "    async def stream_chat(self, *args, **kwargs):",
+                "        sys.stderr.write('E' * 262_144 + '\\n')",
+                "        sys.stderr.flush()",
+                "        yield ModelDelta(event_type='delta', text='A' * 131_072)",
+                "svc = ACPService(",
+                "    AgentRuntime(agent=Agent(name='big'), model_provider=LargeProvider()),",
+                "    config=ACPConfig(agent_name='big'),",
+                ")",
+                "anyio.run(lambda: run_acp_stdio_server(svc))",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    chunks_default: list[str] = []
+    async with ACPClient.from_subprocess([sys.executable, str(agent_script)], timeout_s=15.0) as client:
+        await client.initialize()
+        sid = (await client.new_session(str(tmp_path)))["sessionId"]
+        res = await client.prompt(
+            sid,
+            "go",
+            on_update=lambda u: (
+                chunks_default.append(u.content.text)
+                if u.content is not None and not isinstance(u.content, tuple) and u.content.text
+                else None
+            ),
+        )
+        assert res["stopReason"] == "end_turn"
+    assert len("".join(chunks_default)) == 131_072
+
+    captured_transport = SubprocessACPTransport([sys.executable, str(agent_script)], capture_stderr=True)
+    chunks_captured: list[str] = []
+    async with ACPClient(captured_transport, timeout_s=15.0) as client2:
+        await client2.initialize()
+        sid2 = (await client2.new_session(str(tmp_path)))["sessionId"]
+        res2 = await client2.prompt(
+            sid2,
+            "go",
+            on_update=lambda u: (
+                chunks_captured.append(u.content.text)
+                if u.content is not None and not isinstance(u.content, tuple) and u.content.text
+                else None
+            ),
+        )
+        assert res2["stopReason"] == "end_turn"
+    assert len("".join(chunks_captured)) == 131_072
+    assert len(captured_transport.stderr_output) > 0
+
+
+@pytest.mark.anyio
+async def test_acp_transports_reject_reopen_after_aclose(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SubprocessACPTransport and WebSocketACPTransport raise ACPTransportClosedError after aclose without respawning."""
+    spawn_calls = 0
+
+    async def fail_spawn(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal spawn_calls
+        spawn_calls += 1
+        raise AssertionError("subprocess should not spawn after close")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fail_spawn)
+    sub_transport = SubprocessACPTransport([sys.executable, "-c", "pass"])
+    await sub_transport.aclose()
+    with pytest.raises(ACPTransportClosedError):
+        await sub_transport.start()
+    with pytest.raises(ACPTransportClosedError):
+        await sub_transport.send(b"{}")
+    assert spawn_calls == 0
+
+    ws_calls = 0
+
+    def fail_ensure_module(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal ws_calls
+        ws_calls += 1
+        raise AssertionError("websocket should not connect after close")
+
+    monkeypatch.setattr("vertebra.agent.acp.client.ensure_module", fail_ensure_module)
+    ws_transport = WebSocketACPTransport("wss://agent.example.com/acp")
+    await ws_transport.aclose()
+    with pytest.raises(ACPTransportClosedError):
+        await ws_transport.connect()
+    with pytest.raises(ACPTransportClosedError):
+        await ws_transport.send(b"{}")
+    assert ws_calls == 0

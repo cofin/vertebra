@@ -15,7 +15,7 @@ import msgspec
 
 from vertebra.framework.security._config import TokenCookieConfig
 from vertebra.framework.security._policy import InvalidCredentials, VerificationUnavailable
-from vertebra.framework.security._principal import AuthenticationEvidence, Principal
+from vertebra.framework.security._principal import AssuranceTrait, AuthenticationEvidence, Principal
 from vertebra.framework.security._refresh_stores import (
     KVRefreshTokenStore,
     MemoryRefreshTokenStore,
@@ -178,7 +178,11 @@ class RefreshTokenService:
         tenant_id: str | None = None,
         security_epoch: int | None = None,
         scopes: AbstractSet[str] = frozenset(),
+        roles: AbstractSet[str] = frozenset(),
+        email: str | None = None,
+        auth_time: datetime | None = None,
         amr: Sequence[str] = (),
+        security_traits: Sequence[str] = (),
         family_id: str | None = None,
         now: datetime | None = None,
     ) -> tuple[str, RefreshTokenRecord]:
@@ -192,6 +196,7 @@ class RefreshTokenService:
             resolved_epoch = 0
         raw_token = self._generate_raw_token()
         resolved_family_id = family_id if family_id is not None else _new_id("rf_")
+        resolved_auth_time = _aware_utc(auth_time) if auth_time is not None else current
         record = RefreshTokenRecord(
             token_id=_new_id("rt_"),
             token_hash=hash_refresh_token(raw_token),
@@ -202,7 +207,11 @@ class RefreshTokenService:
             tenant_id=tenant_id,
             security_epoch=resolved_epoch,
             scopes=tuple(sorted(scopes)),
+            roles=tuple(sorted(roles)),
+            email=email,
+            auth_time=resolved_auth_time,
             amr=tuple(amr),
+            security_traits=tuple(sorted(set(security_traits))),
         )
         await self._store.create(record)
         return raw_token, record
@@ -244,11 +253,11 @@ class RefreshTokenService:
             if existing is None:
                 return RefreshRotationResult(outcome=RefreshRotationOutcome.INVALID)
 
-            if existing.rotated_at is not None or existing.replaced_by_id is not None:
-                return await self._handle_replay(existing, current=current)
-
             if existing.revoked_at is not None or await self._store.is_family_revoked(existing.family_id):
                 return await self._handle_revoked(existing, current=current)
+
+            if existing.rotated_at is not None or existing.replaced_by_id is not None:
+                return await self._handle_replay(existing, current=current)
 
             if existing.expires_at <= current:
                 return RefreshRotationResult(
@@ -278,7 +287,11 @@ class RefreshTokenService:
                 tenant_id=existing.tenant_id,
                 security_epoch=existing.security_epoch,
                 scopes=existing.scopes,
+                roles=existing.roles,
+                email=existing.email,
+                auth_time=existing.auth_time if existing.auth_time is not None else existing.issued_at,
                 amr=existing.amr,
+                security_traits=existing.security_traits,
             )
             store_result = await self._store.rotate(token_hash, replacement, now=current)
             if store_result.outcome is RefreshRotationOutcome.ROTATED:
@@ -476,12 +489,16 @@ class TokenPairService:
             subject = principal_or_account.subject
             tenant_id = principal_or_account.tenant_id
             effective_scopes: AbstractSet[str] = scopes or principal_or_account.scopes
+            effective_roles: AbstractSet[str] = principal_or_account.roles
+            effective_email: str | None = principal_or_account.email or None
         else:
             if not principal_or_account.active or not principal_or_account.verified:
                 return InvalidCredentials()
             subject = principal_or_account.account_id
             tenant_id = None
             effective_scopes = scopes
+            effective_roles = frozenset()
+            effective_email = None
 
         if security_epoch is not None:
             effective_epoch = security_epoch
@@ -507,13 +524,19 @@ class TokenPairService:
         if isinstance(access_result, (InvalidCredentials, VerificationUnavailable)):
             return access_result
 
+        auth_time = _resolve_auth_time(evidence, fallback=current)
+        security_traits = tuple(sorted(trait.value for trait in evidence.traits)) if evidence is not None else ()
         try:
             raw_refresh, refresh_record = await self._refresh_service.issue(
                 subject=subject,
                 tenant_id=tenant_id,
                 security_epoch=effective_epoch,
                 scopes=effective_scopes,
+                roles=effective_roles,
+                email=effective_email,
+                auth_time=auth_time,
                 amr=_resolve_amr(evidence),
+                security_traits=security_traits,
                 now=current,
             )
         except Exception:
@@ -567,15 +590,40 @@ class TokenPairService:
         if record is None or raw_token is None:
             return VerificationUnavailable()
 
+        extra_claims: dict[str, Any] = {}
+        if record.email:
+            extra_claims["email"] = record.email
+        if record.roles:
+            extra_claims["roles"] = list(record.roles)
+        traits = _parse_assurance_traits(record.security_traits)
+        effective_auth_time = record.auth_time if record.auth_time is not None else record.issued_at
+        refresh_evidence = AuthenticationEvidence(
+            mechanism="refresh_token",
+            authenticated_at=effective_auth_time,
+            amr=record.amr,
+            traits=traits,
+        )
         access_result = await self._access_issuer.issue_claims(
             subject=record.subject,
             security_epoch=record.security_epoch,
             tenant_id=record.tenant_id,
             scopes=frozenset(record.scopes),
             amr=record.amr,
+            traits=traits,
+            evidence=refresh_evidence,
+            extra_claims=extra_claims or None,
             now=current,
         )
         if isinstance(access_result, (InvalidCredentials, VerificationUnavailable)):
+            try:
+                await self._refresh_service.revoke_family(record.family_id, now=current)
+            except Exception:
+                _logger.exception(
+                    "Failed to revoke refresh-token family %r after access-token issuance failure",
+                    record.family_id,
+                )
+            if set_cookies:
+                self.clear_cookies(request=request, response=response)
             return access_result
 
         refresh_expires_in = max(1, int((record.expires_at - current).total_seconds()))
@@ -740,6 +788,24 @@ def _resolve_amr(evidence: AuthenticationEvidence | None) -> tuple[str, ...]:
     if evidence.amr:
         return evidence.amr
     return tuple(sorted(evidence.methods))
+
+
+def _resolve_auth_time(evidence: AuthenticationEvidence | None, *, fallback: datetime) -> datetime:
+    if evidence is None or evidence.authenticated_at is None:
+        return fallback
+    if isinstance(evidence.authenticated_at, datetime):
+        return _aware_utc(evidence.authenticated_at)
+    return datetime.fromtimestamp(float(evidence.authenticated_at), tz=UTC)
+
+
+def _parse_assurance_traits(raw: Sequence[str]) -> frozenset[AssuranceTrait]:
+    parsed: set[AssuranceTrait] = set()
+    for item in raw:
+        try:
+            parsed.add(AssuranceTrait(item))
+        except ValueError:
+            continue
+    return frozenset(parsed)
 
 
 def _emit_token_cookie(

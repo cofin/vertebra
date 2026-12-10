@@ -80,6 +80,7 @@ from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with
 
 if TYPE_CHECKING:
     from vertebra.framework._app import Vertebra
+    from vertebra.framework._router import Route
     from vertebra.framework.middleware._types import NextHandler
     from vertebra.framework.queues.background import BackgroundResponse
 
@@ -284,6 +285,31 @@ class _BaseTestClient:
             collapsed = collapsed.exceptions[0]
         return not isinstance(collapsed, (HTTPException, msgspec.ValidationError))
 
+    def _resolve_mount_override(
+        self,
+        resolution: RouteResolution,
+        path: str,
+    ) -> tuple[CompiledTestMount, str] | None:
+        """Return a matching mount when it takes precedence over ``resolution``.
+
+        Mounts take precedence over ``NotFoundMatch``, ``MethodNotAllowedMatch``, and
+        catch-all ``:path`` routes whose static prefix is no more specific than the mount prefix.
+        """
+        if not self._compiled_mounts or isinstance(resolution, DiscoveryMatch):
+            return None
+        matched_mount = resolve_test_mount(self._compiled_mounts, path)
+        if matched_mount is None:
+            return None
+        if isinstance(resolution, RouteMatch):
+            catchall_prefix_len = _catchall_static_prefix_len(resolution.route)
+            if catchall_prefix_len is None:
+                return None
+            mount, _ = matched_mount
+            mount_prefix_len = len(mount.prefix.strip("/").split("/")) if mount.prefix else 0
+            if mount_prefix_len < catchall_prefix_len:
+                return None
+        return matched_mount
+
     def _prepare_request(
         self,
         method: str,
@@ -309,7 +335,7 @@ class _BaseTestClient:
             default_content_type=default_content_type,
         )
         resolution = self._router.resolve(method_upper, path)
-        if isinstance(resolution, RouteMatch):
+        if isinstance(resolution, RouteMatch) and self._resolve_mount_override(resolution, path) is None:
             handler_id = resolution.handler_id
             raw_path_params: dict[str, str] | None = resolution.raw_path_params or None
         else:
@@ -382,7 +408,7 @@ class _BaseTestClient:
         self._refresh_tables_if_changed()
         stripped_with_query = f"{stripped_path}?{request.query}" if request.query else stripped_path
         resolution = self._router.resolve(method_upper, stripped_path)
-        if isinstance(resolution, RouteMatch):
+        if isinstance(resolution, RouteMatch) and self._resolve_mount_override(resolution, stripped_path) is None:
             handler_id = resolution.handler_id
             raw_path_params: dict[str, str] | None = resolution.raw_path_params or None
         else:
@@ -519,6 +545,51 @@ class _BaseTestClient:
                 response = await self._run_before_send_async(response, request, self._exception_context)
             return response
 
+        matched_mount = self._resolve_mount_override(resolution, request.path)
+        if matched_mount is not None:
+            mount, stripped_path = matched_mount
+            scheme, netloc = self._request_authority.get(
+                request.request_id,
+                (self._base_scheme, self._base_netloc),
+            )
+            request.state["_vertebra_mount_matched"] = True
+            if mount.protocol == "vertebra":
+                nested_client = self._nested_clients[id(mount)]
+                nested_resolution, nested_request = nested_client._prepare_nested_request(
+                    method_upper,
+                    stripped_path,
+                    request,
+                    scheme=scheme,
+                )
+                nested_response = await nested_client._dispatch_async(
+                    method_upper,
+                    nested_resolution,
+                    nested_request,
+                    scheme=scheme,
+                    netloc=netloc,
+                )
+                return Response(
+                    status=nested_response.status_code,
+                    body=nested_response.content,
+                    headers=list(nested_response.raw_headers) or None,
+                    request_id=request.request_id,
+                )
+            status, mount_headers, mount_body, mount_chunks = await dispatch_http_mount(
+                mount,
+                request,
+                scheme=scheme,
+                netloc=netloc,
+                parent_root_path=self._parent_root_path,
+                raise_server_exceptions=self._raise_server_exceptions,
+            )
+            body = mount_body if mount_chunks is None else (mount_body or b"".join(mount_chunks))
+            return Response(
+                status=status,
+                body=body,
+                headers=mount_headers or None,
+                request_id=request.request_id,
+            )
+
         if isinstance(resolution, MethodNotAllowedMatch):
             exc: Exception = MethodNotAllowedException(headers={"allow": ", ".join(resolution.allowed)})
             coercer = functools.partial(
@@ -531,50 +602,6 @@ class _BaseTestClient:
             )
 
         if not isinstance(resolution, RouteMatch):
-            matched_mount = resolve_test_mount(self._compiled_mounts, request.path)
-            if matched_mount is not None:
-                mount, stripped_path = matched_mount
-                scheme, netloc = self._request_authority.get(
-                    request.request_id,
-                    (self._base_scheme, self._base_netloc),
-                )
-                request.state["_vertebra_mount_matched"] = True
-                if mount.protocol == "vertebra":
-                    nested_client = self._nested_clients[id(mount)]
-                    nested_resolution, nested_request = nested_client._prepare_nested_request(
-                        method_upper,
-                        stripped_path,
-                        request,
-                        scheme=scheme,
-                    )
-                    nested_response = await nested_client._dispatch_async(
-                        method_upper,
-                        nested_resolution,
-                        nested_request,
-                        scheme=scheme,
-                        netloc=netloc,
-                    )
-                    return Response(
-                        status=nested_response.status_code,
-                        body=nested_response.content,
-                        headers=list(nested_response.raw_headers) or None,
-                        request_id=request.request_id,
-                    )
-                status, mount_headers, mount_body, mount_chunks = await dispatch_http_mount(
-                    mount,
-                    request,
-                    scheme=scheme,
-                    netloc=netloc,
-                    parent_root_path=self._parent_root_path,
-                    raise_server_exceptions=self._raise_server_exceptions,
-                )
-                body = mount_body if mount_chunks is None else (mount_body or b"".join(mount_chunks))
-                return Response(
-                    status=status,
-                    body=body,
-                    headers=mount_headers or None,
-                    request_id=request.request_id,
-                )
             exc = NotFoundException()
             coercer = functools.partial(
                 self._coerce_buffered_response,
@@ -806,6 +833,18 @@ class _BaseTestClient:
                 response = await self._run_before_send_async(response, request, self._exception_context)
             return self._finalize_native_response(response, method=method_upper)
 
+        matched_mount = self._resolve_mount_override(resolution, request.path)
+        if matched_mount is not None:
+            mount, stripped_path = matched_mount
+            return await self._dispatch_mount_async(
+                mount,
+                stripped_path,
+                method_upper,
+                request,
+                scheme=scheme,
+                netloc=netloc,
+            )
+
         if isinstance(resolution, MethodNotAllowedMatch):
             exc: Exception = MethodNotAllowedException(headers={"allow": ", ".join(resolution.allowed)})
             coercer = functools.partial(
@@ -816,17 +855,6 @@ class _BaseTestClient:
             return self._finalize_native_response(err_response, method=method_upper)
 
         if not isinstance(resolution, RouteMatch):
-            matched_mount = resolve_test_mount(self._compiled_mounts, request.path)
-            if matched_mount is not None:
-                mount, stripped_path = matched_mount
-                return await self._dispatch_mount_async(
-                    mount,
-                    stripped_path,
-                    method_upper,
-                    request,
-                    scheme=scheme,
-                    netloc=netloc,
-                )
             exc = NotFoundException()
             coercer = functools.partial(
                 self._coerce_buffered_response,
@@ -1095,6 +1123,19 @@ class _BaseTestClient:
                 response = self._run_before_send_sync(response, request, self._exception_context)
             return self._finalize_native_response(response, method=method_upper)
 
+        matched_mount = self._resolve_mount_override(resolution, request.path)
+        if matched_mount is not None:
+            mount, stripped_path = matched_mount
+            return self._dispatch_mount_sync(
+                mount,
+                stripped_path,
+                method_upper,
+                request,
+                run_coro,
+                scheme=scheme,
+                netloc=netloc,
+            )
+
         if isinstance(resolution, MethodNotAllowedMatch):
             if self._exception_context.has_async_exception_hooks:
                 return run_coro(
@@ -1109,18 +1150,6 @@ class _BaseTestClient:
             return self._finalize_native_response(err_response, method=method_upper)
 
         if not isinstance(resolution, RouteMatch):
-            matched_mount = resolve_test_mount(self._compiled_mounts, request.path)
-            if matched_mount is not None:
-                mount, stripped_path = matched_mount
-                return self._dispatch_mount_sync(
-                    mount,
-                    stripped_path,
-                    method_upper,
-                    request,
-                    run_coro,
-                    scheme=scheme,
-                    netloc=netloc,
-                )
             if self._exception_context.has_async_exception_hooks:
                 return run_coro(
                     self._dispatch_async(method_upper, resolution, request, scheme=scheme, netloc=netloc),
@@ -1776,6 +1805,7 @@ class SyncTestClient(_BaseTestClient):
         cookies: _CookiesInput = None,
         client: tuple[str, int] | None = None,
         extensions: Mapping[str, Mapping[str, Any]] | None = None,
+        handshake_timeout: float | None = 5.0,
     ) -> Iterator[SyncWebSocketTestSession]:
         """Open a synchronous in-process ASGI WebSocket session against a mounted sub-application."""
         try:
@@ -1806,6 +1836,7 @@ class SyncTestClient(_BaseTestClient):
                 scope,
                 cookie_jar=self._cookies,
                 raise_server_exceptions=self._raise_server_exceptions,
+                handshake_timeout=handshake_timeout,
             )
             runner.run(async_session.connect())
             sync_session = SyncWebSocketTestSession(async_session, runner)
@@ -2042,6 +2073,7 @@ class AsyncTestClient(_BaseTestClient):
         cookies: _CookiesInput = None,
         client: tuple[str, int] | None = None,
         extensions: Mapping[str, Mapping[str, Any]] | None = None,
+        handshake_timeout: float | None = 5.0,
     ) -> AsyncIterator[AsyncWebSocketTestSession]:
         """Open an asynchronous in-process ASGI WebSocket session against a mounted sub-application."""
         target, scope = self._prepare_websocket_target(
@@ -2058,6 +2090,7 @@ class AsyncTestClient(_BaseTestClient):
             scope,
             cookie_jar=self._cookies,
             raise_server_exceptions=self._raise_server_exceptions,
+            handshake_timeout=handshake_timeout,
         )
         await session.connect()
         caller_failed = False
@@ -2119,6 +2152,14 @@ type _HeadersInput = Mapping[str, str] | Sequence[tuple[str, str]] | None
 type _CookiesInput = Mapping[str, str] | None
 type _BodyContentInput = bytes | bytearray | memoryview | str | None
 type _FormDataInput = Mapping[str, Any] | bytes | bytearray | memoryview | str | None
+
+
+def _catchall_static_prefix_len(route: Route) -> int | None:
+    """Return segment count before a ``{name:path}`` catch-all segment, or ``None`` for non-catch-all routes."""
+    for idx, segment in enumerate(route.segments):
+        if not isinstance(segment, str) and segment.param_type == "path":
+            return idx
+    return None
 
 
 class _CoroRunner(Protocol):

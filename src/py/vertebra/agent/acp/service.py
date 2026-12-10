@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import ipaddress
+import logging
 import secrets
+import socket
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, Protocol, cast, runtime_checkable
 from urllib.parse import urlsplit
 
 import anyio
+import anyio.to_thread
 import msgspec
 
 from vertebra.agent.acp.connection import ACPConnection, ACPProtocolError, ACPTransport
@@ -57,7 +60,7 @@ from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.mcp.skills import SkillCatalog
 from vertebra.agent.planning import PlanNodeStatus, PlanTree
 from vertebra.agent.runtime import AgentRuntime, AgentStreamFrame, TurnRequest, TurnResponse
-from vertebra.agent.sessions import ANONYMOUS_OWNER, AgentSessionStore, MemorySessionStore
+from vertebra.agent.sessions import AgentSessionStore, MemorySessionStore
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -67,6 +70,8 @@ __all__ = (
     "ACPService",
     "plan_tree_to_acp_entries",
 )
+
+logger = logging.getLogger(__name__)
 
 
 @runtime_checkable
@@ -142,8 +147,14 @@ class ACPService:
     ) -> None:
         """Run one ACP connection over ``transport`` until EOF or cancellation."""
         conn = self.build_connection(transport, context=context)
+
+        async def on_disconnect() -> None:
+            if getattr(transport, "is_disconnected", True):
+                await self._cancel_connection_turns(conn)
+                conn.cancel_all_inbound()
+
         try:
-            await conn.run()
+            await conn.run(on_disconnect=on_disconnect)
         finally:
             await self._cleanup_connection_sessions(conn)
 
@@ -207,8 +218,6 @@ class ACPService:
 
     def _build_config_options(self, config_values: Mapping[str, str]) -> tuple[ACPConfigOption, ...]:
         models = list(self.config.available_models)
-        if not models and self.runtime.model_providers:
-            models = list(self.runtime.model_providers.keys())
         if not models:
             return ()
         current_model = config_values.get("model") or models[0]
@@ -370,7 +379,7 @@ class ACPService:
         raise ACPProtocolError(ACP_AUTH_REQUIRED, "Authentication required")
 
     def _owner_key(self, conn_state: _ConnectionState) -> str:
-        return conn_state.context.identity.owner_key() or ANONYMOUS_OWNER
+        return conn_state.context.identity.owner_key() or f"anon:{conn_state.connection_id}"
 
     async def _handle_session_new(
         self,
@@ -463,6 +472,8 @@ class ACPService:
 
         async with self._lock:
             previous = self._active_sessions.get(session_id)
+            if previous is not None and previous.owner != owner:
+                previous = None
             self._active_sessions[session_id] = _SessionState(
                 session_id=session_id,
                 owner=owner,
@@ -576,8 +587,23 @@ class ACPService:
     async def _handle_session_close(self, conn_state: _ConnectionState, params: Mapping[str, Any]) -> dict[str, Any]:
         session_id = _require_session_id(params)
         owner = self._owner_key(conn_state)
+        session_state: _SessionState | None = None
         async with self._lock:
-            session_state = self._active_sessions.pop(session_id, None)
+            existing = self._active_sessions.get(session_id)
+            if existing is not None:
+                if existing.owner != owner:
+                    raise ACPProtocolError(
+                        ACP_RESOURCE_NOT_FOUND,
+                        f"ACP session not found: {session_id}",
+                        data={"sessionId": session_id},
+                    )
+                session_state = self._active_sessions.pop(session_id)
+        if session_state is None and await self.session_index.get(owner, session_id) is None:
+            raise ACPProtocolError(
+                ACP_RESOURCE_NOT_FOUND,
+                f"ACP session not found: {session_id}",
+                data={"sessionId": session_id},
+            )
         if session_state is not None:
             await session_state.aclose()
         await self.session_store.delete(owner, session_id)
@@ -676,7 +702,7 @@ class ACPService:
 
         async with self._lock:
             session_state = self._active_sessions.get(session_id)
-            if session_state is None:
+            if session_state is None or session_state.owner != owner:
                 session_state = _SessionState(
                     session_id=session_id,
                     owner=owner,
@@ -701,25 +727,43 @@ class ACPService:
             turn_context = conn_state.context.fork()
             turn_context.session_id = session_id
             turn_context.cancellation_token = cancellation
+            turn_metadata: dict[str, Any] = {}
+            if metadata.config_values:
+                turn_metadata["acp_config"] = dict(metadata.config_values)
+                turn_context.metadata["acp_config"] = dict(metadata.config_values)
+            selected_model = metadata.config_values.get("model")
+            if selected_model:
+                turn_metadata["model"] = selected_model
+                turn_context.metadata["model"] = selected_model
             extra_tools = self._build_session_extra_tools(connection, conn_state, session_state)
             turn_request = TurnRequest(
                 prompt=prompt_text,
                 session_id=session_id,
                 messages=tuple(history),
                 agent_name=metadata.mode_id,
+                metadata=turn_metadata,
             )
 
+            initial_mode_id = metadata.mode_id or self._default_mode_id()
             final_response: TurnResponse | None = None
 
             async def on_complete(response: TurnResponse) -> None:
                 nonlocal final_response
                 final_response = response
+                latest_meta = await self.session_index.get(owner, session_id)
+                if latest_meta is None:
+                    return
                 await self.session_store.save(owner, session_id, response.messages)
-                new_title = metadata.title or (prompt_text[:80].strip() if prompt_text.strip() else None)
+                new_title = latest_meta.title or (prompt_text[:80].strip() if prompt_text.strip() else None)
+                resolved_mode_id = latest_meta.mode_id
+                if resolved_mode_id is None or (
+                    latest_meta.mode_id == metadata.mode_id and response.agent_name != initial_mode_id
+                ):
+                    resolved_mode_id = response.agent_name
                 updated_meta = msgspec.structs.replace(
-                    metadata,
+                    latest_meta,
                     title=new_title,
-                    mode_id=response.agent_name,
+                    mode_id=resolved_mode_id,
                     updated_at=now_iso(),
                 )
                 await self.session_index.put(updated_meta)
@@ -778,7 +822,7 @@ class ACPService:
             return
         if session_state.active_cancellation is not None:
             session_state.active_cancellation.cancel()
-        connection.cancel_all_outbound(reason=f"ACP session {session_id} cancelled")
+        connection.cancel_outbound_for_scope(session_id, reason=f"ACP session {session_id} cancelled")
 
     async def _request_client_permission(
         self,
@@ -817,6 +861,7 @@ class ACPService:
                 "session/request_permission",
                 payload,
                 timeout_s=self.config.client_rpc_timeout_s,
+                scope_key=session_state.session_id,
             )
         except ACPProtocolError as exc:
             if exc.code == ACP_REQUEST_CANCELLED:
@@ -935,7 +980,12 @@ class ACPService:
                     req["line"] = line
                 if limit is not None:
                     req["limit"] = limit
-                resp = await connection.send_request("fs/read_text_file", req, timeout_s=timeout_s)
+                resp = await connection.send_request(
+                    "fs/read_text_file",
+                    req,
+                    timeout_s=timeout_s,
+                    scope_key=session_id,
+                )
                 return str(resp.get("content", "")) if isinstance(resp, Mapping) else str(resp)
 
             tools.append(
@@ -965,6 +1015,7 @@ class ACPService:
                     "fs/write_text_file",
                     {"sessionId": session_id, "path": path, "content": content},
                     timeout_s=timeout_s,
+                    scope_key=session_id,
                 )
                 return {"written": True, "path": path}
 
@@ -1004,6 +1055,7 @@ class ACPService:
                         "cwd": cwd or session_state.cwd,
                     },
                     timeout_s=timeout_s,
+                    scope_key=session_id,
                 )
                 terminal_id = str(created.get("terminalId", "")) if isinstance(created, Mapping) else ""
                 try:
@@ -1011,18 +1063,28 @@ class ACPService:
                         "terminal/wait_for_exit",
                         {"sessionId": session_id, "terminalId": terminal_id},
                         timeout_s=timeout_s,
+                        scope_key=session_id,
                     )
                     output_info = await connection.send_request(
                         "terminal/output",
                         {"sessionId": session_id, "terminalId": terminal_id},
                         timeout_s=timeout_s,
+                        scope_key=session_id,
                     )
                 finally:
-                    with contextlib.suppress(Exception):
+                    try:
                         await connection.send_request(
                             "terminal/release",
                             {"sessionId": session_id, "terminalId": terminal_id},
                             timeout_s=10.0,
+                            scope_key=session_id,
+                        )
+                    except (ACPProtocolError, OSError, anyio.BrokenResourceError, anyio.ClosedResourceError):
+                        logger.debug(
+                            "Failed to release ACP client terminal %s for session %s",
+                            terminal_id,
+                            session_id,
+                            exc_info=True,
                         )
                 return {
                     "terminalId": terminal_id,
@@ -1075,7 +1137,7 @@ class ACPService:
                     f"Client-supplied HTTP MCP server {server.name!r} is disallowed by server policy",
                 )
             url = server.url or ""
-            _validate_mcp_server_url(
+            await _validate_mcp_server_url(
                 url,
                 allowed_hosts=policy.allowed_hosts,
                 allow_private_addresses=policy.allow_private_addresses,
@@ -1103,6 +1165,13 @@ class ACPService:
                 await item.aclose()
             raise
         return attached
+
+    async def _cancel_connection_turns(self, connection: ACPConnection) -> None:
+        async with self._lock:
+            sessions = [state for state in self._active_sessions.values() if state.connection is connection]
+        for state in sessions:
+            if state.active_cancellation is not None:
+                state.active_cancellation.cancel("ACP transport disconnected")
 
     async def _cleanup_connection_sessions(self, connection: ACPConnection) -> None:
         to_close: list[_SessionState] = []
@@ -1156,9 +1225,10 @@ def plan_tree_to_acp_entries(plan: PlanTree) -> tuple[ACPPlanEntry, ...]:
 class _ConnectionState:
     """Mutable per-connection state initialized during ``initialize`` and ``authenticate``."""
 
-    __slots__ = ("authenticated", "client_capabilities", "client_info", "context", "initialized")
+    __slots__ = ("authenticated", "client_capabilities", "client_info", "connection_id", "context", "initialized")
 
     def __init__(self, *, context: AgentContext) -> None:
+        self.connection_id = secrets.token_hex(16)
         self.context = context
         self.initialized = False
         self.authenticated = context.identity.is_authenticated
@@ -1201,8 +1271,10 @@ class _SessionState:
             self.active_cancellation.cancel()
         attachments, self.mcp_attachments = self.mcp_attachments, []
         for item in attachments:
-            with contextlib.suppress(Exception):
+            try:
                 await item.aclose()
+            except Exception:
+                logger.debug("Failed to close MCP attachment on ACP session %s", self.session_id, exc_info=True)
 
 
 class _OwnedDiscoveredMCP(DiscoveredMCPTools):
@@ -1321,25 +1393,64 @@ def _tool_kind(target_tool: Tool) -> str:
     return "other"
 
 
-def _validate_mcp_server_url(
+def _is_blocked_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return _is_blocked_ip(addr.ipv4_mapped)
+    return (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_reserved
+        or addr.is_multicast
+        or addr.is_unspecified
+    )
+
+
+async def _validate_mcp_server_url(
     url: str,
     *,
     allowed_hosts: Sequence[str],
     allow_private_addresses: bool,
 ) -> None:
     parsed = urlsplit(url)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
         raise ACPProtocolError(-32602, f"Invalid MCP server URL: {url!r}")
+    try:
+        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        raise ACPProtocolError(-32602, f"Invalid MCP server URL port: {url!r}") from exc
     host = parsed.hostname.lower()
     if allowed_hosts and not match_allowed_host(parsed.netloc, allowed_hosts):
         raise ACPProtocolError(-32602, f"MCP server host {host!r} is not in allowed_hosts")
     if not allow_private_addresses:
         if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
             raise ACPProtocolError(-32602, f"MCP server host {host!r} is blocked by private-address policy")
-        with contextlib.suppress(ValueError):
-            addr = ipaddress.ip_address(host)
-            if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_multicast:
+        try:
+            literal_addr = ipaddress.ip_address(host)
+        except ValueError:
+            literal_addr = None
+        if literal_addr is not None:
+            if _is_blocked_ip(literal_addr):
                 raise ACPProtocolError(-32602, f"MCP server IP {host!r} is blocked by private-address policy")
+            return
+        try:
+            addr_infos = await anyio.to_thread.run_sync(socket.getaddrinfo, host, port)
+        except OSError as exc:
+            raise ACPProtocolError(-32602, f"MCP server host {host!r} could not be resolved") from exc
+        if not addr_infos:
+            raise ACPProtocolError(-32602, f"MCP server host {host!r} resolved to no addresses")
+        for _family, _socktype, _proto, _canonname, sockaddr in addr_infos:
+            raw_ip = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                resolved_addr = ipaddress.ip_address(raw_ip)
+            except ValueError as exc:
+                raise ACPProtocolError(-32602, f"MCP server host {host!r} resolved to invalid IP {raw_ip!r}") from exc
+            if _is_blocked_ip(resolved_addr):
+                raise ACPProtocolError(
+                    -32602,
+                    f"MCP server host {host!r} resolved to blocked address {raw_ip!r}",
+                )
 
 
 def _extract_bearer_from_headers(headers: Sequence[Mapping[str, str]]) -> str | None:

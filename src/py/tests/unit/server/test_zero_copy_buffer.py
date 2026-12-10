@@ -206,32 +206,63 @@ def test_submit_batch_raw_mixed_containers_and_headers(container_kind: str) -> N
         submit_batch_raw(())
         submit_batch_raw(tuple(items))
     else:
+        empty_entered = False
 
         def _empty_generator() -> Any:
+            nonlocal empty_entered
+            empty_entered = True
             yield from ()
 
         submit_batch_raw(_empty_generator())
+        assert empty_entered is True
+
+        yielded_ids: list[int] = []
+        reentrant_fired = False
 
         def _reentrant_generator() -> Any:
+            nonlocal reentrant_fired
             for idx, entry in enumerate(items):
                 if idx == 1:
                     submit_response_raw(1199, 200, b"reentrant-ok")
+                    reentrant_fired = True
+                yielded_ids.append(entry[0])
                 yield entry
 
         submit_batch_raw(_reentrant_generator())
+        assert reentrant_fired is True
+        assert yielded_ids == [1101, 1102, 1103, 1104]
 
 
-def test_submit_batch_raw_iterator_error_propagates_cleanly() -> None:
-    """Verify exceptions raised mid-iteration in submit_batch_raw propagate cleanly without hanging."""
+def test_submit_batch_raw_iterator_error_and_contract_validation() -> None:
+    """Verify mid-iteration errors and malformed batch entries raise cleanly without wedging transport."""
     init_transport()
+    yielded_before_error: list[int] = []
+    closed_cleanly = False
 
     def _failing_batch() -> Any:
-        yield (1201, 200, b"first-item", b"\x04x-id\x01\x001")
-        msg = "simulated mid-batch failure"
-        raise RuntimeError(msg)
+        nonlocal closed_cleanly
+        try:
+            yielded_before_error.append(1201)
+            yield (1201, 200, b"first-item", b"\x04x-id\x01\x001")
+            msg = "simulated mid-batch failure"
+            raise RuntimeError(msg)
+        finally:
+            closed_cleanly = True
 
     with pytest.raises(RuntimeError, match="simulated mid-batch failure"):
         submit_batch_raw(_failing_batch())
+
+    assert yielded_before_error == [1201]
+    assert closed_cleanly is True
+
+    with pytest.raises(TypeError, match="submit_batch_raw items must be tuples"):
+        submit_batch_raw(cast("Any", ["not-a-tuple"]))
+
+    with pytest.raises(ValueError, match="submit_batch_raw tuples must have 3 or 4 elements"):
+        submit_batch_raw(cast("Any", [(1203, 200)]))
+
+    with pytest.raises(TypeError):
+        submit_batch_raw(cast("Any", [(1204, 200, 12345)]))
 
     submit_batch_raw([(1202, 200, b"recovery-item")])
 

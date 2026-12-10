@@ -6,7 +6,7 @@ import html
 import mimetypes
 import re
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -175,6 +175,15 @@ def _match_prefix(req_path: str, prefix: str) -> str | None:
 def _is_excluded(req_path: str, exclude_prefixes: tuple[str, ...]) -> bool:
     """Return True when ``req_path`` matches any exclusion prefix at a segment boundary."""
     return any(_match_prefix(req_path, prefix) is not None for prefix in exclude_prefixes)
+
+
+def _canonical_static_path(prefix: str, normalized_rel: str) -> str:
+    """Build the canonical decoded URL path from a mount prefix and validated relative path."""
+    if not normalized_rel:
+        return prefix
+    if prefix == "/":
+        return f"/{normalized_rel}"
+    return f"{prefix}/{normalized_rel}"
 
 
 def _validate_and_decode_rel_path(raw_rel_path: str) -> str:
@@ -482,6 +491,14 @@ class _StaticFilesMiddleware:
 
         try:
             normalized_rel = _validate_and_decode_rel_path(raw_rel)
+        except _BlockedStaticPath:
+            return _not_found_response(request.request_id)
+
+        canonical_path = _canonical_static_path(self._config.path, normalized_rel)
+        if _is_excluded(canonical_path, self._config.exclude_prefixes):
+            return await call_next(request)
+
+        try:
             resolved = _resolve_safe_file(
                 self._directories,
                 raw_rel,
@@ -644,14 +661,33 @@ def _accepts_spa_fallback(cleaned_rel: str, headers: Mapping[str, str] | Headers
 class _SPAMiddleware:
     """Python fallback SPA middleware bypassed automatically when Rust offload is active."""
 
-    __slots__ = ("_config", "_directories", "_manifest", "_offloads_html")
+    __slots__ = ("_config", "_directories", "_manifest", "_mounts", "_offloads_html")
 
     def __init__(self, plugin: SPAPlugin) -> None:
         """Bind an initialized ``SPAPlugin`` for Python fallback serving."""
+        self._mounts: Sequence[tuple[str, Any, str]] | None = None
         self._config = plugin.config
         self._manifest = plugin.manifest
         self._offloads_html = self._manifest is None and self._config.index_file == "index.html"
         self._directories: tuple[Path, ...] = (Path(self._config.directory),)
+
+    def bind_app(self, app: Vertebra) -> None:
+        """Bind the owning ``Vertebra`` application's live mount registry for mount-prefix detection."""
+        self._mounts = app._mounts
+
+    def _matches_registered_mount(self, request: Request, req_path: str, canonical_path: str) -> bool:
+        """Return True when ``req_path`` or ``canonical_path`` falls under any registered app mount."""
+        mounts: Sequence[tuple[str, Any, str]] = (
+            self._mounts if self._mounts is not None else getattr(getattr(request, "app", None), "mounts", ())
+        )
+        for raw_prefix, _, _ in mounts:
+            stripped = str(raw_prefix).strip("/")
+            mount_prefix = f"/{stripped}" if stripped else "/"
+            if _match_prefix(req_path, mount_prefix) is not None or (
+                canonical_path != req_path and _match_prefix(canonical_path, mount_prefix) is not None
+            ):
+                return True
+        return False
 
     async def __call__(self, request: Request, call_next: NextHandler) -> Response:
         """Serve matching SPA static assets and disk SPA HTML fallback when Rust offload is inactive."""
@@ -666,6 +702,14 @@ class _SPAMiddleware:
 
         try:
             cleaned = _validate_and_decode_rel_path(raw_rel)
+        except _BlockedStaticPath:
+            return _not_found_response(request.request_id)
+
+        canonical_path = _canonical_static_path(self._config.path, cleaned)
+        if _is_excluded(canonical_path, self._config.exclude_prefixes):
+            return await call_next(request)
+
+        try:
             if cleaned and not (self._manifest is not None and cleaned == self._config.index_file):
                 resolved = _resolve_safe_file(
                     self._directories,
@@ -695,6 +739,7 @@ class _SPAMiddleware:
             response.status != 404
             or request.handler_id != 0
             or bool(request.state.get("_vertebra_mount_matched", False))
+            or self._matches_registered_mount(request, req_path, canonical_path)
             or not _accepts_spa_fallback(cleaned, request.headers)
         ):
             return response
@@ -813,7 +858,9 @@ class SPAPlugin(InitPlugin):
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
         """Register the Rust offload spec, Python fallback middleware, and dynamic shell routes when needed."""
         app_config.static_mounts.append(self._config.to_offload_spec())
-        app_config.middleware.append(_SPAMiddleware(self))
+        middleware = _SPAMiddleware(self)
+        app_config.middleware.append(middleware)
+        app_config.on_app_ready.append(middleware.bind_app)
         if not self._offloads_html:
             app_config.on_app_ready.append(self._register_dynamic_routes)
         return app_config
@@ -861,6 +908,10 @@ class SPAPlugin(InitPlugin):
             cleaned = _validate_and_decode_rel_path(rel_path)
         except _BlockedStaticPath as exc:
             raise NotFoundException() from exc
+
+        canonical_path = _canonical_static_path(self._config.path, cleaned)
+        if _is_excluded(canonical_path, self._config.exclude_prefixes):
+            raise NotFoundException()
 
         is_manifest_index = self._manifest is not None and cleaned == self._config.index_file
         if cleaned != "" and not is_manifest_index and not _accepts_spa_fallback(cleaned, request.headers):

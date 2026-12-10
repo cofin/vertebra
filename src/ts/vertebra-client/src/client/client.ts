@@ -55,6 +55,9 @@ class HttpClient {
         retryableStatuses: config.retry?.retryableStatuses ?? [408, 429, 500, 502, 503, 504],
       },
     };
+    if (config.headers) {
+      validateHeaders(config.headers);
+    }
     this.defaultHeaders = buildNormalizedHeaders(config.headers);
     this.defaultHasAuth = Object.hasOwn(this.defaultHeaders, "authorization");
     this.isAbsoluteBase = baseURL.startsWith("http://") || baseURL.startsWith("https://");
@@ -218,6 +221,9 @@ class HttpClient {
       this.verifyAuthTarget(url, bearerProtected, fullPath);
     }
     const base = this.buildBasePreparedRequest(url, method, bodyInput, options, bearerProtected, authRequired);
+    if (options.headers) {
+      validateHeaders(options.headers);
+    }
     const mergedHeaders = options.headers
       ? mergeNormalizedHeaders(this.defaultHeaders, options.headers)
       : this.defaultHeaders;
@@ -330,7 +336,7 @@ class HttpClient {
     const record = input as Record<string, unknown>;
     if (path.indexOf("{") === -1) {
       if (!isGetOrHead) {
-        return { url: this.joinUrl(path), fullPath: path, bodyInput: input };
+        return { url: this.joinUrl(path), fullPath: path, bodyInput: hasOwnKeys(record) ? input : undefined };
       }
       const fullPath = appendQueryParams(path, record);
       return { url: this.joinUrl(fullPath), fullPath, bodyInput: undefined };
@@ -400,6 +406,19 @@ function mapAttemptError(error: unknown, controllerSignal: AbortSignal, callerSi
     return error;
   }
   throw error;
+}
+
+function validateHeaders(headers: Record<string, string>): void {
+  void new Headers(headers);
+}
+
+function hasOwnKeys(record: Record<string, unknown>): boolean {
+  for (const key in record) {
+    if (Object.hasOwn(record, key)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function buildNormalizedHeaders(headers?: Record<string, string>): Readonly<Record<string, string>> {
@@ -504,7 +523,7 @@ function extractRemainingBody(
   consumedKeys: Set<string> | null,
 ): Record<string, unknown> | undefined {
   if (consumedKeys === null) {
-    return input;
+    return hasOwnKeys(input) ? input : undefined;
   }
   const remaining: Record<string, unknown> = {};
   let remainingCount = 0;

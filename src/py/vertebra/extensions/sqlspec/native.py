@@ -102,7 +102,13 @@ class _ActiveSessionHandle(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class SQLSpecPlugin(InitPlugin, CLIPlugin):
-    """Native Vertebra plugin wiring SQLSpec pools, DI v3 providers, transactions, and CLI."""
+    """Native Vertebra plugin wiring SQLSpec pools, DI v3 providers, transactions, and CLI.
+
+    Transaction commit policies (including ``extra_commit_statuses`` and
+    ``extra_rollback_statuses``) apply only to HTTP responses returned by route handlers.
+    Unhandled handler exceptions always roll back active request sessions regardless of
+    the HTTP status code produced by downstream exception handlers.
+    """
 
     __slots__ = (
         "_active_sessions",
@@ -259,16 +265,33 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         return self._app_state_fallback
 
     async def _startup(self) -> None:
-        """Create managed database pools and attach non-null handles to ``app.state``."""
+        """Create managed database pools and attach non-null handles to ``app.state``.
+
+        If a subsequent ``create_pool()`` call fails, already-created pools are closed in reverse
+        order with close errors isolated and their ``app.state`` keys removed before re-raising.
+        """
         state = self._resolve_state()
-        for binding in self._bindings:
-            if not (binding.manage_lifespan and binding.supports_pooling):
-                continue
-            pool = binding.config.create_pool()
-            if inspect.isawaitable(pool):
-                pool = await pool
-            if pool is not None:
-                state[binding.pool_key] = pool
+        created: list[_ConfigBinding] = []
+        try:
+            for binding in self._bindings:
+                if not (binding.manage_lifespan and binding.supports_pooling):
+                    continue
+                pool = binding.config.create_pool()
+                if inspect.isawaitable(pool):
+                    pool = await pool
+                if pool is not None:
+                    state[binding.pool_key] = pool
+                created.append(binding)
+        except BaseException:
+            for prev_binding in reversed(created):
+                state.pop(prev_binding.pool_key, None)
+                try:
+                    result = prev_binding.config.close_pool()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:
+                    logger.warning("SQLSpec pool close failed while rolling back startup", exc_info=True)
+            raise
 
     async def _shutdown(self) -> None:
         """Roll back lingering request sessions and close managed database pools."""
@@ -299,9 +322,12 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
             if not (binding.manage_lifespan and binding.supports_pooling):
                 continue
             state.pop(binding.pool_key, None)
-            result = binding.config.close_pool()
-            if inspect.isawaitable(result):
-                await result
+            try:
+                result = binding.config.close_pool()
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                logger.warning("SQLSpec pool close failed during shutdown", exc_info=True)
 
 
 def _parse_status_codes(raw: Any, *, field_name: str) -> frozenset[int]:

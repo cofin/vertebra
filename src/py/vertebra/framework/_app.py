@@ -59,7 +59,7 @@ from vertebra.framework.procedures import Procedure, ProcedureRouter
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security._principal import AuthorizationSnapshot
 from vertebra.typing import LifecycleHook
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import encode_grpc_frame_into
 
 if TYPE_CHECKING:
@@ -221,7 +221,7 @@ class Vertebra:
 
         openapi_plugin_cls: Any = None
         if app_config.openapi_config is not None:
-            openapi_mod = ensure_module("vertebra.framework.openapi")
+            openapi_mod = import_module("vertebra.framework.openapi")
             openapi_plugin_cls = openapi_mod.OpenAPIPlugin
             if not any(isinstance(plugin, openapi_plugin_cls) for plugin in app_config.plugins):
                 app_config.plugins.append(openapi_plugin_cls(app_config.openapi_config))
@@ -321,7 +321,7 @@ class Vertebra:
 
         if app_config.openapi_config is not None:
             if openapi_plugin_cls is None:
-                openapi_mod = ensure_module("vertebra.framework.openapi")
+                openapi_mod = import_module("vertebra.framework.openapi")
                 openapi_plugin_cls = openapi_mod.OpenAPIPlugin
             has_openapi_plugin = any(isinstance(plugin, openapi_plugin_cls) for plugin in self._plugins)
             if not has_openapi_plugin:
@@ -533,7 +533,7 @@ class Vertebra:
             and not self._static_mounts
         ):
             return None
-        offload_mod = ensure_module("vertebra.server._offload")
+        offload_mod = import_module("vertebra.server._offload")
         return cast(
             "OffloadPlan",
             offload_mod.OffloadPlan(
@@ -1138,7 +1138,7 @@ class Vertebra:
         norm_prefix = normalize_prefix(prefix)
         resolved_sub_app = sub_app
         if isinstance(sub_app, str):
-            mounts_mod = ensure_module("vertebra.server._mounts")
+            mounts_mod = import_module("vertebra.server._mounts")
             validated = mounts_mod.validate_mount_target_spec(sub_app, prefix=norm_prefix or "/")
             resolved_sub_app = (
                 validated if lazy else mounts_mod.resolve_mount_target(validated, prefix=norm_prefix or "/")
@@ -1176,7 +1176,7 @@ class Vertebra:
         if self._welcome_route_active and welcome_id in self._handlers:
             return True
 
-        welcome_mod = ensure_module("vertebra.framework._welcome")
+        welcome_mod = import_module("vertebra.framework._welcome")
         welcome_handler = welcome_mod.WelcomePageRenderer.make_handler(self)
         self._handler_index[welcome_id] = HandlerInfo(
             handler_id=welcome_id,
@@ -1191,7 +1191,7 @@ class Vertebra:
 
     def enable_docs(self, config: Any = None) -> Any:
         """Enable OpenAPI schema and configured interactive documentation portals."""
-        openapi_mod = ensure_module("vertebra.framework.openapi")
+        openapi_mod = import_module("vertebra.framework.openapi")
         cfg = config or openapi_mod.OpenAPIConfig()
         builder = openapi_mod.OpenAPISpecBuilder.from_app(self, config=cfg)
         self._openapi_config = cfg

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -15,13 +17,19 @@ import vertebra.framework.security as security_pkg
 import vertebra.framework.security._config as security_config_mod
 import vertebra.framework.security.refresh_tokens as refresh_tokens_mod
 from vertebra._vertebra import Request, Response
-from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteSyncConfig
+from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
 from vertebra.framework.auth.accounts import LocalAccountState
 from vertebra.framework.auth.local import LocalAccessTokenIssuer
 from vertebra.framework.security._config import TokenCookieConfig
 from vertebra.framework.security._crypto import KeyRing
 from vertebra.framework.security._policy import InvalidCredentials, VerificationUnavailable
-from vertebra.framework.security._principal import AuthenticationEvidence, Principal
+from vertebra.framework.security._principal import (
+    AssuranceTrait,
+    AuthenticationEvidence,
+    Principal,
+    SecurityContext,
+    requires_assurance,
+)
 from vertebra.framework.security._refresh_stores import (
     KVRefreshTokenStore,
     MemoryRefreshTokenStore,
@@ -52,7 +60,7 @@ from vertebra.framework.security.revocation import (
     MemorySecurityEpochStore,
 )
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
-from vertebra.framework.stores import ExpirableStoreProtocol, MemoryStore
+from vertebra.framework.stores import AtomicKeyValueStoreProtocol, ExpirableStoreProtocol, MemoryStore, NamespacedStore
 from vertebra.typing import ImproperConfigurationError
 
 BASE_NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
@@ -526,6 +534,161 @@ async def test_concurrent_single_use_rotation_race(
     assert followup.family_revoked is True
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_namespace", [False, True], ids=["direct-memory", "namespaced-memory"])
+async def test_cross_instance_kv_concurrent_rotation_race(use_namespace: bool) -> None:
+    """Two separate KVRefreshTokenStore instances sharing one MemoryStore enforce single-use rotation atomically."""
+    clock = _MutableClock(BASE_NOW)
+    shared_backing = MemoryStore()
+    store_backing_a = NamespacedStore(shared_backing, "auth") if use_namespace else shared_backing
+    store_backing_b = NamespacedStore(shared_backing, "auth") if use_namespace else shared_backing
+    assert isinstance(store_backing_a, AtomicKeyValueStoreProtocol)
+
+    store_a = KVRefreshTokenStore(store_backing_a, clock=clock)
+    store_b = KVRefreshTokenStore(store_backing_b, clock=clock)
+
+    t1 = _make_record(token_id="tok-xkv-1", raw_token="test-token-placeholder-xkv-1", family_id="fam-xkv")
+    await store_a.create(t1)
+
+    rep_a = _make_record(
+        token_id="tok-xkv-a",
+        raw_token="test-token-placeholder-xkv-a",
+        family_id="fam-xkv",
+        issued_at=BASE_NOW + timedelta(seconds=10),
+        expires_at=BASE_NOW + timedelta(hours=2),
+    )
+    rep_b = _make_record(
+        token_id="tok-xkv-b",
+        raw_token="test-token-placeholder-xkv-b",
+        family_id="fam-xkv",
+        issued_at=BASE_NOW + timedelta(seconds=10),
+        expires_at=BASE_NOW + timedelta(hours=2),
+    )
+
+    results: list[RefreshRotationResult] = []
+    ready_count = 0
+    both_ready = anyio.Event()
+
+    async def _attempt(target_store: KVRefreshTokenStore, replacement: RefreshTokenRecord) -> None:
+        nonlocal ready_count
+        ready_count += 1
+        if ready_count == 2:
+            both_ready.set()
+        await both_ready.wait()
+        results.append(await target_store.rotate(t1.token_hash, replacement, now=BASE_NOW + timedelta(seconds=10)))
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_attempt, store_a, rep_a)
+        tg.start_soon(_attempt, store_b, rep_b)
+
+    assert len(results) == 2
+    assert {res.outcome for res in results} == {
+        RefreshRotationOutcome.ROTATED,
+        RefreshRotationOutcome.REPLAY_DETECTED,
+    }
+    replay_result = next(res for res in results if res.outcome is RefreshRotationOutcome.REPLAY_DETECTED)
+    rotated_result = next(res for res in results if res.outcome is RefreshRotationOutcome.ROTATED)
+    assert replay_result.family_revoked is True
+    assert await store_a.is_family_revoked("fam-xkv") is True
+    assert await store_b.is_family_revoked("fam-xkv") is True
+
+    assert rotated_result.record is not None
+    followup = await store_b.rotate(
+        rotated_result.record.token_hash,
+        _make_record(
+            token_id="tok-xkv-after",
+            raw_token="test-token-placeholder-xkv-after",
+            family_id="fam-xkv",
+            issued_at=BASE_NOW + timedelta(seconds=20),
+            expires_at=BASE_NOW + timedelta(hours=3),
+        ),
+        now=BASE_NOW + timedelta(seconds=20),
+    )
+    assert followup.outcome is RefreshRotationOutcome.REVOKED
+    assert followup.family_revoked is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async_sqlite", [False, True], ids=["sqlite-sync", "sqlite-async"])
+async def test_cross_instance_sqlspec_concurrent_rotation_race(
+    tmp_path: Path,
+    use_async_sqlite: bool,
+) -> None:
+    """Two separate SQLSpecRefreshTokenStore instances sharing one SQLite database enforce single-use rotation."""
+    clock = _MutableClock(BASE_NOW)
+    db_path = tmp_path / f"refresh_race_{'async' if use_async_sqlite else 'sync'}.db"
+    if use_async_sqlite:
+        cfg_a: Any = SQLiteAsyncConfig(path=str(db_path), share_pool=False)
+        cfg_b: Any = SQLiteAsyncConfig(path=str(db_path), share_pool=False)
+    else:
+        cfg_a = SQLiteSyncConfig(path=str(db_path), share_pool=False)
+        cfg_b = SQLiteSyncConfig(path=str(db_path), share_pool=False)
+
+    store_a = SQLSpecRefreshTokenStore(cfg_a, clock=clock)
+    store_b = SQLSpecRefreshTokenStore(cfg_b, clock=clock)
+    await store_a.create_table()
+
+    t1 = _make_record(token_id="tok-xsql-1", raw_token="test-token-placeholder-xsql-1", family_id="fam-xsql")
+    await store_a.create(t1)
+
+    rep_a = _make_record(
+        token_id="tok-xsql-a",
+        raw_token="test-token-placeholder-xsql-a",
+        family_id="fam-xsql",
+        issued_at=BASE_NOW + timedelta(seconds=10),
+        expires_at=BASE_NOW + timedelta(hours=2),
+    )
+    rep_b = _make_record(
+        token_id="tok-xsql-b",
+        raw_token="test-token-placeholder-xsql-b",
+        family_id="fam-xsql",
+        issued_at=BASE_NOW + timedelta(seconds=10),
+        expires_at=BASE_NOW + timedelta(hours=2),
+    )
+
+    results: list[RefreshRotationResult] = []
+    ready_count = 0
+    both_ready = anyio.Event()
+
+    async def _attempt(target_store: SQLSpecRefreshTokenStore, replacement: RefreshTokenRecord) -> None:
+        nonlocal ready_count
+        ready_count += 1
+        if ready_count == 2:
+            both_ready.set()
+        await both_ready.wait()
+        results.append(await target_store.rotate(t1.token_hash, replacement, now=BASE_NOW + timedelta(seconds=10)))
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_attempt, store_a, rep_a)
+        tg.start_soon(_attempt, store_b, rep_b)
+
+    assert len(results) == 2
+    assert {res.outcome for res in results} == {
+        RefreshRotationOutcome.ROTATED,
+        RefreshRotationOutcome.REPLAY_DETECTED,
+    }
+    replay_result = next(res for res in results if res.outcome is RefreshRotationOutcome.REPLAY_DETECTED)
+    rotated_result = next(res for res in results if res.outcome is RefreshRotationOutcome.ROTATED)
+    assert replay_result.family_revoked is True
+    assert await store_a.is_family_revoked("fam-xsql") is True
+    assert await store_b.is_family_revoked("fam-xsql") is True
+
+    assert rotated_result.record is not None
+    followup = await store_b.rotate(
+        rotated_result.record.token_hash,
+        _make_record(
+            token_id="tok-xsql-after",
+            raw_token="test-token-placeholder-xsql-after",
+            family_id="fam-xsql",
+            issued_at=BASE_NOW + timedelta(seconds=20),
+            expires_at=BASE_NOW + timedelta(hours=3),
+        ),
+        now=BASE_NOW + timedelta(seconds=20),
+    )
+    assert followup.outcome is RefreshRotationOutcome.REVOKED
+    assert followup.family_revoked is True
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -565,6 +728,10 @@ def test_refresh_token_config_validation(kwargs: dict[str, Any]) -> None:
         pytest.param({"expires_at": datetime(2026, 6, 1, 13, 0)}, id="naive-expires-at"),
         pytest.param({"rotated_at": datetime(2026, 6, 1, 12, 5)}, id="naive-rotated-at"),
         pytest.param({"revoked_at": datetime(2026, 6, 1, 12, 5)}, id="naive-revoked-at"),
+        pytest.param({"auth_time": datetime(2026, 6, 1, 11, 55)}, id="naive-auth-time"),
+        pytest.param({"email": "   "}, id="blank-email"),
+        pytest.param({"roles": ("",)}, id="blank-role"),
+        pytest.param({"security_traits": ("  ",)}, id="blank-trait"),
         pytest.param({"expires_at": BASE_NOW}, id="expires-not-after-issued"),
         pytest.param({"token_id": ""}, id="blank-token-id"),
         pytest.param({"family_id": "  "}, id="blank-family-id"),
@@ -1081,13 +1248,17 @@ async def test_token_pair_service_cookies_refresh_extraction_and_error_guards() 
     """TokenPairService handles dual cookie emission, extract_refresh_token, and fail-fast cookie_config checks."""
     clock = _MutableClock(BASE_NOW)
     store = MemoryRefreshTokenStore(clock=clock)
+    probe_bytes = b"\xaa" * 32
+    expected_probe_token = f"vtb_rt_{base64.urlsafe_b64encode(probe_bytes).rstrip(b'=').decode('ascii')}"
+    no_cookie_refresh_svc = RefreshTokenService(store, clock=clock, entropy=lambda _n: probe_bytes)
     refresh_svc = RefreshTokenService(store, clock=clock)
-    no_cookie_svc = TokenPairService(_make_issuer(clock), refresh_svc, clock=clock)
+    no_cookie_svc = TokenPairService(_make_issuer(clock), no_cookie_refresh_svc, clock=clock)
 
     principal = Principal(subject="user-cookie", tenant_id="t-1", scopes=frozenset({"read"}))
     with pytest.raises(ImproperConfigurationError):
         await no_cookie_svc.issue_pair(principal, set_cookies=True)
-    assert len(store._by_hash) == 0
+    assert await store.get_by_hash(hash_refresh_token(expected_probe_token)) is None
+    assert await store.revoke_subject(principal.subject, now=BASE_NOW) == 0
 
     with pytest.raises(ImproperConfigurationError):
         await no_cookie_svc.refresh_pair("test-token-placeholder-unused", set_cookies=True)
@@ -1254,3 +1425,179 @@ async def test_token_pair_service_logout_scoping_jti_revocation_and_readonly_sto
     assert isinstance(device_c, TokenPair)
     revoked_c = await no_rev_svc.logout(family_id=device_c.family_id, access_jti=device_c.jti)
     assert revoked_c == 1
+
+
+@pytest.mark.anyio
+async def test_token_pair_refresh_preserves_claims_and_original_auth_time() -> None:
+    """refresh_pair preserves email, roles, tenant, scopes, amr, traits, and original auth_time without resetting max_age."""
+    clock = _MutableClock(BASE_NOW)
+    store = MemoryRefreshTokenStore(clock=clock)
+    epoch_store = MemorySecurityEpochStore({"user-claims": 4})
+    refresh_svc = RefreshTokenService(store, epoch_store=epoch_store, clock=clock)
+    pair_svc = TokenPairService(_make_issuer(clock), refresh_svc, clock=clock)
+
+    login_time = BASE_NOW - timedelta(minutes=2)
+    principal = Principal(
+        subject="user-claims",
+        email="alice@example.test",
+        tenant_id="tenant-north",
+        roles=frozenset({"admin", "billing"}),
+        scopes=frozenset({"orders:read", "orders:write"}),
+    )
+    login_evidence = AuthenticationEvidence(
+        mechanism="password",
+        authenticated_at=login_time,
+        methods=frozenset({"pwd", "totp"}),
+        amr=("pwd", "totp"),
+        traits=frozenset({AssuranceTrait.USER_VERIFIED, AssuranceTrait.HARDWARE_BACKED}),
+    )
+
+    initial_pair = await pair_svc.issue_pair(principal, evidence=login_evidence)
+    assert isinstance(initial_pair, TokenPair)
+    initial_claims = _decode_jwt(initial_pair.access_token)
+    assert initial_claims["email"] == "alice@example.test"
+    assert initial_claims["roles"] == ["admin", "billing"]
+    assert initial_claims["tenant_id"] == "tenant-north"
+    assert initial_claims["scope"] == "orders:read orders:write"
+    assert initial_claims["amr"] == ["pwd", "totp"]
+    assert initial_claims["security_traits"] == ["hardware_backed", "user_verified"]
+    assert initial_claims["auth_time"] == int(login_time.timestamp())
+    assert initial_claims["se"] == 4
+
+    assurance_guard = requires_assurance(
+        methods=("pwd",),
+        traits=(AssuranceTrait.USER_VERIFIED,),
+        max_age=timedelta(minutes=3),
+        clock=clock,
+    )
+    login_ctx = SecurityContext(
+        principal=principal,
+        evidence=(
+            AuthenticationEvidence(
+                mechanism="bearer",
+                authenticated_at=initial_claims["auth_time"],
+                methods=frozenset(initial_claims["amr"]),
+                amr=tuple(initial_claims["amr"]),
+                traits=frozenset(AssuranceTrait(item) for item in initial_claims["security_traits"]),
+            ),
+        ),
+    )
+    assert assurance_guard.decide(login_ctx).granted is True
+
+    clock.advance(timedelta(minutes=5))
+    first_refresh = await pair_svc.refresh_pair(initial_pair.refresh_token)
+    assert isinstance(first_refresh, TokenPair)
+    first_claims = _decode_jwt(first_refresh.access_token)
+
+    clock.advance(timedelta(minutes=5))
+    second_refresh = await pair_svc.refresh_pair(first_refresh.refresh_token)
+    assert isinstance(second_refresh, TokenPair)
+    second_claims = _decode_jwt(second_refresh.access_token)
+
+    stable_keys = (
+        "iss",
+        "aud",
+        "sub",
+        "client_id",
+        "se",
+        "auth_time",
+        "amr",
+        "security_traits",
+        "tenant_id",
+        "scope",
+        "email",
+        "roles",
+    )
+    assert {key: first_claims[key] for key in stable_keys} == {key: initial_claims[key] for key in stable_keys}
+    assert {key: second_claims[key] for key in stable_keys} == {key: initial_claims[key] for key in stable_keys}
+    assert first_claims["jti"] != initial_claims["jti"]
+    assert second_claims["jti"] != first_claims["jti"]
+    assert first_claims["iat"] > initial_claims["iat"]
+    assert second_claims["iat"] > first_claims["iat"]
+
+    refreshed_ctx = SecurityContext(
+        principal=principal,
+        evidence=(
+            AuthenticationEvidence(
+                mechanism="bearer",
+                authenticated_at=second_claims["auth_time"],
+                methods=frozenset(second_claims["amr"]),
+                amr=tuple(second_claims["amr"]),
+                traits=frozenset(AssuranceTrait(item) for item in second_claims["security_traits"]),
+            ),
+        ),
+    )
+    decision = assurance_guard.decide(refreshed_ctx)
+    assert decision.granted is False
+    assert decision.code == "insufficient_assurance"
+
+
+class _FailingClaimsIssuer:
+    """Access-token issuer delegating issue() while returning a configured failure from issue_claims()."""
+
+    def __init__(
+        self,
+        inner: LocalAccessTokenIssuer,
+        failure: InvalidCredentials | VerificationUnavailable,
+    ) -> None:
+        self._inner = inner
+        self._failure = failure
+
+    async def issue(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._inner.issue(*args, **kwargs)
+
+    async def issue_claims(self, *args: Any, **kwargs: Any) -> InvalidCredentials | VerificationUnavailable:
+        _ = (args, kwargs)
+        return self._failure
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(VerificationUnavailable(), id="verification-unavailable"),
+        pytest.param(InvalidCredentials(), id="invalid-credentials"),
+    ],
+)
+async def test_token_pair_refresh_revokes_family_and_clears_cookies_on_signer_failure(
+    failure: InvalidCredentials | VerificationUnavailable,
+) -> None:
+    """When issue_claims fails after rotation, refresh_pair revokes the family, clears cookies, and avoids replay."""
+    clock = _MutableClock(BASE_NOW)
+    store = MemoryRefreshTokenStore(clock=clock)
+    epoch_store = MemorySecurityEpochStore()
+    refresh_svc = RefreshTokenService(store, epoch_store=epoch_store, clock=clock)
+    failing_issuer: Any = _FailingClaimsIssuer(_make_issuer(clock), failure)
+    pair_svc = TokenPairService(
+        failing_issuer,
+        refresh_svc,
+        cookie_config=TokenCookieConfig(),
+        clock=clock,
+    )
+    principal = Principal(subject="user-sign-fail", email="sign@example.test")
+    device_a = await pair_svc.issue_pair(principal)
+    device_b = await pair_svc.issue_pair(principal)
+    assert isinstance(device_a, TokenPair)
+    assert isinstance(device_b, TokenPair)
+
+    clock.advance(timedelta(minutes=1))
+    req = Request.from_parts("POST", "/auth/refresh", b"")
+    outcome = await pair_svc.refresh_pair(device_a.refresh_token, request=req, set_cookies=True)
+    assert type(outcome) is type(failure)
+    assert await store.is_family_revoked(device_a.family_id) is True
+    assert await store.is_family_revoked(device_b.family_id) is False
+    assert await epoch_store.current_epoch(principal.subject) == 0
+
+    cleared = req.state[SET_COOKIES_STATE_KEY]
+    assert len(cleared) == 2
+    assert "__Host-vtb-access=; Path=/; Max-Age=0;" in cleared[0]
+    assert "__Host-vtb-refresh=; Path=/; Max-Age=0;" in cleared[1]
+
+    retry = await refresh_svc.rotate(device_a.refresh_token)
+    assert retry.outcome is RefreshRotationOutcome.REVOKED
+    assert retry.family_revoked is True
+    assert retry.epoch_bumped is False
+    assert await epoch_store.current_epoch(principal.subject) == 0
+
+    device_b_rotation = await refresh_svc.rotate(device_b.refresh_token)
+    assert device_b_rotation.outcome is RefreshRotationOutcome.ROTATED

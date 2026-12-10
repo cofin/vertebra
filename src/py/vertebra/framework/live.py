@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import inspect
+import logging
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -32,6 +34,8 @@ __all__ = (
     "ViewerKeyFn",
     "live_action",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class StateOpcode(IntEnum):
@@ -433,7 +437,13 @@ class _ViewerBucket:
 
 
 class LiveStateRoom:
-    """Synchronizes a LiveState across connected WebSocket or Litestar Channels subscribers."""
+    """Synchronizes a LiveState across connected WebSocket or Litestar Channels subscribers.
+
+    When snapshot or delta projection is enabled, viewers are grouped by ``resolve_viewer_key``.
+    Custom ``viewer_key`` functions must encode every authorization attribute (such as tenant,
+    roles, scopes, capabilities, or claims) that ``project_snapshot`` or ``project_delta``
+    depends on, so sessions with distinct visibility never share a viewer channel bucket.
+    """
 
     __slots__ = (
         "_history",
@@ -496,7 +506,13 @@ class LiveStateRoom:
         return list(self._history)
 
     def resolve_viewer_key(self, principal: Principal | None = None) -> str:
-        """Resolve and validate the visibility-group key for a viewer principal."""
+        """Resolve and validate the visibility-group key for a viewer principal.
+
+        Default keys disambiguate tenant-scoped subjects from colon-containing subjects without
+        a tenant, and append a deterministic grant digest whenever ``principal.roles`` or
+        ``principal.scopes`` is non-empty so sessions with different authorization grants never
+        share a viewer bucket.
+        """
         if self._viewer_key is not None:
             raw_key: Any = self._viewer_key(principal)
             if not isinstance(raw_key, str) or not raw_key or "\x00" in raw_key:
@@ -505,13 +521,25 @@ class LiveStateRoom:
             return raw_key
         if principal is None:
             return "anonymous"
-        key = (
-            f"{principal.tenant_id}:{principal.subject}" if principal.tenant_id else (principal.subject or "anonymous")
-        )
-        if "\x00" in key:
+        subject = principal.subject
+        tenant_id = principal.tenant_id
+        if "\x00" in subject or (tenant_id is not None and "\x00" in tenant_id):
             msg = "viewer_key must not contain null bytes"
             raise ValueError(msg)
-        return key
+        if tenant_id:
+            safe_tenant = tenant_id.replace("%", "%25").replace(":", "%3A").replace("~", "%7E")
+            base = f"{safe_tenant}:{subject}"
+        elif not subject:
+            base = "anonymous"
+        elif ":" in subject or subject.startswith("~"):
+            base = f"~{subject}"
+        else:
+            base = subject
+        if principal.roles or principal.scopes:
+            grant_payload = encode_msgpack_bytes((tuple(sorted(principal.roles)), tuple(sorted(principal.scopes))))
+            digest = hashlib.sha256(grant_payload).hexdigest()[:12]
+            return f"{base}~{digest}"
+        return base
 
     def viewer_channel(self, principal: Principal | None = None) -> str:
         """Return the broadcast channel for a viewer principal."""
@@ -583,12 +611,23 @@ class LiveStateRoom:
             viewers = list(self._viewers.items())
         if not viewers:
             return
+        deliveries: list[tuple[str, bytes]] = []
         for frame in frames:
             for vkey, bucket in viewers:
                 projected = self.project_frame(frame, bucket.principal)
                 if projected is None:
                     continue
-                await publish_fn(f"{self.channel}#{vkey}", projected.encode())
+                deliveries.append((f"{self.channel}#{vkey}", projected.encode()))
+        first_error: Exception | None = None
+        for channel_topic, encoded in deliveries:
+            try:
+                await publish_fn(channel_topic, encoded)
+            except Exception as exc:
+                _logger.exception("LiveStateRoom publish failed for viewer channel %r", channel_topic)
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
     async def broadcast_pending(
         self,

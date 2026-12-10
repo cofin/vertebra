@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, cast
 from uuid import UUID
@@ -870,16 +870,31 @@ def test_generic_param_validation_fallback_omits_source_and_key() -> None:
 
 
 class _CountingHeaders:
-    """Minimal header reader double tracking direct get calls vs as_dict materialization."""
+    """Minimal header reader double tracking direct lookup calls vs as_dict materialization."""
 
-    def __init__(self, pairs: Mapping[str, str]) -> None:
-        self._lower = {k.lower(): v for k, v in pairs.items()}
+    def __init__(self, pairs: Mapping[str, str] | Sequence[tuple[str, str]]) -> None:
+        self._pairs: list[tuple[str, str]] = (
+            [(k.lower(), v) for k, v in pairs.items()]
+            if isinstance(pairs, Mapping)
+            else [(k.lower(), v) for k, v in pairs]
+        )
+        self._lower: dict[str, str] = dict(self._pairs)
         self.get_calls = 0
+        self.get_all_calls = 0
         self.as_dict_calls = 0
 
     def get(self, key: str, default: str | None = None) -> str | None:
         self.get_calls += 1
-        return self._lower.get(key.lower(), default)
+        target = key.lower()
+        for k, v in self._pairs:
+            if k == target:
+                return v
+        return default
+
+    def get_all(self, key: str) -> list[str]:
+        self.get_all_calls += 1
+        target = key.lower()
+        return [v for k, v in self._pairs if k == target]
 
     def as_dict(self) -> dict[str, str]:
         self.as_dict_calls += 1
@@ -982,6 +997,36 @@ def test_header_direct_lookup_threshold_avoids_as_dict(header_count: int, expect
     positional = pos_extractor(cast("Request", _HeaderOnlyRequest(headers_for_pos)), {})
     assert (headers_for_pos.as_dict_calls > 0) is expect_as_dict
     assert positional == tuple(f"v{idx}" for idx in range(header_count))
+
+
+@pytest.mark.parametrize(
+    "header_count",
+    [1, 4, 5],
+    ids=["1_header", "4_headers", "5_headers"],
+)
+def test_repeated_headers_use_last_wins_consistently_across_thresholds(header_count: int) -> None:
+    """Repeated headers resolve last-wins identically at 1, 4, and 5 declared header parameters."""
+    decls = [
+        decl
+        for idx in range(header_count)
+        if (decl := extract_param_declaration(f"h{idx}", Annotated[str, HeaderParameter(f"X-H{idx}")])) is not None
+    ]
+    compiled = compile_request_params(decls)
+    param_keys = tuple(decl.param_key for decl in decls)
+    pos_extractor = compiled.compile_positional_extractor(param_keys)
+    assert pos_extractor is not None
+
+    wire_pairs: list[tuple[str, str]] = [("X-H0", "first"), ("x-h0", "second")]
+    for idx in range(1, header_count):
+        wire_pairs.append((f"X-H{idx}", f"old-{idx}"))
+        wire_pairs.append((f"x-h{idx}", f"new-{idx}"))
+
+    request = _make_request(headers=wire_pairs)
+    expected_tuple = ("second", *(f"new-{idx}" for idx in range(1, header_count)))
+    expected_dict = dict(zip(param_keys, expected_tuple, strict=True))
+
+    assert compiled.extract_and_validate(request) == expected_dict
+    assert pos_extractor(request, {}) == expected_tuple
 
 
 def test_compile_positional_extractor_single_multi_and_sequence_query() -> None:

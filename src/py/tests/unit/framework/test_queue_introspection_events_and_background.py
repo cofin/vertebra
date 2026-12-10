@@ -48,6 +48,17 @@ from vertebra.framework.queues import (
     require_current_task_context,
     task,
 )
+from vertebra.framework.queues.base import (
+    QueueCancelTaskCapable,
+    QueueGetTaskCapable,
+    QueueHasIdentityCapable,
+    QueueListTasksCapable,
+    QueueReserveIdentityCapable,
+    QueueResetIdentityCapable,
+    QueueRetryTaskCapable,
+    QueueStatisticsCapable,
+    TaskRecord,
+)
 from vertebra.server.lanes import LaneConfig, WorkerRunner
 
 
@@ -754,3 +765,103 @@ async def test_minimal_queue_backend_fallbacks_and_claim_id_protocol() -> None:
     assert len(legacy_stub.released_identities) == 1
     assert legacy_stub.released_identities[0][1] == env_legacy.task_id
     await legacy_service.close()
+
+
+class _PartialCapabilityBackend(_MinimalQueueBackend):
+    """Third-party style backend implementing only a subset of optional capability methods."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancelled_ids: list[tuple[str, bool]] = []
+        self.reserved: dict[str, str] = {}
+        self.reset_calls: list[tuple[str, str | None]] = []
+
+    async def get_task(self, task_id: str) -> TaskRecord | None:
+        for env in self.items:
+            if env.task_id == task_id:
+                return TaskRecord(
+                    task_id=env.task_id,
+                    task_name=env.task_name,
+                    status="ready",
+                    lane=env.lane,
+                    queue=env.queue,
+                )
+        return None
+
+    async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
+        self.cancelled_ids.append((task_id, include_running))
+        before = len(self.items)
+        self.items = [env for env in self.items if env.task_id != task_id]
+        return len(self.items) < before
+
+    async def reserve_identity(
+        self,
+        key: str,
+        task_id: str,
+        *,
+        ttl_seconds: float | None = None,
+    ) -> bool:
+        del ttl_seconds
+        if key in self.reserved:
+            return False
+        self.reserved[key] = task_id
+        return True
+
+    async def reset_identity(self, key: str, *, expected_task_id: str | None = None) -> bool:
+        self.reset_calls.append((key, expected_task_id))
+        if expected_task_id is not None and self.reserved.get(key) != expected_task_id:
+            return False
+        return self.reserved.pop(key, None) is not None
+
+
+@pytest.mark.anyio
+async def test_partial_capability_backend_dispatches_implemented_methods_and_falls_back() -> None:
+    """Verify QueueService uses per-method capability protocols so partial backends work cleanly."""
+    partial = _PartialCapabilityBackend()
+    assert isinstance(partial, QueueGetTaskCapable)
+    assert not isinstance(partial, QueueListTasksCapable)
+    assert not isinstance(partial, QueueStatisticsCapable)
+    assert not isinstance(partial, QueueIntrospectionCapable)
+    assert isinstance(partial, QueueCancelTaskCapable)
+    assert not isinstance(partial, QueueRetryTaskCapable)
+    assert not isinstance(partial, QueueControlCapable)
+    assert isinstance(partial, QueueReserveIdentityCapable)
+    assert isinstance(partial, QueueResetIdentityCapable)
+    assert not isinstance(partial, QueueHasIdentityCapable)
+    assert not isinstance(partial, QueueIdentityCapable)
+
+    service = QueueService(backend=partial)
+
+    @task(lane="io", queue="partial", unique_by="arguments", unique_until="terminal")
+    async def work(item: str) -> str:
+        return f"done:{item}"
+
+    @task(lane="io", queue="partial")
+    async def boom() -> str:
+        raise non_retryable("explode")
+
+    service.register(work)
+    service.register(boom)
+
+    env = await service.enqueue("work", "a")
+    assert len(partial.reserved) == 1
+    inspected = await service.get_task(env.task_id)
+    assert inspected is not None
+    assert inspected.task_name == "work"
+    assert inspected.status == "ready"
+
+    assert (await service.list_tasks()).items == ()
+    assert await service.cancel_task(env.task_id) is True
+    assert partial.cancelled_ids == [(env.task_id, False)]
+    assert len(partial.reset_calls) == 1
+    assert partial.reserved == {}
+
+    env_fail = await service.enqueue("boom")
+    with pytest.raises(NonRetryableError):
+        await service.run_next()
+    stats = await service.get_statistics(queue="partial")
+    assert stats.dlq == 1
+    replayed = await service.retry_task(env_fail.task_id)
+    assert replayed is not None
+    assert replayed.task_id == env_fail.task_id
+    await service.close()

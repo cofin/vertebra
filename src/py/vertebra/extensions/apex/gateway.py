@@ -26,11 +26,11 @@ __all__ = (
     "ApexPolicyDecision",
     "ApexPolicyEvaluator",
     "ConfirmationGate",
-    "OrdsRestTransport",
+    "ORDSRestTransport",
 )
 
 
-type OrdsRestTransport = Callable[
+type ORDSRestTransport = Callable[
     [str, dict[str, Any], dict[str, str]],
     Awaitable[dict[str, Any]],
 ]
@@ -164,7 +164,7 @@ class ApexGateway:
         *,
         policy_evaluator: ApexPolicyEvaluator | None = None,
         confirmation_gate: ConfirmationGate | None = None,
-        ords_transport: OrdsRestTransport | None = None,
+        ords_transport: ORDSRestTransport | None = None,
     ) -> None:
         self.agent_name = agent_name
         self.endpoint_url = endpoint_url

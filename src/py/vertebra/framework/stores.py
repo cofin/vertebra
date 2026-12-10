@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from vertebra.framework._config import AppConfig
 
 __all__ = (
+    "AtomicKeyValueStoreProtocol",
     "BaseKeyValueStore",
     "ExpirableStoreProtocol",
     "KeyValueStore",
@@ -66,6 +67,20 @@ class KeyValueStoreProtocol(Protocol):
 
     async def expires_in(self, key: str) -> int | None:
         """Return remaining TTL in whole seconds, or None when absent or without expiry."""
+        ...
+
+
+@runtime_checkable
+class AtomicKeyValueStoreProtocol(KeyValueStoreProtocol, Protocol):
+    """Structural protocol for key-value stores supporting atomic conditional insertion."""
+
+    async def set_if_absent(
+        self,
+        key: str,
+        value: str | bytes,
+        expires_in: int | timedelta | None = None,
+    ) -> bool:
+        """Atomically store value under key only when absent or expired, returning True if claimed."""
         ...
 
 
@@ -233,6 +248,56 @@ class BaseKeyValueStore:
         self._l1_put(full_key, raw, expires_at)
         if self._driver is not None:
             await self._driver.set(full_key, raw, px=ttl_ms)
+
+    async def set_if_absent(
+        self,
+        key: str,
+        value: str | bytes,
+        expires_in: int | timedelta | None = None,
+    ) -> bool:
+        """Atomically store ``value`` under ``key`` only when absent or expired.
+
+        Args:
+            key: Logical key within this store's keyspace.
+            value: String or byte payload to store.
+            expires_in: Optional positive expiration duration in seconds or as a ``timedelta``.
+
+        Returns:
+            True if the key was absent or expired and the entry was stored, False otherwise.
+        """
+        raw = value.encode("utf-8") if isinstance(value, str) else bytes(value)
+        full_key = self._make_key(key)
+        ttl_ms = self._ttl_milliseconds(expires_in)
+        now = time.monotonic()
+        expires_at = None if ttl_ms is None else now + ttl_ms / 1000.0
+        if self._driver is not None:
+            execute_cmd: Callable[..., Any] | None = getattr(self._driver, "execute_command", None)
+            if execute_cmd is not None:
+                if ttl_ms is not None:
+                    res = await execute_cmd("SET", full_key, raw, "PX", ttl_ms, "NX")
+                else:
+                    res = await execute_cmd("SET", full_key, raw, "NX")
+            else:
+                set_fn: Any = self._driver.set
+                res = await set_fn(full_key, raw, px=ttl_ms, nx=True)
+            acquired = res is not None and res is not False
+            if acquired:
+                self._l1_put(full_key, raw, expires_at)
+            return acquired
+        with self._lock:
+            existing = self._l1_cache.get(full_key)
+            if existing is not None:
+                _existing_val, existing_expires_at = existing
+                if existing_expires_at is None or now < existing_expires_at:
+                    return False
+                self._l1_cache.pop(full_key, None)
+            if self._max_l1_entries == 0:
+                return True
+            self._l1_cache[full_key] = (raw, expires_at)
+            self._l1_cache.move_to_end(full_key)
+            while len(self._l1_cache) > self._max_l1_entries:
+                self._l1_cache.popitem(last=False)
+            return True
 
     async def delete(self, key: str) -> None:
         """Delete key from the store if present."""
@@ -516,6 +581,11 @@ class NamespacedStore:
         """Configured keyspace prefix with leading/trailing colons stripped."""
         return self._namespace
 
+    @property
+    def store(self) -> KeyValueStoreProtocol:
+        """Underlying key-value store wrapped by this namespace view."""
+        return self._store
+
     async def __aenter__(self) -> Self:
         """Enter the async context manager and return the namespaced store view."""
         return self
@@ -537,6 +607,22 @@ class NamespacedStore:
     async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
         """Store a value under the namespaced key."""
         await self._store.set(self._qualify(key), value, expires_in=expires_in)
+
+    async def set_if_absent(
+        self,
+        key: str,
+        value: str | bytes,
+        expires_in: int | timedelta | None = None,
+    ) -> bool:
+        """Atomically store ``value`` under the namespaced key only when absent or expired.
+
+        Raises:
+            NotImplementedError: When the wrapped store does not implement ``AtomicKeyValueStoreProtocol``.
+        """
+        if isinstance(self._store, AtomicKeyValueStoreProtocol):
+            return await self._store.set_if_absent(self._qualify(key), value, expires_in=expires_in)
+        msg = f"{type(self._store).__name__} does not support atomic set_if_absent"
+        raise NotImplementedError(msg)
 
     async def delete(self, key: str) -> None:
         """Delete the namespaced key."""
@@ -639,6 +725,11 @@ class StoresPlugin(InitPlugin):
                 KeyValueStoreProtocol,
                 Provider.value(default_store, key=KeyValueStoreProtocol, scope="app"),
             )
+            if isinstance(default_store, AtomicKeyValueStoreProtocol):
+                app_config.dependencies.setdefault(
+                    AtomicKeyValueStoreProtocol,
+                    Provider.value(default_store, key=AtomicKeyValueStoreProtocol, scope="app"),
+                )
             if isinstance(default_store, ExpirableStoreProtocol):
                 app_config.dependencies.setdefault(
                     ExpirableStoreProtocol,
@@ -665,7 +756,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 def _register_stores() -> None:
     """Register stores with Litestar Store ABC when Litestar is already loaded."""
     global _LITESTAR_STORES_REGISTERED
-    if "litestar" not in sys.modules:
+    if _LITESTAR_STORES_REGISTERED or "litestar" not in sys.modules:
         return
     for store_cls in (
         BaseKeyValueStore,
@@ -676,6 +767,10 @@ def _register_stores() -> None:
         NamespacedStore,
     ):
         register_with_litestar_store(store_cls)
+    sqlspec_mod = sys.modules.get("vertebra.extensions.sqlspec.store")
+    sqlspec_cls = getattr(sqlspec_mod, "SQLSpecStore", None) if sqlspec_mod is not None else None
+    if isinstance(sqlspec_cls, type):
+        register_with_litestar_store(sqlspec_cls)
     _LITESTAR_STORES_REGISTERED = True
 
 

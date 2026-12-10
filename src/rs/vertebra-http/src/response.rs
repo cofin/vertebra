@@ -648,16 +648,16 @@ async fn try_intercept_static_mounts<'r>(
         if let Some(rel_path) = mount.match_relative_path(req_path) {
             let is_frontend = policy.enabled() && mount.path_prefix == policy.frontend_prefix;
             let confine_to_root = !mount.follow_symlinks;
+            let is_mount_root = rel_path.trim_matches('/').is_empty();
             let allow_spa_fallback = mount.html_mode
                 && accepts_spa_fallback(rel_path, &parts.headers)
-                && matches!(
-                    cached_route.get_or_insert_with(|| resolve_route(
-                        state,
-                        &parts.method,
-                        req_path
-                    )),
-                    RouteResolution::NotFound
-                );
+                && match cached_route
+                    .get_or_insert_with(|| resolve_route(state, &parts.method, req_path))
+                {
+                    RouteResolution::NotFound => true,
+                    RouteResolution::MethodNotAllowed(_) => is_mount_root,
+                    RouteResolution::Matched(_) => false,
+                };
             for manager in &mount.managers {
                 if let Some(asset) = manager
                     .serve_static_representation(
@@ -3658,6 +3658,128 @@ mod tests {
             let resp = task.await.unwrap().unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{path}");
             assert_eq!(read_http_body(resp).await.as_ref(), body, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn html_mode_mount_root_serves_index_when_only_other_method_is_registered() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let app_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root_dir.path().join("index.html"),
+            "<html>Root Index</html>",
+        )
+        .unwrap();
+        std::fs::write(app_dir.path().join("index.html"), "<html>App Index</html>").unwrap();
+
+        let post_root_handler = handler_id("POST", "/");
+        let post_app_handler = handler_id("POST", "/app");
+        let post_sub_handler = handler_id("POST", "/app/api");
+        let router = Router::from_entries(vec![
+            RouteEntry {
+                method: "POST".to_string(),
+                path: "/".to_string(),
+                handler_id: post_root_handler,
+            },
+            RouteEntry {
+                method: "POST".to_string(),
+                path: "/app".to_string(),
+                handler_id: post_app_handler,
+            },
+            RouteEntry {
+                method: "POST".to_string(),
+                path: "/app/api".to_string(),
+                handler_id: post_sub_handler,
+            },
+        ])
+        .unwrap();
+        let (dispatcher, _batch_rx) = Dispatcher::new_direct(16);
+        let (collector_tx, mut collector_rx) = mpsc::channel(16);
+        let state = Arc::new(ServerState::new(
+            Arc::new(router),
+            Arc::new(dispatcher),
+            Arc::new(ServerConfig {
+                static_mounts: vec![
+                    StaticMountConfig {
+                        path_prefix: "/app".to_string(),
+                        directories: vec![app_dir.path().to_string_lossy().into_owned()],
+                        html_mode: true,
+                        ..StaticMountConfig::default()
+                    },
+                    StaticMountConfig {
+                        path_prefix: "/".to_string(),
+                        directories: vec![root_dir.path().to_string_lossy().into_owned()],
+                        html_mode: true,
+                        ..StaticMountConfig::default()
+                    },
+                ],
+                ..ServerConfig::default()
+            }),
+            vec![collector_tx],
+        ));
+
+        for (method, path, expected_body) in [
+            (Method::GET, "/", b"<html>Root Index</html>".as_slice()),
+            (Method::HEAD, "/", b"".as_slice()),
+            (Method::GET, "/app", b"<html>App Index</html>".as_slice()),
+            (Method::GET, "/app/", b"<html>App Index</html>".as_slice()),
+            (Method::HEAD, "/app", b"".as_slice()),
+        ] {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .body(Bytes::new())
+                .unwrap();
+            let resp = handle_buffered(req, Arc::clone(&state)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{method} {path}");
+            assert_eq!(
+                read_http_body(resp).await.as_ref(),
+                expected_body,
+                "{method} {path}"
+            );
+        }
+
+        // Non-root sub-path registered for POST must still return 405 on GET, even with text/html.
+        let sub_req = Request::builder()
+            .method(Method::GET)
+            .uri("/app/api")
+            .header(header::ACCEPT, "text/html")
+            .body(Bytes::new())
+            .unwrap();
+        let sub_resp = handle_buffered(sub_req, Arc::clone(&state)).await.unwrap();
+        assert_eq!(sub_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // POST requests at both mount roots continue dispatching to their registered handlers.
+        for (path, expected_handler, reply_body) in [
+            ("/", post_root_handler, b"posted-root".as_slice()),
+            ("/app", post_app_handler, b"posted-app".as_slice()),
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .body(Bytes::from_static(b"body"))
+                .unwrap();
+            let task = tokio::spawn(handle_buffered(req, Arc::clone(&state)));
+            let pending = collector_rx
+                .recv()
+                .await
+                .unwrap_or_else(|| panic!("POST {path} must dispatch to registered handler"));
+            assert_eq!(pending.handler_id, expected_handler, "POST {path}");
+            pending
+                .reply
+                .send(PendingResponse::unary(
+                    200,
+                    Bytes::new(),
+                    Bytes::copy_from_slice(reply_body),
+                ))
+                .unwrap();
+            let resp = task.await.unwrap().unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "POST {path}");
+            assert_eq!(
+                read_http_body(resp).await.as_ref(),
+                reply_body,
+                "POST {path}"
+            );
         }
     }
 }

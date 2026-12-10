@@ -163,14 +163,24 @@ function isWebMCPManifest(value: WebMCPManifest | RegisterWebMCPOptions | undefi
   return value !== undefined && "tools" in value && Array.isArray((value as WebMCPManifest).tools);
 }
 
-function hasGlobalLocation(): boolean {
+function getGlobalLocationOrigin(): { readonly origin: string; readonly href: string } | null {
   if (typeof globalThis.location !== "object" || globalThis.location === null) {
-    return false;
+    return null;
   }
   const { origin, href } = globalThis.location;
-  return (
-    (typeof origin === "string" && origin !== "" && origin !== "null") || (typeof href === "string" && href !== "")
-  );
+  if (typeof href === "string" && href !== "") {
+    const parsedHref = parseHttpUrl(href);
+    if (parsedHref !== null) {
+      return { origin: parsedHref.origin, href: parsedHref.href };
+    }
+  }
+  if (typeof origin === "string" && origin !== "" && origin !== "null") {
+    const parsedOrigin = parseHttpUrl(origin);
+    if (parsedOrigin !== null) {
+      return { origin: parsedOrigin.origin, href: parsedOrigin.href };
+    }
+  }
+  return null;
 }
 
 function parseHttpUrl(value: string): URL | null {
@@ -182,7 +192,28 @@ function parseHttpUrl(value: string): URL | null {
   }
 }
 
-function resolveConfirmationUrl(template: string, token: string, mcpEndpoint: string): string {
+function resolveHttpEndpoint(endpoint: string, locationInfo: { readonly href: string } | null): URL | null {
+  const direct = parseHttpUrl(endpoint);
+  if (direct !== null) {
+    return direct;
+  }
+  if (locationInfo === null) {
+    return null;
+  }
+  try {
+    const resolved = new URL(endpoint, locationInfo.href);
+    return resolved.protocol === "http:" || resolved.protocol === "https:" ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveConfirmationUrl(
+  template: string,
+  token: string,
+  mcpEndpoint: string,
+  hasExplicitEndpoint: boolean,
+): string {
   const encodedToken = encodeURIComponent(token);
   const expanded = template.includes("{token}")
     ? template.replaceAll("{token}", encodedToken)
@@ -191,11 +222,18 @@ function resolveConfirmationUrl(template: string, token: string, mcpEndpoint: st
   if (parseHttpUrl(expanded) !== null) {
     return expanded;
   }
-  if (!hasGlobalLocation()) {
-    const base = parseHttpUrl(mcpEndpoint);
-    if (base !== null) {
-      return new URL(expanded, base).href;
+  const locationInfo = getGlobalLocationOrigin();
+  const resolvedMcp = resolveHttpEndpoint(mcpEndpoint, locationInfo);
+  if (locationInfo !== null) {
+    if (!hasExplicitEndpoint && resolvedMcp !== null && resolvedMcp.origin !== locationInfo.origin) {
+      throw new MCPClientError(
+        `Refusing to post default WebMCP confirmation to page origin '${locationInfo.origin}' for cross-origin MCP endpoint '${resolvedMcp.origin}'; configure confirmationEndpoint explicitly`,
+      );
     }
+    return expanded;
+  }
+  if (resolvedMcp !== null) {
+    return new URL(expanded, resolvedMcp).href;
   }
   return expanded;
 }
@@ -323,8 +361,9 @@ async function submitConfirmationDecision(
   reason?: string,
 ): Promise<void> {
   assertNotAborted(callSignal);
-  const template = ctx.resolvedOptions.confirmationEndpoint ?? DEFAULT_CONFIRMATION_ENDPOINT;
-  const confirmationUrl = resolveConfirmationUrl(template, token, ctx.endpoint);
+  const explicitEndpoint = ctx.resolvedOptions.confirmationEndpoint;
+  const template = explicitEndpoint ?? DEFAULT_CONFIRMATION_ENDPOINT;
+  const confirmationUrl = resolveConfirmationUrl(template, token, ctx.endpoint, explicitEndpoint !== undefined);
 
   if (ctx.resolvedOptions.approveConfirmation) {
     await ctx.resolvedOptions.approveConfirmation({

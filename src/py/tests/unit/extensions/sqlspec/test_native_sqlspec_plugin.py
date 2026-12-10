@@ -1059,3 +1059,172 @@ def test_standalone_sqlspec_cli_config_flag_and_pyproject_discovery(
     discovered_res = runner.invoke(sqlspec_group, ["show-config"])
     assert discovered_res.exit_code == 0, discovered_res.output
     assert "standalone_primary" in discovered_res.output
+
+
+class _LifecycleSyncPoolConfig(SyncDatabaseConfig[Any, Any, Any]):
+    """Pooled sync config double recording create/close order with optional failure injection."""
+
+    supports_connection_pooling = True
+    supports_transactions = True
+    connection_type = Any
+    driver_type = Any
+
+    def __init__(
+        self,
+        bind_key: str,
+        events: list[str],
+        *,
+        fail_create: Exception | None = None,
+        fail_close: Exception | None = None,
+    ) -> None:
+        super().__init__(bind_key=bind_key)
+        self._events = events
+        self._fail_create = fail_create
+        self._fail_close = fail_close
+        self.pool_handle = object()
+
+    def _create_pool(self) -> Any:
+        self._events.append(f"create:{self.bind_key}")
+        if self._fail_create is not None:
+            raise self._fail_create
+        return self.pool_handle
+
+    def _close_pool(self) -> None:
+        self._events.append(f"close:{self.bind_key}")
+        if self._fail_close is not None:
+            raise self._fail_close
+
+    def create_connection(self) -> Any:
+        return object()
+
+    @contextmanager
+    def provide_connection(self, *args: Any, **kwargs: Any) -> Generator[Any, None, None]:
+        yield object()
+
+    @contextmanager
+    def provide_session(self, *args: Any, **kwargs: Any) -> Generator[Any, None, None]:
+        yield object()
+
+
+class _LifecycleAsyncPoolConfig(AsyncDatabaseConfig[Any, Any, Any]):
+    """Pooled async config double recording create/close order with optional failure injection."""
+
+    supports_connection_pooling = True
+    supports_transactions = True
+    connection_type = Any
+    driver_type = Any
+
+    def __init__(
+        self,
+        bind_key: str,
+        events: list[str],
+        *,
+        fail_create: Exception | None = None,
+        fail_close: Exception | None = None,
+    ) -> None:
+        super().__init__(bind_key=bind_key)
+        self._events = events
+        self._fail_create = fail_create
+        self._fail_close = fail_close
+        self.pool_handle = object()
+
+    async def _create_pool(self) -> Any:
+        self._events.append(f"create:{self.bind_key}")
+        if self._fail_create is not None:
+            raise self._fail_create
+        return self.pool_handle
+
+    async def _close_pool(self) -> None:
+        self._events.append(f"close:{self.bind_key}")
+        if self._fail_close is not None:
+            raise self._fail_close
+
+    async def create_connection(self) -> Any:
+        return object()
+
+    @asynccontextmanager
+    async def provide_connection(self, *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+        yield object()
+
+    @asynccontextmanager
+    async def provide_session(self, *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+        yield object()
+
+
+@pytest.mark.anyio
+async def test_startup_partial_failure_rolls_back_created_pools_and_clears_state(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When a later pool fails during _startup, prior pools close in reverse order with close errors isolated."""
+    events: list[str] = []
+    startup_err = RuntimeError("pool three unreachable")
+    rollback_close_err = RuntimeError("pool two close failed")
+    cfg1 = _LifecycleSyncPoolConfig("one", events)
+    cfg2 = _LifecycleAsyncPoolConfig("two", events, fail_close=rollback_close_err)
+    cfg3 = _LifecycleSyncPoolConfig("three", events, fail_create=startup_err)
+
+    plugin = SQLSpecPlugin([cfg1, cfg2, cfg3])
+    app = Vertebra(plugins=[plugin])
+
+    with (
+        caplog.at_level(logging.WARNING, logger="vertebra.extensions.sqlspec.native"),
+        pytest.raises(RuntimeError, match="pool three unreachable") as exc_info,
+    ):
+        await app.startup()
+
+    assert exc_info.value is startup_err
+    assert events == [
+        "create:one",
+        "create:two",
+        "create:three",
+        "close:two",
+        "close:one",
+    ]
+    assert "one_pool" not in app.state
+    assert "two_pool" not in app.state
+    assert "three_pool" not in app.state
+    rollback_logs = [
+        record
+        for record in caplog.records
+        if "SQLSpec pool close failed while rolling back startup" in record.getMessage()
+    ]
+    assert len(rollback_logs) == 1
+    assert rollback_logs[0].exc_info is not None
+
+
+@pytest.mark.anyio
+async def test_shutdown_isolates_failing_pool_close_and_closes_remaining_pools(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failing close_pool during _shutdown logs a warning and still closes all remaining pools."""
+    events: list[str] = []
+    cfg1 = _LifecycleSyncPoolConfig("one", events)
+    cfg2 = _LifecycleAsyncPoolConfig("two", events, fail_close=RuntimeError("pool two stuck"))
+    cfg3 = _LifecycleSyncPoolConfig("three", events)
+
+    plugin = SQLSpecPlugin([cfg1, cfg2, cfg3])
+    app = Vertebra(plugins=[plugin])
+    await app.startup()
+    assert app.state["one_pool"] is cfg1.pool_handle
+    assert app.state["two_pool"] is cfg2.pool_handle
+    assert app.state["three_pool"] is cfg3.pool_handle
+
+    with caplog.at_level(logging.WARNING, logger="vertebra.extensions.sqlspec.native"):
+        await app.shutdown()
+
+    assert events == [
+        "create:one",
+        "create:two",
+        "create:three",
+        "close:three",
+        "close:two",
+        "close:one",
+    ]
+    assert "one_pool" not in app.state
+    assert "two_pool" not in app.state
+    assert "three_pool" not in app.state
+    shutdown_logs = [
+        record for record in caplog.records if "SQLSpec pool close failed during shutdown" in record.getMessage()
+    ]
+    assert len(shutdown_logs) == 1
+    assert shutdown_logs[0].exc_info is not None

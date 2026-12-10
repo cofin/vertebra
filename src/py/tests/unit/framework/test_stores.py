@@ -11,16 +11,21 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio
 import pytest
 
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver
+from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
+from vertebra.extensions.sqlspec.store import SQLSpecStore
 from vertebra.framework._app import Vertebra
 from vertebra.framework.storage import MemoryConfig, StoragePlugin
 from vertebra.framework.stores import (
+    AtomicKeyValueStoreProtocol,
     BaseKeyValueStore,
     KeyValueStore,
     MemoryStore,
+    NamespacedStore,
     RedisStore,
     StoresPlugin,
     ValkeyStore,
@@ -339,3 +344,195 @@ def test_vertebra_mount_and_build_offload_plan_with_deferred_server_modules() ->
     plan = static_app.build_offload_plan()
     assert isinstance(plan, OffloadPlan)
     assert plan.static_mounts == (static_spec,)
+
+
+class _AtomicCommandDriver:
+    """Fake RESP driver supporting atomic SET ... NX via execute_command."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, bytes] = {}
+        self.commands: list[tuple[Any, ...]] = []
+
+    async def execute_command(self, *parts: Any) -> str | None:
+        self.commands.append(parts)
+        if parts[0] == "SET" and "NX" in parts:
+            key = str(parts[1])
+            value = bytes(parts[2])
+            if key in self.values:
+                return None
+            self.values[key] = value
+            return "OK"
+        return "OK"
+
+    async def close(self) -> None:
+        return None
+
+
+class _MinimalNonAtomicStore:
+    """Minimal KeyValueStoreProtocol implementation omitting set_if_absent."""
+
+    async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+        _ = (key, renew_for)
+        return None
+
+    async def set(self, key: str, value: str | bytes, expires_in: int | timedelta | None = None) -> None:
+        _ = (key, value, expires_in)
+
+    async def delete(self, key: str) -> None:
+        _ = key
+
+    async def delete_all(self) -> None:
+        return None
+
+    async def exists(self, key: str) -> bool:
+        _ = key
+        return False
+
+    async def expires_in(self, key: str) -> int | None:
+        _ = key
+        return None
+
+
+@pytest.mark.anyio
+async def test_set_if_absent_memory_namespaced_and_driver_stores() -> None:
+    """BaseKeyValueStore, MemoryStore, and NamespacedStore enforce atomic set_if_absent with TTL and L1 rules."""
+    mem = MemoryStore()
+    assert isinstance(mem, AtomicKeyValueStoreProtocol)
+
+    assert await mem.set_if_absent("claim", b"first", expires_in=timedelta(milliseconds=40)) is True
+    assert await mem.set_if_absent("claim", b"second", expires_in=timedelta(seconds=5)) is False
+    assert await mem.get("claim") == b"first"
+
+    await anyio.sleep(0.06)
+    assert await mem.set_if_absent("claim", b"third", expires_in=timedelta(seconds=5)) is True
+    assert await mem.get("claim") == b"third"
+
+    results: list[bool] = []
+    ready = 0
+    gate = anyio.Event()
+
+    async def _contend(payload: bytes) -> None:
+        nonlocal ready
+        ready += 1
+        if ready == 2:
+            gate.set()
+        await gate.wait()
+        results.append(await mem.set_if_absent("race-key", payload, expires_in=10))
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_contend, b"a")
+        tg.start_soon(_contend, b"b")
+    assert sorted(results) == [False, True]
+
+    namespaced = mem.namespace("ns")
+    assert isinstance(namespaced, AtomicKeyValueStoreProtocol)
+    assert namespaced.store is mem
+    assert await namespaced.set_if_absent("item", b"v1", expires_in=10) is True
+    assert await namespaced.set_if_absent("item", b"v2", expires_in=10) is False
+    assert await namespaced.get("item") == b"v1"
+
+    non_atomic_ns = NamespacedStore(_MinimalNonAtomicStore(), "ns")
+    with pytest.raises(NotImplementedError, match="set_if_absent"):
+        await non_atomic_ns.set_if_absent("item", b"v1")
+
+    driver = _AtomicCommandDriver()
+    driver_store = BaseKeyValueStore(driver=cast("Any", driver), key_prefix="p", client_tracking=False)
+    assert await driver_store.set_if_absent("k", b"v1", expires_in=2) is True
+    assert driver_store._entries["p:k"][0] == b"v1"
+    assert await driver_store.set_if_absent("k", b"v2", expires_in=2) is False
+    assert driver_store._entries["p:k"][0] == b"v1"
+    assert driver.commands == [
+        ("SET", "p:k", b"v1", "PX", 2000, "NX"),
+        ("SET", "p:k", b"v2", "PX", 2000, "NX"),
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "config_factory",
+    [
+        pytest.param(lambda: SQLiteSyncConfig(path=":memory:", share_pool=False), id="sqlite-sync"),
+        pytest.param(lambda: SQLiteAsyncConfig(path=":memory:", share_pool=False), id="sqlite-async"),
+    ],
+)
+async def test_sqlspec_store_set_if_absent_atomic_and_expiry(config_factory: Any) -> None:
+    """SQLSpecStore implements AtomicKeyValueStoreProtocol and replaces only absent or expired keys."""
+    async with SQLSpecStore(config_factory(), table_name="atomic_kv") as store:
+        assert isinstance(store, AtomicKeyValueStoreProtocol)
+        await store.create_table()
+
+        assert await store.set_if_absent("k1", b"v1", expires_in=timedelta(milliseconds=40)) is True
+        assert await store.set_if_absent("k1", b"v2", expires_in=timedelta(seconds=30)) is False
+        assert await store.get("k1") == b"v1"
+
+        await anyio.sleep(0.06)
+        assert await store.set_if_absent("k1", b"v3", expires_in=timedelta(seconds=30)) is True
+        assert await store.get("k1") == b"v3"
+
+        assert await store.set_if_absent("perm", b"p1") is True
+        assert await store.set_if_absent("perm", b"p2") is False
+        assert await store.get("perm") == b"p1"
+
+
+@pytest.mark.parametrize(
+    "construct_plugin_before_litestar",
+    [False, True],
+    ids=["plugin-after-litestar", "plugin-before-litestar"],
+)
+def test_store_constructed_before_litestar_import_registers_on_litestar_plugin_init(
+    construct_plugin_before_litestar: bool,
+) -> None:
+    """A store instantiated before importing litestar is recognized as a Litestar Store once VertebraPlugin initializes."""
+    script = f"""
+import json, sys
+from vertebra.framework.stores import (
+    BaseKeyValueStore,
+    KeyValueStore,
+    MemoryStore,
+    NamespacedStore,
+    RedisStore,
+    ValkeyStore,
+)
+pre_existing_store = MemoryStore()
+litestar_before_store = "litestar" in sys.modules
+if {construct_plugin_before_litestar!r}:
+    from vertebra.extensions.litestar import VertebraPlugin
+    plugin = VertebraPlugin()
+    litestar_before_app = "litestar" in sys.modules
+    from litestar import Litestar
+    from litestar.stores.base import Store
+    app = Litestar(plugins=[plugin])
+else:
+    litestar_before_app = "litestar" in sys.modules
+    from litestar import Litestar
+    from litestar.stores.base import Store
+    from vertebra.extensions.litestar import VertebraPlugin
+    plugin = VertebraPlugin()
+    app = Litestar(stores={{"pre": pre_existing_store}}, plugins=[plugin])
+
+classes = [BaseKeyValueStore, MemoryStore, ValkeyStore, RedisStore, KeyValueStore, NamespacedStore]
+print(json.dumps({{
+    "litestar_before_store": litestar_before_store,
+    "litestar_before_app": litestar_before_app,
+    "pre_existing_is_store": isinstance(pre_existing_store, Store),
+    "subclasses": {{cls.__name__: issubclass(cls, Store) for cls in classes}},
+}}))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(completed.stdout)
+    assert payload["litestar_before_store"] is False
+    assert payload["litestar_before_app"] is False
+    assert payload["pre_existing_is_store"] is True
+    assert payload["subclasses"] == {
+        "BaseKeyValueStore": True,
+        "MemoryStore": True,
+        "ValkeyStore": True,
+        "RedisStore": True,
+        "KeyValueStore": True,
+        "NamespacedStore": True,
+    }

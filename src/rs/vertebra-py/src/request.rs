@@ -532,6 +532,11 @@ impl Request {
         intern_http_version(py, version)
     }
 
+    /// Return a lazy zero-copy `Headers` view backed by this request's [`BatchSnapshot`].
+    ///
+    /// Retaining the returned `Headers` object (or an iterator over it) beyond the request keeps
+    /// the entire batch snapshot alive, including its shared-memory slot. Use `headers_dict()` or
+    /// `headers.as_dict()` when header values must outlive the request.
     #[getter]
     fn headers(&self) -> Headers {
         self.get_headers()
@@ -539,8 +544,8 @@ impl Request {
 
     /// Return the request headers as a new `dict` with lowercase keys.
     ///
-    /// Equal to `headers.as_dict()`, built straight from the request slot without the
-    /// `Headers` view or its copy of the header bytes.
+    /// Equal to `headers.as_dict()`, built straight from the request slot without allocating a
+    /// `Headers` view or retaining the batch snapshot.
     fn headers_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         compact_pairs_dict(py, self.batch.headers_raw(self.index))
     }

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any
 
@@ -21,6 +21,8 @@ __all__ = (
     "AsgiWebSocketACPTransport",
 )
 
+logger = logging.getLogger(__name__)
+
 type _ASGIReceive = Callable[[], Awaitable[Mapping[str, Any]]]
 type _ASGISend = Callable[[Mapping[str, Any]], Awaitable[None]]
 
@@ -32,6 +34,11 @@ class AsgiWebSocketACPTransport:
         self._receive = receive
         self._send = send
         self._closed = False
+
+    @property
+    def is_disconnected(self) -> bool:
+        """Return True once the WebSocket peer has disconnected or been closed."""
+        return self._closed
 
     async def send(self, payload: bytes) -> None:
         """Send one UTF-8 JSON-RPC text frame on the WebSocket."""
@@ -62,8 +69,10 @@ class AsgiWebSocketACPTransport:
         if self._closed:
             return
         self._closed = True
-        with contextlib.suppress(Exception):
+        try:
             await self._send({"type": "websocket.close", "code": 1000})
+        except Exception:
+            logger.debug("ACP WebSocket close frame skipped on already-closed connection", exc_info=True)
 
 
 class ACPMount:

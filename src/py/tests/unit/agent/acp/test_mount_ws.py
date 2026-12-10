@@ -8,8 +8,10 @@ from typing import Any
 import pytest
 
 from vertebra import Vertebra, WebSocketDisconnect
-from vertebra.agent.acp.models import ACPConfig
+from vertebra.agent.acp.models import ACP_RESOURCE_NOT_FOUND, ACPConfig
 from vertebra.agent.agents import Agent, AgentMessage
+from vertebra.agent.core.context import CallerIdentity
+from vertebra.agent.core.identity import CallableIdentitySource, IdentityRequest
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import AgentRuntime, ModelDelta
@@ -44,15 +46,26 @@ class _CountingProvider:
 
 
 def test_acp_mount_http_returns_426_and_sync_ws_roundtrip() -> None:
-    """Plain HTTP GET /acp returns 426 Upgrade Required; WebSocket /acp runs full multi-turn ACP."""
+    """Plain HTTP GET /acp returns 426; anonymous WS isolates sessions and authenticated WS reconnects cleanly."""
     provider = _CountingProvider()
+
+    def resolve_header_user(request: IdentityRequest) -> CallerIdentity | None:
+        user_id = request.headers.get("x-test-user")
+        if not user_id:
+            return None
+        return CallerIdentity(user_id=user_id, auth_scheme="connection")
+
     app = Vertebra(
         plugins=[
             AgentPlugin(
                 AgentPluginConfig(
                     runtime=AgentRuntime(agent=Agent(name="ws-agent"), model_provider=provider),
                     session_store=MemorySessionStore(),
-                    acp=ACPConfig(path="/acp", agent_name="ws-agent"),
+                    acp=ACPConfig(
+                        path="/acp",
+                        agent_name="ws-agent",
+                        identity_source=CallableIdentitySource(resolver=resolve_header_user),
+                    ),
                 )
             )
         ]
@@ -63,18 +76,66 @@ def test_acp_mount_http_returns_426_and_sync_ws_roundtrip() -> None:
         assert http_resp.status_code == 426
         assert http_resp.headers.get("upgrade") == "websocket"
 
-        with client.websocket_connect("/acp") as ws:
-            ws.send_text(
+        with client.websocket_connect("/acp") as anon_ws1:
+            anon_ws1.send_text(
                 encode_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
             )
-            init = decode_json(ws.receive_text())
+            init = decode_json(anon_ws1.receive_text())
             assert init["result"]["protocolVersion"] == 1
             assert init["result"]["agentInfo"]["name"] == "ws-agent"
 
-            ws.send_text(encode_json({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/repo"}}))
-            session_id = decode_json(ws.receive_text())["result"]["sessionId"]
+            anon_ws1.send_text(
+                encode_json({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/repo"}})
+            )
+            anon_session_id = decode_json(anon_ws1.receive_text())["result"]["sessionId"]
 
-            ws.send_text(
+            anon_ws1.send_text(
+                encode_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "session/prompt",
+                        "params": {"sessionId": anon_session_id, "prompt": [{"type": "text", "text": "hello"}]},
+                    }
+                )
+            )
+            chunk = decode_json(anon_ws1.receive_text())
+            assert chunk["method"] == "session/update"
+            assert chunk["params"]["update"]["content"]["text"] == "reply-turn-1"
+            done = decode_json(anon_ws1.receive_text())
+            assert done["id"] == 3
+            assert done["result"]["stopReason"] == "end_turn"
+
+        with client.websocket_connect("/acp") as anon_ws2:
+            anon_ws2.send_text(
+                encode_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+            )
+            assert decode_json(anon_ws2.receive_text())["result"]["protocolVersion"] == 1
+
+            anon_ws2.send_text(
+                encode_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "session/load",
+                        "params": {"sessionId": anon_session_id, "cwd": "/repo"},
+                    }
+                )
+            )
+            denied = decode_json(anon_ws2.receive_text())
+            assert denied["id"] == 2
+            assert denied["error"]["code"] == ACP_RESOURCE_NOT_FOUND
+
+        with client.websocket_connect("/acp", headers={"X-Test-User": "alice"}) as ws1:
+            ws1.send_text(
+                encode_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+            )
+            assert decode_json(ws1.receive_text())["result"]["protocolVersion"] == 1
+
+            ws1.send_text(encode_json({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/repo"}}))
+            session_id = decode_json(ws1.receive_text())["result"]["sessionId"]
+
+            ws1.send_text(
                 encode_json(
                     {
                         "jsonrpc": "2.0",
@@ -84,14 +145,10 @@ def test_acp_mount_http_returns_426_and_sync_ws_roundtrip() -> None:
                     }
                 )
             )
-            chunk = decode_json(ws.receive_text())
-            assert chunk["method"] == "session/update"
-            assert chunk["params"]["update"]["content"]["text"] == "reply-turn-1"
-            done = decode_json(ws.receive_text())
-            assert done["id"] == 3
-            assert done["result"]["stopReason"] == "end_turn"
+            assert decode_json(ws1.receive_text())["params"]["update"]["content"]["text"] == "reply-turn-1"
+            assert decode_json(ws1.receive_text())["result"]["stopReason"] == "end_turn"
 
-        with client.websocket_connect("/acp") as ws2:
+        with client.websocket_connect("/acp", headers={"X-Test-User": "alice"}) as ws2:
             ws2.send_text(
                 encode_json({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
             )

@@ -4,6 +4,7 @@ import base64
 import errno
 import gzip
 import hashlib
+import logging
 import os
 import re
 import shutil
@@ -1232,3 +1233,38 @@ def test_static_export_rejects_worker_collisions_and_deduplicates_identical_wasm
     )
     with pytest.raises(ValueError, match="collides with another generated output: fixture-deadbeef.wasm"):
         _stage_worker(compiled, stage)
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_warns_only_for_unreferenced_hashed_workers(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Hashed workers never referenced by new URL(..., import.meta.url) log a warning; referenced or unhashed ones do not."""
+    _project(tmp_path, 'entry = "src/main.ts"\nprecompress = false')
+    src = tmp_path / "src"
+    (src / "used.worker.ts").write_text("self.onmessage = () => self.postMessage('used');\n", encoding="utf-8")
+    (src / "orphan.worker.ts").write_text("self.onmessage = () => self.postMessage('orphan');\n", encoding="utf-8")
+    (src / "stable.worker.ts").write_text("self.onmessage = () => self.postMessage('stable');\n", encoding="utf-8")
+    (src / "main.ts").write_text(
+        'globalThis.__W__ = new Worker(new URL("./used.worker.ts", import.meta.url), { type: "module" });\n',
+        encoding="utf-8",
+    )
+
+    config = BuildConfig(
+        entry="src/main.ts",
+        precompress=False,
+        entry_configs=(
+            BuildEntryConfig(src="src/used.worker.ts", target="worker"),
+            BuildEntryConfig(src="src/orphan.worker.ts", target="worker"),
+            BuildEntryConfig(src="src/stable.worker.ts", target="worker", output="stable.worker.js"),
+        ),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="vertebra.build.spa"):
+        export_static_spa(tmp_path, config)
+
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "src/orphan.worker.ts" in warnings[0]
+    assert "new URL(..., import.meta.url)" in warnings[0]

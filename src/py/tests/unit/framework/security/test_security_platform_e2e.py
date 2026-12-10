@@ -120,6 +120,7 @@ from vertebra.framework.security import (
 from vertebra.framework.sessions import ServerSideSessionConfig, Session, SessionPlugin
 from vertebra.framework.stores import MemoryStore, StoresPlugin
 from vertebra.testing import AsyncTestClient, SyncTestClient
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 _JWT_SECRET_BYTES = b"vertebra-e2e-jwt-signing-secret-32b!"
 _CSRF_SECRET = "vertebra-e2e-csrf-signing-secret-32b!"
@@ -1235,12 +1236,12 @@ async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
         assert isinstance(issued, TokenPair)
         return issued
 
-    @post("/auth/refresh", auth=public())
+    @post("/auth/refresh", auth=public(), opt={"csrf_required": True})
     async def refresh(request: Request) -> TokenPair | Response:
         body_token: str | None = None
         raw_body = request.body
         if raw_body:
-            parsed = msgspec.json.decode(raw_body, type=_RefreshRequestBody)
+            parsed = decode_json(raw_body, type=_RefreshRequestBody)
             body_token = parsed.refresh_token
         raw_refresh = token_pair_service.extract_refresh_token(request, body_token=body_token)
         assert raw_refresh is not None
@@ -1254,7 +1255,7 @@ async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
         assert isinstance(result, RefreshRotationResult)
         return Response(
             status=401,
-            body=msgspec.json.encode(
+            body=encode_json_bytes(
                 {
                     "outcome": result.outcome.value,
                     "family_revoked": result.family_revoked,
@@ -1263,6 +1264,21 @@ async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
             ),
             headers={"content-type": "application/json"},
         )
+
+    @post("/auth/logout", auth=required())
+    async def logout(
+        request: Request,
+        principal: TypeDependency[Principal[Any] | None],
+    ) -> dict[str, Any]:
+        assert principal is not None
+        jti = principal.claims.get("jti")
+        revoked_count = await token_pair_service.logout(
+            subject=principal.subject,
+            access_jti=str(jti) if jti else None,
+            request=request,
+            clear_cookies=True,
+        )
+        return {"logged_out": True, "revoked_count": revoked_count}
 
     @get("/api/me", auth=required())
     async def get_me(
@@ -1288,7 +1304,7 @@ async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
         }
 
     app = Vertebra(
-        route_handlers=[bootstrap_csrf, login, refresh, get_me, create_order],
+        route_handlers=[bootstrap_csrf, login, refresh, logout, get_me, create_order],
         plugins=[
             SecurityPlugin(
                 SecurityConfig(
@@ -1296,6 +1312,7 @@ async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
                     csrf_exempt_header_credentials=True,
                     token_cookies=token_cookies,
                     revocation_store=revocation_store,
+                    epoch_store=epoch_store,
                     require_default=True,
                 ),
                 jwt_auth=jwt_guard,
@@ -1355,7 +1372,13 @@ async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
             "mechanism": "bearer",
         }
 
-        rotated_res = await browser_client.post("/auth/refresh")
+        refresh_no_csrf = await browser_client.post("/auth/refresh")
+        assert refresh_no_csrf.status_code == 403
+
+        logout_no_csrf = await browser_client.post("/auth/logout")
+        assert logout_no_csrf.status_code == 403
+
+        rotated_res = await browser_client.post("/auth/refresh", headers={"x-csrf-token": csrf_token})
         assert rotated_res.status_code == 200
         rotated_payload = rotated_res.json()
         rotated_access = rotated_payload["access_token"]
@@ -1368,6 +1391,7 @@ async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
 
         replay_res = await browser_client.post(
             "/auth/refresh",
+            headers={"x-csrf-token": csrf_token},
             json={"refresh_token": initial_refresh},
         )
         assert replay_res.status_code == 401
@@ -1387,8 +1411,24 @@ async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
         assert "Max-Age=0" in cleared_access[0]
         assert "Max-Age=0" in cleared_refresh[0]
 
-        child_res = await api_client.post(
+        assert (
+            await api_client.get("/api/me", headers={"authorization": f"Bearer {initial_access}"})
+        ).status_code == 401
+        assert (
+            await api_client.get("/api/me", headers={"authorization": f"Bearer {rotated_access}"})
+        ).status_code == 401
+        assert (await api_client.get("/api/me", headers={"cookie": f"vtb_access={initial_access}"})).status_code == 401
+        assert (await api_client.get("/api/me", headers={"cookie": f"vtb_access={rotated_access}"})).status_code == 401
+
+        child_no_csrf = await api_client.post(
             "/auth/refresh",
+            json={"refresh_token": rotated_refresh},
+        )
+        assert child_no_csrf.status_code == 403
+
+        child_res = await browser_client.post(
+            "/auth/refresh",
+            headers={"x-csrf-token": csrf_token},
             json={"refresh_token": rotated_refresh},
         )
         assert child_res.status_code == 401
@@ -1397,6 +1437,30 @@ async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
             "family_revoked": True,
             "epoch_bumped": False,
         }
+
+        fresh_login_res = await browser_client.post("/auth/login")
+        assert fresh_login_res.status_code == 200
+        fresh_access = fresh_login_res.json()["access_token"]
+        assert (await api_client.get("/api/me", headers={"authorization": f"Bearer {fresh_access}"})).status_code == 200
+
+        logout_with_csrf = await browser_client.post("/auth/logout", headers={"x-csrf-token": csrf_token})
+        assert logout_with_csrf.status_code == 200
+        assert logout_with_csrf.json()["logged_out"] is True
+        logout_cookies = logout_with_csrf.get_headers("set-cookie")
+        assert any(hdr.startswith("vtb_access=") and "Max-Age=0" in hdr for hdr in logout_cookies)
+        assert any(hdr.startswith("vtb_refresh=") and "Max-Age=0" in hdr for hdr in logout_cookies)
+        assert (await api_client.get("/api/me", headers={"authorization": f"Bearer {fresh_access}"})).status_code == 401
+
+        api_login_res = await api_client.post("/auth/login")
+        assert api_login_res.status_code == 200
+        api_access = api_login_res.json()["access_token"]
+        api_client.cookies.clear()
+        api_logout = await api_client.post(
+            "/auth/logout",
+            headers={"authorization": f"Bearer {api_access}"},
+        )
+        assert api_logout.status_code == 200
+        assert (await api_client.get("/api/me", headers={"authorization": f"Bearer {api_access}"})).status_code == 401
 
     mod = types.ModuleType("_vtb_dual_auth_e2e_app")
     mod.__dict__["app"] = app
@@ -1423,6 +1487,99 @@ async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
     assert by_path["/auth/login"]["transports"] == []
     assert by_path["/auth/refresh"]["auth_modes"] == []
     assert by_path["/auth/refresh"]["transports"] == []
+    assert by_path["/auth/refresh"]["csrf"] == "required"
+    assert by_path["/auth/logout"]["csrf"] == "required (header-exempt)"
+
+
+class _ToggleableEpochStore:
+    """SecurityEpochStore wrapper supporting deterministic fail-closed outage simulation."""
+
+    def __init__(self, inner: MemorySecurityEpochStore) -> None:
+        self._inner = inner
+        self.outage = False
+
+    async def current_epoch(self, subject: str) -> int:
+        if self.outage:
+            msg = "epoch store offline"
+            raise RuntimeError(msg)
+        return await self._inner.current_epoch(subject)
+
+    async def bump_epoch(self, subject: str) -> int:
+        if self.outage:
+            msg = "epoch store offline"
+            raise RuntimeError(msg)
+        return await self._inner.bump_epoch(subject)
+
+
+@pytest.mark.anyio
+async def test_e2e_security_epoch_store_enforces_epoch_and_fails_closed_on_outage() -> None:
+    """Built-in bearer and jwt_cookie paths enforce SecurityConfig.epoch_store and fail closed with 503 on outage."""
+    token_issuer = LocalAccessTokenIssuer(KeyRing(_JWT_SECRET_BYTES), issuer=_ISSUER, audience=_AUDIENCE)
+    epoch_store = _ToggleableEpochStore(MemorySecurityEpochStore())
+    token_cookies = TokenCookieConfig(
+        access_cookie_name="vtb_access",
+        refresh_cookie_name="vtb_refresh",
+        secure=False,
+        allow_insecure=True,
+    )
+    jwt_guard = JWTAuthGuard(_JWT_SECRET_BYTES, issuer=_ISSUER, audience=_AUDIENCE)
+
+    @get("/api/protected", auth=required())
+    async def protected(principal: TypeDependency[Principal[Any] | None]) -> dict[str, str]:
+        assert principal is not None
+        return {"subject": principal.subject}
+
+    app = Vertebra(
+        route_handlers=[protected],
+        plugins=[
+            SecurityPlugin(
+                SecurityConfig(
+                    token_cookies=token_cookies,
+                    epoch_store=epoch_store,
+                    require_default=True,
+                ),
+                jwt_auth=jwt_guard,
+            )
+        ],
+    )
+
+    principal = Principal(subject="epoch-user")
+    issued = await token_issuer.issue(principal, security_epoch=0)
+    assert isinstance(issued, LocalAccessToken)
+
+    async with AsyncTestClient(app) as client:
+        assert (
+            await client.get("/api/protected", headers={"authorization": f"Bearer {issued.access_token}"})
+        ).status_code == 200
+        assert (
+            await client.get("/api/protected", headers={"cookie": f"vtb_access={issued.access_token}"})
+        ).status_code == 200
+
+        epoch_store.outage = True
+        assert (
+            await client.get("/api/protected", headers={"authorization": f"Bearer {issued.access_token}"})
+        ).status_code == 503
+        assert (
+            await client.get("/api/protected", headers={"cookie": f"vtb_access={issued.access_token}"})
+        ).status_code == 503
+        epoch_store.outage = False
+
+        await epoch_store.bump_epoch("epoch-user")
+        assert (
+            await client.get("/api/protected", headers={"authorization": f"Bearer {issued.access_token}"})
+        ).status_code == 401
+        assert (
+            await client.get("/api/protected", headers={"cookie": f"vtb_access={issued.access_token}"})
+        ).status_code == 401
+
+        reissued = await token_issuer.issue(principal, security_epoch=1)
+        assert isinstance(reissued, LocalAccessToken)
+        assert (
+            await client.get("/api/protected", headers={"authorization": f"Bearer {reissued.access_token}"})
+        ).status_code == 200
+        assert (
+            await client.get("/api/protected", headers={"cookie": f"vtb_access={reissued.access_token}"})
+        ).status_code == 200
 
 
 @pytest.mark.parametrize(

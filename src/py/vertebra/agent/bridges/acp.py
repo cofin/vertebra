@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import logging
+from collections import OrderedDict
 from typing import Literal
 from uuid import uuid4
+
+import anyio
 
 from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import AgentCard, AgentSkill, Artifact, Message, TaskStatus, TextPart
 from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.acp.client import ACPClient
+from vertebra.agent.acp.connection import ACPProtocolError
 from vertebra.agent.acp.models import ACPConfig, ACPSessionUpdate
 from vertebra.agent.acp.service import ACPService
 from vertebra.agent.agents import Agent, AgentGroup
+from vertebra.agent.core._validation import require_positive_int
 from vertebra.agent.core.schema import Tool, ToolAnnotations, ToolSpec
 from vertebra.agent.mcp.skills import SkillCatalog
 from vertebra.agent.runtime import AgentRuntime, BatchedModelProvider, ModelProvider
@@ -22,6 +28,8 @@ __all__ = (
     "acp_to_tools",
     "agent_to_acp",
 )
+
+logger = logging.getLogger(__name__)
 
 
 def agent_to_acp(
@@ -67,11 +75,19 @@ def acp_to_tools(
             ):
                 chunks.append(update.content.text)
 
+        ephemeral = not session_id
         active_session_id = session_id
         if not active_session_id:
             created = await client.new_session(cwd)
             active_session_id = str(created["sessionId"])
-        result = await client.prompt(active_session_id, prompt, on_update=on_update)
+        try:
+            result = await client.prompt(active_session_id, prompt, on_update=on_update)
+        finally:
+            if ephemeral:
+                try:
+                    await client.close_session(active_session_id)
+                except (ACPProtocolError, OSError, RuntimeError):
+                    logger.debug("Failed to close ephemeral ACP tool session %s", active_session_id, exc_info=True)
         return {
             "session_id": active_session_id,
             "stop_reason": str(result.get("stopReason") or "end_turn"),
@@ -109,9 +125,12 @@ def acp_to_a2a(
     description: str = "A2A 1.0 service delegating tasks to an external ACP agent.",
     base_url: str = "http://localhost:8000",
     path: str = "/a2a",
+    max_sessions: int = 1024,
 ) -> A2AService:
     """Expose an external ``ACPClient`` as a standard A2A 1.0 ``A2AService``."""
-    context_sessions: dict[str, str] = {}
+    validated_max_sessions = require_positive_int(max_sessions, "max_sessions")
+    context_sessions: OrderedDict[str, str] = OrderedDict()
+    sessions_lock = anyio.Lock()
 
     async def execute(
         message: Message,
@@ -120,12 +139,36 @@ def acp_to_a2a(
     ) -> tuple[TaskStatus, tuple[Artifact, ...]]:
         _ = task_id
         prompt_text = "\n".join(part.text for part in message.parts if isinstance(part, TextPart) and part.text)
-        session_id = context_sessions.get(context_id) if context_id else None
-        if not session_id:
+        ephemeral = not context_id
+        session_id: str | None = None
+        if context_id:
+            async with sessions_lock:
+                existing = context_sessions.get(context_id)
+                if existing is not None:
+                    context_sessions.move_to_end(context_id)
+                    session_id = existing
+
+        if session_id is None:
             created = await client.new_session(cwd)
             session_id = str(created["sessionId"])
             if context_id:
-                context_sessions[context_id] = session_id
+                evicted: list[str] = []
+                async with sessions_lock:
+                    existing = context_sessions.get(context_id)
+                    if existing is not None:
+                        context_sessions.move_to_end(context_id)
+                        evicted.append(session_id)
+                        session_id = existing
+                    else:
+                        context_sessions[context_id] = session_id
+                        while len(context_sessions) > validated_max_sessions:
+                            _, evicted_sid = context_sessions.popitem(last=False)
+                            evicted.append(evicted_sid)
+                for evicted_sid in evicted:
+                    try:
+                        await client.close_session(evicted_sid)
+                    except (ACPProtocolError, OSError, RuntimeError):
+                        logger.debug("Failed to close evicted ACP A2A session %s", evicted_sid, exc_info=True)
 
         chunks: list[str] = []
 
@@ -138,7 +181,14 @@ def acp_to_a2a(
             ):
                 chunks.append(update.content.text)
 
-        result = await client.prompt(session_id, prompt_text, on_update=on_update)
+        try:
+            result = await client.prompt(session_id, prompt_text, on_update=on_update)
+        finally:
+            if ephemeral:
+                try:
+                    await client.close_session(session_id)
+                except (ACPProtocolError, OSError, RuntimeError):
+                    logger.debug("Failed to close ephemeral ACP A2A session %s", session_id, exc_info=True)
         stop_reason = str(result.get("stopReason") or "end_turn")
         state: Literal["canceled", "completed"] = "canceled" if stop_reason == "cancelled" else "completed"
         artifact = Artifact(

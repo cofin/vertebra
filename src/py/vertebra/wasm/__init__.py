@@ -53,7 +53,11 @@ class WASMHttpResponse(msgspec.Struct, frozen=True, gc=False, array_like=True):
 
 
 class WASMSandboxPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Capability-based WASI 0.2 sandbox policy for untrusted Wasm plugins and agent tools."""
+    """Capability-based WASI 0.2 sandbox policy for untrusted Wasm plugins and agent tools.
+
+    ``epoch_timeout_ms`` is enforced via Wasmtime epoch interruption for compiled Wasmtime
+    guest modules and does not apply to Python host-export callables registered via ``exports``.
+    """
 
     max_memory_bytes: int = 64 * 1024 * 1024
     max_fuel: int = 10_000_000
@@ -348,7 +352,12 @@ def _has_runtime_attr(target: Any, attr: str, *, instantiate_if_missing: bool = 
 
 
 def _validate_policy_support(policy: WASMSandboxPolicy, *, exports_mode: bool = False) -> None:
-    """Fail closed with ImproperConfigurationError when the active runtime cannot enforce policy fields."""
+    """Fail closed with ImproperConfigurationError when the active runtime cannot enforce policy fields.
+
+    ``epoch_timeout_ms`` is enforced only for Wasmtime guest modules and does not apply to
+    Python host-export callables, so custom ``epoch_timeout_ms`` validation is skipped when
+    ``exports_mode=True``.
+    """
     wasi_cls = None if _wasmtime is None else getattr(_wasmtime, "WasiConfig", None)
     linker_cls = None if _wasmtime is None else getattr(_wasmtime, "Linker", None)
     store_cls = None if _wasmtime is None else getattr(_wasmtime, "Store", None)

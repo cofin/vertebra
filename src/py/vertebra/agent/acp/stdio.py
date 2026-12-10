@@ -5,10 +5,11 @@ from __future__ import annotations
 import sys
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import anyio.to_thread
 
+from vertebra.agent.core._validation import require_positive_int
 from vertebra.agent.core.context import AgentContext
 
 if TYPE_CHECKING:
@@ -28,10 +29,17 @@ class StdioACPTransport:
         *,
         stdin: AsyncIterable[bytes] | None = None,
         stdout: Callable[[bytes], Awaitable[None]] | None = None,
+        max_message_bytes: int = 4_194_304,
     ) -> None:
         self._stdin = stdin
         self._stdout = stdout if stdout is not None else _default_stdout_writer
+        self._max_message_bytes = require_positive_int(max_message_bytes, "max_message_bytes")
         self._closed = False
+
+    @property
+    def is_disconnected(self) -> bool:
+        """Return True once the stdio transport has been explicitly closed."""
+        return self._closed
 
     async def send(self, payload: bytes) -> None:
         """Write one newline-terminated JSON-RPC frame to stdout."""
@@ -49,9 +57,16 @@ class StdioACPTransport:
             return
 
         while not self._closed:
-            raw_line = await anyio.to_thread.run_sync(sys.stdin.buffer.readline)
-            if not raw_line:
+            raw_line, truncated = await anyio.to_thread.run_sync(
+                _read_bounded_binary_line,
+                sys.stdin.buffer,
+                self._max_message_bytes,
+            )
+            if not raw_line and not truncated:
                 break
+            if truncated:
+                yield b"x" * (self._max_message_bytes + 1)
+                continue
             yield raw_line
 
     async def aclose(self) -> None:
@@ -68,16 +83,34 @@ async def run_acp_stdio_server(
     context: AgentContext | None = None,
 ) -> int:
     """Serve ``service`` over newline-delimited JSON-RPC 2.0 on stdin/stdout."""
-    transport = StdioACPTransport(stdin=stdin, stdout=stdout)
+    effective_max_bytes = (
+        require_positive_int(max_message_bytes, "max_message_bytes")
+        if max_message_bytes is not None
+        else service.config.max_message_bytes
+    )
+    transport = StdioACPTransport(stdin=stdin, stdout=stdout, max_message_bytes=effective_max_bytes)
     session_context = context if context is not None else AgentContext(session_id=f"acp-stdio-{uuid.uuid4().hex}")
     connection = service.build_connection(transport, context=session_context)
-    if max_message_bytes is not None:
-        connection._max_message_bytes = max_message_bytes
+    connection._max_message_bytes = effective_max_bytes
     try:
         await connection.run()
     finally:
         await service._cleanup_connection_sessions(connection)
     return 0
+
+
+def _read_bounded_binary_line(stream: Any, max_bytes: int) -> tuple[bytes, bool]:
+    limit = max_bytes + 1
+    chunk: bytes = stream.readline(limit)
+    if not chunk:
+        return b"", False
+    if chunk.endswith(b"\n") or len(chunk) < limit:
+        return chunk, len(chunk.strip()) > max_bytes
+    while True:
+        discard: bytes = stream.readline(65_536)
+        if not discard or discard.endswith(b"\n"):
+            break
+    return chunk, True
 
 
 async def _default_stdout_writer(data: bytes) -> None:

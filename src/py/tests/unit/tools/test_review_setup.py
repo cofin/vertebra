@@ -727,6 +727,31 @@ def test_python_imports_rejects_py_prefixed_stub_functions(
             "AsyncAdapt_vertebra_conn",
         ),
         ("src/py/vertebra/_sample.pyi", "py_sign_url = sign_url\n", "py_sign_url"),
+        (
+            "src/py/vertebra/sample/mod.py",
+            "from vertebra.sample import SharedCache as ShmCache\n",
+            "ShmCache",
+        ),
+        (
+            "src/py/vertebra/sample/mod.py",
+            'from vertebra.sample import SharedCache as ShmCache\n__all__ = ("ShmCache",)\n',
+            "ShmCache",
+        ),
+        ("src/py/vertebra/sample/mod.py", "type ShmCache = SharedCache\n", "ShmCache"),
+        ("src/py/vertebra/sample/mod.py", "ShmCache: TypeAlias = SharedCache\n", "ShmCache"),
+        ("src/py/vertebra/sample/mod.py", "ShmCache = mod.SharedCache\n", "ShmCache"),
+    ],
+    ids=[
+        "assign-name-shm",
+        "assign-name-zerocopy",
+        "assign-name-vtb-suffix",
+        "assign-name-asyncadapt",
+        "stub-assign-py-prefix",
+        "import-from-asname",
+        "import-from-asname-exported",
+        "pep695-type-alias",
+        "annotated-assign-alias",
+        "assign-attribute-alias",
     ],
 )
 def test_python_imports_rejects_extended_forbidden_aliases(
@@ -754,6 +779,8 @@ def test_python_imports_allows_domain_allowlist_and_non_top_level_stub_methods(t
     pkg_dir = repo / "src/py/vertebra/sample"
     pkg_dir.mkdir(parents=True, exist_ok=True)
     (pkg_dir / "allowed.py").write_text(
+        "from vertebra._vertebra import Response as NativeResponse\n\n"
+        '__all__ = ("SHMAllocationPolicy", "ZeroCopySendResponse")\n\n'
         "class SHMAllocationPolicy:\n"
         "    pass\n\n"
         "class ZeroCopySendResponse:\n"

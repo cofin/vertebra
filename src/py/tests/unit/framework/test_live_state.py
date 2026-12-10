@@ -739,3 +739,130 @@ def test_state_declares_empty_slots_and_preserves_dict_behavior() -> None:
     state_obj: Any = state
     with pytest.raises(AttributeError):
         state_obj.dynamic_attr = True
+
+
+@pytest.mark.parametrize(
+    ("principal_a", "principal_b"),
+    [
+        (Principal(subject="alice", tenant_id="t1"), Principal(subject="t1:alice")),
+        (Principal(subject="sub:alice", tenant_id="t1"), Principal(subject="alice", tenant_id="t1:sub")),
+        (Principal(subject="alice", tenant_id="~t1"), Principal(subject="t1:alice")),
+        (
+            Principal(subject="alice", roles=frozenset({"admin"})),
+            Principal(subject="alice", roles=frozenset({"member"})),
+        ),
+        (
+            Principal(subject="alice", scopes=frozenset({"read"})),
+            Principal(subject="alice", scopes=frozenset({"read", "write"})),
+        ),
+        (
+            Principal(subject="alice"),
+            Principal(subject="alice", roles=frozenset({"member"})),
+        ),
+    ],
+    ids=[
+        "tenant-vs-colon-subject",
+        "colon-in-tenant-vs-colon-in-subject",
+        "tilde-in-tenant-vs-colon-subject",
+        "same-user-different-roles",
+        "same-user-different-scopes",
+        "same-user-no-roles-vs-role",
+    ],
+)
+def test_resolve_viewer_key_disambiguates_tenants_and_grants(
+    principal_a: Principal,
+    principal_b: Principal,
+) -> None:
+    """Verify default viewer keys disambiguate tenant/subject colons and distinct role/scope grants."""
+    room = LiveStateRoom("room:disambig", SecretDocState(), project_snapshot=_project_doc_snapshot)
+    key_a = room.resolve_viewer_key(principal_a)
+    key_b = room.resolve_viewer_key(principal_b)
+    assert key_a != key_b
+    assert room.resolve_viewer_key(principal_a) == key_a
+
+
+@pytest.mark.anyio
+async def test_default_viewer_key_isolates_same_user_sessions_with_different_roles() -> None:
+    """Verify two sessions for the same subject with different roles receive distinct projected deltas."""
+    published: list[tuple[str, bytes]] = []
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
+    state = SecretDocState(title="v1", secret_note="s1")
+    room = LiveStateRoom(
+        "doc:same-user",
+        state,
+        publish_fn=publish_fn,
+        project_snapshot=_project_doc_snapshot,
+        project_delta=lambda f, p: _project_doc_delta(state, f, p),
+    )
+    admin_session = Principal(subject="alice", tenant_id="acme", roles=frozenset({"admin"}))
+    member_session = Principal(subject="alice", tenant_id="acme", roles=frozenset({"member"}))
+
+    admin_channel = room.attach_viewer(admin_session)
+    member_channel = room.attach_viewer(member_session)
+    assert admin_channel != member_channel
+    assert set(room.active_viewer_channels) == {admin_channel, member_channel}
+
+    state.secret_note = "top-secret-update"
+    await room.broadcast_pending()
+
+    by_channel = {ch: StateDeltaFrame.decode(raw) for ch, raw in published}
+    assert set(by_channel) == {admin_channel, member_channel}
+    assert by_channel[admin_channel].value == "top-secret-update"
+    assert by_channel[member_channel].value == "***"
+
+
+@pytest.mark.anyio
+async def test_projected_publish_isolates_publish_failures_and_preprojects_before_send() -> None:
+    """Verify a failing publish callback still delivers to remaining viewers and projector errors send no partial frames."""
+    delivered: list[tuple[str, bytes]] = []
+
+    async def flaky_publish(channel: str, payload: bytes) -> None:
+        if channel.endswith("#admin"):
+            msg = "broker publish failed for admin"
+            raise RuntimeError(msg)
+        delivered.append((channel, payload))
+
+    state = SecretDocState(title="init", secret_note="s0")
+    room = LiveStateRoom(
+        "doc:isolation",
+        state,
+        publish_fn=flaky_publish,
+        project_delta=lambda f, p: _project_doc_delta(state, f, p),
+        viewer_key=_role_viewer_key,
+    )
+    room.attach_viewer(Principal(subject="adm", roles=frozenset({"admin"})))
+    room.attach_viewer(Principal(subject="mem", roles=frozenset({"member"})))
+
+    state.secret_note = "next-secret"
+    with pytest.raises(RuntimeError, match="broker publish failed for admin"):
+        await room.broadcast_pending()
+
+    assert [ch for ch, _ in delivered] == ["doc:isolation#member"]
+    assert StateDeltaFrame.decode(delivered[0][1]).value == "***"
+
+    delivered.clear()
+
+    def failing_projector(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
+        if principal is not None and "member" in principal.roles:
+            msg = "projector crashed on member"
+            raise ValueError(msg)
+        return frame
+
+    strict_state = SecretDocState(title="init", secret_note="s0")
+    strict_room = LiveStateRoom(
+        "doc:atomic",
+        strict_state,
+        publish_fn=flaky_publish,
+        project_delta=failing_projector,
+        viewer_key=_role_viewer_key,
+    )
+    strict_room.attach_viewer(Principal(subject="ok", roles=frozenset({"admin"})))
+    strict_room.attach_viewer(Principal(subject="bad", roles=frozenset({"member"})))
+
+    strict_state.title = "changed"
+    with pytest.raises(ValueError, match="projector crashed on member"):
+        await strict_room.broadcast_pending()
+    assert delivered == []

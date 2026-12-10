@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
@@ -11,6 +12,7 @@ import pytest
 from vertebra.agent.acp.client import ACPClient
 from vertebra.agent.acp.connection import ACPProtocolError, create_memory_acp_pair
 from vertebra.agent.acp.models import (
+    ACP_RESOURCE_NOT_FOUND,
     ACP_UNSUPPORTED_PROTOCOL_VERSION,
     ACPConfig,
     ACPMCPServerConfig,
@@ -20,13 +22,16 @@ from vertebra.agent.acp.models import (
     ACPSessionUpdate,
 )
 from vertebra.agent.acp.service import ACPService, plan_tree_to_acp_entries
+from vertebra.agent.acp.sessions import ACPSessionMetadata, KVACPSessionIndex, MemoryACPSessionIndex
 from vertebra.agent.agents import Agent, AgentGroup, AgentMessage
+from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.schema import Tool, tool
 from vertebra.agent.mcp.skills import Skill, SkillCatalog
 from vertebra.agent.planning import PlanNode, PlanTree
 from vertebra.agent.runtime import AgentRuntime, ModelDelta
 from vertebra.agent.sessions import MemorySessionStore
 from vertebra.telemetry.genai import GenAiUsage
+from vertebra.utils.serializers import decode_json
 
 
 class _ScriptedProvider:
@@ -35,6 +40,7 @@ class _ScriptedProvider:
     def __init__(self, turns: Sequence[Sequence[ModelDelta]]) -> None:
         self._turns = [list(batch) for batch in turns]
         self.seen_tools: list[list[str]] = []
+        self.seen_models: list[str | None] = []
 
     async def stream_chat(
         self,
@@ -44,8 +50,9 @@ class _ScriptedProvider:
         *,
         context: Any = None,
     ) -> AsyncIterator[ModelDelta]:
-        _ = (messages, system_instruction, context)
+        _ = (messages, system_instruction)
         self.seen_tools.append([item.name for item in tools])
+        self.seen_models.append(context.metadata.get("model") if context is not None else None)
         batch = self._turns.pop(0) if self._turns else [ModelDelta(event_type="delta", text="done")]
         for delta in batch:
             yield delta
@@ -137,6 +144,11 @@ async def test_acp_service_initialize_session_lifecycle_and_streaming() -> None:
             await client.set_mode(sid, "builder")
             cfg_res = await client.set_config_option(sid, "model", "gemini-2.5-flash")
             assert cfg_res["configOptions"][0]["currentValue"] == "gemini-2.5-flash"
+
+            second_prompt = await client.prompt(sid, "Run migration")
+            assert second_prompt["stopReason"] == "end_turn"
+            assert provider.seen_models[0] == "gemini-2.5-pro"
+            assert provider.seen_models[-1] == "gemini-2.5-flash"
 
             listed = await client.list_sessions(cwd="/workspace")
             assert len(listed["sessions"]) == 1
@@ -295,3 +307,375 @@ def test_plan_tree_to_acp_entries_maps_statuses() -> None:
         ("Apply DDL", "in_progress"),
         ("Verify rows", "pending"),
     ]
+
+
+@pytest.mark.anyio
+async def test_acp_service_isolates_anonymous_connections() -> None:
+    """Two anonymous connections receive distinct ephemeral owners and cannot list, load, or close each other."""
+    service = ACPService(
+        runtime=AgentRuntime(agent=Agent(name="iso-agent"), model_provider=_ScriptedProvider(())),
+        config=ACPConfig(agent_name="iso-agent"),
+    )
+    client_a_t, server_a_t = create_memory_acp_pair()
+    client_b_t, server_b_t = create_memory_acp_pair()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(service.serve_connection, server_a_t)
+        tg.start_soon(service.serve_connection, server_b_t)
+        async with ACPClient(client_a_t) as client_a, ACPClient(client_b_t) as client_b:
+            await client_a.initialize()
+            await client_b.initialize()
+
+            sid_a = (await client_a.new_session("/workspace"))["sessionId"]
+            assert [item["sessionId"] for item in (await client_a.list_sessions())["sessions"]] == [sid_a]
+            assert (await client_b.list_sessions())["sessions"] == []
+
+            with pytest.raises(ACPProtocolError) as load_err:
+                await client_b.load_session(sid_a, "/workspace")
+            assert load_err.value.code == ACP_RESOURCE_NOT_FOUND
+
+            with pytest.raises(ACPProtocolError) as close_err:
+                await client_b.close_session(sid_a)
+            assert close_err.value.code == ACP_RESOURCE_NOT_FOUND
+
+            still_ok = await client_a.prompt(sid_a, "still mine")
+            assert still_ok["stopReason"] == "end_turn"
+
+
+@pytest.mark.anyio
+async def test_acp_service_close_rejects_other_authenticated_owner() -> None:
+    """session/close refuses to pop or close an active session belonging to another authenticated owner."""
+    service = ACPService(
+        runtime=AgentRuntime(agent=Agent(name="owner-agent"), model_provider=_ScriptedProvider(())),
+        config=ACPConfig(agent_name="owner-agent"),
+    )
+    alice_ctx = AgentContext(identity=CallerIdentity(user_id="alice", auth_scheme="jwt"))
+    bob_ctx = AgentContext(identity=CallerIdentity(user_id="bob", auth_scheme="jwt"))
+    alice_c, alice_s = create_memory_acp_pair()
+    bob_c, bob_s = create_memory_acp_pair()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(lambda: service.serve_connection(alice_s, context=alice_ctx))
+        tg.start_soon(lambda: service.serve_connection(bob_s, context=bob_ctx))
+        async with ACPClient(alice_c) as alice, ACPClient(bob_c) as bob:
+            await alice.initialize()
+            await bob.initialize()
+            sid = (await alice.new_session("/workspace"))["sessionId"]
+
+            with pytest.raises(ACPProtocolError) as close_err:
+                await bob.close_session(sid)
+            assert close_err.value.code == ACP_RESOURCE_NOT_FOUND
+
+            assert sid in service._active_sessions
+            res = await alice.prompt(sid, "verify alive")
+            assert res["stopReason"] == "end_turn"
+
+
+@pytest.mark.anyio
+async def test_acp_service_session_cancel_scopes_permission_rpc_to_single_session() -> None:
+    """Cancelling session A aborts only session A's pending permission RPC while session B completes."""
+    executed: list[str] = []
+
+    @tool(name="apply_change", requires_confirmation=True)
+    def apply_change(label: str) -> str:
+        executed.append(label)
+        return f"applied:{label}"
+
+    class _PerPromptToolProvider:
+        def __init__(self) -> None:
+            self._call_seq = 0
+
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: Any = None,
+        ) -> AsyncIterator[ModelDelta]:
+            _ = (tools, system_instruction, context)
+            if any(msg.role == "tool" for msg in messages):
+                yield ModelDelta(event_type="delta", text="done")
+                return
+            self._call_seq += 1
+            prompt = next((m.content for m in reversed(messages) if m.role == "user"), "x")
+            yield ModelDelta(
+                event_type="tool_call",
+                call_id=f"c-{self._call_seq}",
+                tool_name="apply_change",
+                arguments={"label": prompt},
+            )
+
+    runtime = AgentRuntime(agent=Agent(name="ops", tools=(apply_change,)), model_provider=_PerPromptToolProvider())
+    service = ACPService(runtime=runtime, config=ACPConfig(agent_name="ops"))
+
+    perm_a_seen = anyio.Event()
+    perm_b_seen = anyio.Event()
+    release_b = anyio.Event()
+    sid_holder: dict[str, str] = {}
+
+    async def handle_permission(req: ACPPermissionRequest) -> ACPPermissionOutcome:
+        if req.session_id == sid_holder["a"]:
+            perm_a_seen.set()
+            await anyio.sleep(30)
+            return ACPPermissionOutcome(outcome="selected", option_id="allow_once")
+        perm_b_seen.set()
+        await release_b.wait()
+        return ACPPermissionOutcome(outcome="selected", option_id="allow_once")
+
+    client_t, server_t = create_memory_acp_pair()
+    results: dict[str, dict[str, Any]] = {}
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(service.serve_connection, server_t)
+        async with ACPClient(client_t, permission_handler=handle_permission) as client:
+            await client.initialize()
+            sid_a = (await client.new_session("/workspace"))["sessionId"]
+            sid_b = (await client.new_session("/workspace"))["sessionId"]
+            sid_holder["a"] = sid_a
+            sid_holder["b"] = sid_b
+
+            async def run_prompt(key: str, sid: str, text: str) -> None:
+                results[key] = await client.prompt(sid, text)
+
+            async with anyio.create_task_group() as prompt_tg:
+                prompt_tg.start_soon(run_prompt, "a", sid_a, "task-a")
+                prompt_tg.start_soon(run_prompt, "b", sid_b, "task-b")
+                await perm_a_seen.wait()
+                await perm_b_seen.wait()
+                await client.cancel(sid_a)
+                while "a" not in results:
+                    await anyio.sleep(0.01)
+                assert results["a"]["stopReason"] == "cancelled"
+                assert "b" not in results
+                release_b.set()
+
+    assert results["b"]["stopReason"] == "end_turn"
+    assert executed == ["task-b"]
+
+
+@pytest.mark.anyio
+async def test_acp_service_disconnect_mid_turn_cancels_prompt_promptly() -> None:
+    """Closing the client transport mid-turn cancels the active server turn without waiting for timeout."""
+    turn_started = anyio.Event()
+    turn_cancelled = anyio.Event()
+
+    class _SlowProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: Any = None,
+        ) -> AsyncIterator[ModelDelta]:
+            _ = (messages, tools, system_instruction, context)
+            turn_started.set()
+            try:
+                await anyio.sleep(30)
+            except BaseException:
+                turn_cancelled.set()
+                raise
+            yield ModelDelta(event_type="delta", text="never")
+
+    service = ACPService(
+        runtime=AgentRuntime(agent=Agent(name="slow"), model_provider=_SlowProvider()),
+        config=ACPConfig(agent_name="slow"),
+    )
+    client_t, server_t = create_memory_acp_pair()
+
+    with anyio.fail_after(2.0):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(service.serve_connection, server_t)
+            client = ACPClient(client_t)
+            await client.start()
+            await client.initialize()
+            sid = (await client.new_session("/workspace"))["sessionId"]
+
+            async def fire_prompt() -> None:
+                try:
+                    await client.prompt(sid, "take forever")
+                except ACPProtocolError:
+                    return
+
+            tg.start_soon(fire_prompt)
+            await turn_started.wait()
+            await client.aclose()
+            await turn_cancelled.wait()
+
+    assert turn_cancelled.is_set()
+
+
+@pytest.mark.anyio
+async def test_acp_service_preserves_mid_turn_mode_and_config_updates() -> None:
+    """session/set_mode and session/set_config_option updates applied mid-turn survive on_complete."""
+    mid_turn = anyio.Event()
+    resume_turn = anyio.Event()
+
+    class _PausingProvider:
+        async def stream_chat(
+            self,
+            messages: Sequence[AgentMessage],
+            tools: Sequence[Tool],
+            system_instruction: str,
+            *,
+            context: Any = None,
+        ) -> AsyncIterator[ModelDelta]:
+            _ = (messages, tools, system_instruction, context)
+            mid_turn.set()
+            await resume_turn.wait()
+            yield ModelDelta(event_type="delta", text="finished")
+
+    architect = Agent(name="architect", description="Designs")
+    builder = Agent(name="builder", description="Builds")
+    group = AgentGroup(name="team", agents=(architect, builder), default_agent="architect")
+    service = ACPService(
+        runtime=AgentRuntime(agent=group, model_provider=_PausingProvider()),
+        config=ACPConfig(agent_name="team", available_models=("gemini-2.5-pro", "gemini-2.5-flash")),
+    )
+    client_t, server_t = create_memory_acp_pair()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(service.serve_connection, server_t)
+        async with ACPClient(client_t) as client:
+            await client.initialize()
+            sid = (await client.new_session("/workspace"))["sessionId"]
+            prompt_done: dict[str, Any] = {}
+
+            async def run_prompt() -> None:
+                prompt_done["res"] = await client.prompt(sid, "plan work")
+
+            async with anyio.create_task_group() as inner_tg:
+                inner_tg.start_soon(run_prompt)
+                await mid_turn.wait()
+                await client.set_mode(sid, "builder")
+                await client.set_config_option(sid, "model", "gemini-2.5-flash")
+                resume_turn.set()
+
+            assert prompt_done["res"]["stopReason"] == "end_turn"
+            reloaded = await client.resume_session(sid, "/workspace")
+            assert reloaded["modes"]["currentModeId"] == "builder"
+            assert reloaded["configOptions"][0]["currentValue"] == "gemini-2.5-flash"
+
+
+@pytest.mark.anyio
+async def test_acp_service_omits_model_option_when_available_models_empty() -> None:
+    """ACPService does not advertise agent names from runtime.model_providers as model config options."""
+    provider = _ScriptedProvider(())
+    runtime = AgentRuntime(
+        agent=Agent(name="architect"),
+        model_provider=provider,
+        model_providers={"architect": provider},
+    )
+    service = ACPService(runtime=runtime, config=ACPConfig(agent_name="no-models"))
+    client_t, server_t = create_memory_acp_pair()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(service.serve_connection, server_t)
+        async with ACPClient(client_t) as client:
+            await client.initialize()
+            session = await client.new_session("/workspace")
+            assert "configOptions" not in session
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("hostname", "resolved_ip", "family"),
+    [
+        ("metadata.google.internal", "169.254.169.254", socket.AF_INET),
+        ("rebind.example.com", "10.0.0.1", socket.AF_INET),
+        ("v6rebind.example.com", "::ffff:127.0.0.1", socket.AF_INET6),
+        ("unspecified.example.com", "0.0.0.0", socket.AF_INET),
+    ],
+    ids=["link-local-metadata", "rfc1918-private", "ipv4-mapped-loopback", "unspecified"],
+)
+async def test_acp_service_blocks_dns_rebinding_to_private_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+    hostname: str,
+    resolved_ip: str,
+    family: socket.AddressFamily,
+) -> None:
+    """MCP server URL validation resolves DNS and rejects hostnames resolving to blocked IPs."""
+
+    def fake_getaddrinfo(host: str, port: int) -> list[tuple[Any, ...]]:
+        assert host == hostname
+        sockaddr = (resolved_ip, port, 0, 0) if family == socket.AF_INET6 else (resolved_ip, port)
+        return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    service = ACPService(
+        runtime=AgentRuntime(agent=Agent(name="ssrf-guard"), model_provider=_ScriptedProvider(())),
+        config=ACPConfig(
+            mcp_server_policy=ACPMCPServerPolicy(
+                allow_http=True,
+                allow_private_addresses=False,
+            )
+        ),
+    )
+    client_t, server_t = create_memory_acp_pair()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(service.serve_connection, server_t)
+        async with ACPClient(client_t) as client:
+            await client.initialize()
+            with pytest.raises(ACPProtocolError) as err:
+                await client.new_session(
+                    "/workspace",
+                    mcp_servers=(ACPMCPServerConfig(name="rebind", type="http", url=f"https://{hostname}/mcp"),),
+                )
+            assert err.value.code == -32602
+
+
+@pytest.mark.anyio
+async def test_memory_acp_session_index_enforces_per_owner_capacity() -> None:
+    """MemoryACPSessionIndex isolates per-owner capacity so one owner cannot evict another owner's sessions."""
+    index = MemoryACPSessionIndex(max_sessions=2)
+    await index.put(ACPSessionMetadata(session_id="a1", owner="alice", cwd="/a", updated_at="2026-01-01T00:00:01Z"))
+    await index.put(ACPSessionMetadata(session_id="a2", owner="alice", cwd="/a", updated_at="2026-01-01T00:00:02Z"))
+    for idx in range(5):
+        await index.put(
+            ACPSessionMetadata(
+                session_id=f"b{idx}",
+                owner="bob",
+                cwd="/b",
+                updated_at=f"2026-01-01T00:01:0{idx}Z",
+            )
+        )
+
+    alice_ids = [item.session_id for item in (await index.list_sessions("alice")).sessions]
+    bob_ids = [item.session_id for item in (await index.list_sessions("bob")).sessions]
+    assert alice_ids == ["a2", "a1"]
+    assert bob_ids == ["b4", "b3"]
+
+
+@pytest.mark.anyio
+async def test_kv_acp_session_index_prunes_expired_ids_on_list_and_put() -> None:
+    """KVACPSessionIndex prunes missing/expired session IDs from the owner index on list_sessions and put."""
+
+    class _FakeKVStore:
+        def __init__(self) -> None:
+            self.data: dict[str, bytes] = {}
+
+        async def set(self, key: str, value: bytes, *, expires_in: int | None = None) -> None:
+            _ = expires_in
+            self.data[key] = bytes(value)
+
+        async def get(self, key: str) -> bytes | None:
+            return self.data.get(key)
+
+        async def delete(self, key: str) -> None:
+            self.data.pop(key, None)
+
+    store = _FakeKVStore()
+    index = KVACPSessionIndex(store, prefix="test:acp:")
+    await index.put(ACPSessionMetadata(session_id="s1", owner="alice", cwd="/a", updated_at="2026-01-01T00:00:01Z"))
+    await index.put(ACPSessionMetadata(session_id="s2", owner="alice", cwd="/b", updated_at="2026-01-01T00:00:02Z"))
+    store.data.pop("test:acp:entry:alice:s1")
+
+    page = await index.list_sessions("alice", cwd="/b")
+    assert [item.session_id for item in page.sessions] == ["s2"]
+    assert decode_json(store.data["test:acp:owner:alice"]) == ["s2"]
+
+    store.data.pop("test:acp:entry:alice:s2")
+    await index.put(ACPSessionMetadata(session_id="s3", owner="alice", cwd="/c", updated_at="2026-01-01T00:00:03Z"))
+    assert decode_json(store.data["test:acp:owner:alice"]) == ["s3"]

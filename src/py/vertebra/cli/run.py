@@ -1,15 +1,17 @@
 """Run command."""
 
 import contextlib
+import io
 import logging
 import os
 import sys
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import anyio
+import anyio.to_thread
 import click
 import msgspec
 
@@ -198,13 +200,24 @@ def run(
     configure_logging(level=effective_log_level, mode="prod", log_format=effective_log_format)
 
     if stdio:
-        if worker_only or oneshot_job or tls_cert or tls_key or mount_specs_raw:
-            raise CLIError(
-                "--stdio cannot be combined with --worker-only, --oneshot-job, --tls-cert, --tls-key, or --mount",
-                exit_code=EXIT_CONFIG_ERROR,
-            )
-        if payload_json is not None:
-            raise CLIError("--payload requires --oneshot-job", exit_code=EXIT_CONFIG_ERROR)
+        _validate_stdio_flags(
+            worker_only=worker_only,
+            oneshot_job=oneshot_job,
+            payload_json=payload_json,
+            tls_cert=tls_cert,
+            tls_key=tls_key,
+            mount_specs_raw=mount_specs_raw,
+            with_workers=with_workers,
+            workers=workers,
+            zpages=zpages,
+            zpages_token=zpages_token,
+            health_host=health_host,
+            health_port=health_port,
+            concurrency=concurrency,
+            worker_queues=worker_queues,
+            lane_concurrency=lane_concurrency,
+            config_path=config_path,
+        )
         resolved_app = resolve_cli_app_path(app)
         exit_code = _execute_stdio_mode(resolved_app, native=not asgi)
         if exit_code != 0:
@@ -513,24 +526,120 @@ def preflight_colocated_workers(app: Any, *, mounts: Sequence[MountSpec] = ()) -
         ) from exc
 
 
+def _validate_stdio_flags(
+    *,
+    worker_only: bool,
+    oneshot_job: str | None,
+    payload_json: str | None,
+    tls_cert: str | None,
+    tls_key: str | None,
+    mount_specs_raw: tuple[str, ...],
+    with_workers: bool | None,
+    workers: int | None,
+    zpages: bool,
+    zpages_token: str | None,
+    health_host: str | None,
+    health_port: int | None,
+    concurrency: int | None,
+    worker_queues: str | None,
+    lane_concurrency: str | None,
+    config_path: str | None,
+) -> None:
+    """Reject server, TLS, worker, and diagnostic flags that conflict with ``--stdio``."""
+    conflicts: list[str] = []
+    if worker_only:
+        conflicts.append("--worker-only")
+    if oneshot_job:
+        conflicts.append("--oneshot-job")
+    if payload_json is not None:
+        conflicts.append("--payload")
+    if tls_cert:
+        conflicts.append("--tls-cert")
+    if tls_key:
+        conflicts.append("--tls-key")
+    if mount_specs_raw:
+        conflicts.append("--mount")
+    if with_workers is True:
+        conflicts.append("--with-workers")
+    elif with_workers is False:
+        conflicts.append("--no-workers")
+    if workers is not None:
+        conflicts.append("--workers")
+    if zpages:
+        conflicts.append("--zpages")
+    if zpages_token is not None:
+        conflicts.append("--zpages-token")
+    if health_host is not None:
+        conflicts.append("--health-host")
+    if health_port is not None:
+        conflicts.append("--health-port")
+    if concurrency is not None:
+        conflicts.append("--concurrency")
+    if worker_queues is not None:
+        conflicts.append("--queues")
+    if lane_concurrency is not None:
+        conflicts.append("--lane-concurrency")
+    if config_path is not None:
+        conflicts.append("--config")
+    if conflicts:
+        msg = f"--stdio cannot be combined with {', '.join(conflicts)}"
+        raise click.UsageError(msg)
+
+
+def _open_protocol_stdout_stream() -> BinaryIO | None:
+    """Duplicate fd 1 for JSON-RPC framing when running on real process stdout."""
+    try:
+        stdout_fd = sys.stdout.fileno()
+    except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+        return None
+    if stdout_fd != 1:
+        return None
+    sys.stdout.flush()
+    return os.fdopen(os.dup(stdout_fd), "wb")
+
+
+def _build_protocol_stdout_writer(stream: BinaryIO) -> Callable[[bytes], Awaitable[None]]:
+    """Build an async writer emitting newline-delimited protocol frames onto ``stream``."""
+
+    async def _write_frame(data: bytes) -> None:
+        def _write() -> None:
+            stream.write(data)
+            stream.write(b"\n")
+            stream.flush()
+
+        await anyio.to_thread.run_sync(_write)
+
+    return _write_frame
+
+
 def _execute_stdio_mode(app_path: str, *, native: bool) -> int:
     """Enter the application lifespan and serve ACP or MCP over stdin/stdout."""
-    stdio_holder: list[Any] = []
-    with enter_app_server_lifespan(
-        app_path,
-        app_path=app_path,
-        native=native,
-        on_app_resolved=stdio_holder.append,
-    ):
-        if not stdio_holder:
-            raise CLIError(
-                f"Failed to load application {app_path!r}.",
-                exit_code=EXIT_CONFIG_ERROR,
-            )
-        try:
-            return anyio.run(lambda: run_agent_stdio(stdio_holder[0]))
-        except ImproperConfigurationError as exc:
-            raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
+    proto_stream = _open_protocol_stdout_stream()
+    prev_stdout = sys.stdout
+    stdout_writer = _build_protocol_stdout_writer(proto_stream) if proto_stream is not None else None
+    if proto_stream is not None:
+        sys.stdout = sys.stderr
+    try:
+        stdio_holder: list[Any] = []
+        with enter_app_server_lifespan(
+            app_path,
+            app_path=app_path,
+            native=native,
+            on_app_resolved=stdio_holder.append,
+        ):
+            if not stdio_holder:
+                raise CLIError(
+                    f"Failed to load application {app_path!r}.",
+                    exit_code=EXIT_CONFIG_ERROR,
+                )
+            try:
+                return anyio.run(lambda: run_agent_stdio(stdio_holder[0], stdout=stdout_writer))
+            except ImproperConfigurationError as exc:
+                raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
+    finally:
+        sys.stdout = prev_stdout
+        if proto_stream is not None:
+            proto_stream.close()
 
 
 def _resolve_jit_setting(jit_flag: bool | None) -> bool | None:

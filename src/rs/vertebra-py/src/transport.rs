@@ -2213,4 +2213,200 @@ batch = (
             );
         });
     }
+
+    #[test]
+    fn submit_batch_raw_inprocess_delivers_mixed_containers_buffers_headers_and_handles_errors() {
+        let guard = lock_test_bridge();
+        let bridge = guard.bridge;
+        let delivered: Arc<Mutex<Vec<BridgeResponse>>> = Arc::new(Mutex::new(Vec::new()));
+        let batch_sink = Arc::clone(&delivered);
+        bridge.set_batch_response_sink(Arc::new(move |resps| {
+            batch_sink.lock().unwrap().extend(resps);
+        }));
+        let single_sink = Arc::clone(&delivered);
+        bridge.set_response_sink(Arc::new(move |resp| {
+            single_sink.lock().unwrap().push(resp);
+        }));
+
+        pyo3::Python::attach(|py| {
+            let empty_list = PyList::empty(py);
+            submit_batch_raw(py, empty_list.as_any()).expect("empty list noop");
+            let empty_tuple = PyTuple::empty(py);
+            submit_batch_raw(py, empty_tuple.as_any()).expect("empty tuple noop");
+            assert!(delivered.lock().unwrap().is_empty());
+
+            let req = crate::request::Request::from_parts(
+                py,
+                "POST",
+                "/batch",
+                Some(PyBytes::new(py, b"anchored-batch-body").as_any()),
+                Some(10),
+                1,
+                None,
+                false,
+                None,
+                None,
+                None,
+            )
+            .expect("construct synthetic Request");
+
+            let reentrant_submit = pyo3::types::PyCFunction::new_closure(
+                py,
+                None,
+                None,
+                |args: &Bound<'_, PyTuple>, _| -> PyResult<()> {
+                    let py = args.py();
+                    let body = PyBytes::new(py, b"reentrant-ok");
+                    submit_response_raw(py, 1199, 200, body.as_any(), None)
+                },
+            )
+            .expect("create reentrant submit closure");
+
+            let locals = pyo3::types::PyDict::new(py);
+            locals.set_item("req", req).expect("set req");
+            locals
+                .set_item("reentrant_submit", reentrant_submit)
+                .expect("set reentrant_submit");
+            py.run(
+                c"
+compact_hdr = b'\\x0ccontent-type\\x0a\\x00text/plain'
+items = [
+    (1101, 200, b'bytes-payload'),
+    (1102, 201, bytearray(b'bytearray-payload'), compact_hdr),
+    (1103, 202, memoryview(b'memoryview-payload'), memoryview(compact_hdr)),
+    (1104, 204, req.body_view, None),
+]
+items_tuple = tuple(items)
+def empty_gen():
+    yield from ()
+def reentrant_gen():
+    for idx, entry in enumerate(items):
+        if idx == 1:
+            reentrant_submit()
+        yield entry
+def failing_gen():
+    yield (1201, 200, b'first-item', b'\\x04x-id\\x01\\x001')
+    raise RuntimeError('simulated mid-batch failure')
+large_item = [(1301, 200, b'L' * 70000, compact_hdr)]
+recovery_item = [(1202, 200, b'recovery-item')]
+bad_not_tuple = ['not-a-tuple']
+bad_arity = [(1203, 200)]
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("define python test batches");
+
+            let compact_hdr = b"\x0ccontent-type\x0a\x00text/plain";
+            let expected_four = vec![
+                (1101u64, 200u16, Vec::new(), b"bytes-payload".to_vec()),
+                (
+                    1102,
+                    201,
+                    compact_hdr.to_vec(),
+                    b"bytearray-payload".to_vec(),
+                ),
+                (
+                    1103,
+                    202,
+                    compact_hdr.to_vec(),
+                    b"memoryview-payload".to_vec(),
+                ),
+                (1104, 204, Vec::new(), b"anchored-batch-body".to_vec()),
+            ];
+
+            let drain_tuples = || -> Vec<(u64, u16, Vec<u8>, Vec<u8>)> {
+                delivered
+                    .lock()
+                    .unwrap()
+                    .drain(..)
+                    .map(|r| {
+                        (
+                            r.request_id,
+                            r.status,
+                            r.headers_raw.to_vec(),
+                            r.body.to_vec(),
+                        )
+                    })
+                    .collect()
+            };
+
+            // List container
+            let items_list = locals.get_item("items").unwrap().unwrap();
+            submit_batch_raw(py, &items_list).expect("submit list batch");
+            assert_eq!(drain_tuples(), expected_four);
+
+            // Tuple container
+            let items_tuple = locals.get_item("items_tuple").unwrap().unwrap();
+            submit_batch_raw(py, &items_tuple).expect("submit tuple batch");
+            assert_eq!(drain_tuples(), expected_four);
+
+            // Empty generator + re-entrant generator
+            let empty_gen = locals
+                .get_item("empty_gen")
+                .unwrap()
+                .unwrap()
+                .call0()
+                .unwrap();
+            submit_batch_raw(py, &empty_gen).expect("submit empty generator");
+            assert!(drain_tuples().is_empty());
+
+            let reentrant_gen = locals
+                .get_item("reentrant_gen")
+                .unwrap()
+                .unwrap()
+                .call0()
+                .unwrap();
+            submit_batch_raw(py, &reentrant_gen).expect("submit reentrant generator");
+            let mut expected_reentrant =
+                vec![(1199u64, 200u16, Vec::new(), b"reentrant-ok".to_vec())];
+            expected_reentrant.extend(expected_four.iter().cloned());
+            assert_eq!(drain_tuples(), expected_reentrant);
+
+            // Detached (> INLINE_SUBMIT_THRESHOLD) batch path
+            let large_item = locals.get_item("large_item").unwrap().unwrap();
+            submit_batch_raw(py, &large_item).expect("submit large detached batch");
+            let drained_large = drain_tuples();
+            assert_eq!(drained_large.len(), 1);
+            assert_eq!(drained_large[0].0, 1301);
+            assert_eq!(drained_large[0].1, 200);
+            assert_eq!(drained_large[0].2, compact_hdr);
+            assert_eq!(drained_large[0].3.len(), 70_000);
+            assert!(drained_large[0].3.iter().all(|&b| b == b'L'));
+
+            // Mid-iteration failure must propagate cleanly and deliver zero partial responses
+            let failing_gen = locals
+                .get_item("failing_gen")
+                .unwrap()
+                .unwrap()
+                .call0()
+                .unwrap();
+            let err = submit_batch_raw(py, &failing_gen).expect_err("mid-batch error must fail");
+            assert!(err.is_instance_of::<PyRuntimeError>(py));
+            assert!(err.to_string().contains("simulated mid-batch failure"));
+            assert!(
+                drain_tuples().is_empty(),
+                "mid-iteration failure must not deliver partial responses"
+            );
+
+            // Invalid element types and arities fail cleanly with zero deliveries
+            let bad_not_tuple = locals.get_item("bad_not_tuple").unwrap().unwrap();
+            let type_err = submit_batch_raw(py, &bad_not_tuple)
+                .expect_err("non-tuple item must raise TypeError");
+            assert!(type_err.is_instance_of::<PyTypeError>(py));
+            let bad_arity = locals.get_item("bad_arity").unwrap().unwrap();
+            let val_err =
+                submit_batch_raw(py, &bad_arity).expect_err("2-tuple item must raise ValueError");
+            assert!(val_err.is_instance_of::<PyValueError>(py));
+            assert!(drain_tuples().is_empty());
+
+            // Subsequent batch recovers cleanly after errors
+            let recovery_item = locals.get_item("recovery_item").unwrap().unwrap();
+            submit_batch_raw(py, &recovery_item).expect("recovery batch succeeds");
+            assert_eq!(
+                drain_tuples(),
+                vec![(1202, 200, Vec::new(), b"recovery-item".to_vec())]
+            );
+        });
+    }
 }

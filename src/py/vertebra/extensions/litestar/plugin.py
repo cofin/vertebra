@@ -23,6 +23,7 @@ from vertebra.extensions.litestar.offload import (
 )
 from vertebra.extensions.litestar.router import _claim_autowire_plugins, extract_routes
 from vertebra.extensions.litestar.store import swap_response_cache_store
+from vertebra.framework import stores as framework_stores
 from vertebra.server._fastpath_core import FASTPATH_ATTR, get_attached_fastpath, set_attached_fastpath
 from vertebra.server._offload import is_rust_offload_active
 from vertebra.typing import MissingDependencyError
@@ -43,6 +44,7 @@ class VertebraPlugin:
     __slots__ = ("_compiled_routes", "_config", "_finalized_app", "_offload_plan", "_router_table")
 
     def __init__(self, config: VertebraConfig | None = None) -> None:
+        framework_stores._register_stores()
         self._config = config or VertebraConfig()
         self._offload_plan: OffloadPlan | None = None
         self._compiled_routes: dict[int, CompiledRoute] = {}
@@ -71,6 +73,7 @@ class VertebraPlugin:
 
     def on_app_init(self, app_config: Any) -> Any:
         """Intercept CompressionConfig and CORSConfig before Litestar builds its routing trie."""
+        framework_stores._register_stores()
         app_config.state["vertebra_config"] = self._config
         app_config.state["vertebra_plugin"] = self
 

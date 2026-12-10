@@ -188,14 +188,22 @@ impl RequestBatcher {
         while let Some(req) = self.rx.recv().await {
             pending.push(req);
 
+            let mut disconnected = false;
             while pending.len() < max_size {
                 match self.rx.try_recv() {
                     Ok(r) => pending.push(r),
-                    Err(_) => break,
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
             }
 
-            if pending.len() < max_size && !self.rx.is_empty() {
+            if !disconnected
+                && pending.len() < max_size
+                && (!self.rx.is_empty() || self.rx.capacity() < self.rx.max_capacity())
+            {
                 tokio::task::yield_now().await;
                 while pending.len() < max_size {
                     match self.rx.try_recv() {
@@ -323,5 +331,45 @@ mod tests {
         assert_eq!(second.requests.len(), 2);
         handle.await.expect("batcher exited cleanly");
         assert!(batch_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn yields_once_when_permit_reserved_in_channel_and_coalesces_on_next_poll() {
+        let (dispatcher, mut batch_rx) = Dispatcher::new_direct(16);
+        let (batcher, tx) = RequestBatcher::new(Arc::new(dispatcher), BatchLimit::new(8), 16);
+        let mut run_fut = pin!(batcher.run());
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let (r1, _rx1) = make_pending("/first");
+        tx.try_send(r1).expect("send first");
+        // Reserve a channel permit without committing the value yet: `try_recv()` sees `Empty`
+        // while `rx.capacity() < rx.max_capacity()`, deterministically exercising the yield branch.
+        let permit = tx.try_reserve().expect("reserve second slot");
+
+        assert!(matches!(run_fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(
+            batch_rx.try_recv().is_err(),
+            "batcher must yield before draining while a reserved channel permit is uncommitted"
+        );
+
+        let (r2, _rx2) = make_pending("/reserved");
+        permit.send(r2);
+        let (r3, _rx3) = make_pending("/third");
+        tx.try_send(r3).expect("send third");
+
+        assert!(matches!(run_fut.as_mut().poll(&mut cx), Poll::Pending));
+        let coalesced = batch_rx
+            .try_recv()
+            .expect("coalesced batch must drain on the post-yield poll");
+        let paths: Vec<&str> = coalesced
+            .requests
+            .iter()
+            .map(|req| req.path_and_query.as_str())
+            .collect();
+        assert_eq!(paths, vec!["/first", "/reserved", "/third"]);
+        assert!(batch_rx.try_recv().is_err());
+
+        drop(tx);
+        assert!(matches!(run_fut.as_mut().poll(&mut cx), Poll::Ready(())));
     }
 }

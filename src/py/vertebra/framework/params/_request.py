@@ -174,8 +174,9 @@ class RequestParams:
             headers = request.headers
             if len(header_decls) <= _DIRECT_HEADER_LOOKUP_LIMIT:
                 for wire_name, key, field_name, decl in header_decls:
-                    header_val = headers.get(wire_name)
-                    if header_val is not None:
+                    values = headers.get_all(wire_name)
+                    if values:
+                        header_val = values[-1]
                         if field_name is None:
                             result[key] = header_val
                         elif raw is not None:
@@ -285,9 +286,9 @@ class RequestParams:
                 headers = request.headers
                 if use_direct_headers:
                     for wire_name, field_name in header_fields:
-                        header_val = headers.get(wire_name)
-                        if header_val is not None:
-                            raw[field_name] = header_val
+                        values = headers.get_all(wire_name)
+                        if values:
+                            raw[field_name] = values[-1]
                 else:
                     header_dict = headers.as_dict()
                     for wire_name, field_name in header_fields:

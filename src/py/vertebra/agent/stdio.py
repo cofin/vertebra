@@ -11,6 +11,7 @@ from typing import Any, cast
 import anyio.to_thread
 import msgspec
 
+from vertebra.agent.core._validation import require_positive_int
 from vertebra.agent.mcp.stdio import run_stdio_server
 from vertebra.agent.services import AgentServices
 from vertebra.typing import ImproperConfigurationError
@@ -74,12 +75,17 @@ async def run_agent_stdio(
         )
         raise ImproperConfigurationError(msg)
 
-    source_iter = _iter_input_lines(stdin)
+    validated_max_bytes = require_positive_int(max_message_bytes, "max_message_bytes")
+    source_iter = _iter_input_lines(stdin, validated_max_bytes)
     first_line = await _read_first_non_empty_line(source_iter)
     if first_line is None:
         return 0
 
     write_fn = stdout if stdout is not None else _default_stdout_writer
+    if len(first_line) > validated_max_bytes:
+        await _write_oversized_frame_error(write_fn, validated_max_bytes)
+        return 1
+
     if is_acp_initialize_frame(first_line):
         if acp_service is None:
             await _write_unsupported_protocol_error(write_fn, first_line, "ACP")
@@ -94,7 +100,7 @@ async def run_agent_stdio(
                 acp_service,
                 stdin=chained,
                 stdout=stdout,
-                max_message_bytes=max_message_bytes,
+                max_message_bytes=validated_max_bytes,
             )
         )
 
@@ -104,7 +110,7 @@ async def run_agent_stdio(
             mcp_service,
             stdin=chained,
             stdout=stdout,
-            max_message_bytes=max_message_bytes,
+            max_message_bytes=validated_max_bytes,
         )
 
     if litestar_mcp:
@@ -119,16 +125,37 @@ async def run_agent_stdio(
     return 1
 
 
-async def _iter_input_lines(stdin: AsyncIterable[bytes] | None) -> AsyncIterator[bytes]:
+async def _iter_input_lines(stdin: AsyncIterable[bytes] | None, max_message_bytes: int) -> AsyncIterator[bytes]:
     if stdin is not None:
         async for raw_line in stdin:
             yield bytes(raw_line)
         return
     while True:
-        raw_line = await anyio.to_thread.run_sync(sys.stdin.buffer.readline)
-        if not raw_line:
+        raw_line, truncated = await anyio.to_thread.run_sync(
+            _read_bounded_binary_line,
+            sys.stdin.buffer,
+            max_message_bytes,
+        )
+        if not raw_line and not truncated:
             break
+        if truncated:
+            yield b"x" * (max_message_bytes + 1)
+            continue
         yield raw_line
+
+
+def _read_bounded_binary_line(stream: Any, max_bytes: int) -> tuple[bytes, bool]:
+    limit = max_bytes + 1
+    chunk: bytes = stream.readline(limit)
+    if not chunk:
+        return b"", False
+    if chunk.endswith(b"\n") or len(chunk) < limit:
+        return chunk, len(chunk.strip()) > max_bytes
+    while True:
+        discard: bytes = stream.readline(65_536)
+        if not discard or discard.endswith(b"\n"):
+            break
+    return chunk, True
 
 
 async def _read_first_non_empty_line(lines: AsyncIterator[bytes]) -> bytes | None:
@@ -145,13 +172,30 @@ async def _prepend_frame(first_line: bytes, remaining: AsyncIterator[bytes]) -> 
         yield raw_line
 
 
+async def _write_oversized_frame_error(
+    write_fn: Callable[[bytes], Awaitable[None]],
+    max_message_bytes: int,
+) -> None:
+    payload = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {
+                "code": -32600,
+                "message": f"Message exceeded max size of {max_message_bytes} bytes",
+            },
+        }
+    )
+    await write_fn(payload)
+
+
 async def _write_unsupported_protocol_error(
     write_fn: Callable[[bytes], Awaitable[None]],
     first_line: bytes,
     protocol_name: str,
 ) -> None:
     req_id: Any = None
-    with contextlib.suppress(Exception):
+    with contextlib.suppress(msgspec.DecodeError, ValueError):
         decoded = decode_json(first_line)
         if isinstance(decoded, Mapping):
             req_id = decoded.get("id")
@@ -215,7 +259,8 @@ class _PrefixedBinaryStream(io.RawIOBase):
             b[:take] = self._prefix[self._offset : self._offset + take]
             self._offset += take
             return take
-        chunk = self._underlying.read(len(b))
+        read1 = getattr(self._underlying, "read1", None)
+        chunk = cast("bytes", read1(len(b))) if callable(read1) else cast("bytes", self._underlying.read(len(b)))
         if not chunk:
             return 0
         count = len(chunk)
