@@ -260,44 +260,52 @@ class VertebraPlugin:
 @contextlib.contextmanager
 def enter_litestar_server_lifespan(app: Any, *, app_path: str | None = None) -> Generator[None]:
     """Export LITESTAR_APP and enter all registered CLIPlugin.server_lifespan context managers."""
-    if app_path:
-        os.environ["LITESTAR_APP"] = app_path
-        os.environ["VERTEBRA_APP"] = app_path
+    saved_env = {key: os.environ.get(key) for key in ("LITESTAR_APP", "VERTEBRA_APP", "VERTEBRA_OFFLOAD_CONFIG")}
+    try:
+        if app_path:
+            os.environ["LITESTAR_APP"] = app_path
+            os.environ["VERTEBRA_APP"] = app_path
 
-    plugins = getattr(app, "plugins", None)
-    cli_plugins: list[Any] = []
-    seen: set[int] = set()
-    if plugins is not None:
-        raw_cli = getattr(plugins, "cli", None) or ()
-        for p in raw_cli:
-            if id(p) not in seen and hasattr(p, "server_lifespan"):
-                seen.add(id(p))
-                cli_plugins.append(p)
-        raw_list = getattr(plugins, "plugins", None)
-        if raw_list is None and hasattr(plugins, "__iter__"):
-            raw_list = list(plugins)
-        for p in raw_list or ():
-            if id(p) not in seen and hasattr(p, "server_lifespan"):
-                seen.add(id(p))
-                cli_plugins.append(p)
+        plugins = getattr(app, "plugins", None)
+        cli_plugins: list[Any] = []
+        seen: set[int] = set()
+        if plugins is not None:
+            raw_cli = getattr(plugins, "cli", None) or ()
+            for p in raw_cli:
+                if id(p) not in seen and hasattr(p, "server_lifespan"):
+                    seen.add(id(p))
+                    cli_plugins.append(p)
+            raw_list = getattr(plugins, "plugins", None)
+            if raw_list is None and hasattr(plugins, "__iter__"):
+                raw_list = list(plugins)
+            for p in raw_list or ():
+                if id(p) not in seen and hasattr(p, "server_lifespan"):
+                    seen.add(id(p))
+                    cli_plugins.append(p)
 
-    state = getattr(app, "state", None)
-    if state is not None and hasattr(state, "get"):
-        state_plugin = state.get("vertebra_plugin")
-        if state_plugin is not None and id(state_plugin) not in seen and hasattr(state_plugin, "server_lifespan"):
-            seen.add(id(state_plugin))
-            cli_plugins.append(state_plugin)
-
-    with contextlib.ExitStack() as stack:
-        for plugin in cli_plugins:
-            lifespan_fn = getattr(plugin, "server_lifespan", None)
-            if callable(lifespan_fn):
-                stack.enter_context(cast("contextlib.AbstractContextManager[Any]", lifespan_fn(app)))
+        state = getattr(app, "state", None)
         if state is not None and hasattr(state, "get"):
-            offload_json = state.get("vertebra_offload_config_json")
-            if isinstance(offload_json, str) and offload_json:
-                os.environ["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
-        yield
+            state_plugin = state.get("vertebra_plugin")
+            if state_plugin is not None and id(state_plugin) not in seen and hasattr(state_plugin, "server_lifespan"):
+                seen.add(id(state_plugin))
+                cli_plugins.append(state_plugin)
+
+        with contextlib.ExitStack() as stack:
+            for plugin in cli_plugins:
+                lifespan_fn = getattr(plugin, "server_lifespan", None)
+                if callable(lifespan_fn):
+                    stack.enter_context(cast("contextlib.AbstractContextManager[Any]", lifespan_fn(app)))
+            if state is not None and hasattr(state, "get"):
+                offload_json = state.get("vertebra_offload_config_json")
+                if isinstance(offload_json, str) and offload_json:
+                    os.environ["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
+            yield
+    finally:
+        for key, prev_val in saved_env.items():
+            if prev_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev_val
 
 
 def _load_litestar_get() -> Callable[..., Callable[[Callable[..., Any]], Any]]:

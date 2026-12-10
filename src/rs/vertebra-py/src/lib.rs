@@ -78,6 +78,10 @@ pub const FREE_THREADED: bool = false;
 #[pymodule(gil_used = false)]
 #[pyo3(name = "_vertebra")]
 pub fn pymodule_init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    populate_vertebra_module(m)
+}
+
+fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;
     m.add("GIL_USED", false)?;
@@ -203,4 +207,36 @@ pub fn pymodule_init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     webtransport::register(m)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn ensure_embedded_vertebra_module(py: Python<'_>) {
+    static EMBEDDED_INIT: pyo3::sync::PyOnceLock<()> = pyo3::sync::PyOnceLock::new();
+    let _ = EMBEDDED_INIT.get_or_init(py, || {
+        if py.import("vertebra._vertebra").is_ok() {
+            return;
+        }
+        let sys_modules = py
+            .import("sys")
+            .and_then(|s| s.getattr("modules"))
+            .expect("sys.modules");
+        let pkg = match py.import("vertebra") {
+            Ok(pkg) => pkg,
+            Err(_) => {
+                let stub = PyModule::new(py, "vertebra").expect("vertebra pkg");
+                stub.setattr("__path__", pyo3::types::PyList::empty(py))
+                    .expect("vertebra __path__");
+                sys_modules
+                    .set_item("vertebra", &stub)
+                    .expect("register vertebra");
+                stub
+            }
+        };
+        let core = PyModule::new(py, "vertebra._vertebra").expect("core mod");
+        populate_vertebra_module(&core).expect("init embedded _vertebra");
+        pkg.setattr("_vertebra", &core).expect("attach _vertebra");
+        sys_modules
+            .set_item("vertebra._vertebra", &core)
+            .expect("register _vertebra");
+    });
 }

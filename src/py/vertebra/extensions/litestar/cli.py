@@ -183,114 +183,131 @@ def build_litestar_run_command(
             or "app:app"
         )
 
-        if (debug or getattr(raw_env, "debug", False)) and app is not None:
-            with contextlib.suppress(AttributeError, TypeError):
-                app.debug = True
-            os.environ["LITESTAR_DEBUG"] = "1"
-        if (pdb or getattr(raw_env, "pdb", False)) and app is not None:
-            with contextlib.suppress(AttributeError, TypeError):
-                app.pdb_on_exception = True
-            os.environ["LITESTAR_PDB"] = "1"
-
-        os.environ["LITESTAR_PORT"] = str(port)
-        os.environ["LITESTAR_HOST"] = host
-        os.environ["LITESTAR_APP"] = str(app_path)
-        os.environ["VERTEBRA_APP"] = str(app_path)
-
-        cfg_enabled, cfg_queues, cfg_lanes = load_workers_pyproject_config(Path.cwd())
-        effective_with_workers = cfg_enabled if with_workers is None else with_workers
-        effective_queues = (
-            tuple(q.strip() for q in worker_queues.split(",") if q.strip()) if worker_queues else cfg_queues
+        _env_keys = (
+            "LITESTAR_DEBUG",
+            "LITESTAR_PDB",
+            "LITESTAR_PORT",
+            "LITESTAR_HOST",
+            "LITESTAR_APP",
+            "VERTEBRA_APP",
+            "VERTEBRA_OFFLOAD_CONFIG",
         )
-        effective_lanes = dict(cfg_lanes)
-        if lane_concurrency:
-            effective_lanes.update(parse_lane_concurrency_map(lane_concurrency))
-
-        is_dev = bool(reload or debug or getattr(raw_env, "debug", False))
-        launch_env = ServerLaunchEnv(
-            app_path=str(app_path),
-            host=host,
-            port=port,
-            workers=wc,
-            log_level=log_level,
-            dev=is_dev,
-            native=not asgi,
-            topology=topology,
-            threads=threads,
-            jit=jit,
-            loop=loop,
-            with_workers=effective_with_workers,
-            worker_queues=effective_queues or ("default",),
-            worker_lane_concurrency=effective_lanes,
-        )
-        env = launch_env.to_environ()
-        if reload:
-            env["VERTEBRA_RELOAD"] = "1"
-        if reload_dir:
-            env["VERTEBRA_RELOAD_DIRS"] = os.pathsep.join(reload_dir)
-        if reload_include:
-            env["VERTEBRA_RELOAD_INCLUDES"] = ",".join(reload_include)
-        if reload_exclude:
-            env["VERTEBRA_RELOAD_EXCLUDES"] = ",".join(reload_exclude)
-        if fd is not None:
-            env["VERTEBRA_FD"] = str(fd)
-        if uds is not None:
-            env["VERTEBRA_UDS"] = str(uds)
-        if ssl_certfile and ssl_keyfile:
-            cert_path = Path(ssl_certfile).resolve()
-            key_path = Path(ssl_keyfile).resolve()
-            if not create_self_signed_cert:
-                if not cert_path.is_file():
-                    raise CLIError(
-                        f"SSL certificate file does not exist: {cert_path}",
-                        exit_code=EXIT_CONFIG_ERROR,
-                    )
-                if not key_path.is_file():
-                    raise CLIError(
-                        f"SSL key file does not exist: {key_path}",
-                        exit_code=EXIT_CONFIG_ERROR,
-                    )
-            env["VERTEBRA_TLS_CERT"] = str(cert_path)
-            env["VERTEBRA_TLS_KEY"] = str(key_path)
-        elif ssl_certfile or ssl_keyfile:
-            raise CLIError(
-                "Both --ssl-certfile and --ssl-keyfile must be provided together",
-                exit_code=EXIT_CONFIG_ERROR,
-            )
-        export_tls_profile(env, tls_profile, cert_option="--ssl-certfile", key_option="--ssl-keyfile")
-        if create_self_signed_cert:
-            env["VERTEBRA_SELF_SIGNED_CERT"] = "1"
-
+        _saved_env = {key: os.environ.get(key) for key in _env_keys}
         try:
-            server_cmd = build_server_command()
-        except SystemExit as exc:
-            raise CLIError(
-                str(exc),
-                hint="Ensure vertebra-server binary is available/built.",
-                exit_code=EXIT_CONFIG_ERROR,
-            ) from exc
+            if (debug or getattr(raw_env, "debug", False)) and app is not None:
+                with contextlib.suppress(AttributeError, TypeError):
+                    app.debug = True
+                os.environ["LITESTAR_DEBUG"] = "1"
+            if (pdb or getattr(raw_env, "pdb", False)) and app is not None:
+                with contextlib.suppress(AttributeError, TypeError):
+                    app.pdb_on_exception = True
+                os.environ["LITESTAR_PDB"] = "1"
 
-        if not no_banner:
-            render_banner(
-                mode="dev" if is_dev else "serve",
+            os.environ["LITESTAR_PORT"] = str(port)
+            os.environ["LITESTAR_HOST"] = host
+            os.environ["LITESTAR_APP"] = str(app_path)
+            os.environ["VERTEBRA_APP"] = str(app_path)
+
+            cfg_enabled, cfg_queues, cfg_lanes = load_workers_pyproject_config(Path.cwd())
+            effective_with_workers = cfg_enabled if with_workers is None else with_workers
+            effective_queues = (
+                tuple(q.strip() for q in worker_queues.split(",") if q.strip()) if worker_queues else cfg_queues
+            )
+            effective_lanes = dict(cfg_lanes)
+            if lane_concurrency:
+                effective_lanes.update(parse_lane_concurrency_map(lane_concurrency))
+
+            is_dev = bool(reload or debug or getattr(raw_env, "debug", False))
+            launch_env = ServerLaunchEnv(
+                app_path=str(app_path),
                 host=host,
                 port=port,
-                workers=wc or 1,
+                workers=wc,
+                log_level=log_level,
+                dev=is_dev,
+                native=not asgi,
+                topology=topology,
+                threads=threads,
+                jit=jit,
+                loop=loop,
+                with_workers=effective_with_workers,
+                worker_queues=effective_queues or ("default",),
+                worker_lane_concurrency=effective_lanes,
             )
+            env = launch_env.to_environ()
+            if reload:
+                env["VERTEBRA_RELOAD"] = "1"
+            if reload_dir:
+                env["VERTEBRA_RELOAD_DIRS"] = os.pathsep.join(reload_dir)
+            if reload_include:
+                env["VERTEBRA_RELOAD_INCLUDES"] = ",".join(reload_include)
+            if reload_exclude:
+                env["VERTEBRA_RELOAD_EXCLUDES"] = ",".join(reload_exclude)
+            if fd is not None:
+                env["VERTEBRA_FD"] = str(fd)
+            if uds is not None:
+                env["VERTEBRA_UDS"] = str(uds)
+            if ssl_certfile and ssl_keyfile:
+                cert_path = Path(ssl_certfile).resolve()
+                key_path = Path(ssl_keyfile).resolve()
+                if not create_self_signed_cert:
+                    if not cert_path.is_file():
+                        raise CLIError(
+                            f"SSL certificate file does not exist: {cert_path}",
+                            exit_code=EXIT_CONFIG_ERROR,
+                        )
+                    if not key_path.is_file():
+                        raise CLIError(
+                            f"SSL key file does not exist: {key_path}",
+                            exit_code=EXIT_CONFIG_ERROR,
+                        )
+                env["VERTEBRA_TLS_CERT"] = str(cert_path)
+                env["VERTEBRA_TLS_KEY"] = str(key_path)
+            elif ssl_certfile or ssl_keyfile:
+                raise CLIError(
+                    "Both --ssl-certfile and --ssl-keyfile must be provided together",
+                    exit_code=EXIT_CONFIG_ERROR,
+                )
+            export_tls_profile(env, tls_profile, cert_option="--ssl-certfile", key_option="--ssl-keyfile")
+            if create_self_signed_cert:
+                env["VERTEBRA_SELF_SIGNED_CERT"] = "1"
 
-        with enter_lifespan(app, app_path=str(app_path)):
-            state = getattr(app, "state", None)
-            offload_json = (
-                state.get("vertebra_offload_config_json") if state is not None and hasattr(state, "get") else None
-            )
-            if isinstance(offload_json, str) and offload_json:
-                env["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
-            exit_code = run_supervisor(
-                server_cmd=server_cmd,
-                env=env,
-                drain_timeout_ms=drain_timeout,
-                shutdown_timeout_ms=effective_shutdown_timeout,
-            )
+            try:
+                server_cmd = build_server_command()
+            except SystemExit as exc:
+                raise CLIError(
+                    str(exc),
+                    hint="Ensure vertebra-server binary is available/built.",
+                    exit_code=EXIT_CONFIG_ERROR,
+                ) from exc
+
+            if not no_banner:
+                render_banner(
+                    mode="dev" if is_dev else "serve",
+                    host=host,
+                    port=port,
+                    workers=wc or 1,
+                )
+
+            with enter_lifespan(app, app_path=str(app_path)):
+                state = getattr(app, "state", None)
+                offload_json = (
+                    state.get("vertebra_offload_config_json") if state is not None and hasattr(state, "get") else None
+                )
+                if isinstance(offload_json, str) and offload_json:
+                    env["VERTEBRA_OFFLOAD_CONFIG"] = offload_json
+                exit_code = run_supervisor(
+                    server_cmd=server_cmd,
+                    env=env,
+                    drain_timeout_ms=drain_timeout,
+                    shutdown_timeout_ms=effective_shutdown_timeout,
+                )
+        finally:
+            for key, prev_val in _saved_env.items():
+                if prev_val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = prev_val
         if exit_code != 0:
             sys.exit(exit_code)
 

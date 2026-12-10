@@ -624,8 +624,14 @@ def test_a2a_http_errors_redact_url_userinfo_query_and_fragment(
     ],
     ids=["workers-run", "queues-run", "ai-mcp-serve", "ai-mcp-bridge"],
 )
-def test_removed_cli_commands_report_no_such_command(runner: CliRunner, removed_args: list[str]) -> None:
+def test_removed_cli_commands_report_no_such_command(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    removed_args: list[str],
+) -> None:
     """Removed legacy worker and MCP commands fail with Click 'No such command' and no aliases."""
+    monkeypatch.delenv("VERTEBRA_APP", raising=False)
+    monkeypatch.delenv("LITESTAR_APP", raising=False)
     result = runner.invoke(cli, removed_args)
     assert result.exit_code == 2
     assert "No such command" in result.output

@@ -554,7 +554,7 @@ def test_js_exec_rejects_missing_or_invalid_frontend_root(
     assert "Command not found" not in res.output
     assert expected_message.lower() in res.output.lower()
     if frontend_root_value == "frontend" and not create_symlink:
-        assert str((tmp_path / "frontend").resolve()) in res.output
+        assert str((tmp_path / "frontend").resolve()) in res.output.replace("\n", "")
 
 
 def test_js_generate_types_emits_inertia_and_asyncapi_targets_end_to_end(

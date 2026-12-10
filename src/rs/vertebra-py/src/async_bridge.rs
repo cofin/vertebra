@@ -58,10 +58,10 @@ mod tests {
     use std::time::Duration;
 
     use pyo3::prelude::*;
-    use pyo3::types::{PyCFunction, PyDict, PyModule, PyTuple};
+    use pyo3::types::{PyCFunction, PyDict, PyTuple};
     use tokio::sync::watch;
 
-    use super::{TaskPanicError, spawn_rust_db_task};
+    use super::spawn_rust_db_task;
 
     struct DropSignal {
         flag: Arc<AtomicBool>,
@@ -79,24 +79,7 @@ mod tests {
     }
 
     fn ensure_task_panic_registered(py: Python<'_>) {
-        if py.import("vertebra._vertebra").is_ok() {
-            return;
-        }
-        let sys_modules = py
-            .import("sys")
-            .and_then(|s| s.getattr("modules"))
-            .expect("sys.modules");
-        let pkg = PyModule::new(py, "vertebra").expect("vertebra pkg");
-        let core = PyModule::new(py, "vertebra._vertebra").expect("core mod");
-        core.add("TaskPanicError", py.get_type::<TaskPanicError>())
-            .expect("add TaskPanicError");
-        pkg.add("_vertebra", &core).expect("attach _vertebra");
-        sys_modules
-            .set_item("vertebra", &pkg)
-            .expect("register vertebra");
-        sys_modules
-            .set_item("vertebra._vertebra", &core)
-            .expect("register _vertebra");
+        crate::ensure_embedded_vertebra_module(py);
     }
 
     fn run_coroutine<'py>(

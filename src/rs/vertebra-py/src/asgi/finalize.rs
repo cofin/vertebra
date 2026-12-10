@@ -739,6 +739,7 @@ mod tests {
     #[test]
     fn plain_struct_and_enc_hook_serialization_fastpath() {
         Python::attach(|py| {
+            crate::ensure_embedded_vertebra_module(py);
             let helper = PyModule::from_code(
                 py,
                 c_str!(
@@ -881,6 +882,7 @@ def raise_base():
         }));
 
         Python::attach(|py| {
+            crate::ensure_embedded_vertebra_module(py);
             let helper = PyModule::from_code(
                 py,
                 c_str!(
