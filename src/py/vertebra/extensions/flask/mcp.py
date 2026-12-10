@@ -23,6 +23,7 @@ from vertebra.agent.mcp.webmcp import (
     build_webmcp_manifest,
     render_webmcp_manifest_json,
 )
+from vertebra.agent.services import AgentServices
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -70,6 +71,7 @@ def attach_mcp_routes(
     extensions = getattr(app, "extensions", None)
     if isinstance(extensions, dict):
         extensions["vertebra_mcp_app"] = mcp_app
+    AgentServices.register(app, mcp=core)
 
     if hasattr(app, "add_url_rule") and callable(app.add_url_rule):
         existing_endpoints = set(view_functions.keys())

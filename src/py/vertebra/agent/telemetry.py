@@ -74,7 +74,7 @@ _AUDIT_BACKLOG = 8192
 _current_trace = _ACTIVE_TRACE_CTX.get
 _bind_trace = _ACTIVE_TRACE_CTX.set
 _UNKNOWN_PROVIDER: Final = object()
-_RPC_NAMES: dict[str, dict[str, tuple[str, dict[str, str]]]] = {"a2a": {}, "mcp": {}}
+_RPC_NAMES: dict[str, dict[str, tuple[str, dict[str, str]]]] = {"a2a": {}, "acp": {}, "mcp": {}}
 
 
 class AgentAuditEvent(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -160,13 +160,13 @@ class AgentTelemetryRecorder:
 
     def span_rpc(
         self,
-        protocol: Literal["mcp", "a2a"],
+        protocol: Literal["mcp", "a2a", "acp"],
         method: str,
         *,
         headers: Mapping[str, str] | None = None,
         params: Mapping[str, Any] | None = None,
     ) -> AbstractContextManager[TraceContext]:
-        """Start an incoming MCP or A2A JSON-RPC span with a validated remote parent."""
+        """Start an incoming MCP, A2A, or ACP JSON-RPC span with a validated remote parent."""
         names = _RPC_NAMES.setdefault(protocol, {})
         cached = names.get(method)
         if cached is None:

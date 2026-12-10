@@ -49,8 +49,14 @@ __all__ = [
     "ModelDelta",
     "ModelProvider",
     "RetryPolicy",
+    "ToolApprovalHandler",
     "TurnRequest",
     "TurnResponse",
+]
+
+type ToolApprovalHandler = Callable[
+    [_confirmation.ConfirmationTicket, Tool, ToolCall],
+    Awaitable[Literal["approve", "reject", "cancel"]],
 ]
 
 
@@ -290,9 +296,17 @@ class AgentRuntime:
         request: TurnRequest,
         *,
         context: AgentContext | None = None,
+        extra_tools: Sequence[Tool] = (),
+        approval_handler: ToolApprovalHandler | None = None,
     ) -> TurnResponse:
         """Run a conversation turn to completion or until a confirmation is required."""
-        return await self._run_turn(request, context, None)
+        return await self._run_turn(
+            request,
+            context,
+            None,
+            extra_tools=tuple(extra_tools),
+            approval_handler=approval_handler,
+        )
 
     async def stream_turn(
         self,
@@ -300,13 +314,21 @@ class AgentRuntime:
         *,
         context: AgentContext | None = None,
         on_complete: Callable[[TurnResponse], Awaitable[None]] | None = None,
+        extra_tools: Sequence[Tool] = (),
+        approval_handler: ToolApprovalHandler | None = None,
     ) -> AsyncGenerator[AgentStreamFrame]:
         """Stream a turn and await persistence before emitting its terminal frame."""
         relay = _TurnRelay()
 
         async def produce() -> TurnResponse:
             try:
-                return await self._run_turn(request, context, relay)
+                return await self._run_turn(
+                    request,
+                    context,
+                    relay,
+                    extra_tools=tuple(extra_tools),
+                    approval_handler=approval_handler,
+                )
             finally:
                 relay.close()
 
@@ -332,8 +354,17 @@ class AgentRuntime:
         request: TurnRequest,
         context: AgentContext | None,
         relay: _TurnRelay | None,
+        *,
+        extra_tools: tuple[Tool, ...] = (),
+        approval_handler: ToolApprovalHandler | None = None,
     ) -> TurnResponse:
-        state = self._start_turn(request, context, relay)
+        state = self._start_turn(
+            request,
+            context,
+            relay,
+            extra_tools=extra_tools,
+            approval_handler=approval_handler,
+        )
         turn_outcome: dict[str, str] = {}
         with self.telemetry.span_turn(state.active_agent.name, state.session_id, state.turn_id, outcome=turn_outcome):
             for _ in range(state.budget.max_steps):
@@ -347,6 +378,9 @@ class AgentRuntime:
                     state.status = "budget_exceeded"
                     break
                 tools = state.active_agent.list_tools()
+                if state.extra_tools:
+                    existing_names = {tool.name for tool in tools}
+                    tools.extend(tool for tool in state.extra_tools if tool.name not in existing_names)
                 if isinstance(self.agent, AgentGroup):
                     tools.append(self.agent.transfer_tool)
 
@@ -378,6 +412,9 @@ class AgentRuntime:
         request: TurnRequest,
         context: AgentContext | None,
         relay: _TurnRelay | None,
+        *,
+        extra_tools: tuple[Tool, ...] = (),
+        approval_handler: ToolApprovalHandler | None = None,
     ) -> _TurnState:
         resolved_context = context or AgentContext.current()
         cancellation = resolved_context.cancellation_token if resolved_context is not None else None
@@ -409,6 +446,8 @@ class AgentRuntime:
             resume_prompt=resume_prompt,
             confirmation_token=request.confirmation_token,
             relay=relay,
+            extra_tools=extra_tools,
+            approval_handler=approval_handler,
         )
 
     async def _model_step(self, state: _TurnState, tools: list[Tool]) -> list[ToolCall]:
@@ -496,8 +535,15 @@ class AgentRuntime:
                 state.messages.extend(self._tool_message(self._unexecuted_call(call)) for call in step_calls)
             return False
 
-        stop_reason = await self._authorize_step_calls(state, step_calls)
-        if state.status == "confirmation_required":
+        stop_reason = await self._authorize_step_calls(state, tools, step_calls)
+        if state.status in ("confirmation_required", "cancelled", "budget_exceeded"):
+            if state.status != "confirmation_required":
+                unexecuted = [
+                    self._unexecuted_call(call, reason=stop_reason or "Tool call was not executed.")
+                    for call in step_calls
+                ]
+                state.results.extend(unexecuted)
+                state.messages.extend(self._tool_message(result) for result in unexecuted)
             return False
         if state.pending is not None:
             state.messages[-1] = self._clear_pending(state.pending)
@@ -533,7 +579,14 @@ class AgentRuntime:
             state.resume_prompt = ""
         return True
 
-    async def _authorize_step_calls(self, state: _TurnState, step_calls: list[ToolCall]) -> str | None:
+    async def _authorize_step_calls(
+        self,
+        state: _TurnState,
+        tools: Sequence[Tool],
+        step_calls: list[ToolCall],
+    ) -> str | None:
+        tools_by_name = {tool.name: tool for tool in tools}
+        calls_by_id = {call.id: call for call in step_calls}
         pending = state.pending
         pending_ticket = self._pending_ticket(pending, state.owner_id, state.session_id)
         if pending_ticket is not None and pending_ticket.status == "rejected":
@@ -544,11 +597,61 @@ class AgentRuntime:
             and (pending_ticket is None or pending_ticket.status in ("expired", "consumed"))
         ):
             return "The previous approval is no longer available."
+
+        retained_approvals = pending.pending_approvals if pending is not None else ()
+        confirmation_token = state.confirmation_token
+
+        if state.approval_handler is not None:
+            while True:
+                ticket, retained_approvals = await self._confirm_step_calls(
+                    state.active_agent,
+                    step_calls,
+                    tools_by_name=tools_by_name,
+                    confirmation_token=confirmation_token,
+                    retained_approvals=retained_approvals,
+                    pending_ticket=pending_ticket,
+                    owner_id=state.owner_id,
+                    session_id=state.session_id,
+                    context=state.context,
+                )
+                if ticket is None:
+                    return None
+                target_tool = tools_by_name.get(ticket.tool_name)
+                target_call = calls_by_id.get(ticket.call_id)
+                if target_tool is None or target_call is None:
+                    self.confirmation_gate.reject(ticket.token, owner_id=state.owner_id)
+                    return "Tool batch was rejected."
+                try:
+                    decision = await self._await_operation(
+                        partial(state.approval_handler, ticket, target_tool, target_call),
+                        state.deadline,
+                        state.context,
+                    )
+                except (TimeoutError, _TurnCancelled) as exc:
+                    self.confirmation_gate.reject(ticket.token, owner_id=state.owner_id)
+                    state.status = "cancelled" if isinstance(exc, _TurnCancelled) else "budget_exceeded"
+                    return "Turn cancelled." if isinstance(exc, _TurnCancelled) else "Turn budget exceeded."
+                if decision == "approve":
+                    if not self.confirmation_gate.approve(ticket.token, owner_id=state.owner_id):
+                        return "The previous approval is no longer available."
+                    retained_approvals = (*retained_approvals, ticket.token)
+                    confirmation_token = None
+                    pending_ticket = None
+                    continue
+                self.confirmation_gate.reject(ticket.token, owner_id=state.owner_id)
+                if decision == "cancel":
+                    state.status = "cancelled"
+                    if state.cancellation is not None:
+                        state.cancellation.cancel()
+                    return "Turn cancelled."
+                return "Tool batch was rejected."
+
         ticket, retained_approvals = await self._confirm_step_calls(
             state.active_agent,
             step_calls,
-            confirmation_token=state.confirmation_token,
-            retained_approvals=pending.pending_approvals if pending is not None else (),
+            tools_by_name=tools_by_name,
+            confirmation_token=confirmation_token,
+            retained_approvals=retained_approvals,
             pending_ticket=pending_ticket,
             owner_id=state.owner_id,
             session_id=state.session_id,
@@ -925,6 +1028,7 @@ class AgentRuntime:
         active_agent: Agent,
         step_tool_calls: Sequence[ToolCall],
         *,
+        tools_by_name: Mapping[str, Tool] | None = None,
         confirmation_token: str | None,
         retained_approvals: tuple[str, ...],
         pending_ticket: _confirmation.ConfirmationTicket | None,
@@ -938,7 +1042,9 @@ class AgentRuntime:
         matched: dict[str, ToolCall] = {}
         missing: ToolCall | None = None
         for call in step_tool_calls:
-            target_tool = active_agent.get_tool(call.name)
+            target_tool = (
+                tools_by_name.get(call.name) if tools_by_name is not None else active_agent.get_tool(call.name)
+            )
             if target_tool is None or not await target_tool.should_confirm(call.arguments, context):
                 continue
             for token in candidates:
@@ -1081,12 +1187,14 @@ class _TurnState:
 
     __slots__ = (
         "active_agent",
+        "approval_handler",
         "budget",
         "calls",
         "cancellation",
         "confirmation_token",
         "context",
         "deadline",
+        "extra_tools",
         "messages",
         "model",
         "model_costs",
@@ -1123,6 +1231,8 @@ class _TurnState:
         resume_prompt: str,
         confirmation_token: str | None,
         relay: _TurnRelay | None,
+        extra_tools: tuple[Tool, ...] = (),
+        approval_handler: ToolApprovalHandler | None = None,
     ) -> None:
         self.turn_id = turn_id
         self.session_id = session_id
@@ -1137,6 +1247,8 @@ class _TurnState:
         self.resume_prompt = resume_prompt
         self.confirmation_token = confirmation_token
         self.relay = relay
+        self.extra_tools = extra_tools
+        self.approval_handler = approval_handler
         self.text: list[str] = []
         self.calls: list[ToolCall] = []
         self.results: list[ToolResult] = []

@@ -28,6 +28,7 @@ from vertebra.agent.mcp.routes import MCPBindingsConfig, MCPHttpHandler
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.skills import MCPSkillsConfig, SkillCatalog
 from vertebra.agent.runtime import AgentRuntime
+from vertebra.agent.services import AgentServices
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.extensions.litestar.config import VertebraConfig
 from vertebra.extensions.litestar.mcp.plugin import (
@@ -49,6 +50,9 @@ if TYPE_CHECKING:
     from litestar import Response as LitestarResponse
 
     from vertebra.agent.a2a.sdk import A2ABindingsConfig
+    from vertebra.agent.acp.models import ACPConfig
+    from vertebra.agent.acp.routes import ACPMount
+    from vertebra.agent.acp.service import ACPService
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.server._discovery import DiscoveryDocument
@@ -72,6 +76,8 @@ class AgentPluginConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Configure native A2A 1.0 bindings. Unspecified options enable the default JSON-RPC binding."""
     a2a_v03_only: bool = False
     """Mount only the A2A 0.3 slash-method protocol, without the optional A2A SDK."""
+    acp: "ACPConfig | None" = None
+    """Agent Client Protocol (ACP) configuration, or `None` to disable ACP endpoints."""
     runtime: AgentRuntime | None = None
     """Pre-configured `AgentRuntime` instance executing multi-turn agent requests."""
     agent_base_path: str = "/agent"
@@ -148,6 +154,21 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         )
         self.a2a_http_handler: A2AHttpHandler | None = None
         self._a2a_shutdown_apps: list[Vertebra] = []
+        self.acp_service: ACPService | None = None
+        self.acp_mount: ACPMount | None = None
+        if self.config.acp is not None:
+            acp_service_mod = ensure_module("vertebra.agent.acp.service")
+            acp_routes_mod = ensure_module("vertebra.agent.acp.routes")
+            self.acp_service = acp_service_mod.ACPService(
+                runtime=self.runtime,
+                config=self.config.acp,
+                session_store=self.config.session_store,
+                skill_catalog=self.skill_catalog,
+                tool_registry=self.mcp_registry,
+                telemetry=recorder,
+            )
+            self.acp_mount = acp_routes_mod.ACPMount(self.acp_service)
+        self._acp_mounted_apps: list[Vertebra] = []
         self.chat_controller = AgentChatController(
             runtime=self.runtime,
             session_store=self.config.session_store,
@@ -191,8 +212,25 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                 if self.a2a_service.aclose not in app._shutdown_hooks:
                     app.on_shutdown(self.a2a_service.aclose)
 
+        if (
+            self.acp_service is not None
+            and self.acp_mount is not None
+            and not any(mounted is app for mounted in self._acp_mounted_apps)
+        ):
+            self._acp_mounted_apps.append(app)
+            app.mount(self.acp_service.config.path, self.acp_mount, protocol="asgi")
+            if self.acp_service.aclose not in app._shutdown_hooks:
+                app.on_shutdown(self.acp_service.aclose)
+
     def mount_native(self, app: Vertebra) -> None:
         """Mount agent routes and discovery endpoints on native Vertebra app."""
+        AgentServices.register(
+            app,
+            mcp=self.mcp_service,
+            a2a=self.a2a_service,
+            acp=self.acp_service,
+            runtime=self.runtime,
+        )
         self.mcp_registry.discover_app_routes(app)
         self._mount_native_protocols(app)
         self.chat_controller.mark_native_mount()
@@ -217,10 +255,18 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             return app_config
 
         if isinstance(app_config, AppConfig):
+            AgentServices.register(
+                app_config,
+                mcp=self.mcp_service,
+                a2a=self.a2a_service,
+                acp=self.acp_service,
+                runtime=self.runtime,
+            )
             app_config.state["mcp_registry"] = self.mcp_registry
             app_config.state["mcp_service"] = self.mcp_service
             app_config.state["skill_catalog"] = self.skill_catalog
             app_config.state["a2a_service"] = self.a2a_service
+            app_config.state["acp_service"] = self.acp_service
             app_config.state["agent_runtime"] = self.runtime
             app_config.state["agent_observability"] = self.observability
             app_config.state["agent_chat_controller"] = self.chat_controller
@@ -259,6 +305,11 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     A2AService,
                     Provider.value(self.a2a_service, key=A2AService, scope="app"),
                 )
+            if self.acp_service is not None:
+                app_config.dependencies.setdefault(
+                    type(self.acp_service),
+                    Provider.value(self.acp_service, key=type(self.acp_service), scope="app"),
+                )
 
             self.chat_controller.mark_native_mount()
             app_config.route_handlers.extend(self._native_chat_routes())
@@ -269,14 +320,24 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     self.a2a_http_handler = self._build_a2a_handler(self.a2a_service)
                 if self.a2a_service.aclose not in app_config.on_shutdown:
                     app_config.on_shutdown.append(self.a2a_service.aclose)
+            if self.acp_service is not None and self.acp_service.aclose not in app_config.on_shutdown:
+                app_config.on_shutdown.append(self.acp_service.aclose)
 
             return app_config
 
         if hasattr(app_config, "state"):
+            AgentServices.register(
+                app_config,
+                mcp=self.mcp_service,
+                a2a=self.a2a_service,
+                acp=self.acp_service,
+                runtime=self.runtime,
+            )
             app_config.state["mcp_registry"] = self.mcp_registry
             app_config.state["mcp_service"] = self.mcp_service
             app_config.state["skill_catalog"] = self.skill_catalog
             app_config.state["a2a_service"] = self.a2a_service
+            app_config.state["acp_service"] = self.acp_service
             app_config.state["agent_runtime"] = self.runtime
             app_config.state["agent_observability"] = self.observability
             app_config.state["agent_chat_controller"] = self.chat_controller
@@ -567,6 +628,28 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
 
         if self.a2a_service is not None:
             self._mount_litestar_a2a(litestar_mod, app_config)
+
+        if self.acp_service is not None and self.acp_mount is not None:
+            asgi_decorator: Any = getattr(litestar_mod, "asgi", None)
+            if asgi_decorator is not None and callable(asgi_decorator):
+                acp_path = normalized_path(self.acp_service.config.path)
+                if acp_path not in occupied:
+                    mount_callable = self.acp_mount
+
+                    async def _litestar_acp_asgi(scope: Any, receive: Any, send: Any) -> None:
+                        await mount_callable(scope, receive, send)
+
+                    route_handlers.append(
+                        cast("Any", asgi_decorator)(
+                            acp_path,
+                            is_mount=True,
+                            copy_scope=True,
+                            opt={"exclude_from_auth": True},
+                        )(_litestar_acp_asgi)
+                    )
+                    shutdown = getattr(app_config, "on_shutdown", None)
+                    if isinstance(shutdown, list):
+                        shutdown.append(self.acp_service.aclose)
 
     def _mount_litestar_a2a(self, litestar: Any, app_config: Any) -> None:
         service = self.a2a_service

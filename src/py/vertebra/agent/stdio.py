@@ -1,0 +1,232 @@
+"""Unified stdio runner dispatching ACP and MCP frames by inspecting the client's first frame."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import sys
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
+from typing import Any, cast
+
+import anyio.to_thread
+import msgspec
+
+from vertebra.agent.mcp.stdio import run_stdio_server
+from vertebra.agent.services import AgentServices
+from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+__all__ = (
+    "is_acp_initialize_frame",
+    "is_litestar_mcp_app",
+    "run_agent_stdio",
+)
+
+
+def is_acp_initialize_frame(frame: bytes) -> bool:
+    """Return True when ``frame`` is an ACP ``initialize`` request carrying an integer ``protocolVersion``."""
+    try:
+        decoded = decode_json(frame)
+    except (msgspec.DecodeError, ValueError):
+        return False
+    if not isinstance(decoded, Mapping) or decoded.get("method") != "initialize":
+        return False
+    params = decoded.get("params")
+    if not isinstance(params, Mapping):
+        return False
+    version = params.get("protocolVersion")
+    return isinstance(version, int) and not isinstance(version, bool)
+
+
+def is_litestar_mcp_app(target: Any) -> bool:
+    """Return True when ``target`` is a Litestar application configured with ``LitestarMCP``."""
+    if target is None:
+        return False
+    state = getattr(target, "state", None)
+    if state is not None and hasattr(state, "get") and state.get("litestar_mcp_plugin") is not None:
+        return True
+    plugins = getattr(target, "plugins", ()) or ()
+    return any(type(plugin).__module__.startswith("litestar_mcp") for plugin in plugins)
+
+
+async def run_agent_stdio(
+    app: Any,
+    *,
+    stdin: AsyncIterable[bytes] | None = None,
+    stdout: Callable[[bytes], Awaitable[None]] | None = None,
+    max_message_bytes: int = 4_194_304,
+) -> int:
+    """Inspect the client's first JSON-RPC frame and dispatch the stdio stream to ACP or MCP.
+
+    Raises:
+        ImproperConfigurationError: When ``app`` exposes neither an ACP nor an MCP service.
+    """
+    services = AgentServices.from_app(app)
+    acp_service = services.acp if services is not None else None
+    mcp_service = services.mcp if services is not None else None
+    litestar_mcp = mcp_service is None and is_litestar_mcp_app(app)
+
+    if acp_service is None and mcp_service is None and not litestar_mcp:
+        msg = (
+            "Application does not expose an ACP or MCP service. "
+            "Configure AgentPluginConfig(acp=...) or AgentPluginConfig(mcp=...)."
+        )
+        raise ImproperConfigurationError(msg)
+
+    source_iter = _iter_input_lines(stdin)
+    first_line = await _read_first_non_empty_line(source_iter)
+    if first_line is None:
+        return 0
+
+    write_fn = stdout if stdout is not None else _default_stdout_writer
+    if is_acp_initialize_frame(first_line):
+        if acp_service is None:
+            await _write_unsupported_protocol_error(write_fn, first_line, "ACP")
+            return 1
+        acp_stdio = import_optional("vertebra.agent.acp.stdio")
+        if acp_stdio is None:
+            await _write_unsupported_protocol_error(write_fn, first_line, "ACP")
+            return 1
+        chained = _prepend_frame(first_line, source_iter)
+        return int(
+            await acp_stdio.run_acp_stdio_server(
+                acp_service,
+                stdin=chained,
+                stdout=stdout,
+                max_message_bytes=max_message_bytes,
+            )
+        )
+
+    if mcp_service is not None:
+        chained = _prepend_frame(first_line, source_iter)
+        return await run_stdio_server(
+            mcp_service,
+            stdin=chained,
+            stdout=stdout,
+            max_message_bytes=max_message_bytes,
+        )
+
+    if litestar_mcp:
+        litestar_stdio = ensure_module(
+            "litestar_mcp.mcp.stdio",
+            package="litestar-mcp",
+            install_package="litestar-mcp>=0.22.0",
+        )
+        return int(await _run_litestar_mcp_with_first_frame(litestar_stdio, app, first_line, source_iter, stdin))
+
+    await _write_unsupported_protocol_error(write_fn, first_line, "MCP")
+    return 1
+
+
+async def _iter_input_lines(stdin: AsyncIterable[bytes] | None) -> AsyncIterator[bytes]:
+    if stdin is not None:
+        async for raw_line in stdin:
+            yield bytes(raw_line)
+        return
+    while True:
+        raw_line = await anyio.to_thread.run_sync(sys.stdin.buffer.readline)
+        if not raw_line:
+            break
+        yield raw_line
+
+
+async def _read_first_non_empty_line(lines: AsyncIterator[bytes]) -> bytes | None:
+    async for raw_line in lines:
+        stripped = raw_line.strip()
+        if stripped:
+            return stripped
+    return None
+
+
+async def _prepend_frame(first_line: bytes, remaining: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    yield first_line
+    async for raw_line in remaining:
+        yield raw_line
+
+
+async def _write_unsupported_protocol_error(
+    write_fn: Callable[[bytes], Awaitable[None]],
+    first_line: bytes,
+    protocol_name: str,
+) -> None:
+    req_id: Any = None
+    with contextlib.suppress(Exception):
+        decoded = decode_json(first_line)
+        if isinstance(decoded, Mapping):
+            req_id = decoded.get("id")
+    payload = encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32601,
+                "message": f"Application does not expose an {protocol_name} service",
+            },
+        }
+    )
+    await write_fn(payload)
+
+
+async def _run_litestar_mcp_with_first_frame(
+    litestar_stdio: Any,
+    app: Any,
+    first_line: bytes,
+    remaining: AsyncIterator[bytes],
+    original_stdin: AsyncIterable[bytes] | None,
+) -> int:
+    if original_stdin is not None:
+        buffered_chunks = [
+            first_line + b"\n",
+            *[chunk if chunk.endswith(b"\n") else chunk + b"\n" async for chunk in remaining],
+        ]
+        fake_stdin = io.TextIOWrapper(io.BytesIO(b"".join(buffered_chunks)), encoding="utf-8")
+        prev_stdin = sys.stdin
+        sys.stdin = fake_stdin
+        try:
+            return int(await litestar_stdio.run_stdio(app))
+        finally:
+            sys.stdin = prev_stdin
+
+    prefix_stream = _PrefixedBinaryStream(first_line + b"\n", sys.stdin.buffer)
+    prev_stdin = sys.stdin
+    sys.stdin = io.TextIOWrapper(cast("Any", prefix_stream), encoding="utf-8")
+    try:
+        return int(await litestar_stdio.run_stdio(app))
+    finally:
+        sys.stdin = prev_stdin
+
+
+class _PrefixedBinaryStream(io.RawIOBase):
+    """Binary stream prepending one already-read frame ahead of an underlying buffer."""
+
+    def __init__(self, prefix: bytes, underlying: Any) -> None:
+        self._prefix = memoryview(prefix)
+        self._offset = 0
+        self._underlying = underlying
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        remaining = len(self._prefix) - self._offset
+        if remaining > 0:
+            take = min(remaining, len(b))
+            b[:take] = self._prefix[self._offset : self._offset + take]
+            self._offset += take
+            return take
+        chunk = self._underlying.read(len(b))
+        if not chunk:
+            return 0
+        count = len(chunk)
+        b[:count] = chunk
+        return count
+
+
+async def _default_stdout_writer(data: bytes) -> None:
+    def _write() -> None:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.write(b"\n")
+        sys.stdout.buffer.flush()
+
+    await anyio.to_thread.run_sync(_write)

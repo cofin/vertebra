@@ -1,0 +1,407 @@
+"""Bidirectional JSON-RPC 2.0 connection and transport protocol for Agent Client Protocol (ACP)."""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from typing import Any, Protocol, runtime_checkable
+
+import anyio
+import anyio.streams.memory
+import msgspec
+
+from vertebra._vertebra import classify_jsonrpc_frame
+from vertebra.agent.acp.models import ACP_REQUEST_CANCELLED
+from vertebra.agent.core._validation import require_positive_finite, require_positive_int
+from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+__all__ = (
+    "FRAME_KIND_BATCH_REQUEST",
+    "FRAME_KIND_NOTIFICATION",
+    "FRAME_KIND_RESPONSE",
+    "FRAME_KIND_SINGLE_REQUEST",
+    "ACPConnection",
+    "ACPProtocolError",
+    "ACPTransport",
+    "InMemoryACPTransport",
+    "create_memory_acp_pair",
+)
+
+FRAME_KIND_NOTIFICATION = 0
+FRAME_KIND_SINGLE_REQUEST = 1
+FRAME_KIND_BATCH_REQUEST = 2
+FRAME_KIND_RESPONSE = 3
+
+logger = logging.getLogger(__name__)
+
+type RequestHandler = Callable[[str, dict[str, Any]], Awaitable[Any]]
+type NotificationHandler = Callable[[str, dict[str, Any]], Awaitable[None]]
+
+
+class ACPProtocolError(Exception):
+    """JSON-RPC 2.0 error raised by ACP handlers or returned by a remote ACP peer."""
+
+    def __init__(self, code: int, message: str, *, data: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.data = data
+
+    def to_error_object(self) -> dict[str, Any]:
+        """Serialize into a JSON-RPC 2.0 ``error`` dictionary."""
+        obj: dict[str, Any] = {"code": self.code, "message": self.message}
+        if self.data is not None:
+            obj["data"] = self.data
+        return obj
+
+
+@runtime_checkable
+class ACPTransport(Protocol):
+    """Full-duplex message-framed byte transport underlying an ``ACPConnection``."""
+
+    async def send(self, payload: bytes) -> None:
+        """Transmit one complete JSON-RPC message frame."""
+        ...
+
+    def receive(self) -> AsyncIterator[bytes]:
+        """Yield incoming JSON-RPC message frames until the peer closes."""
+        ...
+
+    async def aclose(self) -> None:
+        """Close the transport and wake any blocked readers."""
+        ...
+
+
+class InMemoryACPTransport:
+    """In-memory bidirectional ``ACPTransport`` backed by anyio memory object streams."""
+
+    def __init__(
+        self,
+        send_stream: anyio.streams.memory.MemoryObjectSendStream[bytes],
+        receive_stream: anyio.streams.memory.MemoryObjectReceiveStream[bytes],
+    ) -> None:
+        self._send_stream = send_stream
+        self._receive_stream = receive_stream
+        self._closed = False
+
+    async def send(self, payload: bytes) -> None:
+        """Enqueue a frame onto the peer's receive stream."""
+        await self._send_stream.send(payload)
+
+    async def receive(self) -> AsyncIterator[bytes]:
+        """Yield frames from the local receive stream until EOF."""
+        try:
+            async with self._receive_stream:
+                async for item in self._receive_stream:
+                    yield item
+        except (anyio.ClosedResourceError, anyio.EndOfStream):
+            return
+
+    async def close_send(self) -> None:
+        """Half-close only the outbound stream so pending inbound frames can drain."""
+        with contextlib.suppress(Exception):
+            await self._send_stream.aclose()
+
+    async def aclose(self) -> None:
+        """Close both ends of this transport."""
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(Exception):
+            await self._send_stream.aclose()
+        with contextlib.suppress(Exception):
+            await self._receive_stream.aclose()
+
+
+def create_memory_acp_pair(max_buffer_size: int = 256) -> tuple[InMemoryACPTransport, InMemoryACPTransport]:
+    """Create a connected pair of ``InMemoryACPTransport`` endpoints for testing or in-process wiring."""
+    a_to_b_send, a_to_b_recv = anyio.create_memory_object_stream[bytes](max_buffer_size)
+    b_to_a_send, b_to_a_recv = anyio.create_memory_object_stream[bytes](max_buffer_size)
+    return (
+        InMemoryACPTransport(a_to_b_send, b_to_a_recv),
+        InMemoryACPTransport(b_to_a_send, a_to_b_recv),
+    )
+
+
+class ACPConnection:
+    """Bidirectional ACP JSON-RPC 2.0 connection supporting concurrent RPCs in both directions."""
+
+    def __init__(
+        self,
+        transport: ACPTransport,
+        *,
+        on_request: RequestHandler | None = None,
+        on_notification: NotificationHandler | None = None,
+        max_message_bytes: int = 4_194_304,
+        max_pending_requests: int = 64,
+        default_request_timeout_s: float = 300.0,
+    ) -> None:
+        self._transport = transport
+        self._on_request = on_request
+        self._on_notification = on_notification
+        self._max_message_bytes = require_positive_int(max_message_bytes, "max_message_bytes")
+        self._max_pending_requests = require_positive_int(max_pending_requests, "max_pending_requests")
+        self._default_request_timeout_s = require_positive_finite(
+            default_request_timeout_s,
+            "default_request_timeout_s",
+        )
+        self._write_lock = anyio.Lock()
+        self._next_id = 0
+        self._pending_outbound: dict[tuple[type[str] | type[int], str | int], _PendingOutbound] = {}
+        self._active_inbound: dict[tuple[type[str] | type[int], str | int], anyio.CancelScope] = {}
+        self._closed = False
+
+    @property
+    def is_closed(self) -> bool:
+        """Return True once the connection loop has finished or ``aclose`` was called."""
+        return self._closed
+
+    async def send_notification(self, method: str, params: Mapping[str, Any] | None = None) -> None:
+        """Send a JSON-RPC 2.0 notification (no response expected)."""
+        envelope: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            envelope["params"] = dict(params)
+        await self._send_json(envelope)
+
+    async def send_request(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> Any:
+        """Send a JSON-RPC 2.0 request and await the peer's correlated response."""
+        if self._closed:
+            raise ACPProtocolError(-32000, "ACP connection is closed")
+        if len(self._pending_outbound) >= self._max_pending_requests:
+            raise ACPProtocolError(-32000, "Too many pending outbound ACP requests")
+
+        self._next_id += 1
+        req_id = self._next_id
+        key: tuple[type[str] | type[int], str | int] = (int, req_id)
+        waiter = _PendingOutbound()
+        self._pending_outbound[key] = waiter
+        effective_timeout = self._default_request_timeout_s if timeout_s is None else timeout_s
+
+        envelope: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            envelope["params"] = dict(params)
+
+        try:
+            await self._send_json(envelope)
+            with anyio.fail_after(effective_timeout):
+                await waiter.event.wait()
+        except TimeoutError as exc:
+            self._pending_outbound.pop(key, None)
+            raise ACPProtocolError(ACP_REQUEST_CANCELLED, f"ACP request {method!r} timed out") from exc
+        except BaseException:
+            self._pending_outbound.pop(key, None)
+            raise
+        else:
+            self._pending_outbound.pop(key, None)
+
+        if waiter.error is not None:
+            raise waiter.error
+        return waiter.result
+
+    def cancel_inbound_request(self, request_id: str | int) -> bool:
+        """Cancel an in-flight inbound request scope if still active."""
+        key = _normalize_request_key(request_id)
+        if key is None:
+            return False
+        scope = self._active_inbound.get(key)
+        if scope is None:
+            return False
+        scope.cancel()
+        return True
+
+    def cancel_all_outbound(self, *, reason: str = "ACP request cancelled") -> None:
+        """Fail all pending outbound RPC waiters with ``ACP_REQUEST_CANCELLED``."""
+        err = ACPProtocolError(ACP_REQUEST_CANCELLED, reason)
+        for waiter in list(self._pending_outbound.values()):
+            if waiter.error is None and not waiter.event.is_set():
+                waiter.error = err
+                waiter.event.set()
+
+    async def run(self) -> None:
+        """Read incoming frames until transport EOF and dispatch requests, notifications, and responses."""
+        try:
+            async with anyio.create_task_group() as tg:
+                async for raw_frame in self._transport.receive():
+                    frame = bytes(raw_frame).strip()
+                    if not frame:
+                        continue
+                    await self._handle_frame(frame, tg)
+        finally:
+            self._closed = True
+            self.cancel_all_outbound(reason="ACP transport closed")
+            await self._transport.aclose()
+
+    async def aclose(self) -> None:
+        """Close the connection, cancel active inbound scopes, and fail pending outbound calls."""
+        if self._closed:
+            return
+        self._closed = True
+        for scope in list(self._active_inbound.values()):
+            scope.cancel()
+        self.cancel_all_outbound(reason="ACP connection closed")
+        await self._transport.aclose()
+
+    async def _handle_frame(self, frame: bytes, tg: anyio.abc.TaskGroup) -> None:
+        if len(frame) > self._max_message_bytes:
+            await self._send_error(None, -32600, f"Message exceeded max size of {self._max_message_bytes} bytes")
+            return
+
+        try:
+            frame_kind, _method, _id_text = classify_jsonrpc_frame(frame)
+        except ValueError:
+            await self._send_error(None, -32700, "Parse error")
+            return
+
+        if frame_kind == FRAME_KIND_BATCH_REQUEST:
+            await self._send_error(None, -32600, "JSON-RPC batch requests are not supported by ACP")
+            return
+
+        try:
+            decoded = decode_json(frame)
+        except msgspec.DecodeError:
+            await self._send_error(None, -32700, "Parse error")
+            return
+
+        if not isinstance(decoded, Mapping):
+            await self._send_error(None, -32600, "Invalid Request")
+            return
+
+        if frame_kind == FRAME_KIND_RESPONSE or (
+            "method" not in decoded and ("result" in decoded or "error" in decoded)
+        ):
+            self._resolve_outbound_response(decoded)
+            return
+
+        method = decoded.get("method")
+        if not isinstance(method, str) or not method:
+            await self._send_error(decoded.get("id"), -32600, "Invalid Request: missing method")
+            return
+
+        raw_params = decoded.get("params")
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, Mapping):
+            params = dict(raw_params)
+        else:
+            req_id = decoded.get("id") if "id" in decoded else None
+            await self._send_error(req_id, -32602, "Invalid params: expected JSON object")
+            return
+
+        if "id" not in decoded:
+            tg.start_soon(self._dispatch_notification, method, params)
+            return
+
+        req_id = decoded["id"]
+        req_key = _normalize_request_key(req_id)
+        if req_key is None:
+            await self._send_error(None, -32600, "Invalid Request: request id must be a string or integer")
+            return
+
+        if len(self._active_inbound) >= self._max_pending_requests:
+            await self._send_error(req_id, -32000, "Too many concurrent ACP requests")
+            return
+
+        if method == "initialize":
+            await self._dispatch_request(req_id, req_key, method, params)
+            return
+
+        tg.start_soon(self._dispatch_request, req_id, req_key, method, params)
+
+    async def _dispatch_notification(self, method: str, params: dict[str, Any]) -> None:
+        if self._on_notification is None:
+            return
+        try:
+            await self._on_notification(method, params)
+        except Exception:
+            logger.exception("Unhandled error in ACP notification handler for %s", method)
+
+    async def _dispatch_request(
+        self,
+        req_id: str | int,
+        req_key: tuple[type[str] | type[int], str | int],
+        method: str,
+        params: dict[str, Any],
+    ) -> None:
+        if self._on_request is None:
+            await self._send_error(req_id, -32601, f"Method not found: {method}")
+            return
+
+        result: Any = None
+        with anyio.CancelScope() as scope:
+            self._active_inbound[req_key] = scope
+            try:
+                result = await self._on_request(method, params)
+            except ACPProtocolError as exc:
+                await self._send_error(req_id, exc.code, exc.message, data=exc.data)
+                return
+            except Exception as exc:
+                logger.exception("Unhandled error in ACP request handler for %s", method)
+                await self._send_error(req_id, -32603, f"Internal error: {type(exc).__name__}")
+                return
+            finally:
+                if self._active_inbound.get(req_key) is scope:
+                    self._active_inbound.pop(req_key, None)
+
+        if scope.cancelled_caught:
+            await self._send_error(req_id, ACP_REQUEST_CANCELLED, "Request cancelled")
+            return
+
+        await self._send_json({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    def _resolve_outbound_response(self, decoded: Mapping[str, Any]) -> None:
+        req_key = _normalize_request_key(decoded.get("id"))
+        if req_key is None:
+            return
+        waiter = self._pending_outbound.get(req_key)
+        if waiter is None or waiter.event.is_set():
+            return
+        if "error" in decoded and decoded["error"] is not None:
+            err = decoded["error"]
+            if isinstance(err, Mapping):
+                code = err.get("code", -32603)
+                message = str(err.get("message") or "ACP error")
+                waiter.error = ACPProtocolError(
+                    code if isinstance(code, int) and not isinstance(code, bool) else -32603,
+                    message,
+                    data=err.get("data"),
+                )
+            else:
+                waiter.error = ACPProtocolError(-32603, str(err))
+        else:
+            waiter.result = decoded.get("result")
+        waiter.event.set()
+
+    async def _send_json(self, payload: Any) -> None:
+        encoded = encode_json_bytes(payload)
+        async with self._write_lock:
+            await self._transport.send(encoded)
+
+    async def _send_error(self, req_id: Any, code: int, message: str, *, data: Any = None) -> None:
+        error_obj: dict[str, Any] = {"code": code, "message": message}
+        if data is not None:
+            error_obj["data"] = data
+        await self._send_json({"jsonrpc": "2.0", "id": req_id, "error": error_obj})
+
+
+class _PendingOutbound:
+    """Coroutine synchronization slot for one in-flight outbound JSON-RPC call."""
+
+    __slots__ = ("error", "event", "result")
+
+    def __init__(self) -> None:
+        self.event = anyio.Event()
+        self.result: Any = None
+        self.error: ACPProtocolError | None = None
+
+
+def _normalize_request_key(raw_id: Any) -> tuple[type[str] | type[int], str | int] | None:
+    if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool):
+        return (type(raw_id), raw_id)
+    return None

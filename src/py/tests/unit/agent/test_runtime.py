@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Sequence
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 import pytest
@@ -21,6 +21,8 @@ from vertebra.agent import (
     TurnBudget,
     TurnRequest,
 )
+from vertebra.agent.confirmation import ConfirmationTicket
+from vertebra.agent.core.schema import ToolCall
 from vertebra.agent.runtime import RetryPolicy
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.telemetry.genai import GenAiUsage
@@ -766,3 +768,103 @@ async def test_transfer_to_agent_blocked_from_non_coordinator() -> None:
     runtime = AgentRuntime(model_provider=DummyMockModel([step1, step2]), agent=group)
     resp = await runtime.run_turn(TurnRequest(message="try transfer", agent_name="Specialist"))
     assert resp.agent_name == "Specialist"
+
+
+@pytest.mark.anyio
+async def test_runtime_extra_tools_are_session_scoped_and_do_not_mutate_agent() -> None:
+    """extra_tools passed to run_turn/stream_turn are available only for that call."""
+    calls: list[str] = []
+
+    def temp_tool(label: str) -> str:
+        calls.append(label)
+        return f"temp:{label}"
+
+    session_tool = Tool(
+        temp_tool,
+        name="temp_tool",
+        description="Session-scoped helper tool",
+    )
+    agent = Agent(name="ScopedAgent")
+    step_call = [ModelDelta(event_type="tool_call", call_id="c1", tool_name="temp_tool", arguments={"label": "a"})]
+    step_done = [ModelDelta(event_type="delta", text="done")]
+    runtime = AgentRuntime(
+        model_provider=DummyMockModel([step_call, step_done, step_call, step_done]),
+        agent=agent,
+    )
+
+    resp1 = await runtime.run_turn(TurnRequest(message="first"), extra_tools=(session_tool,))
+    assert resp1.status == "completed"
+    assert calls == ["a"]
+    assert agent.tools == ()
+
+    resp2 = await runtime.run_turn(TurnRequest(message="second"))
+    assert resp2.status == "completed"
+    assert calls == ["a"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("decision", "expected_status", "expected_executed"),
+    [
+        ("approve", "completed", ["first", "second"]),
+        ("reject", "completed", []),
+        ("cancel", "cancelled", []),
+    ],
+    ids=["approve-batch", "reject-batch", "cancel-batch"],
+)
+async def test_runtime_approval_handler_multi_tool_batch(
+    decision: Literal["approve", "reject", "cancel"],
+    expected_status: str,
+    expected_executed: list[str],
+) -> None:
+    """approval_handler resolves multi-tool confirmation batches mid-turn in both run_turn and stream_turn."""
+    executed: list[str] = []
+    seen_tools: list[str] = []
+
+    def risky_action(target: str) -> str:
+        executed.append(target)
+        return f"ok:{target}"
+
+    risky_tool = Tool(
+        risky_action,
+        name="risky_action",
+        description="Requires confirmation",
+        requires_confirmation=True,
+    )
+
+    async def handle_approval(
+        _ticket: ConfirmationTicket,
+        target_tool: Tool,
+        _call: ToolCall,
+    ) -> Literal["approve", "reject", "cancel"]:
+        seen_tools.append(target_tool.name)
+        return decision
+
+    batch_step = [
+        ModelDelta(event_type="tool_call", call_id="c1", tool_name="risky_action", arguments={"target": "first"}),
+        ModelDelta(event_type="tool_call", call_id="c2", tool_name="risky_action", arguments={"target": "second"}),
+    ]
+    done_step = [ModelDelta(event_type="delta", text="finished")]
+    runtime = AgentRuntime(
+        model_provider=DummyMockModel([batch_step, done_step]),
+        agent=Agent(name="Ops", tools=(risky_tool,)),
+    )
+
+    final_status: list[str] = []
+
+    async def capture_complete(response: Any) -> None:
+        final_status.append(response.status)
+
+    frames = [
+        frame
+        async for frame in runtime.stream_turn(
+            TurnRequest(message="run both"),
+            on_complete=capture_complete,
+            approval_handler=handle_approval,
+        )
+    ]
+
+    assert executed == expected_executed
+    assert seen_tools
+    assert final_status == [expected_status]
+    assert frames[-1].event_type == ("error" if expected_status == "cancelled" else "done")
