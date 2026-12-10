@@ -241,7 +241,7 @@ __all__ = (
     "subscription",
 )
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 
 __lazy_modules__ = [
     "vertebra.agent",

@@ -71,7 +71,7 @@ make upgrade                                                          # uv lock 
 make clean                                                            # Remove Python/Rust/TS build artifacts and caches (keeps .venv)
 make release bump=patch                                               # Non-main branch only: check metadata, bump version, relock uv/cargo, build docs
 make release                                                          # Finalize the current X.Y.Z-(alpha|beta|rc).N pre-release as X.Y.Z
-make pre-release version=0.11.0-alpha.1                               # Start or advance a pre-release
+make pre-release version=0.12.0-alpha.1                               # Start or advance a pre-release
 
 # 2. Fast Chapter Gate (< 60s — run once per chapter batch) & Focused Suites
 make lint-all                                                         # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs)
