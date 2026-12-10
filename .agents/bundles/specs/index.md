@@ -1,5 +1,4 @@
 # Specifications
 
-- [Vertebra v0.11 Issues, Naming Sweep, Deslop & Performance](v011-issues-naming-cleanup-perf/spec.md) (`stable`, `in_progress`, 6 chapters) — Open GitHub issues `#305`–`#315`, clean-break domain naming sweep, native `SQLSpecPlugin`, dead-code and anti-slop cleanup, workspace hygiene, and 14 benchmarked performance improvements.
-- [Agent Client Protocol (ACP) Support & Unified CLI Entry Points](acp-agent-support/spec.md) (`stable`, `in_progress`, 2 chapters) — Native ACP `protocolVersion: 1` server, WebSocket mount, client, proxy, bridges, and unified `vtb run`/`vtb ai` CLI (`ch01` completed in `1b548c13` and `d9d180cf`; `ch02` TypeScript `ACPClient`, Streamable HTTP profile, and docs remaining).
-- [MCP Ergonomics, Composition, Multi-Transport Client, A2UI v1.0 & AI Studio Integration](mcp-parity-a2ui-aistudio/spec.md) (`stable`, `planned`, 4 chapters) — Standalone `MCPServer`, `MCPContext`, bidirectional `MCPMiddleware`, composition (`mount`, `as_proxy`, `from_openapi`), multi-transport `MCPClient`, interactive `OAuthProxy`, A2UI v1.0 dual `Surface` builder, `vtb ai export aistudio` (Python 3.12+ and Node 22), and `GeminiLiveBridge`.
+- [Agent Client Protocol (ACP) Support & Unified CLI Entry Points](acp-agent-support/spec.md) (`in_progress`)
+- [MCP Ergonomics, Composition, Multi-Transport Client, A2UI v1.0 & AI Studio Integration](mcp-parity-a2ui-aistudio/spec.md) (`planned`)
