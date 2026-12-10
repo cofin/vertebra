@@ -949,12 +949,15 @@ def _coerce_transport_response(raw: Any) -> tuple[int, Mapping[str, str], bytes]
         body_bytes = _coerce_body_bytes(resp_body)
         return int(status), dict(resp_headers), body_bytes
     if isinstance(raw, Mapping) and "status" in raw:
-        body_bytes = _coerce_body_bytes(raw.get("body", b""))
+        raw_mapping_body = raw.get("body") if "body" in raw else raw.get("content", b"")
+        body_bytes = _coerce_body_bytes(raw_mapping_body)
         raw_headers = raw.get("headers") or {}
         return int(raw["status"]), dict(raw_headers), body_bytes
     raw_status = getattr(raw, "status", None)
     if raw_status is not None:
-        raw_body = getattr(raw, "body", b"")
+        raw_body = getattr(raw, "body", None)
+        if raw_body is None:
+            raw_body = getattr(raw, "content", b"")
         if callable(raw_body):
             raw_body = raw_body()
         raw_headers = getattr(raw, "headers", {})

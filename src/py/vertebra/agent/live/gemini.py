@@ -360,6 +360,8 @@ class GeminiLiveBridge:
                                     close_code = 1009
                                     close_reason = "Message too big"
                                     break
+                                if self._is_client_setup_frame(payload_bytes):
+                                    continue
                                 async with upstream_write_lock:
                                     await upstream.send(payload_bytes)
                 except Exception:
@@ -685,10 +687,10 @@ class GeminiLiveBridge:
         return {"result": wire}
 
     @staticmethod
-    def _is_client_setup_frame(raw_text: str) -> bool:
+    def _is_client_setup_frame(raw_frame: str | bytes) -> bool:
         try:
-            decoded = decode_json(raw_text)
-        except msgspec.DecodeError:
+            decoded = decode_json(raw_frame)
+        except (msgspec.DecodeError, UnicodeDecodeError):
             return False
         return isinstance(decoded, Mapping) and "setup" in decoded
 

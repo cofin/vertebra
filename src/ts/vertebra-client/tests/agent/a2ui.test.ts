@@ -472,4 +472,18 @@ describe("A2UI v1.0 processor and renderer", () => {
     expect(html).toContain(`src="https://cdn.example.com/logo.png"`);
     expect(html).toContain("<hr ");
   });
+
+  it("accepts the default Python Surface catalog ID without custom allowlisting", () => {
+    const store = new A2UISurfaceStore();
+    const res = store.processMessage({
+      version: "1.0",
+      createSurface: {
+        surfaceId: "py_default",
+        catalogId: "https://a2ui.org/catalogs/standard/v1.0",
+        components: [{ id: "root", component: "Text", text: "Synced" }],
+      },
+    });
+    expect(res.ok).toBe(true);
+    expect(store.getSurface("py_default")?.catalogId).toBe("https://a2ui.org/catalogs/standard/v1.0");
+  });
 });

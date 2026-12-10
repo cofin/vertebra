@@ -558,3 +558,23 @@ async def test_gemini_live_bridge_enforces_max_message_bytes_and_lazy_exports() 
         with anyio.fail_after(2.0):
             await fake_upstream.closed_event.wait()
         assert fake_upstream.closed is True
+
+
+@pytest.mark.anyio
+async def test_gemini_live_bridge_drops_client_setup_in_binary_frames() -> None:
+    """Binary WebSocket frames containing JSON setup overrides are stripped while raw audio bytes still pass."""
+    fake_upstream = _FakeGeminiLiveUpstream()
+    bridge = GeminiLiveBridge(
+        GeminiLiveConfig(path="/agent/live", api_key="k-bin"),
+        upstream_factory=lambda _u, _h, _c: fake_upstream,
+    )
+    app = Vertebra()
+    app.mount("/agent/live", bridge, protocol="asgi")
+
+    async with AsyncTestClient(app) as client, client.websocket_connect("/agent/live") as ws:
+        initial_setup = await fake_upstream.next_from_bridge()
+        assert "setup" in initial_setup
+        await ws.send_bytes(b'{"setup":{"model":"models/hijacked"}}')
+        await ws.send_bytes(b"\x00\x01\xffraw-pcm")
+        relayed = await fake_upstream.next_from_bridge()
+        assert relayed == b"\x00\x01\xffraw-pcm"

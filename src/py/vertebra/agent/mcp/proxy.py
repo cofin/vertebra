@@ -229,14 +229,18 @@ class _CoreProxyBackend:
 class _ClientProxyBackend:
     """Async client proxy backend supporting ``MCPStreamableHttpClient`` and duck-typed clients."""
 
-    __slots__ = ("_client", "_owns_client")
+    __slots__ = ("_client", "_loaded_kinds", "_owns_client", "_tag_cache")
 
     def __init__(self, client: Any, *, owns_client: bool = False) -> None:
         self._client = client
         self._owns_client = owns_client
+        self._tag_cache: dict[tuple[ComponentKind, str], frozenset[str]] = {}
+        self._loaded_kinds: set[ComponentKind] = set()
 
     async def list_tools(self, context: AgentContext | None) -> list[dict[str, Any]]:
-        return await self._collect_client_pages("list_tools", "tools", _normalize_tool_item)
+        items = await self._collect_client_pages("list_tools", "tools", _normalize_tool_item)
+        self._record_tags("tool", "name", items)
+        return items
 
     async def call_tool(
         self,
@@ -252,15 +256,21 @@ class _ClientProxyBackend:
 
     async def list_resources(self, context: AgentContext | None) -> list[dict[str, Any]]:
         if not callable(getattr(self._client, "list_resources", None)):
+            self._loaded_kinds.add("resource")
             return []
-        return await self._collect_client_pages("list_resources", "resources", _normalize_resource_item)
+        items = await self._collect_client_pages("list_resources", "resources", _normalize_resource_item)
+        self._record_tags("resource", "uri", items)
+        return items
 
     async def list_resource_templates(self, context: AgentContext | None) -> list[dict[str, Any]]:
         if not callable(getattr(self._client, "list_resource_templates", None)):
+            self._loaded_kinds.add("resource_template")
             return []
-        return await self._collect_client_pages(
+        items = await self._collect_client_pages(
             "list_resource_templates", "resourceTemplates", _normalize_template_item
         )
+        self._record_tags("resource_template", "uriTemplate", items)
+        return items
 
     async def read_resource(self, uri: str, context: AgentContext | None) -> Any:
         reader = getattr(self._client, "read_resource", None)
@@ -276,8 +286,11 @@ class _ClientProxyBackend:
 
     async def list_prompts(self, context: AgentContext | None) -> list[dict[str, Any]]:
         if not callable(getattr(self._client, "list_prompts", None)):
+            self._loaded_kinds.add("prompt")
             return []
-        return await self._collect_client_pages("list_prompts", "prompts", _normalize_prompt_item)
+        items = await self._collect_client_pages("list_prompts", "prompts", _normalize_prompt_item)
+        self._record_tags("prompt", "name", items)
+        return items
 
     async def get_prompt(
         self,
@@ -313,7 +326,30 @@ class _ClientProxyBackend:
             raise _client_error_to_jsonrpc(exc) from exc
 
     def get_item_tags(self, kind: ComponentKind, key: str, item: Mapping[str, Any] | None = None) -> frozenset[str]:
-        return _extract_wire_tags(item)
+        if item is not None:
+            tags = _extract_wire_tags(item)
+            self._tag_cache[(kind, key)] = tags
+            return tags
+        return self._tag_cache.get((kind, key), frozenset())
+
+    async def ensure_item_tags(self, kind: ComponentKind, key: str, context: AgentContext | None) -> None:
+        if (kind, key) in self._tag_cache or kind in self._loaded_kinds:
+            return
+        if kind == "tool":
+            await self.list_tools(context)
+        elif kind == "resource":
+            await self.list_resources(context)
+        elif kind == "resource_template":
+            await self.list_resource_templates(context)
+        elif kind == "prompt":
+            await self.list_prompts(context)
+
+    def _record_tags(self, kind: ComponentKind, key_field: str, items: list[dict[str, Any]]) -> None:
+        self._loaded_kinds.add(kind)
+        for item in items:
+            raw_key = item.get(key_field)
+            if isinstance(raw_key, str) and raw_key:
+                self._tag_cache[(kind, raw_key)] = _extract_wire_tags(item)
 
     async def aclose(self) -> None:
         if not self._owns_client:
@@ -394,6 +430,21 @@ class ProxyMount:
         """Return True when the upstream component satisfies this mount's tag filters."""
         if self.include_tags is None and not self.exclude_tags:
             return True
+        tags = self.backend.get_item_tags(kind, key, item)
+        return matches_tag_filter(tags, include_tags=self.include_tags, exclude_tags=self.exclude_tags)
+
+    async def allows_async(
+        self,
+        kind: ComponentKind,
+        key: str,
+        context: AgentContext | None,
+        item: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Populate cached upstream tag metadata when needed and evaluate tag filters."""
+        if self.include_tags is None and not self.exclude_tags:
+            return True
+        if item is None and isinstance(self.backend, _ClientProxyBackend):
+            await self.backend.ensure_item_tags(kind, key, context)
         tags = self.backend.get_item_tags(kind, key, item)
         return matches_tag_filter(tags, include_tags=self.include_tags, exclude_tags=self.exclude_tags)
 
@@ -509,7 +560,7 @@ class ProxyDispatcher:
         candidates = self._matching_mounts_for_name(tool_name)
         last_error: JSONRPCException | None = None
         for idx, (mount, upstream_name) in enumerate(candidates):
-            if not mount.allows("tool", upstream_name):
+            if not await mount.allows_async("tool", upstream_name, caller):
                 continue
             try:
                 raw_result = await mount.backend.call_tool(upstream_name, arguments, caller)
@@ -621,7 +672,7 @@ class ProxyDispatcher:
         candidates = self._matching_mounts_for_uri(uri)
         last_error: JSONRPCException | None = None
         for idx, (mount, upstream_uri) in enumerate(candidates):
-            if not mount.allows("resource", upstream_uri):
+            if not await mount.allows_async("resource", upstream_uri, context):
                 continue
             try:
                 raw_result = await mount.backend.read_resource(upstream_uri, context)
@@ -695,7 +746,7 @@ class ProxyDispatcher:
         candidates = self._matching_mounts_for_name(prompt_name)
         last_error: JSONRPCException | None = None
         for idx, (mount, upstream_name) in enumerate(candidates):
-            if not mount.allows("prompt", upstream_name):
+            if not await mount.allows_async("prompt", upstream_name, context):
                 continue
             try:
                 raw_result = await mount.backend.get_prompt(upstream_name, arguments, context)

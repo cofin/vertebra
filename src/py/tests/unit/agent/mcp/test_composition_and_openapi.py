@@ -1030,3 +1030,70 @@ async def test_proxy_mount_composition_openapi_include_filters_and_guarded_resou
     filtered_names = [t["name"] for t in (await _rpc_payload(filtered_openapi.core, "tools/list"))["result"]["tools"]]
     assert filtered_names == ["listPets"]
     assert filtered_openapi.registry.get_tags("tool", "listPets") == frozenset({"pets", "read"})
+
+
+@pytest.mark.anyio
+async def test_openapi_reads_content_attribute_from_native_http_response() -> None:
+    """from_openapi reads .content from HttpResponse-shaped objects when .body is absent."""
+
+    class _ContentOnlyResponse:
+        status = 200
+        headers = {"content-type": "application/json"}
+        content = b'{"pet":"fido"}'
+
+    class _FakeClient:
+        async def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str] | None = None,
+            body: bytes | None = None,
+            timeout_s: float = 30.0,
+        ) -> _ContentOnlyResponse:
+            del method, url, headers, body, timeout_s
+            return _ContentOnlyResponse()
+
+    minimal_spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Native", "version": "1.0.0"},
+        "paths": {"/pet": {"get": {"operationId": "getPet"}}},
+    }
+    server = MCPServer.from_openapi(
+        minimal_spec,
+        base_url="https://api.example.com",
+        http_client=_FakeClient(),
+        dns_resolver=lambda _h, _p: ["93.184.216.34"],
+    )
+    res = await _rpc_payload(server.core, "tools/call", {"name": "getPet", "arguments": {}})
+    assert res["result"]["structuredContent"] == {"pet": "fido"}
+
+
+@pytest.mark.anyio
+async def test_client_proxy_enforces_include_and_exclude_tags_on_direct_call() -> None:
+    """Remote client proxy populates upstream tag metadata on demand before direct tool execution."""
+
+    class _TaggedRemoteClient:
+        async def list_tools(self) -> dict[str, Any]:
+            return {
+                "tools": [
+                    {"name": "public_tool", "inputSchema": {"type": "object"}, "_meta": {"tags": ["public"]}},
+                    {"name": "admin_tool", "inputSchema": {"type": "object"}, "_meta": {"tags": ["admin"]}},
+                ]
+            }
+
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            del arguments
+            return {"content": [{"type": "text", "text": f"called:{name}"}]}
+
+    include_proxy = MCPServer.as_proxy(_TaggedRemoteClient(), include_tags={"public"})
+    ok_call = await _rpc_payload(include_proxy.core, "tools/call", {"name": "public_tool", "arguments": {}})
+    assert ok_call["result"]["content"][0]["text"] == "called:public_tool"
+    denied_include = await _rpc_payload(include_proxy.core, "tools/call", {"name": "admin_tool", "arguments": {}})
+    assert "error" in denied_include
+
+    exclude_proxy = MCPServer.as_proxy(_TaggedRemoteClient(), exclude_tags={"admin"})
+    denied_exclude = await _rpc_payload(exclude_proxy.core, "tools/call", {"name": "admin_tool", "arguments": {}})
+    assert "error" in denied_exclude
+    allowed_exclude = await _rpc_payload(exclude_proxy.core, "tools/call", {"name": "public_tool", "arguments": {}})
+    assert allowed_exclude["result"]["content"][0]["text"] == "called:public_tool"

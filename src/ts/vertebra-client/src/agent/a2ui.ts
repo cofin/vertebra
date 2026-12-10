@@ -8,6 +8,7 @@ export const A2UI_BASIC_CATALOG_ID = "https://a2ui.org/specification/v1_0/catalo
 
 export const A2UI_STANDARD_CATALOG_IDS: readonly string[] = [
   A2UI_BASIC_CATALOG_ID,
+  "https://a2ui.org/catalogs/standard/v1.0",
   "https://a2ui.org/specification/v1.0/catalogs/basic/catalog.json",
   "https://a2ui.org/specification/v1_0/basic_catalog.json",
   "https://a2ui.org/specification/v1.0/basic_catalog.json",
