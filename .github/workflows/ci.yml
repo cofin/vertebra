@@ -115,7 +115,6 @@ jobs:
               - 'uv.lock'
             ci:
               - 'Makefile'
-              - '.pre-commit-config.yaml'
               - 'biome.json'
               - '.github/actions/**'
               - '.github/workflows/ci.yml'
