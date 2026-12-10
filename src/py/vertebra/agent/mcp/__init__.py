@@ -200,6 +200,12 @@ if TYPE_CHECKING:
         StdioServerConfig,
         parse_mcp_servers_config,
     )
+    from vertebra.agent.mcp.validator import (
+        MCPValidationFinding,
+        MCPValidationReport,
+        MCPValidationSeverity,
+        validate_mcp_readiness,
+    )
 
 __all__ = [
     "CONFIRMATION_CONTEXT_KEY",
@@ -273,6 +279,9 @@ __all__ = [
     "MCPTaskStatus",
     "MCPTaskStore",
     "MCPTransport",
+    "MCPValidationFinding",
+    "MCPValidationReport",
+    "MCPValidationSeverity",
     "MRTRManager",
     "MultiServerMCPTransport",
     "NamespaceTransform",
@@ -355,6 +364,7 @@ __all__ = [
     "resource",
     "run_stdio_http_bridge",
     "run_stdio_server",
+    "validate_mcp_readiness",
     "validate_mcp_server_url",
     "validate_outbound_url",
     "verify_pkce_s256",
@@ -377,6 +387,9 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "MCPProxyClient": ("vertebra.agent.mcp.proxy", "MCPProxyClient"),
     "MCPProxyServer": ("vertebra.agent.mcp.proxy", "MCPProxyServer"),
     "MCPServer": ("vertebra.agent.mcp.server", "MCPServer"),
+    "MCPValidationFinding": ("vertebra.agent.mcp.validator", "MCPValidationFinding"),
+    "MCPValidationReport": ("vertebra.agent.mcp.validator", "MCPValidationReport"),
+    "MCPValidationSeverity": ("vertebra.agent.mcp.validator", "MCPValidationSeverity"),
     "MCPStepContinuation": ("vertebra.agent.mcp.mrtr", "MCPStepContinuation"),
     "MRTRManager": ("vertebra.agent.mcp.mrtr", "MRTRManager"),
     "MultiServerMCPTransport": ("vertebra.agent.mcp.transports", "MultiServerMCPTransport"),
@@ -416,6 +429,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "insufficient_scope_response": ("vertebra.agent.mcp.auth", "insufficient_scope_response"),
     "parse_mcp_servers_config": ("vertebra.agent.mcp.transports", "parse_mcp_servers_config"),
     "resolve_openapi_refs": ("vertebra.agent.mcp.openapi", "resolve_openapi_refs"),
+    "validate_mcp_readiness": ("vertebra.agent.mcp.validator", "validate_mcp_readiness"),
     "validate_outbound_url": ("vertebra.agent.mcp.openapi", "validate_outbound_url"),
     "verify_pkce_s256": ("vertebra.agent.mcp.oauth_proxy", "verify_pkce_s256"),
 }

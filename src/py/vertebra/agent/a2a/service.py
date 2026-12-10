@@ -38,6 +38,7 @@ from vertebra.agent.a2a.models import (
     AgentCard,
     AgentSkill,
     Artifact,
+    DataPart,
     Message,
     PushNotificationConfig,
     Task,
@@ -86,6 +87,7 @@ from vertebra.agent.core.sse import (
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
 from vertebra.agent.telemetry import AgentTelemetryRecorder
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
 
 if TYPE_CHECKING:
@@ -109,6 +111,8 @@ _logger = logging.getLogger(__name__)
 PUSH_NOTIFICATION_NOT_SUPPORTED: int = -32003
 CONTENT_TYPE_NOT_SUPPORTED: int = -32005
 EXTENDED_CARD_NOT_CONFIGURED: int = -32006
+_A2UI_DEFAULT_CATALOG_ID: str = "https://a2ui.org/catalogs/standard/v1.0"
+_A2UI_MIME_TYPE: str = "application/a2ui+json"
 
 type A2AExecutorCallable = Callable[
     [Message, str | None, str],
@@ -147,6 +151,10 @@ class A2AService(StreamHostMixin):
         *,
         message_responder: A2AMessageResponder | None = None,
         tool_registry: ToolRegistry | None = None,
+        a2ui_enabled: bool | None = None,
+        a2ui_catalog_ids: Sequence[str] | None = None,
+        a2ui_accept_inline_catalogs: bool = False,
+        a2ui_required: bool = False,
     ) -> None:
         self.config = config if config is not None else _a2a_config.A2AConfig()
         self._owned_sync_cache = None
@@ -210,6 +218,14 @@ class A2AService(StreamHostMixin):
         self.executor = executor
         self.message_responder = message_responder
         self.tool_registry: ToolRegistry | None = tool_registry
+        self.a2ui_enabled: bool | None = a2ui_enabled
+        self.a2ui_catalog_ids: tuple[str, ...] = (
+            tuple(cid.strip() for cid in a2ui_catalog_ids if cid.strip())
+            if a2ui_catalog_ids is not None
+            else (_A2UI_DEFAULT_CATALOG_ID,)
+        ) or (_A2UI_DEFAULT_CATALOG_ID,)
+        self.a2ui_accept_inline_catalogs: bool = bool(a2ui_accept_inline_catalogs)
+        self.a2ui_required: bool = bool(a2ui_required)
         self.router = JSONRPCRouter()
         self._running: dict[MessageKey, asyncio.Task[Task]] = {}
         self._running_contexts: dict[asyncio.Task[Task], AgentContext] = {}
@@ -397,7 +413,11 @@ class A2AService(StreamHostMixin):
         if context is not None:
             context.cancellation_token.raise_if_cancelled()
         responder_context = self._execution_context(
-            context, tenant, resolved, cancellation_token=context.cancellation_token if context is not None else None
+            context,
+            tenant,
+            resolved,
+            cancellation_token=context.cancellation_token if context is not None else None,
+            message_metadata=message.metadata,
         )
         token = bind_agent_context(responder_context)
         try:
@@ -633,9 +653,95 @@ class A2AService(StreamHostMixin):
                     )
         if tuple(deduped_skills) != resolved.skills:
             resolved = msgspec.structs.replace(resolved, skills=tuple(deduped_skills))
+        advertise_a2ui = self.a2ui_enabled is True or (
+            self.a2ui_enabled is None and effective_registry is not None and effective_registry.has_a2ui_surface()
+        )
+        if advertise_a2ui:
+            a2ui_mod = ensure_module("vertebra.agent.ui.a2ui")
+            updated_caps = a2ui_mod.with_a2ui_capabilities(
+                resolved.capabilities,
+                catalog_ids=self.a2ui_catalog_ids,
+                accept_inline_catalogs=self.a2ui_accept_inline_catalogs,
+                required=self.a2ui_required,
+            )
+            output_modes = resolved.default_output_modes
+            if _A2UI_MIME_TYPE not in output_modes:
+                output_modes = (*output_modes, _A2UI_MIME_TYPE)
+            resolved = msgspec.structs.replace(
+                resolved,
+                capabilities=updated_caps,
+                default_output_modes=output_modes,
+            )
         if self.config.card_secret and not resolved.signatures:
             resolved = AgentCardSigner.sign(resolved, self.config.card_secret)
         return resolved
+
+    def build_a2ui_data_part(
+        self,
+        payload: Any,
+        *,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> DataPart:
+        """Build an A2A ``DataPart`` carrying an A2UI v1.0 surface or message payload."""
+        a2ui_mod = ensure_module("vertebra.agent.ui.a2ui")
+        return cast("DataPart", a2ui_mod.a2ui_data_part(payload, metadata=metadata))
+
+    def build_a2ui_artifact(
+        self,
+        payload: Any,
+        *,
+        artifact_id: str | None = None,
+        name: str | None = None,
+        description: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Artifact:
+        """Build an A2A ``Artifact`` carrying A2UI v1.0 ``DataPart`` items and extension metadata."""
+        a2ui_mod = ensure_module("vertebra.agent.ui.a2ui")
+        return cast(
+            "Artifact",
+            a2ui_mod.a2ui_artifact(
+                payload,
+                artifact_id=artifact_id,
+                name=name,
+                description=description,
+                metadata=metadata,
+            ),
+        )
+
+    def emit_a2ui_artifact(
+        self,
+        task_id: str,
+        payload: Any,
+        *,
+        context_id: str | None = None,
+        owner_id: str | None = None,
+        context: AgentContext | None = None,
+        artifact_id: str | None = None,
+        name: str | None = None,
+        description: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        append: bool = False,
+        last_chunk: bool = True,
+    ) -> Artifact:
+        """Publish an A2UI v1.0 ``Artifact`` update event onto a task's live stream and push queue."""
+        artifact = self.build_a2ui_artifact(
+            payload,
+            artifact_id=artifact_id,
+            name=name,
+            description=description,
+            metadata=metadata,
+        )
+        event = TaskArtifactUpdateEvent(
+            task_id=task_id,
+            context_id=context_id,
+            artifact=artifact,
+            append=append,
+            last_chunk=last_chunk,
+        )
+        self._publish_event(task_id, event)
+        resolved_owner = owner_id if owner_id is not None else get_owner_key(context)
+        self._dispatch_update(resolved_owner, event)
+        return artifact
 
     def get_extended_agent_card(
         self, context: AgentContext | None, *, headers: Mapping[str, str] | None = None
@@ -1197,7 +1303,7 @@ class A2AService(StreamHostMixin):
             initial_event = TaskStatusUpdateEvent(task_id=task.task_id, context_id=task.context_id, status=task.status)
             frame = self._publish_event(task.task_id, initial_event)
             if launch:
-                runner_context = self._execution_context(context, tenant, options)
+                runner_context = self._execution_context(context, tenant, options, message_metadata=message.metadata)
                 job = asyncio.create_task(self._run_message(reservation, initial_event, runner_context))
                 self._running[reservation.key] = job
                 self._running_contexts[job] = runner_context
@@ -1505,12 +1611,22 @@ class A2AService(StreamHostMixin):
         options: A2ASendOptions,
         *,
         cancellation_token: CancellationToken | None = None,
+        message_metadata: Mapping[str, Any] | None = None,
     ) -> AgentContext:
         """Fork the caller context for one execution, sharing `cancellation_token` when one is given."""
         a2a = {"accepted_output_modes": options.accepted_output_modes, "request_metadata": options.metadata}
+        extra_meta: dict[str, Any] = {"a2a": a2a}
+        for source in (message_metadata, options.metadata):
+            if isinstance(source, Mapping):
+                raw_caps = source.get("a2uiRendererCapabilities")
+                if isinstance(raw_caps, Mapping):
+                    extra_meta["a2ui.renderer_capabilities"] = dict(raw_caps)
+                raw_model = source.get("a2uiRendererDataModel")
+                if isinstance(raw_model, Mapping):
+                    extra_meta["a2ui.renderer_data_model"] = dict(raw_model)
         if context is None:
             identity = CallerIdentity(tenant_id=tenant) if tenant else None
-            return AgentContext(identity, cancellation_token=cancellation_token, metadata={"a2a": a2a})
+            return AgentContext(identity, cancellation_token=cancellation_token, metadata=extra_meta)
         identity = msgspec.structs.replace(context.identity, tenant_id=tenant) if tenant else context.identity
         return type(context)(
             identity,
@@ -1519,7 +1635,7 @@ class A2AService(StreamHostMixin):
             cancellation_token=cancellation_token,
             progress_reporter=context.progress_reporter,
             trace_context=context.trace_context,
-            metadata={**context.metadata, "a2a": a2a},
+            metadata={**context.metadata, **extra_meta},
         )
 
     @staticmethod

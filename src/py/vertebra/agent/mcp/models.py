@@ -32,6 +32,13 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.tasks import MCPTaskStore
 
 __all__ = [
+    "A2UI_A2A_EXTENSION",
+    "A2UI_DEFAULT_CATALOG_ID",
+    "A2UI_MCP_EXTENSION",
+    "A2UI_MIME_TYPE",
+    "A2UI_PROTOCOL_VERSION",
+    "A2UI_URI_PREFIX",
+    "CAPABILITY_REQUIRED",
     "HEADER_MISMATCH",
     "MCP_LOG_LEVELS",
     "MCP_PROTOCOL_VERSION",
@@ -73,6 +80,12 @@ MCP_SESSION_PROTOCOL_VERSION: str = "2025-11-25"
 SKILLS_EXTENSION: str = "io.modelcontextprotocol/skills"
 UI_EXTENSION: str = "io.modelcontextprotocol/ui"
 UI_MIME_TYPE: str = "text/html;profile=mcp-app"
+A2UI_PROTOCOL_VERSION: str = "1.0"
+A2UI_MCP_EXTENSION: str = "org.a2ui/ui"
+A2UI_MIME_TYPE: str = "application/a2ui+json"
+A2UI_A2A_EXTENSION: str = "https://a2ui.org/a2a-extension/a2ui/v1.0"
+A2UI_URI_PREFIX: str = "a2ui://"
+A2UI_DEFAULT_CATALOG_ID: str = "https://a2ui.org/catalogs/standard/v1.0"
 SESSION_ONLY_METHODS: frozenset[str] = frozenset(
     {
         "initialize",
@@ -84,6 +97,7 @@ SESSION_ONLY_METHODS: frozenset[str] = frozenset(
 )
 SESSION_CAPACITY_EXHAUSTED: int = -32000
 HEADER_MISMATCH: int = -32020
+CAPABILITY_REQUIRED: int = -32021
 UNSUPPORTED_PROTOCOL_VERSION: int = -32022
 
 type MCPTaskPromotion = bool | Literal["required"]
@@ -181,6 +195,12 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     """Optional sync or async callable authorizing resource subscription requests."""
     ui_mime_types: tuple[str, ...] | None = None
     """Explicit UI MIME policy. None enables Apps for registered UI resources, and an empty tuple disables it."""
+    a2ui_enabled: bool | None = None
+    """Explicit A2UI v1.0 policy. None enables org.a2ui/ui when A2UI resources or tools are registered."""
+    a2ui_catalog_ids: tuple[str, ...] = (A2UI_DEFAULT_CATALOG_ID,)
+    """Supported A2UI v1.0 component catalog URIs advertised in the org.a2ui/ui extension capability."""
+    a2ui_accept_inline_catalogs: bool = False
+    """Whether to advertise support for inline A2UI catalog definitions."""
     extensions: tuple["ExtensionBinding", ...] = ()
     """Explicitly installed MCP protocol extension bindings."""
     confirmation_timeout_seconds: float = 120.0
@@ -229,6 +249,9 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
         for mime in self.ui_mime_types or ():
             if not mime.strip():
                 raise ValueError("MCPConfig.ui_mime_types entries must be non-empty strings")
+        for catalog_id in self.a2ui_catalog_ids:
+            if not catalog_id.strip():
+                raise ValueError("MCPConfig.a2ui_catalog_ids entries must be non-empty strings")
 
 
 class MCPHttpRequest(FrozenBaseStruct, frozen=True, kw_only=True):

@@ -36,6 +36,7 @@ from vertebra.agent.core.jsonrpc import (
     JSONRPCException,
 )
 from vertebra.agent.core.schema import ToolAnnotations, ToolSpec, tool
+from vertebra.agent.live import GeminiLiveBridge, GeminiLiveConfig
 from vertebra.agent.mcp import (
     CONFIRMATION_TOKEN_META_KEY,
     MCPConfig,
@@ -66,6 +67,7 @@ from vertebra.framework._app import _make_handler_id
 from vertebra.framework._plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.di import DIContext, Provider, TypeDependency
 from vertebra.server._handler_spec import compile_handler_spec
+from vertebra.testing import AsyncTestClient
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -762,3 +764,53 @@ async def test_agent_plugin_mounts_mcp_server_facade_and_runs_lifespan(host: str
             assert resp.status_code == 200
             assert resp.json()["result"]["content"][0]["text"] == "us-central1"
         assert events == ["enter:billing-mcp", "exit:billing-mcp"]
+
+
+@pytest.mark.anyio
+async def test_agent_plugin_mounts_gemini_live_bridge_on_native_vertebra() -> None:
+    """AgentPluginConfig(live=GeminiLiveConfig(...)) constructs and mounts GeminiLiveBridge wired to plugin services."""
+
+    @tool(name="check_gate", description="Look up airport departure gate")
+    def check_gate(flight: str) -> dict[str, str]:
+        return {"flight": flight, "gate": "B12"}
+
+    live_config = GeminiLiveConfig(
+        path="/agent/live",
+        model="gemini-4-live",
+        api_key="server-only-live-key",
+    )
+    plugin = AgentPlugin(
+        AgentPluginConfig(
+            mcp=MCPConfig(server_name="live-plugin-mcp"),
+            live=live_config,
+        ),
+        tools=[check_gate],
+    )
+    assert isinstance(plugin.live_bridge, GeminiLiveBridge)
+    assert plugin.live_bridge.tool_registry is plugin.mcp_registry
+    assert plugin.live_bridge.runtime is plugin.runtime
+    assert plugin.live_bridge.confirmation_gate is plugin.runtime.confirmation_gate
+
+    setup_frame = plugin.live_bridge.build_setup_frame()
+    tool_names = [decl["name"] for decl in setup_frame["setup"]["tools"][0]["functionDeclarations"]]
+    assert "check_gate" in tool_names
+
+    app = Vertebra(plugins=[plugin])
+    assert app.state["live_bridge"] is plugin.live_bridge
+    assert app.dependency_context is not None
+    assert app.dependency_context.solve_sync(GeminiLiveBridge) is plugin.live_bridge
+
+    async with AsyncTestClient(app) as client:
+        http_resp = await client.get("/agent/live")
+        assert http_resp.status_code == 426
+        assert http_resp.headers.get("upgrade") == "websocket"
+
+    prebuilt = GeminiLiveBridge(GeminiLiveConfig(path="/custom/live", api_key="k2"))
+    prebuilt_plugin = AgentPlugin(AgentPluginConfig(mcp=None, live=prebuilt))
+    assert prebuilt_plugin.live_bridge is prebuilt
+    assert prebuilt.tool_registry is prebuilt_plugin.mcp_registry
+    assert prebuilt.runtime is prebuilt_plugin.runtime
+    prebuilt_app = Vertebra(plugins=[prebuilt_plugin])
+    async with AsyncTestClient(prebuilt_app) as client:
+        resp = await client.get("/custom/live")
+        assert resp.status_code == 426

@@ -1,0 +1,127 @@
+"""CLI commands for exporting Vertebra apps to external AI build targets (vtb ai export)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import click
+
+from vertebra.agent.aistudio.exporter import AIStudioRuntime, export_aistudio_app
+from vertebra.cli.plugin_registry import (
+    VertebraEnv,
+    VertebraGroup,
+    app_options,
+    command_app_options_provided,
+    resolve_command_env,
+)
+from vertebra.utils.serializers import format_json
+
+__all__ = (
+    "export",
+    "export_aistudio",
+)
+
+
+@click.group(cls=VertebraGroup)
+def export() -> None:
+    """Export Vertebra agent applications into turnkey external workspace bundles."""
+
+
+@export.command("aistudio")
+@click.argument("app_target", metavar="[APP]", required=False, default=None)
+@app_options
+@click.option(
+    "--runtime",
+    type=click.Choice(("python", "web"), case_sensitive=False),
+    default="web",
+    show_default=True,
+    help="Target Google AI Studio Build runtime (python for Python 3.12+, web for Node 22 + React + Vite)",
+)
+@click.option(
+    "--out",
+    "output_path",
+    type=click.Path(path_type=Path),
+    required=True,
+    help="Destination directory path or .zip archive path",
+)
+@click.option(
+    "--mocks/--no-mocks",
+    "include_mocks",
+    default=True,
+    show_default=True,
+    help="Include deterministic JSON Schema-derived tool mock fixtures",
+)
+@click.option(
+    "--force",
+    is_flag=True,
+    default=False,
+    help="Allow writing into an existing non-empty directory or overwriting an existing .zip archive",
+)
+@click.option(
+    "--name",
+    "app_name",
+    default=None,
+    help="Override the exported application display name",
+)
+@click.option(
+    "--description",
+    default=None,
+    help="Override the exported application description",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit export summary as JSON",
+)
+def export_aistudio(
+    ctx: click.Context,
+    app_target: str | None,
+    runtime: str,
+    output_path: Path,
+    include_mocks: bool,
+    force: bool,
+    app_name: str | None,
+    description: str | None,
+    as_json: bool,
+) -> None:
+    """Export a Vertebra application as a Google AI Studio Build directory or .zip bundle."""
+    if app_target is not None and command_app_options_provided(ctx):
+        msg = "Pass either positional APP or '--app'/'--app-dir', not both."
+        raise click.UsageError(msg)
+
+    env = VertebraEnv.from_env(app_target) if app_target is not None else resolve_command_env(ctx)
+    resolved_runtime = _coerce_runtime(runtime)
+
+    try:
+        result = export_aistudio_app(
+            env.app,
+            output_path,
+            runtime=resolved_runtime,
+            include_mocks=include_mocks,
+            force=force,
+            app_name=app_name,
+            description=description,
+        )
+    except (FileExistsError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(format_json(result.to_dict()))
+        return
+
+    click.echo(
+        f"Exported AI Studio ({result.runtime}) {result.format} to {result.output_path} "
+        f"({len(result.files)} files, {result.tool_count} tools)"
+    )
+
+
+def _coerce_runtime(raw: str) -> AIStudioRuntime:
+    normalized = raw.strip().lower()
+    if normalized == "python":
+        return "python"
+    if normalized == "web":
+        return "web"
+    msg = f"Unsupported AI Studio runtime {raw!r}; expected 'python' or 'web'."
+    raise click.UsageError(msg)

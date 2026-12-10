@@ -270,6 +270,38 @@ import {
 | `BrowserModelContext` | Type | W3C WebMCP `document.modelContext` / `navigator.modelContext` browser interface (`registerTool`, `unregisterTool`). |
 | `BrowserModelContextTool` | Type | Tool registration object passed to `modelContext.registerTool(tool, { signal })`. |
 
+### Agent Client Protocol (ACP)
+
+Import ACP primitives from `@vertebra/client` or `@vertebra/client/acp`:
+
+| Export | Kind | Description |
+| --- | --- | --- |
+| `ACPClient`, `ACPClientError` | Class | WebSocket ACP client (`protocolVersion: 1`) and protocol error preserving `code` and `data`. |
+| `ACP_PROTOCOL_VERSION`, `ACP_DEFAULT_CONNECT_TOKEN_PARAM` | Const | Wire version (`1`) and single-use connect-token query parameter (`"connect_token"`). |
+| `ACP_AUTH_REQUIRED`, `ACP_RESOURCE_NOT_FOUND`, `ACP_REQUEST_CANCELLED`, `ACP_UNSUPPORTED_PROTOCOL_VERSION` | Const | JSON-RPC error codes (`-32000`, `-32002`, `-32800`, `-32022`). |
+| `ACPClientOptions`, `ACPWebSocketLike`, `ACPProtocolErrorHandler` | Type | Endpoint, connect token, custom WebSocket, and malformed-frame handler options. |
+| `ACPInitializeOptions`, `ACPInitializeResult`, `ACPImplementationInfo`, `ACPAuthMethod`, `ACPAuthenticateResult`, `ACPAuthStatusResult` | Type | Handshake, peer identity, and authentication contracts. |
+| `ACPClientCapabilities`, `ACPAgentCapabilities`, `ACPFilesystemCapabilities`, `ACPMCPCapabilities`, `ACPPromptCapabilities`, `ACPSessionCapabilities`, `ACPMCPServerConfig` | Type | Client/agent capability flags and session MCP server configuration. |
+| `ACPNewSessionOptions`, `ACPLoadSessionOptions`, `ACPListSessionsOptions`, `ACPSessionResult`, `ACPSessionListResult`, `ACPSessionInfo` | Type | Session creation, replay, and listing contracts. |
+| `ACPSessionModesState`, `ACPSessionMode`, `ACPConfigOption`, `ACPConfigOptionValue`, `ACPSetConfigOptionResult`, `ACPAvailableCommand` | Type | Session modes, config options, and slash commands. |
+| `ACPPromptOptions`, `ACPPromptResult`, `ACPStopReason`, `ACPUsage`, `ACPContentBlock`, `ACPDiffContent`, `ACPToolCallContent`, `ACPToolCallLocation` | Type | Prompt execution, content blocks, tool calls, and token usage. |
+| `ACPSessionUpdate`, `ACPSessionUpdateKind`, `ACPUpdateHandler`, `ACPPlanEntry` | Type | Ordered `session/update` notifications and plan step entries. |
+| `ACPPermissionRequest`, `ACPPermissionOption`, `ACPPermissionOptionKind`, `ACPPermissionOutcome`, `ACPPermissionHandler` | Type | Mid-turn `session/request_permission` prompt and decision contracts. |
+
+### A2UI v1.0 Surface Processor
+
+Import A2UI v1.0 surface helpers from `@vertebra/client` or `@vertebra/client/agent`:
+
+| Export | Kind | Description |
+| --- | --- | --- |
+| `A2UISurfaceStore` | Class | Stateful A2UI v1.0 processor (`createSurface`, `updateComponents`, `updateDataModel`, `deleteSurface`) with catalog validation and reactive subscriptions. |
+| `A2UI_PROTOCOL_VERSION`, `A2UI_MCP_EXTENSION`, `A2UI_MIME_TYPE`, `A2UI_A2A_EXTENSION`, `A2UI_BASIC_CATALOG_ID`, `A2UI_STANDARD_CATALOG_IDS` | Const | A2UI v1.0 protocol, MCP/A2A extension, MIME, and standard catalog constants. |
+| `resolveA2UIBinding`, `resolveA2UIPointer`, `isA2UIPathBinding`, `createA2UIActionPayload` | Function | RFC 6901 `{"@path": ...}` data-model resolvers and user-action payload builder. |
+| `escapeA2UIText`, `projectA2UISurface`, `renderA2UISurfaceToHtml` | Function | HTML escaping, cycle-safe tree projection, and XSS-safe HTML rendering. |
+| `A2UISurfaceStoreOptions`, `A2UISurfaceState`, `A2UISurfaceStoreEvent`, `A2UISurfaceStoreListener`, `A2UIProcessResult` | Type | Store options, immutable surface snapshots, change events, and processing results. |
+| `A2UIMessage`, `A2UICreateSurfacePayload`, `A2UIUpdateComponentsPayload`, `A2UIUpdateDataModelPayload`, `A2UIDeleteSurfacePayload` | Type | Discriminated wire envelope types for A2UI v1.0 updates. |
+| `A2UIComponent`, `A2UIRenderNode`, `A2UIPathBinding`, `A2UIActionInput`, `A2UIError`, `A2UIErrorCode` | Type | Component nodes, render trees, path bindings, action inputs, and structured error codes. |
+
 ### Streaming, cancellation & WebMCP confirmation
 
 `AgentStreamClient.streamChat` reads the response as a WHATWG event stream: lines end with LF, CR, or CRLF, and consecutive `data:` lines join with a newline. Each event's data is parsed as JSON and passed to `onFrame`; data that is not JSON arrives as the raw string, and an event with an empty `data:` field arrives as `""`. A final event that the stream ends without terminating is still delivered. Aborting `signal` rejects the promise with `signal.reason`. The stream reader is released on every exit, including when `onFrame` throws.

@@ -25,6 +25,10 @@ from vertebra.agent.core.schema import (
 )
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import (
+    A2UI_DEFAULT_CATALOG_ID,
+    A2UI_MCP_EXTENSION,
+    A2UI_MIME_TYPE,
+    A2UI_URI_PREFIX,
     SUPPORTED_PROTOCOL_VERSIONS,
     UI_EXTENSION,
     UI_MIME_TYPE,
@@ -41,6 +45,7 @@ from vertebra.agent.mcp.transforms import (
 )
 from vertebra.agent.tools import build_tools
 from vertebra.typing import ImproperConfigurationError, ToolProvider
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
@@ -135,7 +140,7 @@ class ToolRegistry:
         self._sorted_prompts: tuple[PromptEntry, ...] | None = None
         self._template_patterns: dict[str, tuple[re.Pattern[str], tuple[str, ...]]] = {}
         self._compiled_templates: tuple[_CompiledTemplate, ...] | None = None
-        self._projections: dict[tuple[str, bool], tuple[ToolSpec, dict[str, Any]]] = {}
+        self._projections: dict[tuple[str, bool, bool], tuple[ToolSpec, dict[str, Any]]] = {}
         self._custom_schema_cache = schema_cache is not None
         self.schema_cache = schema_cache if schema_cache is not None else SchemaDigestCache()
         self.confirmation_gate = confirmation_gate
@@ -328,36 +333,113 @@ class ToolRegistry:
             capability_only=True,
         )
 
+    def has_a2ui_surface(self) -> bool:
+        """Return True when any effective A2UI resource, template, tool binding, or reserved tool exists."""
+        catalog = self._resolve_effective()
+        if any(uri.startswith(A2UI_URI_PREFIX) for uri in catalog.resources):
+            return True
+        if any(uri_t.startswith(A2UI_URI_PREFIX) for uri_t in catalog.resource_templates):
+            return True
+        return any(
+            name.startswith("a2ui_") or isinstance((spec.meta or {}).get(A2UI_MCP_EXTENSION), Mapping)
+            for name, (spec, _) in catalog.tools.items()
+        )
+
+    def a2ui_binding(
+        self,
+        *,
+        enabled: bool | None = None,
+        catalog_ids: Sequence[str] = (A2UI_DEFAULT_CATALOG_ID,),
+        accept_inline_catalogs: bool = False,
+        configured_mime_types: Sequence[str] | None = None,
+    ) -> ExtensionBinding | None:
+        """Project A2UI v1.0 ``org.a2ui/ui`` capability from explicit policy or registered A2UI surfaces."""
+        if enabled is False:
+            return None
+        if enabled is None:
+            has_configured_mime = configured_mime_types is not None and (
+                A2UI_MIME_TYPE in {_normalize_mime_type(mime) for mime in configured_mime_types}
+            )
+            if not has_configured_mime and not self.has_a2ui_surface():
+                return None
+        a2ui_mod = ensure_module("vertebra.agent.ui.a2ui")
+        return cast(
+            "ExtensionBinding",
+            a2ui_mod.build_a2ui_extension_binding(
+                catalog_ids=catalog_ids,
+                accept_inline_catalogs=accept_inline_catalogs,
+            ),
+        )
+
     @staticmethod
     def mcp_tool_visible(
-        spec: ToolSpec, *, apps_enabled: bool, hide_app_only: bool = True, audience: MCPAppAudience = "host"
+        spec: ToolSpec,
+        *,
+        apps_enabled: bool,
+        hide_app_only: bool = True,
+        audience: MCPAppAudience = "host",
+        a2ui_enabled: bool = False,
     ) -> bool:
-        """Apply Apps visibility to both listing and dispatch for a trusted audience.
+        """Apply SEP-1865 and A2UI visibility to both listing and dispatch for a trusted audience.
 
-        Hosts can discover and route tools for their model and App frames. An
-        application can supply the narrower audience after authenticating the
-        connection or frame. Peer capabilities alone do not authorize tools.
+        Hosts can discover and route tools for their model and UI frames. Reserved
+        ``a2ui_*`` tools are app-only and require an accepted ``org.a2ui/ui`` capability.
+        Peer capabilities alone do not authorize tools.
         """
-        visibility = _tool_ui_visibility(spec)
-        if audience == "app":
-            return apps_enabled and "app" in visibility
-        if audience == "model":
-            return "model" in visibility
-        if "model" in visibility:
+        if spec.name.startswith("a2ui_"):
+            if audience == "model":
+                return False
+            return a2ui_enabled
+
+        ui_vis = _explicit_ui_visibility(spec)
+        a2ui_vis = _explicit_a2ui_visibility(spec)
+        if ui_vis is None and a2ui_vis is None:
             return True
-        return "app" in visibility and (apps_enabled or not hide_app_only)
+        if a2ui_vis is None:
+            visibility = ui_vis if ui_vis is not None else frozenset({"app", "model"})
+            if audience == "app":
+                return apps_enabled and "app" in visibility
+            if audience == "model":
+                return "model" in visibility
+            if "model" in visibility:
+                return True
+            return "app" in visibility and (apps_enabled or not hide_app_only)
+        if ui_vis is None:
+            if audience == "app":
+                return a2ui_enabled and "app" in a2ui_vis
+            if audience == "model":
+                return "model" in a2ui_vis
+            if "model" in a2ui_vis:
+                return True
+            return "app" in a2ui_vis and (a2ui_enabled or not hide_app_only)
 
-    def project_mcp_tool(self, spec: ToolSpec, *, apps_enabled: bool) -> dict[str, Any]:
-        """Project a tool with canonical Apps metadata only for a compatible peer.
+        if audience == "app":
+            return (apps_enabled and "app" in ui_vis) or (a2ui_enabled and "app" in a2ui_vis)
+        if audience == "model":
+            return "model" in ui_vis or "model" in a2ui_vis
+        if "model" in ui_vis or "model" in a2ui_vis:
+            return True
+        return ("app" in ui_vis and (apps_enabled or not hide_app_only)) or (
+            "app" in a2ui_vis and (a2ui_enabled or not hide_app_only)
+        )
 
-        The mapping is stored per tool name and ``apps_enabled`` and returned again while the
-        same ``spec`` is registered. Callers copy it before mutating it.
+    def project_mcp_tool(
+        self,
+        spec: ToolSpec,
+        *,
+        apps_enabled: bool,
+        a2ui_enabled: bool = False,
+    ) -> dict[str, Any]:
+        """Project a tool with canonical SEP-1865 and A2UI metadata only for compatible peers.
+
+        The mapping is stored per tool name, ``apps_enabled``, and ``a2ui_enabled`` and
+        returned again while the same ``spec`` is registered. Callers copy it before mutating it.
         """
-        key = (spec.name, apps_enabled)
+        key = (spec.name, apps_enabled, a2ui_enabled)
         stored = self._projections.get(key)
         if stored is not None and stored[0] is spec:
             return stored[1]
-        item = _project_tool(spec, apps_enabled=apps_enabled)
+        item = _project_tool(spec, apps_enabled=apps_enabled, a2ui_enabled=a2ui_enabled)
         self._projections[key] = (spec, item)
         return item
 
@@ -371,6 +453,8 @@ class ToolRegistry:
         """Register a static resource descriptor with optional tags and enabled state."""
         if resource.uri.startswith("ui://") and _normalize_mime_type(resource.mimeType) == UI_MIME_TYPE:
             resource = msgspec.structs.replace(resource, mimeType=UI_MIME_TYPE)
+        elif resource.uri.startswith(A2UI_URI_PREFIX) and _normalize_mime_type(resource.mimeType) == A2UI_MIME_TYPE:
+            resource = msgspec.structs.replace(resource, mimeType=A2UI_MIME_TYPE)
         resolved_tags = _extract_component_tags(tags, resource, resource.meta)
         self._resources[resource.uri] = resource
         self._resource_tags[resource.uri] = resolved_tags
@@ -442,6 +526,11 @@ class ToolRegistry:
         """Register a dynamic URI template resource descriptor with optional tags and enabled state."""
         if template.uriTemplate.startswith("ui://") and _normalize_mime_type(template.mimeType) == UI_MIME_TYPE:
             template = msgspec.structs.replace(template, mimeType=UI_MIME_TYPE)
+        elif (
+            template.uriTemplate.startswith(A2UI_URI_PREFIX)
+            and _normalize_mime_type(template.mimeType) == A2UI_MIME_TYPE
+        ):
+            template = msgspec.structs.replace(template, mimeType=A2UI_MIME_TYPE)
         resolved_tags = _extract_component_tags(tags, template, template.meta)
         self._templates[template.uriTemplate] = template
         self._template_tags[template.uriTemplate] = resolved_tags
@@ -474,7 +563,7 @@ class ToolRegistry:
         return True
 
     def validate_ui_links(self, *, allowed_mime_types: Sequence[str] = (UI_MIME_TYPE,)) -> None:
-        """Verify all ``ui://`` resources and tool UI resource links resolve with allowed MIME types."""
+        """Verify all ``ui://`` and ``a2ui://`` resources and tool UI links resolve with allowed MIME types."""
         allowed = {_normalize_mime_type(mime) for mime in allowed_mime_types if mime.strip()}
         catalog = self._resolve_effective()
 
@@ -483,11 +572,19 @@ class ToolRegistry:
                 raise ImproperConfigurationError(
                     f"UI resource {res.uri!r} has disallowed mimeType {res.mimeType!r}; expected one of {tuple(allowed_mime_types)}"
                 )
+            if res.uri.startswith(A2UI_URI_PREFIX) and _normalize_mime_type(res.mimeType) != A2UI_MIME_TYPE:
+                raise ImproperConfigurationError(
+                    f"A2UI resource {res.uri!r} has disallowed mimeType {res.mimeType!r}; expected {A2UI_MIME_TYPE!r}"
+                )
 
         for tmpl in catalog.resource_templates.values():
             if tmpl.uriTemplate.startswith("ui://") and _normalize_mime_type(tmpl.mimeType) not in allowed:
                 raise ImproperConfigurationError(
                     f"UI resource template {tmpl.uriTemplate!r} has disallowed mimeType {tmpl.mimeType!r}; expected one of {tuple(allowed_mime_types)}"
+                )
+            if tmpl.uriTemplate.startswith(A2UI_URI_PREFIX) and _normalize_mime_type(tmpl.mimeType) != A2UI_MIME_TYPE:
+                raise ImproperConfigurationError(
+                    f"A2UI resource template {tmpl.uriTemplate!r} has disallowed mimeType {tmpl.mimeType!r}; expected {A2UI_MIME_TYPE!r}"
                 )
 
         for spec, _ in self.entries():
@@ -510,6 +607,34 @@ class ToolRegistry:
                     raise ImproperConfigurationError(
                         f"UI resource {raw_uri!r} referenced by tool {spec.name!r} has disallowed mimeType {target.mimeType!r}; expected one of {tuple(allowed_mime_types)}"
                     )
+
+            a2ui_meta = (spec.meta or {}).get(A2UI_MCP_EXTENSION)
+            if isinstance(a2ui_meta, Mapping):
+                if "visibility" in a2ui_meta and _read_ui_visibility(a2ui_meta["visibility"]) is None:
+                    msg = f"Tool {spec.name!r} specifies invalid A2UI visibility; expected model and/or app"
+                    raise ImproperConfigurationError(msg)
+                raw_a2ui_uri = a2ui_meta.get("resourceUri")
+                if raw_a2ui_uri is not None:
+                    if (
+                        not isinstance(raw_a2ui_uri, str)
+                        or not raw_a2ui_uri.startswith(A2UI_URI_PREFIX)
+                        or raw_a2ui_uri == A2UI_URI_PREFIX
+                    ):
+                        raise ImproperConfigurationError(
+                            f"Tool {spec.name!r} specifies invalid A2UI resourceUri {raw_a2ui_uri!r}; expected 'a2ui://...'"
+                        )
+                    a2ui_target: ResourceEntry | ResourceTemplateEntry | None = self.get_resource(raw_a2ui_uri)
+                    if a2ui_target is None:
+                        matched_a2ui = self.match_resource_template(raw_a2ui_uri)
+                        a2ui_target = matched_a2ui[0] if matched_a2ui is not None else None
+                    if a2ui_target is None:
+                        raise ImproperConfigurationError(
+                            f"Tool {spec.name!r} references missing A2UI resource {raw_a2ui_uri!r}"
+                        )
+                    if _normalize_mime_type(a2ui_target.mimeType) != A2UI_MIME_TYPE:
+                        raise ImproperConfigurationError(
+                            f"A2UI resource {raw_a2ui_uri!r} referenced by tool {spec.name!r} has disallowed mimeType {a2ui_target.mimeType!r}; expected {A2UI_MIME_TYPE!r}"
+                        )
 
     def list_resource_templates(
         self,
@@ -1419,8 +1544,8 @@ def _merge_annotations(target: dict[str, Any], source: Any) -> None:
         target[canonical] = value
 
 
-def _project_tool(spec: ToolSpec, *, apps_enabled: bool) -> dict[str, Any]:
-    """Build the MCP tool mapping for ``spec``."""
+def _project_tool(spec: ToolSpec, *, apps_enabled: bool, a2ui_enabled: bool = False) -> dict[str, Any]:
+    """Build the MCP tool mapping for ``spec`` preserving independent SEP-1865 and A2UI metadata."""
     item: dict[str, Any] = {
         "name": spec.name,
         "description": spec.description,
@@ -1435,12 +1560,15 @@ def _project_tool(spec: ToolSpec, *, apps_enabled: bool) -> dict[str, Any]:
     metadata = dict(spec.meta or {})
     ui = metadata.pop("ui", None)
     flat_uri = metadata.pop("ui/resourceUri", None)
+    a2ui = metadata.pop(A2UI_MCP_EXTENSION, None)
     if apps_enabled:
         ui_metadata = dict(ui) if isinstance(ui, Mapping) else {}
         if ui_metadata.get("resourceUri") is None and flat_uri is not None:
             ui_metadata["resourceUri"] = flat_uri
         if ui_metadata:
             metadata["ui"] = ui_metadata
+    if a2ui_enabled and isinstance(a2ui, Mapping) and a2ui:
+        metadata[A2UI_MCP_EXTENSION] = dict(a2ui)
     if metadata:
         item["_meta"] = metadata
     return item
@@ -1463,11 +1591,18 @@ def _read_ui_visibility(value: object) -> frozenset[str] | None:
     return None
 
 
-def _tool_ui_visibility(spec: ToolSpec) -> frozenset[str]:
+def _explicit_ui_visibility(spec: ToolSpec) -> frozenset[str] | None:
     ui = (spec.meta or {}).get("ui")
     if isinstance(ui, Mapping) and "visibility" in ui:
         return _read_ui_visibility(ui["visibility"]) or frozenset()
-    return frozenset({"app", "model"})
+    return None
+
+
+def _explicit_a2ui_visibility(spec: ToolSpec) -> frozenset[str] | None:
+    a2ui = (spec.meta or {}).get(A2UI_MCP_EXTENSION)
+    if isinstance(a2ui, Mapping) and "visibility" in a2ui:
+        return _read_ui_visibility(a2ui["visibility"]) or frozenset()
+    return None
 
 
 def _normalize_component_kind(kind: str) -> ComponentKind:

@@ -8,8 +8,9 @@ import sys
 import threading
 from collections.abc import AsyncIterator, Generator, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import anyio.to_thread
@@ -18,9 +19,21 @@ from click.testing import CliRunner
 
 from vertebra._vertebra import AsyncGcpIdTokenCache, GcpIdTokenSnapshot
 from vertebra.agent.core.context import AgentContext, CallerIdentity
-from vertebra.agent.core.schema import tool
+from vertebra.agent.core.schema import Tool, ToolAnnotations, tool
+from vertebra.agent.mcp.auth import MCPAuthPolicy, OAuthServerMetadata
 from vertebra.agent.mcp.client import mcp_request_headers
-from vertebra.agent.mcp.models import MCPConfig, ResourceEntry
+from vertebra.agent.mcp.models import (
+    UI_MIME_TYPE,
+    MCPConfig,
+    PromptArgument,
+    PromptEntry,
+    PromptMessage,
+    ResourceEntry,
+    TextContent,
+)
+from vertebra.agent.mcp.routes import MCPBindingsConfig
+from vertebra.agent.mcp.server import MCPServer
+from vertebra.agent.mcp.server_card import MCPServerCard
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.skills import Skill, SkillCatalog
 from vertebra.agent.mcp.stdio import run_stdio_server
@@ -34,11 +47,17 @@ from vertebra.agent.mcp.stdio_bridge import (
     _run_bridge_async,
     run_stdio_http_bridge,
 )
+from vertebra.agent.mcp.validator import (
+    A2UI_MCP_EXTENSION,
+    A2UI_MIME_TYPE,
+    validate_mcp_readiness,
+)
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.services import AgentServices
 from vertebra.cli import cli
 from vertebra.cli.ai import ai, mcp
 from vertebra.framework._app import Vertebra
+from vertebra.framework.security import AuthenticatedPrincipal
 from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -1173,3 +1192,478 @@ def test_vtb_mcp_serve_litestar_install_hint_version(monkeypatch: pytest.MonkeyP
     )
     assert result.exit_code == 0, result.output
     assert captured_kwargs["install_package"] == "litestar-mcp>=0.22.0"
+
+
+def _make_healthy_mcp_app() -> tuple[Vertebra, MCPServer]:
+    server = MCPServer("billing-mcp", version="1.2.3", instructions="Billing operations")
+
+    @server.tool(
+        name="lookup_invoice",
+        description="Look up an invoice by ID.",
+        annotations=ToolAnnotations(read_only=True, destructive=False, idempotent=True, open_world=False),
+        meta={
+            "ui": {"resourceUri": "ui://billing/invoice"},
+            A2UI_MCP_EXTENSION: {"resourceUri": "a2ui://billing/invoice"},
+        },
+    )
+    def lookup_invoice(invoice_id: str) -> dict[str, str]:
+        return {"invoice_id": invoice_id, "status": "paid"}
+
+    @server.tool(
+        name="fail_tool",
+        description="Always raises a ValueError to test error exit codes.",
+        annotations=ToolAnnotations(read_only=True, destructive=False, idempotent=True, open_world=False),
+    )
+    def fail_tool() -> str:
+        msg = "boom"
+        raise ValueError(msg)
+
+    server.registry.register_resource(
+        ResourceEntry(
+            uri="ui://billing/invoice",
+            name="invoice-ui",
+            description="Invoice HTML app",
+            mimeType=UI_MIME_TYPE,
+            reader=lambda: "<div>invoice</div>",
+        )
+    )
+    server.registry.register_resource(
+        ResourceEntry(
+            uri="a2ui://billing/invoice",
+            name="invoice-a2ui",
+            description="Invoice A2UI surface",
+            mimeType=A2UI_MIME_TYPE,
+            reader=lambda: '{"version":"1.0"}',
+        )
+    )
+    server.registry.register_prompt(
+        PromptEntry(
+            name="invoice_summary",
+            description="Summarize an invoice",
+            arguments=(PromptArgument(name="invoice_id", description="Invoice ID", required=True),),
+            getter=lambda invoice_id="inv-1": [
+                PromptMessage(role="user", content=TextContent(text=f"Summarize {invoice_id}"))
+            ],
+        )
+    )
+
+    auth_meta = OAuthServerMetadata(
+        issuer="https://auth.example.com",
+        token_endpoint="https://auth.example.com/oauth/token",
+        grant_types=("authorization_code",),
+        auth_methods=("client_secret_basic",),
+    )
+
+    def _verify(_token: str) -> AuthenticatedPrincipal:
+        return AuthenticatedPrincipal(sub="user-1", scopes=("billing:read",))
+
+    auth_policy = MCPAuthPolicy(
+        resource="https://api.example.com/mcp",
+        metadata=auth_meta,
+        verify_access=_verify,
+        scopes=("billing:read",),
+        tool_scopes={"lookup_invoice": ("billing:read",)},
+    )
+    bindings = MCPBindingsConfig(
+        authorization=auth_policy,
+        server_card=MCPServerCard(
+            name="com.example/billing-mcp",
+            version="1.2.3",
+            description="Billing MCP server",
+            public_url="https://api.example.com/mcp",
+        ),
+    )
+    aligned_server = MCPServer(
+        "com.example/billing-mcp",
+        version="1.2.3",
+        instructions="Billing operations",
+        registry=server.registry,
+        bindings=bindings,
+    )
+    plugin = AgentPlugin(AgentPluginConfig(mcp=aligned_server, mcp_bindings=bindings))
+    return Vertebra(plugins=[plugin]), aligned_server
+
+
+def test_validate_mcp_readiness_passes_healthy_server() -> None:
+    """validate_mcp_readiness returns ok=True with zero errors or warnings on a compliant server."""
+    _app, server = _make_healthy_mcp_app()
+    report = validate_mcp_readiness(server)
+    assert report.ok is True
+    assert report.errors == ()
+    assert report.warnings == ()
+    serialized = report.to_dict()
+    assert serialized["ok"] is True
+    assert serialized["server_name"] == "com.example/billing-mcp"
+    assert serialized["server_version"] == "1.2.3"
+    assert serialized["error_count"] == 0
+    assert serialized["warning_count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("bad_schema", "expected_code"),
+    [
+        pytest.param({"type": "string"}, "schema.root_not_object", id="non-object-root"),
+        pytest.param(
+            {"type": "object", "properties": {"pair": {"type": "array", "items": [{"type": "string"}]}}},
+            "schema.draft07_tuple_items",
+            id="draft07-tuple-items",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"node": {"$ref": "#/$defs/Missing"}}},
+            "schema.unresolved_ref",
+            id="unresolved-ref",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"count": {"type": "integer", "exclusiveMinimum": True}}},
+            "schema.invalid_numeric_bound",
+            id="draft04-bool-exclusive-min",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"kind": {"type": "bogus"}}},
+            "schema.invalid_type_keyword",
+            id="unknown-type",
+        ),
+    ],
+)
+def test_validate_mcp_readiness_detects_json_schema_2020_12_errors(
+    bad_schema: dict[str, Any],
+    expected_code: str,
+) -> None:
+    """validate_mcp_readiness reports JSON Schema 2020-12 structural errors on tool inputSchema."""
+    core = MCPCore(config=MCPConfig(server_name="schema-check", server_version="1.0.0"))
+    bad_tool = Tool(
+        lambda: "ok",
+        name="bad_schema_tool",
+        description="Has invalid schema.",
+        input_schema=bad_schema,
+        annotations=ToolAnnotations(read_only=True, destructive=False, idempotent=True, open_world=False),
+    )
+    core.registry.register_tool(bad_tool)
+    report = validate_mcp_readiness(core)
+    assert report.ok is False
+    codes = {finding.code for finding in report.errors}
+    assert expected_code in codes
+
+
+def test_validate_mcp_readiness_detects_oauth_ui_a2ui_identity_and_annotation_issues() -> None:
+    """validate_mcp_readiness surfaces OAuth, UI/A2UI link, identity, bounds, and annotation issues."""
+    core = MCPCore(config=MCPConfig(server_name="  ", server_version="1.0.0"))
+
+    @tool(
+        name="broken_tool",
+        description="x" * 1005,
+        annotations=ToolAnnotations(read_only=True, destructive=True),
+        meta={
+            "ui": {"resourceUri": "ui://missing/view"},
+            A2UI_MCP_EXTENSION: {"resourceUri": "a2ui://missing/surface"},
+        },
+    )
+    def broken_tool() -> str:
+        return "ok"
+
+    core.registry.register_tool(broken_tool)
+    core.registry.register_resource(
+        ResourceEntry(uri="a2ui://wrong/mime", name="bad-a2ui", mimeType="text/plain", reader=lambda: "{}")
+    )
+
+    fake_policy = SimpleNamespace(
+        resource="http://insecure.example.com/mcp",
+        resource_metadata_url="https://other.example.com/.well-known/oauth-protected-resource",
+        metadata=SimpleNamespace(issuer="http://issuer.example.com", token_endpoint="https://issuer.example.com/tok"),
+        tool_scopes={"ghost_tool": ("read",)},
+        metadata_documents=lambda: {
+            "/.well-known/oauth-protected-resource": {
+                "resource": "https://different.example.com/mcp",
+                "authorization_servers": ["http://insecure-auth.example.com"],
+            }
+        },
+    )
+    bindings = MCPBindingsConfig(authorization=cast("Any", fake_policy))
+    report = validate_mcp_readiness(core, bindings=bindings)
+    assert report.ok is False
+    error_codes = {finding.code for finding in report.errors}
+    warning_codes = {finding.code for finding in report.warnings}
+    assert "server.invalid_name" in error_codes
+    assert "tool.description_bounds" in error_codes
+    assert "tool.contradictory_annotations" in error_codes
+    assert "ui.missing_resource" in error_codes
+    assert "a2ui.missing_resource" in error_codes
+    assert "a2ui.invalid_mime_type" in error_codes
+    assert "oauth.invalid_resource" in error_codes
+    assert "oauth.non_https_endpoint" in error_codes
+    assert "oauth.resource_mismatch" in error_codes
+    assert "oauth.invalid_authorization_server" in error_codes
+    assert "oauth.unknown_tool_scope" in warning_codes
+
+
+def test_vtb_ai_mcp_validate_cli_pass_strict_and_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    """vtb ai mcp validate passes healthy apps, fails --strict on warnings, and fails on errors."""
+    healthy_app, _server = _make_healthy_mcp_app()
+
+    warn_plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="warn-app", server_version="1.0.0")))
+
+    @tool(name="unannotated_tool", description="Missing behavioral annotations.")
+    def unannotated_tool() -> str:
+        return "ok"
+
+    warn_plugin.mcp_registry.register_tool(unannotated_tool)
+    warn_app = Vertebra(plugins=[warn_plugin])
+
+    err_plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="err-app", server_version="1.0.0")))
+    err_app = Vertebra(plugins=[err_plugin])
+
+    @tool(
+        name="dangling_ui_tool",
+        description="References missing UI resource.",
+        annotations=ToolAnnotations(read_only=True, destructive=False, idempotent=True, open_world=False),
+        meta={"ui": {"resourceUri": "ui://not-registered"}},
+    )
+    def dangling_ui_tool() -> str:
+        return "ok"
+
+    err_plugin.mcp_registry.register_tool(dangling_ui_tool)
+
+    mod_name = "vertebra_test_mcp_validate_cli_mod"
+    fake_mod = ModuleType(mod_name)
+    fake_mod.__dict__["healthy_app"] = healthy_app
+    fake_mod.__dict__["warn_app"] = warn_app
+    fake_mod.__dict__["err_app"] = err_app
+    monkeypatch.setitem(sys.modules, mod_name, fake_mod)
+
+    runner = CliRunner()
+    ok_res = runner.invoke(cli, ["ai", "mcp", "validate", "--app", f"{mod_name}:healthy_app", "--strict", "--json"])
+    assert ok_res.exit_code == 0, ok_res.output
+    ok_payload = decode_json(ok_res.output)
+    assert ok_payload["ok"] is True
+    assert ok_payload["warning_count"] == 0
+
+    warn_pass = runner.invoke(cli, ["ai", "mcp", "validate", "--app", f"{mod_name}:warn_app"])
+    assert warn_pass.exit_code == 0, warn_pass.output
+    assert "PASS" in warn_pass.output
+
+    warn_strict = runner.invoke(cli, ["ai", "mcp", "validate", "--app", f"{mod_name}:warn_app", "--strict", "--json"])
+    assert warn_strict.exit_code == 1
+    warn_payload = decode_json(warn_strict.output)
+    assert warn_payload["warning_count"] >= 1
+
+    err_res = runner.invoke(cli, ["ai", "mcp", "validate", "--app", f"{mod_name}:err_app", "--json"])
+    assert err_res.exit_code == 1
+    err_payload = decode_json(err_res.output)
+    assert err_payload["ok"] is False
+    assert any(item["code"] == "ui.missing_resource" for item in err_payload["findings"])
+
+
+def test_vtb_ai_mcp_inspect_and_call_local_in_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """vtb ai mcp inspect and call execute locally via InMemoryMCPTransport with zero sockets."""
+    app, _server = _make_healthy_mcp_app()
+    mod_name = "vertebra_test_mcp_inspect_call_mod"
+    fake_mod = ModuleType(mod_name)
+    fake_mod.__dict__["app"] = app
+    monkeypatch.setitem(sys.modules, mod_name, fake_mod)
+
+    runner = CliRunner()
+    inspect_json = runner.invoke(cli, ["ai", "mcp", "inspect", "--app", f"{mod_name}:app", "--json"])
+    assert inspect_json.exit_code == 0, inspect_json.output
+    inspected = decode_json(inspect_json.output)
+    assert inspected["serverInfo"]["name"] == "com.example/billing-mcp"
+    assert "tools" in inspected["capabilities"]
+    assert any(item["name"] == "lookup_invoice" for item in inspected["tools"])
+    assert any(item["uri"] == "ui://billing/invoice" for item in inspected["resources"])
+    assert any(item["name"] == "invoice_summary" for item in inspected["prompts"])
+
+    inspect_text = runner.invoke(cli, ["ai", "mcp", "inspect", "--app", f"{mod_name}:app"])
+    assert inspect_text.exit_code == 0, inspect_text.output
+    assert "lookup_invoice" in inspect_text.output
+    assert "invoice_summary" in inspect_text.output
+
+    call_res = runner.invoke(
+        cli,
+        [
+            "ai",
+            "mcp",
+            "call",
+            "lookup_invoice",
+            "--app",
+            f"{mod_name}:app",
+            "--args",
+            '{"invoice_id": "inv-42"}',
+            "--json",
+        ],
+    )
+    assert call_res.exit_code == 0, call_res.output
+    call_payload = decode_json(call_res.output)
+    assert call_payload["isError"] is False
+    assert "inv-42" in call_res.output
+
+    bad_json = runner.invoke(
+        cli,
+        ["ai", "mcp", "call", "lookup_invoice", "--app", f"{mod_name}:app", "--args", "{not-json"],
+    )
+    assert bad_json.exit_code != 0
+    assert "Invalid JSON" in bad_json.output
+
+    non_obj_json = runner.invoke(
+        cli,
+        ["ai", "mcp", "call", "lookup_invoice", "--app", f"{mod_name}:app", "--args", '["list"]'],
+    )
+    assert non_obj_json.exit_code != 0
+    assert "JSON object" in non_obj_json.output
+
+    tool_err = runner.invoke(cli, ["ai", "mcp", "call", "fail_tool", "--app", f"{mod_name}:app"])
+    assert tool_err.exit_code != 0
+
+    conflict = runner.invoke(
+        cli,
+        ["ai", "mcp", "inspect", "--app", f"{mod_name}:app", "--url", "https://example.com/mcp"],
+    )
+    assert conflict.exit_code == 2
+
+
+@pytest.mark.parametrize(
+    ("host", "section_key", "url_key"),
+    [
+        pytest.param("claude", "mcpServers", "url", id="claude"),
+        pytest.param("cursor", "mcpServers", "url", id="cursor"),
+        pytest.param("gemini", "mcpServers", "httpUrl", id="gemini"),
+        pytest.param("vscode", "servers", "url", id="vscode"),
+    ],
+)
+def test_vtb_ai_mcp_install_dry_run_and_write_for_all_hosts(
+    tmp_path: Path,
+    host: str,
+    section_key: str,
+    url_key: str,
+) -> None:
+    """vtb ai mcp install supports --dry-run (no disk writes) and clean JSON merge for all four hosts."""
+    runner = CliRunner()
+    dry_target = tmp_path / f"{host}_dry.json"
+    dry_res = runner.invoke(
+        cli,
+        [
+            "ai",
+            "mcp",
+            "install",
+            "--host",
+            host,
+            "--name",
+            "billing",
+            "--url",
+            "https://api.example.com/mcp",
+            "--config-path",
+            str(dry_target),
+            "--dry-run",
+        ],
+    )
+    assert dry_res.exit_code == 0, dry_res.output
+    assert not dry_target.exists()
+    proposed = decode_json(dry_res.output)
+    assert proposed[section_key]["billing"][url_key] == "https://api.example.com/mcp"
+
+    write_target = tmp_path / f"{host}_config.json"
+    write_target.write_text(
+        f'{{"theme": "dark", "{section_key}": {{"existing": {{"command": "node", "args": ["srv.js"]}}}}}}\n',
+        encoding="utf-8",
+    )
+    write_res = runner.invoke(
+        cli,
+        [
+            "ai",
+            "mcp",
+            "install",
+            "--host",
+            host,
+            "--name",
+            "local-app",
+            "--app",
+            "billing_pkg:app",
+            "--config-path",
+            str(write_target),
+        ],
+    )
+    assert write_res.exit_code == 0, write_res.output
+    merged = decode_json(write_target.read_bytes())
+    assert merged["theme"] == "dark"
+    assert "existing" in merged[section_key]
+    entry = merged[section_key]["local-app"]
+    assert entry["command"] == "vtb"
+    assert entry["args"] == ["run", "billing_pkg:app", "--stdio"]
+    if host == "vscode":
+        assert entry["type"] == "stdio"
+
+
+def test_vtb_ai_mcp_install_command_and_mutual_exclusion(tmp_path: Path) -> None:
+    """vtb ai mcp install supports --command and rejects mutually exclusive target flags."""
+    runner = CliRunner()
+    cfg = tmp_path / "claude.json"
+    cmd_res = runner.invoke(
+        cli,
+        [
+            "ai",
+            "mcp",
+            "install",
+            "--host",
+            "claude",
+            "--name",
+            "custom-stdio",
+            "--command",
+            "uv run python server.py",
+            "--config-path",
+            str(cfg),
+            "--dry-run",
+        ],
+    )
+    assert cmd_res.exit_code == 0, cmd_res.output
+    parsed = decode_json(cmd_res.output)
+    assert parsed["mcpServers"]["custom-stdio"] == {"command": "uv", "args": ["run", "python", "server.py"]}
+
+    conflict = runner.invoke(
+        cli,
+        [
+            "ai",
+            "mcp",
+            "install",
+            "--host",
+            "claude",
+            "--url",
+            "https://api.example.com/mcp",
+            "--command",
+            "vtb run app:app --stdio",
+        ],
+    )
+    assert conflict.exit_code == 2
+
+
+def test_vtb_ai_mcp_inspect_and_call_remote_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """vtb ai mcp inspect --url and call --url dispatch through MCPClient(url) against a remote server."""
+    _app, server = _make_healthy_mcp_app()
+    seen_targets: list[Any] = []
+    real_mcp_client = importlib.import_module("vertebra.cli.ai.mcp").MCPClient
+
+    def _redirect_client(target: Any, **kwargs: Any) -> Any:
+        seen_targets.append(target)
+        return real_mcp_client(server if isinstance(target, str) else target, **kwargs)
+
+    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.mcp"), "MCPClient", _redirect_client)
+
+    runner = CliRunner()
+    inspect_res = runner.invoke(cli, ["ai", "mcp", "inspect", "--url", "https://remote.example.com/mcp", "--json"])
+    assert inspect_res.exit_code == 0, inspect_res.output
+    assert decode_json(inspect_res.output)["serverInfo"]["name"] == "com.example/billing-mcp"
+
+    call_res = runner.invoke(
+        cli,
+        [
+            "ai",
+            "mcp",
+            "call",
+            "lookup_invoice",
+            "--url",
+            "https://remote.example.com/mcp",
+            "--args",
+            '{"invoice_id": "inv-99"}',
+            "--json",
+        ],
+    )
+    assert call_res.exit_code == 0, call_res.output
+    assert "inv-99" in call_res.output
+    assert seen_targets == ["https://remote.example.com/mcp", "https://remote.example.com/mcp"]

@@ -27,7 +27,11 @@ from vertebra.agent.core.schema import (
 from vertebra.agent.mcp.context import MCPContext
 from vertebra.agent.mcp.controllers import UI_VISIBILITY_VALUES, infer_prompt_arguments
 from vertebra.agent.mcp.models import (
+    A2UI_MCP_EXTENSION,
+    A2UI_MIME_TYPE,
+    A2UI_URI_PREFIX,
     MCP_PROTOCOL_VERSION,
+    UI_MIME_TYPE,
     MCPConfig,
     PromptArgument,
     PromptEntry,
@@ -43,7 +47,7 @@ from vertebra.agent.mcp.stdio import run_stdio_server
 from vertebra.agent.mcp.transforms import ComponentTransform, NamespaceTransform
 from vertebra.agent.services import AgentServices
 from vertebra.framework._app import Vertebra
-from vertebra.utils.module_loader import import_string
+from vertebra.utils.module_loader import ensure_module, import_string
 
 if TYPE_CHECKING:
     from vertebra.agent.confirmation import ConfirmationGate
@@ -53,6 +57,7 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.proxy import MCPProxyServer
     from vertebra.agent.mcp.skills import MCPSkillsConfig, SkillCatalog
     from vertebra.agent.telemetry import AgentTelemetryRecorder
+    from vertebra.agent.ui.builder import Surface, SurfaceTemplate
     from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
 
 __all__ = ("MCPServer",)
@@ -193,6 +198,7 @@ class MCPServer:
         guards: Sequence[Any] = (),
         icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
         meta: Mapping[str, Any] | None = None,
+        ui: SurfaceTemplate | Surface | None = None,
         ui_resource_uri: str | None = None,
         ui_visibility: Sequence[str] | None = None,
         sync_to_thread: bool | None = None,
@@ -215,6 +221,7 @@ class MCPServer:
         guards: Sequence[Any] = (),
         icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
         meta: Mapping[str, Any] | None = None,
+        ui: SurfaceTemplate | Surface | None = None,
         ui_resource_uri: str | None = None,
         ui_visibility: Sequence[str] | None = None,
         sync_to_thread: bool | None = None,
@@ -222,7 +229,23 @@ class MCPServer:
         enabled: bool = True,
     ) -> Any:
         """Register a function as an MCP tool and return the original function unmodified."""
-        resolved_meta = _merge_ui_meta(meta, ui_resource_uri=ui_resource_uri, ui_visibility=ui_visibility)
+        surface_template = _resolve_surface_template(ui) if ui is not None else None
+        effective_visibility = (
+            ui_visibility
+            if ui_visibility is not None
+            else (surface_template.visibility if surface_template is not None else None)
+        )
+        effective_sep_uri = (
+            ui_resource_uri
+            if ui_resource_uri is not None
+            else (surface_template.fallback_uri if surface_template is not None else None)
+        )
+        resolved_meta = _merge_ui_meta(
+            meta,
+            ui_resource_uri=effective_sep_uri,
+            ui_visibility=effective_visibility,
+            surface_template=surface_template,
+        )
         resolved_icons = coerce_icons(icons)
         effective_sync = self.sync_to_thread if sync_to_thread is None else bool(sync_to_thread)
 
@@ -242,6 +265,13 @@ class MCPServer:
                 meta=resolved_meta,
                 sync_to_thread=effective_sync,
             )
+            if surface_template is not None:
+                self._register_surface_resources(
+                    surface_template,
+                    tool_name=tool_obj.spec.name,
+                    tags=tags,
+                    enabled=enabled,
+                )
             self.registry.register_tool(tool_obj, tags=tags, enabled=enabled)
             return target
 
@@ -813,6 +843,81 @@ class MCPServer:
             )
         )
 
+    def _register_surface_resources(
+        self,
+        surface_template: SurfaceTemplate,
+        *,
+        tool_name: str,
+        tags: Collection[str] | None,
+        enabled: bool,
+    ) -> None:
+        surface = surface_template.surface
+        a2ui_json = surface_template.to_a2ui_json()
+        sep_html = surface_template.to_sep1865_html()
+        res_title = surface.title or tool_name
+        a2ui_desc = surface.description or f"A2UI v1.0 surface for {tool_name}"
+        sep_desc = surface.description or f"SEP-1865 HTML fallback for {tool_name}"
+
+        def _read_a2ui(**_kwargs: Any) -> str:
+            return a2ui_json
+
+        def _read_sep(**_kwargs: Any) -> str:
+            return sep_html
+
+        if "{" in surface_template.uri and "}" in surface_template.uri:
+            self.registry.register_resource_template(
+                ResourceTemplateEntry(
+                    uriTemplate=surface_template.uri,
+                    name=f"{tool_name}_a2ui",
+                    title=res_title,
+                    description=a2ui_desc,
+                    mimeType=A2UI_MIME_TYPE,
+                    reader=_read_a2ui,
+                ),
+                tags=tags,
+                enabled=enabled,
+            )
+        else:
+            self.registry.register_resource(
+                ResourceEntry(
+                    uri=surface_template.uri,
+                    name=f"{tool_name}_a2ui",
+                    title=res_title,
+                    description=a2ui_desc,
+                    mimeType=A2UI_MIME_TYPE,
+                    reader=_read_a2ui,
+                ),
+                tags=tags,
+                enabled=enabled,
+            )
+
+        if "{" in surface_template.fallback_uri and "}" in surface_template.fallback_uri:
+            self.registry.register_resource_template(
+                ResourceTemplateEntry(
+                    uriTemplate=surface_template.fallback_uri,
+                    name=f"{tool_name}_ui",
+                    title=res_title,
+                    description=sep_desc,
+                    mimeType=UI_MIME_TYPE,
+                    reader=_read_sep,
+                ),
+                tags=tags,
+                enabled=enabled,
+            )
+        else:
+            self.registry.register_resource(
+                ResourceEntry(
+                    uri=surface_template.fallback_uri,
+                    name=f"{tool_name}_ui",
+                    title=res_title,
+                    description=sep_desc,
+                    mimeType=UI_MIME_TYPE,
+                    reader=_read_sep,
+                ),
+                tags=tags,
+                enabled=enabled,
+            )
+
     async def _rollback_startup(self) -> None:
         started_children = list(self._started_mounted)
         self._started_mounted.clear()
@@ -1072,11 +1177,22 @@ def _wrap_mounted_reader_lifespan(fn: Callable[..., Any], owner: MCPServer) -> C
     return _mounted_callable
 
 
+def _resolve_surface_template(ui: Any) -> SurfaceTemplate:
+    builder_mod = ensure_module("vertebra.agent.ui.builder")
+    if isinstance(ui, builder_mod.SurfaceTemplate):
+        return cast("SurfaceTemplate", ui)
+    if isinstance(ui, builder_mod.Surface):
+        return cast("SurfaceTemplate", builder_mod.Surface.template(f"{A2UI_URI_PREFIX}{ui.id}", ui))
+    msg = f"MCPServer.tool 'ui' must be a Surface or SurfaceTemplate; got {type(ui).__name__}"
+    raise TypeError(msg)
+
+
 def _merge_ui_meta(
     meta: Mapping[str, Any] | None,
     *,
     ui_resource_uri: str | None,
     ui_visibility: Sequence[str] | None,
+    surface_template: SurfaceTemplate | None = None,
 ) -> dict[str, Any] | None:
     validated_visibility: list[str] | None = None
     if ui_visibility is not None:
@@ -1102,6 +1218,15 @@ def _merge_ui_meta(
             ui_block["visibility"] = validated_visibility
         if ui_block:
             merged["ui"] = ui_block
+    if surface_template is not None:
+        raw_a2ui = merged.get(A2UI_MCP_EXTENSION)
+        a2ui_block: dict[str, Any] = dict(raw_a2ui) if isinstance(raw_a2ui, Mapping) else {}
+        a2ui_block["resourceUri"] = surface_template.uri
+        a2ui_block.setdefault("surfaceId", surface_template.surface.id)
+        a2ui_block.setdefault("catalogId", surface_template.surface.catalog_id)
+        if validated_visibility:
+            a2ui_block["visibility"] = validated_visibility
+        merged[A2UI_MCP_EXTENSION] = a2ui_block
     return merged or None
 
 

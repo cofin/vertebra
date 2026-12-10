@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from vertebra.agent.acp.service import ACPService
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.agent.core.sse_hub import StreamBody
+    from vertebra.agent.live.gemini import GeminiLiveBridge, GeminiLiveConfig
     from vertebra.server._discovery import DiscoveryDocument
 
 __all__ = [
@@ -79,6 +80,8 @@ class AgentPluginConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Mount only the A2A 0.3 slash-method protocol, without the optional A2A SDK."""
     acp: "ACPConfig | None" = None
     """Agent Client Protocol (ACP) configuration, or `None` to disable ACP endpoints."""
+    live: "GeminiLiveConfig | GeminiLiveBridge | None" = None
+    """Optional Gemini Live API WebSocket bridge configuration or pre-built bridge instance."""
     runtime: AgentRuntime | None = None
     """Pre-configured `AgentRuntime` instance executing multi-turn agent requests."""
     agent_base_path: str = "/agent"
@@ -189,6 +192,28 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             )
             self.acp_mount = acp_routes_mod.ACPMount(self.acp_service)
         self._acp_mounted_apps: list[Vertebra] = []
+        self.live_bridge: GeminiLiveBridge | None = None
+        if self.config.live is not None:
+            live_mod = ensure_module("vertebra.agent.live.gemini")
+            if isinstance(self.config.live, live_mod.GeminiLiveBridge):
+                bridge = cast("GeminiLiveBridge", self.config.live)
+                if bridge.tool_registry is None:
+                    bridge.tool_registry = self.mcp_registry
+                if bridge.runtime is None:
+                    bridge.runtime = self.runtime
+                self.live_bridge = bridge
+            else:
+                live_cfg = cast("GeminiLiveConfig", self.config.live)
+                if live_cfg.identity_source is None and self.config.identity_source is not None:
+                    live_cfg = msgspec.structs.replace(live_cfg, identity_source=self.config.identity_source)
+                self.live_bridge = live_mod.GeminiLiveBridge(
+                    config=live_cfg,
+                    tool_registry=self.mcp_registry,
+                    runtime=self.runtime,
+                    confirmation_gate=self.runtime.confirmation_gate,
+                    telemetry=recorder,
+                )
+        self._live_mounted_apps: list[Vertebra] = []
         self.chat_controller = AgentChatController(
             runtime=self.runtime,
             session_store=self.config.session_store,
@@ -251,6 +276,10 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             if self.acp_service.aclose not in app._shutdown_hooks:
                 app.on_shutdown(self.acp_service.aclose)
 
+        if self.live_bridge is not None and not any(mounted is app for mounted in self._live_mounted_apps):
+            self._live_mounted_apps.append(app)
+            app.mount(self.live_bridge.config.path, self.live_bridge, protocol="asgi")
+
     def mount_native(self, app: Vertebra) -> None:
         """Mount agent routes and discovery endpoints on native Vertebra app."""
         AgentServices.register(
@@ -298,6 +327,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             app_config.state["skill_catalog"] = self.skill_catalog
             app_config.state["a2a_service"] = self.a2a_service
             app_config.state["acp_service"] = self.acp_service
+            app_config.state["live_bridge"] = self.live_bridge
             app_config.state["agent_runtime"] = self.runtime
             app_config.state["agent_observability"] = self.observability
             app_config.state["agent_chat_controller"] = self.chat_controller
@@ -346,6 +376,11 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     type(self.acp_service),
                     Provider.value(self.acp_service, key=type(self.acp_service), scope="app"),
                 )
+            if self.live_bridge is not None:
+                app_config.dependencies.setdefault(
+                    type(self.live_bridge),
+                    Provider.value(self.live_bridge, key=type(self.live_bridge), scope="app"),
+                )
 
             self.chat_controller.mark_native_mount()
             app_config.route_handlers.extend(self._native_chat_routes())
@@ -384,6 +419,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             app_config.state["skill_catalog"] = self.skill_catalog
             app_config.state["a2a_service"] = self.a2a_service
             app_config.state["acp_service"] = self.acp_service
+            app_config.state["live_bridge"] = self.live_bridge
             app_config.state["agent_runtime"] = self.runtime
             app_config.state["agent_observability"] = self.observability
             app_config.state["agent_chat_controller"] = self.chat_controller
@@ -707,6 +743,25 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     shutdown = getattr(app_config, "on_shutdown", None)
                     if isinstance(shutdown, list):
                         shutdown.append(self.acp_service.aclose)
+
+        if self.live_bridge is not None:
+            live_asgi_decorator: Any = getattr(litestar_mod, "asgi", None)
+            if live_asgi_decorator is not None and callable(live_asgi_decorator):
+                live_path = normalized_path(self.live_bridge.config.path)
+                if live_path not in occupied:
+                    live_callable = self.live_bridge
+
+                    async def _litestar_live_asgi(scope: Any, receive: Any, send: Any) -> None:
+                        await live_callable(scope, receive, send)
+
+                    route_handlers.append(
+                        cast("Any", live_asgi_decorator)(
+                            live_path,
+                            is_mount=True,
+                            copy_scope=True,
+                            opt={"exclude_from_auth": True},
+                        )(_litestar_live_asgi)
+                    )
 
     def _mount_litestar_a2a(self, litestar: Any, app_config: Any) -> None:
         service = self.a2a_service
