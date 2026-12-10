@@ -204,7 +204,16 @@ from vertebra.agent.ui import Card, Metric, Surface
 mcp = MCPServer("inventory")
 
 
-@mcp.tool(ui=Surface.template("a2ui://inventory/stock", root=Card(id="root", title="Stock", children=(Metric(id="count", label="Available", value="42"),))))
+@mcp.tool(
+    ui=Surface.template(
+        "a2ui://inventory/stock",
+        root=Card(
+            id="root",
+            title="Stock",
+            children=(Metric(id="count", label="Available", value="42"),),
+        ),
+    )
+)
 async def check_stock(sku: str, ctx: MCPContext) -> dict[str, int | str]:
     await ctx.info(f"Checking stock for {sku}")
     return {"sku": sku, "available": 42}
