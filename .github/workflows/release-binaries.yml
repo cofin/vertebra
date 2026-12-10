@@ -12,7 +12,7 @@ jobs:
   build_ts:
     name: Build TypeScript client bundle
     runs-on: ubuntu-slim
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -35,7 +35,7 @@ jobs:
           path: |
             src/py/vertebra/server/_js/bundle/
             src/ts/vertebra-client/dist/
-          retention-days: 1
+          retention-days: 3
           compression-level: 6
           if-no-files-found: error
 
@@ -43,8 +43,6 @@ jobs:
     name: Build ${{ matrix.target }}
     needs: [build_ts]
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -125,10 +123,24 @@ jobs:
           path: dist/${{ matrix.bin_name }}
           retention-days: 7
 
+  upload_release:
+    name: Upload binaries to GitHub Release
+    needs: [build]
+    if: github.event_name == 'release'
+    runs-on: ubuntu-slim
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: vertebra-*
+          path: dist
+          merge-multiple: true
       - name: Upload to Release
-        if: github.event_name == 'release'
         uses: softprops/action-gh-release@v3
         with:
-          files: dist/${{ matrix.bin_name }}
+          files: dist/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

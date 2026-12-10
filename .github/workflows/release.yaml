@@ -12,7 +12,7 @@ jobs:
   validate_release_manifest:
     name: Validate release manifest
     runs-on: ubuntu-slim
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -96,7 +96,7 @@ jobs:
     name: Build TypeScript client bundle
     needs: validate_release_manifest
     runs-on: ubuntu-slim
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -119,7 +119,7 @@ jobs:
           path: |
             src/py/vertebra/server/_js/bundle/
             src/ts/vertebra-client/dist/
-          retention-days: 1
+          retention-days: 3
           compression-level: 6
           if-no-files-found: error
 
@@ -322,7 +322,7 @@ jobs:
     name: Build source distribution
     needs: [validate_release_manifest, build_ts]
     runs-on: ubuntu-slim
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
@@ -515,7 +515,7 @@ jobs:
     name: Check distribution metadata
     needs: [build_wheels, build_sdist, test_wheels]
     runs-on: ubuntu-slim
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -533,12 +533,25 @@ jobs:
       - name: Check distribution metadata
         run: uvx --from twine twine check --strict dist/*
 
-  upload_release:
-    name: Upload distribution bundles to GitHub Release
+  approve_release:
+    name: Approve release
     needs: [verify_dists]
     if: github.event_name == 'release'
     runs-on: ubuntu-slim
-    timeout-minutes: 10
+    timeout-minutes: 15
+    environment: release
+    steps:
+      - name: Confirm release approval
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: echo "Release ${RELEASE_TAG} approved for publishing."
+
+  upload_release:
+    name: Upload distribution bundles to GitHub Release
+    needs: [verify_dists, approve_release]
+    if: github.event_name == 'release'
+    runs-on: ubuntu-slim
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -602,10 +615,10 @@ jobs:
 
   upload_pypi:
     name: Publish vertebra-${{ matrix.package }} to PyPI
-    needs: [verify_dists]
+    needs: [verify_dists, approve_release]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       max-parallel: 6
