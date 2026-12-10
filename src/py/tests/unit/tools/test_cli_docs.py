@@ -64,9 +64,10 @@ def test_render_cli_reference_renders_all_vtb_commands_arguments_and_options_cle
         "#### `vtb ai models pull`",
         "#### `vtb ai models stage`",
         "#### `vtb ai models warm`",
-        "#### `vtb ai mcp bridge`",
-        "#### `vtb ai mcp serve`",
-        "#### `vtb workers run`",
+        "#### `vtb ai mcp list-tools`",
+        "#### `vtb ai acp connect`",
+        "#### `vtb ai bridge`",
+        "#### `vtb security routes`",
     ],
     ids=[
         "vtb-run",
@@ -84,9 +85,10 @@ def test_render_cli_reference_renders_all_vtb_commands_arguments_and_options_cle
         "vtb-ai-models-pull",
         "vtb-ai-models-stage",
         "vtb-ai-models-warm",
-        "vtb-ai-mcp-bridge",
-        "vtb-ai-mcp-serve",
-        "vtb-workers-run",
+        "vtb-ai-mcp-list-tools",
+        "vtb-ai-acp-connect",
+        "vtb-ai-bridge",
+        "vtb-security-routes",
     ],
 )
 def test_render_cli_reference_includes_command_heading(heading: str) -> None:

@@ -154,7 +154,9 @@ pg_cfg = PostgresAsyncConfig(
 
 
 @get("/health/db")
-async def db_health(db_session: TypeDependency[PostgresAsyncDriver]) -> dict[str, Any]:
+async def db_health(
+    db_session: TypeDependency[PostgresAsyncDriver],
+) -> dict[str, Any]:
     row = await db_session.select_one("SELECT 1 AS ok")
     return dict(row)
 

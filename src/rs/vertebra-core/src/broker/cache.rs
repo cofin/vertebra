@@ -21,6 +21,7 @@ const SHM_CACHE_HEADER_VERSION: u32 = 2;
 const SHM_CACHE_MAGIC: u32 = 0x4342_5456;
 const MAX_SHM_CACHE_CAPACITY: u32 = 1 << 20;
 const SHM_CACHE_PROBE_STEPS: usize = 16;
+const SHM_CACHE_MAX_BUSY_RETRIES: u32 = 64;
 const VAL_FLAG_ARENA: u32 = 1 << 9;
 
 const _: () = assert!(SHM_CACHE_MAGIC > MAX_SHM_CACHE_CAPACITY);
@@ -102,6 +103,7 @@ enum CacheSlotSnapshot {
     Tombstone {
         seq: u64,
     },
+    Busy,
     Unreadable,
     Occupied {
         seq: u64,
@@ -760,7 +762,7 @@ impl SharedCache {
                 if seq1 == last_odd_seq {
                     stuck_spins += 1;
                     if stuck_spins > 2048 {
-                        return CacheSlotSnapshot::Unreadable;
+                        return CacheSlotSnapshot::Busy;
                     }
                     if stuck_spins > 64 {
                         std::thread::yield_now();
@@ -1099,6 +1101,8 @@ impl SharedCache {
         let start_idx = (hash as usize) & mask;
         let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
 
+        let mut busy_retries = 0u32;
+
         for _attempt in 0..65_536 {
             if let Some(entry) = prepared
                 && !self.is_arena_entry_live(entry.ticket, value.len())
@@ -1112,6 +1116,7 @@ impl SharedCache {
             let expiry = ttl_ns.map(|ns| now.saturating_add(ns)).unwrap_or(0);
             let mut existing_match: Option<(usize, u64)> = None;
             let mut first_reusable: Option<(usize, u64)> = None;
+            let mut saw_busy = false;
 
             for step in 0..max_probes {
                 let idx = (start_idx + step) & mask;
@@ -1127,6 +1132,9 @@ impl SharedCache {
                         if first_reusable.is_none() {
                             first_reusable = Some((idx, seq));
                         }
+                    }
+                    CacheSlotSnapshot::Busy => {
+                        saw_busy = true;
                     }
                     CacheSlotSnapshot::Unreadable => {}
                     CacheSlotSnapshot::Occupied {
@@ -1150,6 +1158,16 @@ impl SharedCache {
                     }
                 }
             }
+
+            if existing_match.is_none() && saw_busy {
+                busy_retries += 1;
+                if busy_retries > SHM_CACHE_MAX_BUSY_RETRIES {
+                    return false;
+                }
+                Self::backoff_busy_writer(busy_retries);
+                continue;
+            }
+            busy_retries = 0;
 
             let (target_idx, expected_seq, is_eviction) = if let Some((idx, seq)) = existing_match {
                 (idx, seq, false)
@@ -1197,6 +1215,15 @@ impl SharedCache {
         false
     }
 
+    #[inline]
+    fn backoff_busy_writer(retry: u32) {
+        if retry <= 8 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     pub fn delete(&self, key: &[u8]) -> bool {
         if key.is_empty() || key.len() > SHM_CACHE_MAX_KEY_BYTES {
             return false;
@@ -1216,7 +1243,9 @@ impl SharedCache {
                 let slot = self.slot(idx);
                 match self.read_slot_snapshot(slot) {
                     CacheSlotSnapshot::Empty => return false,
-                    CacheSlotSnapshot::Tombstone { .. } | CacheSlotSnapshot::Unreadable => {}
+                    CacheSlotSnapshot::Tombstone { .. }
+                    | CacheSlotSnapshot::Busy
+                    | CacheSlotSnapshot::Unreadable => {}
                     CacheSlotSnapshot::Occupied {
                         seq,
                         key_hash,
@@ -1275,11 +1304,14 @@ impl SharedCache {
         let start_idx = (hash as usize) & mask;
         let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
 
+        let mut busy_retries = 0u32;
+
         for _attempt in 0..65_536 {
             let now = monotonic_now_ns();
             let expiry = ttl_ns.map(|ns| now.saturating_add(ns)).unwrap_or(0);
             let mut existing_expired: Option<(usize, u64)> = None;
             let mut first_reusable: Option<(usize, u64)> = None;
+            let mut saw_busy = false;
 
             for step in 0..max_probes {
                 let idx = (start_idx + step) & mask;
@@ -1295,6 +1327,9 @@ impl SharedCache {
                         if first_reusable.is_none() {
                             first_reusable = Some((idx, seq));
                         }
+                    }
+                    CacheSlotSnapshot::Busy => {
+                        saw_busy = true;
                     }
                     CacheSlotSnapshot::Unreadable => {}
                     CacheSlotSnapshot::Occupied {
@@ -1320,6 +1355,16 @@ impl SharedCache {
                     }
                 }
             }
+
+            if existing_expired.is_none() && saw_busy {
+                busy_retries += 1;
+                if busy_retries > SHM_CACHE_MAX_BUSY_RETRIES {
+                    return false;
+                }
+                Self::backoff_busy_writer(busy_retries);
+                continue;
+            }
+            busy_retries = 0;
 
             let (target_idx, expected_seq, is_eviction) = if let Some((idx, seq)) = existing_expired
             {
@@ -1399,7 +1444,9 @@ impl SharedCache {
             let slot = self.slot((start_idx + step) & mask);
             match self.read_slot_snapshot(slot) {
                 CacheSlotSnapshot::Empty => break,
-                CacheSlotSnapshot::Tombstone { .. } | CacheSlotSnapshot::Unreadable => {}
+                CacheSlotSnapshot::Tombstone { .. }
+                | CacheSlotSnapshot::Busy
+                | CacheSlotSnapshot::Unreadable => {}
                 CacheSlotSnapshot::Occupied {
                     key_hash,
                     expiry_ns,
@@ -1453,7 +1500,9 @@ impl SharedCache {
                 let slot = self.slot(idx);
                 match self.read_slot_snapshot(slot) {
                     CacheSlotSnapshot::Empty => return false,
-                    CacheSlotSnapshot::Tombstone { .. } | CacheSlotSnapshot::Unreadable => {}
+                    CacheSlotSnapshot::Tombstone { .. }
+                    | CacheSlotSnapshot::Busy
+                    | CacheSlotSnapshot::Unreadable => {}
                     CacheSlotSnapshot::Occupied {
                         seq,
                         key_hash,
@@ -1505,10 +1554,13 @@ impl SharedCache {
         let start_idx = (hash as usize) & mask;
         let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
 
+        let mut busy_retries = 0u32;
+
         for _attempt in 0..65_536 {
             let now = monotonic_now_ns();
             let mut existing_match: Option<(usize, u64)> = None;
             let mut first_reusable: Option<(usize, u64)> = None;
+            let mut saw_busy = false;
 
             for step in 0..max_probes {
                 let idx = (start_idx + step) & mask;
@@ -1524,6 +1576,9 @@ impl SharedCache {
                         if first_reusable.is_none() {
                             first_reusable = Some((idx, seq));
                         }
+                    }
+                    CacheSlotSnapshot::Busy => {
+                        saw_busy = true;
                     }
                     CacheSlotSnapshot::Unreadable => {}
                     CacheSlotSnapshot::Occupied {
@@ -1547,6 +1602,16 @@ impl SharedCache {
                     }
                 }
             }
+
+            if existing_match.is_none() && saw_busy {
+                busy_retries += 1;
+                if busy_retries > SHM_CACHE_MAX_BUSY_RETRIES {
+                    return Err(BrokerError::PoolExhausted);
+                }
+                Self::backoff_busy_writer(busy_retries);
+                continue;
+            }
+            busy_retries = 0;
 
             if let Some((idx, expected_seq)) = existing_match {
                 let slot = self.slot(idx);
@@ -1659,6 +1724,7 @@ impl SharedCache {
                 match self.read_slot_snapshot(slot) {
                     CacheSlotSnapshot::Empty
                     | CacheSlotSnapshot::Tombstone { .. }
+                    | CacheSlotSnapshot::Busy
                     | CacheSlotSnapshot::Unreadable => break,
                     CacheSlotSnapshot::Occupied {
                         seq,
@@ -2002,6 +2068,56 @@ mod tests {
             cache.slot(bucket).expiry_ns.load(Ordering::Acquire),
             orig_expiry
         );
+    }
+
+    #[test]
+    fn busy_slot_waits_for_writer_without_inserting_duplicate_key() {
+        let req_size = SharedCache::required_size(16, 0);
+        let region = ShmRegion::create(req_size).unwrap();
+        let cache = Arc::new(
+            SharedCache::from_region_at_offset(
+                Arc::new(region),
+                0,
+                16,
+                SHM_CACHE_MAX_VALUE_BYTES,
+                0,
+                true,
+            )
+            .unwrap(),
+        );
+
+        assert!(cache.set(b"counter", b"10", None));
+        let bucket = (SharedCache::compute_key_hash(b"counter") as usize) & 15;
+        let next_bucket = (bucket + 1) & 15;
+        let slot = cache.slot(bucket);
+        let seq = slot.seq.load(Ordering::Acquire);
+        let odd_seq = seq.wrapping_add(1);
+        slot.seq.store(odd_seq, Ordering::Release);
+
+        let unlocker_cache = Arc::clone(&cache);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            SharedCache::unlock_slot(unlocker_cache.slot(bucket), odd_seq);
+        });
+
+        assert_eq!(cache.incr(b"counter", 5).unwrap(), 15);
+        handle.join().unwrap();
+
+        assert_eq!(cache.get(b"counter").as_deref(), Some(&b"15"[..]));
+        assert_eq!(cache.slot(next_bucket).seq.load(Ordering::Acquire), 0);
+        assert!(!cache.add(b"counter", b"99", None, true));
+
+        let stuck_seq = cache.slot(bucket).seq.load(Ordering::Acquire);
+        let stuck_odd = stuck_seq.wrapping_add(1);
+        cache.slot(bucket).seq.store(stuck_odd, Ordering::Release);
+        assert_eq!(
+            cache.incr(b"counter", 1).err(),
+            Some(BrokerError::PoolExhausted)
+        );
+        assert!(!cache.set(b"counter", b"20", None));
+        assert!(!cache.add(b"counter", b"20", None, true));
+        assert_eq!(cache.slot(next_bucket).seq.load(Ordering::Acquire), 0);
+        SharedCache::unlock_slot(cache.slot(bucket), stuck_odd);
     }
 
     #[test]

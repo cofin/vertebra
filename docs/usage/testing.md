@@ -336,7 +336,9 @@ async def echo_ws_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 return
     headers = dict(scope.get("headers", ()))
     if headers.get(b"authorization") != b"Bearer test-token-placeholder":
-        await send({"type": "websocket.close", "code": 4401, "reason": "unauthenticated"})
+        await send(
+            {"type": "websocket.close", "code": 4401, "reason": "unauthenticated"}
+        )
         return
     requested = scope.get("subprotocols", [])
     chosen = "vertebra.echo.v1" if "vertebra.echo.v1" in requested else None

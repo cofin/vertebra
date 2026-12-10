@@ -178,6 +178,7 @@ def test_server_binary_builder_targets_python_fallback_macos_and_repair(
         builder.select_build_python(static_py)
 
     recorded_cargo: dict[str, object] = {}
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
     built_exe = tmp_path / "src" / "rs" / "target" / linux_target.rust_target / "release" / "vertebra-server"
     built_exe.parent.mkdir(parents=True)
     built_exe.write_bytes(b"ELF-SERVER")

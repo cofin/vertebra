@@ -225,7 +225,9 @@ if (typeof increment !== "function") {
 }
 increment();
 
-const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+const worker = new Worker(new URL("./worker.ts", import.meta.url), {
+  type: "module",
+});
 try {
   type Reply = { previous: number; isolated: boolean };
   const reply = await new Promise<Reply>((resolve, reject) => {
