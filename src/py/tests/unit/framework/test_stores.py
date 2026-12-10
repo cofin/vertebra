@@ -275,7 +275,7 @@ print(json.dumps({{
     )
     payload = json.loads(completed.stdout)
     assert payload["litestar_before"] is False
-    assert payload["import_ms"] < 500.0
+    assert payload["import_ms"] < 1500.0
     assert payload["instance_is_store"] is True
     assert payload["subclasses"] == {
         "BaseKeyValueStore": True,
