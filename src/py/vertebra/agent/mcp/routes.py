@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import anyio
@@ -21,7 +21,12 @@ from vertebra.agent.core._async import aclose_quietly
 from vertebra.agent.core._validation import cors_allow_origin, match_allowed_host, origin_allowed
 from vertebra.agent.core.context import AgentContext, LoweredHeaders, enter_request_task
 from vertebra.agent.core.identity import resolve_caller_identity
-from vertebra.agent.core.schema import Tool, ToolExposure
+from vertebra.agent.core.schema import Tool, ToolExposure, ToolSpec
+from vertebra.agent.mcp.auth import (
+    extract_missing_scopes,
+    format_bearer_challenge,
+    insufficient_scope_response,
+)
 from vertebra.agent.mcp.client import MCP_NAME_FIELDS, decode_mcp_header_value
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig, MCPHttpRequest, MCPHttpResponse
 from vertebra.agent.mcp.registry import ToolRegistry
@@ -32,13 +37,14 @@ from vertebra.agent.mcp.server_card import (
     MCPServerCard,
     discovery_document,
 )
-from vertebra.agent.mcp.service import CACHEABLE_METHODS, MCPCore
+from vertebra.agent.mcp.service import CACHEABLE_METHODS, PERMISSION_DENIED, MCPCore
 from vertebra.agent.mcp.webmcp import build_webmcp_manifest
 from vertebra.framework._router import Route
 from vertebra.server._discovery import DiscoveryDocument
 from vertebra.utils.module_loader import MissingDependencyError, import_optional
 from vertebra.utils.portal import Portal, PortalProvider
-from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.validation import FrozenDict, validate_https_url
 
 if TYPE_CHECKING:
     from vertebra.agent.core.context import CallerIdentity
@@ -63,10 +69,27 @@ _logger = logging.getLogger(__name__)
 
 
 class MCPBindingsConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Opt into public static discovery and HTTP bearer authorization."""
+    """Opt into public static discovery, HTTP bearer authorization, and per-tool scope step-up."""
 
     server_card: MCPServerCard | None = None
     authorization: MCPAuthPolicy | None = None
+    tool_scopes: Mapping[str, Sequence[str]] | None = None
+    resource_metadata_url: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate optional RFC 9728 metadata URL and normalize per-tool scope mappings."""
+        if self.resource_metadata_url is not None:
+            validate_https_url(self.resource_metadata_url, label="MCPBindingsConfig.resource_metadata_url")
+        if self.tool_scopes is not None:
+            normalized: dict[str, tuple[str, ...]] = {}
+            for tool_name, raw_scopes in self.tool_scopes.items():
+                if not tool_name.strip():
+                    raise ValueError("MCPBindingsConfig.tool_scopes requires non-empty tool names")
+                scope_tuple = (raw_scopes,) if isinstance(raw_scopes, str) else tuple(raw_scopes)
+                if scope_tuple:
+                    format_bearer_challenge(scope=scope_tuple)
+                normalized[tool_name] = tuple(dict.fromkeys(scope_tuple))
+            msgspec.structs.force_setattr(self, "tool_scopes", FrozenDict(normalized))
 
 
 def build_well_known_mcp_document(
@@ -337,21 +360,26 @@ class MCPHttpHandler:
         """
         origin = None
         lower = headers if type(headers) is LoweredHeaders else LoweredHeaders.from_pairs(headers.items())
-        if (policy := self.bindings.authorization) is not None and method.upper() != "OPTIONS":
+        upper_method = method.upper()
+        policy = self.bindings.authorization
+        request_host = lower.get("host")
+        request_origin = lower.get("origin")
+        config = self.service.config
+        host_origin_ok = (
+            "host" not in lower.duplicates
+            and match_allowed_host(request_host, config.allowed_hosts)
+            and "origin" not in lower.duplicates
+            and origin_allowed(request_origin, request_host, config.allowed_origins)
+        )
+        resolved_origin = (
+            cors_allow_origin(request_origin, request_host, config)
+            if host_origin_ok and request_origin is not None
+            else None
+        )
+        if policy is not None and upper_method != "OPTIONS":
             if "authorization" in lower.duplicates:
                 lower = lower.without("authorization")
-            request_host = lower.get("host")
-            request_origin = lower.get("origin")
-            config = self.service.config
-            if (
-                "host" not in lower.duplicates
-                and match_allowed_host(request_host, config.allowed_hosts)
-                and "origin" not in lower.duplicates
-                and origin_allowed(request_origin, request_host, config.allowed_origins)
-            ):
-                resolved_origin = (
-                    cors_allow_origin(request_origin, request_host, config) if request_origin is not None else None
-                )
+            if host_origin_ok:
                 authorized = await policy.authorize(lower, validated_origin=resolved_origin)
                 if isinstance(authorized, MCPHttpResponse):
                     return authorized
@@ -360,12 +388,20 @@ class MCPHttpHandler:
                 else:
                     context.identity = authorized
                 origin = resolved_origin if resolved_origin and resolved_origin != "*" else None
+        if upper_method == "POST" and host_origin_ok and body:
+            step_up = self._check_tool_call_scopes(body, context, policy, resolved_origin)
+            if step_up is not None:
+                return step_up
         http_request = MCPHttpRequest(method=method, path=path, headers=lower, body=body, context=context)
         response = (
             await self.service.handle(http_request, adopt_context=True)
             if adopt_context
             else await self.service.handle(http_request)
         )
+        if upper_method == "POST" and host_origin_ok and response.status == 200 and response.stream is None:
+            translated = self._translate_permission_scope_error(response, context, policy, resolved_origin)
+            if translated is not None:
+                return translated
         if origin is not None:
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Access-Control-Expose-Headers"] = (
@@ -392,11 +428,96 @@ class MCPHttpHandler:
         if self.bindings.authorization is not None or not self.config.tools_enabled:
             return []
         registry = self.service.registry
+        scoped_tools = self.bindings.tool_scopes or {}
         return [
             tool
             for spec, tool in registry.entries(exposure=exposure)
-            if not spec.guards and registry.mcp_tool_visible(spec, apps_enabled=False)
+            if not spec.guards and spec.name not in scoped_tools and registry.mcp_tool_visible(spec, apps_enabled=False)
         ]
+
+    def _check_tool_call_scopes(
+        self,
+        body: bytes,
+        context: AgentContext | None,
+        policy: MCPAuthPolicy | None,
+        resolved_origin: str | None,
+    ) -> MCPHttpResponse | None:
+        if b"tools/call" not in body:
+            return None
+        try:
+            decoded = decode_json(body)
+        except (ValueError, msgspec.DecodeError):
+            return None
+        if type(decoded) is not dict or decoded.get("method") != "tools/call":
+            return None
+        params = decoded.get("params")
+        if not isinstance(params, Mapping):
+            return None
+        tool_name = params.get("name")
+        if not isinstance(tool_name, str) or not tool_name:
+            return None
+        is_authenticated = policy is not None or (context is not None and context.identity.is_authenticated)
+        extra_scopes: list[str] = []
+        binding_scopes = self.bindings.tool_scopes
+        has_binding_scope = binding_scopes is not None and tool_name in binding_scopes
+        if binding_scopes is not None and tool_name in binding_scopes:
+            extra_scopes.extend(binding_scopes[tool_name])
+        spec = self.service.registry.get_spec(tool_name)
+        if spec is not None and "mcp" in spec.exposure:
+            extra_scopes.extend(_extract_tool_spec_scopes(spec, authenticated=is_authenticated))
+        if policy is not None:
+            needed = policy.required_scopes_for_tool(tool_name, extra_scopes=extra_scopes)
+            if not needed:
+                return None
+            caller_scopes = set(context.identity.scopes) if context is not None else set()
+            if not set(needed).issubset(caller_scopes):
+                return policy.step_up_challenge(needed, origin=resolved_origin)
+            return None
+        if not extra_scopes or not (is_authenticated or has_binding_scope):
+            return None
+        deduped = tuple(dict.fromkeys(extra_scopes))
+        caller_scopes = set(context.identity.scopes) if context is not None else set()
+        if not set(deduped).issubset(caller_scopes):
+            return insufficient_scope_response(
+                deduped,
+                resource_metadata=self.bindings.resource_metadata_url,
+                origin=resolved_origin,
+            )
+        return None
+
+    def _translate_permission_scope_error(
+        self,
+        response: MCPHttpResponse,
+        context: AgentContext | None,
+        policy: MCPAuthPolicy | None,
+        resolved_origin: str | None,
+    ) -> MCPHttpResponse | None:
+        if b"Missing required scopes:" not in response.body:
+            return None
+        if policy is None and (context is None or not context.identity.is_authenticated):
+            return None
+        try:
+            decoded = decode_json(response.body)
+        except (ValueError, msgspec.DecodeError):
+            return None
+        if type(decoded) is not dict:
+            return None
+        error = decoded.get("error")
+        if not isinstance(error, Mapping) or error.get("code") != PERMISSION_DENIED:
+            return None
+        message = error.get("message")
+        if not isinstance(message, str):
+            return None
+        missing = extract_missing_scopes(message)
+        if not missing:
+            return None
+        if policy is not None:
+            return policy.step_up_challenge(missing, origin=resolved_origin)
+        return insufficient_scope_response(
+            missing,
+            resource_metadata=self.bindings.resource_metadata_url,
+            origin=resolved_origin,
+        )
 
     def _manifest_documents(self) -> list[DiscoveryDocument]:
         documents = []
@@ -439,7 +560,17 @@ class AsgiMCPApp:
         receive: Callable[..., Any],
         send: Callable[..., Any],
     ) -> None:
-        """Handle an ASGI HTTP request and write the response to ``send``."""
+        """Handle an ASGI HTTP request or lifespan event and write the response to ``send``."""
+        scope_type = scope.get("type") if hasattr(scope, "get") else None
+        if scope_type == "lifespan":
+            while True:
+                message = await receive()
+                msg_type = message.get("type") if isinstance(message, Mapping) else None
+                if msg_type == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif msg_type == "lifespan.shutdown":
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
         method = str(scope.get("method", "POST") if hasattr(scope, "get") else scope["method"]).upper()
         path = str(scope.get("path", self.config.path) if hasattr(scope, "get") else scope["path"])
         headers = self._extract_scope_headers(scope)
@@ -815,6 +946,44 @@ class WsgiMCPApp:
 type _HttpResponse = tuple[int, dict[str, str], bytes | StreamBody]
 
 _MANIFEST_HEADERS = (("Cache-Control", "public, max-age=60"),)
+
+
+def _extract_tool_spec_scopes(spec: ToolSpec, *, authenticated: bool) -> tuple[str, ...]:
+    """Collect declared per-tool required OAuth scopes from a ``ToolSpec`` and its guards."""
+    collected: list[str] = []
+    direct = getattr(spec, "required_scopes", None)
+    collected.extend(_coerce_scope_items(direct))
+    if isinstance(spec.meta, Mapping):
+        for key in ("required_scopes", "requiredScopes", "scopes"):
+            if key in spec.meta:
+                collected.extend(_coerce_scope_items(spec.meta[key]))
+        auth_meta = spec.meta.get("auth")
+        if isinstance(auth_meta, Mapping):
+            for key in ("required_scopes", "requiredScopes", "scopes"):
+                if key in auth_meta:
+                    collected.extend(_coerce_scope_items(auth_meta[key]))
+    for guard in spec.guards:
+        guard_scopes = getattr(guard, "required_scopes", None)
+        if not guard_scopes:
+            continue
+        guard_name = type(guard).__name__
+        if not authenticated and guard_name in {"RequireAuthenticated", "BearerAuthGuard"}:
+            continue
+        collected.extend(_coerce_scope_items(guard_scopes))
+    return tuple(dict.fromkeys(collected))
+
+
+def _coerce_scope_items(raw: Any) -> tuple[str, ...]:
+    """Normalize scope declarations from strings, sets, or sequences deterministically."""
+    if raw is None or isinstance(raw, (bytes, bytearray, Mapping)):
+        return ()
+    if isinstance(raw, str):
+        return tuple(part for part in raw.split() if part)
+    if isinstance(raw, (set, frozenset)):
+        return tuple(sorted(str(item) for item in raw if isinstance(item, str) and item))
+    if isinstance(raw, Sequence):
+        return tuple(str(item) for item in raw if isinstance(item, str) and item)
+    return ()
 
 
 def _copy_context(

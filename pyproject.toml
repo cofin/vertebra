@@ -114,6 +114,9 @@ datafusion = [
 numpy = [
     "numpy>=1.26",
 ]
+oauth = [
+    "pyjwt[crypto]>=2.10.1",
+]
 opentelemetry = [
     "opentelemetry-api>=1.28.0",
 ]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
-from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 from wsgiref.simple_server import make_server
@@ -24,8 +24,10 @@ from vertebra.agent.core.schema import (
     coerce_icons,
     strip_docstring_sections,
 )
+from vertebra.agent.mcp.context import MCPContext
 from vertebra.agent.mcp.controllers import UI_VISIBILITY_VALUES, infer_prompt_arguments
 from vertebra.agent.mcp.models import (
+    MCP_PROTOCOL_VERSION,
     MCPConfig,
     PromptArgument,
     PromptEntry,
@@ -33,20 +35,25 @@ from vertebra.agent.mcp.models import (
     ResourceTemplateEntry,
     coerce_mcp_icons,
 )
-from vertebra.agent.mcp.registry import ToolRegistry
+from vertebra.agent.mcp.openapi import build_openapi_tools
+from vertebra.agent.mcp.registry import ComponentKind, ToolRegistry
 from vertebra.agent.mcp.routes import AsgiMCPApp, MCPBindingsConfig, MCPHttpHandler, WsgiMCPApp
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.stdio import run_stdio_server
+from vertebra.agent.mcp.transforms import ComponentTransform, NamespaceTransform
 from vertebra.agent.services import AgentServices
 from vertebra.framework._app import Vertebra
-from vertebra.utils.module_loader import import_optional
+from vertebra.utils.module_loader import import_string
 
 if TYPE_CHECKING:
     from vertebra.agent.confirmation import ConfirmationGate
     from vertebra.agent.core.context import AgentContext
+    from vertebra.agent.mcp.client import MCPMode
     from vertebra.agent.mcp.middleware import MCPMiddleware
+    from vertebra.agent.mcp.proxy import MCPProxyServer
     from vertebra.agent.mcp.skills import MCPSkillsConfig, SkillCatalog
     from vertebra.agent.telemetry import AgentTelemetryRecorder
+    from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
 
 __all__ = ("MCPServer",)
 
@@ -81,6 +88,9 @@ class MCPServer:
         telemetry: AgentTelemetryRecorder | None = None,
         skill_catalog: SkillCatalog | MCPSkillsConfig | None = None,
         confirmation_gate: ConfirmationGate | None = None,
+        include_tags: Collection[str] | None = None,
+        exclude_tags: Collection[str] | None = None,
+        transforms: Sequence[ComponentTransform] = (),
     ) -> None:
         if config is None:
             resolved_config = MCPConfig(
@@ -101,15 +111,21 @@ class MCPServer:
         self.config: MCPConfig = resolved_config
         self.bindings: MCPBindingsConfig | None = bindings
         self.sync_to_thread: bool = bool(sync_to_thread)
-        self.registry: ToolRegistry = (
-            registry
-            if registry is not None
-            else ToolRegistry(
+        if registry is not None:
+            self.registry: ToolRegistry = registry
+            if include_tags is not None or exclude_tags is not None:
+                self.registry.set_tag_filters(include_tags=include_tags, exclude_tags=exclude_tags)
+            for transform in transforms:
+                self.registry.add_transform(transform)
+        else:
+            self.registry = ToolRegistry(
                 confirmation_gate=confirmation_gate,
                 infer_http_method_annotations=resolved_config.infer_http_method_annotations,
+                include_tags=include_tags,
+                exclude_tags=exclude_tags,
+                transforms=transforms,
             )
-        )
-        self.core: MCPCore = MCPCore(
+        composable_core = _ComposableMCPCore(
             config=resolved_config,
             registry=self.registry,
             telemetry=telemetry,
@@ -117,11 +133,16 @@ class MCPServer:
             confirmation_gate=confirmation_gate,
             middleware=middleware,
         )
+        self._composable_core: _ComposableMCPCore = composable_core
+        self.core: MCPCore = composable_core
         self.http_handler: MCPHttpHandler = MCPHttpHandler(self.core, bindings=bindings)
         self._lifespan: _LifespanFactory | None = lifespan
         self._lifespan_cm: AbstractAsyncContextManager[Any] | None = None
         self._lifespan_state: Any = None
         self._started: bool = False
+        self._mounted_servers: list[MCPServer] = []
+        self._started_mounted: list[MCPServer] = []
+        self._closers: list[Callable[[], Any]] = []
 
     @property
     def name(self) -> str:
@@ -150,8 +171,8 @@ class MCPServer:
 
     @property
     def has_lifespan(self) -> bool:
-        """Return True when a lifespan async context manager is configured."""
-        return self._lifespan is not None
+        """Return True when this server or any mounted child server configures a lifespan."""
+        return self._lifespan is not None or any(child.has_lifespan for child in self._mounted_servers)
 
     @overload
     def tool[F: Callable[..., Any]](self, fn: F) -> F: ...
@@ -175,6 +196,8 @@ class MCPServer:
         ui_resource_uri: str | None = None,
         ui_visibility: Sequence[str] | None = None,
         sync_to_thread: bool | None = None,
+        tags: Collection[str] | None = None,
+        enabled: bool = True,
     ) -> Callable[[F], F]: ...
 
     def tool(
@@ -195,6 +218,8 @@ class MCPServer:
         ui_resource_uri: str | None = None,
         ui_visibility: Sequence[str] | None = None,
         sync_to_thread: bool | None = None,
+        tags: Collection[str] | None = None,
+        enabled: bool = True,
     ) -> Any:
         """Register a function as an MCP tool and return the original function unmodified."""
         resolved_meta = _merge_ui_meta(meta, ui_resource_uri=ui_resource_uri, ui_visibility=ui_visibility)
@@ -217,7 +242,7 @@ class MCPServer:
                 meta=resolved_meta,
                 sync_to_thread=effective_sync,
             )
-            self.registry.register_tool(tool_obj)
+            self.registry.register_tool(tool_obj, tags=tags, enabled=enabled)
             return target
 
         if fn is not None:
@@ -236,6 +261,8 @@ class MCPServer:
         meta: Mapping[str, Any] | None = None,
         guards: Sequence[Any] = (),
         sync_to_thread: bool | None = None,
+        tags: Collection[str] | None = None,
+        enabled: bool = True,
     ) -> Callable[[F], F]:
         """Register a static resource or URI template reader and return the function unmodified."""
         normalized_icons = coerce_mcp_icons(icons)
@@ -259,7 +286,9 @@ class MCPServer:
                         meta=resolved_meta,
                         guards=resolved_guards,
                         reader=reader,
-                    )
+                    ),
+                    tags=tags,
+                    enabled=enabled,
                 )
             else:
                 self.registry.register_resource(
@@ -273,7 +302,9 @@ class MCPServer:
                         meta=resolved_meta,
                         guards=resolved_guards,
                         reader=reader,
-                    )
+                    ),
+                    tags=tags,
+                    enabled=enabled,
                 )
             return target
 
@@ -294,6 +325,8 @@ class MCPServer:
         icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
         meta: Mapping[str, Any] | None = None,
         sync_to_thread: bool | None = None,
+        tags: Collection[str] | None = None,
+        enabled: bool = True,
     ) -> Callable[[F], F]: ...
 
     def prompt(
@@ -307,6 +340,8 @@ class MCPServer:
         icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
         meta: Mapping[str, Any] | None = None,
         sync_to_thread: bool | None = None,
+        tags: Collection[str] | None = None,
+        enabled: bool = True,
     ) -> Any:
         """Register an MCP prompt template with signature-inferred arguments and return the function unmodified."""
         normalized_icons = coerce_mcp_icons(icons)
@@ -327,7 +362,9 @@ class MCPServer:
                     icons=normalized_icons,
                     meta=resolved_meta,
                     getter=getter,
-                )
+                ),
+                tags=tags,
+                enabled=enabled,
             )
             return target
 
@@ -344,29 +381,284 @@ class MCPServer:
 
         return _register
 
+    def unregister_tool(self, name: str) -> bool:
+        """Unregister a tool by name, invalidating caches and emitting ``list_changed``."""
+        return self.registry.unregister_tool(name)
+
+    def unregister_resource(self, uri: str) -> bool:
+        """Unregister a static resource or resource template by URI and emit ``list_changed``."""
+        return self.registry.unregister_resource(uri)
+
+    def unregister_resource_template(self, uri_template: str) -> bool:
+        """Unregister a dynamic resource template by URI template string and emit ``list_changed``."""
+        return self.registry.unregister_resource_template(uri_template)
+
+    def unregister_prompt(self, name: str) -> bool:
+        """Unregister a prompt template by name and emit ``list_changed``."""
+        return self.registry.unregister_prompt(name)
+
+    def enable(
+        self,
+        kind: ComponentKind | None = None,
+        name: str | None = None,
+        *,
+        tags: Collection[str] | None = None,
+    ) -> bool:
+        """Enable a component by ``(kind, name)`` or all components matching ``tags``."""
+        return self.registry.enable(kind, name, tags=tags)
+
+    def disable(
+        self,
+        kind: ComponentKind | None = None,
+        name: str | None = None,
+        *,
+        tags: Collection[str] | None = None,
+    ) -> bool:
+        """Disable a component by ``(kind, name)`` or all components matching ``tags``."""
+        return self.registry.disable(kind, name, tags=tags)
+
+    def add_transform(self, transform: ComponentTransform) -> MCPServer:
+        """Append a ``ComponentTransform`` to this server's registry and return ``self``."""
+        self.registry.add_transform(transform)
+        return self
+
+    def remove_transform(self, transform: ComponentTransform) -> bool:
+        """Remove a previously attached ``ComponentTransform`` from this server's registry."""
+        return self.registry.remove_transform(transform)
+
     def add_middleware(self, middleware: MCPMiddleware) -> MCPServer:
         """Append a bidirectional ``MCPMiddleware`` to this server and return ``self``."""
         self.core.add_middleware(middleware)
         return self
 
+    def mount(
+        self,
+        other: MCPServer,
+        *,
+        namespace: str | None = None,
+        separator: str = "_",
+        as_proxy: bool = False,
+        include_tags: Collection[str] | None = None,
+        exclude_tags: Collection[str] | None = None,
+    ) -> MCPServer:
+        """Compose another ``MCPServer`` onto this server with optional namespace, tag filter, or proxy mode.
+
+        Args:
+            other: Source ``MCPServer`` to compose into this server.
+            namespace: Optional namespace segment prefixing mounted tool/prompt names and resource URIs.
+            separator: Separator inserted between ``namespace`` and component names (default ``"_"``).
+            as_proxy: When True, forward calls dynamically through ``other.core`` instead of copying
+                handlers directly into ``self.registry``.
+            include_tags: Optional tag allowlist applied to mounted components.
+            exclude_tags: Optional tag denylist applied to mounted components.
+
+        Returns:
+            ``self`` for fluent server composition.
+
+        Raises:
+            ValueError: When mounting a server onto itself or supplying an invalid ``namespace``.
+        """
+        if other is self:
+            msg = "Cannot mount an MCPServer onto itself"
+            raise ValueError(msg)
+
+        ns_transform = NamespaceTransform(namespace, separator=separator) if namespace is not None else None
+        if as_proxy or other._composable_core._proxy_dispatcher is not None:
+            install_proxy = import_string("vertebra.agent.mcp.proxy.install_proxy_mount")
+            install_proxy(
+                self,
+                other,
+                namespace=namespace,
+                separator=separator,
+                include_tags=include_tags,
+                exclude_tags=exclude_tags,
+            )
+            if other not in self._mounted_servers:
+                self._mounted_servers.append(other)
+            return self
+
+        source_catalog = other.registry.effective_catalog(include_tags=include_tags, exclude_tags=exclude_tags)
+        source_prompts = set(source_catalog.prompts)
+        source_resources = set(source_catalog.resources) | set(source_catalog.resource_templates)
+        all_source_prompts = {entry.name for entry in other.registry.list_prompts()}
+        all_source_resources = {entry.uri for entry in other.registry.list_resources()} | {
+            entry.uriTemplate for entry in other.registry.list_resource_templates()
+        }
+
+        composed = ns_transform.apply(source_catalog) if ns_transform is not None else source_catalog
+        bind_lifespan = other.has_lifespan
+
+        for name in sorted(composed.tools):
+            _, tool_obj = composed.tools[name]
+            mounted_tool = _bind_mounted_tool_lifespan(tool_obj, other) if bind_lifespan else tool_obj
+            self.registry.register_tool(mounted_tool, tags=composed.tool_tags.get(name, frozenset()))
+
+        for uri in sorted(composed.resources):
+            res_entry = composed.resources[uri]
+            mounted_res = _bind_mounted_resource_lifespan(res_entry, other) if bind_lifespan else res_entry
+            self.registry.register_resource(mounted_res, tags=composed.resource_tags.get(uri, frozenset()))
+
+        for uri_t in sorted(composed.resource_templates):
+            tmpl_entry = composed.resource_templates[uri_t]
+            mounted_tmpl = _bind_mounted_template_lifespan(tmpl_entry, other) if bind_lifespan else tmpl_entry
+            self.registry.register_resource_template(mounted_tmpl, tags=composed.template_tags.get(uri_t, frozenset()))
+
+        for prompt_name in sorted(composed.prompts):
+            prompt_entry = composed.prompts[prompt_name]
+            mounted_prompt = _bind_mounted_prompt_lifespan(prompt_entry, other) if bind_lifespan else prompt_entry
+            self.registry.register_prompt(mounted_prompt, tags=composed.prompt_tags.get(prompt_name, frozenset()))
+
+        for ref_name, (callback, _shape) in other.registry.list_completions().items():
+            if ref_name in all_source_prompts and ref_name not in source_prompts:
+                continue
+            if ref_name in all_source_resources and ref_name not in source_resources:
+                continue
+            if ns_transform is not None:
+                if ref_name in source_prompts:
+                    target_ref = ns_transform.prefix_name(ref_name)
+                elif ref_name in source_resources or "://" in ref_name or ":" in ref_name:
+                    target_ref = ns_transform.namespace_uri(ref_name, ns_transform.namespace)
+                else:
+                    target_ref = ns_transform.prefix_name(ref_name)
+            else:
+                target_ref = ref_name
+            self.registry.register_completion(target_ref, callback)
+
+        if other not in self._mounted_servers:
+            self._mounted_servers.append(other)
+        return self
+
+    @classmethod
+    def as_proxy(
+        cls,
+        target: Any,
+        *,
+        name: str | None = None,
+        version: str = "0.1.0",
+        instructions: str | None = None,
+        namespace: str | None = None,
+        separator: str = "_",
+        config: MCPConfig | None = None,
+        bindings: MCPBindingsConfig | None = None,
+        middleware: Sequence[MCPMiddleware] = (),
+        bearer_token: str | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout_s: float = 30.0,
+        transport: Callable[..., Any] | None = None,
+        http_client: AsyncHttpClient | None = None,
+        protocol_version: str = MCP_PROTOCOL_VERSION,
+        mode: MCPMode | None = None,
+        include_tags: Collection[str] | None = None,
+        exclude_tags: Collection[str] | None = None,
+    ) -> MCPProxyServer:
+        """Create an ``MCPProxyServer`` forwarding MCP operations to an upstream server, client, or URL."""
+        factory = import_string("vertebra.agent.mcp.proxy.create_proxy_server")
+        return cast(
+            "MCPProxyServer",
+            factory(
+                target,
+                name=name,
+                version=version,
+                instructions=instructions,
+                namespace=namespace,
+                separator=separator,
+                config=config,
+                bindings=bindings,
+                middleware=middleware,
+                bearer_token=bearer_token,
+                headers=headers,
+                timeout_s=timeout_s,
+                transport=transport,
+                http_client=http_client,
+                protocol_version=protocol_version,
+                mode=mode,
+                include_tags=include_tags,
+                exclude_tags=exclude_tags,
+            ),
+        )
+
+    @classmethod
+    def from_openapi(
+        cls,
+        spec: Mapping[str, Any] | bytes | bytearray | str,
+        *,
+        base_url: str | None = None,
+        name: str | None = None,
+        version: str | None = None,
+        instructions: str | None = None,
+        allowed_hosts: Sequence[str] | None = None,
+        allow_private_addresses: bool = False,
+        headers: Mapping[str, str] | None = None,
+        http_client: AsyncHttpRequester | None = None,
+        transport: Callable[..., Any] | None = None,
+        timeout_s: float = 30.0,
+        include_operations: Collection[str] | None = None,
+        exclude_operations: Collection[str] | None = None,
+        include_tags: Collection[str] | None = None,
+        exclude_tags: Collection[str] | None = None,
+        dns_resolver: Callable[[str, int], Sequence[str] | Awaitable[Sequence[str]]] | None = None,
+        config: MCPConfig | None = None,
+        bindings: MCPBindingsConfig | None = None,
+        middleware: Sequence[MCPMiddleware] = (),
+    ) -> MCPServer:
+        """Build an ``MCPServer`` whose tools are generated from an OpenAPI 3.x specification.
+
+        Every outbound request enforces URL scheme, authority integrity, ``allowed_hosts``, and
+        private-address / DNS SSRF validation before dispatching through ``http_client`` or
+        ``AsyncHttpClient``.
+        """
+        bundle = build_openapi_tools(
+            spec,
+            base_url=base_url,
+            name=name,
+            version=version,
+            instructions=instructions,
+            allowed_hosts=allowed_hosts,
+            allow_private_addresses=allow_private_addresses,
+            headers=headers,
+            http_client=http_client,
+            transport=transport,
+            timeout_s=timeout_s,
+            include_operations=include_operations,
+            exclude_operations=exclude_operations,
+            include_tags=include_tags,
+            exclude_tags=exclude_tags,
+            dns_resolver=dns_resolver,
+        )
+        server = cls(
+            bundle.name,
+            version=bundle.version,
+            instructions=bundle.instructions or None,
+            config=config,
+            bindings=bindings,
+            middleware=middleware,
+        )
+        for tool_obj, tool_tags in bundle.tools:
+            server.registry.register_tool(tool_obj, tags=tool_tags)
+        server._closers.append(bundle.close)
+        return server
+
     async def startup(self) -> Any:
-        """Enter the configured lifespan async context manager once and publish its state."""
+        """Enter this server's lifespan and all mounted child server lifespans in order."""
         if self._started:
             return self._lifespan_state
         self._started = True
-        if self._lifespan is not None:
-            shape = callable_shape(self._lifespan)
-            lifespan_fn: Any = self._lifespan
-            cm = lifespan_fn(self) if shape.has_varargs or shape.positional else lifespan_fn()
-            self._lifespan_cm = cm
-            try:
+        try:
+            if self._lifespan is not None:
+                shape = callable_shape(self._lifespan)
+                lifespan_fn: Any = self._lifespan
+                cm = lifespan_fn(self) if shape.has_varargs or shape.positional else lifespan_fn()
+                self._lifespan_cm = cm
                 state = await cm.__aenter__()
-            except BaseException:
-                self._lifespan_cm = None
-                self._started = False
-                raise
-            self._lifespan_state = state
-            self.core.set_lifespan_state(state)
+                self._lifespan_state = state
+                self.core.set_lifespan_state(state)
+            for child in self._mounted_servers:
+                if not child._started:
+                    await child.startup()
+                    self._started_mounted.append(child)
+        except BaseException:
+            await self._rollback_startup()
+            raise
         return self._lifespan_state
 
     async def shutdown(self) -> None:
@@ -393,7 +685,7 @@ class MCPServer:
         AgentServices.register(app, mcp=self.core)
         self.core.bind_di(app.dependency_registry, app.dependency_context)
         self.http_handler.mount(app, identity_source=self.config.identity_source)
-        if self._lifespan is not None:
+        if self.has_lifespan:
             app.on_startup(self.startup)
         app.on_shutdown(self.shutdown)
         return app
@@ -483,14 +775,6 @@ class MCPServer:
                     context=context,
                 )
 
-        uvicorn_mod = import_optional("uvicorn")
-        if uvicorn_mod is not None:
-            asgi_app = self.as_asgi()
-            uv_config = uvicorn_mod.Config(asgi_app, host=host, port=port, lifespan="on")
-            uv_server = uvicorn_mod.Server(uv_config)
-            await uv_server.serve()
-            return 0
-
         async with self:
             wsgi_app = self.as_wsgi()
 
@@ -529,22 +813,263 @@ class MCPServer:
             )
         )
 
+    async def _rollback_startup(self) -> None:
+        started_children = list(self._started_mounted)
+        self._started_mounted.clear()
+        cm = self._lifespan_cm
+        self._lifespan_cm = None
+        self._lifespan_state = None
+        self._started = False
+        self.core.set_lifespan_state(None)
+        for child in reversed(started_children):
+            await child.shutdown()
+        if cm is not None:
+            await cm.__aexit__(None, None, None)
+
     async def _shutdown_with_exc(
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: Any,
     ) -> None:
+        started_children = list(self._started_mounted)
+        self._started_mounted.clear()
         cm = self._lifespan_cm
         self._lifespan_cm = None
         self._lifespan_state = None
         self._started = False
         self.core.set_lifespan_state(None)
+        closers = list(self._closers)
         try:
+            for child in reversed(started_children):
+                await child._shutdown_with_exc(exc_type, exc_val, exc_tb)
             if cm is not None:
                 await cm.__aexit__(exc_type, exc_val, exc_tb)
         finally:
+            for closer in closers:
+                res = closer()
+                if inspect.isawaitable(res):
+                    await res
             await self.core.aclose()
+
+
+class _ComposableMCPCore(MCPCore):
+    """``MCPCore`` subclass supporting optional live proxy mounts without per-call overhead when unused."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._proxy_dispatcher: Any | None = None
+        super().__init__(*args, **kwargs)
+
+    def attach_proxy_dispatcher(self, dispatcher: Any) -> None:
+        """Bind a ``ProxyDispatcher`` to merge and forward requests across mounted upstream proxies."""
+        self._proxy_dispatcher = dispatcher
+        self._pages.clear()
+        self._parameter_headers.clear()
+
+    async def aclose(self) -> None:
+        """Close any owned proxy clients before releasing core resources."""
+        try:
+            if self._proxy_dispatcher is not None:
+                await self._proxy_dispatcher.aclose()
+        finally:
+            await super().aclose()
+
+    def _page_key(self, method: str, params: Any, context: AgentContext) -> Hashable | None:
+        if self._proxy_dispatcher is not None:
+            return None
+        return super()._page_key(method, params, context)
+
+    async def _handle_tools_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        if self._proxy_dispatcher is not None:
+            return cast("dict[str, Any]", await self._proxy_dispatcher.list_tools(self, params, context))
+        return await super()._handle_tools_list(params, context)
+
+    async def _handle_tools_call(
+        self,
+        params: Any = None,
+        context: Any = None,
+        *,
+        exposure: ToolExposure = "mcp",
+        defer_stateless_meta: bool = False,
+    ) -> dict[str, Any]:
+        if self._proxy_dispatcher is not None:
+            return cast(
+                "dict[str, Any]",
+                await self._proxy_dispatcher.call_tool(
+                    self,
+                    params,
+                    context,
+                    exposure=exposure,
+                    defer_stateless_meta=defer_stateless_meta,
+                ),
+            )
+        return await super()._handle_tools_call(
+            params,
+            context=context,
+            exposure=exposure,
+            defer_stateless_meta=defer_stateless_meta,
+        )
+
+    async def _handle_resources_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        if self._proxy_dispatcher is not None:
+            return cast("dict[str, Any]", await self._proxy_dispatcher.list_resources(self, params, context))
+        return await super()._handle_resources_list(params, context)
+
+    async def _handle_resources_templates_list(
+        self, params: dict[str, Any] | None, context: AgentContext
+    ) -> dict[str, Any]:
+        if self._proxy_dispatcher is not None:
+            return cast("dict[str, Any]", await self._proxy_dispatcher.list_resource_templates(self, params, context))
+        return await super()._handle_resources_templates_list(params, context)
+
+    async def _handle_resources_read(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        if self._proxy_dispatcher is not None:
+            return cast("dict[str, Any]", await self._proxy_dispatcher.read_resource(self, params, context))
+        return await super()._handle_resources_read(params, context)
+
+    async def _handle_prompts_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        if self._proxy_dispatcher is not None:
+            return cast("dict[str, Any]", await self._proxy_dispatcher.list_prompts(self, params, context))
+        return await super()._handle_prompts_list(params, context)
+
+    async def _handle_prompts_get(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        if self._proxy_dispatcher is not None:
+            return cast("dict[str, Any]", await self._proxy_dispatcher.get_prompt(self, params, context))
+        return await super()._handle_prompts_get(params, context)
+
+    async def _handle_completion(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        if self._proxy_dispatcher is not None:
+            return cast("dict[str, Any]", await self._proxy_dispatcher.complete(self, params, context))
+        return await super()._handle_completion(params, context)
+
+    async def _local_tools_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        return await super()._handle_tools_list(params, context)
+
+    async def _local_tools_call(
+        self,
+        params: Any = None,
+        context: Any = None,
+        *,
+        exposure: ToolExposure = "mcp",
+        defer_stateless_meta: bool = False,
+    ) -> dict[str, Any]:
+        return await super()._handle_tools_call(
+            params,
+            context=context,
+            exposure=exposure,
+            defer_stateless_meta=defer_stateless_meta,
+        )
+
+    async def _local_resources_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        return await super()._handle_resources_list(params, context)
+
+    async def _local_resources_templates_list(
+        self, params: dict[str, Any] | None, context: AgentContext
+    ) -> dict[str, Any]:
+        return await super()._handle_resources_templates_list(params, context)
+
+    async def _local_resources_read(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        return await super()._handle_resources_read(params, context)
+
+    async def _local_prompts_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        return await super()._handle_prompts_list(params, context)
+
+    async def _local_prompts_get(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        return await super()._handle_prompts_get(params, context)
+
+    async def _local_completion(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        return await super()._handle_completion(params, context)
+
+
+def _make_mounted_mcp_context(context: AgentContext | None, owner: MCPServer) -> MCPContext:
+    if context is None:
+        return MCPContext(core=owner.core, lifespan_state=owner.lifespan_state)
+    return MCPContext(
+        identity=context.identity,
+        session_id=context.session_id,
+        turn_id=context.turn_id,
+        cancellation_token=context.cancellation_token,
+        progress_reporter=context.progress_reporter,
+        trace_context=context.trace_context,
+        metadata=dict(context.metadata),
+        meta=context.meta,
+        core=owner.core,
+        lifespan_state=owner.lifespan_state,
+    )
+
+
+def _bind_mounted_tool_lifespan(tool_obj: Tool, owner: MCPServer) -> Tool:
+    if not tool_obj._expects_mcp_context:
+        return tool_obj
+
+    async def _mounted_invoke(context: MCPContext | None = None, **kwargs: Any) -> Any:
+        bound_ctx = _make_mounted_mcp_context(context, owner)
+        return await tool_obj.call(kwargs, context=bound_ctx)
+
+    _mounted_invoke.__name__ = tool_obj.name
+    return Tool(
+        _mounted_invoke,
+        spec=tool_obj.spec,
+        confirmation_predicate=tool_obj.confirmation_predicate,
+    )
+
+
+def _bind_mounted_resource_lifespan(entry: ResourceEntry, owner: MCPServer) -> ResourceEntry:
+    if entry.reader is None:
+        return entry
+    wrapped = _wrap_mounted_reader_lifespan(entry.reader, owner)
+    return msgspec.structs.replace(entry, reader=wrapped)
+
+
+def _bind_mounted_template_lifespan(entry: ResourceTemplateEntry, owner: MCPServer) -> ResourceTemplateEntry:
+    if entry.reader is None:
+        return entry
+    wrapped = _wrap_mounted_reader_lifespan(entry.reader, owner)
+    return msgspec.structs.replace(entry, reader=wrapped)
+
+
+def _bind_mounted_prompt_lifespan(entry: PromptEntry, owner: MCPServer) -> PromptEntry:
+    if entry.getter is None:
+        return entry
+    wrapped = _wrap_mounted_reader_lifespan(entry.getter, owner)
+    return msgspec.structs.replace(entry, getter=wrapped)
+
+
+def _wrap_mounted_reader_lifespan(fn: Callable[..., Any], owner: MCPServer) -> Callable[..., Any]:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn
+    ctx_param: str | None = None
+    for param_name, param in sig.parameters.items():
+        if param_name in ("self", "cls"):
+            continue
+        ann = param.annotation
+        if (
+            ann is MCPContext
+            or getattr(ann, "__name__", "") == "MCPContext"
+            or (isinstance(ann, str) and "MCPContext" in ann)
+        ):
+            ctx_param = param_name
+            break
+    if ctx_param is None:
+        return fn
+
+    sync_flag = bool(getattr(fn, "_mcp_sync_to_thread", False))
+
+    @functools.wraps(fn)
+    async def _mounted_callable(*args: Any, **kwargs: Any) -> Any:
+        raw_ctx = kwargs.get(ctx_param)
+        bound_ctx = _make_mounted_mcp_context(raw_ctx if isinstance(raw_ctx, AgentContext) else None, owner)
+        kwargs[ctx_param] = bound_ctx
+        if sync_flag and not _is_async_fn(fn):
+            return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+        res = fn(*args, **kwargs)
+        if inspect.isawaitable(res):
+            return await res
+        return res
+
+    return _mounted_callable
 
 
 def _merge_ui_meta(
