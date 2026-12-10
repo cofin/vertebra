@@ -13,7 +13,7 @@ from vertebra.agent.mcp.controllers import (
 )
 from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.mcp.registry import ToolRegistry
-from vertebra.agent.mcp.routes import AsgiMCPApp, render_well_known_mcp_json
+from vertebra.agent.mcp.routes import AsgiMCPApp, MCPBindingsConfig, render_well_known_mcp_json
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.skills import MCPSkillsConfig, SkillCatalog
 from vertebra.agent.mcp.webmcp import (
@@ -58,6 +58,7 @@ def mount_mcp_routes(
     config: MCPConfig | None = None,
     webmcp_config: WebMCPConfig | None = None,
     skills: MCPSkillsConfig | SkillCatalog | None = None,
+    bindings: MCPBindingsConfig | None = None,
 ) -> ToolRegistry:
     """Discover @mcp_tool/@mcp_resource/@mcp_prompt on ``app`` routes and mount shared AsgiMCPApp."""
     resolved_config = config or MCPConfig(webmcp=webmcp_config)
@@ -70,7 +71,7 @@ def mount_mcp_routes(
     resolved_skills = SkillCatalog.coerce(skills)
     core = MCPCore(config=resolved_config, registry=resolved_registry, skill_catalog=resolved_skills)
     core.validate()
-    mcp_app = AsgiMCPApp(core)
+    mcp_app = AsgiMCPApp(core, bindings=bindings)
 
     state = getattr(app, "state", None)
     if state is not None:
@@ -95,10 +96,23 @@ def mount_mcp_routes(
                 routing_mod.Route(
                     resolved_config.path,
                     endpoint=mcp_app.handle_starlette_request,
-                    methods=["POST", "GET", "OPTIONS"],
+                    methods=["POST", "GET", "DELETE", "OPTIONS"],
                     include_in_schema=False,
                 )
             )
+            existing_paths.add(resolved_config.path)
+
+        for meta_path in mcp_app.metadata_paths():
+            if meta_path not in existing_paths:
+                routes.append(
+                    routing_mod.Route(
+                        meta_path,
+                        endpoint=mcp_app.handle_starlette_request,
+                        methods=["GET", "HEAD", "OPTIONS"],
+                        include_in_schema=False,
+                    )
+                )
+                existing_paths.add(meta_path)
 
         if resolved_config.expose_well_known and resolved_config.well_known_path not in existing_paths:
             skill_names = [s.name for s in resolved_skills.list_skills()] if resolved_skills is not None else None

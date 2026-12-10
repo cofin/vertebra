@@ -294,9 +294,24 @@ def test_release_workflow_guards_sdist_pypi_and_git_pins() -> None:
     sdist_runs = "\n".join(str(step.get("run", "")) for step in jobs["build_sdist"]["steps"])
     assert "valkey" in sdist_runs
     assert jobs["upload_pypi"]["if"] == "github.event_name == 'release'"
+    assert jobs["approve_release"]["environment"] == "release"
+    assert jobs["approve_release"]["if"] == "github.event_name == 'release'"
+    assert "verify_dists" in jobs["approve_release"]["needs"]
+    assert "approve_release" in jobs["upload_release"]["needs"]
+    assert "approve_release" in jobs["upload_pypi"]["needs"]
+    assert jobs["upload_pypi"]["environment"]["name"] == "pypi"
     wheel_packages = {entry["name"] for entry in jobs["build_wheels"]["strategy"]["matrix"]["package"]}
     upload_packages = set(jobs["upload_pypi"]["strategy"]["matrix"]["package"])
     assert upload_packages == wheel_packages
+
+    binaries_data = yaml.safe_load(
+        (_REPO_ROOT / ".github" / "workflows" / "release-binaries.yml").read_text(encoding="utf-8")
+    )
+    bin_jobs = binaries_data["jobs"]
+    assert "permissions" not in bin_jobs["build"]
+    assert bin_jobs["upload_release"]["environment"] == "release"
+    assert bin_jobs["upload_release"]["if"] == "github.event_name == 'release'"
+    assert "build" in bin_jobs["upload_release"]["needs"]
 
 
 @pytest.mark.parametrize(

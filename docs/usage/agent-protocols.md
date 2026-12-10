@@ -178,16 +178,55 @@ version. Every document keeps a sync Python route, so Litestar, Starlette,
 FastAPI, Flask, Django, and non-Vertebra ASGI servers serve the same bytes and
 ETag.
 
-Serve an app's MCP surface over stdio or bridge a local host to an HTTPS, IAP,
-or Cloud Run MCP server with credential refresh via `run_stdio_http_bridge`
-(`vertebra.agent.mcp.stdio_bridge`, also exported from `vertebra.agent.mcp`).
+Serve an app's agent protocol (ACP or MCP) over stdio, bridge a local host to an HTTPS, IAP,
+or Cloud Run server with credential refresh via `run_stdio_http_bridge`
+(`vertebra.agent.mcp.stdio_bridge`, also exported from `vertebra.agent.mcp`), or validate,
+inspect, call, install, and export tools from the CLI:
 
 ```bash
-vtb ai mcp serve --app app:app
-vtb ai mcp bridge \
-  --url https://agent.example.com/mcp \
-  --audience https://agent.example.com
+vtb run app:app --stdio
+vtb ai bridge https://agent.example.com/mcp --audience https://agent.example.com
+vtb ai mcp validate --app app:app
+vtb ai mcp inspect --app app:app
+vtb ai mcp call check_stock --app app:app --args '{"sku": "SKU-1"}'
+vtb ai mcp install --host claude --app app:app --dry-run
+vtb ai export aistudio --app app:app --runtime python --out ./aistudio-app
 ```
+
+## Standalone `MCPServer`, `MCPContext`, `MCPMiddleware` & Composition
+
+Build standalone or mounted MCP servers directly with `MCPServer`, inject `MCPContext` for back-channel logging, progress, resource reads, sampling, and form/URL elicitation (`Annotated[T, Elicit(...)]`), wrap requests with bidirectional `MCPMiddleware` (`ResponseLimitingMiddleware`, `ResponseCachingMiddleware`), and compose servers with `mount()`, `as_proxy()`, `from_openapi()`, and `ComponentTransform` (`ToolTransform`, `NamespaceTransform`, `ResourcesAsTools`, `PromptsAsTools`):
+
+```python
+from vertebra.agent import MCPClient, MCPContext, MCPServer
+from vertebra.agent.ui import Card, Metric, Surface
+
+mcp = MCPServer("inventory")
+
+
+@mcp.tool(
+    ui=Surface.template(
+        "a2ui://inventory/stock",
+        root=Card(
+            id="root",
+            title="Stock",
+            children=(Metric(id="count", label="Available", value="42"),),
+        ),
+    )
+)
+async def check_stock(sku: str, ctx: MCPContext) -> dict[str, int | str]:
+    await ctx.info(f"Checking stock for {sku}")
+    return {"sku": sku, "available": 42}
+```
+
+Use `async with MCPClient(target) as client:` across in-memory `MCPServer`/`MCPCore` instances, subprocess stdio commands, Streamable HTTP URLs, or multi-server `mcpServers` configs, returning typed `CallToolResult` values (`.text`, `.structured_content`, `.decode(...)`). For interactive OAuth 2.1 authorization proxying, configure `OAuthProxy` / `OIDCProxy` (DCR RFC 7591, CIMD, PKCE S256), `IntrospectionTokenVerifier` (RFC 7662), and per-tool SEP-835 `insufficient_scope` challenges (with optional `vertebra-core[oauth]` for PyJWT signing).
+
+## ACP, A2UI v1.0, AI Studio Build Export & Gemini Live
+
+- **Agent Client Protocol (`vertebra.agent.acp`)**: Serve an `AgentRuntime` over WebSocket (`ACPMount`) or opt-in Streamable HTTP (`ACPConfig(enable_http_transport=True)`), connect via subprocess or WebSocket (`ACPClient`), forward sessions (`ACPProxyMount`), or connect from browsers using `@vertebra/client/acp`.
+- **A2UI v1.0 (`vertebra.agent.ui`)**: Advertise `org.a2ui/ui` on MCP and `https://a2ui.org/a2a-extension/a2ui/v1.0` on A2A alongside SEP-1865 `ui://` apps. Define declarative components (`Surface`, `Card`, `Row`, `Column`, `Text`, `Metric`, `Table`, `Form`, `Button`, `Tabs`) once to emit both A2UI v1.0 JSON envelopes and XSS-escaped SEP-1865 HTML fallback resources.
+- **Google AI Studio Build Export (`vertebra.agent.aistudio`)**: Run `vtb ai export aistudio` (or `export_aistudio_app`) with `--runtime python` (Python 3.12+ server binding `0.0.0.0:3000`, `requirements.txt`, `metadata.json`, `.env.example`) or `--runtime web` (Node 22 + React + Vite + Tailwind companion with server-side `/api/*` proxies, `@vertebra/client`, and schema-derived mock fixtures) into a directory or `.zip` archive.
+- **Gemini Live Bridge (`vertebra.agent.live`)**: Configure `AgentPluginConfig(live=GeminiLiveConfig(...))` or mount `GeminiLiveBridge` at `/agent/live` (using optional `vertebra-core[acp]`) to relay real-time browser audio/video streams to Gemini Live while keeping `GEMINI_API_KEY` or Vertex ADC server-side and dispatching `toolCall` frames through `ToolRegistry` and `ConfirmationGate`.
 
 ## Caller Identity, IAP Verification & Cancellation
 

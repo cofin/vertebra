@@ -25,7 +25,7 @@ from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPHttpResponse
 from vertebra.framework.security import AuthenticatedPrincipal
 from vertebra.utils.serializers import decode_json
-from vertebra.utils.validation import contains_control_or_whitespace, validate_https_url
+from vertebra.utils.validation import FrozenDict, contains_control_or_whitespace, validate_https_url
 
 if TYPE_CHECKING:
     from vertebra.agent.core.context import CallerIdentity
@@ -42,6 +42,9 @@ __all__ = [
     "OAuthClientRegistration",
     "OAuthServerMetadata",
     "discover_mcp_oauth_metadata",
+    "extract_missing_scopes",
+    "format_bearer_challenge",
+    "insufficient_scope_response",
 ]
 
 _logger = logging.getLogger(__name__)
@@ -64,10 +67,19 @@ class OAuthServerMetadata(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     signing_algorithms: tuple[str, ...] = ()
     grant_profiles: tuple[str, ...] = ()
     jwks_uri: str | None = None
+    authorization_endpoint: str | None = None
+    registration_endpoint: str | None = None
+    code_challenge_methods_supported: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Validate pinned OAuth endpoints and signing metadata."""
-        for url in (self.issuer, self.token_endpoint, self.jwks_uri):
+        for url in (
+            self.issuer,
+            self.token_endpoint,
+            self.jwks_uri,
+            self.authorization_endpoint,
+            self.registration_endpoint,
+        ):
             if url is not None:
                 _https_url(url)
         if "private_key_jwt" in self.auth_methods and not any(
@@ -90,6 +102,12 @@ class OAuthServerMetadata(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         jwks = document.get("jwks_uri")
         if jwks is not None and not isinstance(jwks, str):
             raise MCPAuthError("Invalid OAuth server metadata")
+        auth_endpoint = document.get("authorization_endpoint")
+        if auth_endpoint is not None and not isinstance(auth_endpoint, str):
+            raise MCPAuthError("Invalid OAuth server metadata")
+        reg_endpoint = document.get("registration_endpoint")
+        if reg_endpoint is not None and not isinstance(reg_endpoint, str):
+            raise MCPAuthError("Invalid OAuth server metadata")
         return cls(
             issuer=issuer,
             token_endpoint=token_endpoint,
@@ -98,6 +116,9 @@ class OAuthServerMetadata(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             signing_algorithms=strings("token_endpoint_auth_signing_alg_values_supported"),
             grant_profiles=strings("authorization_grant_profiles_supported"),
             jwks_uri=jwks,
+            authorization_endpoint=auth_endpoint,
+            registration_endpoint=reg_endpoint,
+            code_challenge_methods_supported=strings("code_challenge_methods_supported"),
         )
 
     def document(self) -> dict[str, Any]:
@@ -114,6 +135,12 @@ class OAuthServerMetadata(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             document["authorization_grant_profiles_supported"] = list(self.grant_profiles)
         if self.jwks_uri is not None:
             document["jwks_uri"] = self.jwks_uri
+        if self.authorization_endpoint is not None:
+            document["authorization_endpoint"] = self.authorization_endpoint
+        if self.registration_endpoint is not None:
+            document["registration_endpoint"] = self.registration_endpoint
+        if self.code_challenge_methods_supported:
+            document["code_challenge_methods_supported"] = list(self.code_challenge_methods_supported)
         return document
 
     def supports(self, extension: str) -> bool:
@@ -161,6 +188,7 @@ class MCPAuthPolicy:
         metadata: OAuthServerMetadata,
         verify_access: _VerifyToken,
         scopes: tuple[str, ...] = (),
+        tool_scopes: Mapping[str, Sequence[str]] | None = None,
         allowed_origins: Sequence[str] | None = None,
         client_credentials: bool = False,
         enterprise_managed: bool = False,
@@ -180,6 +208,13 @@ class MCPAuthPolicy:
         self.resource = resource
         self.metadata = metadata
         self.scopes = _scopes(scopes)
+        normalized_tool_scopes: dict[str, tuple[str, ...]] = {}
+        if tool_scopes is not None:
+            for tool_name, required in tool_scopes.items():
+                if not tool_name.strip():
+                    raise MCPAuthError("Tool scope entries require a non-empty tool name")
+                normalized_tool_scopes[tool_name] = _scopes(tuple(required))
+        self._tool_scopes: FrozenDict[str, tuple[str, ...]] = FrozenDict(normalized_tool_scopes)
         self._allowed_origins: frozenset[str] | None = (
             frozenset(allowed_origins) if allowed_origins is not None else None
         )
@@ -200,12 +235,71 @@ class MCPAuthPolicy:
             raise MCPAuthError("Publish OAuth authorization-server metadata on the configured issuer origin")
         self._publish_authorization_metadata = publish_authorization_metadata
 
+    @property
+    def resource_metadata_url(self) -> str:
+        """Return the RFC 9728 protected-resource metadata URL for this policy."""
+        return self._resource_metadata
+
+    @property
+    def tool_scopes(self) -> Mapping[str, tuple[str, ...]]:
+        """Return immutable per-tool required scopes configured on this policy."""
+        return self._tool_scopes
+
+    def required_scopes_for_tool(
+        self,
+        tool_name: str,
+        *,
+        extra_scopes: Sequence[str] = (),
+    ) -> tuple[str, ...]:
+        """Return deduplicated required scopes for invoking ``tool_name``."""
+        combined = (*self.scopes, *self._tool_scopes.get(tool_name, ()), *extra_scopes)
+        return _scopes(combined)
+
+    def step_up_challenge(
+        self,
+        scopes: Sequence[str],
+        *,
+        origin: str | None = None,
+        error_description: str | None = None,
+    ) -> MCPHttpResponse:
+        """Build a SEP-835 HTTP 403 ``insufficient_scope`` challenge response."""
+        merged = _scopes((*self.scopes, *scopes))
+        resolved_origin = self._resolve_challenge_origin(None, origin) if origin is not None else None
+        return insufficient_scope_response(
+            merged,
+            resource_metadata=self._resource_metadata,
+            origin=resolved_origin,
+            error_description=error_description,
+        )
+
+    def authorize_tool_call(
+        self,
+        identity: CallerIdentity,
+        tool_name: str,
+        *,
+        required_scopes: Sequence[str] = (),
+        origin: str | None = None,
+    ) -> MCPHttpResponse | None:
+        """Verify per-tool scopes against ``identity`` or return a SEP-835 HTTP 403 challenge."""
+        needed = self.required_scopes_for_tool(tool_name, extra_scopes=required_scopes)
+        if needed and not set(needed).issubset(identity.scopes):
+            return self.step_up_challenge(needed, origin=origin)
+        return None
+
     def metadata_documents(self) -> dict[str, dict[str, Any]]:
         """Return public, issuer-pinned RFC 9728 and optional RFC 8414 documents by path."""
+        supported = list(
+            dict.fromkeys(
+                (
+                    *self.scopes,
+                    *(scope for scopes in self._tool_scopes.values() for scope in scopes),
+                )
+            )
+        )
         protected_resource = {
             "resource": self.resource,
             "authorization_servers": [self.metadata.issuer],
-            "scopes_supported": list(self.scopes),
+            "scopes_supported": supported,
             "bearer_methods_supported": ["header"],
         }
         documents = {urlsplit(self._resource_metadata).path: protected_resource}
@@ -300,28 +394,18 @@ class MCPAuthPolicy:
         return "*"
 
     def _challenge(self, status: int, origin: str | None, error: str | None = None) -> MCPHttpResponse:
-        fields = [f'resource_metadata="{self._resource_metadata}"']
+        if error == "insufficient_scope":
+            return insufficient_scope_response(
+                self.scopes,
+                resource_metadata=self._resource_metadata,
+                origin=origin,
+            )
+        fields = [f'resource_metadata="{_quote_challenge_value(self._resource_metadata)}"']
         if self.scopes:
-            fields.append(f'scope="{" ".join(self.scopes)}"')
+            fields.append(f'scope="{_quote_challenge_value(" ".join(self.scopes))}"')
         if error is not None:
-            fields.append(f'error="{error}"')
-        headers = {"WWW-Authenticate": "Bearer " + ", ".join(fields), "Cache-Control": "no-store"}
-        if origin == "*":
-            headers.update(
-                {
-                    "Access-Control-Allow-Origin": "*",
-                    "Access-Control-Expose-Headers": "WWW-Authenticate",
-                }
-            )
-        elif origin:
-            headers.update(
-                {
-                    "Access-Control-Allow-Origin": origin,
-                    "Access-Control-Expose-Headers": "WWW-Authenticate",
-                    "Vary": "Origin",
-                }
-            )
-        return MCPHttpResponse(status=status, headers=headers)
+            fields.append(f'error="{_quote_challenge_value(error)}"')
+        return _challenge_response(status, "Bearer " + ", ".join(fields), origin)
 
 
 class OAuthClientRegistration(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -676,6 +760,74 @@ class MCPTokenProvider:
         return document
 
 
+def format_bearer_challenge(
+    *,
+    error: str | None = None,
+    scope: Sequence[str] = (),
+    resource_metadata: str | None = None,
+    error_description: str | None = None,
+) -> str:
+    """Build a safely quoted RFC 6750 / RFC 9728 / SEP-835 ``WWW-Authenticate`` header value."""
+    normalized_scopes = _scopes(tuple(scope)) if scope else ()
+    fields: list[str] = []
+    if error is not None:
+        if not _CHALLENGE_ERROR_TOKEN.fullmatch(error):
+            raise MCPAuthError("Invalid OAuth challenge error token")
+        fields.append(f'error="{error}"')
+    if normalized_scopes:
+        fields.append(f'scope="{_quote_challenge_value(" ".join(normalized_scopes))}"')
+    if resource_metadata is not None:
+        if contains_control_or_whitespace(resource_metadata):
+            raise MCPAuthError("Invalid OAuth resource_metadata URL")
+        fields.append(f'resource_metadata="{_quote_challenge_value(resource_metadata)}"')
+    if error_description is not None:
+        fields.append(f'error_description="{_quote_challenge_value(error_description)}"')
+    return "Bearer " + ", ".join(fields) if fields else "Bearer"
+
+
+def insufficient_scope_response(
+    scopes: Sequence[str],
+    *,
+    resource_metadata: str | None = None,
+    origin: str | None = None,
+    error_description: str | None = None,
+) -> MCPHttpResponse:
+    """Build a SEP-835 HTTP 403 response advertising missing required OAuth scopes."""
+    header = format_bearer_challenge(
+        error="insufficient_scope",
+        scope=scopes,
+        resource_metadata=resource_metadata,
+        error_description=error_description,
+    )
+    safe_origin = origin if origin == "*" or (origin is not None and _is_safe_cors_origin(origin)) else None
+    return _challenge_response(403, header, safe_origin)
+
+
+def extract_missing_scopes(exc_or_message: BaseException | str) -> tuple[str, ...]:
+    """Extract missing OAuth scope names from a guard exception or error message."""
+    if isinstance(exc_or_message, BaseException):
+        for attr in ("missing_scopes", "required_scopes"):
+            raw = getattr(exc_or_message, attr, None)
+            if isinstance(raw, (set, frozenset)):
+                return tuple(sorted(item for item in raw if isinstance(item, str) and _SCOPE_TOKEN.fullmatch(item)))
+            if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+                return tuple(
+                    dict.fromkeys(item for item in raw if isinstance(item, str) and _SCOPE_TOKEN.fullmatch(item))
+                )
+        text = str(exc_or_message)
+    else:
+        text = exc_or_message
+    match = _MISSING_SCOPES_RE.search(text)
+    if match is None:
+        return ()
+    extracted: list[str] = []
+    for raw_part in match.group(1).split(","):
+        candidate = raw_part.strip().strip("'\"")
+        if candidate and _SCOPE_TOKEN.fullmatch(candidate):
+            extracted.append(candidate)
+    return tuple(dict.fromkeys(extracted))
+
+
 _CLIENT_CREDENTIALS = "client_credentials"
 _CLIENT_ASSERTION = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 _JWT_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
@@ -693,6 +845,8 @@ _AUTH_SOURCES = (
 )
 _SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
 _BEARER_TOKEN = re.compile(r"[a-zA-Z0-9._~+/-]+=*")
+_CHALLENGE_ERROR_TOKEN = re.compile(r"[\x20-\x21\x23-\x5b\x5d-\x7e]+")
+_MISSING_SCOPES_RE = re.compile(r"Missing required scopes:\s*\[([^\]]+)\]")
 _AUTH_METHODS = frozenset({"private_key_jwt", "client_secret_basic", "client_secret_post", "none"})
 _VERIFICATION_CACHE_CAPACITY = 1024
 _VERIFICATION_CACHE_MAX_SECONDS = 300
@@ -739,6 +893,32 @@ def _scopes(scopes: tuple[str, ...]) -> tuple[str, ...]:
     if any(not _SCOPE_TOKEN.fullmatch(scope) for scope in scopes):
         raise MCPAuthError("Invalid OAuth scope")
     return tuple(dict.fromkeys(scopes))
+
+
+def _quote_challenge_value(value: str) -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise MCPAuthError("Invalid control character in OAuth challenge header")
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _challenge_response(status: int, www_authenticate: str, origin: str | None) -> MCPHttpResponse:
+    headers = {"WWW-Authenticate": www_authenticate, "Cache-Control": "no-store"}
+    if origin == "*":
+        headers.update(
+            {
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Expose-Headers": "WWW-Authenticate",
+            }
+        )
+    elif origin:
+        headers.update(
+            {
+                "Access-Control-Allow-Origin": origin,
+                "Access-Control-Expose-Headers": "WWW-Authenticate",
+                "Vary": "Origin",
+            }
+        )
+    return MCPHttpResponse(status=status, headers=headers)
 
 
 def _expiry(principal: AuthenticatedPrincipal) -> float:

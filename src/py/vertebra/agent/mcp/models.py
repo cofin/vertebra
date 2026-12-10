@@ -16,6 +16,7 @@ from vertebra.agent.core._validation import (
     require_positive_int,
     validate_allowed_host_patterns,
 )
+from vertebra.agent.core.schema import IconDescriptor
 from vertebra.cache._keys import parse_url_scheme
 from vertebra.typing import FrozenBaseStruct
 
@@ -31,6 +32,13 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.tasks import MCPTaskStore
 
 __all__ = [
+    "A2UI_A2A_EXTENSION",
+    "A2UI_DEFAULT_CATALOG_ID",
+    "A2UI_MCP_EXTENSION",
+    "A2UI_MIME_TYPE",
+    "A2UI_PROTOCOL_VERSION",
+    "A2UI_URI_PREFIX",
+    "CAPABILITY_REQUIRED",
     "HEADER_MISMATCH",
     "MCP_LOG_LEVELS",
     "MCP_PROTOCOL_VERSION",
@@ -46,6 +54,7 @@ __all__ = [
     "BlobContent",
     "ContentBlock",
     "EmbeddedResourceContent",
+    "IconDescriptor",
     "MCPConfig",
     "MCPHttpRequest",
     "MCPHttpResponse",
@@ -71,6 +80,12 @@ MCP_SESSION_PROTOCOL_VERSION: str = "2025-11-25"
 SKILLS_EXTENSION: str = "io.modelcontextprotocol/skills"
 UI_EXTENSION: str = "io.modelcontextprotocol/ui"
 UI_MIME_TYPE: str = "text/html;profile=mcp-app"
+A2UI_PROTOCOL_VERSION: str = "1.0"
+A2UI_MCP_EXTENSION: str = "org.a2ui/ui"
+A2UI_MIME_TYPE: str = "application/a2ui+json"
+A2UI_A2A_EXTENSION: str = "https://a2ui.org/a2a-extension/a2ui/v1.0"
+A2UI_URI_PREFIX: str = "a2ui://"
+A2UI_DEFAULT_CATALOG_ID: str = "https://a2ui.org/catalogs/standard/v1.0"
 SESSION_ONLY_METHODS: frozenset[str] = frozenset(
     {
         "initialize",
@@ -82,6 +97,7 @@ SESSION_ONLY_METHODS: frozenset[str] = frozenset(
 )
 SESSION_CAPACITY_EXHAUSTED: int = -32000
 HEADER_MISMATCH: int = -32020
+CAPABILITY_REQUIRED: int = -32021
 UNSUPPORTED_PROTOCOL_VERSION: int = -32022
 
 type MCPTaskPromotion = bool | Literal["required"]
@@ -179,6 +195,12 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     """Optional sync or async callable authorizing resource subscription requests."""
     ui_mime_types: tuple[str, ...] | None = None
     """Explicit UI MIME policy. None enables Apps for registered UI resources, and an empty tuple disables it."""
+    a2ui_enabled: bool | None = None
+    """Explicit A2UI v1.0 policy. None enables org.a2ui/ui when A2UI resources or tools are registered."""
+    a2ui_catalog_ids: tuple[str, ...] = (A2UI_DEFAULT_CATALOG_ID,)
+    """Supported A2UI v1.0 component catalog URIs advertised in the org.a2ui/ui extension capability."""
+    a2ui_accept_inline_catalogs: bool = False
+    """Whether to advertise support for inline A2UI catalog definitions."""
     extensions: tuple["ExtensionBinding", ...] = ()
     """Explicitly installed MCP protocol extension bindings."""
     confirmation_timeout_seconds: float = 120.0
@@ -227,6 +249,9 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
         for mime in self.ui_mime_types or ():
             if not mime.strip():
                 raise ValueError("MCPConfig.ui_mime_types entries must be non-empty strings")
+        for catalog_id in self.a2ui_catalog_ids:
+            if not catalog_id.strip():
+                raise ValueError("MCPConfig.a2ui_catalog_ids entries must be non-empty strings")
 
 
 class MCPHttpRequest(FrozenBaseStruct, frozen=True, kw_only=True):
@@ -329,28 +354,12 @@ class ToolCallOutput(FrozenBaseStruct, frozen=True, kw_only=True):
     """Whether the tool execution resulted in an application-level error."""
 
 
-class MCPIcon(FrozenBaseStruct, frozen=True, cache_hash=True):
-    """SEP-1865 / MCP icon metadata descriptor for resources, templates, and skills."""
-
-    src: str
-    """Icon source URL or data URI."""
-    mimeType: str | None = None
-    """Optional IANA media type of the icon asset."""
-    sizes: tuple[str, ...] = ()
-    """Optional size specifications such as ``("32x32", "any")``."""
-
-    def to_mcp_dict(self) -> dict[str, Any]:
-        """Serialize this icon into its wire MCP dictionary representation."""
-        out: dict[str, Any] = {"src": self.src}
-        if self.mimeType is not None:
-            out["mimeType"] = self.mimeType
-        if self.sizes:
-            out["sizes"] = list(self.sizes)
-        return out
+class MCPIcon(IconDescriptor, frozen=True, cache_hash=True):
+    """SEP-1865 / MCP icon metadata descriptor for tools, resources, templates, prompts, and skills."""
 
 
-def coerce_mcp_icons(icons: Sequence[MCPIcon | Mapping[str, Any]] | None) -> tuple[MCPIcon, ...]:
-    """Normalize a sequence of ``MCPIcon`` objects or mappings into a canonical tuple."""
+def coerce_mcp_icons(icons: Sequence[IconDescriptor | Mapping[str, Any]] | None) -> tuple[MCPIcon, ...]:
+    """Normalize a sequence of ``MCPIcon``, ``IconDescriptor``, or mappings into a canonical tuple."""
     if not icons:
         return ()
     resolved: list[MCPIcon] = []
@@ -358,6 +367,8 @@ def coerce_mcp_icons(icons: Sequence[MCPIcon | Mapping[str, Any]] | None) -> tup
         item: Any = raw_item
         if isinstance(item, MCPIcon):
             resolved.append(item)
+        elif isinstance(item, IconDescriptor):
+            resolved.append(MCPIcon(src=item.src, mimeType=item.mimeType, sizes=item.sizes))
         elif isinstance(item, Mapping):
             src = item.get("src")
             if not isinstance(src, str) or not src:
@@ -389,6 +400,8 @@ class ResourceEntry(FrozenBaseStruct, frozen=True, kw_only=True):
     """Optional icons advertised alongside this resource."""
     meta: dict[str, Any] | None = None
     """Optional ``_meta`` extension payload (for example SEP-1865 UI settings)."""
+    guards: tuple[Any, ...] = ()
+    """Ordered sequence of authorization guards enforced before reading this resource."""
     reader: Callable[..., Any] | None = None
     """Sync or async callable invoked to read the resource payload."""
 
@@ -410,6 +423,8 @@ class ResourceTemplateEntry(FrozenBaseStruct, frozen=True, kw_only=True):
     """Optional icons advertised alongside this resource template."""
     meta: dict[str, Any] | None = None
     """Optional ``_meta`` extension payload."""
+    guards: tuple[Any, ...] = ()
+    """Ordered sequence of authorization guards enforced before reading a matched resource."""
     reader: Callable[..., Any] | None = None
     """Sync or async callable receiving extracted URI template parameters."""
 
@@ -439,9 +454,15 @@ class PromptEntry(FrozenBaseStruct, frozen=True, kw_only=True):
 
     name: str
     """Unique identifier of the prompt template."""
+    title: str | None = None
+    """Optional human-readable display title for the prompt template."""
     description: str = ""
     """Summary of what the prompt template generates."""
     arguments: tuple[PromptArgument, ...] = ()
     """Declared arguments accepted when rendering the prompt via `prompts/get`."""
+    icons: tuple[IconDescriptor, ...] = ()
+    """Optional icons advertised alongside this prompt template."""
+    meta: dict[str, Any] | None = None
+    """Optional ``_meta`` extension payload attached to this prompt descriptor."""
     getter: Callable[..., Any] | None = None
     """Sync or async callable returning rendered `PromptMessage` items."""

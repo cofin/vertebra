@@ -4,17 +4,29 @@ This module provides PromptController and SkillController alongside @prompt and 
 decorators for grouping tools, prompts, and resources with shared guards and instructions.
 """
 
+from __future__ import annotations
+
 import functools
 import inspect
+import types
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Annotated, Any, Union, get_args, get_origin, overload
+
+import msgspec
 
 from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core._validation import require_positive_finite
+from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.guards import GuardChain, GuardProtocol
-from vertebra.agent.core.schema import ConfirmationPredicate, Tool, strip_docstring_sections
+from vertebra.agent.core.schema import (
+    ConfirmationPredicate,
+    IconDescriptor,
+    SchemaBuilder,
+    Tool,
+    coerce_icons,
+    strip_docstring_sections,
+)
 from vertebra.agent.mcp.models import (
-    MCPIcon,
     PromptArgument,
     PromptEntry,
     PromptMessage,
@@ -28,6 +40,8 @@ __all__ = [
     "UI_VISIBILITY_VALUES",
     "PromptController",
     "SkillController",
+    "coerce_prompt_messages",
+    "infer_prompt_arguments",
     "mcp_prompt",
     "mcp_resource",
     "mcp_tool",
@@ -47,6 +61,7 @@ def mcp_tool(
     timeout_seconds: float | None = None,
     annotations: dict[str, Any] | None = None,
     webmcp: bool = False,
+    icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
     meta: Mapping[str, Any] | None = None,
     ui_resource_uri: str | None = None,
     ui_visibility: Sequence[str] | None = None,
@@ -62,6 +77,7 @@ def mcp_tool(
         annotations: Optional metadata dictionary attached to the tool descriptor.
         webmcp: List the tool in the browser WebMCP manifest. Defaults to `False`; browser
             exposure is opt-in per tool.
+        icons: Optional sequence of ``IconDescriptor`` / ``MCPIcon`` objects or icon mappings.
         meta: Optional extension ``_meta`` payload attached to the tool specification.
         ui_resource_uri: Optional SEP-1865 ``ui://`` resource URI merged into ``_meta['ui']['resourceUri']``.
         ui_visibility: Optional sequence of SEP-1865 visibility targets (`'model'`, `'app'`).
@@ -70,6 +86,7 @@ def mcp_tool(
         require_positive_finite(timeout_seconds, "timeout_seconds") if timeout_seconds is not None else None
     )
     resolved_name = name.strip() if isinstance(name, str) and name.strip() else None
+    normalized_icons = coerce_icons(icons)
     validated_visibility: list[str] | None = None
     if ui_visibility is not None:
         if isinstance(ui_visibility, (str, bytes)):
@@ -106,6 +123,7 @@ def mcp_tool(
             "timeout_seconds": validated_timeout,
             "annotations": dict(annotations or {}),
             "webmcp": webmcp,
+            "icons": normalized_icons,
             "meta": final_meta,
         }
         return fn
@@ -120,8 +138,9 @@ def mcp_resource(
     mime_type: str = "text/plain",
     *,
     title: str | None = None,
-    icons: Sequence[MCPIcon | Mapping[str, Any]] | None = None,
+    icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
     meta: Mapping[str, Any] | None = None,
+    guards: Sequence[Any] = (),
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator marking a route handler or method as an MCP resource or resource template."""
 
@@ -135,40 +154,146 @@ def mcp_resource(
             title=title,
             icons=icons,
             meta=meta,
+            guards=guards,
             allow_template=True,
         )
 
     return decorator
 
 
-def mcp_prompt(
+def infer_prompt_arguments(fn: Callable[..., Any]) -> tuple[PromptArgument, ...]:
+    """Infer ``PromptArgument`` declarations from ``fn``'s signature, excluding injected contexts."""
+    sig = inspect.signature(fn)
+    hints = SchemaBuilder.resolve_callable_hints(fn)
+    inferred: list[PromptArgument] = []
+    for param_name, param in sig.parameters.items():
+        if param_name in ("self", "cls"):
+            continue
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        if hasattr(param.default, "dependency"):
+            continue
+        ann = hints.get(param_name, param.annotation)
+        if SchemaBuilder.is_stripped_annotation(ann) or _is_context_annotation(ann):
+            continue
+        arg_desc = _extract_annotated_description(ann)
+        inferred.append(
+            PromptArgument(
+                name=param_name,
+                description=arg_desc,
+                required=param.default is inspect.Parameter.empty,
+            )
+        )
+    return tuple(inferred)
+
+
+def coerce_prompt_messages(result: Any) -> list[PromptMessage | dict[str, Any]]:
+    """Normalize prompt getter output, coercing strings and single messages into message lists."""
+    if isinstance(result, str):
+        return [PromptMessage(role="user", content=TextContent(text=result))]
+    if isinstance(result, PromptMessage):
+        return [result]
+    if isinstance(result, dict):
+        return [result]
+    messages: list[PromptMessage | dict[str, Any]] = []
+    for item in result:
+        if isinstance(item, str):
+            messages.append(PromptMessage(role="user", content=TextContent(text=item)))
+        elif isinstance(item, (PromptMessage, dict)):
+            messages.append(item)
+    return messages
+
+
+@overload
+def mcp_prompt[F: Callable[..., Any]](
+    name: F,
+    description: None = None,
+    arguments: None = None,
+    *,
+    title: None = None,
+    icons: None = None,
+    meta: None = None,
+) -> F: ...
+
+
+@overload
+def mcp_prompt[F: Callable[..., Any]](
     name: str | None = None,
     description: str | None = None,
     arguments: Sequence[PromptArgument] | None = None,
-) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    *,
+    title: str | None = None,
+    icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
+    meta: Mapping[str, Any] | None = None,
+) -> Callable[[F], F]: ...
+
+
+def mcp_prompt(
+    name: str | Callable[..., Any] | None = None,
+    description: str | None = None,
+    arguments: Sequence[PromptArgument] | None = None,
+    *,
+    title: str | None = None,
+    icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
+    meta: Mapping[str, Any] | None = None,
+) -> Any:
     """Decorator marking a route handler or method as an MCP prompt template."""
-    return prompt(name=name, description=description, arguments=arguments)
+    return _build_prompt_decorator(
+        name=name,
+        description=description,
+        arguments=arguments,
+        title=title,
+        icons=icons,
+        meta=meta,
+    )
+
+
+@overload
+def prompt[F: Callable[..., Any]](
+    name: F,
+    description: None = None,
+    arguments: None = None,
+    *,
+    title: None = None,
+    icons: None = None,
+    meta: None = None,
+) -> F: ...
+
+
+@overload
+def prompt[F: Callable[..., Any]](
+    name: str | None = None,
+    description: str | None = None,
+    arguments: Sequence[PromptArgument] | None = None,
+    *,
+    title: str | None = None,
+    icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
+    meta: Mapping[str, Any] | None = None,
+) -> Callable[[F], F]: ...
 
 
 def prompt(
-    name: str | None = None,
+    name: str | Callable[..., Any] | None = None,
     description: str | None = None,
     arguments: Sequence[PromptArgument] | None = None,
-) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Decorator marking a method as an MCP prompt template."""
+    *,
+    title: str | None = None,
+    icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
+    meta: Mapping[str, Any] | None = None,
+) -> Any:
+    """Decorator marking a function or method as an MCP prompt template.
 
-    def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
-        prompt_name = name or fn.__name__
-        prompt_desc = description if description is not None else strip_docstring_sections(inspect.getdoc(fn))
-        target_fn: Any = fn
-        target_fn._mcp_prompt = {
-            "name": prompt_name,
-            "description": prompt_desc,
-            "arguments": tuple(arguments or ()),
-        }
-        return fn
-
-    return decorator
+    When ``arguments`` is omitted, ``PromptArgument`` declarations are inferred automatically
+    from the callable's parameter names and defaults (excluding injected context parameters).
+    """
+    return _build_prompt_decorator(
+        name=name,
+        description=description,
+        arguments=arguments,
+        title=title,
+        icons=icons,
+        meta=meta,
+    )
 
 
 def resource(
@@ -178,8 +303,9 @@ def resource(
     mime_type: str = "text/plain",
     *,
     title: str | None = None,
-    icons: Sequence[MCPIcon | Mapping[str, Any]] | None = None,
+    icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
     meta: Mapping[str, Any] | None = None,
+    guards: Sequence[Any] = (),
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator marking a method as an MCP resource provider."""
 
@@ -193,6 +319,7 @@ def resource(
             title=title,
             icons=icons,
             meta=meta,
+            guards=guards,
             allow_template=False,
         )
 
@@ -222,11 +349,11 @@ class PromptController:
                 @functools.wraps(val)
                 async def wrapped_getter(
                     *call_args: Any, _fn: Callable[..., Any] = val, **call_kwargs: Any
-                ) -> list[PromptMessage]:
+                ) -> list[PromptMessage | dict[str, Any]]:
                     res = await maybe_await(_fn(*call_args, **call_kwargs))
-                    messages: list[PromptMessage] = list(res)
+                    messages = coerce_prompt_messages(res)
                     if self.instructions:
-                        if messages and messages[0].role == "user":
+                        if messages and isinstance(messages[0], PromptMessage) and messages[0].role == "user":
                             first = messages[0]
                             existing_text = first.content.text if isinstance(first.content, TextContent) else ""
                             combined = f"{self.instructions}\n\n{existing_text}" if existing_text else self.instructions
@@ -247,8 +374,11 @@ class PromptController:
                 entries.append(
                     PromptEntry(
                         name=full_name,
+                        title=meta.get("title"),
                         description=desc,
                         arguments=args,
+                        icons=meta.get("icons", ()),
+                        meta=meta.get("meta"),
                         getter=wrapped_getter,
                     )
                 )
@@ -313,6 +443,7 @@ class SkillController(PromptController):
                             webmcp=bool(meta.get("webmcp", False)),
                             annotations=dict(meta.get("annotations", {})),
                             guards=tuple(self.guards),
+                            icons=meta.get("icons"),
                             meta=meta.get("meta"),
                         )
                     )
@@ -335,6 +466,7 @@ class SkillController(PromptController):
                         mimeType=meta["mimeType"],
                         icons=meta.get("icons", ()),
                         meta=meta.get("meta"),
+                        guards=(*self.guards, *tuple(meta.get("guards", ()))),
                         reader=val,
                     )
                 )
@@ -357,6 +489,7 @@ class SkillController(PromptController):
                         mimeType=meta["mimeType"],
                         icons=meta.get("icons", ()),
                         meta=meta.get("meta"),
+                        guards=(*self.guards, *tuple(meta.get("guards", ()))),
                         reader=val,
                     )
                 )
@@ -384,14 +517,16 @@ def _attach_resource_meta(
     description: str | None,
     mime_type: str,
     title: str | None,
-    icons: Sequence[MCPIcon | Mapping[str, Any]] | None,
+    icons: Sequence[IconDescriptor | Mapping[str, Any]] | None,
     meta: Mapping[str, Any] | None,
+    guards: Sequence[Any],
     allow_template: bool,
 ) -> Callable[..., Any]:
     res_name = name or fn.__name__
     res_desc = description or inspect.getdoc(fn) or ""
     normalized_icons = coerce_mcp_icons(icons)
     resolved_meta = dict(meta) if meta is not None else None
+    resolved_guards = tuple(guards)
     target_fn: Any = fn
     if allow_template and "{" in uri and "}" in uri:
         target_fn._mcp_resource_template = {
@@ -402,6 +537,7 @@ def _attach_resource_meta(
             "mimeType": mime_type,
             "icons": normalized_icons,
             "meta": resolved_meta,
+            "guards": resolved_guards,
         }
     else:
         target_fn._mcp_resource = {
@@ -412,5 +548,63 @@ def _attach_resource_meta(
             "mimeType": mime_type,
             "icons": normalized_icons,
             "meta": resolved_meta,
+            "guards": resolved_guards,
         }
     return fn
+
+
+def _is_context_annotation(ann: Any) -> bool:
+    if isinstance(ann, type) and issubclass(ann, AgentContext):
+        return True
+    origin = get_origin(ann)
+    if origin is Annotated:
+        args = get_args(ann)
+        return bool(args) and _is_context_annotation(args[0])
+    if origin is types.UnionType or origin is Union:
+        non_none = [arg for arg in get_args(ann) if arg is not types.NoneType]
+        return bool(non_none) and all(_is_context_annotation(arg) for arg in non_none)
+    return False
+
+
+def _extract_annotated_description(ann: Any) -> str:
+    if get_origin(ann) is not Annotated:
+        return ""
+    for meta in get_args(ann)[1:]:
+        if isinstance(meta, str):
+            return meta
+        if isinstance(meta, msgspec.Meta) and isinstance(meta.description, str):
+            return meta.description
+    return ""
+
+
+def _build_prompt_decorator(
+    *,
+    name: str | Callable[..., Any] | None,
+    description: str | None,
+    arguments: Sequence[PromptArgument] | None,
+    title: str | None,
+    icons: Sequence[IconDescriptor | Mapping[str, Any]] | None,
+    meta: Mapping[str, Any] | None,
+) -> Any:
+    normalized_icons = coerce_mcp_icons(icons)
+    resolved_meta = dict(meta) if meta is not None else None
+
+    def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        explicit_name = name if isinstance(name, str) else None
+        prompt_name = explicit_name or fn.__name__
+        prompt_desc = description if description is not None else strip_docstring_sections(inspect.getdoc(fn))
+        resolved_args = tuple(arguments) if arguments is not None else infer_prompt_arguments(fn)
+        target_fn: Any = fn
+        target_fn._mcp_prompt = {
+            "name": prompt_name,
+            "title": title,
+            "description": prompt_desc,
+            "arguments": resolved_args,
+            "icons": normalized_icons,
+            "meta": resolved_meta,
+        }
+        return fn
+
+    if callable(name):
+        return decorator(name)
+    return decorator

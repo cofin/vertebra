@@ -3,16 +3,33 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import hashlib
 import hmac
+import inspect
 import math
 import secrets
 import time
+import types
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from datetime import date, datetime
 from threading import Lock
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, TypeGuard, cast, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    Final,
+    Literal,
+    Protocol,
+    TypeGuard,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    runtime_checkable,
+)
 from urllib.parse import urlsplit
 
 import anyio
@@ -22,7 +39,7 @@ from vertebra.agent.core._async import maybe_await
 from vertebra.agent.core.context import AgentContext, current_agent_context
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes, schema_components
 
 if TYPE_CHECKING:
     from vertebra.cache import AsyncCacheStore, SyncCacheStore
@@ -32,18 +49,73 @@ __all__ = (
     "CONTINUATION_CONTEXT_KEY",
     "AsyncMCPContinuationStore",
     "CacheMRTRStore",
+    "Elicit",
+    "ElicitParameter",
     "MCPContinuationRecord",
     "MCPInputRequest",
     "MCPInputRequired",
+    "MCPInputRequiredError",
     "MCPStepContinuation",
     "MRTRManager",
     "RedisMRTRStore",
     "SyncMCPContinuationStore",
+    "build_elicit_request",
     "confirm_tool_call",
+    "extract_elicit_parameters",
+    "extract_elicit_value",
+    "normalize_elicit_schema",
 )
 
 CONTINUATION_CONTEXT_KEY: Final = "mcp.continuation"
 CONFIRMED_ACTION_CONTEXT_KEY: Final = "mcp.confirmed_action"
+
+
+class MCPInputRequiredError(Exception):
+    """Control-flow exception suspending an async MCP handler for MRTR continuation."""
+
+    def __init__(self, input_required: MCPInputRequired) -> None:
+        super().__init__("MCP input required")
+        self.input_required = input_required
+
+
+class Elicit(msgspec.Struct, frozen=True):
+    """Declarative metadata marker requesting MCP elicitation when a tool argument is omitted."""
+
+    _is_mcp_elicit_marker: ClassVar[bool] = True
+
+    message: str
+    """Prompt message presented to the user when eliciting the argument."""
+    schema: dict[str, Any] | None = None
+    """Optional JSON Schema describing the field or object ``requestedSchema``."""
+    mode: Literal["form", "url"] = "form"
+    """Elicitation mode: ``"form"`` for structured fields or ``"url"`` for browser flows."""
+    url: str | None = None
+    """Absolute HTTP(S) URL required when ``mode == "url"``."""
+    elicitation_id: str | None = None
+    """Optional correlation identifier attached to URL elicitation requests."""
+
+    def __post_init__(self) -> None:
+        if not self.message.strip():
+            raise ValueError("Elicit requires a non-empty message")
+        if self.mode not in ("form", "url"):
+            raise ValueError("Elicit mode must be 'form' or 'url'")
+        if self.mode == "url":
+            if not _valid_url(self.url):
+                raise ValueError("URL elicitation requires an absolute HTTP(S) url")
+        elif self.url is not None:
+            raise ValueError("Form elicitation cannot specify a url")
+
+
+class ElicitParameter(msgspec.Struct, frozen=True, kw_only=True):
+    """Compiled declarative ``Elicit`` binding for one callable parameter."""
+
+    name: str
+    annotation: Any
+    elicit: Elicit
+    has_default: bool = False
+    allows_none: bool = False
+    requested_schema: dict[str, Any] | None = None
+    unwrap_field: str | None = None
 
 
 class MCPInputRequest(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
@@ -215,6 +287,208 @@ class CacheMRTRStore:
         payload_raw = raw if isinstance(raw, (bytes, str)) else bytes(cast("Any", raw))
         record = decode_json(payload_raw, type=MCPContinuationRecord)
         return record if record.expires_at > self._clock() else None
+
+
+def normalize_elicit_schema(
+    schema: Mapping[str, Any] | Any | None,
+    *,
+    field_name: str = "value",
+    required: bool = True,
+) -> tuple[dict[str, Any], str | None]:
+    """Normalize a JSON Schema dict, ``msgspec.Struct``, dataclass, or primitive type for form elicitation.
+
+    Returns:
+        A tuple ``(requested_schema, unwrap_field)`` where ``requested_schema`` is an object JSON Schema
+        suitable for ``elicitation/create`` and ``unwrap_field`` names the single wrapped property to extract
+        from ``content`` (or ``None`` when the full ``content`` mapping should be passed).
+    """
+    if schema is None:
+        return {"type": "object", "properties": {}}, None
+
+    if isinstance(schema, Mapping):
+        if schema.get("type") == "object" and isinstance(schema.get("properties"), Mapping):
+            props = dict(schema["properties"])
+            obj_schema = dict(schema)
+            obj_schema["properties"] = props
+            return obj_schema, None
+        wrapped: dict[str, Any] = {
+            "type": "object",
+            "properties": {field_name: dict(schema)},
+        }
+        if required:
+            wrapped["required"] = [field_name]
+        return wrapped, field_name
+
+    inner, allows_none = _unwrap_optional(schema)
+    eff_required = required and not allows_none
+    if inner is Any or inner is inspect.Parameter.empty:
+        wrapped_any: dict[str, Any] = {
+            "type": "object",
+            "properties": {field_name: {"type": "string"}},
+        }
+        if eff_required:
+            wrapped_any["required"] = [field_name]
+        return wrapped_any, field_name
+
+    if isinstance(inner, type) and (issubclass(inner, msgspec.Struct) or dataclasses.is_dataclass(inner)):
+        try:
+            (root_schema,), defs = schema_components((inner,))
+        except (TypeError, ValueError, AttributeError, msgspec.EncodeError):
+            return {"type": "object", "properties": {}}, None
+        resolved_obj = _deref_schema(root_schema, defs)
+        if resolved_obj.get("type") == "object" and isinstance(resolved_obj.get("properties"), Mapping):
+            return resolved_obj, None
+        return {"type": "object", "properties": {}}, None
+
+    origin = get_origin(inner)
+    if inner is dict or origin in (dict, Mapping):
+        return {"type": "object", "properties": {}}, None
+
+    try:
+        (field_root,), defs = schema_components((inner,))
+        field_schema = _deref_schema(field_root, defs)
+    except (TypeError, ValueError, AttributeError, msgspec.EncodeError):
+        field_schema = {"type": "string"}
+    wrapped_prim: dict[str, Any] = {
+        "type": "object",
+        "properties": {field_name: field_schema},
+    }
+    if eff_required:
+        wrapped_prim["required"] = [field_name]
+    return wrapped_prim, field_name
+
+
+def extract_elicit_parameters(
+    fn: Callable[..., Any],
+    hints: Mapping[str, Any] | None = None,
+) -> tuple[ElicitParameter, ...]:
+    """Extract declarative ``Annotated[T, Elicit(...)]`` parameter metadata from ``fn``."""
+    sig = inspect.signature(fn)
+    resolved_hints = hints if hints is not None else {}
+    extracted: list[ElicitParameter] = []
+    for param_name, param in sig.parameters.items():
+        if param_name in ("self", "cls"):
+            continue
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        ann = resolved_hints.get(param_name, param.annotation)
+        if get_origin(ann) is not Annotated:
+            continue
+        ann_args = get_args(ann)
+        marker = next((item for item in ann_args[1:] if isinstance(item, Elicit)), None)
+        if marker is None:
+            continue
+        base_type = ann_args[0]
+        _, allows_none = _unwrap_optional(base_type)
+        has_default = param.default is not inspect.Parameter.empty
+        requested_schema: dict[str, Any] | None = None
+        unwrap_field: str | None = None
+        if marker.mode == "form":
+            schema_source = marker.schema if marker.schema is not None else base_type
+            requested_schema, unwrap_field = normalize_elicit_schema(
+                schema_source,
+                field_name=param_name,
+                required=not has_default and not allows_none,
+            )
+            if (
+                unwrap_field is None
+                and isinstance(requested_schema.get("properties"), Mapping)
+                and list(requested_schema["properties"]) == [param_name]
+                and not _expects_mapping_or_struct(base_type)
+            ):
+                unwrap_field = param_name
+        extracted.append(
+            ElicitParameter(
+                name=param_name,
+                annotation=base_type,
+                elicit=marker,
+                has_default=has_default,
+                allows_none=allows_none,
+                requested_schema=requested_schema,
+                unwrap_field=unwrap_field,
+            )
+        )
+    return tuple(extracted)
+
+
+def build_elicit_request(param: ElicitParameter) -> MCPInputRequest:
+    """Build the ``elicitation/create`` ``MCPInputRequest`` for a declarative ``ElicitParameter``."""
+    marker = param.elicit
+    if marker.mode == "url":
+        params: dict[str, Any] = {
+            "mode": "url",
+            "message": marker.message,
+            "url": marker.url,
+        }
+        if marker.elicitation_id is not None:
+            params["elicitationId"] = marker.elicitation_id
+        return MCPInputRequest(method="elicitation/create", params=params)
+    return MCPInputRequest(
+        method="elicitation/create",
+        params={
+            "mode": "form",
+            "message": marker.message,
+            "requestedSchema": dict(param.requested_schema or {"type": "object", "properties": {}}),
+        },
+    )
+
+
+def extract_elicit_value(param: ElicitParameter, response: Mapping[str, Any]) -> tuple[bool, Any]:
+    """Decode a validated elicitation response into a bound argument value for ``param``.
+
+    Returns:
+        A ``(should_bind, value)`` pair. When ``should_bind`` is False, the parameter's
+        default value should be left unbound.
+
+    Raises:
+        JSONRPCException: When the user declined or cancelled a required elicited parameter.
+    """
+    action = str(response.get("action") or "decline")
+    if param.elicit.mode == "url":
+        if action != "accept":
+            if param.has_default:
+                return False, None
+            if param.allows_none:
+                return True, None
+            if _expects_mapping_or_any(param.annotation):
+                return True, dict(response)
+            raise JSONRPCException(
+                JSONRPCError(
+                    code=INVALID_PARAMS,
+                    message=f"Elicitation for argument '{param.name}' was {action}",
+                    data={"argument": param.name, "action": action},
+                )
+            )
+        inner, _ = _unwrap_optional(param.annotation)
+        if inner is bool:
+            return True, True
+        if inner is str:
+            return True, action
+        return True, dict(response)
+
+    if action != "accept":
+        if param.has_default:
+            return False, None
+        if param.allows_none:
+            return True, None
+        raise JSONRPCException(
+            JSONRPCError(
+                code=INVALID_PARAMS,
+                message=f"Elicitation for argument '{param.name}' was {action}",
+                data={"argument": param.name, "action": action},
+            )
+        )
+
+    content = response.get("content")
+    content_map = dict(content) if isinstance(content, Mapping) else {}
+    if param.unwrap_field is not None:
+        if param.unwrap_field in content_map:
+            return True, content_map[param.unwrap_field]
+        if param.has_default:
+            return False, None
+        if param.allows_none:
+            return True, None
+    return True, content_map
 
 
 def confirm_tool_call(message: str, *, confirmation_id: str) -> MCPInputRequired | None:
@@ -576,6 +850,51 @@ _CONFIRMATION_STATE_KEY: Final = "__vertebra_confirmation__"
 _METHODS = frozenset({"tools/call", "prompts/get", "resources/read"})
 _CAPABILITIES = {"elicitation/create": "elicitation", "roots/list": "roots", "sampling/createMessage": "sampling"}
 _TRANSPORT_FIELDS = frozenset({"_meta", "requestState", "inputResponses"})
+
+
+def _unwrap_optional(tp: Any) -> tuple[Any, bool]:
+    origin = get_origin(tp)
+    if origin is Annotated:
+        args = get_args(tp)
+        return _unwrap_optional(args[0]) if args else (Any, False)
+    if origin is types.UnionType or origin is Union:
+        args = get_args(tp)
+        has_none = any(arg is types.NoneType for arg in args)
+        non_none = [arg for arg in args if arg is not types.NoneType]
+        if len(non_none) == 1:
+            return non_none[0], has_none
+        return tp, has_none
+    return tp, False
+
+
+def _deref_schema(root: Mapping[str, Any], defs: Mapping[str, Any]) -> dict[str, Any]:
+    schema = dict(root)
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        ref_name = ref.removeprefix("#/$defs/")
+        if ref_name in defs and isinstance(defs[ref_name], Mapping):
+            target = dict(defs[ref_name])
+            remaining = {k: v for k, v in defs.items() if k != ref_name}
+            if remaining:
+                target["$defs"] = remaining
+            return target
+    if defs:
+        schema["$defs"] = dict(defs)
+    return schema
+
+
+def _expects_mapping_or_struct(tp: Any) -> bool:
+    inner, _ = _unwrap_optional(tp)
+    origin = get_origin(inner)
+    if inner in (Any, dict) or origin in (dict, Mapping):
+        return True
+    return isinstance(inner, type) and (issubclass(inner, msgspec.Struct) or dataclasses.is_dataclass(inner))
+
+
+def _expects_mapping_or_any(tp: Any) -> bool:
+    inner, _ = _unwrap_optional(tp)
+    origin = get_origin(inner)
+    return inner in (Any, dict) or origin in (dict, Mapping)
 
 
 def _compare_hash_digest(actual: str, expected: str) -> bool:

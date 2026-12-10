@@ -25,6 +25,7 @@ from vertebra.agent.mcp.controllers import PromptController, SkillController
 from vertebra.agent.mcp.models import MCPConfig, PromptEntry, ResourceEntry, ResourceTemplateEntry
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.mcp.routes import MCPBindingsConfig, MCPHttpHandler
+from vertebra.agent.mcp.server import MCPServer
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.skills import MCPSkillsConfig, SkillCatalog
 from vertebra.agent.runtime import AgentRuntime
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
     from vertebra.agent.acp.service import ACPService
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.agent.core.sse_hub import StreamBody
+    from vertebra.agent.live.gemini import GeminiLiveBridge, GeminiLiveConfig
     from vertebra.server._discovery import DiscoveryDocument
 
 __all__ = [
@@ -66,8 +68,8 @@ __all__ = [
 class AgentPluginConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Configuration options for mounting the agentic harness."""
 
-    mcp: MCPConfig | None = msgspec.field(default_factory=MCPConfig)
-    """Model Context Protocol server configuration, or `None` to disable MCP endpoints."""
+    mcp: MCPConfig | MCPServer | None = msgspec.field(default_factory=MCPConfig)
+    """Model Context Protocol server configuration, pre-built ``MCPServer``, or ``None`` to disable MCP."""
     mcp_bindings: MCPBindingsConfig | None = None
     """Optional public MCP Server Card and transport authorization."""
     a2a: A2AConfig | None = None
@@ -78,6 +80,8 @@ class AgentPluginConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Mount only the A2A 0.3 slash-method protocol, without the optional A2A SDK."""
     acp: "ACPConfig | None" = None
     """Agent Client Protocol (ACP) configuration, or `None` to disable ACP endpoints."""
+    live: "GeminiLiveConfig | GeminiLiveBridge | None" = None
+    """Optional Gemini Live API WebSocket bridge configuration or pre-built bridge instance."""
     runtime: AgentRuntime | None = None
     """Pre-configured `AgentRuntime` instance executing multi-turn agent requests."""
     agent_base_path: str = "/agent"
@@ -119,30 +123,49 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         self.observability = self.config.observability or AgentTelemetryRecorder()
         recorder = getattr(self.observability, "recorder", self.observability)
         self.runtime = self.config.runtime or AgentRuntime(telemetry=recorder)
-        infer_annotations = self.config.mcp.infer_http_method_annotations if self.config.mcp is not None else True
-        self.mcp_registry = ToolRegistry(
-            confirmation_gate=self.runtime.confirmation_gate,
-            infer_http_method_annotations=infer_annotations,
-        )
-        for item in tools:
-            self._inspect_item(item)
-        self.skill_catalog = SkillCatalog.coerce(self.config.skills, telemetry=recorder)
-        self.mcp_service = (
-            MCPCore(
-                registry=self.mcp_registry,
-                config=self.config.mcp,
-                telemetry=recorder,
-                confirmation_gate=self.runtime.confirmation_gate,
-                skill_catalog=self.skill_catalog,
+        raw_mcp = self.config.mcp
+        if isinstance(raw_mcp, MCPServer):
+            self.mcp_server: MCPServer | None = raw_mcp
+            self.mcp_registry = raw_mcp.registry
+            for item in tools:
+                self._inspect_item(item)
+            self.skill_catalog = (
+                SkillCatalog.coerce(self.config.skills, telemetry=recorder) or raw_mcp.core.skill_catalog
             )
-            if self.config.mcp is not None
-            else None
-        )
-        self.mcp_http_handler = (
-            MCPHttpHandler(self.mcp_service, bindings=self.config.mcp_bindings)
-            if self.mcp_service is not None
-            else None
-        )
+            self.mcp_service: MCPCore | None = raw_mcp.core
+            self.mcp_http_handler: MCPHttpHandler | None = (
+                MCPHttpHandler(raw_mcp.core, bindings=self.config.mcp_bindings)
+                if self.config.mcp_bindings is not None
+                else raw_mcp.http_handler
+            )
+        else:
+            self.mcp_server = None
+            mcp_cfg = raw_mcp
+            infer_annotations = mcp_cfg.infer_http_method_annotations if mcp_cfg is not None else True
+            self.mcp_registry = ToolRegistry(
+                confirmation_gate=self.runtime.confirmation_gate,
+                infer_http_method_annotations=infer_annotations,
+            )
+            for item in tools:
+                self._inspect_item(item)
+            self.skill_catalog = SkillCatalog.coerce(self.config.skills, telemetry=recorder)
+            self.mcp_service = (
+                MCPCore(
+                    registry=self.mcp_registry,
+                    config=mcp_cfg,
+                    telemetry=recorder,
+                    confirmation_gate=self.runtime.confirmation_gate,
+                    skill_catalog=self.skill_catalog,
+                )
+                if mcp_cfg is not None
+                else None
+            )
+            self.mcp_http_handler = (
+                MCPHttpHandler(self.mcp_service, bindings=self.config.mcp_bindings)
+                if self.mcp_service is not None
+                else None
+            )
+        self._mcp_shutdown_apps: list[Vertebra] = []
         self.a2a_service = (
             A2AService(
                 config=self.config.a2a,
@@ -169,6 +192,28 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             )
             self.acp_mount = acp_routes_mod.ACPMount(self.acp_service)
         self._acp_mounted_apps: list[Vertebra] = []
+        self.live_bridge: GeminiLiveBridge | None = None
+        if self.config.live is not None:
+            live_mod = ensure_module("vertebra.agent.live.gemini")
+            if isinstance(self.config.live, live_mod.GeminiLiveBridge):
+                bridge = cast("GeminiLiveBridge", self.config.live)
+                if bridge.tool_registry is None:
+                    bridge.tool_registry = self.mcp_registry
+                if bridge.runtime is None:
+                    bridge.runtime = self.runtime
+                self.live_bridge = bridge
+            else:
+                live_cfg = cast("GeminiLiveConfig", self.config.live)
+                if live_cfg.identity_source is None and self.config.identity_source is not None:
+                    live_cfg = msgspec.structs.replace(live_cfg, identity_source=self.config.identity_source)
+                self.live_bridge = live_mod.GeminiLiveBridge(
+                    config=live_cfg,
+                    tool_registry=self.mcp_registry,
+                    runtime=self.runtime,
+                    confirmation_gate=self.runtime.confirmation_gate,
+                    telemetry=recorder,
+                )
+        self._live_mounted_apps: list[Vertebra] = []
         self.chat_controller = AgentChatController(
             runtime=self.runtime,
             session_store=self.config.session_store,
@@ -200,6 +245,15 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         """Mount native MCP and A2A protocol handlers and discovery documents onto ``app``."""
         if self.mcp_service is not None:
             self.mcp_service.bind_di(app.dependency_registry, app.dependency_context)
+            if not any(mounted is app for mounted in self._mcp_shutdown_apps):
+                self._mcp_shutdown_apps.append(app)
+                if self.mcp_server is not None and self.mcp_server.has_lifespan:
+                    if self.mcp_server.startup not in app._startup_hooks:
+                        app.on_startup(self.mcp_server.startup)
+                    if self.mcp_server.shutdown not in app._shutdown_hooks:
+                        app.on_shutdown(self.mcp_server.shutdown)
+                elif self.mcp_service.aclose not in app._shutdown_hooks:
+                    app.on_shutdown(self.mcp_service.aclose)
         if self.mcp_http_handler is not None:
             self.mcp_http_handler.mount(app, identity_source=self.config.identity_source)
 
@@ -221,6 +275,10 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             app.mount(self.acp_service.config.path, self.acp_mount, protocol="asgi")
             if self.acp_service.aclose not in app._shutdown_hooks:
                 app.on_shutdown(self.acp_service.aclose)
+
+        if self.live_bridge is not None and not any(mounted is app for mounted in self._live_mounted_apps):
+            self._live_mounted_apps.append(app)
+            app.mount(self.live_bridge.config.path, self.live_bridge, protocol="asgi")
 
     def mount_native(self, app: Vertebra) -> None:
         """Mount agent routes and discovery endpoints on native Vertebra app."""
@@ -264,9 +322,12 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             )
             app_config.state["mcp_registry"] = self.mcp_registry
             app_config.state["mcp_service"] = self.mcp_service
+            if self.mcp_server is not None:
+                app_config.state["mcp_server"] = self.mcp_server
             app_config.state["skill_catalog"] = self.skill_catalog
             app_config.state["a2a_service"] = self.a2a_service
             app_config.state["acp_service"] = self.acp_service
+            app_config.state["live_bridge"] = self.live_bridge
             app_config.state["agent_runtime"] = self.runtime
             app_config.state["agent_observability"] = self.observability
             app_config.state["agent_chat_controller"] = self.chat_controller
@@ -300,6 +361,11 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     MCPCore,
                     Provider.value(self.mcp_service, key=MCPCore, scope="app"),
                 )
+            if self.mcp_server is not None:
+                app_config.dependencies.setdefault(
+                    MCPServer,
+                    Provider.value(self.mcp_server, key=MCPServer, scope="app"),
+                )
             if self.a2a_service is not None:
                 app_config.dependencies.setdefault(
                     A2AService,
@@ -310,11 +376,24 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     type(self.acp_service),
                     Provider.value(self.acp_service, key=type(self.acp_service), scope="app"),
                 )
+            if self.live_bridge is not None:
+                app_config.dependencies.setdefault(
+                    type(self.live_bridge),
+                    Provider.value(self.live_bridge, key=type(self.live_bridge), scope="app"),
+                )
 
             self.chat_controller.mark_native_mount()
             app_config.route_handlers.extend(self._native_chat_routes())
             app_config.on_app_ready.append(self._mount_native_protocols)
 
+            if self.mcp_service is not None:
+                if self.mcp_server is not None and self.mcp_server.has_lifespan:
+                    if self.mcp_server.startup not in app_config.on_startup:
+                        app_config.on_startup.append(self.mcp_server.startup)
+                    if self.mcp_server.shutdown not in app_config.on_shutdown:
+                        app_config.on_shutdown.append(self.mcp_server.shutdown)
+                elif self.mcp_service.aclose not in app_config.on_shutdown:
+                    app_config.on_shutdown.append(self.mcp_service.aclose)
             if self.a2a_service is not None:
                 if self.a2a_http_handler is None:
                     self.a2a_http_handler = self._build_a2a_handler(self.a2a_service)
@@ -335,9 +414,12 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             )
             app_config.state["mcp_registry"] = self.mcp_registry
             app_config.state["mcp_service"] = self.mcp_service
+            if self.mcp_server is not None:
+                app_config.state["mcp_server"] = self.mcp_server
             app_config.state["skill_catalog"] = self.skill_catalog
             app_config.state["a2a_service"] = self.a2a_service
             app_config.state["acp_service"] = self.acp_service
+            app_config.state["live_bridge"] = self.live_bridge
             app_config.state["agent_runtime"] = self.runtime
             app_config.state["agent_observability"] = self.observability
             app_config.state["agent_chat_controller"] = self.chat_controller
@@ -369,6 +451,17 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             if self.mcp_service is not None:
                 self.mcp_service.validate()
             self._mount_litestar_routes(handlers, app_config=app_config)
+
+        if self.mcp_service is not None:
+            startup = getattr(app_config, "on_startup", None)
+            shutdown = getattr(app_config, "on_shutdown", None)
+            if self.mcp_server is not None and self.mcp_server.has_lifespan:
+                if isinstance(startup, list) and self.mcp_server.startup not in startup:
+                    startup.append(self.mcp_server.startup)
+                if isinstance(shutdown, list) and self.mcp_server.shutdown not in shutdown:
+                    shutdown.append(self.mcp_server.shutdown)
+            elif isinstance(shutdown, list) and self.mcp_service.aclose not in shutdown:
+                shutdown.append(self.mcp_service.aclose)
 
         return app_config
 
@@ -650,6 +743,25 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     shutdown = getattr(app_config, "on_shutdown", None)
                     if isinstance(shutdown, list):
                         shutdown.append(self.acp_service.aclose)
+
+        if self.live_bridge is not None:
+            live_asgi_decorator: Any = getattr(litestar_mod, "asgi", None)
+            if live_asgi_decorator is not None and callable(live_asgi_decorator):
+                live_path = normalized_path(self.live_bridge.config.path)
+                if live_path not in occupied:
+                    live_callable = self.live_bridge
+
+                    async def _litestar_live_asgi(scope: Any, receive: Any, send: Any) -> None:
+                        await live_callable(scope, receive, send)
+
+                    route_handlers.append(
+                        cast("Any", live_asgi_decorator)(
+                            live_path,
+                            is_mount=True,
+                            copy_scope=True,
+                            opt={"exclude_from_auth": True},
+                        )(_litestar_live_asgi)
+                    )
 
     def _mount_litestar_a2a(self, litestar: Any, app_config: Any) -> None:
         service = self.a2a_service

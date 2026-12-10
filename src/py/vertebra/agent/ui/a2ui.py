@@ -1,0 +1,394 @@
+"""A2UI v1.0 protocol constants, MCP capability negotiation, and A2A extension helpers.
+
+Provides transport-layer helpers for the A2UI v1.0 MCP extension (``org.a2ui/ui``)
+and A2A v1.0 extension (``https://a2ui.org/a2a-extension/a2ui/v1.0``), coexisting
+cleanly with SEP-1865 ``ui://`` MCP Apps without clobbering existing metadata keys.
+"""
+
+from __future__ import annotations
+
+import secrets
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
+from vertebra.agent.a2a.models import AgentCapabilities, Artifact, DataPart
+from vertebra.agent.mcp.extensions import ExtensionBinding
+from vertebra.agent.mcp.models import (
+    A2UI_A2A_EXTENSION,
+    A2UI_DEFAULT_CATALOG_ID,
+    A2UI_MCP_EXTENSION,
+    A2UI_MIME_TYPE,
+    A2UI_PROTOCOL_VERSION,
+    A2UI_URI_PREFIX,
+    MCP_PROTOCOL_VERSION,
+    SUPPORTED_PROTOCOL_VERSIONS,
+)
+from vertebra.typing import FrozenCamelizedStruct
+
+if TYPE_CHECKING:
+    from vertebra.agent.core.context import AgentContext
+
+__all__ = (
+    "A2UI_A2A_EXTENSION",
+    "A2UI_BASIC_CATALOG_ID",
+    "A2UI_DEFAULT_CATALOG_ID",
+    "A2UI_MCP_EXTENSION",
+    "A2UI_MIME_TYPE",
+    "A2UI_PROTOCOL_VERSION",
+    "A2UI_RENDERER_CAPABILITIES_KEY",
+    "A2UI_RENDERER_DATA_MODEL_KEY",
+    "A2UI_RESERVED_TOOLS",
+    "A2UI_RESERVED_TOOL_PREFIX",
+    "A2UI_SPEC_SOURCE",
+    "A2UI_STANDARD_CATALOG_IDS",
+    "A2UI_URI_PREFIX",
+    "A2AAgentExtension",
+    "ExtendedAgentCapabilities",
+    "a2ui_artifact",
+    "a2ui_data_part",
+    "a2ui_data_parts",
+    "build_a2ui_a2a_extension",
+    "build_a2ui_extension_binding",
+    "extract_a2a_a2ui_metadata",
+    "extract_a2ui_capabilities",
+    "extract_a2ui_resource_uris",
+    "extract_renderer_data_model",
+    "get_renderer_capabilities",
+    "get_renderer_data_model",
+    "is_reserved_a2ui_tool",
+    "normalize_a2ui_mime_type",
+    "supports_a2ui_capability",
+    "validate_a2ui_peer_settings",
+    "with_a2ui_capabilities",
+)
+
+A2UI_BASIC_CATALOG_ID: str = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+A2UI_STANDARD_CATALOG_IDS: tuple[str, ...] = (
+    A2UI_DEFAULT_CATALOG_ID,
+    A2UI_BASIC_CATALOG_ID,
+    "https://a2ui.org/specification/v1.0/catalogs/basic/catalog.json",
+    "https://a2ui.org/specification/v1_0/basic_catalog.json",
+    "https://a2ui.org/specification/v1.0/basic_catalog.json",
+    "https://a2ui.org/specification/v1_0/standard_catalog_definition.json",
+    "https://a2ui.org/specification/v1.0/standard_catalog_definition.json",
+    "org.a2ui/basic/v1.0",
+)
+A2UI_SPEC_SOURCE: str = "https://a2ui.org/"
+A2UI_RENDERER_DATA_MODEL_KEY: str = "a2ui.renderer_data_model"
+A2UI_RENDERER_CAPABILITIES_KEY: str = "a2ui.renderer_capabilities"
+A2UI_RESERVED_TOOL_PREFIX: str = "a2ui_"
+A2UI_RESERVED_TOOLS: frozenset[str] = frozenset(
+    {
+        "a2ui_action",
+        "a2ui_error",
+        "a2ui_call_function",
+        "a2ui_function_response",
+    }
+)
+
+
+class A2AAgentExtension(FrozenCamelizedStruct, frozen=True, kw_only=True):
+    """A2A 1.0 extension declaration advertised under ``AgentCard.capabilities.extensions``."""
+
+    uri: str
+    """Canonical extension URI identifying the A2A extension."""
+    description: str = ""
+    """Human-readable summary of the extension."""
+    required: bool = False
+    """Whether callers must explicitly negotiate this extension."""
+    params: dict[str, Any] | None = None
+    """Optional extension-specific capability parameters."""
+
+
+class ExtendedAgentCapabilities(AgentCapabilities, frozen=True, kw_only=True):
+    """``AgentCapabilities`` subclass carrying A2A 1.0 ``extensions`` declarations."""
+
+    extensions: tuple[A2AAgentExtension, ...] = ()
+    """Ordered tuple of A2A protocol extensions advertised on the AgentCard."""
+
+
+def normalize_a2ui_mime_type(mime_type: str) -> str:
+    """Normalize a media type string for parameter-whitespace-insensitive comparison."""
+    return ";".join(parameter.strip().lower() for parameter in mime_type.split(";"))
+
+
+def is_reserved_a2ui_tool(name: str) -> bool:
+    """Return True when ``name`` is a reserved app-only ``a2ui_*`` tool."""
+    return name.startswith(A2UI_RESERVED_TOOL_PREFIX)
+
+
+def extract_a2ui_resource_uris(meta: Mapping[str, Any] | None) -> tuple[Any, ...]:
+    """Extract declared A2UI resource URIs from ``meta['org.a2ui/ui']['resourceUri']``."""
+    if not isinstance(meta, Mapping):
+        return ()
+    a2ui_meta = meta.get(A2UI_MCP_EXTENSION)
+    if not isinstance(a2ui_meta, Mapping):
+        return ()
+    resource_uri = a2ui_meta.get("resourceUri")
+    if resource_uri is None:
+        return ()
+    return (resource_uri,)
+
+
+def extract_a2ui_capabilities(
+    client_capabilities: Mapping[str, Any] | None,
+    *,
+    protocol_version: str = MCP_PROTOCOL_VERSION,
+) -> dict[str, Any] | None:
+    """Extract the peer's ``org.a2ui/ui`` capability settings from MCP client capabilities."""
+    if not isinstance(client_capabilities, Mapping):
+        return None
+    extensions = client_capabilities.get("extensions")
+    settings = extensions.get(A2UI_MCP_EXTENSION) if isinstance(extensions, Mapping) else None
+    if settings is None and protocol_version != MCP_PROTOCOL_VERSION:
+        settings = client_capabilities.get(A2UI_MCP_EXTENSION)
+    if not isinstance(settings, Mapping):
+        return None
+    return dict(settings)
+
+
+def validate_a2ui_peer_settings(settings: Mapping[str, Any]) -> bool:
+    """Validate a peer's ``org.a2ui/ui`` capability payload for A2UI v1.0 compatibility."""
+    if "mimeTypes" in settings:
+        mime_types = settings["mimeTypes"]
+        if not isinstance(mime_types, (list, tuple)) or not any(
+            isinstance(mime, str) and normalize_a2ui_mime_type(mime) == A2UI_MIME_TYPE for mime in mime_types
+        ):
+            return False
+
+    if "version" in settings:
+        raw_version = settings["version"]
+        if not isinstance(raw_version, str) or not (raw_version == "1.0" or raw_version.startswith("1.")):
+            return False
+
+    raw_renderer_caps = settings.get("rendererCapabilities")
+    if raw_renderer_caps is not None and not isinstance(raw_renderer_caps, Mapping):
+        return False
+
+    catalog_source = raw_renderer_caps if isinstance(raw_renderer_caps, Mapping) else settings
+    if "supportedCatalogIds" in catalog_source:
+        catalogs = catalog_source["supportedCatalogIds"]
+        accept_inline = bool(catalog_source.get("acceptInlineCatalogs", settings.get("acceptInlineCatalogs", False)))
+        if not isinstance(catalogs, (list, tuple)) or not all(
+            isinstance(item, str) and item.strip() for item in catalogs
+        ):
+            return False
+        if not catalogs and not accept_inline:
+            return False
+
+    return True
+
+
+def supports_a2ui_capability(
+    client_capabilities: Mapping[str, Any] | None,
+    *,
+    protocol_version: str = MCP_PROTOCOL_VERSION,
+) -> bool:
+    """Return True when ``client_capabilities`` advertises a valid ``org.a2ui/ui`` capability."""
+    settings = extract_a2ui_capabilities(client_capabilities, protocol_version=protocol_version)
+    if settings is None:
+        return False
+    return validate_a2ui_peer_settings(settings)
+
+
+def build_a2ui_extension_binding(
+    *,
+    catalog_ids: Sequence[str] = (A2UI_DEFAULT_CATALOG_ID,),
+    accept_inline_catalogs: bool = False,
+) -> ExtensionBinding:
+    """Construct the canonical MCP ``ExtensionBinding`` for ``org.a2ui/ui``."""
+    resolved_catalogs = [cid.strip() for cid in catalog_ids if cid.strip()] or [A2UI_DEFAULT_CATALOG_ID]
+    advertised: dict[str, Any] = {
+        "version": A2UI_PROTOCOL_VERSION,
+        "mimeTypes": [A2UI_MIME_TYPE],
+        "supportedCatalogIds": resolved_catalogs,
+    }
+    if accept_inline_catalogs:
+        advertised["acceptInlineCatalogs"] = True
+    return ExtensionBinding(
+        identifier=A2UI_MCP_EXTENSION,
+        revision=A2UI_PROTOCOL_VERSION,
+        source=A2UI_SPEC_SOURCE,
+        protocol_versions=SUPPORTED_PROTOCOL_VERSIONS,
+        advertised_settings=advertised,
+        peer_validator=validate_a2ui_peer_settings,
+        capability_only=True,
+    )
+
+
+def extract_renderer_data_model(params: Mapping[str, Any] | None) -> tuple[dict[str, Any] | None, bool]:
+    """Extract ``rendererDataModel`` from MCP ``tools/call`` metadata or arguments.
+
+    Checks ``params['_meta']['org.a2ui/ui']['rendererDataModel']``,
+    ``params['_meta']['rendererDataModel']``, and ``params['arguments']['rendererDataModel']``
+    in precedence order.
+
+    Returns:
+        A ``(data_model, from_arguments)`` tuple where ``from_arguments`` is True when
+        the caller passed ``rendererDataModel`` inside ``params['arguments']``.
+    """
+    if not isinstance(params, Mapping):
+        return None, False
+
+    raw_meta = params.get("_meta")
+    if isinstance(raw_meta, Mapping):
+        a2ui_meta = raw_meta.get(A2UI_MCP_EXTENSION)
+        if isinstance(a2ui_meta, Mapping):
+            nested_model = a2ui_meta.get("rendererDataModel")
+            if isinstance(nested_model, Mapping):
+                return dict(nested_model), False
+        direct_model = raw_meta.get("rendererDataModel")
+        if isinstance(direct_model, Mapping):
+            return dict(direct_model), False
+
+    raw_args = params.get("arguments")
+    if isinstance(raw_args, Mapping):
+        arg_model = raw_args.get("rendererDataModel")
+        if isinstance(arg_model, Mapping):
+            return dict(arg_model), True
+
+    return None, False
+
+
+def get_renderer_data_model(context: AgentContext | None) -> dict[str, Any] | None:
+    """Return the extracted A2UI ``rendererDataModel`` from an ``AgentContext`` or ``MCPContext``."""
+    if context is None:
+        return None
+    raw = context.metadata.get(A2UI_RENDERER_DATA_MODEL_KEY)
+    return dict(raw) if isinstance(raw, Mapping) else None
+
+
+def get_renderer_capabilities(context: AgentContext | None) -> dict[str, Any] | None:
+    """Return the extracted A2UI renderer capabilities from an ``AgentContext`` or ``MCPContext``."""
+    if context is None:
+        return None
+    raw = context.metadata.get(A2UI_RENDERER_CAPABILITIES_KEY)
+    return dict(raw) if isinstance(raw, Mapping) else None
+
+
+def build_a2ui_a2a_extension(
+    *,
+    catalog_ids: Sequence[str] = (A2UI_DEFAULT_CATALOG_ID,),
+    accept_inline_catalogs: bool = False,
+    required: bool = False,
+) -> A2AAgentExtension:
+    """Build an ``A2AAgentExtension`` advertising A2UI v1.0 support on an A2A AgentCard."""
+    resolved_catalogs = [cid.strip() for cid in catalog_ids if cid.strip()] or [A2UI_DEFAULT_CATALOG_ID]
+    params: dict[str, Any] = {
+        "supportedCatalogIds": resolved_catalogs,
+        "acceptInlineCatalogs": bool(accept_inline_catalogs),
+    }
+    return A2AAgentExtension(
+        uri=A2UI_A2A_EXTENSION,
+        description="A2UI v1.0 declarative UI surface extension",
+        required=bool(required),
+        params=params,
+    )
+
+
+def with_a2ui_capabilities(
+    capabilities: AgentCapabilities,
+    *,
+    catalog_ids: Sequence[str] = (A2UI_DEFAULT_CATALOG_ID,),
+    accept_inline_catalogs: bool = False,
+    required: bool = False,
+) -> ExtendedAgentCapabilities:
+    """Return ``ExtendedAgentCapabilities`` preserving existing flags and adding A2UI v1.0."""
+    existing = tuple(getattr(capabilities, "extensions", ()))
+    if any(getattr(ext, "uri", None) == A2UI_A2A_EXTENSION for ext in existing):
+        if isinstance(capabilities, ExtendedAgentCapabilities):
+            return capabilities
+        return ExtendedAgentCapabilities(
+            streaming=capabilities.streaming,
+            push_notifications=capabilities.push_notifications,
+            extended_card=capabilities.extended_card,
+            extensions=existing,
+        )
+    a2ui_ext = build_a2ui_a2a_extension(
+        catalog_ids=catalog_ids,
+        accept_inline_catalogs=accept_inline_catalogs,
+        required=required,
+    )
+    return ExtendedAgentCapabilities(
+        streaming=capabilities.streaming,
+        push_notifications=capabilities.push_notifications,
+        extended_card=capabilities.extended_card,
+        extensions=(*existing, a2ui_ext),
+    )
+
+
+def a2ui_data_part(payload: Any, *, metadata: Mapping[str, Any] | None = None) -> DataPart:
+    """Wrap an A2UI v1.0 message, message sequence, or ``Surface`` in an A2A ``DataPart``."""
+    wire_data: Any
+    to_messages = getattr(payload, "to_a2ui_messages", None)
+    if callable(to_messages):
+        raw_messages: Any = to_messages()
+        wire_data = list(raw_messages)
+    elif isinstance(payload, Mapping):
+        wire_data = dict(payload)
+    elif isinstance(payload, Sequence) and not isinstance(payload, (str, bytes, bytearray)):
+        wire_data = [dict(item) if isinstance(item, Mapping) else item for item in payload]
+    else:
+        msg = f"Expected an A2UI Surface, message mapping, or sequence of messages; got {type(payload).__name__}"
+        raise TypeError(msg)
+
+    part_meta: dict[str, Any] = {"mimeType": A2UI_MIME_TYPE}
+    if metadata is not None:
+        part_meta.update(metadata)
+        part_meta["mimeType"] = A2UI_MIME_TYPE
+    return DataPart(
+        data=wire_data,
+        media_type=A2UI_MIME_TYPE,
+        metadata=part_meta,
+    )
+
+
+def a2ui_data_parts(payload: Any, *, metadata: Mapping[str, Any] | None = None) -> tuple[DataPart, ...]:
+    """Convert an A2UI ``Surface``, message, or message sequence into a tuple of A2A ``DataPart``s."""
+    to_messages = getattr(payload, "to_a2ui_messages", None)
+    if callable(to_messages):
+        messages: Any = to_messages()
+        return tuple(a2ui_data_part(item, metadata=metadata) for item in messages)
+    if isinstance(payload, Mapping):
+        return (a2ui_data_part(payload, metadata=metadata),)
+    if isinstance(payload, Sequence) and not isinstance(payload, (str, bytes, bytearray)):
+        return tuple(a2ui_data_part(item, metadata=metadata) for item in payload)
+    msg = f"Expected an A2UI Surface, message mapping, or sequence of messages; got {type(payload).__name__}"
+    raise TypeError(msg)
+
+
+def a2ui_artifact(
+    payload: Any,
+    *,
+    artifact_id: str | None = None,
+    name: str | None = None,
+    description: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> Artifact:
+    """Build an A2A ``Artifact`` carrying A2UI v1.0 ``DataPart`` items and extension metadata."""
+    parts = a2ui_data_parts(payload)
+    resolved_id = artifact_id or f"a2ui-{secrets.token_hex(6)}"
+    artifact_meta: dict[str, Any] = {"mimeType": A2UI_MIME_TYPE}
+    if metadata is not None:
+        artifact_meta.update(metadata)
+    return Artifact(
+        artifact_id=resolved_id,
+        parts=parts,
+        name=name,
+        description=description,
+        metadata=artifact_meta,
+        extensions=(A2UI_A2A_EXTENSION,),
+    )
+
+
+def extract_a2a_a2ui_metadata(
+    metadata: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Extract ``(a2uiRendererCapabilities, a2uiRendererDataModel)`` from A2A metadata."""
+    if not isinstance(metadata, Mapping):
+        return None, None
+    raw_caps = metadata.get("a2uiRendererCapabilities")
+    raw_model = metadata.get("a2uiRendererDataModel")
+    caps = dict(raw_caps) if isinstance(raw_caps, Mapping) else None
+    model = dict(raw_model) if isinstance(raw_model, Mapping) else None
+    return caps, model

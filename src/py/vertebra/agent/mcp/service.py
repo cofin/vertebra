@@ -11,23 +11,40 @@ from __future__ import annotations
 import asyncio
 import itertools
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+import anyio
 import msgspec
 
 from vertebra.agent.confirmation import ConfirmationGate
 from vertebra.agent.core._stream_host import StreamHostMixin
 from vertebra.agent.core._validation import match_allowed_host, origin_allowed
-from vertebra.agent.core.context import AgentContext, LoweredHeaders, bind_agent_context, reset_agent_context
+from vertebra.agent.core.context import (
+    AgentContext,
+    LoweredHeaders,
+    bind_agent_context,
+    current_agent_context,
+    reset_agent_context,
+)
+from vertebra.agent.core.cursor import paginate_sequence
+from vertebra.agent.core.guards import (
+    BudgetExceededError,
+    PermissionDeniedError,
+    RateLimitExceededError,
+)
+from vertebra.agent.core.guards import authorize as authorize_guards
 from vertebra.agent.core.jsonrpc import (
     INTERNAL_ERROR,
+    INVALID_PARAMS,
     PARSE_ERROR,
     CallableShape,
+    JSONRPCError,
+    JSONRPCException,
     JSONRPCRouter,
     callable_shape,
 )
-from vertebra.agent.core.schema import Tool, ToolExposure, ToolSpec
+from vertebra.agent.core.schema import Tool, ToolArgumentError, ToolExposure, ToolSpec
 from vertebra.agent.core.sse import SseEventIdSequence, SseStreamBroker
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
@@ -43,6 +60,7 @@ from vertebra.agent.mcp._core.base import (
     RATE_LIMITED,
     SUBSCRIPTION_ID_META,
     TASKS_EXTENSION,
+    logger,
 )
 from vertebra.agent.mcp._core.http import HttpHandlers
 from vertebra.agent.mcp._core.lifecycle import LifecycleHandlers
@@ -52,10 +70,14 @@ from vertebra.agent.mcp._core.streams import PendingServerRequest, StreamHandler
 from vertebra.agent.mcp._core.subscriptions import ListenRegistration, SubscriptionHandlers
 from vertebra.agent.mcp._core.tasks import TaskHandlers
 from vertebra.agent.mcp._core.tools import ToolHandlers
+from vertebra.agent.mcp.controllers import coerce_prompt_messages
 from vertebra.agent.mcp.extensions import ExtensionBinding, MCPExtensionRegistry
 from vertebra.agent.mcp.models import (
+    A2UI_MCP_EXTENSION,
+    CAPABILITY_REQUIRED,
     MCP_LOG_LEVELS,
     MCP_PROTOCOL_VERSION,
+    MCP_SESSION_PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
     UI_EXTENSION,
     UI_MIME_TYPE,
@@ -64,18 +86,23 @@ from vertebra.agent.mcp.models import (
     MCPHttpResponse,
     MCPLogLevel,
     PromptEntry,
+    PromptMessage,
+    coerce_mcp_icons,
 )
+from vertebra.agent.mcp.mrtr import MCPInputRequired, MCPStepContinuation
 from vertebra.agent.mcp.protocol import SERVER_INFO_META, MCPParameterHeaders
-from vertebra.agent.mcp.registry import ToolRegistry
+from vertebra.agent.mcp.registry import RegistryChangeKind, ToolRegistry
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore, MCPSessionStore
 from vertebra.agent.mcp.skills import MCPSkillsConfig, SkillCatalog
 from vertebra.agent.mcp.skills_binding import SkillsBinding
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore, MCPTaskStore, TaskRecord
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import AsyncCacheStore
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
+    from vertebra.agent.mcp.middleware import MCPMiddleware
     from vertebra.agent.mcp.mrtr import MRTRManager
     from vertebra.framework.di import DIContext, DIRegistry
 
@@ -122,6 +149,7 @@ class MCPCore(
         session_store: MCPSessionStore | CacheMCPSessionStore | None = None,
         di_registry: DIRegistry | None = None,
         app_di_context: DIContext | None = None,
+        middleware: Sequence[MCPMiddleware] = (),
     ) -> None:
         self.config = config if config is not None else MCPConfig()
         self.confirmation_gate = confirmation_gate if confirmation_gate is not None else ConfirmationGate()
@@ -189,6 +217,7 @@ class MCPCore(
         self._extension_router = JSONRPCRouter()
         self._bindings = MCPExtensionRegistry()
         self._apps_binding = self.registry.apps_binding(self.config.ui_mime_types)
+        self._a2ui_binding: ExtensionBinding | None = self._resolve_a2ui_binding()
         self._skills_binding = (
             SkillsBinding(self.skill_catalog, authorize=self.config.skill_resource_authorizer)
             if self.skill_catalog is not None and self.config.skills_enabled
@@ -208,6 +237,13 @@ class MCPCore(
         self._server_request_counter = itertools.count(1)
         self._pending_server_requests_lock = threading.Lock()
         self._pending_server_requests: dict[tuple[str, str | int], PendingServerRequest] = {}
+        self._inflight_requests_lock = threading.Lock()
+        self._inflight_requests: dict[
+            tuple[str | None, str | None, type[str] | type[int], str | int],
+            list[tuple[anyio.CancelScope, AgentContext]],
+        ] = {}
+        self._middleware: tuple[MCPMiddleware, ...] = tuple(middleware)
+        self._lifespan_state: Any = None
         self._pages = CatalogPageCache()
         self._binding_generation = 0
         self._prompts_map: tuple[tuple[int, int], dict[str, PromptEntry]] | None = None
@@ -251,6 +287,25 @@ class MCPCore(
             self._resolved_broker = broker
             self._owned_stream_broker = None
 
+    @property
+    def middleware(self) -> tuple[MCPMiddleware, ...]:
+        """Return registered bidirectional MCP middleware in execution order."""
+        return self._middleware
+
+    @property
+    def lifespan_state(self) -> Any:
+        """Return the active lifespan state bound to this core, or ``None``."""
+        return self._lifespan_state
+
+    def add_middleware(self, middleware: MCPMiddleware) -> None:
+        """Append a bidirectional ``MCPMiddleware`` to the request dispatch pipeline."""
+        self._middleware = (*self._middleware, middleware)
+        self._pages.clear()
+
+    def set_lifespan_state(self, state: Any) -> None:
+        """Bind or clear the active server lifespan state exposed through ``MCPContext.lifespan``."""
+        self._lifespan_state = state
+
     def bind_di(
         self,
         registry: DIRegistry,
@@ -293,6 +348,12 @@ class MCPCore(
     async def aclose(self) -> None:
         """Release owned cache stores and cancel active background task runs."""
         self.cancel_pending_server_requests(reason="MCPCore closing")
+        with self._inflight_requests_lock:
+            inflight_entries = [entry for entries in self._inflight_requests.values() for entry in entries]
+            self._inflight_requests.clear()
+        for scope, target_ctx in inflight_entries:
+            target_ctx.cancellation_token.cancel("MCPCore closing")
+            scope.cancel()
         for stream_id, dispatch_run in list(self._dispatch_runs.items()):
             dispatch_run.cancel()
             self._dispatch_runs.pop(stream_id, None)
@@ -410,7 +471,12 @@ class MCPCore(
         self, params: Any = None, context: Any = None, *, exposure: ToolExposure = "mcp"
     ) -> dict[str, Any]:
         """Execute a tool invocation with parameter validation and structured outputs."""
-        return await self._handle_tools_call(params, context=context, exposure=exposure)
+        effective_params, cleanup = self._prepare_a2ui_tool_call(params, context, exposure=exposure)
+        try:
+            return await self._handle_tools_call(effective_params, context=context, exposure=exposure)
+        finally:
+            if cleanup is not None:
+                cleanup()
 
     async def log(self, level: MCPLogLevel, data: Any, *, logger: str | None = None) -> int:
         """Broadcast a level-gated notifications/message SSE frame to session streams.
@@ -703,6 +769,187 @@ class MCPCore(
             return str(key) if key is not None else None
         return None
 
+    def _resolve_a2ui_binding(self) -> ExtensionBinding | None:
+        return self.registry.a2ui_binding(
+            enabled=self.config.a2ui_enabled,
+            catalog_ids=self.config.a2ui_catalog_ids,
+            accept_inline_catalogs=self.config.a2ui_accept_inline_catalogs,
+            configured_mime_types=self.config.ui_mime_types,
+        )
+
+    def _on_registry_changed(self, kind: RegistryChangeKind) -> None:
+        if kind in ("resources", "tools"):
+            self._a2ui_binding = self._resolve_a2ui_binding()
+        super()._on_registry_changed(kind)
+
+    def _server_capabilities(self, *, protocol_version: str = MCP_PROTOCOL_VERSION) -> dict[str, Any]:
+        capabilities = super()._server_capabilities(protocol_version=protocol_version)
+        if self._a2ui_binding is not None and protocol_version in self._a2ui_binding.protocol_versions:
+            extensions = dict(capabilities.get("extensions") or {})
+            extensions.setdefault(A2UI_MCP_EXTENSION, _wire_extension_value(self._a2ui_binding.advertised_settings))
+            capabilities["extensions"] = extensions
+        return capabilities
+
+    def _client_supports_a2ui(self, context: AgentContext | None) -> bool:
+        if context is None or self.config.a2ui_enabled is False:
+            return False
+        client_caps = self._client_capabilities(context)
+        if not client_caps:
+            return False
+        raw_ext = client_caps.get("extensions")
+        has_key = (isinstance(raw_ext, Mapping) and A2UI_MCP_EXTENSION in raw_ext) or (
+            A2UI_MCP_EXTENSION in client_caps
+        )
+        if not has_key:
+            return False
+        version = str(context.metadata.get("mcp_protocol_version", MCP_SESSION_PROTOCOL_VERSION))
+        a2ui_mod = ensure_module("vertebra.agent.ui.a2ui")
+        return bool(a2ui_mod.supports_a2ui_capability(client_caps, protocol_version=version))
+
+    def _mcp_tool_visible(self, spec: ToolSpec, context: AgentContext | None) -> bool:
+        audience = context.metadata.get("mcp_app_audience") if context is not None else None
+        return self.registry.mcp_tool_visible(
+            spec,
+            apps_enabled=self._client_supports_ui(context),
+            hide_app_only=self.config.hide_app_only_tools,
+            audience=audience if audience in ("host", "model", "app") else "host",
+            a2ui_enabled=self._client_supports_a2ui(context),
+        )
+
+    def _page_key(self, method: str, params: Any, context: AgentContext) -> Hashable | None:
+        base_key = super()._page_key(method, params, context)
+        if base_key is None:
+            return None
+        return (base_key, self._client_supports_a2ui(context))
+
+    async def _handle_tools_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        """List registered tools projecting SEP-1865 and A2UI metadata independently per peer."""
+        cursor = params.get("cursor") if params is not None else None
+        specs = self.registry.list_specs(exposure="mcp")
+        scopes = self._catalog_scopes(params, context)
+        specs = [
+            spec
+            for spec in specs
+            if self._mcp_tool_visible(spec, context) and all(spec.name in scope.tools for scope in scopes)
+        ]
+        page = paginate_sequence(specs, cursor=cursor, page_size=50)
+        supported_ui = self._client_supports_ui(context)
+        supported_a2ui = self._client_supports_a2ui(context)
+        bindings = self._active_tool_bindings(context)
+        tool_dicts: list[dict[str, Any]] = []
+        for spec in page.items:
+            item = (
+                self.registry.project_mcp_tool(spec, apps_enabled=supported_ui, a2ui_enabled=True)
+                if supported_a2ui
+                else self.registry.project_mcp_tool(spec, apps_enabled=supported_ui)
+            )
+            if scopes or bindings or spec.icons:
+                item = dict(item)
+            if spec.icons and "icons" not in item:
+                item["icons"] = [icon.to_mcp_dict() for icon in spec.icons]
+            for scoped in scopes:
+                if (description := scoped.tools.get(spec.name)) is not None:
+                    item["description"] = description
+            for binding in bindings:
+                if binding.project_tool is not None:
+                    item = binding.project_tool(item, context)
+            tool_dicts.append(item)
+
+        res: dict[str, Any] = {"tools": tool_dicts}
+        if page.next_cursor is not None:
+            res["nextCursor"] = page.next_cursor
+        return self._with_meta("tools/list", res, cacheable=True, context=context)
+
+    async def _route_tools_call(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        """Enforce reserved ``a2ui_*`` gates and extract ``rendererDataModel`` without adding dispatch stack depth."""
+        effective_params, cleanup = self._prepare_a2ui_tool_call(params, context, exposure="mcp")
+        try:
+            return await self._handle_tools_call(effective_params, context=context, defer_stateless_meta=True)
+        finally:
+            if cleanup is not None:
+                cleanup()
+
+    def _prepare_a2ui_tool_call(
+        self,
+        params: Any,
+        context: Any,
+        *,
+        exposure: ToolExposure,
+    ) -> tuple[Any, Callable[[], None] | None]:
+        if exposure != "mcp" or not isinstance(params, Mapping) or "name" not in params:
+            return params, None
+
+        caller = context if isinstance(context, AgentContext) else current_agent_context()
+        tool_name = str(params["name"])
+        a2ui_accepted = self._client_supports_a2ui(caller)
+
+        if tool_name.startswith("a2ui_") and not a2ui_accepted:
+            if caller is not None and "mcp_protocol_version" in caller.metadata:
+                proto_version = str(caller.metadata["mcp_protocol_version"])
+            elif caller is not None and caller.metadata.get("mcp_stateless_mode") is False:
+                proto_version = MCP_SESSION_PROTOCOL_VERSION
+            else:
+                proto_version = MCP_PROTOCOL_VERSION
+            err_code = CAPABILITY_REQUIRED if proto_version == MCP_PROTOCOL_VERSION else INVALID_PARAMS
+            raise JSONRPCException(
+                JSONRPCError(
+                    code=err_code,
+                    message=f"Tool '{tool_name}' requires accepted A2UI capability ({A2UI_MCP_EXTENSION})",
+                    data={
+                        "requiredCapabilities": {"extensions": {A2UI_MCP_EXTENSION: {}}},
+                        "tool": tool_name,
+                    },
+                )
+            )
+
+        if not a2ui_accepted or caller is None:
+            return params, None
+
+        a2ui_mod = ensure_module("vertebra.agent.ui.a2ui")
+        renderer_model, from_args = a2ui_mod.extract_renderer_data_model(params)
+        version = str(caller.metadata.get("mcp_protocol_version", MCP_SESSION_PROTOCOL_VERSION))
+        renderer_caps = a2ui_mod.extract_a2ui_capabilities(
+            self._client_capabilities(caller),
+            protocol_version=version,
+        )
+
+        effective_params: Any = params
+        if renderer_model is not None and from_args:
+            spec = self.registry.get_spec(tool_name)
+            declared_props = spec.input_schema.get("properties", {}) if spec is not None else {}
+            raw_args = params.get("arguments")
+            if isinstance(raw_args, Mapping) and "rendererDataModel" not in declared_props:
+                stripped_args = {k: v for k, v in raw_args.items() if k != "rendererDataModel"}
+                effective_params = {**params, "arguments": stripped_args}
+
+        if renderer_model is None and renderer_caps is None:
+            return effective_params, None
+
+        model_key = a2ui_mod.A2UI_RENDERER_DATA_MODEL_KEY
+        caps_key = a2ui_mod.A2UI_RENDERER_CAPABILITIES_KEY
+        had_model = model_key in caller.metadata
+        prior_model = caller.metadata.get(model_key)
+        had_caps = caps_key in caller.metadata
+        prior_caps = caller.metadata.get(caps_key)
+        if renderer_model is not None:
+            caller.metadata[model_key] = renderer_model
+        if renderer_caps is not None:
+            caller.metadata[caps_key] = renderer_caps
+
+        def _restore() -> None:
+            if renderer_model is not None:
+                if had_model:
+                    caller.metadata[model_key] = prior_model
+                else:
+                    caller.metadata.pop(model_key, None)
+            if renderer_caps is not None:
+                if had_caps:
+                    caller.metadata[caps_key] = prior_caps
+                else:
+                    caller.metadata.pop(caps_key, None)
+
+        return effective_params, _restore
+
     @property
     def _has_protected_skills(self) -> bool:
         return (self._skills_binding is not None and self._skills_binding.has_authorization) or (
@@ -722,3 +969,169 @@ class MCPCore(
             self._owned_stream_broker = broker
             return broker
         return SseStreamBroker()
+
+    async def _handle_resources_read(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        """Enforce resource guards before delegating to ``ResourceHandlers._handle_resources_read``."""
+        if params is not None and "uri" in params:
+            uri = str(params["uri"])
+            guards = self._resource_guards_for_uri(uri)
+            if guards:
+                try:
+                    await authorize_guards(context, _GuardCarrier(guards))
+                except (PermissionDeniedError, RateLimitExceededError, BudgetExceededError) as exc:
+                    self._raise_guard_error(uri, exc)
+        return await super()._handle_resources_read(params, context)
+
+    def _resource_guards_for_uri(self, uri: str) -> tuple[Any, ...]:
+        res_entry = self.registry.get_resource(uri)
+        if res_entry is not None:
+            if res_entry.guards:
+                return res_entry.guards
+            raw_meta = getattr(res_entry.reader, "_mcp_resource", None)
+            if isinstance(raw_meta, Mapping) and raw_meta.get("guards"):
+                return tuple(raw_meta["guards"])
+            return ()
+        matched = self.registry.match_resource_template(uri)
+        if matched is not None:
+            tmpl, _ = matched
+            if tmpl.guards:
+                return tmpl.guards
+            raw_tmpl = getattr(tmpl.reader, "_mcp_resource_template", None)
+            if isinstance(raw_tmpl, Mapping) and raw_tmpl.get("guards"):
+                return tuple(raw_tmpl["guards"])
+        return ()
+
+    async def _handle_prompts_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        """List registered prompt templates including ``title``, ``icons``, and ``_meta`` metadata."""
+        cursor = params.get("cursor") if params is not None else None
+        prompts_map = await self._acombined_prompts_map(context)
+        prompts = [prompts_map[k] for k in sorted(prompts_map.keys())]
+        page = paginate_sequence(prompts, cursor=cursor, page_size=50)
+
+        prompt_dicts: list[dict[str, Any]] = []
+        for entry in page.items:
+            title = entry.title
+            icons = entry.icons
+            meta = entry.meta
+            if entry.getter is not None and (title is None or not icons or meta is None):
+                raw_meta = getattr(entry.getter, "_mcp_prompt", None)
+                if isinstance(raw_meta, Mapping):
+                    if title is None:
+                        title = raw_meta.get("title")
+                    if not icons:
+                        icons = coerce_mcp_icons(raw_meta.get("icons"))
+                    if meta is None and isinstance(raw_meta.get("meta"), Mapping):
+                        meta = dict(raw_meta["meta"])
+            item: dict[str, Any] = {
+                "name": entry.name,
+                "description": entry.description,
+                "arguments": [
+                    {"name": arg.name, "description": arg.description, "required": arg.required}
+                    for arg in entry.arguments
+                ],
+            }
+            if title:
+                item["title"] = title
+            if icons:
+                item["icons"] = [icon.to_mcp_dict() for icon in icons]
+            if meta:
+                item["_meta"] = dict(meta)
+            prompt_dicts.append(item)
+
+        res: dict[str, Any] = {"prompts": prompt_dicts}
+        if page.next_cursor is not None:
+            res["nextCursor"] = page.next_cursor
+        return self._with_meta("prompts/list", res, cacheable=True, context=context)
+
+    async def _handle_prompts_get(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        """Retrieve and instantiate an MCP prompt template, coercing string returns to user messages."""
+        if params is None or "name" not in params:
+            msg = "Missing required 'name' in prompts/get parameters"
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
+
+        prompt_name = str(params["name"])
+        arguments = params.get("arguments", {})
+        if not isinstance(arguments, dict):
+            arguments = {}
+
+        with self.telemetry.span_prompt(prompt_name):
+            prompt_entry = (await self._acombined_prompts_map(context)).get(prompt_name)
+            if prompt_entry is None:
+                msg = f"Prompt not found: {prompt_name}"
+                raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
+
+            stateless = bool(context.metadata.get("mcp_stateless_mode"))
+            resumed_prompt = await self._consume_continuation("prompts/get", params, context)
+            if isinstance(resumed_prompt, dict):
+                return resumed_prompt
+            exec_ctx = self._context_with_continuation(
+                context, resumed_prompt if isinstance(resumed_prompt, MCPStepContinuation) else None
+            )
+            messages: list[dict[str, Any]] = []
+            if prompt_entry.getter is not None:
+                try:
+                    raw_messages = await self._invoke_with_context(prompt_entry.getter, exec_ctx, context, **arguments)
+                    rounds = 0
+                    while isinstance(raw_messages, MCPInputRequired):
+                        if (
+                            not stateless
+                            and self._has_stateful_request_channel(context)
+                            and raw_messages.input_requests
+                        ):
+                            rounds += 1
+                            self._check_stateful_input_rounds(rounds)
+                            fulfilled = await self._fulfill_stateful_input_requests(
+                                context, raw_messages, timeout_s=self.config.confirmation_timeout_seconds
+                            )
+                            exec_ctx = self._context_with_continuation(context, fulfilled)
+                            raw_messages = await self._invoke_with_context(
+                                prompt_entry.getter, exec_ctx, context, **arguments
+                            )
+                            continue
+                        return await self._issue_continuation("prompts/get", params, context, raw_messages)
+                except JSONRPCException:
+                    raise
+                except ToolArgumentError as exc:
+                    raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
+                except (PermissionDeniedError, RateLimitExceededError, BudgetExceededError) as exc:
+                    self._raise_guard_error(prompt_name, exc)
+                except Exception as exc:
+                    logger.exception("Unexpected error rendering prompt '%s'", prompt_name)
+                    raise JSONRPCException(
+                        JSONRPCError(code=INTERNAL_ERROR, message="Prompt rendering failed")
+                    ) from exc
+
+                for msg_item in coerce_prompt_messages(raw_messages):
+                    if isinstance(msg_item, PromptMessage):
+                        messages.append({"role": msg_item.role, "content": self._format_content(msg_item.content)})
+                    else:
+                        msg_content = msg_item.get("content")
+                        if isinstance(msg_content, Mapping):
+                            self._check_raw_content_blob_size(msg_content)
+                        messages.append(msg_item)
+
+            return self._with_meta(
+                "prompts/get",
+                {
+                    "description": prompt_entry.description,
+                    "messages": messages,
+                },
+                context=context,
+            )
+
+
+class _GuardCarrier:
+    """Lightweight guard container passed to ``authorize_guards`` for resource entries."""
+
+    __slots__ = ("guards",)
+
+    def __init__(self, guards: tuple[Any, ...]) -> None:
+        self.guards = guards
+
+
+def _wire_extension_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _wire_extension_value(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_wire_extension_value(item) for item in value]
+    return value

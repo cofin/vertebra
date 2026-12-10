@@ -138,6 +138,8 @@
 
 ## 2026-12-10
 
+- 2026-12-10 `archive`: mcp-parity-a2ui-aistudio (MCP Ergonomics, Composition, Multi-Transport Client, A2UI v1.0 & AI Studio Integration) — 14 task(s) closed; removed from specs/
+- 2026-12-10 `archive`: acp-agent-support (Agent Client Protocol (ACP) Support & Unified CLI Entry Points) — 4 task(s) closed; removed from specs/
 - 2026-12-10 `archive`: v011-issues-naming-cleanup-perf (Vertebra v0.11 Issues, Naming Sweep, Deslop & Performance) — 89 task(s) closed; removed from specs/
 - 2026-12-10 `sync`: Closed 0 task(s), recorded 89 commit(s), freed 0 claim(s), updated 7 file(s).
 

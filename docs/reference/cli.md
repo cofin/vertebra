@@ -503,6 +503,79 @@ vtb ai mcp export-tool-spec [OPTIONS]
 | `--strict-bounds` | `flag` | `False` | Fail when any tool or nested JSON Schema description exceeds default character limits |
 | `--output` | `file` | - | Write exported specification to a file instead of stdout |
 
+#### `vtb ai mcp validate`
+
+Validate MCP deployment readiness (OAuth RFC 9728, schemas, bounds, annotations, and UI links).
+
+```bash
+vtb ai mcp validate [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--json` | `flag` | `False` | Emit readiness report as JSON |
+| `--strict` | `flag` | `False` | Treat readiness warnings as validation failures |
+
+#### `vtb ai mcp inspect`
+
+Inspect a local MCP app (in-memory) or remote MCP server URL for capabilities, tools, resources, and prompts.
+
+```bash
+vtb ai mcp inspect [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--url` | `text` | - | Remote MCP Streamable HTTP endpoint URL |
+| `--token` | `text` | - | Optional Bearer token for remote --url requests |
+| `--timeout` | `float` | `30.0` | Request timeout in seconds |
+| `--json` | `flag` | `False` | Emit inspection report as JSON |
+
+#### `vtb ai mcp call`
+
+Invoke an MCP tool on a local application (in-memory) or remote Streamable HTTP server.
+
+```bash
+vtb ai mcp call [OPTIONS] <TOOL_NAME>
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `tool_name` | `text` | Yes | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--url` | `text` | - | Remote MCP Streamable HTTP endpoint URL |
+| `--args` | `text` | - | JSON object of arguments passed to the tool |
+| `--token` | `text` | - | Optional Bearer token for remote --url requests |
+| `--timeout` | `float` | `30.0` | Request timeout in seconds |
+| `--json` | `flag` | `False` | Emit raw MCP tool result as JSON |
+
+#### `vtb ai mcp install`
+
+Register a local or remote MCP server into Claude, Cursor, Gemini CLI, or VS Code config.
+
+```bash
+vtb ai mcp install [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--host` | `choice(claude | cursor | gemini | vscode)` | - | **Required.** Target host application configuration format |
+| `--name` | `text` | - | Server identifier key written to host configuration |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--url` | `text` | - | Remote MCP Streamable HTTP endpoint URL to register |
+| `--command` | `text` | - | Explicit stdio command string to register |
+| `--config-path` | `file` | - | Override destination host JSON config file path |
+| `--dry-run` | `flag` | `False` | Print the proposed merged JSON configuration without modifying disk |
+
 #### `vtb ai a2a card`
 
 Inspect an A2A 1.0 Agent Card from a local application or remote URL.
@@ -580,6 +653,30 @@ vtb ai bridge [OPTIONS] <URL>
 | `--token` | `text` | - | Bearer / OAuth2 / OIDC access token |
 | `--audience` | `text` | - | Target OIDC audience URL for AsyncGcpIdTokenCache |
 | `--timeout` | `float` | `30.0` | Per-request timeout in seconds |
+
+#### `vtb ai export aistudio`
+
+Export a Vertebra application as a Google AI Studio Build directory or .zip bundle.
+
+```bash
+vtb ai export aistudio [OPTIONS] [APP_TARGET]
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `app_target` | `text` | No | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
+| `--runtime` | `choice(python | web)` | `"web"` | Target Google AI Studio Build runtime (python for Python 3.12+, web for Node 22 + React + Vite) |
+| `--out` | `path` | - | **Required.** Destination directory path or .zip archive path |
+| `--mocks`, `--no-mocks` | `flag` | `True` | Include deterministic JSON Schema-derived tool mock fixtures |
+| `--force` | `flag` | `False` | Allow writing into an existing non-empty directory or overwriting an existing .zip archive |
+| `--name` | `text` | - | Override the exported application display name |
+| `--description` | `text` | - | Override the exported application description |
+| `--json` | `flag` | `False` | Emit export summary as JSON |
 
 #### `vtb queues status`
 

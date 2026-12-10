@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast, get_args
 from urllib.parse import unquote
 
 import anyio
+import anyio.to_thread
 import msgspec
 
 from vertebra.agent.core._validation import require_positive_finite, require_positive_int
@@ -43,6 +44,7 @@ __all__ = [
     "DEFAULT_TOOL_EXPOSURE",
     "STRIP_TYPE_NAMES",
     "ConfirmationPredicate",
+    "IconDescriptor",
     "SchemaBuilder",
     "SchemaDigestCache",
     "Tool",
@@ -52,6 +54,7 @@ __all__ = [
     "ToolExposure",
     "ToolResult",
     "ToolSpec",
+    "coerce_icons",
     "execute_tool_calls",
     "extract_ui_resource_uris",
     "is_app_only_tool",
@@ -68,6 +71,7 @@ DEFAULT_TOOL_EXPOSURE: frozenset[ToolExposure] = frozenset({"mcp", "a2a"})
 STRIP_TYPE_NAMES: frozenset[str] = frozenset(
     {
         "AgentContext",
+        "MCPContext",
         "Request",
         "ASGIConnection",
         "FromDishka",
@@ -76,6 +80,49 @@ STRIP_TYPE_NAMES: frozenset[str] = frozenset(
         "DIContext",
     }
 )
+
+
+class IconDescriptor(FrozenBaseStruct, frozen=True, cache_hash=True):
+    """Protocol-agnostic icon metadata descriptor for tools, resources, templates, and prompts."""
+
+    src: str
+    """Icon source URL or data URI."""
+    mimeType: str | None = None
+    """Optional IANA media type of the icon asset."""
+    sizes: tuple[str, ...] = ()
+    """Optional size specifications such as ``("32x32", "any")``."""
+
+    def to_mcp_dict(self) -> dict[str, Any]:
+        """Serialize this icon into its wire MCP dictionary representation."""
+        out: dict[str, Any] = {"src": self.src}
+        if self.mimeType is not None:
+            out["mimeType"] = self.mimeType
+        if self.sizes:
+            out["sizes"] = list(self.sizes)
+        return out
+
+
+def coerce_icons(icons: Sequence[IconDescriptor | Mapping[str, Any]] | None) -> tuple[IconDescriptor, ...]:
+    """Normalize a sequence of ``IconDescriptor`` objects or mappings into a canonical tuple."""
+    if not icons:
+        return ()
+    resolved: list[IconDescriptor] = []
+    for raw_item in icons:
+        item: Any = raw_item
+        if isinstance(item, IconDescriptor):
+            resolved.append(item)
+        elif isinstance(item, Mapping):
+            src = item.get("src")
+            if not isinstance(src, str) or not src:
+                raise ValueError("IconDescriptor mapping requires a non-empty 'src' string")
+            raw_mime = item.get("mimeType")
+            mime = str(raw_mime) if raw_mime is not None else None
+            raw_sizes = item.get("sizes") or ()
+            sizes = (raw_sizes,) if isinstance(raw_sizes, str) else tuple(str(sz) for sz in raw_sizes)
+            resolved.append(IconDescriptor(src=src, mimeType=mime, sizes=sizes))
+        else:
+            raise TypeError(f"Expected IconDescriptor or Mapping, got {type(item).__name__}")
+    return tuple(resolved)
 
 
 def strip_docstring_sections(docstring: str | None) -> str:
@@ -196,6 +243,8 @@ class ToolSpec(FrozenBaseStruct, frozen=True, kw_only=True):
     """Ordered sequence of authorization guards enforced before tool execution."""
     timeout_seconds: float | None = None
     """Optional execution timeout in seconds."""
+    icons: tuple[IconDescriptor, ...] = ()
+    """Optional icons advertised alongside this tool descriptor."""
     meta: dict[str, Any] | None = None
     """Optional MCP extension ``_meta`` payload attached to this tool descriptor."""
 
@@ -333,7 +382,7 @@ class SchemaBuilder:
                 caller = frame.f_back if frame is not None else None
                 depth = 0
                 frames: list[Any] = []
-                while caller is not None and depth < 12:
+                while caller is not None and depth < 16:
                     if caller.f_code.co_filename != __file__:
                         frames.append(caller)
                     caller = caller.f_back
@@ -397,6 +446,7 @@ class SchemaBuilder:
 
         fields: list[tuple[str, Any] | tuple[str, Any, Any]] = []
         defaults_to_attach: dict[str, Any] = {}
+        elicited_params: set[str] = set()
 
         for param_name, param in sig.parameters.items():
             if param_name in ("self", "cls"):
@@ -409,6 +459,9 @@ class SchemaBuilder:
             ann = hints.get(param_name, param.annotation)
             if self.is_stripped_annotation(ann, strip_names):
                 continue
+
+            if self._has_elicit_marker(ann):
+                elicited_params.add(param_name)
 
             normalized_ann = self._normalize_annotated(ann)
             field_type = (
@@ -448,7 +501,7 @@ class SchemaBuilder:
             if param_name in properties and "default" not in properties[param_name]:
                 properties[param_name]["default"] = default_val
 
-        required = list(root_def.get("required") or [])
+        required = [name for name in (root_def.get("required") or []) if name not in elicited_params]
         schema: dict[str, Any] = {
             "type": "object",
             "properties": properties,
@@ -487,6 +540,30 @@ class SchemaBuilder:
         if component_defs:
             schema_dict["$defs"] = dict(component_defs)
         return schema_dict
+
+    @staticmethod
+    def _has_elicit_marker(ann: Any) -> bool:
+        """Return whether ``ann`` carries a declarative MCP ``Elicit`` metadata marker."""
+        if get_origin(ann) is not Annotated:
+            return False
+        return any(getattr(meta, "_is_mcp_elicit_marker", False) for meta in get_args(ann)[1:])
+
+    @staticmethod
+    def _is_mcp_context_annotation(ann: Any) -> bool:
+        """Return whether ``ann`` declares an ``MCPContext`` parameter annotation."""
+        if getattr(ann, "__name__", "") == "MCPContext":
+            return True
+        if isinstance(ann, str):
+            stripped_str = ann.replace(" ", "")
+            return stripped_str in ("MCPContext", "MCPContext|None", "None|MCPContext", "Optional[MCPContext]")
+        origin = get_origin(ann)
+        if origin is Annotated:
+            ann_args = get_args(ann)
+            return bool(ann_args) and SchemaBuilder._is_mcp_context_annotation(ann_args[0])
+        if origin is types.UnionType or origin is Union:
+            non_none = [arg for arg in get_args(ann) if arg is not types.NoneType]
+            return bool(non_none) and all(SchemaBuilder._is_mcp_context_annotation(arg) for arg in non_none)
+        return False
 
     @staticmethod
     def _is_di_annotation(ann: Any) -> bool:
@@ -587,7 +664,9 @@ class Tool:
         exposure: Iterable[ToolExposure] | None = None,
         annotations: ToolAnnotations | Mapping[str, Any] | None = None,
         guards: Sequence[Any] = (),
+        icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
         meta: Mapping[str, Any] | None = None,
+        sync_to_thread: bool = False,
         spec: ToolSpec | None = None,
         instance: Any = None,
     ) -> None:
@@ -595,6 +674,8 @@ class Tool:
         meta_dict = meta_attr if isinstance(meta_attr, dict) else {}
         self.fn = fn
         self._instance = instance
+        self._sync_to_thread = bool(sync_to_thread)
+        self._is_async = _is_async_callable(fn)
         self._signature = inspect.signature(fn)
         self._all_hints = SchemaBuilder.resolve_callable_hints(fn)
         self._param_hints = SchemaBuilder.resolve_parameter_hints(fn)
@@ -605,6 +686,12 @@ class Tool:
             and param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
             and (param_name == "context" or param_name not in self._param_hints)
         )
+        self._expects_mcp_context: bool = any(
+            SchemaBuilder._is_mcp_context_annotation(self._all_hints.get(param_name, param.annotation))
+            for param_name, param in self._signature.parameters.items()
+            if param_name not in ("self", "cls")
+        )
+        self._cached_elicit_parameters: tuple[Any, ...] | None = None
 
         if spec is not None:
             resolved_predicate = confirmation_predicate
@@ -622,6 +709,8 @@ class Tool:
                     requires_confirmation=True,
                     annotations=ToolAnnotations.from_value(resolved_spec.annotations, requires_confirmation=True),
                 )
+            if icons is not None:
+                resolved_spec = msgspec.structs.replace(resolved_spec, icons=coerce_icons(icons))
             if meta is not None:
                 resolved_spec = msgspec.structs.replace(resolved_spec, meta=dict(meta))
             self.spec = resolved_spec
@@ -636,6 +725,7 @@ class Tool:
             self.exposure = self.spec.exposure
             self.webmcp = "webmcp" in self.spec.exposure
             self.guards = self.spec.guards
+            self.icons = self.spec.icons
             self.meta = self.spec.meta
             raw_ann = annotations if isinstance(annotations, Mapping) else meta_dict.get("annotations")
             self.annotations: dict[str, Any] = (
@@ -689,6 +779,8 @@ class Tool:
         dict_annotations = (
             dict(raw_annotations) if isinstance(raw_annotations, Mapping) else struct_annotations.to_mcp_dict()
         )
+        raw_icons = icons if icons is not None else meta_dict.get("icons")
+        resolved_icons = coerce_icons(raw_icons)
         raw_meta = meta if meta is not None else meta_dict.get("meta")
         resolved_meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else None
 
@@ -712,6 +804,7 @@ class Tool:
             requires_confirmation=resolved_confirmation,
             guards=resolved_guards,
             timeout_seconds=resolved_timeout,
+            icons=resolved_icons,
             meta=resolved_meta,
         )
         self.name = self.spec.name
@@ -726,6 +819,7 @@ class Tool:
         self.webmcp = "webmcp" in self.spec.exposure
         self.annotations = dict_annotations
         self.guards = self.spec.guards
+        self.icons = self.spec.icons
         self.meta = self.spec.meta
 
     def __get__(self, instance: Any, owner: Any = None) -> Tool:
@@ -738,6 +832,7 @@ class Tool:
             spec=self.spec,
             instance=instance,
             confirmation_predicate=self.confirmation_predicate,
+            sync_to_thread=self._sync_to_thread,
         )
 
     async def should_confirm(
@@ -878,7 +973,10 @@ class Tool:
                 if k not in call_kwargs:
                     call_kwargs[k] = v
 
-        res = self.fn(self._instance, **call_kwargs) if self._instance is not None else self.fn(**call_kwargs)
+        if self._sync_to_thread and not self._is_async:
+            res = await anyio.to_thread.run_sync(self._invoke_sync, call_kwargs)
+        else:
+            res = self._invoke_sync(call_kwargs)
 
         if inspect.isawaitable(res):
             return await res
@@ -894,6 +992,11 @@ class Tool:
         """Authorize and invoke the tool with validated arguments, context, and trusted DI values."""
         await self.authorize(context)
         return await self.call(arguments, context=context, resolved_dependencies=resolved_dependencies)
+
+    def _invoke_sync(self, call_kwargs: dict[str, Any]) -> Any:
+        if self._instance is not None:
+            return self.fn(self._instance, **call_kwargs)
+        return self.fn(**call_kwargs)
 
     @staticmethod
     def _invoke_confirmation_predicate(
@@ -959,7 +1062,9 @@ def tool(
     exposure: Iterable[ToolExposure] | None = None,
     annotations: ToolAnnotations | Mapping[str, Any] | None = None,
     guards: Sequence[Any] = (),
+    icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
     meta: Mapping[str, Any] | None = None,
+    sync_to_thread: bool = False,
 ) -> Callable[[Callable[..., Any]], Tool]:
     """Decorator converting a function or method into a Tool descriptor."""
 
@@ -975,7 +1080,9 @@ def tool(
             exposure=exposure,
             annotations=annotations,
             guards=guards,
+            icons=icons,
             meta=meta,
+            sync_to_thread=sync_to_thread,
         )
 
     return decorator
@@ -1284,6 +1391,16 @@ class _SchemaDescriptionWalker:
             else:
                 return None
         return current
+
+
+def _is_async_callable(fn: Callable[..., Any]) -> bool:
+    """Return True when ``fn`` (or its ``__call__`` method) is a coroutine function."""
+    unwrapped = inspect.unwrap(fn)
+    if inspect.iscoroutinefunction(unwrapped):
+        return True
+    if not isinstance(unwrapped, type) and callable(unwrapped):
+        return inspect.iscoroutinefunction(inspect.unwrap(type(unwrapped).__call__))
+    return False
 
 
 def _escape_json_pointer(segment: str) -> str:

@@ -63,6 +63,15 @@ sources:
 - id: a2a-config
   resource: src/py/vertebra/agent/a2a/config.py::A2AConfig
   title: A2A configuration advertising HTTP+JSON unconditionally
+- id: acp-http-routes
+  resource: src/py/vertebra/agent/acp/routes.py::ACPMount
+  title: Opt-in ACP Streamable HTTP profile and per-session capability tokens
+- id: mcp-oauth-proxy
+  resource: src/py/vertebra/agent/mcp/oauth_proxy.py::OAuthProxy
+  title: OAuthProxy in-memory state and optional oauth extra for PyJWT signing
+- id: gemini-live-bridge
+  resource: src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge
+  title: GeminiLiveBridge optional acp websockets extra requirement
 ---
 
 # MCP Implementation Limitations
@@ -76,6 +85,9 @@ sources:
 - When `MCPConfig.continuation` is unset and a tool triggers MRTR confirmation/elicitation, `MCPCore` falls back to a process-local ephemeral `MRTRManager` (logging a warning once) bounded by `MCPConfig.confirmation_timeout_seconds` (default `120.0 s`); multi-worker confirmation or elicitation deployments must configure a shared `MCPConfig.continuation` backend.
 - `CacheMRTRStore` rejects combined L1+L2 `AsyncCacheStore` instances with `ImproperConfigurationError`, prefers atomic `getdel`/`pop` consumption, and constructs its `anyio.Lock` lazily [^mcp-mrtr].
 - `mcp/skills.py` populates wire dictionaries with `wire.setdefault(...)` so first-defined keys are preserved, and `agent_to_a2a` always advertises `HTTP+JSON` (`A2AConfig` exposes no `enable_rest` toggle) [^mcp-skills] [^a2a-config].
+- `ACPMount` keeps Streamable HTTP opt-in (`ACPConfig.enable_http_transport=False`, default `426 Upgrade Required`) until the ACP Streamable HTTP RFD is finalized; HTTP session state is process-local unless backed by a shared session store [^acp-http-routes].
+- `OAuthProxy` stores registered clients, authorization codes, and opaque proxy tokens in process-local memory by default, and JWT proxy token signing requires the optional `vertebra-core[oauth]` (`pyjwt[crypto]`) extra [^mcp-oauth-proxy].
+- `GeminiLiveBridge` and `ACPClient.from_websocket` require the optional `vertebra-core[acp]` (`websockets>=15.0`) extra for outbound WebSocket connections; offline unit tests inject fake upstream transports [^gemini-live-bridge].
 <!-- truth: end -->
 
 ## Scope & Operational Notes
@@ -100,3 +112,6 @@ Shared MCP continuations require a shared signing key and atomically consumed re
 [^mcp-mrtr]: `src/py/vertebra/agent/mcp/mrtr.py::CacheMRTRStore` — Cache-backed MRTR store rejecting combined L1+L2 `AsyncCacheStore` instances.
 [^mcp-skills]: `src/py/vertebra/agent/mcp/skills.py` — MCP skill wire metadata assembly preserving first-defined keys.
 [^a2a-config]: `src/py/vertebra/agent/a2a/config.py::A2AConfig` — A2A configuration advertising `HTTP+JSON` unconditionally.
+[^acp-http-routes]: `src/py/vertebra/agent/acp/routes.py::ACPMount` — Opt-in ACP Streamable HTTP profile and per-session capability tokens.
+[^mcp-oauth-proxy]: `src/py/vertebra/agent/mcp/oauth_proxy.py::OAuthProxy` — `OAuthProxy` process-local defaults and optional `oauth` extra for PyJWT signing.
+[^gemini-live-bridge]: `src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge` — `GeminiLiveBridge` optional `acp` extra requirement for live upstream sockets.
