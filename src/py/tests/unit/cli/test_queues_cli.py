@@ -106,7 +106,7 @@ def test_vtb_queues_cli_status_list_inspect_cancel_retry_dlq_replay_and_purge(
     assert status_data["total"] == 3
     assert close_calls == 1
 
-    list_res = runner.invoke(cli, ["queues", "--app", app_spec, "list", "--status", "completed", "--json"])
+    list_res = runner.invoke(cli, ["queues", "list", "--app", app_spec, "--status", "completed", "--json"])
     assert list_res.exit_code == 0, list_res.output
     list_data = json.loads(list_res.output)
     assert list_data["total"] == 1

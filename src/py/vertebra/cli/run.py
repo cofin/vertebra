@@ -9,8 +9,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import anyio
 import click
+import msgspec
 
+from vertebra.agent.stdio import run_agent_stdio
 from vertebra.build import BuildConfig
 from vertebra.cli import workers as cli_workers_mod
 from vertebra.cli._launch import (
@@ -19,14 +22,13 @@ from vertebra.cli._launch import (
     export_tls_profile,
     is_free_threaded_runtime,
     load_logging_pyproject_config,
-    load_workers_pyproject_config,
-    parse_lane_concurrency_map,
+    resolve_worker_lanes,
+    server_options,
 )
 from vertebra.cli._logging import configure_logging
 from vertebra.cli.banner import StartupSummary, inspect_app_summary, render_banner
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
 from vertebra.cli.plugin_registry import enter_app_server_lifespan, resolve_cli_app_path
-from vertebra.server._loops import LOOP_BACKEND_CHOICES
 from vertebra.server._mounts import (
     MOUNT_ENTRYPOINT_APP_PATH,
     MountSpec,
@@ -54,8 +56,7 @@ logger = logging.getLogger("vertebra.cli.run")
 
 @click.command()
 @click.argument("app", required=False, default=None)
-@click.option("--host", default="127.0.0.1", help="Host to bind to")
-@click.option("--port", type=int, default=8000, help="Port to bind to")
+@server_options
 @click.option("--workers", type=int, default=None, help="Number of worker processes")
 @click.option("--threads", type=int, default=None, help="Number of threads per process")
 @click.option(
@@ -70,34 +71,12 @@ logger = logging.getLogger("vertebra.cli.run")
     help="Enable or disable CPython experimental JIT (PYTHON_JIT)",
 )
 @click.option("--config", "config_path", type=click.Path(exists=True), help="Path to application config")
-@click.option("--log-level", default=None, help="Log level (default: info)")
-@click.option(
-    "--log-format",
-    type=click.Choice(["auto", "plain", "json", "rich"], case_sensitive=False),
-    default=None,
-    help="Log output format (auto, plain, json, or rich)",
-)
-@click.option("--access-log/--no-access-log", default=None, help="Enable or disable HTTP access logs")
-@click.option("--access-log-format", default=None, help="HTTP access log format")
 @click.option("--drain-timeout", type=int, default=5000, help="Drain timeout in milliseconds")
 @click.option(
     "--shutdown-timeout",
     type=int,
     default=None,
     help="Shutdown timeout in milliseconds (default: max(30000, drain_timeout + 5000))",
-)
-@click.option("--asgi", is_flag=True, default=False, help="Run in ASGI mode (disable native pipeline)")
-@click.option(
-    "--interface",
-    type=click.Choice(["auto", "asgi", "rsgi", "wsgi"], case_sensitive=False),
-    default="auto",
-    help="Gateway protocol interface (auto, asgi, rsgi, or wsgi)",
-)
-@click.option(
-    "--loop",
-    type=click.Choice(LOOP_BACKEND_CHOICES, case_sensitive=False),
-    default="auto",
-    help="Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio)",
 )
 @click.option("--tls-cert", type=click.Path(exists=True), help="Path to PEM certificate for HTTPS")
 @click.option("--tls-key", type=click.Path(exists=True), help="Path to PEM private key for HTTPS")
@@ -133,21 +112,16 @@ logger = logging.getLogger("vertebra.cli.run")
     help="Execute a single registered job inside the app lifespan and exit",
 )
 @click.option(
-    "--with-workers/--no-workers",
+    "--payload",
+    "payload_json",
     default=None,
-    help="Co-locate background WorkerRunner lanes inside the server process",
+    help="Optional JSON payload passed to --oneshot-job",
 )
 @click.option(
-    "--queues",
-    "worker_queues",
-    default=None,
-    help="Comma-separated queue lane names for co-located workers (e.g. default,embeddings)",
-)
-@click.option(
-    "--lane-concurrency",
-    "lane_concurrency",
-    default=None,
-    help="Comma-separated lane=limit assignments (e.g. default=4,embeddings=1)",
+    "--stdio",
+    is_flag=True,
+    default=False,
+    help="Serve the app's agent protocol (ACP or MCP) over standard input/output",
 )
 @click.option(
     "--concurrency",
@@ -198,6 +172,8 @@ def run(
     health_host: str | None,
     health_port: int | None,
     oneshot_job: str | None,
+    payload_json: str | None,
+    stdio: bool,
     with_workers: bool | None,
     worker_queues: str | None,
     lane_concurrency: str | None,
@@ -220,6 +196,20 @@ def run(
         )
     )
     configure_logging(level=effective_log_level, mode="prod", log_format=effective_log_format)
+
+    if stdio:
+        if worker_only or oneshot_job or tls_cert or tls_key or mount_specs_raw:
+            raise CLIError(
+                "--stdio cannot be combined with --worker-only, --oneshot-job, --tls-cert, --tls-key, or --mount",
+                exit_code=EXIT_CONFIG_ERROR,
+            )
+        if payload_json is not None:
+            raise CLIError("--payload requires --oneshot-job", exit_code=EXIT_CONFIG_ERROR)
+        resolved_app = resolve_cli_app_path(app)
+        exit_code = _execute_stdio_mode(resolved_app, native=not asgi)
+        if exit_code != 0:
+            sys.exit(exit_code)
+        return
 
     try:
         pyproject_mounts = load_mounts_pyproject_config(Path.cwd())
@@ -247,6 +237,12 @@ def run(
             exit_code=EXIT_CONFIG_ERROR,
         )
 
+    if payload_json is not None and not oneshot_job:
+        raise CLIError(
+            "--payload requires --oneshot-job",
+            exit_code=EXIT_CONFIG_ERROR,
+        )
+
     if worker_only and with_workers:
         raise CLIError(
             "--worker-only cannot be combined with --with-workers",
@@ -266,17 +262,29 @@ def run(
         )
 
     if oneshot_job:
-        sys.exit(cli_workers_mod.execute_worker_cli(resolved_app, oneshot_job=oneshot_job))
+        parsed_payload: Any = None
+        if payload_json is not None:
+            try:
+                parsed_payload = decode_json(payload_json.encode("utf-8"))
+            except msgspec.DecodeError as exc:
+                raise CLIError(
+                    f"Invalid JSON passed to --payload: {exc}",
+                    exit_code=EXIT_CONFIG_ERROR,
+                ) from exc
+        sys.exit(
+            cli_workers_mod.execute_worker_cli(
+                resolved_app,
+                oneshot_job=oneshot_job,
+                payload=parsed_payload,
+            )
+        )
 
-    cfg_enabled, cfg_queues, cfg_lanes = load_workers_pyproject_config(Path.cwd())
-    effective_with_workers = cfg_enabled if with_workers is None else with_workers
-    effective_queues = tuple(q.strip() for q in worker_queues.split(",") if q.strip()) if worker_queues else cfg_queues
-    effective_lanes = dict(cfg_lanes)
-    if lane_concurrency:
-        effective_lanes.update(parse_lane_concurrency_map(lane_concurrency))
-    resolved_queues = effective_queues or ("default",)
-    if concurrency is not None:
-        effective_lanes = {**dict.fromkeys(resolved_queues, concurrency), **effective_lanes}
+    effective_with_workers, resolved_queues, effective_lanes = resolve_worker_lanes(
+        with_workers=with_workers,
+        worker_queues=worker_queues,
+        lane_concurrency=lane_concurrency,
+        concurrency=concurrency,
+    )
 
     if worker_only:
         queues_str = ",".join(resolved_queues)
@@ -503,6 +511,26 @@ def preflight_colocated_workers(app: Any, *, mounts: Sequence[MountSpec] = ()) -
             hint="Register QueuePlugin() or an app-scoped QueueService dependency, or pass --no-workers.",
             exit_code=EXIT_CONFIG_ERROR,
         ) from exc
+
+
+def _execute_stdio_mode(app_path: str, *, native: bool) -> int:
+    """Enter the application lifespan and serve ACP or MCP over stdin/stdout."""
+    stdio_holder: list[Any] = []
+    with enter_app_server_lifespan(
+        app_path,
+        app_path=app_path,
+        native=native,
+        on_app_resolved=stdio_holder.append,
+    ):
+        if not stdio_holder:
+            raise CLIError(
+                f"Failed to load application {app_path!r}.",
+                exit_code=EXIT_CONFIG_ERROR,
+            )
+        try:
+            return anyio.run(lambda: run_agent_stdio(stdio_holder[0]))
+        except ImproperConfigurationError as exc:
+            raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
 
 
 def _resolve_jit_setting(jit_flag: bool | None) -> bool | None:

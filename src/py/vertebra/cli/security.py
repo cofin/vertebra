@@ -8,7 +8,7 @@ from typing import Any
 import click
 import msgspec
 
-from vertebra.cli.plugin_registry import VertebraEnv, resolve_cli_app_path
+from vertebra.cli.plugin_registry import VertebraEnv, VertebraGroup, app_options
 from vertebra.framework._router import Route
 from vertebra.framework.security._policy import RUNTIME_PLAN_OPT_KEY, SecurityRuntimePlan
 from vertebra.framework.security._principal import AuthorizationPredicate
@@ -17,21 +17,25 @@ from vertebra.utils.serializers import format_json
 __all__ = ("register_security_cli", "routes", "security")
 
 
-@click.group("security", help="Inspect application security policies and route posture.", no_args_is_help=True)
+@click.group(
+    "security",
+    cls=VertebraGroup,
+    help="Inspect application security policies and route posture.",
+    no_args_is_help=True,
+)
 def security() -> None:
     """Security posture and route inspection commands."""
 
 
 @security.command("routes")
-@click.argument("app_path", metavar="APP", required=False, default=None)
+@app_options
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit route security posture as JSON.")
 def routes(
-    app_path: str | None = None,
+    env: VertebraEnv,
     as_json: bool = False,
 ) -> None:
     """Display the compiled security posture of every registered application route."""
-    ctx = click.get_current_context()
-    app = _resolve_app(ctx, app_path)
+    app = env.app
     mechanism_transports = _resolve_mechanism_transports(app)
     report = _build_security_routes_report(app, mechanism_transports=mechanism_transports)
     if as_json:
@@ -67,19 +71,6 @@ class _SecurityRoutesReport(msgspec.Struct, frozen=True, gc=False, kw_only=True)
     total: int = 0
     excluded: int = 0
     excluded_with_guards: int = 0
-
-
-def _resolve_app(ctx: click.Context, app_path: str | None) -> Any:
-    if app_path is not None and app_path.strip():
-        return VertebraEnv.from_env(app_path.strip()).app
-    for candidate_ctx in (ctx, ctx.find_root()):
-        obj = candidate_ctx.obj
-        if isinstance(obj, VertebraEnv):
-            return obj.app
-        if obj is not None and hasattr(obj, "routes"):
-            return obj
-    resolved = resolve_cli_app_path(None, ctx=ctx)
-    return VertebraEnv.from_env(resolved).app
 
 
 def _policy_label(plan: SecurityRuntimePlan | None) -> str:

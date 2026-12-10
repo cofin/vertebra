@@ -1,4 +1,4 @@
-"""CLI commands for multi-lane background worker execution (vtb workers run)."""
+"""Multi-lane background worker execution helper invoked by ``vtb run --worker-only`` and ``--oneshot-job``."""
 
 from __future__ import annotations
 
@@ -12,19 +12,15 @@ from collections.abc import Callable, MutableMapping
 from pathlib import Path
 from typing import Any, cast
 
-import click
-import msgspec
-
-from vertebra.cli.plugin_registry import enter_app_server_lifespan, resolve_cli_app_path
+from vertebra.cli.plugin_registry import enter_app_server_lifespan
 from vertebra.framework._app import Vertebra
 from vertebra.server.lanes import WorkerRunner
 from vertebra.server.platform import HealthProbeServer, LameDuckController, ZPagesRegistry
 from vertebra.server.worker import Worker
 from vertebra.telemetry.otel import EventLoopMetricSample, EventLoopRecorder
 from vertebra.utils.module_loader import import_app, import_optional
-from vertebra.utils.serializers import decode_json
 
-__all__ = ("execute_worker_cli", "run_workers", "workers")
+__all__ = ("execute_worker_cli",)
 
 logger = logging.getLogger(__name__)
 
@@ -157,89 +153,6 @@ def execute_worker_cli(
             os.environ.pop("VERTEBRA_APP", None)
         else:
             os.environ["VERTEBRA_APP"] = prev_vertebra_app
-
-
-@click.group()
-def workers() -> None:
-    """Manage multi-lane background task workers."""
-
-
-@workers.command("run")
-@click.argument("app", required=False, default=None)
-@click.option("--queues", default="default", help="Comma-separated queue lane names (e.g. default,etl)")
-@click.option(
-    "--concurrency",
-    default="10",
-    help="Comma-separated per-lane concurrency limits (e.g. 10,2)",
-)
-@click.option(
-    "--drain-timeout",
-    "drain_timeout_s",
-    type=float,
-    default=30.0,
-    help="Graceful drain timeout in seconds",
-)
-@click.option(
-    "--oneshot",
-    "oneshot_job",
-    default=None,
-    help="Execute a single registered background job and exit",
-)
-@click.option(
-    "--payload",
-    "payload_json",
-    default=None,
-    help="Optional JSON payload passed to --oneshot job",
-)
-@click.option(
-    "--health-probe-host",
-    default=None,
-    help="Host address for the worker HTTP health and Prometheus /metrics probe server",
-)
-@click.option(
-    "--health-probe-port",
-    type=click.IntRange(0, 65535),
-    default=None,
-    help="TCP port for the worker HTTP health and Prometheus /metrics probe server",
-)
-def run_workers(
-    app: str | None,
-    queues: str,
-    concurrency: str,
-    drain_timeout_s: float,
-    oneshot_job: str | None,
-    payload_json: str | None,
-    health_probe_host: str | None,
-    health_probe_port: int | None,
-) -> None:
-    """Run admission-controlled background worker lanes or a single --oneshot job for APP."""
-    resolved_app = resolve_cli_app_path(app)
-    parsed_payload: Any = None
-    if payload_json is not None:
-        try:
-            parsed_payload = decode_json(payload_json.encode("utf-8"))
-        except msgspec.DecodeError as exc:
-            msg = f"Invalid JSON passed to --payload: {exc}"
-            raise click.ClickException(msg) from exc
-
-    health_probe: tuple[str, int] | None = None
-    if health_probe_port is not None:
-        health_probe = (health_probe_host or "127.0.0.1", health_probe_port)
-    elif health_probe_host is not None:
-        health_probe = (health_probe_host, 8000)
-
-    exit_code = execute_worker_cli(
-        resolved_app,
-        queues=queues,
-        concurrency=concurrency,
-        drain_timeout_s=drain_timeout_s,
-        run_until_stopped=oneshot_job is None,
-        oneshot_job=oneshot_job,
-        payload=parsed_payload,
-        health_probe=health_probe,
-    )
-    if exit_code != 0:
-        sys.exit(exit_code)
 
 
 def _detect_loop_backend_name(loop: asyncio.AbstractEventLoop) -> str:

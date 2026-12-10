@@ -941,7 +941,7 @@ def test_vtb_security_routes_cli_table_json_and_excluded_guards_warning(monkeypa
     monkeypatch.setitem(sys.modules, "_vtb_sec_cli_test_app", mod)
 
     runner = CliRunner()
-    table_result = runner.invoke(cli, ["security", "routes", "_vtb_sec_cli_test_app:app"])
+    table_result = runner.invoke(cli, ["security", "routes", "--app", "_vtb_sec_cli_test_app:app"])
     assert table_result.exit_code == 0, table_result.output
     for heading in ("Path", "Method", "Policy", "Auth", "CSRF", "Guards"):
         assert heading in table_result.output
@@ -951,7 +951,7 @@ def test_vtb_security_routes_cli_table_json_and_excluded_guards_warning(monkeypa
     assert "1 inherited (still denied)" in table_result.output
     assert "Warning: 1 excluded route carries inherited guards" in table_result.output
 
-    json_result = runner.invoke(cli, ["security", "routes", "_vtb_sec_cli_test_app:app", "--json"])
+    json_result = runner.invoke(cli, ["security", "routes", "--app", "_vtb_sec_cli_test_app:app", "--json"])
     assert json_result.exit_code == 0, json_result.output
     payload = json.loads(json_result.output)
     assert payload["total"] == 4

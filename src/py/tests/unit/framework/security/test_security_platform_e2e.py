@@ -1403,13 +1403,13 @@ async def test_e2e_dual_cookie_bearer_jwt_csrf_refresh_replay_and_cli_routes(
     monkeypatch.setitem(sys.modules, "_vtb_dual_auth_e2e_app", mod)
 
     runner = CliRunner()
-    table_result = runner.invoke(cli, ["security", "routes", "_vtb_dual_auth_e2e_app:app"])
+    table_result = runner.invoke(cli, ["security", "routes", "--app", "_vtb_dual_auth_e2e_app:app"])
     assert table_result.exit_code == 0, table_result.output
     for heading in ("Path", "Method", "Policy", "Auth", "Modes", "CSRF", "Guards"):
         assert heading in table_result.output
     assert "bearer (header), jwt_cookie (cookie)" in table_result.output
 
-    json_result = runner.invoke(cli, ["security", "routes", "_vtb_dual_auth_e2e_app:app", "--json"])
+    json_result = runner.invoke(cli, ["security", "routes", "--app", "_vtb_dual_auth_e2e_app:app", "--json"])
     assert json_result.exit_code == 0, json_result.output
     payload = json.loads(json_result.output)
     by_path = {entry["path"]: entry for entry in payload["routes"]}
@@ -1522,7 +1522,7 @@ def test_vtb_security_routes_cli_modes_and_transports_edge_cases(
     monkeypatch.setitem(sys.modules, module_name, mod)
 
     runner = CliRunner()
-    table_result = runner.invoke(cli, ["security", "routes", f"{module_name}:app"])
+    table_result = runner.invoke(cli, ["security", "routes", "--app", f"{module_name}:app"])
     assert table_result.exit_code == 0, table_result.output
     assert expected_table_fragment in table_result.output
     if scenario == "no_plugin":
@@ -1533,7 +1533,7 @@ def test_vtb_security_routes_cli_modes_and_transports_edge_cases(
         assert "bearer (header)" not in table_result.output
         assert "jwt_cookie (cookie)" not in table_result.output
 
-    json_result = runner.invoke(cli, ["security", "routes", f"{module_name}:app", "--json"])
+    json_result = runner.invoke(cli, ["security", "routes", "--app", f"{module_name}:app", "--json"])
     assert json_result.exit_code == 0, json_result.output
     payload = json.loads(json_result.output)
     by_path = {entry["path"]: entry for entry in payload["routes"]}

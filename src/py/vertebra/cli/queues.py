@@ -1,20 +1,16 @@
-"""CLI commands for queue inspection, control, DLQ replay, purging, and worker execution (vtb queues)."""
+"""CLI commands for queue inspection, control, DLQ replay, and purging (vtb queues)."""
 
 from __future__ import annotations
 
 import asyncio
-import sys
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import click
 import msgspec
 
-from vertebra.cli.plugin_registry import resolve_cli_app_path
-from vertebra.cli.workers import execute_worker_cli
+from vertebra.cli.plugin_registry import VertebraEnv, VertebraGroup, app_options
 from vertebra.server.lanes import WorkerRunner
-from vertebra.utils.module_loader import import_app
-from vertebra.utils.serializers import decode_json, format_json
+from vertebra.utils.serializers import format_json
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -30,31 +26,26 @@ __all__ = (
     "queues_purge",
     "queues_replay_dlq",
     "queues_retry",
-    "queues_run",
     "queues_status",
 )
 
 
-@click.group("queues")
-@click.option("--app", "app_path", default=None, help="Application import path in MODULE:ATTR format.")
-def queues(app_path: str | None) -> None:
-    """Inspect, control, replay, purge, and run background task queues."""
-    ctx = click.get_current_context()
-    if app_path and isinstance(ctx.obj, dict):
-        ctx.obj["queues_app_path"] = app_path
+@click.group("queues", cls=VertebraGroup)
+def queues() -> None:
+    """Inspect, control, replay, and purge background task queues."""
 
 
 @queues.command("status")
-@click.option("--app", "app_path", default=None, help="Application import path in MODULE:ATTR format.")
+@app_options
 @click.option("--queue", "queue_name", default=None, help="Optional logical queue filter.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit queue statistics as JSON.")
 def queues_status(
-    app_path: str | None,
+    env: VertebraEnv,
     queue_name: str | None,
     as_json: bool,
 ) -> None:
     """Display queue counts across lifecycle states and dead-letter storage."""
-    stats = _run_queue_action(app_path, lambda service: service.get_statistics(queue=queue_name))
+    stats = _run_queue_action(env.app, lambda service: service.get_statistics(queue=queue_name))
     if as_json:
         click.echo(format_json(stats))
         return
@@ -66,7 +57,7 @@ def queues_status(
 
 
 @queues.command("list")
-@click.option("--app", "app_path", default=None, help="Application import path in MODULE:ATTR format.")
+@app_options
 @click.option("--status", "status_filter", default=None, help="Filter tasks by lifecycle status.")
 @click.option("--queue", "queue_name", default=None, help="Filter tasks by logical queue name.")
 @click.option("--lane", "lane_name", default=None, help="Filter tasks by execution lane (cpu, io, agent).")
@@ -76,7 +67,7 @@ def queues_status(
 @click.option("--offset", type=int, default=0, show_default=True, help="Pagination offset.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit task listing as JSON.")
 def queues_list(
-    app_path: str | None,
+    env: VertebraEnv,
     status_filter: str | None,
     queue_name: str | None,
     lane_name: str | None,
@@ -88,7 +79,7 @@ def queues_list(
 ) -> None:
     """List queued, running, and terminal tasks with optional filtering."""
     page = _run_queue_action(
-        app_path,
+        env.app,
         lambda service: service.list_tasks(
             status=status_filter,
             queue=queue_name,
@@ -113,12 +104,12 @@ def queues_list(
 
 @queues.command("inspect")
 @click.argument("task_id")
-@click.option("--app", "app_path", default=None, help="Application import path in MODULE:ATTR format.")
+@app_options
 @click.option("--events", "include_events", is_flag=True, default=False, help="Include recorded lifecycle events.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit task details as JSON.")
 def queues_inspect(
     task_id: str,
-    app_path: str | None,
+    env: VertebraEnv,
     include_events: bool,
     as_json: bool,
 ) -> None:
@@ -130,7 +121,7 @@ def queues_inspect(
         evts = await service.list_events(task_id) if include_events else []
         return rec, res, evts
 
-    record, result_rec, events = _run_queue_action(app_path, _fetch)
+    record, result_rec, events = _run_queue_action(env.app, _fetch)
     if record is None and result_rec is None:
         msg = f"Task {task_id!r} not found"
         raise click.ClickException(msg)
@@ -163,7 +154,7 @@ def queues_inspect(
 
 @queues.command("cancel")
 @click.argument("task_id")
-@click.option("--app", "app_path", default=None, help="Application import path in MODULE:ATTR format.")
+@app_options
 @click.option(
     "--include-running",
     is_flag=True,
@@ -173,13 +164,13 @@ def queues_inspect(
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit cancellation result as JSON.")
 def queues_cancel(
     task_id: str,
-    app_path: str | None,
+    env: VertebraEnv,
     include_running: bool,
     as_json: bool,
 ) -> None:
     """Cancel a pending, scheduled, or optionally running task."""
     cancelled = _run_queue_action(
-        app_path,
+        env.app,
         lambda service: service.cancel_task(task_id, include_running=include_running),
     )
     if as_json:
@@ -193,15 +184,15 @@ def queues_cancel(
 
 @queues.command("retry")
 @click.argument("task_id")
-@click.option("--app", "app_path", default=None, help="Application import path in MODULE:ATTR format.")
+@app_options
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit re-enqueued envelope as JSON.")
 def queues_retry(
     task_id: str,
-    app_path: str | None,
+    env: VertebraEnv,
     as_json: bool,
 ) -> None:
     """Retry a dead-lettered, failed, cancelled, or expired task."""
-    replayed = _run_queue_action(app_path, lambda service: service.retry_task(task_id))
+    replayed = _run_queue_action(env.app, lambda service: service.retry_task(task_id))
     if replayed is None:
         msg = f"Task {task_id!r} could not be retried"
         raise click.ClickException(msg)
@@ -212,16 +203,16 @@ def queues_retry(
 
 
 @queues.command("dlq")
-@click.option("--app", "app_path", default=None, help="Application import path in MODULE:ATTR format.")
+@app_options
 @click.option("--limit", type=int, default=100, show_default=True, help="Maximum dead-letter entries to list.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit dead-letter entries as JSON.")
 def queues_dlq(
-    app_path: str | None,
+    env: VertebraEnv,
     limit: int,
     as_json: bool,
 ) -> None:
     """List dead-letter queue entries."""
-    entries = _run_queue_action(app_path, lambda service: service.list_dlq(limit=limit))
+    entries = _run_queue_action(env.app, lambda service: service.list_dlq(limit=limit))
     if as_json:
         click.echo(format_json([_dlq_entry_dict(entry) for entry in entries]))
         return
@@ -237,15 +228,15 @@ def queues_dlq(
 
 @queues.command("replay-dlq")
 @click.argument("dlq_id")
-@click.option("--app", "app_path", default=None, help="Application import path in MODULE:ATTR format.")
+@app_options
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit replayed envelope as JSON.")
 def queues_replay_dlq(
     dlq_id: str,
-    app_path: str | None,
+    env: VertebraEnv,
     as_json: bool,
 ) -> None:
     """Replay a dead-letter queue entry back onto its active lane."""
-    replayed = _run_queue_action(app_path, lambda service: service.replay_dlq(dlq_id))
+    replayed = _run_queue_action(env.app, lambda service: service.replay_dlq(dlq_id))
     if replayed is None:
         msg = f"DLQ entry {dlq_id!r} not found"
         raise click.ClickException(msg)
@@ -256,7 +247,7 @@ def queues_replay_dlq(
 
 
 @queues.command("purge")
-@click.option("--app", "app_path", default=None, help="Application import path in MODULE:ATTR format.")
+@app_options
 @click.option(
     "--older-than",
     "older_than_seconds",
@@ -267,14 +258,14 @@ def queues_replay_dlq(
 @click.option("--limit", type=int, default=None, help="Maximum number of terminal tasks to purge.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit purge count as JSON.")
 def queues_purge(
-    app_path: str | None,
+    env: VertebraEnv,
     older_than_seconds: float | None,
     limit: int | None,
     as_json: bool,
 ) -> None:
     """Purge terminal task records from queue storage."""
     purged = _run_queue_action(
-        app_path,
+        env.app,
         lambda service: service.purge_terminal(older_than_seconds=older_than_seconds, limit=limit),
     )
     if as_json:
@@ -283,81 +274,11 @@ def queues_purge(
     click.echo(f"Purged {purged} terminal task(s)")
 
 
-@queues.command("run")
-@click.argument("app", required=False, default=None)
-@click.option("--queues", "lane_queues", default="default", help="Comma-separated queue lane names.")
-@click.option("--concurrency", default="10", help="Comma-separated per-lane concurrency limits.")
-@click.option("--drain-timeout", "drain_timeout_s", type=float, default=30.0, help="Graceful drain timeout in seconds.")
-@click.option("--oneshot", "oneshot_job", default=None, help="Execute a single registered background job and exit.")
-@click.option("--payload", "payload_json", default=None, help="Optional JSON payload passed to --oneshot job.")
-@click.option("--health-probe-host", default=None, help="Host address for the worker HTTP health probe server.")
-@click.option("--health-probe-port", type=click.IntRange(0, 65535), default=None, help="Port for worker health probe.")
-def queues_run(
-    app: str | None,
-    lane_queues: str,
-    concurrency: str,
-    drain_timeout_s: float,
-    oneshot_job: str | None,
-    payload_json: str | None,
-    health_probe_host: str | None,
-    health_probe_port: int | None,
-) -> None:
-    """Run admission-controlled background worker lanes for APP."""
-    resolved_app = _resolve_app_spec(click.get_current_context(), app)
-    parsed_payload: Any = None
-    if payload_json is not None:
-        try:
-            parsed_payload = decode_json(payload_json.encode("utf-8"))
-        except msgspec.DecodeError as exc:
-            msg = f"Invalid JSON passed to --payload: {exc}"
-            raise click.ClickException(msg) from exc
-
-    health_probe: tuple[str, int] | None = None
-    if health_probe_port is not None:
-        health_probe = (health_probe_host or "127.0.0.1", health_probe_port)
-    elif health_probe_host is not None:
-        health_probe = (health_probe_host, 8000)
-
-    exit_code = execute_worker_cli(
-        resolved_app,
-        queues=lane_queues,
-        concurrency=concurrency,
-        drain_timeout_s=drain_timeout_s,
-        run_until_stopped=oneshot_job is None,
-        oneshot_job=oneshot_job,
-        payload=parsed_payload,
-        health_probe=health_probe,
-    )
-    if exit_code != 0:
-        sys.exit(exit_code)
-
-
-def _resolve_app_spec(ctx: click.Context, explicit_app: str | None) -> str:
-    candidate = explicit_app
-    if not candidate and ctx.parent is not None:
-        candidate = ctx.parent.params.get("app_path")
-    if not candidate and isinstance(ctx.obj, dict):
-        candidate = ctx.obj.get("queues_app_path")
-    if not candidate:
-        root = ctx.find_root()
-        candidate = root.params.get("app_path")
-    return resolve_cli_app_path(candidate)
-
-
-def _load_queue_service(ctx: click.Context, explicit_app: str | None) -> QueueService:
-    cwd_str = str(Path.cwd().resolve())
-    if cwd_str not in sys.path:
-        sys.path.insert(0, cwd_str)
-    app_spec = _resolve_app_spec(ctx, explicit_app)
-    app = import_app(app_spec)
-    return WorkerRunner.resolve_queue_service(app)
-
-
 def _run_queue_action[T](
-    app_path: str | None,
+    app: Any,
     action: Callable[[QueueService], Awaitable[T]],
 ) -> T:
-    service = _load_queue_service(click.get_current_context(), app_path)
+    service = WorkerRunner.resolve_queue_service(app)
 
     async def _runner() -> T:
         try:

@@ -13,15 +13,14 @@ import msgspec
 from vertebra.build import BuildConfig, BuildOrchestrator
 from vertebra.cli._launch import (
     ServerLaunchEnv,
-    load_workers_pyproject_config,
-    parse_lane_concurrency_map,
+    resolve_worker_lanes,
+    server_options,
 )
 from vertebra.cli._logging import configure_logging
 from vertebra.cli.banner.renderer import render_banner
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
 from vertebra.cli.plugin_registry import enter_app_server_lifespan, resolve_cli_app_path
 from vertebra.cli.run import build_startup_summary, preflight_colocated_workers, resolve_logging_options
-from vertebra.server._loops import LOOP_BACKEND_CHOICES
 from vertebra.supervisor._supervisor import build_server_command, run_supervisor
 from vertebra.utils.serializers import decode_json
 
@@ -32,51 +31,11 @@ logger = logging.getLogger("vertebra.cli.dev")
 
 @click.command()
 @click.argument("app", required=False, default=None)
-@click.option("--host", default="127.0.0.1", help="Bind host")
-@click.option("--port", default=8000, type=int, help="Bind port")
-@click.option("--log-level", default=None, help="Log level (default: info)")
-@click.option(
-    "--log-format",
-    type=click.Choice(["auto", "plain", "json", "rich"], case_sensitive=False),
-    default=None,
-    help="Log output format (auto, plain, json, or rich)",
-)
-@click.option("--access-log/--no-access-log", default=None, help="Enable or disable HTTP access logs")
-@click.option("--access-log-format", default=None, help="HTTP access log format")
+@server_options
 @click.option("--no-reload", is_flag=True, help="Disable file watching and auto-reload")
-@click.option("--asgi", is_flag=True, help="Use standard ASGI instead of native C ABI offload")
-@click.option(
-    "--interface",
-    type=click.Choice(["auto", "asgi", "rsgi", "wsgi"], case_sensitive=False),
-    default="auto",
-    help="Gateway protocol interface (auto, asgi, rsgi, or wsgi)",
-)
-@click.option(
-    "--loop",
-    type=click.Choice(LOOP_BACKEND_CHOICES, case_sensitive=False),
-    default="auto",
-    help="Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio)",
-)
 @click.option("--no-banner", is_flag=True, help="Suppress startup banner")
 @click.option("--no-tui", is_flag=True, help="Disable interactive TUI dashboard")
 @click.option("--verbose", is_flag=True, help="Enable verbose tracebacks with local variables")
-@click.option(
-    "--with-workers/--no-workers",
-    default=None,
-    help="Co-locate background WorkerRunner lanes inside the dev server process",
-)
-@click.option(
-    "--queues",
-    "worker_queues",
-    default=None,
-    help="Comma-separated queue lane names for co-located workers (e.g. default,embeddings)",
-)
-@click.option(
-    "--lane-concurrency",
-    "lane_concurrency",
-    default=None,
-    help="Comma-separated lane=limit assignments (e.g. default=4,embeddings=1)",
-)
 def dev(
     app: str | None,
     host: str,
@@ -118,12 +77,11 @@ def dev(
         tracebacks_show_locals=verbose,
     )
     resolved_app = resolve_cli_app_path(app)
-    cfg_enabled, cfg_queues, cfg_lanes = load_workers_pyproject_config(Path.cwd())
-    effective_with_workers = cfg_enabled if with_workers is None else with_workers
-    effective_queues = tuple(q.strip() for q in worker_queues.split(",") if q.strip()) if worker_queues else cfg_queues
-    effective_lanes = dict(cfg_lanes)
-    if lane_concurrency:
-        effective_lanes.update(parse_lane_concurrency_map(lane_concurrency))
+    effective_with_workers, effective_queues, effective_lanes = resolve_worker_lanes(
+        with_workers=with_workers,
+        worker_queues=worker_queues,
+        lane_concurrency=lane_concurrency,
+    )
 
     use_tui = sys.stderr.isatty() and not no_tui
     if use_tui and effective_access_log is None and not os.environ.get("VERTEBRA_ACCESS_LOG"):
