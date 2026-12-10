@@ -1,4 +1,14 @@
-import { MCPClient, type MCPClientOptions } from "./agent/index";
+import { MCPClient, MCPClientError, type MCPClientOptions } from "./agent/index";
+import {
+  assertNotAborted,
+  isRequestCompatibleSignal,
+  MCP_CONFIRMATION_REQUIRED_CODE,
+  MCP_CONFIRMATION_TOKEN_META_KEY,
+  raceWithAbort,
+} from "./agent/mcp_protocol";
+import { type CsrfFetchOptions, csrfFetch } from "./csrf";
+
+export type WebMCPConfirmationMode = "auto" | "client" | "server";
 
 export interface WebMCPToolDescriptor {
   name: string;
@@ -20,9 +30,23 @@ export interface WebMCPManifest {
 export interface WebMCPConfirmationRequest {
   readonly tool: WebMCPToolDescriptor;
   readonly args: Record<string, unknown>;
+  readonly confirmationToken?: string;
+  readonly reason?: string;
 }
 
 export type WebMCPConfirmationHandler = (request: WebMCPConfirmationRequest) => boolean | Promise<boolean>;
+
+export interface WebMCPConfirmationDecisionContext {
+  readonly token: string;
+  readonly decision: "approve" | "reject";
+  readonly tool: WebMCPToolDescriptor;
+  readonly args: Record<string, unknown>;
+  readonly endpoint: string;
+  readonly signal?: AbortSignal;
+  readonly reason?: string;
+}
+
+export type WebMCPConfirmationApprover = (context: WebMCPConfirmationDecisionContext) => void | Promise<void>;
 
 export interface BrowserModelContextExecuteOptions {
   signal?: AbortSignal;
@@ -55,6 +79,10 @@ export interface RegisterWebMCPOptions {
   headers?: Record<string, string>;
   signal?: AbortSignal;
   onConfirm?: WebMCPConfirmationHandler;
+  confirmationEndpoint?: string;
+  confirmationMode?: WebMCPConfirmationMode;
+  csrf?: CsrfFetchOptions | false;
+  approveConfirmation?: WebMCPConfirmationApprover;
   clientCapabilities?: MCPClientOptions["clientCapabilities"];
   inputHandlers?: MCPClientOptions["inputHandlers"];
 }
@@ -70,7 +98,19 @@ export interface WebMCPRegistrationHandle {
   dispose: () => void;
 }
 
+const DEFAULT_CONFIRMATION_ENDPOINT = "/agent/confirmations/{token}";
+const VALID_CONFIRMATION_MODES: ReadonlySet<string> = new Set(["auto", "client", "server"]);
 const activeContextRegistrations = new WeakMap<BrowserModelContext, Map<string, AbortController>>();
+
+function resolveConfirmationMode(mode: WebMCPConfirmationMode | undefined): WebMCPConfirmationMode {
+  const resolved = mode ?? "auto";
+  if (typeof resolved !== "string" || !VALID_CONFIRMATION_MODES.has(resolved)) {
+    throw new TypeError(
+      `Invalid WebMCP confirmationMode '${String(resolved)}'; expected 'auto', 'client', or 'server'`,
+    );
+  }
+  return resolved as WebMCPConfirmationMode;
+}
 
 function getBrowserModelContext(explicit?: BrowserModelContext | null): BrowserModelContext | null {
   if (explicit !== undefined) {
@@ -87,16 +127,92 @@ function getBrowserModelContext(explicit?: BrowserModelContext | null): BrowserM
   return null;
 }
 
-function forwardAbort(source: AbortSignal, target: AbortController): void {
+function forwardAbort(source: AbortSignal, target: AbortController): () => void {
   if (source.aborted) {
-    target.abort(source.reason);
-  } else {
-    source.addEventListener("abort", () => target.abort(source.reason), { once: true });
+    target.abort(source.reason ?? new Error("The operation was aborted"));
+    return () => undefined;
   }
+  const onAbort = (): void => {
+    target.abort(source.reason ?? new Error("The operation was aborted"));
+  };
+  source.addEventListener("abort", onAbort, { once: true });
+  return () => {
+    source.removeEventListener("abort", onAbort);
+  };
+}
+
+async function fetchWithCrossRealmSignal(
+  fetchFn: typeof fetch,
+  input: RequestInfo | URL,
+  init: RequestInit,
+  signal?: AbortSignal,
+): Promise<Response> {
+  assertNotAborted(signal);
+  if (signal !== undefined && fetchFn === globalThis.fetch && !isRequestCompatibleSignal(signal)) {
+    const { signal: _omitted, ...initWithoutSignal } = init;
+    return raceWithAbort(fetchFn(input, initWithoutSignal), signal);
+  }
+  const resolvedInit: RequestInit = signal !== undefined ? { ...init, signal } : init;
+  if (signal !== undefined && !isRequestCompatibleSignal(signal)) {
+    return raceWithAbort(fetchFn(input, resolvedInit), signal);
+  }
+  return fetchFn(input, resolvedInit);
 }
 
 function isWebMCPManifest(value: WebMCPManifest | RegisterWebMCPOptions | undefined): value is WebMCPManifest {
   return value !== undefined && "tools" in value && Array.isArray((value as WebMCPManifest).tools);
+}
+
+function hasGlobalLocation(): boolean {
+  if (typeof globalThis.location !== "object" || globalThis.location === null) {
+    return false;
+  }
+  const { origin, href } = globalThis.location;
+  return (
+    (typeof origin === "string" && origin !== "" && origin !== "null") || (typeof href === "string" && href !== "")
+  );
+}
+
+function parseHttpUrl(value: string): URL | null {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveConfirmationUrl(template: string, token: string, mcpEndpoint: string): string {
+  const encodedToken = encodeURIComponent(token);
+  const expanded = template.includes("{token}")
+    ? template.replaceAll("{token}", encodedToken)
+    : `${template.replace(/\/+$/, "")}/${encodedToken}`;
+
+  if (parseHttpUrl(expanded) !== null) {
+    return expanded;
+  }
+  if (!hasGlobalLocation()) {
+    const base = parseHttpUrl(mcpEndpoint);
+    if (base !== null) {
+      return new URL(expanded, base).href;
+    }
+  }
+  return expanded;
+}
+
+function extractConfirmationChallenge(error: unknown): { readonly token: string; readonly reason: string } | null {
+  if (!(error instanceof MCPClientError) || error.code !== MCP_CONFIRMATION_REQUIRED_CODE) {
+    return null;
+  }
+  const data = error.data;
+  if (typeof data !== "object" || data === null) {
+    return null;
+  }
+  const token = (data as Record<string, unknown>).confirmationToken;
+  if (typeof token !== "string" || token.trim() === "") {
+    return null;
+  }
+  return { token, reason: error.message };
 }
 
 async function resolveConfirmation(
@@ -104,9 +220,16 @@ async function resolveConfirmation(
   args: Record<string, unknown>,
   onConfirm?: WebMCPConfirmationHandler,
   execOptions?: BrowserModelContextExecuteOptions,
+  challenge?: { readonly confirmationToken?: string; readonly reason?: string },
 ): Promise<boolean> {
   if (onConfirm) {
-    return Boolean(await onConfirm({ tool: descriptor, args }));
+    const request: WebMCPConfirmationRequest = {
+      tool: descriptor,
+      args,
+      ...(challenge?.confirmationToken !== undefined ? { confirmationToken: challenge.confirmationToken } : {}),
+      ...(challenge?.reason !== undefined ? { reason: challenge.reason } : {}),
+    };
+    return Boolean(await onConfirm(request));
   }
   const confirmFn = typeof globalThis.confirm === "function" ? globalThis.confirm : null;
   if (!confirmFn) {
@@ -124,6 +247,16 @@ interface CandidateWebMCPTool {
   controller: AbortController;
 }
 
+interface ExecuteToolContext {
+  readonly descriptor: WebMCPToolDescriptor;
+  readonly endpoint: string;
+  readonly toolSignal: AbortSignal;
+  readonly resolvedOptions: RegisterWebMCPOptions;
+  readonly confirmationMode: WebMCPConfirmationMode;
+  readonly fetchFn: typeof fetch;
+  readonly clientFor: (endpoint: string) => MCPClient;
+}
+
 async function loadWebMCPManifest(
   manifestOrOptions: WebMCPManifest | RegisterWebMCPOptions | undefined,
   resolvedOptions: RegisterWebMCPOptions,
@@ -133,11 +266,15 @@ async function loadWebMCPManifest(
     return manifestOrOptions;
   }
   const url = resolvedOptions.manifestUrl ?? "/.well-known/webmcp.json";
-  const resp = await fetchFn(url, {
-    method: "GET",
-    headers: { Accept: "application/json", ...(resolvedOptions.headers ?? {}) },
-    ...(resolvedOptions.signal ? { signal: resolvedOptions.signal } : {}),
-  });
+  const resp = await fetchWithCrossRealmSignal(
+    fetchFn,
+    url,
+    {
+      method: "GET",
+      headers: { Accept: "application/json", ...(resolvedOptions.headers ?? {}) },
+    },
+    resolvedOptions.signal,
+  );
   if (!resp.ok) {
     throw new Error(`Failed to fetch WebMCP manifest from ${url}: HTTP ${resp.status}`);
   }
@@ -158,13 +295,17 @@ function createMcpClientResolver(
         headers: resolvedOptions.headers,
         clientCapabilities: resolvedOptions.clientCapabilities,
         inputHandlers: resolvedOptions.inputHandlers,
-        transport: async (request) =>
-          fetchFn(request.url, {
-            method: request.method,
-            headers: request.headers,
-            body: request.body ? await request.text() : undefined,
-            signal: request.signal,
-          }),
+        transport: async (request, signal) =>
+          fetchWithCrossRealmSignal(
+            fetchFn,
+            request.url,
+            {
+              method: request.method,
+              headers: request.headers,
+              body: request.body ? await request.text() : undefined,
+            },
+            signal ?? request.signal,
+          ),
       });
       clients.set(resolved, client);
     }
@@ -173,16 +314,202 @@ function createMcpClientResolver(
   return { clientFor, clear: () => clients.clear() };
 }
 
+async function submitConfirmationDecision(
+  ctx: ExecuteToolContext,
+  token: string,
+  decision: "approve" | "reject",
+  normalizedArgs: Record<string, unknown>,
+  callSignal: AbortSignal,
+  reason?: string,
+): Promise<void> {
+  assertNotAborted(callSignal);
+  const template = ctx.resolvedOptions.confirmationEndpoint ?? DEFAULT_CONFIRMATION_ENDPOINT;
+  const confirmationUrl = resolveConfirmationUrl(template, token, ctx.endpoint);
+
+  if (ctx.resolvedOptions.approveConfirmation) {
+    await ctx.resolvedOptions.approveConfirmation({
+      token,
+      decision,
+      tool: ctx.descriptor,
+      args: normalizedArgs,
+      endpoint: confirmationUrl,
+      signal: callSignal,
+      ...(reason !== undefined ? { reason } : {}),
+    });
+    return;
+  }
+
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    ...(ctx.resolvedOptions.headers ?? {}),
+  };
+  const body = JSON.stringify({ decision });
+
+  let response: Response;
+  if (ctx.resolvedOptions.csrf === false) {
+    response = await raceWithAbort(
+      fetchWithCrossRealmSignal(ctx.fetchFn, confirmationUrl, { method: "POST", headers, body }, callSignal),
+      callSignal,
+    );
+  } else {
+    const csrfOptions = ctx.resolvedOptions.csrf ?? {};
+    response = await raceWithAbort(
+      csrfFetch(confirmationUrl, {
+        ...csrfOptions,
+        fetch: csrfOptions.fetch ?? ctx.fetchFn,
+        method: "POST",
+        headers,
+        body,
+        signal: callSignal,
+      }),
+      callSignal,
+    );
+  }
+
+  if (decision === "approve" && !response.ok) {
+    throw new MCPClientError(`Failed to submit WebMCP confirmation decision: HTTP ${response.status}`, {
+      status: response.status,
+    });
+  }
+}
+
+async function handleConfirmationChallenge(
+  ctx: ExecuteToolContext,
+  client: MCPClient,
+  normalizedArgs: Record<string, unknown>,
+  callSignal: AbortSignal,
+  alreadyConfirmed: boolean,
+  challenge: { readonly token: string; readonly reason: string },
+  execOptions?: BrowserModelContextExecuteOptions,
+): Promise<unknown> {
+  let approved = alreadyConfirmed;
+  if (!approved) {
+    approved = await resolveConfirmation(ctx.descriptor, normalizedArgs, ctx.resolvedOptions.onConfirm, execOptions, {
+      confirmationToken: challenge.token,
+      reason: challenge.reason,
+    });
+  }
+
+  if (!approved) {
+    try {
+      await submitConfirmationDecision(ctx, challenge.token, "reject", normalizedArgs, callSignal, challenge.reason);
+    } catch {
+      // Best-effort reject notification; cancellation error takes precedence
+    }
+    throw new Error(`WebMCP tool call '${ctx.descriptor.name}' cancelled: user confirmation declined`);
+  }
+
+  await submitConfirmationDecision(ctx, challenge.token, "approve", normalizedArgs, callSignal, challenge.reason);
+
+  return client.callTool(ctx.descriptor.name, normalizedArgs, {
+    inputSchema: ctx.descriptor.inputSchema,
+    signal: callSignal,
+    meta: { [MCP_CONFIRMATION_TOKEN_META_KEY]: challenge.token },
+  });
+}
+
+function combineCallSignals(
+  toolSignal: AbortSignal,
+  callerSignal?: AbortSignal,
+): { readonly signal: AbortSignal; readonly cleanup?: () => void } {
+  if (!callerSignal) {
+    return { signal: toolSignal };
+  }
+  if (
+    isRequestCompatibleSignal(callerSignal) &&
+    typeof AbortSignal !== "undefined" &&
+    typeof AbortSignal.any === "function"
+  ) {
+    return { signal: AbortSignal.any([toolSignal, callerSignal]) };
+  }
+  const callController = new AbortController();
+  const cleanupToolAbort = forwardAbort(toolSignal, callController);
+  const cleanupCallerAbort = forwardAbort(callerSignal, callController);
+  return {
+    signal: callController.signal,
+    cleanup: () => {
+      cleanupToolAbort();
+      cleanupCallerAbort();
+    },
+  };
+}
+
+async function executeCandidateTool(
+  ctx: ExecuteToolContext,
+  args: Record<string, unknown>,
+  execOptions?: BrowserModelContextExecuteOptions,
+): Promise<unknown> {
+  const normalizedArgs = args ?? {};
+  const { signal: callSignal, cleanup } = combineCallSignals(ctx.toolSignal, execOptions?.signal);
+
+  try {
+    assertNotAborted(callSignal);
+    let alreadyConfirmed = false;
+    if (ctx.confirmationMode !== "server" && ctx.descriptor.requiresConfirmation === true) {
+      const approved = await resolveConfirmation(
+        ctx.descriptor,
+        normalizedArgs,
+        ctx.resolvedOptions.onConfirm,
+        execOptions,
+      );
+      if (!approved) {
+        throw new Error(`WebMCP tool call '${ctx.descriptor.name}' cancelled: user confirmation declined`);
+      }
+      alreadyConfirmed = true;
+    }
+
+    const client = ctx.clientFor(ctx.endpoint);
+    try {
+      return await client.callTool(ctx.descriptor.name, normalizedArgs, {
+        inputSchema: ctx.descriptor.inputSchema,
+        signal: callSignal,
+      });
+    } catch (error) {
+      if (ctx.confirmationMode === "client") {
+        throw error;
+      }
+      const challenge = extractConfirmationChallenge(error);
+      if (challenge === null) {
+        throw error;
+      }
+      return await handleConfirmationChallenge(
+        ctx,
+        client,
+        normalizedArgs,
+        callSignal,
+        alreadyConfirmed,
+        challenge,
+        execOptions,
+      );
+    }
+  } finally {
+    cleanup?.();
+  }
+}
+
 function buildCandidateTool(
   descriptor: WebMCPToolDescriptor,
   defaultEndpoint: string,
   handleSignal: AbortSignal,
   resolvedOptions: RegisterWebMCPOptions,
+  confirmationMode: WebMCPConfirmationMode,
+  fetchFn: typeof fetch,
   clientFor: (endpoint: string) => MCPClient,
 ): CandidateWebMCPTool {
   const endpoint = descriptor.endpoint || defaultEndpoint;
   const toolController = new AbortController();
   forwardAbort(handleSignal, toolController);
+
+  const execCtx: ExecuteToolContext = {
+    descriptor,
+    endpoint,
+    toolSignal: toolController.signal,
+    resolvedOptions,
+    confirmationMode,
+    fetchFn,
+    clientFor,
+  };
 
   const tool: BrowserModelContextTool = {
     name: descriptor.name,
@@ -191,23 +518,8 @@ function buildCandidateTool(
     inputSchema: descriptor.inputSchema,
     ...(descriptor.outputSchema !== undefined ? { outputSchema: descriptor.outputSchema } : {}),
     ...(descriptor.annotations ? { annotations: descriptor.annotations } : {}),
-    execute: async (
-      args: Record<string, unknown>,
-      execOptions?: BrowserModelContextExecuteOptions,
-    ): Promise<unknown> => {
-      const normalizedArgs = args ?? {};
-      if (descriptor.requiresConfirmation === true) {
-        const approved = await resolveConfirmation(descriptor, normalizedArgs, resolvedOptions.onConfirm, execOptions);
-        if (!approved) {
-          throw new Error(`WebMCP tool call '${descriptor.name}' cancelled: user confirmation declined`);
-        }
-      }
-      const activeSignal = execOptions?.signal ?? toolController.signal;
-      return clientFor(endpoint).callTool(descriptor.name, normalizedArgs, {
-        inputSchema: descriptor.inputSchema,
-        signal: activeSignal,
-      });
-    },
+    execute: (args: Record<string, unknown>, execOptions?: BrowserModelContextExecuteOptions): Promise<unknown> =>
+      executeCandidateTool(execCtx, args, execOptions),
   };
   return { tool, controller: toolController };
 }
@@ -311,29 +623,48 @@ export async function registerWebMCPTools(
   const hasManifest = isWebMCPManifest(manifestOrOptions);
   const resolvedOptions: RegisterWebMCPOptions =
     (hasManifest ? options : (manifestOrOptions as RegisterWebMCPOptions | undefined)) ?? {};
+  const confirmationMode = resolveConfirmationMode(resolvedOptions.confirmationMode);
   const fetchFn = resolvedOptions.fetchImpl ?? globalThis.fetch;
   const manifest = await loadWebMCPManifest(manifestOrOptions, resolvedOptions, fetchFn);
 
   const handleController = new AbortController();
-  if (resolvedOptions.signal) {
-    forwardAbort(resolvedOptions.signal, handleController);
-  }
+  const cleanupHandleAbort = resolvedOptions.signal
+    ? forwardAbort(resolvedOptions.signal, handleController)
+    : undefined;
 
   const defaultEndpoint = manifest.mcpEndpoint || "/mcp";
   const { clientFor, clear: clearClients } = createMcpClientResolver(resolvedOptions, fetchFn);
   const candidateTools = manifest.tools.map((descriptor) =>
-    buildCandidateTool(descriptor, defaultEndpoint, handleController.signal, resolvedOptions, clientFor),
+    buildCandidateTool(
+      descriptor,
+      defaultEndpoint,
+      handleController.signal,
+      resolvedOptions,
+      confirmationMode,
+      fetchFn,
+      clientFor,
+    ),
   );
 
   const ctx = getBrowserModelContext(resolvedOptions.modelContext);
-  const { registeredTools, ownedControllers, errors } = await registerToolsInContext(ctx, candidateTools);
+  let registration: Awaited<ReturnType<typeof registerToolsInContext>>;
+  try {
+    registration = await registerToolsInContext(ctx, candidateTools);
+  } catch (err) {
+    cleanupHandleAbort?.();
+    throw err;
+  }
+  const { registeredTools, ownedControllers, errors } = registration;
 
+  let cleanupDisposeListener: (() => void) | undefined;
   let disposed = false;
   const dispose = (): void => {
     if (disposed) {
       return;
     }
     disposed = true;
+    cleanupHandleAbort?.();
+    cleanupDisposeListener?.();
     handleController.abort();
     clearClients();
     if (ctx) {
@@ -346,6 +677,9 @@ export async function registerWebMCPTools(
       dispose();
     } else {
       resolvedOptions.signal.addEventListener("abort", dispose, { once: true });
+      cleanupDisposeListener = () => {
+        resolvedOptions.signal?.removeEventListener("abort", dispose);
+      };
     }
   }
 

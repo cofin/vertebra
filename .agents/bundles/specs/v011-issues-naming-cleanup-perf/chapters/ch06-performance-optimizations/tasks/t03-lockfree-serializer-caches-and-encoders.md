@@ -6,7 +6,7 @@ title: "Switch serializer typed-decoder caches to lock-free snapshots and cache 
 description: "Eliminate per-hit lock contention in JSONSerializer and MsgPackSerializer typed decoders using copy-on-write snapshot dicts and cache custom msgspec.json.Encoder instances in encode_json_bytes_with_encoders."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -38,6 +38,8 @@ tags:
   - serializers
   - free-threaded
   - python
+completed_at: 2026-12-10T00:29:39Z
+blocked_reason: null
 ---
 
 # Task t03: Switch Serializer Typed-Decoder Caches to Lock-Free Snapshots and Cache Custom JSON Encoders

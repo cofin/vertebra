@@ -6,7 +6,7 @@ title: "Refresh tech-stack, workflow, packaging, and HTTP offload bundle docs"
 description: "Update stale 0.10.0, 17-crate, 13-extension, and 12-companion counts plus removed dead symbols across tech-stack.md, workflow.md, packaging-and-pgo.md, and protocol-and-offload-modules.md."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: documentation_validation
 depends_on:
@@ -63,6 +63,8 @@ tags:
   - docs
   - hygiene
   - okf
+completed_at: 2026-12-09T23:53:09Z
+blocked_reason: null
 ---
 
 # Task t17: Refresh Technology Stack, Workflow, Packaging, and HTTP Bundle Docs

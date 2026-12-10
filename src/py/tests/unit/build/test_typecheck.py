@@ -22,6 +22,7 @@ from vertebra.build import (
     verify_sha256,
 )
 from vertebra.build._typecheck import TSGO_CHECKSUMS, TypecheckError
+from vertebra.utils.serializers import decode_json
 
 
 def _make_executable_script(path: Path, body: str) -> Path:
@@ -241,3 +242,111 @@ def test_run_typecheck_executes_tsgo_and_fails_loudly_without_tsconfig(
     assert err_res.ok is False
     assert err_res.exit_code == 2
     assert "TS2322" in err_res.stderr
+
+
+@pytest.mark.parametrize(
+    ("js_tsconfig", "explicit_tsconfig", "create_rel_paths", "expected_rel"),
+    [
+        ("", None, ("frontend/tsconfig.json", "tsconfig.json"), "frontend/tsconfig.json"),
+        ("", None, ("tsconfig.json",), "tsconfig.json"),
+        ("tsconfig.app.json", None, ("frontend/tsconfig.app.json",), "frontend/tsconfig.app.json"),
+        ("frontend/tsconfig.app.json", None, ("frontend/tsconfig.app.json",), "frontend/tsconfig.app.json"),
+        ("", "tsconfig.custom.json", ("frontend/tsconfig.custom.json",), "frontend/tsconfig.custom.json"),
+        ("", "frontend/tsconfig.custom.json", ("frontend/tsconfig.custom.json",), "frontend/tsconfig.custom.json"),
+    ],
+)
+def test_resolve_tsconfig_path_with_frontend_root(
+    tmp_path: Path,
+    js_tsconfig: str,
+    explicit_tsconfig: str | None,
+    create_rel_paths: tuple[str, ...],
+    expected_rel: str,
+) -> None:
+    """Verify resolve_tsconfig_path prefers frontend_root and falls back to project_dir."""
+    js_block = f'\n[tool.vertebra.js]\ntsconfig = "{js_tsconfig}"\n' if js_tsconfig else ""
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.vertebra]\nfrontend_root = "frontend"\n{js_block}',
+        encoding="utf-8",
+    )
+    for rel in create_rel_paths:
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('{"compilerOptions":{"strict":true}}\n', encoding="utf-8")
+
+    resolved = resolve_tsconfig_path(tmp_path, explicit_tsconfig)
+    assert resolved == (tmp_path / expected_rel).resolve()
+
+
+def test_resolve_tsconfig_path_frontend_root_absolute_and_missing(tmp_path: Path) -> None:
+    """Verify explicit absolute tsconfig resolves directly and missing default points to frontend_root."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.vertebra]\nfrontend_root = "frontend"\n',
+        encoding="utf-8",
+    )
+    expected_missing = str((tmp_path / "frontend" / "tsconfig.json").resolve())
+    with pytest.raises(FileNotFoundError, match="TypeScript configuration file not found") as exc_info:
+        resolve_tsconfig_path(tmp_path)
+    assert expected_missing in str(exc_info.value)
+
+    abs_tsconfig = tmp_path / "elsewhere" / "tsconfig.abs.json"
+    abs_tsconfig.parent.mkdir()
+    abs_tsconfig.write_text('{"compilerOptions":{"strict":true}}\n', encoding="utf-8")
+    assert resolve_tsconfig_path(tmp_path, str(abs_tsconfig)) == abs_tsconfig.resolve()
+
+
+@pytest.mark.parametrize("create_frontend_dir", [True, False])
+def test_run_typecheck_cwd_tracks_frontend_root_with_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    create_frontend_dir: bool,
+) -> None:
+    """Verify run_typecheck runs tsgo with cwd=frontend_root when present and project_dir when absent."""
+    monkeypatch.delenv(TSGO_BIN_ENV, raising=False)
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.vertebra]\nfrontend_root = "frontend"\n',
+        encoding="utf-8",
+    )
+    frontend = tmp_path / "frontend"
+    if create_frontend_dir:
+        frontend.mkdir()
+        tsconfig = frontend / "tsconfig.json"
+        expected_cwd = frontend.resolve()
+    else:
+        tsconfig = tmp_path / "tsconfig.json"
+        expected_cwd = tmp_path.resolve()
+    tsconfig.write_text('{"compilerOptions":{"strict":true}}\n', encoding="utf-8")
+
+    probe_script = _make_executable_script(
+        tmp_path / "fake-tsgo-cwd",
+        "import json, os, sys\nprint(json.dumps({'cwd': os.getcwd(), 'argv': sys.argv[1:]}))\nsys.exit(0)\n",
+    )
+    res = run_typecheck(tmp_path, TypecheckConfig(tsgo_bin=str(probe_script)))
+    assert res.ok is True
+    payload = decode_json(res.stdout)
+    assert Path(payload["cwd"]).resolve() == expected_cwd
+    assert str(tsconfig.resolve()) in payload["argv"]
+
+
+@pytest.mark.parametrize("kind", ["escaping", "symlink"])
+def test_typecheck_rejects_invalid_frontend_root(tmp_path: Path, kind: str) -> None:
+    """Verify escaping or symlinked frontend_root raises ValueError in typecheck helpers."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    if kind == "escaping":
+        (project / "pyproject.toml").write_text(
+            '[tool.vertebra]\nfrontend_root = "../outside"\n',
+            encoding="utf-8",
+        )
+    else:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (project / "frontend").symlink_to(outside, target_is_directory=True)
+        (project / "pyproject.toml").write_text(
+            '[tool.vertebra]\nfrontend_root = "frontend"\n',
+            encoding="utf-8",
+        )
+
+    with pytest.raises(ValueError):
+        resolve_tsconfig_path(project)
+    with pytest.raises(ValueError):
+        run_typecheck(project)

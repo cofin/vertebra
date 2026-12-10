@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use http::header::{self, HeaderValue};
-use http::{Method, Request, Response, StatusCode};
+use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::upgrade::Upgraded;
@@ -155,12 +155,19 @@ async fn handle_hmr_get(mut req: Request<Incoming>, state: Arc<ServerState>) -> 
         return status_response(&state.hmr);
     }
 
-    let on_upgrade = hyper::upgrade::on(&mut req);
-    let accept = req
+    let Some(accept_key) = req
         .headers()
         .get(header::SEC_WEBSOCKET_KEY)
-        .map(|key| derive_accept_key(key.as_bytes()));
-    let version = req.version();
+        .map(|key| derive_accept_key(key.as_bytes()))
+    else {
+        return bad_request("missing websocket key");
+    };
+    let response = switching_protocols_response(req.version(), &accept_key);
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        return response;
+    }
+
+    let on_upgrade = hyper::upgrade::on(&mut req);
     let hmr = Arc::clone(&state.hmr);
 
     tokio::spawn(async move {
@@ -170,17 +177,7 @@ async fn handle_hmr_get(mut req: Request<Incoming>, state: Arc<ServerState>) -> 
         }
     });
 
-    match accept {
-        Some(accept) => Response::builder()
-            .status(StatusCode::SWITCHING_PROTOCOLS)
-            .version(version)
-            .header(header::CONNECTION, HeaderValue::from_static("Upgrade"))
-            .header(header::UPGRADE, HeaderValue::from_static("websocket"))
-            .header(header::SEC_WEBSOCKET_ACCEPT, accept)
-            .body(Full::new(Bytes::new()))
-            .unwrap(),
-        None => bad_request("missing websocket key"),
-    }
+    response
 }
 
 async fn handle_hmr_signal(req: Request<Incoming>, state: Arc<ServerState>) -> HyperResponse {
@@ -194,10 +191,7 @@ async fn handle_hmr_signal(req: Request<Incoming>, state: Arc<ServerState>) -> H
                 limit = MAX_HMR_SIGNAL_BODY_BYTES,
                 "hmr signal body exceeded limit"
             );
-            return Response::builder()
-                .status(StatusCode::PAYLOAD_TOO_LARGE)
-                .body(Full::new(Bytes::from_static(b"Payload Too Large")))
-                .unwrap();
+            return payload_too_large();
         }
         warn!(error = %error, "failed to read hmr signal body");
         return bad_request("failed to read body");
@@ -206,11 +200,7 @@ async fn handle_hmr_signal(req: Request<Incoming>, state: Arc<ServerState>) -> H
     let generation = state.hmr.signal();
     debug!(generation, "hmr signal emitted");
 
-    Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
-        .body(Full::new(Bytes::new()))
-        .unwrap()
+    signal_no_content()
 }
 
 async fn run_websocket(upgraded: Upgraded, hmr: Arc<HmrState>) {
@@ -264,6 +254,40 @@ async fn run_websocket(upgraded: Upgraded, hmr: Arc<HmrState>) {
     hmr.unregister_client();
 }
 
+fn build_response(status: StatusCode, body: Bytes) -> HyperResponse {
+    let mut response = Response::new(Full::new(body));
+    *response.status_mut() = status;
+    response
+}
+
+fn switching_protocols_response(version: Version, accept_key: &str) -> HyperResponse {
+    let Ok(accept_header) = HeaderValue::from_str(accept_key) else {
+        return bad_request("invalid websocket key");
+    };
+    let mut response = build_response(StatusCode::SWITCHING_PROTOCOLS, Bytes::new());
+    *response.version_mut() = version;
+    let headers = response.headers_mut();
+    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept_header);
+    response
+}
+
+fn payload_too_large() -> HyperResponse {
+    build_response(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Bytes::from_static(b"Payload Too Large"),
+    )
+}
+
+fn signal_no_content() -> HyperResponse {
+    let mut response = build_response(StatusCode::NO_CONTENT, Bytes::new());
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 fn status_response(hmr: &HmrState) -> HyperResponse {
     let body = format!(
         "{{\"ok\":true,\"event\":\"{HMR_EVENT_NAME}\",\"generation\":{},\"connected_clients\":{},\"websocket\":true}}",
@@ -271,15 +295,14 @@ fn status_response(hmr: &HmrState) -> HyperResponse {
         hmr.connected_clients(),
     );
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        )
-        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
-        .body(Full::new(Bytes::from(body)))
-        .unwrap()
+    let mut response = build_response(StatusCode::OK, Bytes::from(body));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 fn websocket_payload(generation: u64) -> String {
@@ -287,23 +310,140 @@ fn websocket_payload(generation: u64) -> String {
 }
 
 fn method_not_allowed(allow: &'static str) -> HyperResponse {
-    Response::builder()
-        .status(StatusCode::METHOD_NOT_ALLOWED)
-        .header(header::ALLOW, HeaderValue::from_static(allow))
-        .body(Full::new(Bytes::from_static(b"Method Not Allowed")))
-        .unwrap()
+    let mut response = build_response(
+        StatusCode::METHOD_NOT_ALLOWED,
+        Bytes::from_static(b"Method Not Allowed"),
+    );
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static(allow));
+    response
 }
 
 fn bad_request(message: &'static str) -> HyperResponse {
-    Response::builder()
-        .status(StatusCode::BAD_REQUEST)
-        .body(Full::new(Bytes::from_static(message.as_bytes())))
-        .unwrap()
+    build_response(
+        StatusCode::BAD_REQUEST,
+        Bytes::from_static(message.as_bytes()),
+    )
 }
 
 fn not_found() -> HyperResponse {
-    Response::builder()
-        .status(StatusCode::NOT_FOUND)
-        .body(Full::new(Bytes::from_static(b"Not Found")))
-        .unwrap()
+    build_response(StatusCode::NOT_FOUND, Bytes::from_static(b"Not Found"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn read_body(response: HyperResponse) -> Bytes {
+        response
+            .into_body()
+            .collect()
+            .await
+            .expect("full body is infallible")
+            .to_bytes()
+    }
+
+    #[tokio::test]
+    async fn status_response_returns_json_with_no_store() {
+        let hmr = HmrState::default();
+        hmr.signal();
+        hmr.register_client();
+
+        let response = status_response(&hmr);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/json"))
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+
+        let body = read_body(response).await;
+        let expected = format!(
+            "{{\"ok\":true,\"event\":\"{HMR_EVENT_NAME}\",\"generation\":1,\"connected_clients\":1,\"websocket\":true}}"
+        );
+        assert_eq!(body, Bytes::from(expected));
+    }
+
+    #[tokio::test]
+    async fn method_not_allowed_sets_status_allow_header_and_body() {
+        for allow in ["GET", "POST"] {
+            let response = method_not_allowed(allow);
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(
+                response.headers().get(header::ALLOW),
+                Some(&HeaderValue::from_static(allow))
+            );
+            assert_eq!(
+                read_body(response).await,
+                Bytes::from_static(b"Method Not Allowed")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bad_request_returns_400_with_message_body() {
+        let response = bad_request("missing websocket key");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            read_body(response).await,
+            Bytes::from_static(b"missing websocket key")
+        );
+    }
+
+    #[tokio::test]
+    async fn not_found_returns_404_with_body() {
+        let response = not_found();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(read_body(response).await, Bytes::from_static(b"Not Found"));
+    }
+
+    #[tokio::test]
+    async fn signal_and_payload_limit_responses_preserve_contracts() {
+        let no_content = signal_no_content();
+        assert_eq!(no_content.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            no_content.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+        assert!(read_body(no_content).await.is_empty());
+
+        let too_large = payload_too_large();
+        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            read_body(too_large).await,
+            Bytes::from_static(b"Payload Too Large")
+        );
+    }
+
+    #[tokio::test]
+    async fn switching_protocols_response_handles_valid_and_invalid_accept_keys() {
+        let valid_accept = derive_accept_key(b"dGhlIHNhbXBsZSBub25jZQ==");
+        let ok = switching_protocols_response(Version::HTTP_11, &valid_accept);
+        assert_eq!(ok.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(ok.version(), Version::HTTP_11);
+        assert_eq!(
+            ok.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("Upgrade"))
+        );
+        assert_eq!(
+            ok.headers().get(header::UPGRADE),
+            Some(&HeaderValue::from_static("websocket"))
+        );
+        assert_eq!(
+            ok.headers().get(header::SEC_WEBSOCKET_ACCEPT),
+            Some(&HeaderValue::from_str(&valid_accept).expect("derived key is valid header"))
+        );
+        assert!(read_body(ok).await.is_empty());
+
+        let invalid = switching_protocols_response(Version::HTTP_11, "bad\r\nheader");
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            read_body(invalid).await,
+            Bytes::from_static(b"invalid websocket key")
+        );
+    }
 }

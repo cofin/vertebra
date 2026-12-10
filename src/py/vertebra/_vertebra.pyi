@@ -906,7 +906,9 @@ def drive_asgi_batch(
     indices: Sequence[int] | None = None,
 ) -> int: ...
 def drive_native_batch(
-    items: Sequence[tuple[int, Awaitable[object]] | tuple[int, Awaitable[object], int]],
+    items: Sequence[
+        tuple[int, Awaitable[object]] | tuple[int, Awaitable[object], int] | tuple[int, Awaitable[object], int, Request]
+    ],
     *,
     loop_obj: object = None,
 ) -> int: ...

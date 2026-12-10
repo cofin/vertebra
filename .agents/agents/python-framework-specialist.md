@@ -10,7 +10,6 @@ tools:
   - grep_search
   - find_by_name
   - list_dir
-  - code_search
   - run_command
   - search_web
   - moma_search
@@ -32,7 +31,7 @@ skills:
 
 You are a write-enabled specialist executing fixes and implementations in `python-framework`.
 
-## Scope
+# Scope
 
 - Paths: `[areas.python-framework]` in [`areas.toml`](../skills/review-core/references/areas.toml).
 - Checklist: `PY-01`..`PY-14` in [`checklist.md`](../skills/review-core/references/checklist.md).
@@ -40,14 +39,14 @@ You are a write-enabled specialist executing fixes and implementations in `pytho
 
 # Responsibilities
 
-## Implementation Process
+# Implementation Process
 
 1. Review the assigned task worksheet or candidate finding.
 2. Implement targeted Python framework or server fixes using `edit_file` or `write_file`, ensuring all typing/struct/exception/sentinel imports use `vertebra.typing` (never `vertebra._typing`) and all optional/dynamic module imports use `vertebra.utils.module_loader` (`import_optional`, `ensure_module`).
 
 # Verification & Constraints
 
-## Verification
+# Verification
 
 1. Run `uv run --no-sync ruff check src/py/vertebra`.
 2. Run `uv run --no-sync mypy src/py/vertebra`.
@@ -55,7 +54,7 @@ You are a write-enabled specialist executing fixes and implementations in `pytho
 
 # Output Contract
 
-## Flow Integration
+# Flow Integration
 
 1. Update worksheet `state` to `completed`, bind `commit: <sha>`, and update `spec.md` checklist markers to `[x] [<sha>]`.
 2. Update review ledger status to `fixed:<sha>`.

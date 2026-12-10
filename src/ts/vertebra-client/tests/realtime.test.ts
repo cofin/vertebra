@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HttpClient } from "../src/client/client";
-import { HotReloadClient, initHotReload } from "../src/hmr/index";
+import { HotReloadClient, type HotReloadOptions, initHotReload } from "../src/hmr/index";
 import { SseClient, WebSocketClient } from "../src/index";
 import { BoundedKeySet } from "../src/internal/lru_set";
 import type {
@@ -425,6 +425,109 @@ describe("SseClient & WebSocketClient", () => {
     expect(fakeWindow.__vertebra_hmr).toBe(hmr);
     expect(MockWebSocket.instances.length).toBeGreaterThan(0);
     hmr.destroy();
+  });
+
+  it.each<{ label: string; options: HotReloadOptions | undefined; expectLogs: boolean }>([
+    { label: "default options (silent)", options: undefined, expectLogs: false },
+    { label: "debug: false (silent)", options: { debug: false }, expectLogs: false },
+    { label: "debug: true (verbose)", options: { debug: true }, expectLogs: true },
+  ])("HotReloadClient respects debug logging for $label", ({ options, expectLogs }) => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const reloadSpy = vi.fn();
+    const dispatchEventSpy = vi.fn();
+    vi.stubGlobal("window", {
+      location: {
+        protocol: "http:",
+        host: "localhost:8000",
+        reload: reloadSpy,
+      },
+      dispatchEvent: dispatchEventSpy,
+    });
+    const fakeLink = {
+      href: "http://localhost:8000/static/app.css",
+      getAttribute: (name: string) => (name === "href" ? "/static/app.css" : null),
+    };
+    vi.stubGlobal("document", {
+      querySelectorAll: () => [fakeLink],
+    });
+
+    try {
+      const hmr =
+        options === undefined
+          ? new HotReloadClient("/__vertebra/hmr")
+          : new HotReloadClient("/__vertebra/hmr", options);
+      hmr.connect();
+      const ws = MockWebSocket.instances[0];
+      if (!ws) throw new Error("expected HMR WebSocket instance");
+
+      ws.simulateOpen();
+      ws.simulateMessage({ type: "connected", timestamp: 1 });
+      ws.simulateMessage({ type: "full-reload", reason: "config changed", timestamp: 2 });
+      ws.simulateMessage({ type: "types-update", version: "v3", timestamp: 3 });
+      ws.simulateMessage({
+        type: "update",
+        updates: [{ path: "/src/main.py", timestamp: 4 }],
+        timestamp: 4,
+      });
+      ws.simulateMessage({ type: "css-update", path: "/static/app.css" });
+      vi.advanceTimersByTime(45_000);
+
+      expect(reloadSpy).toHaveBeenCalledTimes(2);
+      expect(dispatchEventSpy).toHaveBeenCalledTimes(1);
+
+      if (expectLogs) {
+        expect(logSpy.mock.calls.map(([msg]) => String(msg))).toEqual([
+          "[vertebra] HMR connected",
+          "[vertebra] HMR server ready",
+          "[vertebra] full reload: config changed",
+          "[vertebra] types updated: v3",
+          "[vertebra] file changed: /src/main.py",
+          "[vertebra] CSS hot-swapped: /static/app.css",
+          "[vertebra] ping timeout, reconnecting",
+        ]);
+      } else {
+        expect(logSpy).not.toHaveBeenCalled();
+      }
+      hmr.destroy();
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it.each<{ label: string; options: HotReloadOptions | undefined; expectLogs: boolean }>([
+    { label: "default options", options: undefined, expectLogs: false },
+    { label: "debug: true", options: { debug: true }, expectLogs: true },
+  ])("initHotReload forwards debug option for $label", ({ options, expectLogs }) => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const fakeWindow: {
+      location: { protocol: string; host: string; reload: ReturnType<typeof vi.fn> };
+      dispatchEvent: ReturnType<typeof vi.fn>;
+      __vertebra_hmr?: HotReloadClient;
+    } = {
+      location: { protocol: "http:", host: "localhost:3000", reload: vi.fn() },
+      dispatchEvent: vi.fn(),
+    };
+    vi.stubGlobal("window", fakeWindow);
+
+    try {
+      const hmr = options === undefined ? initHotReload("/__vertebra/hmr") : initHotReload("/__vertebra/hmr", options);
+      const ws = MockWebSocket.instances[0];
+      if (!ws) throw new Error("expected HMR WebSocket instance");
+      ws.simulateOpen();
+      ws.simulateMessage({ type: "connected", timestamp: 1 });
+
+      if (expectLogs) {
+        expect(logSpy.mock.calls.map(([msg]) => String(msg))).toEqual([
+          "[vertebra] HMR connected",
+          "[vertebra] HMR server ready",
+        ]);
+      } else {
+        expect(logSpy).not.toHaveBeenCalled();
+      }
+      hmr.destroy();
+    } finally {
+      logSpy.mockRestore();
+    }
   });
 
   describe("reconnect backoff and stable-open reset", () => {

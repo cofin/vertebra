@@ -9,8 +9,7 @@ use pyo3::types::{PyBool, PyBytes, PyList, PyTuple};
 
 use crate::client::py_helpers::{decode_hgetall_py, decode_pipeline_py};
 use crate::client::{
-    PipelineDecoder, QueuedCommand, RespEngine, build_hset_cmd, build_scan_cmd,
-    build_script_exec_cmd, build_set_cmd,
+    PipelineDecoder, QueuedCommand, RespEngine, build_hset_cmd, build_scan_cmd, build_set_cmd,
 };
 use crate::codec::{
     RespValue, build_hash_expire_cmd, build_hash_field_query_cmd, decode_int_list, resp_to_py,
@@ -158,17 +157,6 @@ pub fn build_spublish_args(shard_channel: &str, message: &[u8]) -> Vec<Vec<u8>> 
         shard_channel.as_bytes().to_vec(),
         message.to_vec(),
     ]
-}
-
-/// Build `EVAL` or `EVALSHA` command arguments.
-#[must_use]
-pub fn build_script_exec_args(
-    op: &str,
-    script_or_sha: &[u8],
-    keys: &[Vec<u8>],
-    args: &[Vec<u8>],
-) -> Vec<Vec<u8>> {
-    build_script_exec_cmd(op, script_or_sha, keys, args)
 }
 
 /// Build `XGROUP CREATE <stream> <group> <id> [MKSTREAM]`.

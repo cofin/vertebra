@@ -2,9 +2,38 @@
 
 import asyncio
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 from vertebra.build.codegen._watch import HmrEventRouter, classify_file
+from vertebra.utils.serializers import decode_json
+
+
+class _RecordingBridge:
+    """Concrete bridge double recording invalidate calls."""
+
+    def __init__(self) -> None:
+        self.changed_files: list[list[Path]] = []
+
+    def invalidate(self, *, changed_files: list[Path]) -> None:
+        self.changed_files.append(changed_files)
+
+
+class _RecordingClient:
+    """Concrete WebSocket client double recording broadcast payloads."""
+
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    async def send_text(self, payload: str) -> None:
+        self.messages.append(payload)
+
+
+class _FailingClient:
+    """Concrete WebSocket client double that raises ConnectionError on send."""
+
+    async def send_text(self, payload: str) -> None:
+        raise ConnectionError("gone")
 
 
 def test_classify_file_classify_python_file() -> None:
@@ -75,86 +104,95 @@ def test_hmr_event_router_clients_multiple_clients() -> None:
 
 
 def test_hmr_event_router_routing_routes_python_to_bridge() -> None:
-    bridge = MagicMock()
+    bridge = _RecordingBridge()
     router = HmrEventRouter(bridge=bridge)
 
     router.route_event(["src/app.py", "src/models.py"])
 
-    bridge.invalidate.assert_called_once()
-    call_args = bridge.invalidate.call_args
-    changed = call_args[1]["changed_files"]
-    assert changed == [Path("src/app.py"), Path("src/models.py")]
+    assert bridge.changed_files == [[Path("src/app.py"), Path("src/models.py")]]
 
 
 def test_hmr_event_router_routing_routes_frontend_to_callback() -> None:
-    callback = MagicMock()
-    router = HmrEventRouter(on_hmr_update=callback)
+    updates: list[list[str]] = []
+    router = HmrEventRouter(on_hmr_update=updates.append)
 
     router.route_event(["src/App.tsx", "src/style.css"])
 
-    callback.assert_called_once_with(["src/App.tsx", "src/style.css"])
+    assert updates == [["src/App.tsx", "src/style.css"]]
 
 
-def test_hmr_event_router_routing_config_triggers_full_reload() -> None:
-    bridge = MagicMock()
-    callback = MagicMock()
-    router = HmrEventRouter(bridge=bridge, on_hmr_update=callback)
+@pytest.mark.anyio
+async def test_hmr_event_router_routing_config_triggers_full_reload() -> None:
+    bridge = _RecordingBridge()
+    updates: list[list[str]] = []
+    client = _RecordingClient()
+    router = HmrEventRouter(bridge=bridge, on_hmr_update=updates.append)
+    loop = asyncio.get_running_loop()
+    router.set_event_loop(loop)
+    router.subscribe(client)
 
-    with patch.object(router, "_broadcast") as mock_broadcast:
-        router.route_event(["pyproject.toml"])
+    before = set(asyncio.all_tasks(loop))
+    router.route_event(["pyproject.toml"])
+    ready: asyncio.Future[None] = loop.create_future()
+    loop.call_soon(ready.set_result, None)
+    await ready
+    await asyncio.gather(*(t for t in asyncio.all_tasks(loop) if t not in before))
 
-    mock_broadcast.assert_called_once_with({"type": "full-reload", "reason": "config change"})
-    bridge.invalidate.assert_not_called()
-    callback.assert_not_called()
+    assert len(client.messages) == 1
+    assert decode_json(client.messages[0]) == {"type": "full-reload", "reason": "config change"}
+    assert bridge.changed_files == []
+    assert updates == []
 
 
 def test_hmr_event_router_routing_mixed_files_routes_both() -> None:
-    bridge = MagicMock()
-    callback = MagicMock()
-    router = HmrEventRouter(bridge=bridge, on_hmr_update=callback)
+    bridge = _RecordingBridge()
+    updates: list[list[str]] = []
+    router = HmrEventRouter(bridge=bridge, on_hmr_update=updates.append)
 
     router.route_event(["src/app.py", "src/App.tsx", "src/style.css"])
 
-    bridge.invalidate.assert_called_once()
-    callback.assert_called_once_with(["src/App.tsx", "src/style.css"])
+    assert bridge.changed_files == [[Path("src/app.py")]]
+    assert updates == [["src/App.tsx", "src/style.css"]]
 
 
 def test_hmr_event_router_routing_unknown_files_ignored() -> None:
-    bridge = MagicMock()
-    callback = MagicMock()
-    router = HmrEventRouter(bridge=bridge, on_hmr_update=callback)
+    bridge = _RecordingBridge()
+    updates: list[list[str]] = []
+    router = HmrEventRouter(bridge=bridge, on_hmr_update=updates.append)
 
     router.route_event(["README.md", "image.png"])
 
-    bridge.invalidate.assert_not_called()
-    callback.assert_not_called()
+    assert bridge.changed_files == []
+    assert updates == []
 
 
 def test_hmr_event_router_routing_empty_changeset_is_noop() -> None:
-    bridge = MagicMock()
+    bridge = _RecordingBridge()
     router = HmrEventRouter(bridge=bridge)
     router.route_event([])
-    bridge.invalidate.assert_not_called()
+    assert bridge.changed_files == []
 
 
-def test_hmr_event_router_broadcast_sends_to_clients() -> None:
-    """Verify _send_to_clients delivers payloads and prunes stale."""
+@pytest.mark.anyio
+async def test_hmr_event_router_broadcast_sends_to_clients() -> None:
+    """Verify public HMR routing delivers JSON payloads to clients and prunes failing sockets."""
     router = HmrEventRouter()
-
-    good_ws = MagicMock()
-    good_ws.send_text = AsyncMock()
-
-    bad_ws = MagicMock()
-    bad_ws.send_text = AsyncMock(side_effect=ConnectionError("gone"))
-
+    good_ws = _RecordingClient()
+    bad_ws = _FailingClient()
+    loop = asyncio.get_running_loop()
+    router.set_event_loop(loop)
     router.subscribe(good_ws)
     router.subscribe(bad_ws)
 
-    loop = asyncio.new_event_loop()
-    try:
-        loop.run_until_complete(router._send_to_clients('{"type":"update"}'))
-    finally:
-        loop.close()
+    before = set(asyncio.all_tasks(loop))
+    router.route_event(["src/App.tsx"])
+    ready: asyncio.Future[None] = loop.create_future()
+    loop.call_soon(ready.set_result, None)
+    await ready
+    await asyncio.gather(*(t for t in asyncio.all_tasks(loop) if t not in before))
 
-    good_ws.send_text.assert_called_once_with('{"type":"update"}')
+    assert len(good_ws.messages) == 1
+    payload = decode_json(good_ws.messages[0])
+    assert payload["type"] == "update"
+    assert [item["path"] for item in payload["updates"]] == ["src/App.tsx"]
     assert router.client_count == 1

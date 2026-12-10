@@ -6,7 +6,7 @@ title: "Mark acyclic frozen security structs gc=False"
 description: "Set gc=False strictly on the 4 genuinely acyclic frozen msgspec.Struct classes in security/_principal.py while keeping cyclic-capable security, background, and Inertia structs GC-tracked."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on: []
@@ -88,13 +88,14 @@ uv run --no-sync pyright src/py/vertebra/framework/security/_principal.py
 
 ## Acceptance Criteria
 
-- [ ] `ResourcePermission`, `AuthenticationEvidence`, `CredentialRestrictions`, and `AssuranceRequirement` declare `gc=False` and report `gc.is_tracked(instance) is False`.
-- [ ] Cyclic-capable structs (`Principal`, `AuthenticatedPrincipal`, `SecurityContext`, `AuthorizationSnapshot`) remain GC-tracked (`gc.is_tracked(instance) is True`).
-- [ ] `queues/background.py` and `inertia/__init__.py` remain unmodified.
-- [ ] All targeted pytest, Ruff, Mypy, and Pyright checks pass.
+- [x] `ResourcePermission`, `AuthenticationEvidence`, `CredentialRestrictions`, and `AssuranceRequirement` declare `gc=False` and report `gc.is_tracked(instance) is False`.
+- [x] Cyclic-capable structs (`Principal`, `AuthenticatedPrincipal`, `SecurityContext`, `AuthorizationSnapshot`) remain GC-tracked (`gc.is_tracked(instance) is True`).
+- [x] `queues/background.py` and `inertia/__init__.py` remain unmodified.
+- [x] All targeted pytest, Ruff, Mypy, and Pyright checks pass.
 
 ## Notes & Discoveries
 
 - `AuthorizationDecision` at `src/py/vertebra/framework/security/_principal.py:242` already sets `gc=False`.
+- Synced `_EXPECTED_SECURITY_EXPORTS` in `src/py/tests/unit/framework/security/test_principal.py` with the 12 ch02 refresh-token and token-pair exports already in `vertebra.framework.security.__all__` so the full file passes cleanly.
 
 [^src-principal]: `src/py/vertebra/framework/security/_principal.py` — Principal, SecurityContext, and authorization structs.

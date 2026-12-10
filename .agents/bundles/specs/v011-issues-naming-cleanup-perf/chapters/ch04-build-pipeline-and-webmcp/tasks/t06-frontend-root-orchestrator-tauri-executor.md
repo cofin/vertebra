@@ -6,7 +6,7 @@ title: "Anchor BuildOrchestrator, tauri.py, and _executor.py at frontend_root"
 description: "Resolve entry paths, watch dirs, Vite cwd, lockfiles, local node_modules/.bin, and Tauri collision checks using BuildConfig.frontend_root across _orchestrator.py, tauri.py, and _executor.py."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -47,6 +47,8 @@ tags:
   - orchestrator
   - tauri
   - executor
+completed_at: 2026-12-09T23:20:01Z
+blocked_reason: null
 ---
 
 # Task t06: Anchor `BuildOrchestrator`, `tauri.py`, and `_executor.py` at `frontend_root`

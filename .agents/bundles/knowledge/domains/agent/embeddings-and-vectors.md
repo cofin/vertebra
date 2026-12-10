@@ -89,8 +89,8 @@ sources:
     resource: src/py/vertebra/framework/security/jwt.py::JWKSVerifier
     title: "Shared JWKSVerifier inbound JWT verification with key rotation"
   - id: src-cli-ai-py
-    resource: src/py/vertebra/cli/ai.py
-    title: "Python implementation module (src/py/vertebra/cli/ai.py)"
+    resource: src/py/vertebra/cli/ai/models.py
+    title: "Python implementation module (src/py/vertebra/cli/ai/models.py)"
   - id: src-tests-unit-embeddings-test-vector-views-py
     resource: src/py/tests/unit/embeddings/test_vector_views.py
     title: "Python implementation module (src/py/tests/unit/embeddings/test_vector_views.py)"
@@ -176,7 +176,7 @@ Provenance sources: [^src-embeddings-pushdown-py], [^src-adapters-bigquery-embed
 [^src-embeddings-broker-py]: `src/py/vertebra/embeddings/_broker.py` — Per-loop `EmbeddingBroker` dynamic batching and quarantine.
 [^src-embeddings-local-py]: `src/py/vertebra/embeddings/_local.py` — `GemmaEmbedder`, `FastEmbedder`, and `StaticEmbedder`.
 [^src-framework-security-jwt-py]: `src/py/vertebra/framework/security/jwt.py::JWKSVerifier` — Shared `JWKSVerifier` inbound JWT verification with key rotation.
-[^src-cli-ai-py]: `src/py/vertebra/cli/ai.py` — `vtb ai` CLI model management commands.
+[^src-cli-ai-py]: `src/py/vertebra/cli/ai/models.py` — `vtb ai` CLI model management commands.
 [^src-tests-unit-embeddings-test-vector-views-py]: `src/py/tests/unit/embeddings/test_vector_views.py` — Vector slab and codec tests.
 [^src-tests-unit-embeddings-test-google-embedders-py]: `src/py/tests/unit/embeddings/test_google_embedders.py` — Cloud embedder wire tests.
 [^src-tests-unit-embeddings-test-embedding-broker-py]: `src/py/tests/unit/embeddings/test_embedding_broker.py` — Broker batching tests.

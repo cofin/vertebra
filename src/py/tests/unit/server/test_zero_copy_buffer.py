@@ -186,6 +186,56 @@ def test_submit_response_raw_and_batch_raw_accept_buffers() -> None:
     )
 
 
+@pytest.mark.parametrize("container_kind", ["list", "tuple", "generator"])
+def test_submit_batch_raw_mixed_containers_and_headers(container_kind: str) -> None:
+    """Verify submit_batch_raw accepts lists, tuples, and generators with mixed buffers and compact headers."""
+    init_transport()
+    req = Request.from_parts("POST", "/batch", b"anchored-batch-body")
+    compact_headers = b"\x0ccontent-type\x0a\x00text/plain"
+    items: list[tuple[Any, ...]] = [
+        (1101, 200, b"bytes-payload"),
+        (1102, 201, bytearray(b"bytearray-payload"), compact_headers),
+        (1103, 202, memoryview(b"memoryview-payload"), memoryview(compact_headers)),
+        (1104, 204, req.body_view, None),
+    ]
+
+    if container_kind == "list":
+        submit_batch_raw([])
+        submit_batch_raw(items)
+    elif container_kind == "tuple":
+        submit_batch_raw(())
+        submit_batch_raw(tuple(items))
+    else:
+
+        def _empty_generator() -> Any:
+            yield from ()
+
+        submit_batch_raw(_empty_generator())
+
+        def _reentrant_generator() -> Any:
+            for idx, entry in enumerate(items):
+                if idx == 1:
+                    submit_response_raw(1199, 200, b"reentrant-ok")
+                yield entry
+
+        submit_batch_raw(_reentrant_generator())
+
+
+def test_submit_batch_raw_iterator_error_propagates_cleanly() -> None:
+    """Verify exceptions raised mid-iteration in submit_batch_raw propagate cleanly without hanging."""
+    init_transport()
+
+    def _failing_batch() -> Any:
+        yield (1201, 200, b"first-item", b"\x04x-id\x01\x001")
+        msg = "simulated mid-batch failure"
+        raise RuntimeError(msg)
+
+    with pytest.raises(RuntimeError, match="simulated mid-batch failure"):
+        submit_batch_raw(_failing_batch())
+
+    submit_batch_raw([(1202, 200, b"recovery-item")])
+
+
 def test_serialize_fastpath_special_result_returns_zero_copy_arrow_memoryview() -> None:
     """Verify serialize_fastpath_special_result returns ArrowCursor buffer_view without bytes(...) copy."""
     backing = bytearray(b"ARROW1\x00\x00zero-copy-ipc-stream")

@@ -30,39 +30,42 @@ def rpc(method: str, params: Mapping[str, object]) -> bytes:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("binding", ["JSONRPC", "HTTP+JSON"])
-async def test_official_http_operations_keep_the_remote_trace(binding: str) -> None:
+@pytest.mark.parametrize(
+    ("operation", "path"),
+    [("SendMessage", "/message:send"), ("SendStreamingMessage", "/message:stream")],
+)
+async def test_official_http_operations_keep_the_remote_trace(binding: str, operation: str, path: str) -> None:
     """Correlate task spans and isolate telemetry from the stream consumer's context."""
     trace = TraceContext.generate()
     request_headers = {**headers, "traceparent": trace.format()}
     service = A2AService(A2AConfig(path="/rpc"))
     try:
         handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest"))
-        for operation, path in (("SendMessage", "/message:send"), ("SendStreamingMessage", "/message:stream")):
-            request = {
-                "message": {**message["message"], "messageId": operation},
-            }
-            payload = rpc(operation, request) if binding == "JSONRPC" else encode_json_bytes(request)
-            active = TraceContext.current()
-            response_status, _, response = await handler.handle_request(
-                "POST", "/rpc" if binding == "JSONRPC" else "/rest" + path, request_headers, payload
-            )
-            assert response_status == 200
+        request = {
+            "message": {**message["message"], "messageId": operation},
+        }
+        payload = rpc(operation, request) if binding == "JSONRPC" else encode_json_bytes(request)
+        active = TraceContext.current()
+        response_status, _, response = await handler.handle_request(
+            "POST", "/rpc" if binding == "JSONRPC" else "/rest" + path, request_headers, payload
+        )
+        assert response_status == 200
+        assert TraceContext.current() == active
+        if not isinstance(response, bytes):
+
+            async def consume(events: AsyncIterable[bytes]) -> list[bytes]:
+                return [event async for event in events]
+
+            assert len(await asyncio.create_task(consume(generator_stream(response)))) >= 2
             assert TraceContext.current() == active
-            if not isinstance(response, bytes):
-
-                async def consume(events: AsyncIterable[bytes]) -> list[bytes]:
-                    return [event async for event in events]
-
-                assert len(await asyncio.create_task(consume(generator_stream(response)))) >= 2
-                assert TraceContext.current() == active
-            spans = service.telemetry.span_exporter.drain_spans()
-            rpc_span = next((span for span in spans if span.name == f"a2a.rpc.{operation}"), None)
-            assert rpc_span is not None
-            assert rpc_span.trace_id == trace.trace_id and rpc_span.parent_span_id == trace.span_id
-            task_spans = [span for span in spans if span.name == "a2a.task.transition"]
-            assert task_spans and all(
-                span.trace_id == trace.trace_id and span.parent_span_id == rpc_span.span_id for span in task_spans
-            )
+        spans = service.telemetry.span_exporter.drain_spans()
+        rpc_span = next((span for span in spans if span.name == f"a2a.rpc.{operation}"), None)
+        assert rpc_span is not None
+        assert rpc_span.trace_id == trace.trace_id and rpc_span.parent_span_id == trace.span_id
+        task_spans = [span for span in spans if span.name == "a2a.task.transition"]
+        assert task_spans and all(
+            span.trace_id == trace.trace_id and span.parent_span_id == rpc_span.span_id for span in task_spans
+        )
     finally:
         await service.aclose()
 
@@ -134,7 +137,8 @@ async def test_v03_path_must_differ_from_the_jsonrpc_path() -> None:
 
 
 @pytest.mark.anyio
-async def test_http_sse_wraps_results_and_validates_before_streaming() -> None:
+@pytest.mark.parametrize(("path", "message_id"), [("/a2a", "m1"), ("/rest/message:stream", "m2")])
+async def test_http_sse_wraps_results_and_validates_before_streaming(path: str, message_id: str) -> None:
     """Reject unsupported versions and extensions before opening the appropriate stream."""
     extension = "https://example.test/credential"
     template = proto.AgentCard(
@@ -151,66 +155,64 @@ async def test_http_sse_wraps_results_and_validates_before_streaming() -> None:
         )
         assert status == 400 and isinstance(payload, bytes)
         assert decode_json(payload)["error"]["details"][0]["reason"] == "EXTENSION_SUPPORT_REQUIRED"
-        for path, body in (
-            ("/a2a", rpc("SendStreamingMessage", message)),
-            (
-                "/rest/message:stream",
-                encode_json_bytes({**message, "message": {**message["message"], "messageId": "m2"}}),
-            ),
-        ):
-            status, metadata, payload = await handler.handle_request(
-                "POST", path, {**headers, "a2a-extensions": extension}, body
-            )
-            assert status == 200 and metadata["Content-Type"] == "text/event-stream"
-            assert isinstance(payload, AsyncIterable)
-            frames = [decode_json(frame.removeprefix(b"data: ").strip()) async for frame in payload]
-            if path == "/a2a":
-                assert all(frame["jsonrpc"] == "2.0" and frame["id"] == "req" for frame in frames)
-                frames = [frame["result"] for frame in frames]
-            assert ParseDict(frames[0], proto.StreamResponse()).HasField("task")
-            assert (
-                ParseDict(frames[-1], proto.StreamResponse()).status_update.status.state == proto.TASK_STATE_COMPLETED
-            )
+        request_message = {**message, "message": {**message["message"], "messageId": message_id}}
+        body = rpc("SendStreamingMessage", request_message) if path == "/a2a" else encode_json_bytes(request_message)
+        status, metadata, payload = await handler.handle_request(
+            "POST", path, {**headers, "a2a-extensions": extension}, body
+        )
+        assert status == 200 and metadata["Content-Type"] == "text/event-stream"
+        assert isinstance(payload, AsyncIterable)
+        frames = [decode_json(frame.removeprefix(b"data: ").strip()) async for frame in payload]
+        if path == "/a2a":
+            assert all(frame["jsonrpc"] == "2.0" and frame["id"] == "req" for frame in frames)
+            frames = [frame["result"] for frame in frames]
+        assert ParseDict(frames[0], proto.StreamResponse()).HasField("task")
+        assert ParseDict(frames[-1], proto.StreamResponse()).status_update.status.state == proto.TASK_STATE_COMPLETED
     finally:
         await service.aclose()
 
 
-@pytest.mark.anyio
-async def test_native_plugin_dispatches_task_actions_with_trusted_identity() -> None:
-    """Resolve both principals at registered native routes and reject an unrelated tenant."""
-    from vertebra._vertebra import Request
-    from vertebra.agent.core.identity import IdentityRequest
-    from vertebra.server._handler_spec import compile_handler_spec
-    from vertebra.server._routing import RouterTable
+class _NativeTestDispatcher:
+    """Mounted native A2A plugin helper that dispatches requests with a test identity."""
 
-    class TestIdentitySource:
-        def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
-            raise AssertionError("Native routing must use the asynchronous identity resolver")
+    def __init__(self) -> None:
+        from vertebra.agent.core.identity import IdentityRequest
+        from vertebra.server._routing import RouterTable
 
-        async def resolve_async(self, request: IdentityRequest) -> CallerIdentity | None:
-            principal = request.headers.get("authorization")
-            return CallerIdentity(user_id=principal, tenant_id="red", auth_scheme="jwt") if principal else None
+        class TestIdentitySource:
+            def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
+                raise AssertionError("Native routing must use the asynchronous identity resolver")
 
-    app = Vertebra()
-    plugin = AgentPlugin(
-        AgentPluginConfig(
-            mcp=None,
-            a2a=A2AConfig(
-                agent_card=AgentCard(name="Mounted"), enable_push_notifications=False, enable_streaming=False
+            async def resolve_async(self, request: IdentityRequest) -> CallerIdentity | None:
+                principal = request.headers.get("authorization")
+                return CallerIdentity(user_id=principal, tenant_id="red", auth_scheme="jwt") if principal else None
+
+        app = Vertebra()
+        plugin = AgentPlugin(
+            AgentPluginConfig(
+                mcp=None,
+                a2a=A2AConfig(
+                    agent_card=AgentCard(name="Mounted"), enable_push_notifications=False, enable_streaming=False
+                ),
+                a2a_bindings=A2ABindingsConfig(http_json_path="/rest"),
+                identity_source=TestIdentitySource(),
             ),
-            a2a_bindings=A2ABindingsConfig(http_json_path="/rest"),
-            identity_source=TestIdentitySource(),
-        ),
-    )
-    plugin.mount_native(app)
-    service = plugin.a2a_service
-    assert service is not None
-    table = RouterTable()
-    for entry in app.handler_index.values():
-        table.add_route(entry.method, entry.path, app._handlers[entry.handler_id], handler_id=entry.handler_id)
+        )
+        plugin.mount_native(app)
+        service = plugin.a2a_service
+        assert service is not None
+        self.service = service
+        self._table = RouterTable()
+        for entry in app.handler_index.values():
+            self._table.add_route(
+                entry.method, entry.path, app._handlers[entry.handler_id], handler_id=entry.handler_id
+            )
 
-    async def dispatch(method: str, path: str, principal: str, body: bytes = b"") -> tuple[int, dict[str, Any]]:
-        matched = table.match_with_params(method, path)
+    async def dispatch(self, method: str, path: str, principal: str, body: bytes = b"") -> tuple[int, dict[str, Any]]:
+        from vertebra._vertebra import Request
+        from vertebra.server._handler_spec import compile_handler_spec
+
+        matched = self._table.match_with_params(method, path)
         assert matched is not None
         binding, params = matched
         request = Request.from_parts(
@@ -225,27 +227,53 @@ async def test_native_plugin_dispatches_task_actions_with_trusted_identity() -> 
         assert isinstance(content, bytes)
         return response_status, decode_json(content)
 
+
+@pytest.mark.anyio
+async def test_native_plugin_dispatches_task_actions_with_trusted_identity() -> None:
+    """Resolve both principals at registered native routes and reject an unrelated tenant."""
+    mounted = _NativeTestDispatcher()
+    service = mounted.service
     try:
-        status, card = await dispatch("GET", "/.well-known/agent-card.json", "alice")
+        status, card = await mounted.dispatch("GET", "/.well-known/agent-card.json", "alice")
         assert status == 200
         assert [interface["protocolBinding"] for interface in card["supportedInterfaces"]] == ["JSONRPC", "HTTP+JSON"]
-        status, response = await dispatch(
+        status, response = await mounted.dispatch(
             "POST", "/rest/red/message:send", "alice", encode_json_bytes({**message, "futureField": "opaque"})
         )
         assert status == 200
         task_id = ParseDict(response, proto.SendMessageResponse()).task.id
-        assert (await dispatch("GET", f"/rest/red/tasks/{task_id}", "alice"))[0] == 200
-        assert (await dispatch("GET", f"/rest/red/tasks/{task_id}", "bob"))[0] == 404
-        assert (await dispatch("GET", f"/rest/blue/tasks/{task_id}", "alice"))[0] == 400
-        status, response = await dispatch("POST", f"/rest/red/tasks/{task_id}:cancel", "alice")
+        assert (await mounted.dispatch("GET", f"/rest/red/tasks/{task_id}", "alice"))[0] == 200
+        assert (await mounted.dispatch("GET", f"/rest/red/tasks/{task_id}", "bob"))[0] == 404
+        assert (await mounted.dispatch("GET", f"/rest/blue/tasks/{task_id}", "alice"))[0] == 400
+        status, response = await mounted.dispatch("POST", f"/rest/red/tasks/{task_id}:cancel", "alice")
         assert status == 400 and response["error"]["details"][0]["reason"] == "TASK_NOT_CANCELABLE"
-        for verb, path, reason in (
-            ("POST", f"/rest/red/tasks/{task_id}:subscribe", "UNSUPPORTED_OPERATION"),
-            ("GET", f"/rest/red/tasks/{task_id}/pushNotificationConfigs", "PUSH_NOTIFICATION_NOT_SUPPORTED"),
-            ("GET", "/rest/red/extendedAgentCard", "UNSUPPORTED_OPERATION"),
-        ):
-            status, response = await dispatch(verb, path, "alice")
-            assert status == 400 and response["error"]["details"][0]["reason"] == reason
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("verb", "path_template", "reason"),
+    [
+        ("POST", "/rest/red/tasks/{task_id}:subscribe", "UNSUPPORTED_OPERATION"),
+        ("GET", "/rest/red/tasks/{task_id}/pushNotificationConfigs", "PUSH_NOTIFICATION_NOT_SUPPORTED"),
+        ("GET", "/rest/red/extendedAgentCard", "UNSUPPORTED_OPERATION"),
+    ],
+)
+async def test_native_plugin_rejects_disabled_capability_rest_routes(
+    verb: str, path_template: str, reason: str
+) -> None:
+    """Reject REST calls for disabled streaming, push notification, and extended card capabilities."""
+    mounted = _NativeTestDispatcher()
+    service = mounted.service
+    try:
+        status, response = await mounted.dispatch(
+            "POST", "/rest/red/message:send", "alice", encode_json_bytes({**message, "futureField": "opaque"})
+        )
+        assert status == 200
+        task_id = ParseDict(response, proto.SendMessageResponse()).task.id
+        status, response = await mounted.dispatch(verb, path_template.format(task_id=task_id), "alice")
+        assert status == 400 and response["error"]["details"][0]["reason"] == reason
     finally:
         await service.aclose()
 
@@ -584,7 +612,6 @@ async def test_rest_endpoint_reads_router_matched_path_params(
     """Resolve each HTTP+JSON operation from `Request.path_params`, splitting the raw task verb before unquoting."""
     from vertebra._vertebra import Request
     from vertebra.agent.a2a.models import PushNotificationConfig
-    from vertebra.agent.a2a.service import _scoped_owner
     from vertebra.agent.core.identity import CallableIdentitySource
 
     alice_identity = CallerIdentity(user_id="alice", tenant_id="default", auth_scheme="jwt")
@@ -604,10 +631,16 @@ async def test_rest_endpoint_reads_router_matched_path_params(
             enable_streaming=False,
         )
     )
-    service.task_store.save(Task(task_id="t-1", status=TaskStatus(state="working")), _scoped_owner(alice, ""))
-    service.task_store.save(Task(task_id="t:cancel", status=TaskStatus(state="working")), _scoped_owner(alice, ""))
+    service.task_store.save(
+        Task(task_id="t-1", status=TaskStatus(state="working")), A2AService._scoped_owner(alice, "")
+    )
+    service.task_store.save(
+        Task(task_id="t:cancel", status=TaskStatus(state="working")), A2AService._scoped_owner(alice, "")
+    )
     t1_tenant = expected_tenant or ""
-    service.task_store.save(Task(task_id="t1", status=TaskStatus(state="working")), _scoped_owner(alice, t1_tenant))
+    service.task_store.save(
+        Task(task_id="t1", status=TaskStatus(state="working")), A2AService._scoped_owner(alice, t1_tenant)
+    )
     if not t1_tenant:
         await service.create_push_notification_config(
             "t1", PushNotificationConfig(url="http://127.0.0.1/hook"), alice, config_id="c 1"
@@ -745,9 +778,7 @@ def test_identity_source_keeps_the_task_entry_for_reads() -> None:
 
 
 def _anonymous_owner() -> str:
-    from vertebra.agent.a2a.service import _scoped_owner
-
-    return _scoped_owner(AgentContext.from_headers(headers, peer="203.0.113.9"), "")
+    return A2AService._scoped_owner(AgentContext.from_headers(headers, peer="203.0.113.9"), "")
 
 
 def _forbid_protobuf(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -874,7 +905,8 @@ async def test_canonical_requests_do_not_touch_protobuf(binding: str, monkeypatc
 
 
 @pytest.mark.anyio
-async def test_non_canonical_requests_match_canonical_results() -> None:
+@pytest.mark.parametrize("variant_field", [{"history_length": 1}, {"historyLength": "1"}])
+async def test_non_canonical_requests_match_canonical_results(variant_field: dict[str, Any]) -> None:
     """Accept snake_case keys, numeric enums, and string numbers with the canonical result."""
     service = A2AService()
     try:
@@ -882,8 +914,7 @@ async def test_non_canonical_requests_match_canonical_results() -> None:
         sent = await _operation(handler, "JSONRPC", "SendMessage", message, ("POST", "/message:send"))
         task_id = sent["task"]["id"]
         canonical = await _operation(handler, "JSONRPC", "GetTask", {"id": task_id, "historyLength": 1}, ("", ""))
-        for variant in ({"id": task_id, "history_length": 1}, {"id": task_id, "historyLength": "1"}):
-            assert await _operation(handler, "JSONRPC", "GetTask", variant, ("", "")) == canonical
+        assert await _operation(handler, "JSONRPC", "GetTask", {"id": task_id, **variant_field}, ("", "")) == canonical
         listed = await _operation(handler, "JSONRPC", "ListTasks", {"status": "TASK_STATE_COMPLETED"}, ("", ""))
         assert (
             await _operation(handler, "JSONRPC", "ListTasks", {"status": proto.TASK_STATE_COMPLETED}, ("", ""))

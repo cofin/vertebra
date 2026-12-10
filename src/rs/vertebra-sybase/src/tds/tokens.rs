@@ -294,11 +294,6 @@ impl TokenStreamReader {
         Self::default()
     }
 
-    /// Borrow the underlying [`TdsPacketStream`].
-    pub fn packet_stream_mut(&mut self) -> &mut TdsPacketStream {
-        &mut self.packet_stream
-    }
-
     /// Clear cached row and parameter formats without discarding packet buffer state.
     pub fn clear_formats(&mut self) {
         self.current_rowfmt = None;

@@ -6,7 +6,7 @@ title: "Implement WebMCP -32003 confirmation loop, ./csrf fallback subpath, and 
 description: "Add server confirmation challenge handling, CSRF decision POST, single token retry, cross-realm signal bridging in webmcp.ts, export new types in index.ts, add ./csrf to _FALLBACK_CLIENT_SUBPATHS, and sync _js/bundle via make ts-build."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: integration_acceptance
 depends_on:
@@ -55,6 +55,8 @@ tags:
   - webmcp
   - csrf
   - bundle-sync
+completed_at: 2026-12-09T23:13:19Z
+blocked_reason: null
 ---
 
 # Task t09: Implement WebMCP `-32003` Confirmation Loop, `./csrf` Fallback Subpath, and Bundle Sync

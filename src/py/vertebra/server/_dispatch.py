@@ -46,7 +46,6 @@ from vertebra.server._responses import (
     _coerce_response,
     _direct_submit_status,
     _dispatch_special_return,
-    _guard_native_coro,
     _has_custom_not_found,
     _is_background_response,
     _is_potential_special_return,
@@ -156,6 +155,7 @@ def dispatch_batch(
     exception_context: ExceptionDispatchContext | None = None,
     contexts_premerged: bool = False,
     app_middleware: Sequence[MiddlewareCallable] | None = None,
+    app_middleware_pipeline: NextHandler | None = None,
 ) -> None:
     """Dispatch a partitioned batch to native handlers and mounts."""
     dispatch_ctx = exception_context if exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
@@ -167,10 +167,11 @@ def dispatch_batch(
     )
     raw_batch: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]] = []
 
-    if app_middleware:
+    if app_middleware_pipeline is not None or app_middleware:
         partitioned = _dispatch_app_middleware_partition(
             partitioned,
             app_middleware=app_middleware,
+            app_middleware_pipeline=app_middleware_pipeline,
             scheduler=scheduler,
             dispatch_ctx=dispatch_ctx,
             contexts_premerged=contexts_premerged,
@@ -332,10 +333,13 @@ def dispatch_batch(
                     if route_ctx is None
                     else (route_ctx if contexts_premerged else dispatch_ctx.merge_route(route_ctx))
                 )
-                if not (native_eligible and not effective_ctx.has_custom_pipeline):
+                use_default_native = (
+                    native_eligible and not effective_ctx.has_custom_pipeline and not effective_ctx.type_encoders
+                )
+                if not use_default_native:
                     msg = "dispatch_batch requires an EventLoopPool scheduler for async handlers or RSGI mounts"
                     raise RuntimeError(msg)
-        native_items: list[tuple[int, Any, int]] = []
+        native_items: list[tuple[int, Any, int, Request]] = []
         async_coros: list[Coroutine[Any, Any, None]] = []
         for _idx, request, spec in partitioned.async_native:
             req_id = request.request_id
@@ -351,24 +355,48 @@ def dispatch_batch(
                 _submit_exception(exc, request, effective_ctx, active_submit, scheduler)
                 continue
             has_custom_pipeline = effective_ctx.has_custom_pipeline
-            if native_eligible and not has_custom_pipeline:
-                stub = _AsyncErrorStub(req_id, request.method, request.path)
-                native_items.append((req_id, _guard_native_coro(coro, stub, effective_ctx), spec.status_code))
+            use_default_native = native_eligible and not has_custom_pipeline and not effective_ctx.type_encoders
+            if use_default_native:
+                native_items.append((req_id, coro, spec.status_code, request))
                 continue
-            err_target: Request | _AsyncErrorStub = (
-                request if has_custom_pipeline else _AsyncErrorStub(req_id, request.method, request.path)
-            )
-            async_coros.append(
-                _await_async_item(
-                    coro,
-                    req_id,
-                    err_target,
-                    active_submit,
-                    active_submit_raw,
-                    spec.status_code,
-                    exception_context=effective_ctx,
+            if has_custom_pipeline:
+                async_coros.append(
+                    _await_async_item(
+                        coro,
+                        req_id,
+                        request,
+                        active_submit,
+                        active_submit_raw,
+                        spec.status_code,
+                        exception_context=effective_ctx,
+                    )
                 )
-            )
+            elif spec.error_method is not None and spec.error_path is not None:
+                async_coros.append(
+                    _await_async_item(
+                        coro,
+                        req_id,
+                        None,
+                        active_submit,
+                        active_submit_raw,
+                        spec.status_code,
+                        exception_context=effective_ctx,
+                        err_method=spec.error_method,
+                        err_path=spec.error_path,
+                    )
+                )
+            else:
+                async_coros.append(
+                    _await_async_item(
+                        coro,
+                        req_id,
+                        _AsyncErrorStub(req_id, request.method, request.path),
+                        active_submit,
+                        active_submit_raw,
+                        spec.status_code,
+                        exception_context=effective_ctx,
+                    )
+                )
         if native_items:
             if raw_batch:
                 submit_batch_raw(raw_batch)
@@ -512,7 +540,8 @@ def _try_submit_native_special_return(
 def _dispatch_app_middleware_partition(
     partitioned: BatchDispatchPlan,
     *,
-    app_middleware: Sequence[MiddlewareCallable],
+    app_middleware: Sequence[MiddlewareCallable] | None = None,
+    app_middleware_pipeline: NextHandler | None = None,
     scheduler: EventLoopPool | None,
     dispatch_ctx: ExceptionDispatchContext,
     contexts_premerged: bool,
@@ -525,6 +554,7 @@ def _dispatch_app_middleware_partition(
     mw_coros = _build_middleware_batch_coros(
         partitioned,
         app_middleware=app_middleware,
+        app_middleware_pipeline=app_middleware_pipeline,
         dispatch_ctx=dispatch_ctx,
         contexts_premerged=contexts_premerged,
         active_submit=active_submit,
@@ -715,14 +745,29 @@ async def _run_worker_middleware_request(
 def _build_middleware_batch_coros(
     partitioned: BatchDispatchPlan,
     *,
-    app_middleware: Sequence[MiddlewareCallable],
+    app_middleware: Sequence[MiddlewareCallable] | None = None,
+    app_middleware_pipeline: NextHandler | None = None,
     dispatch_ctx: ExceptionDispatchContext,
     contexts_premerged: bool,
     active_submit: Callable[[Any], None],
     executor: ThreadPoolExecutor | None,
 ) -> list[Coroutine[Any, Any, None]]:
-    batch_handlers: dict[int, HandlerSpec] = {}
     requests: list[Request] = []
+    if app_middleware_pipeline is not None:
+        for group in (partitioned.sync_native, partitioned.sync_thread, partitioned.async_native):
+            for _idx, request, _spec in group:
+                requests.append(request)
+        for _idx, request in partitioned.unmatched:
+            requests.append(request)
+        if not requests:
+            return []
+        return [
+            _run_worker_middleware_request(app_middleware_pipeline, request, dispatch_ctx, active_submit)
+            for request in requests
+        ]
+    if not app_middleware:
+        return []
+    batch_handlers: dict[int, HandlerSpec] = {}
     for group in (partitioned.sync_native, partitioned.sync_thread, partitioned.async_native):
         for _idx, request, spec in group:
             batch_handlers[request.handler_id] = spec

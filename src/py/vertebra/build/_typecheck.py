@@ -177,20 +177,32 @@ def verify_sha256(file_path: Path, expected_sha256: str) -> None:
 def resolve_tsconfig_path(project_dir: Path, tsconfig: str | None = None) -> Path:
     """Locate ``tsconfig.json`` for *project_dir*, failing loudly if missing."""
     root = project_dir.resolve()
-    configured = tsconfig
-    if configured is None:
-        js_tsconfig = BuildConfig.load(root).js.tsconfig
-        configured = js_tsconfig or "tsconfig.json"
+    build_cfg = BuildConfig.load(root)
+    frontend_root = build_cfg.resolve_frontend_root(root)
+    configured = tsconfig if tsconfig is not None else (build_cfg.js.tsconfig or "tsconfig.json")
     candidate = Path(configured)
-    if not candidate.is_absolute():
-        candidate = root / candidate
-    if not candidate.is_file():
-        msg = (
-            f"TypeScript configuration file not found: {candidate}. "
-            "Create tsconfig.json or pass --tsconfig / [tool.vertebra.js].tsconfig."
-        )
-        raise FileNotFoundError(msg)
-    return candidate.resolve()
+    if candidate.is_absolute():
+        if not candidate.is_file():
+            msg = (
+                f"TypeScript configuration file not found: {candidate}. "
+                "Create tsconfig.json or pass --tsconfig / [tool.vertebra.js].tsconfig."
+            )
+            raise FileNotFoundError(msg)
+        return candidate.resolve()
+
+    fe_candidate = frontend_root / candidate
+    if fe_candidate.is_file():
+        return fe_candidate.resolve()
+    if frontend_root != root:
+        root_candidate = root / candidate
+        if root_candidate.is_file():
+            return root_candidate.resolve()
+
+    msg = (
+        f"TypeScript configuration file not found: {fe_candidate}. "
+        "Create tsconfig.json or pass --tsconfig / [tool.vertebra.js].tsconfig."
+    )
+    raise FileNotFoundError(msg)
 
 
 def resolve_tsgo_binary(
@@ -290,17 +302,19 @@ def run_typecheck(
     root = project_dir.resolve()
     cfg = config if config is not None else TypecheckConfig()
     build_cfg = BuildConfig.load(root)
+    frontend_root = build_cfg.resolve_frontend_root(root)
     effective_version = cfg.tsgo_version or build_cfg.js.tsgo_version or DEFAULT_TSGO_VERSION
     effective_cfg = msgspec.structs.replace(cfg, tsgo_version=effective_version)
 
     tsconfig_path = resolve_tsconfig_path(root, effective_cfg.tsconfig)
     binary_path = resolve_tsgo_binary(effective_cfg, downloader=downloader, checksums=checksums)
+    runner_cwd = frontend_root if frontend_root.is_dir() else root
 
     argv = [str(binary_path), "--noEmit", "-p", str(tsconfig_path), *effective_cfg.extra_args]
     start = time.perf_counter()
     completed = subprocess.run(
         argv,
-        cwd=root,
+        cwd=runner_cwd,
         capture_output=True,
         text=True,
         check=False,

@@ -6,7 +6,7 @@ title: "Convert internal dataclass value objects to frozen msgspec Structs"
 description: "Convert HostBindingSpec, ReturningStatement, WriteThenSelectStatements, and WriteStatement from @dataclass to frozen msgspec.Struct."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on: []
@@ -39,6 +39,8 @@ tags:
   - deslop
   - python
   - msgspec
+completed_at: 2026-12-09T23:38:00Z
+blocked_reason: null
 ---
 
 # Task t05: Convert Internal Dataclasses to Frozen msgspec Structs

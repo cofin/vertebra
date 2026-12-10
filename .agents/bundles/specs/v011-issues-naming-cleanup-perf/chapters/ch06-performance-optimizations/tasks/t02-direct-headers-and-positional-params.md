@@ -6,7 +6,7 @@ title: "Add direct header lookup and positional parameter extraction"
 description: "Avoid full header dict materialization for up to 4 header parameters, avoid copying untyped path_params dicts, and bind positional parameter extraction in _build_no_di_flat_invoker."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -47,6 +47,8 @@ tags:
   - params
   - routing
   - python
+completed_at: 2026-12-10T00:31:39Z
+blocked_reason: null
 ---
 
 # Task t02: Add Direct Header Lookup and Positional Parameter Extraction
@@ -129,15 +131,17 @@ uv run --no-sync python -c "from tools.benchmarks.micro import benchmark_params_
 
 ## Acceptance Criteria
 
-- [ ] Up to 4 declared header parameters read via `headers.get(wire_name)` without calling `headers.as_dict()`.
-- [ ] Untyped route path templates return `request.path_params` directly when all names are present.
-- [ ] Flat parameterized handlers execute via `compile_positional_extractor` with zero intermediate `dict[ParamKey, Any]` or `_assemble_sync_args` list allocations.
-- [ ] All error types (`ParamValidationError`, `NotFoundException`) match existing contracts.
-- [ ] All targeted pytest, Ruff, Mypy, and Pyright checks pass.
+- [x] Up to 4 declared header parameters read via `headers.get(wire_name)` without calling `headers.as_dict()`.
+- [x] Untyped route path templates return `request.path_params` directly when all names are present.
+- [x] Flat parameterized handlers execute via `compile_positional_extractor` with zero intermediate `dict[ParamKey, Any]` or `_assemble_sync_args` list allocations.
+- [x] All error types (`ParamValidationError`, `NotFoundException`) match existing contracts.
+- [x] All targeted pytest, Ruff, Mypy, and Pyright checks pass.
 
 ## Notes & Discoveries
 
 - `RequestParams` uses `TypeCodecRegistry` and `TypeCodecPlan` after `ch01-naming-sweep`; verify those names when reading `_request.py`.
+- In `_extract_positional`, resolving `path_map or request.path_params` handles `_EMPTY_MAPPING`, `_args._EMPTY_PARAM_MAP`, and `{}` transparently without reading `request.path_params` when a non-empty `path_map` is passed.
+- `benchmark_params_extract_invoke(iterations=500)` improved from median `11404.5 ns` (`87,684 ops/s`) to `10091.6 ns` (`99,092 ops/s`).
 
 [^src-params-request]: `src/py/vertebra/framework/params/_request.py` — Compiled RequestParams extraction and validation.
 [^src-router]: `src/py/vertebra/framework/_router.py` — Route path template compilation and path extractor.

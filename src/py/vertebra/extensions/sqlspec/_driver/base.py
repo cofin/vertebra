@@ -150,8 +150,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
 
     def dispatch_execute(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute a single compiled statement against the Vertebra native cursor."""
-        effective_config = getattr(statement, "statement_config", None) or self.statement_config
-        sql, params = self._compiled_sql(statement, effective_config)
+        sql, params = self._compiled_sql(statement, statement.statement_config)
         cursor.execute(sql, params or ())
         description = cursor.description
         if description is not None:
@@ -173,8 +172,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
 
     def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute a single statement across multiple compiled parameter sets."""
-        effective_config = getattr(statement, "statement_config", None) or self.statement_config
-        sql, prepared = self._compiled_sql(statement, effective_config)
+        sql, prepared = self._compiled_sql(statement, statement.statement_config)
         if not prepared:
             return self.create_execution_result(cursor, rowcount_override=0, is_many_result=True)
         cursor.executemany(sql, prepared)
@@ -188,8 +186,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
         """Return a native chunked `SyncRowStream` when the underlying driver provides `stream_arrow_batches`."""
         if not callable(getattr(self.connection, "stream_arrow_batches", None)):
             return None
-        effective_config = getattr(statement, "statement_config", None) or self.statement_config
-        sql, params = self._compiled_sql(statement, effective_config)
+        sql, params = self._compiled_sql(statement, statement.statement_config)
         return SyncRowStream(_DriverSyncRowSource(self.connection, sql, params or None, chunk_size))
 
     def execute_many(
@@ -246,8 +243,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
             )
             if not sql_statement.is_processed:
                 sql_statement.compile()
-            effective_config = getattr(sql_statement, "statement_config", None) or self.statement_config
-            sql, compiled_params = self._compiled_sql(sql_statement, effective_config)
+            sql, compiled_params = self._compiled_sql(sql_statement, sql_statement.statement_config)
             params = compiled_params or None
             arrow_options = self._arrow_call_options(arrow_fn, batch_size)
             raw = arrow_fn(sql, params, **arrow_options) if params is not None else arrow_fn(sql, **arrow_options)
@@ -325,8 +321,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
             statement_config=statement_config or self.statement_config,
             kwargs=kwargs,
         )
-        effective_config = getattr(sql_statement, "statement_config", None) or self.statement_config
-        sql, compiled_params = self._compiled_sql(sql_statement, effective_config)
+        sql, compiled_params = self._compiled_sql(sql_statement, sql_statement.statement_config)
         params = compiled_params or None
         stream_fn = getattr(self.connection, "stream_arrow_batches", None)
         if callable(stream_fn):
@@ -368,8 +363,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
                     statement_config=stmt_cfg or self.statement_config,
                     kwargs=op_kwargs,
                 )
-                effective_config = getattr(prepared_stmt, "statement_config", None) or self.statement_config
-                sql, compiled_params = self._compiled_sql(prepared_stmt, effective_config)
+                sql, compiled_params = self._compiled_sql(prepared_stmt, prepared_stmt.statement_config)
                 prepared.append((prepared_stmt, sql, compiled_params or None))
             exc_handler = self.handle_database_exceptions()
             with exc_handler, self.connection.pipeline() as pipe:
@@ -512,7 +506,7 @@ class BaseSyncDriver(SyncDriverAdapterBase):
             exec_styles = all_styles
 
         caching = get_cache_config().compiled_cache_enabled if enable_caching is None else enable_caching
-        return _cached_statement_config(
+        return BaseSyncDriver._cached_statement_config(
             dialect,
             default_style,
             frozenset(input_styles),
@@ -520,6 +514,30 @@ class BaseSyncDriver(SyncDriverAdapterBase):
             frozenset(exec_styles),
             preserve_parameter_format,
             caching,
+        )
+
+    @staticmethod
+    @functools.lru_cache(maxsize=128)
+    def _cached_statement_config(
+        dialect: str,
+        default_style: ParameterStyle,
+        input_styles: frozenset[ParameterStyle],
+        execution_style: ParameterStyle | None,
+        exec_styles: frozenset[ParameterStyle],
+        preserve_parameter_format: bool,
+        caching: bool,
+    ) -> StatementConfig:
+        """Build and cache immutable default ``StatementConfig`` instances by dialect and style."""
+        return StatementConfig(
+            dialect=dialect,
+            enable_caching=caching,
+            parameter_config=ParameterStyleConfig(
+                default_parameter_style=default_style,
+                supported_parameter_styles=set(input_styles),
+                default_execution_parameter_style=execution_style,
+                supported_execution_parameter_styles=set(exec_styles),
+                preserve_parameter_format=preserve_parameter_format,
+            ),
         )
 
     @staticmethod
@@ -687,7 +705,28 @@ class BaseSyncDriver(SyncDriverAdapterBase):
         """
         if batch_size is None:
             return {}
-        return {"batch_size": batch_size} if _callable_accepts_param(arrow_fn, "batch_size") else {}
+        return {"batch_size": batch_size} if BaseSyncDriver._callable_accepts_param(arrow_fn, "batch_size") else {}
+
+    @staticmethod
+    def _callable_accepts_param(fn: Callable[..., Any], param_name: str) -> bool:
+        """Return True when ``fn`` declares ``param_name`` in its signature using a cached lookup."""
+        key = getattr(fn, "__func__", fn)
+        try:
+            return BaseSyncDriver._fn_accepts_param(key, param_name)
+        except TypeError:
+            try:
+                return param_name in inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                return False
+
+    @staticmethod
+    @functools.lru_cache(maxsize=128)
+    def _fn_accepts_param(func: Any, param_name: str) -> bool:
+        """Cached signature parameter check for hashable functions and unbound methods."""
+        try:
+            return param_name in inspect.signature(func).parameters
+        except (TypeError, ValueError):
+            return False
 
     @staticmethod
     def _table_row_count(table: Any) -> int:
@@ -891,8 +930,7 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
 
     async def dispatch_execute(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute a single compiled statement asynchronously against the Vertebra native cursor."""
-        effective_config = getattr(statement, "statement_config", None) or self.statement_config
-        sql, params = self._compiled_sql(statement, effective_config)
+        sql, params = self._compiled_sql(statement, statement.statement_config)
         await cursor.execute(sql, params or ())
         description = cursor.description
         if description is not None:
@@ -914,8 +952,7 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
 
     async def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute a single statement asynchronously across multiple compiled parameter sets."""
-        effective_config = getattr(statement, "statement_config", None) or self.statement_config
-        sql, prepared = self._compiled_sql(statement, effective_config)
+        sql, prepared = self._compiled_sql(statement, statement.statement_config)
         if not prepared:
             return self.create_execution_result(cursor, rowcount_override=0, is_many_result=True)
         await cursor.executemany(sql, prepared)
@@ -929,8 +966,7 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
         """Return a native chunked `AsyncRowStream` when the underlying driver provides `stream_arrow_batches`."""
         if not callable(getattr(self.connection, "stream_arrow_batches", None)):
             return None
-        effective_config = getattr(statement, "statement_config", None) or self.statement_config
-        sql, params = self._compiled_sql(statement, effective_config)
+        sql, params = self._compiled_sql(statement, statement.statement_config)
         return AsyncRowStream(_DriverAsyncRowSource(self.connection, sql, params or None, chunk_size))
 
     async def execute_many(
@@ -987,8 +1023,7 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
             )
             if not sql_statement.is_processed:
                 sql_statement.compile()
-            effective_config = getattr(sql_statement, "statement_config", None) or self.statement_config
-            sql, compiled_params = self._compiled_sql(sql_statement, effective_config)
+            sql, compiled_params = self._compiled_sql(sql_statement, sql_statement.statement_config)
             params = compiled_params or None
             arrow_options = BaseSyncDriver._arrow_call_options(arrow_fn, batch_size)
             raw = await cast(
@@ -1071,8 +1106,7 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
             statement_config=statement_config or self.statement_config,
             kwargs=kwargs,
         )
-        effective_config = getattr(sql_statement, "statement_config", None) or self.statement_config
-        sql, compiled_params = self._compiled_sql(sql_statement, effective_config)
+        sql, compiled_params = self._compiled_sql(sql_statement, sql_statement.statement_config)
         params = compiled_params or None
         stream_fn = getattr(self.connection, "stream_arrow_batches", None)
         if callable(stream_fn):
@@ -1116,8 +1150,7 @@ class BaseAsyncDriver(AsyncDriverAdapterBase):
                     statement_config=stmt_cfg or self.statement_config,
                     kwargs=op_kwargs,
                 )
-                effective_config = getattr(prepared_stmt, "statement_config", None) or self.statement_config
-                sql, compiled_params = self._compiled_sql(prepared_stmt, effective_config)
+                sql, compiled_params = self._compiled_sql(prepared_stmt, prepared_stmt.statement_config)
                 prepared.append((prepared_stmt, sql, compiled_params or None))
             exc_handler = self.handle_database_exceptions()
             async with exc_handler, self.connection.pipeline() as pipe:
@@ -1457,48 +1490,3 @@ def _arrow_cursor_to_pyarrow(arrow_cursor: Any, return_format: str) -> tuple[Any
         batches = table.to_batches()
         return batches[0] if batches else table.slice(0, 0), num_rows
     return table, num_rows
-
-
-@functools.lru_cache(maxsize=128)
-def _cached_statement_config(
-    dialect: str,
-    default_style: ParameterStyle,
-    input_styles: frozenset[ParameterStyle],
-    execution_style: ParameterStyle | None,
-    exec_styles: frozenset[ParameterStyle],
-    preserve_parameter_format: bool,
-    caching: bool,
-) -> StatementConfig:
-    """Build and cache immutable default ``StatementConfig`` instances by dialect and style."""
-    return StatementConfig(
-        dialect=dialect,
-        enable_caching=caching,
-        parameter_config=ParameterStyleConfig(
-            default_parameter_style=default_style,
-            supported_parameter_styles=set(input_styles),
-            default_execution_parameter_style=execution_style,
-            supported_execution_parameter_styles=set(exec_styles),
-            preserve_parameter_format=preserve_parameter_format,
-        ),
-    )
-
-
-def _callable_accepts_param(fn: Callable[..., Any], param_name: str) -> bool:
-    """Return True when ``fn`` declares ``param_name`` in its signature using a cached lookup."""
-    key = getattr(fn, "__func__", fn)
-    try:
-        return _fn_accepts_param(key, param_name)
-    except TypeError:
-        try:
-            return param_name in inspect.signature(fn).parameters
-        except (TypeError, ValueError):
-            return False
-
-
-@functools.lru_cache(maxsize=128)
-def _fn_accepts_param(func: Any, param_name: str) -> bool:
-    """Cached signature parameter check for hashable functions and unbound methods."""
-    try:
-        return param_name in inspect.signature(func).parameters
-    except (TypeError, ValueError):
-        return False

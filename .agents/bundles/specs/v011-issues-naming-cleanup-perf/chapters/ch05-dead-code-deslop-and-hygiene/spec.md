@@ -6,7 +6,7 @@ chapter_id: ch05-dead-code-deslop-and-hygiene
 title: "Dead Code Removal, Polyglot Anti-Slop, Test Hygiene & Workspace Sync"
 description: "Remove 13 verified dead symbols, clean Python/Rust/TypeScript anti-slop and test hygiene issues, and fix .agents/ validation errors and 0.11.0 bundle drift."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch01-naming-sweep
@@ -16,7 +16,7 @@ replan_trigger: null
 has_chapters: false
 chapters: []
 current_chapter: ch05-dead-code-deslop-and-hygiene
-current_task: ch05-dead-code-deslop-and-hygiene:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 1
@@ -156,23 +156,23 @@ This chapter executes in Step 3 after `ch01-naming-sweep`, `ch02-auth-security-s
 
 ### Task Checklist
 
-- [ ] t01 — Remove verified Python dead code in sessions and onefile packaging (tasks/t01-remove-python-dead-code.md)
-- [ ] t02 — Remove verified Rust dead code in vertebra-py, vertebra-resp, and vertebra-http (tasks/t02-remove-rust-core-http-resp-dead-code.md)
-- [ ] t03 — Remove verified Rust dead code in databricks, db2, and mssql crates (tasks/t03-remove-rust-databricks-db2-mssql-dead-code.md)
-- [ ] t04 — Remove verified Rust dead code in mongodb and sybase crates (tasks/t04-remove-rust-mongodb-sybase-dead-code.md)
-- [ ] t05 — Convert internal dataclass value objects to frozen msgspec Structs (tasks/t05-convert-internal-dataclasses-to-structs.md)
-- [ ] t06 — Replace QueueService getattr probes with capability protocols and fold helpers (tasks/t06-deslop-queue-service-protocols-and-helpers.md)
-- [ ] t07 — Remove internal getattr probing and fold helpers in SQLSpec driver and proxy config (tasks/t07-deslop-sqlspec-driver-and-proxy-probing.md)
-- [ ] t08 — Fold single-class private helpers onto A2ARequestHandler and A2AService (tasks/t08-fold-a2a-single-class-helpers.md)
-- [ ] t09 — Replace production expect and unwrap calls in vertebra-http main and hmr (tasks/t09-replace-vertebra-http-unwraps-with-errors.md)
-- [ ] t10 — Replace production expect calls in vertebra-databricks arrow_rows (tasks/t10-replace-databricks-arrow-expects-with-errors.md)
-- [ ] t11 — Guard TypeScript HMR and Vite console logs behind debug option and sync bundle (tasks/t11-guard-ts-hmr-and-vite-console-logs.md)
-- [ ] t12 — Replace hollow mocks and private test hooks in watch, autowire, and queues tests (tasks/t12-replace-hollow-mocks-in-watch-autowire-queues-tests.md)
-- [ ] t13 — Convert literal for-loop tests to parametrize in A2A HTTP and route suites (tasks/t13-parametrize-a2a-http-and-route-loop-tests.md)
-- [ ] t14 — Convert literal for-loop tests to parametrize in MCP and A2A skill and task suites (tasks/t14-parametrize-mcp-and-a2a-skill-task-loop-tests.md)
-- [ ] t15 — Fix all 32 agent validation errors and remove code_search from areas.toml (tasks/t15-fix-agents-tools-headings-and-areas-manifest.md)
-- [ ] t16 — Renumber FP suppression catalog sequentially and sync review skill indexes (tasks/t16-renumber-fp-suppressions-and-skill-indexes.md)
-- [ ] t17 — Refresh tech-stack, workflow, packaging, and HTTP offload bundle docs (tasks/t17-refresh-v011-tech-stack-and-workflow-docs.md)
+- [x] t01 — Remove verified Python dead code in sessions and onefile packaging (tasks/t01-remove-python-dead-code.md)
+- [x] t02 — Remove verified Rust dead code in vertebra-py, vertebra-resp, and vertebra-http (tasks/t02-remove-rust-core-http-resp-dead-code.md)
+- [x] t03 — Remove verified Rust dead code in databricks, db2, and mssql crates (tasks/t03-remove-rust-databricks-db2-mssql-dead-code.md)
+- [x] t04 — Remove verified Rust dead code in mongodb and sybase crates (tasks/t04-remove-rust-mongodb-sybase-dead-code.md)
+- [x] t05 — Convert internal dataclass value objects to frozen msgspec Structs (tasks/t05-convert-internal-dataclasses-to-structs.md)
+- [x] t06 — Replace QueueService getattr probes with capability protocols and fold helpers (tasks/t06-deslop-queue-service-protocols-and-helpers.md)
+- [x] t07 — Remove internal getattr probing and fold helpers in SQLSpec driver and proxy config (tasks/t07-deslop-sqlspec-driver-and-proxy-probing.md)
+- [x] t08 — Fold single-class private helpers onto A2ARequestHandler and A2AService (tasks/t08-fold-a2a-single-class-helpers.md)
+- [x] t09 — Replace production expect and unwrap calls in vertebra-http main and hmr (tasks/t09-replace-vertebra-http-unwraps-with-errors.md)
+- [x] t10 — Replace production expect calls in vertebra-databricks arrow_rows (tasks/t10-replace-databricks-arrow-expects-with-errors.md)
+- [x] t11 — Guard TypeScript HMR and Vite console logs behind debug option and sync bundle (tasks/t11-guard-ts-hmr-and-vite-console-logs.md)
+- [x] t12 — Replace hollow mocks and private test hooks in watch, autowire, and queues tests (tasks/t12-replace-hollow-mocks-in-watch-autowire-queues-tests.md)
+- [x] t13 — Convert literal for-loop tests to parametrize in A2A HTTP and route suites (tasks/t13-parametrize-a2a-http-and-route-loop-tests.md)
+- [x] t14 — Convert literal for-loop tests to parametrize in MCP and A2A skill and task suites (tasks/t14-parametrize-mcp-and-a2a-skill-task-loop-tests.md)
+- [x] t15 — Fix all 32 agent validation errors and remove code_search from areas.toml (tasks/t15-fix-agents-tools-headings-and-areas-manifest.md)
+- [x] t16 — Renumber FP suppression catalog sequentially and sync review skill indexes (tasks/t16-renumber-fp-suppressions-and-skill-indexes.md)
+- [x] t17 — Refresh tech-stack, workflow, packaging, and HTTP offload bundle docs (tasks/t17-refresh-v011-tech-stack-and-workflow-docs.md)
 
 ### Chapter Verification Commands
 

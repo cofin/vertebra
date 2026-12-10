@@ -216,6 +216,7 @@ import {
 import {
   MCPClient,
   type MCPClientOptions,
+  type MCPCallOptions,
   MCP_PROTOCOL_VERSION,
   encodeMcpHeaderValue,
   A2AClient,
@@ -226,6 +227,11 @@ import {
   type WorkflowLiveStatePayload,
   registerWebMCPTools,
   type RegisterWebMCPOptions,
+  type WebMCPConfirmationApprover,
+  type WebMCPConfirmationDecisionContext,
+  type WebMCPConfirmationHandler,
+  type WebMCPConfirmationMode,
+  type WebMCPConfirmationRequest,
   type WebMCPManifest,
   type WebMCPRegistrationHandle,
   type WebMCPToolDescriptor,
@@ -238,7 +244,7 @@ import {
 | --- | --- | --- |
 | `MCPClient` | Class | Streamable HTTP client for invoking MCP tools, reading resources, and fetching prompts. |
 | `MCPClientOptions` | Type | Endpoint, protocol mode, per-request capabilities, bearer supplier, and input handlers. |
-| `MCPCallOptions` | Type | Cancellation and interaction settings for a call. |
+| `MCPCallOptions` | Type | Per-call cancellation (`signal`), interactive continuation (`driveInputs`), schema (`inputSchema`), and `meta` (`_meta` JSON object forwarded on MCP JSON-RPC `params`). |
 | `MCPClientError` | Class | MCP transport or JSON-RPC error retaining status and protocol error data. |
 | `MCPInputHandler` | Type | Host callback that supplies a typed response for a continuation request. |
 | `MCPInputPending` | Class | Carries an incomplete result that requires application input. |
@@ -252,18 +258,29 @@ import {
 | `WorkflowLiveSubscriber` | Class | Subscribes to step transitions emitted by `vertebra.agent.workflow.WorkflowEngine`. `dispose()` releases its `LiveStateClient` subscription and drops every listener. |
 | `WorkflowLiveStatePayload` | Type | Typed state payload delivered to `WorkflowLiveSubscriber` listeners. |
 | `registerWebMCPTools` | Function | Fetches `/.well-known/webmcp.json` and registers advertised tools with `document.modelContext` or `navigator.modelContext`. |
-| `RegisterWebMCPOptions` | Type | Options (`manifestUrl`, `modelContext`, `fetchImpl`, `headers`, `signal`) for `registerWebMCPTools`. Tool calls reach `fetchImpl` with an `AbortSignal` derived from the caller's signal. |
+| `RegisterWebMCPOptions` | Type | Options (`manifestUrl`, `modelContext`, `fetchImpl`, `headers`, `signal`, `onConfirm`, `confirmationEndpoint`, `confirmationMode`, `csrf`, `approveConfirmation`, `clientCapabilities`, `inputHandlers`) for `registerWebMCPTools`. Tool calls reach `fetchImpl` with an `AbortSignal` derived from the caller's signal. |
+| `WebMCPConfirmationMode` | Type | Confirmation strategy (`"auto" | "client" | "server"`, default `"auto"`). `"auto"` confirms `requiresConfirmation` tools locally and resolves server `-32003` challenges; `"client"` performs client-side gating only; `"server"` defers prompting until a `-32003` challenge arrives. |
+| `WebMCPConfirmationRequest` | Type | Payload (`tool`, `args`, optional `confirmationToken`, and `reason`) supplied to `WebMCPConfirmationHandler`. |
+| `WebMCPConfirmationHandler` | Type | Confirmation callback `(request: WebMCPConfirmationRequest) => boolean | Promise<boolean>` passed as `onConfirm`; falls back to `globalThis.confirm` and fails closed when unavailable. |
+| `WebMCPConfirmationDecisionContext` | Type | Context (`token`, `decision`: `"approve" | "reject"`, `tool`, `args`, `endpoint`, optional `signal`, and `reason`) passed to `WebMCPConfirmationApprover`. |
+| `WebMCPConfirmationApprover` | Type | Custom decision submitter `(context: WebMCPConfirmationDecisionContext) => void | Promise<void>` passed as `approveConfirmation` to override the default `POST` to `confirmationEndpoint`. |
 | `WebMCPRegistrationHandle` | Type | Handle returned by `registerWebMCPTools` containing `tools`, per-tool `errors`, and `dispose()`. |
 | `WebMCPManifest` | Type | Discovery payload schema served at `/.well-known/webmcp.json`. |
 | `WebMCPToolDescriptor` | Type | Tool descriptor schema with `name`, `title`, `description`, `inputSchema`, `outputSchema`, `endpoint`, and `requiresConfirmation`. |
 | `BrowserModelContext` | Type | W3C WebMCP `document.modelContext` / `navigator.modelContext` browser interface (`registerTool`, `unregisterTool`). |
 | `BrowserModelContextTool` | Type | Tool registration object passed to `modelContext.registerTool(tool, { signal })`. |
 
-### Streaming and cancellation
+### Streaming, cancellation & WebMCP confirmation
 
 `AgentStreamClient.streamChat` reads the response as a WHATWG event stream: lines end with LF, CR, or CRLF, and consecutive `data:` lines join with a newline. Each event's data is parsed as JSON and passed to `onFrame`; data that is not JSON arrives as the raw string, and an event with an empty `data:` field arrives as `""`. A final event that the stream ends without terminating is still delivered. Aborting `signal` rejects the promise with `signal.reason`. The stream reader is released on every exit, including when `onFrame` throws.
 
 `registerWebMCPTools` keeps one `MCPClient` per resolved tool endpoint for the life of the registration. The signal that `fetchImpl` receives follows the caller's signal and is a different object, so compare its `aborted` state and not its identity.
+
+When `confirmationMode` is `"auto"` (default) or `"server"` and `MCPClient.callTool` raises an `MCPClientError` with JSON-RPC code `-32003` carrying `data.confirmationToken`, `registerWebMCPTools` handles the server confirmation challenge in a single retry:
+
+1. If not already confirmed client-side in `"auto"` mode, it invokes `onConfirm` (or `globalThis.confirm`) with `{ tool, args, confirmationToken, reason }`.
+2. It submits `{ decision: "approve" | "reject" }` through `approveConfirmation` or a `POST` request to `confirmationEndpoint` (default `"/agent/confirmations/{token}"`), wrapped with `csrfFetch` using `csrf` options unless `csrf: false` is set.
+3. On approval, it retries `MCPClient.callTool` once with `meta: { "vertebra/confirmationToken": token }` forwarded as JSON-RPC `params._meta`. If the user declines, it submits a best-effort `"reject"` decision and throws a cancellation error.
 
 ## Oracle APEX Island Bridge
 

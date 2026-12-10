@@ -968,6 +968,11 @@ impl LeaseBroker {
         timeout_ms: u64,
         bind_key_hash: u64,
     ) -> PyResult<Option<LeaseGrant>> {
+        match self.table.try_acquire(worker_pid, ttl_ns, bind_key_hash) {
+            Ok(grant) => return Ok(Some(LeaseGrant::from(grant))),
+            Err(BrokerError::PoolExhausted) => {}
+            Err(err) => return Err(broker_err_to_py(err)),
+        }
         let table = Arc::clone(&self.table);
         let result = py.detach(move || {
             table.acquire(
@@ -1081,6 +1086,14 @@ impl LeaseBroker {
         timeout_ms: u64,
         bind_key_hash: u64,
     ) -> PyResult<Option<LeaseGrant>> {
+        match self
+            .table
+            .try_acquire_in(partition, worker_pid, ttl_ns, bind_key_hash)
+        {
+            Ok(Some(grant)) => return Ok(Some(LeaseGrant::from(grant))),
+            Ok(None) => {}
+            Err(err) => return Err(broker_err_to_py(err)),
+        }
         let table = Arc::clone(&self.table);
         let result = py.detach(move || {
             table.acquire_in(

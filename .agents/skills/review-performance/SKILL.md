@@ -9,7 +9,7 @@ description: Use when reviewing hot-path allocation discipline, zero-copy guaran
 - **Wakeups**: Batch granularity preserved without per-request cross-thread wakeups (`PERF-03`).
 - **Zero-copy**: SHM slices and FFI views remain zero-copy without added memory copies (`PERF-04`).
 - **Imports**: Package import times stay within documented memory and latency budgets (`PERF-05`).
-- **Suppressions**: Respect `FP-PERF-01` in the shared catalog.
+- **Suppressions**: Respect `FP-PERF-10` in the shared catalog.
 <!-- truth: end -->
 
 # Performance Review (`review-performance`)
@@ -40,7 +40,7 @@ description: Use when reviewing hot-path allocation discipline, zero-copy guaran
 
 Shared catalog: [`false-positive-suppressions.md`](../review-core/references/false-positive-suppressions.md).
 
-- `FP-PERF-01`: Dispatch spec caching
+- `FP-PERF-10`: Dispatch spec caching
 
 ## Focused Commands
 

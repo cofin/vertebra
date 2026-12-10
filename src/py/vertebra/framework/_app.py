@@ -45,7 +45,6 @@ from vertebra.framework._router import (
     _normalize_path,
     normalize_prefix,
 )
-from vertebra.framework._welcome import WelcomePageRenderer
 from vertebra.framework.di import (
     DEFAULT_SCOPES,
     DependencyKey,
@@ -59,9 +58,6 @@ from vertebra.framework.params import LayerParameters, coerce_layer_parameters
 from vertebra.framework.procedures import Procedure, ProcedureRouter
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security._principal import AuthorizationSnapshot
-from vertebra.server._discovery import DiscoveryDocument
-from vertebra.server._mounts import resolve_mount_target, validate_mount_target_spec
-from vertebra.server._offload import OffloadPlan, StaticMountOffloadSpec
 from vertebra.typing import LifecycleHook
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_grpc_frame_into
@@ -75,6 +71,8 @@ if TYPE_CHECKING:
     )
     from vertebra.framework.middleware._types import MiddlewareCallable, MiddlewareInput
     from vertebra.framework.security._policy import AuthenticationPolicy
+    from vertebra.server._discovery import DiscoveryDocument
+    from vertebra.server._offload import OffloadPlan, StaticMountOffloadSpec
     from vertebra.telemetry.logger import RequestLoggingConfig
 
 __all__ = ("CrossOriginIsolationPolicy", "HandlerInfo", "LifecycleHook", "State", "Vertebra", "_make_handler_id")
@@ -82,6 +80,8 @@ __all__ = ("CrossOriginIsolationPolicy", "HandlerInfo", "LifecycleHook", "State"
 
 class State(dict[str, Any]):
     """Mutable application state dictionary seeded at app scope."""
+
+    __slots__ = ()
 
 
 class HandlerInfo(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
@@ -533,14 +533,18 @@ class Vertebra:
             and not self._static_mounts
         ):
             return None
-        return OffloadPlan(
-            compression=compression_spec,
-            cors=cors_spec,
-            static_mounts=self._static_mounts,
-            openapi=None,
-            proxy_headers=proxy_spec,
-            allowed_hosts=hosts_spec,
-            request_logging=logging_spec,
+        offload_mod = ensure_module("vertebra.server._offload")
+        return cast(
+            "OffloadPlan",
+            offload_mod.OffloadPlan(
+                compression=compression_spec,
+                cors=cors_spec,
+                static_mounts=self._static_mounts,
+                openapi=None,
+                proxy_headers=proxy_spec,
+                allowed_hosts=hosts_spec,
+                request_logging=logging_spec,
+            ),
         )
 
     def publish_discovery_document(self, document: DiscoveryDocument) -> bool:
@@ -1134,8 +1138,11 @@ class Vertebra:
         norm_prefix = normalize_prefix(prefix)
         resolved_sub_app = sub_app
         if isinstance(sub_app, str):
-            validated = validate_mount_target_spec(sub_app, prefix=norm_prefix or "/")
-            resolved_sub_app = validated if lazy else resolve_mount_target(validated, prefix=norm_prefix or "/")
+            mounts_mod = ensure_module("vertebra.server._mounts")
+            validated = mounts_mod.validate_mount_target_spec(sub_app, prefix=norm_prefix or "/")
+            resolved_sub_app = (
+                validated if lazy else mounts_mod.resolve_mount_target(validated, prefix=norm_prefix or "/")
+            )
         if norm_prefix in {"", "/"} and self._welcome_route_active:
             welcome_id = _make_handler_id("GET", "/")
             self._handler_index.pop(welcome_id, None)
@@ -1169,7 +1176,8 @@ class Vertebra:
         if self._welcome_route_active and welcome_id in self._handlers:
             return True
 
-        welcome_handler = WelcomePageRenderer.make_handler(self)
+        welcome_mod = ensure_module("vertebra.framework._welcome")
+        welcome_handler = welcome_mod.WelcomePageRenderer.make_handler(self)
         self._handler_index[welcome_id] = HandlerInfo(
             handler_id=welcome_id,
             method="GET",

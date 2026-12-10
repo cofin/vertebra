@@ -6,7 +6,7 @@ title: "Add frontend_root, HTML shell fields, worker target, and path helpers to
 description: "Extend BuildConfig and BuildEntryConfig with frontend_root, title, root_id, html_template, EntryTarget 'worker', TOML parsing, and shared symlink-safe path helpers."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -35,6 +35,8 @@ tags:
   - frontend
   - bundler
   - config
+completed_at: 2026-12-09T23:00:43Z
+blocked_reason: null
 ---
 
 # Task t01: Add `frontend_root`, HTML Shell Fields, Worker Target, and Path Helpers to `BuildConfig`

@@ -6,7 +6,7 @@ title: "Borrow Cow paths and pre-size HeaderMap in AssetManager and use stack it
 description: "Defer PathBuf cloning on static cache hits by storing Cow<Path> in Target, pre-size static response HeaderMap capacities, and eliminate heap String ID allocations in SseHub.publish using stack SeqId."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -43,6 +43,8 @@ tags:
   - rust
   - static-assets
   - sse
+completed_at: 2026-12-10T00:47:31Z
+blocked_reason: null
 ---
 
 # Task t09: Borrow `Cow` Paths and Pre-Size `HeaderMap` in `AssetManager` and Use Stack `itoa_buf` in `SseHub`
@@ -118,6 +120,8 @@ cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-http --all-targets --
 ## Notes & Discoveries
 
 - `SeqId` and `itoa_buf` already exist in `src/rs/vertebra-http/src/sse.rs:1380-1403` and are reused directly for `SseHub.publish`.
+- `serve_static_representation` extracts `target.read_path` via `std::mem::replace(..., Cow::Borrowed(Path::new(""))).into_owned()` and returns `read_path` from `spawn_blocking` so live filesystem hits do zero `PathBuf` clones and uncached streaming fallbacks avoid a second clone.
+- Targeted `cargo clippy -p vertebra-http` ran with `--features tls,http3,compression` and with default features (`--all-targets -- -D warnings`) because the `gcp` feature exists on `vertebra-py`/`vertebra-db`, not on `vertebra-http`; full workspace `make lint` was not run here (reserved for chapter verification).
 
 [^src-http-assets]: `src/rs/vertebra-http/src/assets.rs` — Rust static asset manager and cache lookup.
 [^src-http-sse]: `src/rs/vertebra-http/src/sse.rs` — Rust SSE framing and SseHub broadcast replay buffer.

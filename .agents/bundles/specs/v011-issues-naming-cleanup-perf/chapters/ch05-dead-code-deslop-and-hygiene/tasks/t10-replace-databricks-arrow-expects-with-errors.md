@@ -6,7 +6,7 @@ title: "Replace production expect calls in vertebra-databricks arrow_rows"
 description: "Eliminate all 51 production expect calls in arrow_rows.rs using infallible UNIX_EPOCH and a typed generic Arrow array downcast helper."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []
@@ -34,6 +34,8 @@ tags:
   - rust
   - databricks
   - error-handling
+completed_at: 2026-12-09T23:36:42Z
+blocked_reason: null
 ---
 
 # Task t10: Replace Production Expect Calls in Databricks Arrow Rows

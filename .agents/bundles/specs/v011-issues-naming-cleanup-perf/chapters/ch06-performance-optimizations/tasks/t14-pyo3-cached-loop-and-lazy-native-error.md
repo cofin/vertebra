@@ -6,7 +6,7 @@ title: "Cache asyncio._get_running_loop and delegate default native coroutine er
 description: "Cache asyncio._get_running_loop in asgi/batch.rs, accept optional Request metadata in drive_native_batch for lazy error extraction, narrow err_target across _responses.py, and guard placeholder targets in _exception_policy.py."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -61,6 +61,8 @@ tags:
   - async
   - rust
   - python
+completed_at: 2026-12-10T01:08:23Z
+blocked_reason: null
 ---
 
 # Task t14: Cache `asyncio._get_running_loop` and Delegate Default Native Coroutine Errors Lazily
@@ -159,15 +161,18 @@ uv run --no-sync python -m mypy.stubtest vertebra._vertebra
 
 ## Acceptance Criteria
 
-- [ ] `current_running_loop` caches `asyncio._get_running_loop` in a `PyOnceLock` with zero module imports after first call.
-- [ ] 4-tuple `drive_native_batch` items extract `(method, path)` lazily only on error (all 3 inline error sites) or suspension, drop `Request` before awaiting, and format errors via `_format_default_native_error` with zero duplicate logging.
-- [ ] Raw 2- and 3-tuple `drive_native_batch` callers preserve existing `vertebra.server` error logging (`src/py/tests/unit/server/test_asgi.py:1360`).
-- [ ] `_await_async_item` and `_submit_background_response_async` accept `err_target: Request | _AsyncErrorStub | None` with strict Mypy and Pyright cleanliness, and `_normalize_validation_error` ignores placeholder `"-"`.
-- [ ] `make dev-ext EXT=core`, Clippy, Ruff, Mypy, Pyright, stubtest, and `test_asgi.py` pass cleanly.
+- [x] `current_running_loop` caches `asyncio._get_running_loop` in a `PyOnceLock` with zero module imports after first call.
+- [x] 4-tuple `drive_native_batch` items extract `(method, path)` lazily only on error (all 3 inline error sites) or suspension, drop `Request` before awaiting, and format errors via `_format_default_native_error` with zero duplicate logging.
+- [x] Raw 2- and 3-tuple `drive_native_batch` callers preserve existing `vertebra.server` error logging (`src/py/tests/unit/server/test_asgi.py:1360`).
+- [x] `_await_async_item` and `_submit_background_response_async` accept `err_target: Request | _AsyncErrorStub | None` with strict Mypy and Pyright cleanliness, and `_normalize_validation_error` ignores placeholder `"-"`.
+- [x] `make dev-ext EXT=core`, Clippy, Ruff, Mypy, Pyright, stubtest, and `test_asgi.py` pass cleanly.
 
 ## Notes & Discoveries
 
 - `TransportNode.method_name()` in `vertebra-core` returns `&'static str`, so `ProtocolFinalizer.Native.error_meta` only allocates a single `String` for `path` on suspended coroutines and zero heap memory on inline completions.
+- `ProtocolFinalizer.on_return` also routes `try_submit_native_special` and `prepare_native_flushed_response` errors through `prepare_native_error_response_logged` when `error_meta` is `Some((method, path))` so suspended 4-tuple coroutines returning unserializable payloads format a 500 JSON response and log once instead of escaping as unhandled task exceptions.
+- `ProtocolFinalizer.log_error` skips eager logging for any `Self::Native { error_meta: Some(_), .. }` because `SteppedCoroutine` always invokes `on_error` immediately afterward, which logs once via `prepare_native_error_response_logged` for both `PyException` and non-`Exception` fallbacks.
+- Under standalone `cargo test -p vertebra-py --lib`, `vertebra.server._responses` imports `Response` from the installed `_vertebra` extension `.so` rather than the test binary's `crate::response::Response`, so end-to-end `_format_default_native_error` `Response` downcasting is verified through `pytest` against the rebuilt `_vertebra` extension while the Rust unit test covers the non-`Exception` fallback path.
 
 [^src-py-asgi-batch]: `src/rs/vertebra-py/src/asgi/batch.rs` — PyO3 batch coroutine driver and loop lookup.
 [^src-py-finalize]: `src/rs/vertebra-py/src/asgi/finalize.rs` — PyO3 native response finalization and error formatting.

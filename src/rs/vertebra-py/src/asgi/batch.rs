@@ -5,6 +5,7 @@ use std::sync::Arc;
 use pyo3::exceptions::{PyIndexError, PyTypeError};
 use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyTuple};
 
 use vertebra_core::transport::BatchSnapshot;
@@ -15,7 +16,8 @@ use crate::transport::ResponseSubmitter;
 use super::finalize::{
     AppExceptionContext, FlushedProtocolResponse, ProtocolFinalizer, SpecialOutcome,
     is_payload_too_large, log_app_exception, prepare_native_error_response,
-    prepare_native_flushed_response, try_submit_native_special,
+    prepare_native_error_response_logged, prepare_native_flushed_response,
+    try_submit_native_special,
 };
 use super::protocol::AsgiProtocol;
 use super::scope::AsgiScope;
@@ -111,11 +113,18 @@ pub(crate) fn collect_batch_targets(
     Ok(BatchTargets::Requests(pairs))
 }
 
+static ASYNCIO_GET_RUNNING_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
 pub(crate) fn current_running_loop(py: Python<'_>) -> Option<Bound<'_, PyAny>> {
-    let asyncio = py.import(pyo3::intern!(py, "asyncio")).ok()?;
-    let lp = asyncio
-        .call_method0(pyo3::intern!(py, "_get_running_loop"))
+    let get_loop = ASYNCIO_GET_RUNNING_LOOP
+        .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+            let asyncio = py.import(pyo3::intern!(py, "asyncio"))?;
+            Ok(asyncio
+                .getattr(pyo3::intern!(py, "_get_running_loop"))?
+                .unbind())
+        })
         .ok()?;
+    let lp = get_loop.bind(py).call0().ok()?;
     if lp.is_none() { None } else { Some(lp) }
 }
 
@@ -442,6 +451,32 @@ impl BatchLoopCallback {
     }
 }
 
+#[inline]
+fn handle_inline_native_error(
+    py: Python<'_>,
+    request_id: u64,
+    err: &PyErr,
+    req_opt: Option<&Bound<'_, Request>>,
+) -> FlushedProtocolResponse {
+    if let Some(req_bound) = req_opt {
+        let req = req_bound.get();
+        let method = req.batch.node(req.index).method_name();
+        let path = req.batch.path(req.index);
+        prepare_native_error_response_logged(py, request_id, err, method, path)
+    } else {
+        log_app_exception(
+            py,
+            "Native",
+            err,
+            AppExceptionContext {
+                request_id: Some(request_id),
+                ..AppExceptionContext::default()
+            },
+        );
+        prepare_native_error_response(py, request_id, err)
+    }
+}
+
 fn drive_native_items_inline(
     py: Python<'_>,
     items: &Bound<'_, PyAny>,
@@ -461,7 +496,7 @@ fn drive_native_items_inline(
         let tup = entry.cast::<PyTuple>()?;
         if tup.len() < 2 {
             return Err(PyTypeError::new_err(
-                "drive_native_batch items must be (request_id, coro[, status_code]) tuples",
+                "drive_native_batch items must be (request_id, coro[, status_code[, request]]) tuples",
             ));
         }
         let request_id = tup.get_item(0)?.extract::<u64>()?;
@@ -471,6 +506,14 @@ fn drive_native_items_inline(
         } else {
             200
         };
+        let req_item = if tup.len() >= 4 {
+            Some(tup.get_item(3)?)
+        } else {
+            None
+        };
+        let req_opt: Option<&Bound<'_, Request>> = req_item
+            .as_ref()
+            .and_then(|item| item.cast::<Request>().ok());
 
         match step_coro_once(py, &coro) {
             CoroStep::Return(ret_bound) => {
@@ -520,50 +563,32 @@ fn drive_native_items_inline(
                         ) {
                             Ok(flushed) => ready_responses.push(flushed),
                             Err(err) => {
-                                log_app_exception(
-                                    py,
-                                    "Native",
-                                    &err,
-                                    AppExceptionContext {
-                                        request_id: Some(request_id),
-                                        ..AppExceptionContext::default()
-                                    },
-                                );
-                                ready_responses
-                                    .push(prepare_native_error_response(py, request_id, &err));
+                                ready_responses.push(handle_inline_native_error(
+                                    py, request_id, &err, req_opt,
+                                ));
                             }
                         }
                         completed_inline += 1;
                     }
                     Err(err) => {
-                        log_app_exception(
-                            py,
-                            "Native",
-                            &err,
-                            AppExceptionContext {
-                                request_id: Some(request_id),
-                                ..AppExceptionContext::default()
-                            },
-                        );
-                        ready_responses.push(prepare_native_error_response(py, request_id, &err));
+                        ready_responses
+                            .push(handle_inline_native_error(py, request_id, &err, req_opt));
                         completed_inline += 1;
                     }
                 }
             }
             CoroStep::Error(err) => {
-                log_app_exception(
-                    py,
-                    "Native",
-                    &err,
-                    AppExceptionContext {
-                        request_id: Some(request_id),
-                        ..AppExceptionContext::default()
-                    },
-                );
-                ready_responses.push(prepare_native_error_response(py, request_id, &err));
+                ready_responses.push(handle_inline_native_error(py, request_id, &err, req_opt));
                 completed_inline += 1;
             }
             CoroStep::Yielded(first_yielded) => {
+                let error_meta = req_opt.map(|rb| {
+                    let r = rb.get();
+                    (
+                        r.batch.node(r.index).method_name(),
+                        r.batch.path(r.index).to_owned(),
+                    )
+                });
                 let lp = resolve_inline_loop(py, active_loop)?;
                 let task = spawn_stepped_coroutine(
                     py,
@@ -573,6 +598,7 @@ fn drive_native_items_inline(
                     ProtocolFinalizer::Native {
                         request_id,
                         default_status,
+                        error_meta,
                     },
                     "Native",
                 )?;

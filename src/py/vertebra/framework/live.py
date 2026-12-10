@@ -194,6 +194,8 @@ class StateDeltaFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, array
 class LiveState:
     """Reactive server-client synchronized state object with LWW conflict resolution."""
 
+    __slots__ = ("__dict__", "_field_names", "_field_timestamps", "_hlc", "_pending_deltas")
+
     state_id: ClassVar[int] = 0
     _field_ids: ClassVar[dict[str, int]] = {}
     __vertebra_state_id__: ClassVar[int] = 0

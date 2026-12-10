@@ -6,7 +6,7 @@ title: "Replace QueueService getattr probes with capability protocols and fold h
 description: "Use runtime-checkable queue capability protocols instead of getattr probing in QueueService and fold its three single-class private helpers."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on: []
@@ -40,6 +40,8 @@ tags:
   - deslop
   - python
   - queues
+completed_at: 2026-12-09T23:43:58Z
+blocked_reason: null
 ---
 
 # Task t06: Deslop QueueService Capability Probing and Helpers

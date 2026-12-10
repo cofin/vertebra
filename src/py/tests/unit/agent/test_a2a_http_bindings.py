@@ -22,7 +22,7 @@ def _rpc(method: str, params: Mapping[str, object]) -> bytes:
 
 
 def test_a2a_config_validates_tenant_header_token() -> None:
-    """A2AConfig defaults tenant_header to X-A2A-Tenant, allows None, and rejects invalid header tokens."""
+    """A2AConfig defaults tenant_header to X-A2A-Tenant, allows None, and accepts valid tokens."""
     default_cfg = A2AConfig()
     assert default_cfg.tenant_header == "X-A2A-Tenant"
     assert default_cfg.agent_card_route_opt == {}
@@ -33,9 +33,15 @@ def test_a2a_config_validates_tenant_header_token() -> None:
     custom_cfg = A2AConfig(tenant_header="X-Custom_Tenant.1")
     assert custom_cfg.tenant_header == "X-Custom_Tenant.1"
 
-    for invalid in ("", "   ", "X-A2A-Tenant ", " X-A2A-Tenant", "X A2A", "X-Tenant:1", "X-Tenant\r\nBad", "X-Ü"):
-        with pytest.raises(ValueError, match="tenant_header"):
-            A2AConfig(tenant_header=invalid)
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["", "   ", "X-A2A-Tenant ", " X-A2A-Tenant", "X A2A", "X-Tenant:1", "X-Tenant\r\nBad", "X-Ü"],
+)
+def test_a2a_config_rejects_invalid_tenant_header_token(invalid: str) -> None:
+    """A2AConfig rejects invalid tenant_header tokens with ValueError."""
+    with pytest.raises(ValueError, match="tenant_header"):
+        A2AConfig(tenant_header=invalid)
 
 
 @pytest.mark.anyio

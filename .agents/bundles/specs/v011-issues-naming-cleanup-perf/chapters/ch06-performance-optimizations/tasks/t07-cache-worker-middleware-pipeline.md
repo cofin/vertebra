@@ -6,7 +6,7 @@ title: "Pass Worker's startup-compiled middleware pipeline into dispatch_batch"
 description: "Accept keyword-only app_middleware_pipeline in dispatch_batch, _dispatch_app_middleware_partition, and _build_middleware_batch_coros, and wire _WorkerRuntime.app_middleware_pipeline from worker.py without module-level cache globals."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -41,6 +41,8 @@ tags:
   - dispatch
   - middleware
   - python
+completed_at: 2026-12-10T00:34:39Z
+blocked_reason: null
 ---
 
 # Task t07: Pass `Worker`'s Startup-Compiled Middleware Pipeline into `dispatch_batch`

@@ -6,7 +6,7 @@ title: "Rewrite AsgiScope and WsgiEnviron materialization as single-pass loops w
 description: "Eliminate Vec<String> key cloning and redundant map lookups in AsgiScope and WsgiEnviron items/values/copy, and replace PyKeyError control flow in get/pop/setdefault with Option-returning helpers."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -45,6 +45,8 @@ tags:
   - asgi
   - wsgi
   - rust
+completed_at: 2026-12-10T00:55:23Z
+blocked_reason: null
 ---
 
 # Task t12: Rewrite `AsgiScope` and `WsgiEnviron` Materialization as Single-Pass Loops with `Option` `get`
@@ -131,6 +133,8 @@ uv run --no-sync python -c "from tools.benchmarks.micro import benchmark_asgi_sc
 ## Notes & Discoveries
 
 - Remember not to return early with `?` while `self.header_cache` is temporarily taken out of `WsgiEnviron`; run the single-pass emission via a helper closure and always put `self.header_cache = Some(cache)` back before propagating any `Err`.
+- Materialized `STATIC_KEYS` before borrowing `self.header_cache` immutably inside `WsgiEnviron::for_each_live_entry`, avoiding any `Option::take` or early-return restore hazard.
+- During `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-py --lib -q`, 75/76 tests passed; 1 unrelated test (`transport::tests::submit_batch_raw_shm_extracts_before_locking_and_handles_errors` in `src/rs/vertebra-py/src/transport.rs`, outside t12's owned files and modified concurrently in the working tree) failed with `NameError("name 'probe_lock' is not defined")`. All 9 `wsgi::` Rust tests, all 60 ASGI/WSGI Python tests, `mypy.stubtest vertebra._vertebra`, `cargo clippy`, `rustfmt`, `ruff`, `mypy`, `pyright`, and ASGI/WSGI microbenchmarks passed.
 
 [^src-py-scope]: `src/rs/vertebra-py/src/asgi/scope.rs` — PyO3 lazy AsgiScope mapping.
 [^src-py-environ]: `src/rs/vertebra-py/src/wsgi/environ.rs` — PyO3 lazy WsgiEnviron mapping.

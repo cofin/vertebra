@@ -6,7 +6,7 @@ title: "Defer _AsyncErrorStub and drop eager _guard_native_coro on default async
 description: "Pass 4-tuple (req_id, coro, status_code, request) to drive_native_batch without _guard_native_coro when no custom pipeline or type_encoders apply, and attach static route error metadata to HandlerSpec for _await_async_item."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -63,6 +63,8 @@ tags:
   - dispatch
   - async
   - python
+completed_at: 2026-12-10T01:14:45Z
+blocked_reason: null
 ---
 
 # Task t15: Defer `_AsyncErrorStub` and Drop Eager `_guard_native_coro` on Default Async Native Routes

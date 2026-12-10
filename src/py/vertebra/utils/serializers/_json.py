@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import datetime
 import threading
-from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, overload
 
 import msgspec
@@ -35,6 +34,9 @@ __all__ = (
 
 _DEFAULT_LOCK: Final[threading.Lock] = threading.Lock()
 _MAX_TYPED_DECODERS: Final[int] = 1024
+_CUSTOM_ENCODER_LOCK: Final[threading.Lock] = threading.Lock()
+_MAX_CUSTOM_ENCODERS: Final[int] = 256
+_CUSTOM_ENCODERS: dict[tuple[tuple[Any, Callable[[Any], Any]], ...], Encoder] = {}
 
 
 class JSONSerializer:
@@ -49,7 +51,7 @@ class JSONSerializer:
         self._sorted_encoder: Final[Encoder] = Encoder(enc_hook=_normalize_supported_value, order="sorted")
         self._decoder: Final[Decoder[Any]] = Decoder()
         self._decoder_lock: Final[threading.Lock] = threading.Lock()
-        self._typed_decoders: OrderedDict[Any, Decoder[Any]] = OrderedDict()
+        self._typed_decoders: dict[Any, Decoder[Any]] = {}
 
     @classmethod
     def default(cls) -> JSONSerializer:
@@ -97,17 +99,21 @@ class JSONSerializer:
         if type is Any or type is object:
             return self._decoder.decode(raw)
         try:
-            with self._decoder_lock:
-                decoder = self._typed_decoders.get(type)
-                if decoder is not None:
-                    self._typed_decoders.move_to_end(type)
-                else:
-                    decoder = Decoder(type=type)
-                    if len(self._typed_decoders) >= _MAX_TYPED_DECODERS:
-                        self._typed_decoders.popitem(last=False)
-                    self._typed_decoders[type] = decoder
+            decoder = self._typed_decoders.get(type)
         except TypeError:
             return Decoder(type=type).decode(raw)
+        if decoder is not None:
+            return decoder.decode(raw)
+        with self._decoder_lock:
+            current = self._typed_decoders
+            decoder = current.get(type)
+            if decoder is None:
+                decoder = Decoder(type=type)
+                updated = dict(current)
+                if len(updated) >= _MAX_TYPED_DECODERS:
+                    del updated[next(iter(updated))]
+                updated[type] = decoder
+                self._typed_decoders = updated
         return decoder.decode(raw)
 
 
@@ -133,26 +139,50 @@ def encode_json_bytes(data: Any) -> bytes:
     return get_default_json_serializer().encode_bytes(data)
 
 
+def _build_custom_encoder(frozen_map: Mapping[Any, Callable[[Any], Any]]) -> Encoder:
+    """Build a msgspec JSON encoder from a snapshot of custom type encoders."""
+
+    def _enc_hook(value: Any) -> Any:
+        value_type = type(value)
+        encoder = frozen_map.get(value_type)
+        if encoder is not None:
+            return encoder(value)
+        for base in value_type.__mro__[1:]:
+            encoder = frozen_map.get(base)
+            if encoder is not None:
+                return encoder(value)
+        return _normalize_supported_value(value)
+
+    return Encoder(enc_hook=_enc_hook)
+
+
 def encode_json_bytes_with_encoders(
     data: Any,
     type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
 ) -> bytes:
     """Encode Python data into UTF-8 JSON bytes using custom type encoders with default fallback."""
+    global _CUSTOM_ENCODERS
     if not type_encoders:
         return encode_json_bytes(data)
-
-    def _enc_hook(value: Any) -> Any:
-        value_type = type(value)
-        encoder = type_encoders.get(value_type)
-        if encoder is not None:
-            return encoder(value)
-        for base in value_type.__mro__[1:]:
-            encoder = type_encoders.get(base)
-            if encoder is not None:
-                return encoder(value)
-        return _normalize_supported_value(value)
-
-    return Encoder(enc_hook=_enc_hook).encode(data)
+    try:
+        cache_key = tuple(type_encoders.items())
+        encoder = _CUSTOM_ENCODERS.get(cache_key)
+    except TypeError:
+        return _build_custom_encoder(type_encoders).encode(data)
+    if encoder is not None:
+        return encoder.encode(data)
+    with _CUSTOM_ENCODER_LOCK:
+        current = _CUSTOM_ENCODERS
+        encoder = current.get(cache_key)
+        if encoder is None:
+            frozen_map = dict(cache_key)
+            encoder = _build_custom_encoder(frozen_map)
+            updated = dict(current)
+            if len(updated) >= _MAX_CUSTOM_ENCODERS:
+                del updated[next(iter(updated))]
+            updated[cache_key] = encoder
+            _CUSTOM_ENCODERS = updated
+    return encoder.encode(data)
 
 
 def encode_json_sorted(data: Any) -> bytes:

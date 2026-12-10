@@ -9,7 +9,7 @@ description: Use when reviewing OKF v0.2 knowledge chapters, bounded truth block
 - **Links**: All relative document links and resource sources resolve on disk (`DOC-03`).
 - **Synchronized**: Architecture or command updates touch knowledge chapters in the same change (`DOC-04`, `DOC-08`).
 - **Privacy**: Zero private home paths, company tokens, or prohibited terms in public docs (`DOC-06`).
-- **Suppressions**: Respect `FP-DOC-01` in the shared catalog.
+- **Suppressions**: Respect `FP-DOC-13` in the shared catalog.
 <!-- truth: end -->
 
 # Docs and OKF Review (`review-docs-okf`)
@@ -39,7 +39,7 @@ description: Use when reviewing OKF v0.2 knowledge chapters, bounded truth block
 
 Shared catalog: [`false-positive-suppressions.md`](../review-core/references/false-positive-suppressions.md).
 
-- `FP-DOC-01`: KaTeX mathematical notation
+- `FP-DOC-13`: KaTeX mathematical notation
 
 ## Focused Commands
 

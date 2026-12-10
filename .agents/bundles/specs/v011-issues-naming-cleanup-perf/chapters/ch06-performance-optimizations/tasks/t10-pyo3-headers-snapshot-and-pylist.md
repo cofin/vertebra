@@ -6,7 +6,7 @@ title: "Back Headers with zero-copy snapshot views, Option lookups, and direct P
 description: "Eliminate Bytes.copy_from_slice in Request.get_headers and RsgiScope.headers using snapshot-backed Headers, eliminate PyKeyError allocations in Headers.get, use wire_str for ASCII, and populate lists via PyList_New."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -48,6 +48,8 @@ tags:
   - pyo3
   - headers
   - rust
+completed_at: 2026-12-10T00:47:50Z
+blocked_reason: null
 ---
 
 # Task t10: Back `Headers` with Zero-Copy Snapshot Views, `Option` Lookups, and Direct `PyList_New`

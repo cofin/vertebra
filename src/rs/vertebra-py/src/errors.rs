@@ -312,11 +312,6 @@ fn all_exception_types(py: Python<'_>) -> PyResult<&'static AllExceptionTypes> {
     })
 }
 
-/// Resolve or initialize the cached `DatabaseError` hierarchy rooted at `VertebraError`.
-pub fn db_exception_types(py: Python<'_>) -> PyResult<&'static DbExceptionTypes> {
-    Ok(&all_exception_types(py)?.db)
-}
-
 /// Resolve or initialize the cached Google Cloud exception hierarchy rooted at `VertebraError`.
 pub fn exception_types(py: Python<'_>) -> PyResult<&'static GcpExceptionTypes> {
     Ok(&all_exception_types(py)?.gcp)

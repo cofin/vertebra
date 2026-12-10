@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from vertebra.framework import live as live_mod
+from vertebra.framework._app import State
 from vertebra.framework.live import (
     HybridLogicalClock,
     LiveState,
@@ -690,3 +691,51 @@ def test_project_frame_passes_through_non_delta_opcodes() -> None:
 def test_live_module_does_not_eagerly_import_security_principal() -> None:
     """Verify vertebra.framework.live keeps Principal strictly under TYPE_CHECKING."""
     assert "Principal" not in vars(live_mod)
+
+
+@pytest.mark.parametrize(
+    ("factory", "expected_snapshot"),
+    [
+        (lambda: LiveState(ready=True), {"ready": True}),
+        (lambda: GameState(score=7, player="alice"), {"score": 7, "player": "alice"}),
+    ],
+    ids=["direct-live-state", "reactive-subclass"],
+)
+def test_live_state_slots_keep_internal_attrs_out_of_instance_dict(
+    factory: Any,
+    expected_snapshot: dict[str, Any],
+) -> None:
+    """Verify LiveState stores internal attributes in __slots__ while direct instances and subclasses retain full behavior."""
+    internal_attrs = ("_hlc", "_field_timestamps", "_pending_deltas", "_field_names")
+    for attr in internal_attrs:
+        assert attr in LiveState.__slots__
+    assert "__dict__" in LiveState.__slots__
+
+    instance: LiveState = factory()
+    for attr in internal_attrs:
+        assert attr not in instance.__dict__
+
+    assert instance.snapshot() == expected_snapshot
+    instance.extra_flag = "active"
+    deltas = instance.drain_deltas()
+    assert len(deltas) == 1
+    assert deltas[0].value == "active"
+    assert instance.field_name(deltas[0].field_id) == "extra_flag"
+
+
+def test_state_declares_empty_slots_and_preserves_dict_behavior() -> None:
+    """Verify State declares __slots__ = () with no instance __dict__ while supporting dict operations."""
+    assert State.__slots__ == ()
+    empty_state = State()
+    assert not hasattr(empty_state, "__dict__")
+
+    state = State({"a": 1})
+    assert state["a"] == 1
+    state["b"] = 2
+    state.update({"c": 3})
+    assert state == {"a": 1, "b": 2, "c": 3}
+    assert state.pop("b") == 2
+    assert list(state.keys()) == ["a", "c"]
+    state_obj: Any = state
+    with pytest.raises(AttributeError):
+        state_obj.dynamic_attr = True

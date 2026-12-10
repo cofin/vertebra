@@ -222,15 +222,6 @@ fn raw_document_to_py_dict_depth<'py>(
     Ok(dict)
 }
 
-/// Convert a borrowed [`bson::RawBsonRef`] zero-copy into a Python object.
-pub fn raw_bson_ref_to_py<'py>(
-    py: Python<'py>,
-    value: bson::RawBsonRef<'_>,
-    opts: DecodeOptions,
-) -> PyResult<Bound<'py, PyAny>> {
-    raw_bson_ref_to_py_depth(py, value, opts, 0)
-}
-
 /// Convert a borrowed [`bson::RawDocument`] zero-copy into a Python `dict`.
 pub fn raw_document_to_py_dict<'py>(
     py: Python<'py>,
@@ -364,15 +355,6 @@ fn document_to_py_dict_depth<'py>(
         dict.set_item(k.as_str(), py_val)?;
     }
     Ok(dict)
-}
-
-/// Convert an owned [`bson::Bson`] value into a Python object.
-pub fn bson_to_py<'py>(
-    py: Python<'py>,
-    value: &bson::Bson,
-    opts: DecodeOptions,
-) -> PyResult<Bound<'py, PyAny>> {
-    bson_to_py_depth(py, value, opts, 0)
 }
 
 /// Convert an owned [`bson::Document`] into a Python `dict`.

@@ -21,6 +21,7 @@ from vertebra.build import (
     BundleOutput,
     Bundler,
     BundleResult,
+    JsConfig,
 )
 from vertebra.build._import_map import ImportMapGenerator
 from vertebra.build.spa import export_static_spa
@@ -523,3 +524,171 @@ def test_native_dev_collects_watch_dirs_for_all_entries(
         assert str((tmp_path / "workers").resolve()) in watch_dirs
     finally:
         orch.stop()
+
+
+def test_native_build_with_frontend_root_and_worker_entry(tmp_path: Path) -> None:
+    """BuildOrchestrator.build() resolves frontend_root browser and worker entries into project outdir."""
+    fe_root = tmp_path / "frontend"
+    (fe_root / "src" / "workers").mkdir(parents=True)
+    (fe_root / "src" / "main.ts").write_text("export const mode: string = 'browser';\n", encoding="utf-8")
+    (fe_root / "src" / "workers" / "compute.ts").write_text(
+        "self.onmessage = () => self.postMessage(42);\n",
+        encoding="utf-8",
+    )
+
+    config = BuildConfig(
+        frontend_root="frontend",
+        outdir="dist",
+        bundler="native",
+        entry_configs=(
+            BuildEntryConfig(src="src/main.ts", target="browser"),
+            BuildEntryConfig(src="src/workers/compute.ts", target="worker", output="compute.worker.js"),
+        ),
+    )
+    orch = BuildOrchestrator(tmp_path, config)
+    assert orch.build() is True
+    assert (tmp_path / "dist" / "main.js").is_file()
+    assert (tmp_path / "dist" / "compute.worker.js").is_file()
+    assert not (fe_root / "dist").exists()
+    assert "postMessage" in (tmp_path / "dist" / "compute.worker.js").read_text(encoding="utf-8")
+
+
+def test_native_dev_watches_frontend_root_src_public_and_html_template_parent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native dev mode watches frontend_root/src, entry parents, html_template parent, and frontend_root/public."""
+    import vertebra._bundler as bundler_mod
+
+    fe_root = tmp_path / "frontend"
+    (fe_root / "src").mkdir(parents=True)
+    (fe_root / "workers").mkdir(parents=True)
+    (fe_root / "public").mkdir(parents=True)
+    (fe_root / "templates").mkdir(parents=True)
+    (fe_root / "src" / "main.ts").write_text("export const main = 1;\n", encoding="utf-8")
+    (fe_root / "workers" / "calc.ts").write_text("self.postMessage(1);\n", encoding="utf-8")
+    (fe_root / "templates" / "index.html").write_text(
+        "<!doctype html><html><head></head><body><div id='app'></div></body></html>\n",
+        encoding="utf-8",
+    )
+
+    captured_dev_configs: list[Any] = []
+    orig_bundler = bundler_mod.Bundler
+
+    class _CapturingBundler:
+        def __init__(self, config: Any = None, *, dev_config: Any = None) -> None:
+            captured_dev_configs.append(dev_config)
+            self._inner = orig_bundler(config, dev_config=dev_config)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(bundler_mod, "Bundler", _CapturingBundler)
+    monkeypatch.setattr("vertebra.build._orchestrator.export_static_spa", lambda *_args, **_kwargs: tmp_path / "dist")
+
+    config = BuildConfig(
+        frontend_root="frontend",
+        entry="src/main.ts",
+        outdir="dist",
+        bundler="native",
+        html_template="templates/index.html",
+        entry_configs=(BuildEntryConfig(src="workers/calc.ts", target="worker"),),
+    )
+    orch = BuildOrchestrator(tmp_path, config, frontend_prefix="/app")
+    orch.dev()
+    try:
+        assert len(captured_dev_configs) == 1
+        watch_dirs = set(captured_dev_configs[0].watch_dirs)
+        assert str((fe_root / "src").resolve()) in watch_dirs
+        assert str((fe_root / "workers").resolve()) in watch_dirs
+        assert str((fe_root / "public").resolve()) in watch_dirs
+        assert str((fe_root / "templates").resolve()) in watch_dirs
+    finally:
+        orch.stop()
+
+
+@pytest.mark.parametrize("dev", [False, True])
+def test_vite_delegates_cwd_to_frontend_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dev: bool,
+) -> None:
+    """BuildOrchestrator passes resolved frontend_root to Vite dev server and build runner."""
+    fe_root = tmp_path / "frontend"
+    fe_root.mkdir()
+    captured_roots: list[Path] = []
+
+    class _FakeDevServer:
+        def __init__(self, project_dir: Path, port: int, *, base: str | None = None) -> None:
+            captured_roots.append(project_dir)
+            self.proxy_url = f"http://127.0.0.1:{port}"
+            self.base = base
+
+        def start(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            return None
+
+    def _fake_vite_build(project_dir: Path) -> None:
+        captured_roots.append(project_dir)
+
+    monkeypatch.setattr("vertebra.build._orchestrator.DevServerProcess", _FakeDevServer)
+    monkeypatch.setattr("vertebra.build._orchestrator.run_vite_build", _fake_vite_build)
+
+    config = BuildConfig(frontend_root="frontend", entry="src/main.ts", bundler="vite", dev_port=5188)
+    orch = BuildOrchestrator(tmp_path, config, frontend_prefix="/app")
+    if dev:
+        orch.dev()
+        orch.stop()
+    else:
+        assert orch.build() is True
+
+    assert captured_roots == [fe_root.resolve()]
+
+
+@pytest.mark.parametrize(
+    ("has_lockfile", "has_node_modules", "expect_install"),
+    [
+        (True, False, True),
+        (True, True, False),
+        (False, False, False),
+    ],
+)
+def test_resolve_js_deps_checks_frontend_root_lockfile_and_writes_project_vertebra_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    has_lockfile: bool,
+    has_node_modules: bool,
+    expect_install: bool,
+) -> None:
+    """_resolve_js_deps inspects frontend_root lockfile/node_modules while keeping .vertebra at project root."""
+    fe_root = tmp_path / "frontend"
+    fe_root.mkdir()
+    if has_lockfile:
+        (fe_root / "vertebra-js.lock").write_text('{"version":1,"packages":{}}\n', encoding="utf-8")
+    if has_node_modules:
+        (fe_root / "node_modules").mkdir()
+
+    install_calls: list[tuple[Path, bool, bool]] = []
+
+    def _fake_install(project_dir: Path, *, frozen: bool = False, offline: bool = False) -> None:
+        install_calls.append((project_dir, frozen, offline))
+
+    monkeypatch.setattr("vertebra.build._orchestrator.install_js_dependencies", _fake_install)
+
+    config = BuildConfig(
+        frontend_root="frontend",
+        entry="src/main.ts",
+        js=JsConfig(dependencies=("preact@^10.0.0",)),
+    )
+    orch = BuildOrchestrator(tmp_path, config)
+    orch._resolve_js_deps()
+
+    if expect_install:
+        assert install_calls == [(tmp_path.resolve(), True, True)]
+        assert not (tmp_path / ".vertebra" / "import_map.json").exists()
+    else:
+        assert install_calls == []
+        assert (tmp_path / ".vertebra" / "import_map.json").is_file()
+        assert not (fe_root / ".vertebra").exists()

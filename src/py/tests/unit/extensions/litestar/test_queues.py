@@ -7,10 +7,9 @@ import multiprocessing
 import subprocess
 import sys
 import time
-from collections.abc import AsyncGenerator, Generator, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, cast
-from unittest.mock import AsyncMock, MagicMock
+from typing import Any, ClassVar, Literal, cast
 from uuid import UUID, uuid4
 
 import msgspec
@@ -19,7 +18,8 @@ from litestar_queues import QueueConfig, QueueService, TaskListPage, Worker, Wor
 from litestar_queues.backends.sqlspec import SQLSpecBackendConfig
 from litestar_queues.events import EventHistoryExtraColumn
 from litestar_queues.exceptions import QueueConfigurationError
-from litestar_queues.models import HeartbeatTouch, TaskRequest, TaskReservation
+from litestar_queues.models import HeartbeatTouch, QueuedTaskRecord, TaskRequest, TaskReservation
+from sqlspec import SQLSpec
 
 from tests.unit.framework._queue_doubles import StatefulAsyncQueueStore
 from vertebra._vertebra import SharedQueue
@@ -508,17 +508,60 @@ async def test_shm_queue_backend_wait_for_wakeups_notification() -> None:
     assert result is True
 
 
+class _RecordingQueueService:
+    """Concrete queue service double recording execute_record invocations."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[QueuedTaskRecord, str | None]] = []
+
+    async def execute_record(
+        self,
+        record: QueuedTaskRecord,
+        *,
+        worker_id: str | None = None,
+    ) -> QueuedTaskRecord:
+        self.calls.append((record, worker_id))
+        return record
+
+
+class _TaskStub(msgspec.Struct, frozen=True):
+    """Concrete task descriptor double for DITaskDependencyProvider tests."""
+
+    fn: Callable[..., Any]
+    name: str = "demo"
+
+
+class _StubSQLSpecConfig:
+    """Concrete SQLSpec configuration double for create_sqlspec_queue_config tests."""
+
+    is_async: ClassVar[bool] = False
+    is_replica: bool = False
+    _is_replica: bool = False
+
+    def __init__(self) -> None:
+        self.statement_config: Any = None
+        self.extension_config: dict[str, Any] = {}
+        self.driver_features: dict[str, Any] = {}
+
+
+class _StubQueueStore:
+    """Concrete queue store class placeholder for SQLSpec config tests."""
+
+
+class _StubEventsStore:
+    """Concrete events store class placeholder for SQLSpec config tests."""
+
+
 @pytest.mark.anyio
 async def test_shm_execution_backend_execute() -> None:
     """Verify SharedExecutionBackend executes records directly via the queue service."""
     backend = SharedExecutionBackend()
-    service_mock = MagicMock()
-    record_mock = MagicMock()
-    service_mock.execute_record = AsyncMock(return_value=record_mock)
+    service = _RecordingQueueService()
+    record = QueuedTaskRecord(task_name="demo")
 
-    executed = await backend.execute(service_mock, record_mock, worker_id="test-worker")
-    assert executed is record_mock
-    service_mock.execute_record.assert_awaited_once_with(record_mock, worker_id="test-worker")
+    executed = await backend.execute(cast("QueueService", service), record, worker_id="test-worker")
+    assert executed is record
+    assert service.calls == [(record, "test-worker")]
 
 
 def test_create_shm_queue_config() -> None:
@@ -535,11 +578,11 @@ def test_create_shm_queue_config() -> None:
 
 def test_create_sqlspec_queue_config() -> None:
     """Verify create_sqlspec_queue_config constructs SQLSpecBackendConfig and channels events."""
-    sqlspec_cfg_mock = MagicMock()
+    sqlspec_cfg = _StubSQLSpecConfig()
     cfg = create_sqlspec_queue_config(
-        sqlspec_config=sqlspec_cfg_mock,
-        queue_store_class=MagicMock,
-        events_store_class=MagicMock,
+        sqlspec_config=sqlspec_cfg,
+        queue_store_class=_StubQueueStore,
+        events_store_class=_StubEventsStore,
     )
     assert cfg.events is not None
     assert cfg.worker is not None
@@ -649,38 +692,36 @@ async def test_di_task_dependency_provider_resolution(use_external_app_context: 
     ) -> str:
         return f"{payload}:{config.app_name}:{typed_cfg.app_name}:{task_id}:{task}:{record}:{context}"
 
-    task_mock = MagicMock()
-    task_mock.fn = sample_task
-    record_mock = MagicMock()
-    record_mock.id = uuid4()
+    task_stub = _TaskStub(fn=sample_task, name="sample_task")
+    record = QueuedTaskRecord(task_name="sample_task")
     exec_context = {"trace": "test-token-placeholder"}
 
     if use_external_app_context:
         registry.freeze()
         async with DIContext(registry, "app") as app_ctx:
             provider = DITaskDependencyProvider(registry, app_di_context=app_ctx)
-            async with provider(task_mock, record_mock, context=exec_context) as resolved_deps:
+            async with provider(task_stub, record, context=exec_context) as resolved_deps:
                 assert "payload" not in resolved_deps
                 assert resolved_deps["config"] is cfg
                 assert resolved_deps["typed_cfg"] is cfg
-                assert resolved_deps["task"] is task_mock
-                assert resolved_deps["record"] is record_mock
+                assert resolved_deps["task"] is task_stub
+                assert resolved_deps["record"] is record
                 assert resolved_deps["context"] is exec_context
-                assert resolved_deps["task_id"] == str(record_mock.id)
+                assert resolved_deps["task_id"] == str(record.id)
             await provider.close()
             assert await app_ctx.solve("config") is cfg
     else:
         async with (
             DITaskDependencyProvider(registry) as provider,
-            provider(task_mock, record_mock, context=exec_context) as resolved_deps,
+            provider(task_stub, record, context=exec_context) as resolved_deps,
         ):
             assert "payload" not in resolved_deps
             assert resolved_deps["config"] is cfg
             assert resolved_deps["typed_cfg"] is cfg
-            assert resolved_deps["task"] is task_mock
-            assert resolved_deps["record"] is record_mock
+            assert resolved_deps["task"] is task_stub
+            assert resolved_deps["record"] is record
             assert resolved_deps["context"] is exec_context
-            assert resolved_deps["task_id"] == str(record_mock.id)
+            assert resolved_deps["task_id"] == str(record.id)
 
 
 @pytest.mark.anyio
@@ -732,19 +773,17 @@ async def test_di_task_dependency_provider_generator_lifo_teardown(raise_in_body
     ) -> str:
         return f"{app_res}:{handler_res}"
 
-    task_mock = MagicMock()
-    task_mock.fn = sample_task
-    record_mock = MagicMock()
-    record_mock.id = uuid4()
+    task_stub = _TaskStub(fn=sample_task, name="sample_task")
+    record = QueuedTaskRecord(task_name="sample_task")
 
     provider = DITaskDependencyProvider(registry)
     if raise_in_body:
         with pytest.raises(RuntimeError, match="boom"):
-            async with provider(task_mock, record_mock, context=None) as resolved_deps:
+            async with provider(task_stub, record, context=None) as resolved_deps:
                 assert resolved_deps == {"app_res": "app-conn", "handler_res": "req-1+req-2+handler"}
                 raise RuntimeError("boom")
     else:
-        async with provider(task_mock, record_mock, context=None) as resolved_deps:
+        async with provider(task_stub, record, context=None) as resolved_deps:
             assert resolved_deps == {"app_res": "app-conn", "handler_res": "req-1+req-2+handler"}
 
     assert events == [
@@ -757,7 +796,7 @@ async def test_di_task_dependency_provider_generator_lifo_teardown(raise_in_body
         "exit:req1",
     ]
 
-    async with provider(task_mock, record_mock, context=None) as second_deps:
+    async with provider(task_stub, record, context=None) as second_deps:
         assert second_deps == {"app_res": "app-conn", "handler_res": "req-1+req-2+handler"}
 
     assert events.count("enter:app") == 1
@@ -780,18 +819,15 @@ async def test_di_task_dependency_provider_missing_and_default_dependency() -> N
     def defaulted_task(optional: NamedDependency[str] = "fallback") -> str:
         return optional
 
-    record_mock = MagicMock()
-    record_mock.id = uuid4()
+    record = QueuedTaskRecord(task_name="demo")
 
-    missing_mock = MagicMock()
-    missing_mock.fn = missing_task
+    missing_stub = _TaskStub(fn=missing_task, name="missing_task")
     with pytest.raises(MissingProviderError):
-        async with provider(missing_mock, record_mock, context=None):
+        async with provider(missing_stub, record, context=None):
             pass
 
-    default_mock = MagicMock()
-    default_mock.fn = defaulted_task
-    async with provider(default_mock, record_mock, context=None) as resolved:
+    default_stub = _TaskStub(fn=defaulted_task, name="defaulted_task")
+    async with provider(default_stub, record, context=None) as resolved:
         assert resolved == {}
 
     await provider.close()
@@ -1558,24 +1594,19 @@ async def test_di_task_dependency_provider_rejects_positional_only_dependency() 
     ) -> str:
         return f"{order_id}:{config.app_name}"
 
-    bad_task = MagicMock()
-    bad_task.name = "positional_dep_task"
-    bad_task.fn = positional_dep_task
-    record_mock = MagicMock()
-    record_mock.id = uuid4()
+    bad_task = _TaskStub(fn=positional_dep_task, name="positional_dep_task")
+    record = QueuedTaskRecord(task_name="positional_dep_task")
 
     with pytest.raises(DIRegistrationError, match="positional-only"):
         provider.dependency_parameter_names(bad_task)
 
     with pytest.raises(DIRegistrationError, match="positional-only"):
-        async with provider(bad_task, record_mock, context=None):
+        async with provider(bad_task, record, context=None):
             pass
 
-    ok_task = MagicMock()
-    ok_task.name = "positional_arg_with_kw_dep_task"
-    ok_task.fn = positional_arg_with_kw_dep_task
+    ok_task = _TaskStub(fn=positional_arg_with_kw_dep_task, name="positional_arg_with_kw_dep_task")
     assert provider.dependency_parameter_names(ok_task) == frozenset({"config"})
-    async with provider(ok_task, record_mock, context=None) as resolved:
+    async with provider(ok_task, record, context=None) as resolved:
         assert resolved == {"config": cfg}
     await provider.close()
 
@@ -1793,17 +1824,11 @@ async def test_shm_queue_backend_list_tasks_filters_and_pagination(monkeypatch: 
 
 def test_create_sqlspec_queue_config_forwards_016_options() -> None:
     """Verify create_sqlspec_queue_config forwards 0.16.0 SQLSpecBackendConfig and QueueConfig options."""
-    primary_cfg = MagicMock()
-    primary_cfg.is_replica = False
-    primary_cfg._is_replica = False
-    primary_cfg.driver_features = {}
-    heartbeat_cfg = MagicMock()
-    heartbeat_cfg.is_replica = False
-    heartbeat_cfg._is_replica = False
-    heartbeat_cfg.driver_features = {}
+    primary_cfg = _StubSQLSpecConfig()
+    heartbeat_cfg = _StubSQLSpecConfig()
 
     extra_col = EventHistoryExtraColumn(name="tenant_id", source="tenant_id", indexed=True)
-    sqlspec_instance = MagicMock()
+    sqlspec_instance = SQLSpec()
     cfg = create_sqlspec_queue_config(
         sqlspec_config=primary_cfg,
         sqlspec=sqlspec_instance,

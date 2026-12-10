@@ -6,7 +6,7 @@ title: "Convert literal for-loop tests to parametrize in A2A HTTP and route suit
 description: "Convert literal tuple for-loop test cases to @pytest.mark.parametrize in test_a2a_http_bindings.py and a2a/test_routes.py."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on:
@@ -40,6 +40,8 @@ tags:
   - testing
   - python
   - a2a
+completed_at: 2026-12-09T23:48:37Z
+blocked_reason: null
 ---
 
 # Task t13: Parametrize A2A HTTP Binding and Route Loop Tests

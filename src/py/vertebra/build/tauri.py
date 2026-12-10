@@ -204,6 +204,7 @@ def resolve_tauri_target(
     scheme: str = "http",
     host: str = "127.0.0.1",
     port: int = 5173,
+    build_config: BuildConfig | None = None,
 ) -> TauriTargetPlan:
     """Validate and resolve a Tauri project target against ``tauri.conf.json`` and safety guards.
 
@@ -214,6 +215,7 @@ def resolve_tauri_target(
         scheme: Expected dev server scheme when *serve* is True.
         host: Expected dev server host when *serve* is True.
         port: Expected dev server port when *serve* is True.
+        build_config: Optional explicit ``BuildConfig`` (loaded from ``pyproject.toml`` when omitted).
 
     Returns:
         Validated ``TauriTargetPlan``.
@@ -225,6 +227,8 @@ def resolve_tauri_target(
     """
     root = project_dir.resolve()
     cfg = tauri_config if tauri_config is not None else (TauriConfig.load(root) or TauriConfig())
+    bcfg = build_config if build_config is not None else BuildConfig.load(root)
+    frontend_root = bcfg.resolve_frontend_root(root)
 
     conf_path = _resolve_project_subpath(root, cfg.conf_path, label="conf_path")
     if not conf_path.is_file():
@@ -244,6 +248,20 @@ def resolve_tauri_target(
         *(root / name for name in _PROTECTED_TOP_LEVEL_DIRS),
         conf_path.parent,
     ]
+    if frontend_root != root:
+        if frontend_dist == frontend_root:
+            msg = (
+                f"Tauri frontend_dist {frontend_dist} must not equal frontend_root {frontend_root}. "
+                "Use a dedicated output directory such as 'native-dist'."
+            )
+            raise ValueError(msg)
+        protected_paths.extend(
+            (
+                frontend_root / "src",
+                frontend_root / "public",
+                frontend_root / "node_modules",
+            )
+        )
     if public_dir is not None:
         protected_paths.append(public_dir)
 
@@ -311,7 +329,7 @@ def export_tauri_spa(
     root = project_dir.resolve()
     bcfg = build_config if build_config is not None else BuildConfig.load(root)
     tcfg = tauri_config if tauri_config is not None else (TauriConfig.load(root) or TauriConfig())
-    plan = resolve_tauri_target(root, tcfg, serve=False)
+    plan = resolve_tauri_target(root, tcfg, serve=False, build_config=bcfg)
 
     rel_outdir = plan.frontend_dist.relative_to(root).as_posix()
     target_build_config = msgspec.structs.replace(bcfg, outdir=rel_outdir)

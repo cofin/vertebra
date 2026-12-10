@@ -6,7 +6,7 @@ title: "Renumber FP suppression catalog sequentially and sync review skill index
 description: "Resolve GITAI_FP_SEQUENCE by numbering all 13 prefixed FP entries 01..13 sequentially across false-positive-suppressions.md, review skills, and skills/index.md."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: documentation_validation
 depends_on:
@@ -54,6 +54,8 @@ tags:
   - hygiene
   - docs
   - validation
+completed_at: 2026-12-09T23:55:21Z
+blocked_reason: null
 ---
 
 # Task t16: Renumber False-Positive Suppressions Sequentially

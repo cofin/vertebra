@@ -6,7 +6,7 @@ title: "Bundle dedicated ESM Web Workers with WASM, URL rewriting, and manifest 
 description: "Bundle configured 'worker' entries in export_static_spa with ESM output, .wasm file loading, new Worker(new URL(..., import.meta.url)) rewriting, manifest SRI, precompression, and CrossOriginIsolationPolicy alignment."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: integration_acceptance
 depends_on:

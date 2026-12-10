@@ -1,6 +1,7 @@
 """Build configuration from ``[tool.vertebra]`` in *pyproject.toml*."""
 
-from collections.abc import Sequence
+import re
+from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -18,7 +19,7 @@ __all__ = (
     "normalize_codegen_targets",
 )
 
-type EntryTarget = Literal["browser", "service-worker"]
+type EntryTarget = Literal["browser", "service-worker", "worker"]
 
 CODEGEN_SCHEMA_TARGETS: tuple[str, ...] = ("zod", "valibot", "openapi", "protobuf", "asyncapi", "inertia")
 """Supported schema codegen target identifiers."""
@@ -27,7 +28,8 @@ DEFAULT_CODEGEN_TARGETS: tuple[str, ...] = ("zod",)
 """Default schema codegen targets emitted when ``codegen_targets`` is omitted."""
 
 _VALID_CODEGEN_TARGET_SET: frozenset[str] = frozenset(CODEGEN_SCHEMA_TARGETS)
-_VALID_ENTRY_TARGETS: frozenset[str] = frozenset({"browser", "service-worker"})
+_VALID_ENTRY_TARGETS: frozenset[str] = frozenset({"browser", "service-worker", "worker"})
+_ROOT_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z][A-Za-z0-9:._-]*$")
 
 
 def normalize_codegen_targets(raw: object) -> tuple[str, ...]:
@@ -77,7 +79,7 @@ class BuildEntryConfig(msgspec.Struct, frozen=True, gc=False):
     """Relative path to the entry module within the project directory."""
 
     target: EntryTarget = "browser"
-    """Runtime target for this entry (``"browser"`` or ``"service-worker"``)."""
+    """Runtime target for this entry (``"browser"``, ``"service-worker"``, or ``"worker"``)."""
 
     output: str | None = None
     """Optional relative output filename inside the build output directory."""
@@ -160,6 +162,96 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
 
     entry_configs: tuple[BuildEntryConfig, ...] = ()
     """Structured multi-entry definitions from ``[[tool.vertebra.entries]]``."""
+
+    frontend_root: str = "."
+    """Relative POSIX directory containing frontend source files."""
+
+    title: str = "Vertebra"
+    """Document title injected into generated HTML shells."""
+
+    root_id: str = "app"
+    """DOM element identifier used as the mount root in generated HTML shells."""
+
+    html_template: str | None = None
+    """Optional relative POSIX path to a custom HTML shell template."""
+
+    def __post_init__(self) -> None:
+        """Normalize and validate frontend root, HTML shell metadata, and template path."""
+        normalized_root = _normalize_relative_dir(self.frontend_root, field_name="frontend_root")
+        msgspec.structs.force_setattr(self, "frontend_root", normalized_root)
+
+        cleaned_title = self.title.strip()
+        if not cleaned_title:
+            raise ValueError("title must be a non-empty string")
+        msgspec.structs.force_setattr(self, "title", cleaned_title)
+
+        if not _ROOT_ID_RE.fullmatch(self.root_id):
+            msg = f"root_id {self.root_id!r} must be a valid HTML element identifier"
+            raise ValueError(msg)
+
+        if self.html_template is not None:
+            normalized_template = _normalize_relative_posix(self.html_template, field_name="html_template")
+            msgspec.structs.force_setattr(self, "html_template", normalized_template)
+
+    def resolve_frontend_root(self, project_dir: Path | str) -> Path:
+        """Resolve the configured ``frontend_root`` directory within *project_dir*.
+
+        Args:
+            project_dir: Project root directory containing *pyproject.toml*.
+
+        Returns:
+            Resolved absolute path to the frontend root directory.
+
+        Raises:
+            ValueError: If any segment is a symbolic link, escapes *project_dir*, or resolves to a non-directory.
+        """
+        root = Path(project_dir).resolve()
+        if self.frontend_root == ".":
+            return root
+        _reject_symlink_segments(root, self.frontend_root, field_name="frontend_root", require_dir=True)
+        candidate = (root / self.frontend_root).resolve()
+        if not candidate.is_relative_to(root):
+            msg = f"frontend_root {self.frontend_root!r} must stay within {root}"
+            raise ValueError(msg)
+        if candidate.exists() and not candidate.is_dir():
+            msg = f"frontend_root {self.frontend_root!r} must resolve to a directory"
+            raise ValueError(msg)
+        return candidate
+
+    def resolve_frontend_path(self, project_dir: Path | str, relative_path: str, *, field_name: str) -> Path:
+        """Resolve a frontend-relative path with fallback to *project_dir* for project-prefixed paths.
+
+        Args:
+            project_dir: Project root directory containing *pyproject.toml*.
+            relative_path: Relative POSIX path to an entry, template, or asset file.
+            field_name: Configuration field name used in error messages.
+
+        Returns:
+            Resolved absolute path within ``frontend_root`` (or *project_dir* when only the project-prefixed path
+            exists).
+
+        Raises:
+            ValueError: If *relative_path* is invalid, traverses symbolic links, or escapes the allowed root.
+        """
+        rel = _normalize_relative_posix(relative_path, field_name=field_name)
+        root = Path(project_dir).resolve()
+        fe_root = self.resolve_frontend_root(root)
+        _reject_symlink_segments(fe_root, rel, field_name=field_name)
+        fe_candidate = (fe_root / rel).resolve()
+        if not fe_candidate.is_relative_to(fe_root):
+            msg = f"{field_name} {relative_path!r} must stay within {fe_root}"
+            raise ValueError(msg)
+        fe_target = fe_root / rel
+        if fe_root != root and not fe_target.exists():
+            root_target = root / rel
+            if root_target.exists() or root_target.is_symlink():
+                _reject_symlink_segments(root, rel, field_name=field_name)
+                root_candidate = root_target.resolve()
+                if not root_candidate.is_relative_to(root):
+                    msg = f"{field_name} {relative_path!r} must stay within {root}"
+                    raise ValueError(msg)
+                return root_candidate
+        return fe_candidate
 
     @property
     def has_frontend(self) -> bool:
@@ -249,6 +341,35 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
         if not isinstance(precompress, bool):
             raise ValueError("precompress must be true or false")
 
+        frontend_root_val = _read_conflicting_string(
+            vertebra_cfg,
+            ("frontend_root", "frontend-root", "js_dir", "js-dir"),
+            field_name="frontend_root",
+            normalizer=lambda value: _normalize_relative_dir(value, field_name="frontend_root"),
+        )
+        frontend_root = frontend_root_val if frontend_root_val is not None else "."
+
+        title_val = _read_conflicting_string(
+            vertebra_cfg,
+            ("title",),
+            field_name="title",
+        )
+        title = title_val if title_val is not None else "Vertebra"
+
+        root_id_val = _read_conflicting_string(
+            vertebra_cfg,
+            ("root_id", "root-id"),
+            field_name="root_id",
+        )
+        root_id = root_id_val if root_id_val is not None else "app"
+
+        html_template = _read_conflicting_string(
+            vertebra_cfg,
+            ("html_template", "html-template"),
+            field_name="html_template",
+            normalizer=lambda value: _normalize_relative_posix(value, field_name="html_template"),
+        )
+
         config = cls(
             entry=entry,
             outdir=outdir,
@@ -264,9 +385,77 @@ class BuildConfig(msgspec.Struct, frozen=True, gc=False):
             precompress=precompress,
             codegen_targets=codegen_targets,
             entry_configs=entry_configs,
+            frontend_root=frontend_root,
+            title=title,
+            root_id=root_id,
+            html_template=html_template,
         )
         _ = config.resolved_entries
         return config
+
+
+def _read_conflicting_string(
+    cfg: dict[str, Any],
+    keys: tuple[str, ...],
+    *,
+    field_name: str,
+    normalizer: Callable[[str], str] | None = None,
+) -> str | None:
+    """Read a string option across alias TOML keys, rejecting non-strings and conflicting values."""
+    resolved: str | None = None
+    resolved_key: str | None = None
+    for key in keys:
+        if key not in cfg:
+            continue
+        raw_value = cfg[key]
+        if not isinstance(raw_value, str):
+            msg = f"{field_name} ({key!r}) must be a string"
+            raise ValueError(msg)
+        normalized = normalizer(raw_value) if normalizer is not None else raw_value
+        if resolved is not None and normalized != resolved:
+            msg = f"Conflicting values for {field_name}: {resolved_key!r} and {key!r}"
+            raise ValueError(msg)
+        resolved = normalized
+        resolved_key = key
+    return resolved
+
+
+def _reject_symlink_segments(
+    base: Path,
+    relative_posix: str,
+    *,
+    field_name: str,
+    require_dir: bool = False,
+) -> None:
+    """Walk each segment of *relative_posix* under *base* and reject symbolic links."""
+    current = base
+    for part in PurePosixPath(relative_posix).parts:
+        current = current / part
+        if current.is_symlink():
+            msg = f"{field_name} {relative_posix!r} must not traverse symbolic links"
+            raise ValueError(msg)
+        if require_dir and current.exists() and not current.is_dir():
+            msg = f"{field_name} {relative_posix!r} must resolve to a directory"
+            raise ValueError(msg)
+
+
+def _normalize_relative_dir(raw: str, *, field_name: str) -> str:
+    """Validate and normalize a relative POSIX directory path, preserving ``"."``."""
+    cleaned = raw.strip()
+    if not cleaned:
+        msg = f"{field_name} must be a non-empty relative path"
+        raise ValueError(msg)
+    if cleaned.startswith(("/", "\\")) or "\\" in cleaned:
+        msg = f"{field_name} {raw!r} must be a relative POSIX path"
+        raise ValueError(msg)
+    path = PurePosixPath(cleaned)
+    if path.is_absolute() or Path(cleaned).is_absolute() or any(part == ".." for part in path.parts):
+        msg = f"{field_name} {raw!r} must not escape the project directory"
+        raise ValueError(msg)
+    parts = [part for part in path.parts if part not in ("", ".")]
+    if not parts:
+        return "."
+    return "/".join(parts)
 
 
 def _normalize_relative_posix(raw: str, *, field_name: str) -> str:
@@ -338,7 +527,13 @@ def _parse_entry_configs(raw: object) -> tuple[BuildEntryConfig, ...]:
         raw_hmr = item.get("hmr")
         if raw_hmr is not None and not isinstance(raw_hmr, bool):
             raise ValueError("[[tool.vertebra.entries]].hmr must be a boolean")
-        target: EntryTarget = "service-worker" if raw_target == "service-worker" else "browser"
+        target: EntryTarget
+        if raw_target == "service-worker":
+            target = "service-worker"
+        elif raw_target == "worker":
+            target = "worker"
+        else:
+            target = "browser"
         parsed.append(
             _validate_entry_config(
                 BuildEntryConfig(

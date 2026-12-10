@@ -6,7 +6,7 @@ title: "Fast-path msgspec.Struct checks and bind JSONSerializer._encoder.encode 
 description: "Skip four Python hasattr probes for ordinary msgspec.Struct returns in try_submit_native_special and cache JSONSerializer.default()._encoder.encode directly in prepare_native_flushed_response."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []

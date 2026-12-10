@@ -6,7 +6,7 @@ title: "Preserve ShmDispatchScratch.components capacity and tune RequestBatcher 
 description: "Keep ShmDispatchScratch.components heap capacity intact across SHM batches in recycle_slice_vec and yield in RequestBatcher.run only when the channel is non-empty."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -40,6 +40,8 @@ tags:
   - rust
   - shm
   - http
+completed_at: 2026-12-10T00:46:51Z
+blocked_reason: null
 ---
 
 # Task t08: Preserve `ShmDispatchScratch.components` Capacity and Tune `RequestBatcher` Yields
@@ -100,14 +102,15 @@ cargo bench --manifest-path src/rs/Cargo.toml -p vertebra-http --bench server_th
 
 ## Acceptance Criteria
 
-- [ ] `recycle_slice_vec` preserves the exact heap pointer and capacity across lifetime conversions with zero reallocation.
-- [ ] `RequestBatcher.run` yields only when `pending.len() < max_size && !self.rx.is_empty()`.
-- [ ] `BatchLimit` and `RequestBatcher` public APIs stay unchanged without speculative builders.
-- [ ] Targeted `cargo test -p vertebra-http`, `cargo clippy`, and `server_throughput --test` pass with zero warnings.
+- [x] `recycle_slice_vec` preserves the exact heap pointer and capacity across lifetime conversions with zero reallocation.
+- [x] `RequestBatcher.run` yields only when `pending.len() < max_size && !self.rx.is_empty()`.
+- [x] `BatchLimit` and `RequestBatcher` public APIs stay unchanged without speculative builders.
+- [x] Targeted `cargo test -p vertebra-http`, `cargo clippy`, and `server_throughput --test` pass with zero warnings.
 
 ## Notes & Discoveries
 
 - `v.clear(); v.into_iter().map(...).collect()` returned a zero-capacity `Vec` because `IntoIter` on an empty `Vec` short-circuits in `SpecFromIter`, discarding the heap buffer on every SHM batch.
+- `vertebra-http` defines features `tls,http3,compression` (not `gcp`, which lives on `vertebra-py`/`vertebra-db`); `cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-http --all-targets --features tls,http3,compression -- -D warnings` passed with zero warnings.
 
 [^src-http-shm]: `src/rs/vertebra-http/src/dispatcher/shm.rs` — Rust shared-memory dispatcher scratch buffers.
 [^src-http-batcher]: `src/rs/vertebra-http/src/batcher.rs` — Rust HTTP request batcher loop.

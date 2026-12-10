@@ -6,7 +6,7 @@ title: "Replace hollow mocks and private test hooks in watch, autowire, and queu
 description: "Replace MagicMock, AsyncMock, and private _broadcast/_send_to_clients calls with concrete typed fakes, real framework objects, and public seams."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on: []
@@ -45,6 +45,8 @@ tags:
   - deslop
   - testing
   - python
+completed_at: 2026-12-09T23:50:00Z
+blocked_reason: null
 ---
 
 # Task t12: Replace Hollow Mocks and Private Hooks in Unit Tests

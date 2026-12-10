@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -11,9 +14,18 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
+from vertebra.db.adapters.valkey import AsyncValkeyDriver
 from vertebra.framework._app import Vertebra
 from vertebra.framework.storage import MemoryConfig, StoragePlugin
-from vertebra.framework.stores import BaseKeyValueStore, KeyValueStore, MemoryStore, StoresPlugin
+from vertebra.framework.stores import (
+    BaseKeyValueStore,
+    KeyValueStore,
+    MemoryStore,
+    RedisStore,
+    StoresPlugin,
+    ValkeyStore,
+)
+from vertebra.server._offload import OffloadPlan, StaticMountOffloadSpec
 
 if TYPE_CHECKING:
     from tests.unit.conftest import Resp3FakeServer
@@ -169,3 +181,161 @@ def test_base_key_value_store_l1_cache_thread_safety() -> None:
         for fut in futures:
             fut.result()
     assert len(store._l1_cache) <= 64
+
+
+def test_vertebra_app_import_defers_optional_stores_and_server_mounts() -> None:
+    """Importing Vertebra and get does not eagerly import Litestar, Redis/Valkey adapters, or server mounts."""
+    forbidden = (
+        "litestar",
+        "vertebra.db.adapters.redis",
+        "vertebra.db.adapters.valkey",
+        "vertebra.server._mounts",
+        "vertebra.server._offload",
+        "vertebra.server._discovery",
+        "vertebra.framework._welcome",
+    )
+    script = (
+        "import json, sys\n"
+        "from vertebra import Vertebra, get\n"
+        "app = Vertebra()\n"
+        f"forbidden = {list(forbidden)!r}\n"
+        "loaded = [name for name in forbidden if name in sys.modules]\n"
+        "print(json.dumps({'loaded': loaded, 'has_app': isinstance(app, Vertebra), 'callable_get': callable(get)}))\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(completed.stdout)
+    assert payload == {"loaded": [], "has_app": True, "callable_get": True}
+
+
+@pytest.mark.parametrize(
+    "first_trigger",
+    ["base", "namespaced"],
+    ids=["base-store-first", "namespaced-store-first"],
+)
+def test_stores_register_with_litestar_store_abc_lazily_after_import(first_trigger: str) -> None:
+    """Store classes stay unregistered until Litestar loads, then all 6 register on first instantiation."""
+    script = f"""
+import json, sys, time
+t0 = time.perf_counter()
+from vertebra import Vertebra, get
+import_ms = (time.perf_counter() - t0) * 1000.0
+from vertebra.framework.stores import (
+    BaseKeyValueStore,
+    KeyValueStore,
+    MemoryStore,
+    NamespacedStore,
+    RedisStore,
+    ValkeyStore,
+)
+litestar_before = "litestar" in sys.modules
+from litestar.stores.base import Store
+
+class _MinimalStore:
+    async def get(self, key: str, renew_for=None):
+        return None
+    async def set(self, key: str, value, expires_in=None):
+        return None
+    async def delete(self, key: str):
+        return None
+    async def delete_all(self):
+        return None
+    async def exists(self, key: str):
+        return False
+    async def expires_in(self, key: str):
+        return None
+
+if {first_trigger!r} == "base":
+    instance = MemoryStore()
+else:
+    instance = NamespacedStore(_MinimalStore(), "ns")
+
+classes = [BaseKeyValueStore, MemoryStore, ValkeyStore, RedisStore, KeyValueStore, NamespacedStore]
+print(json.dumps({{
+    "import_ms": import_ms,
+    "litestar_before": litestar_before,
+    "instance_is_store": isinstance(instance, Store),
+    "subclasses": {{cls.__name__: issubclass(cls, Store) for cls in classes}},
+}}))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(completed.stdout)
+    assert payload["litestar_before"] is False
+    assert payload["import_ms"] < 500.0
+    assert payload["instance_is_store"] is True
+    assert payload["subclasses"] == {
+        "BaseKeyValueStore": True,
+        "MemoryStore": True,
+        "ValkeyStore": True,
+        "RedisStore": True,
+        "KeyValueStore": True,
+        "NamespacedStore": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("store_cls", "factory_name", "url", "expected_driver_cls"),
+    [
+        (RedisStore, "from_redis", "redis://127.0.0.1:6379/0", AsyncRedisDriver),
+        (ValkeyStore, "from_valkey", "valkey://127.0.0.1:6379/0", AsyncValkeyDriver),
+    ],
+    ids=["redis", "valkey"],
+)
+def test_store_from_url_and_direct_driver_lazy_adapter_loading(
+    monkeypatch: pytest.MonkeyPatch,
+    store_cls: type[RedisStore] | type[ValkeyStore],
+    factory_name: str,
+    url: str,
+    expected_driver_cls: type[AsyncRedisDriver] | type[AsyncValkeyDriver],
+) -> None:
+    """Direct driver injection skips ensure_module while from_url and BaseKeyValueStore factories resolve lazily."""
+    from_url_store = store_cls.from_url(url, key_prefix="lazy-url")
+    assert isinstance(from_url_store.driver, expected_driver_cls)
+    assert from_url_store.key_prefix == "lazy-url"
+
+    factory = getattr(BaseKeyValueStore, factory_name)
+    from_base_store = factory(url, key_prefix="lazy-base")
+    assert isinstance(from_base_store.driver, expected_driver_cls)
+    assert from_base_store.key_prefix == "lazy-base"
+
+    def _forbid_ensure_module(module_name: str, **_kwargs: Any) -> Any:
+        msg = f"Unexpected lazy module load for {module_name}"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr("vertebra.framework.stores.ensure_module", _forbid_ensure_module)
+    injected_driver: Any = _RecordingDriver()
+    direct_store = store_cls(driver=injected_driver, client_tracking=False)
+    assert direct_store.driver is injected_driver
+
+
+def test_vertebra_mount_and_build_offload_plan_with_deferred_server_modules() -> None:
+    """Vertebra.mount and build_offload_plan resolve server modules lazily without changing behavior."""
+    bare_app = Vertebra()
+    assert bare_app.build_offload_plan() is None
+
+    bare_app.mount("/sub", "vertebra.framework._app:Vertebra", lazy=True)
+    assert bare_app.mounts == (("/sub", "vertebra.framework._app:Vertebra", "auto"),)
+
+    with pytest.raises(ValueError, match="module:attr"):
+        bare_app.mount("/bad", "invalid-target-without-colon", lazy=True)
+
+    static_spec = StaticMountOffloadSpec(
+        path_prefix="/assets",
+        directories=("/tmp",),
+        html_mode=False,
+        send_as_attachment=False,
+        headers={},
+    )
+    static_app = Vertebra(static_mounts=(static_spec,))
+    plan = static_app.build_offload_plan()
+    assert isinstance(plan, OffloadPlan)
+    assert plan.static_mounts == (static_spec,)

@@ -84,7 +84,7 @@ class AssuranceTrait(StrEnum):
     HARDWARE_BACKED = "hardware_backed"
 
 
-class ResourcePermission(msgspec.Struct, frozen=True, kw_only=True):
+class ResourcePermission(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Fine-grained permission binding a resource identifier to a set of granted scopes."""
 
     resource: str
@@ -101,7 +101,7 @@ class ResourcePermission(msgspec.Struct, frozen=True, kw_only=True):
             msgspec.structs.force_setattr(self, "scopes", _coerce_str_frozenset(raw_scopes))
 
 
-class AuthenticationEvidence(msgspec.Struct, frozen=True, kw_only=True):
+class AuthenticationEvidence(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Immutable record of a verified authentication event produced by a mechanism."""
 
     mechanism: str
@@ -175,7 +175,7 @@ class AuthorizationSnapshot(msgspec.Struct, frozen=True, kw_only=True):
             )
 
 
-class CredentialRestrictions(msgspec.Struct, frozen=True, kw_only=True):
+class CredentialRestrictions(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Upper-bound grant restrictions carried by a credential such as a scoped API key or token."""
 
     scopes: frozenset[str] | None = None
@@ -213,7 +213,7 @@ class CredentialRestrictions(msgspec.Struct, frozen=True, kw_only=True):
             msgspec.structs.force_setattr(self, "resources", tuple(_as_iterable(raw_resources)))
 
 
-class AssuranceRequirement(msgspec.Struct, frozen=True, kw_only=True):
+class AssuranceRequirement(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Step-up assurance constraints evaluated against request authentication evidence."""
 
     methods: frozenset[str] = msgspec.field(default_factory=frozenset)

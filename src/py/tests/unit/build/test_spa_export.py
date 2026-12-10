@@ -1,5 +1,6 @@
 """Public static SPA build tests using the browser asset graph."""
 
+import base64
 import errno
 import gzip
 import hashlib
@@ -17,10 +18,19 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from click.testing import CliRunner
 
-from vertebra.build._config import BuildConfig
+from vertebra.build._assets import is_fingerprinted_asset
+from vertebra.build._config import BuildConfig, BuildEntryConfig
 from vertebra.build._import_map import ImportMapGenerator
-from vertebra.build.spa import _OWNERSHIP_FILE, _output_ownership, _publish, export_static_spa
+from vertebra.build.spa import (
+    _OWNERSHIP_FILE,
+    _CompiledWorker,
+    _output_ownership,
+    _publish,
+    _stage_worker,
+    export_static_spa,
+)
 from vertebra.cli.js import js
+from vertebra.framework._config import CrossOriginIsolationPolicy
 from vertebra.utils.serializers import decode_json, encode_json
 
 
@@ -752,3 +762,473 @@ output = "sw.js"
     output = export_static_spa(tmp_path, config, development=True, disable_service_worker=True)
     runtime_js = (output / "vertebra-config.js").read_text(encoding="utf-8")
     assert '"disableServiceWorker":true' in runtime_js
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_resolves_entries_public_and_node_modules_from_frontend_root(tmp_path: Path) -> None:
+    """Exporting with frontend_root resolves entries, public/, and node_modules under frontend_root while anchoring outdir at project."""
+    frontend = tmp_path / "frontend"
+    (frontend / "src").mkdir(parents=True)
+    (frontend / "public").mkdir(parents=True)
+    pkg_dir = frontend / "node_modules" / "pkg"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "package.json").write_text('{"name":"pkg","type":"module","main":"index.js"}\n', encoding="utf-8")
+    (pkg_dir / "index.js").write_text('export const label = "from-frontend-node-modules";\n', encoding="utf-8")
+    (frontend / "src" / "main.ts").write_text(
+        'import { label } from "pkg";\ndocument.body.dataset.label = label;\n',
+        encoding="utf-8",
+    )
+    (frontend / "public" / "logo.txt").write_text("frontend-logo\n", encoding="utf-8")
+    (tmp_path / "public").mkdir()
+    (tmp_path / "public" / "root-only.txt").write_text("ignored\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.vertebra]\nfrontend_root = "frontend"\nentry = "src/main.ts"\noutdir = "dist"\nprecompress = false\n',
+        encoding="utf-8",
+    )
+
+    output = export_static_spa(tmp_path, BuildConfig.load(tmp_path))
+
+    assert output == (tmp_path / "dist").resolve()
+    assert not (frontend / "dist").exists()
+    assert (output / "logo.txt").read_text(encoding="utf-8") == "frontend-logo\n"
+    assert not (output / "root-only.txt").exists()
+    entry_bundle = next(path for path in output.glob("main-*.js") if path.suffix == ".js")
+    assert "from-frontend-node-modules" in entry_bundle.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+@pytest.mark.parametrize(
+    ("title", "root_id", "expected_title", "expected_root"),
+    [
+        ("Vertebra", "app", "<title>Vertebra</title>", '<div id="app"></div>'),
+        (
+            'Portal <script>&"Docs"',
+            "root",
+            '<title>Portal &lt;script&gt;&amp;"Docs"</title>',
+            '<div id="root"></div>',
+        ),
+    ],
+)
+def test_static_export_default_shell_escapes_title_and_renders_root_id(
+    tmp_path: Path,
+    title: str,
+    root_id: str,
+    expected_title: str,
+    expected_root: str,
+) -> None:
+    """Default HTML shell escapes HTML metacharacters in title and renders the configured root_id."""
+    _project(tmp_path)
+    config = BuildConfig(entry="src/main.ts", title=title, root_id=root_id, precompress=False)
+
+    output = export_static_spa(tmp_path, config)
+    index = (output / "index.html").read_text(encoding="utf-8")
+
+    assert expected_title in index
+    assert expected_root in index
+    assert "<script>&" not in index
+    if title == "Vertebra" and root_id == "app":
+        assert index.startswith('<!doctype html>\n<html lang="en">\n  <head>\n')
+        assert index.endswith('  </head>\n  <body>\n    <div id="app"></div>\n  </body>\n</html>\n')
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+@pytest.mark.parametrize("head_close", ["</head>", "</HEAD>", "</Head >"])
+@pytest.mark.parametrize("development", [False, True])
+def test_static_export_custom_html_template_injects_scripts_before_closing_head(
+    tmp_path: Path,
+    head_close: str,
+    development: bool,
+) -> None:
+    """Custom html_template preserves markup verbatim and injects config, SRI tags, and optional HMR before </head>."""
+    frontend = tmp_path / "frontend"
+    (frontend / "src").mkdir(parents=True)
+    (frontend / "src" / "main.ts").write_text('document.body.dataset.custom = "ok";\n', encoding="utf-8")
+    template_content = (
+        "<!doctype html>\n"
+        '<html lang="en">\n'
+        "  <head>\n"
+        '    <meta charset="utf-8">\n'
+        '    <meta name="theme-color" content="#102030">\n'
+        '    <link rel="preconnect" href="https://fonts.example.test">\n'
+        "    <title>Custom Portal</title>\n"
+        f"  {head_close}\n"
+        '  <body class="dark-theme" data-shell="custom">\n'
+        '    <main id="mount-point">Loading</main>\n'
+        "  </body>\n"
+        "</html>\n"
+    )
+    (frontend / "shell.html").write_text(template_content, encoding="utf-8")
+    config = BuildConfig(
+        frontend_root="frontend",
+        entry="src/main.ts",
+        html_template="shell.html",
+        precompress=False,
+    )
+
+    output = export_static_spa(tmp_path, config, development=development)
+    index = (output / "index.html").read_text(encoding="utf-8")
+
+    assert "<title>Custom Portal</title>" in index
+    assert '<meta name="theme-color" content="#102030">' in index
+    assert '<link rel="preconnect" href="https://fonts.example.test">' in index
+    assert '<body class="dark-theme" data-shell="custom">' in index
+    assert '<main id="mount-point">Loading</main>' in index
+    assert '<div id="app"></div>' not in index
+
+    config_pos = index.index('<script src="./vertebra-config.js"></script>')
+    entry_match = re.search(
+        r'<script type="module" src="\./main-[a-z0-9]{8}\.js" integrity="sha384-[^"]+" crossorigin="anonymous"></script>',
+        index,
+    )
+    assert entry_match is not None
+    head_close_pos = index.index(head_close)
+    assert config_pos < entry_match.start() < head_close_pos
+
+    if development:
+        hmr_pos = index.index('<script type="module" src="./vertebra-hmr.js"></script>')
+        assert entry_match.end() <= hmr_pos < head_close_pos
+    else:
+        assert "vertebra-hmr.js" not in index
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_rejects_invalid_html_template_without_clobbering_previous_output(tmp_path: Path) -> None:
+    """Missing </head>, missing template file, and symlinked template raise ValueError before publishing."""
+    _project(tmp_path)
+    base_config = BuildConfig(entry="src/main.ts", precompress=False)
+    output = export_static_spa(tmp_path, base_config)
+    previous_index = (output / "index.html").read_bytes()
+
+    (tmp_path / "no-head.html").write_text(
+        "<!doctype html><html><body><div id='app'></div></body></html>\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="closing </head> tag"):
+        export_static_spa(tmp_path, BuildConfig(entry="src/main.ts", html_template="no-head.html", precompress=False))
+    assert (output / "index.html").read_bytes() == previous_index
+
+    with pytest.raises(ValueError, match="does not exist"):
+        export_static_spa(tmp_path, BuildConfig(entry="src/main.ts", html_template="missing.html", precompress=False))
+    assert (output / "index.html").read_bytes() == previous_index
+
+    external_template = tmp_path / "real.html"
+    external_template.write_text("<html><head></head><body></body></html>\n", encoding="utf-8")
+    (tmp_path / "link.html").symlink_to(external_template)
+    with pytest.raises(ValueError, match="symbolic link"):
+        export_static_spa(tmp_path, BuildConfig(entry="src/main.ts", html_template="link.html", precompress=False))
+    assert (output / "index.html").read_bytes() == previous_index
+
+
+@pytest.mark.parametrize(
+    ("outdir", "html_template"),
+    [
+        ("frontend", None),
+        ("frontend/node_modules", None),
+        ("frontend/node_modules/cache", None),
+        ("frontend/templates", "templates/index.html"),
+    ],
+)
+def test_static_export_rejects_outdir_colliding_with_frontend_root_or_protected_paths(
+    tmp_path: Path,
+    outdir: str,
+    html_template: str | None,
+) -> None:
+    """Output directories colliding with frontend_root, frontend_root/node_modules, or html_template raise ValueError."""
+    frontend = tmp_path / "frontend"
+    (frontend / "src").mkdir(parents=True)
+    (frontend / "src" / "main.ts").write_text('console.log("hi");\n', encoding="utf-8")
+    if html_template is not None:
+        tpl_path = frontend / html_template
+        tpl_path.parent.mkdir(parents=True, exist_ok=True)
+        tpl_path.write_text("<html><head></head><body></body></html>\n", encoding="utf-8")
+
+    config = BuildConfig(
+        frontend_root="frontend",
+        entry="src/main.ts",
+        outdir=outdir,
+        html_template=html_template,
+        precompress=False,
+    )
+    with pytest.raises(ValueError, match="dedicated to the build"):
+        export_static_spa(tmp_path, config)
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_bundles_dedicated_worker_with_wasm_sdk_url_rewrite_sri_and_precompress(
+    tmp_path: Path,
+) -> None:
+    """Dedicated worker bundles as ESM with WASM, @vertebra/client, rewritten browser URL, SRI, and precompression."""
+    pytest.importorskip("vertebra._bundler")
+    _project(
+        tmp_path,
+        """\
+entry = "src/main.ts"
+
+[[tool.vertebra.entries]]
+src = "src/calc.worker.ts"
+target = "worker"
+""",
+    )
+    src = tmp_path / "src"
+    wasm_bytes = b"\x00asm\x01\x00\x00\x00" + (b"\x00\x01\x02\x03vertebra-wasm-section" * 96)
+    (src / "fixture.wasm").write_bytes(wasm_bytes)
+    (src / "calc.worker.ts").write_text(
+        'import { HttpClient } from "@vertebra/client";\n'
+        'import wasmUrl from "./fixture.wasm";\n'
+        'const banner = "' + "worker-compute-payload " * 120 + '";\n'
+        "self.onmessage = () => {\n"
+        '  const client = new HttpClient({ baseURL: "https://api.example.test" });\n'
+        "  self.postMessage({ banner, wasmUrl, hasClient: client instanceof HttpClient });\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (src / "main.ts").write_text(
+        'const worker = new Worker(new URL("./calc.worker.ts", import.meta.url), { type: "module" });\n'
+        "globalThis.__VERTEBRA_WORKER__ = worker;\n",
+        encoding="utf-8",
+    )
+
+    output = export_static_spa(tmp_path, BuildConfig.load(tmp_path), development=False)
+
+    worker_files = [path for path in output.glob("calc.worker-*.js") if path.suffix == ".js"]
+    assert len(worker_files) == 1
+    worker_file = worker_files[0]
+    worker_rel = worker_file.relative_to(output).as_posix()
+    assert re.fullmatch(r"calc\.worker-[0-9a-f]{8}\.js", worker_rel)
+    assert is_fingerprinted_asset(worker_rel)
+
+    worker_code = worker_file.read_text(encoding="utf-8")
+    assert "@vertebra/client" not in worker_code
+    assert "/__vertebra/hmr" not in worker_code
+
+    wasm_files = [path for path in output.glob("fixture-*.wasm") if path.suffix == ".wasm"]
+    assert len(wasm_files) == 1
+    wasm_file = wasm_files[0]
+    wasm_rel = wasm_file.relative_to(output).as_posix()
+    assert wasm_file.read_bytes() == wasm_bytes
+    assert f"./{wasm_rel}" in worker_code
+
+    main_file = next(path for path in output.glob("main-*.js") if path.suffix == ".js")
+    main_code = main_file.read_text(encoding="utf-8")
+    assert "./calc.worker.ts" not in main_code
+    assert (
+        f'new URL("./{worker_rel}",import.meta.url)' in main_code
+        or f'new URL("./{worker_rel}", import.meta.url)' in main_code
+    )
+
+    index_html = (output / "index.html").read_text(encoding="utf-8")
+    assert worker_rel not in index_html
+
+    manifest = decode_json((output / "manifest.json").read_bytes())
+    assert worker_rel in manifest
+    worker_manifest = manifest[worker_rel]
+    expected_sri = "sha384-" + base64.b64encode(hashlib.sha384(worker_file.read_bytes()).digest()).decode("ascii")
+    assert worker_manifest["file"] == worker_rel
+    assert worker_manifest["src"] == "src/calc.worker.ts"
+    assert worker_manifest["isEntry"] is False
+    assert worker_manifest["assets"] == [wasm_rel]
+    assert worker_manifest["integrity"] == expected_sri
+
+    owned = decode_json((output / _OWNERSHIP_FILE).read_bytes())["paths"]
+    assert worker_rel in owned
+    assert wasm_rel in owned
+    for suffix in _SIBLINGS:
+        assert (output / f"{worker_rel}{suffix}").is_file()
+        assert f"{worker_rel}{suffix}" in owned
+        assert (output / f"{wasm_rel}{suffix}").is_file()
+        assert f"{wasm_rel}{suffix}" in owned
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_worker_explicit_output_aligns_with_cross_origin_isolation_and_skips_hmr(
+    tmp_path: Path,
+) -> None:
+    """Explicit worker output emits unhashed path aligned with CrossOriginIsolationPolicy and never injects HMR."""
+    _project(
+        tmp_path,
+        """\
+entry = "src/main.ts"
+asset_base_url = "/lab/"
+precompress = false
+
+[[tool.vertebra.entries]]
+src = "src/calc.worker.ts"
+target = "worker"
+output = "worker.js"
+""",
+    )
+    src = tmp_path / "src"
+    (src / "calc.worker.ts").write_text(
+        "self.onmessage = (event) => self.postMessage({ ok: true, value: event.data });\n",
+        encoding="utf-8",
+    )
+    (src / "main.ts").write_text(
+        'const worker = new Worker(new URL("./calc.worker", import.meta.url), { type: "module" });\n'
+        "globalThis.__VERTEBRA_WORKER__ = worker;\n",
+        encoding="utf-8",
+    )
+
+    policy = CrossOriginIsolationPolicy(
+        mode="require-corp",
+        frontend_prefix="/lab",
+        worker_paths=("/lab/worker.js",),
+    )
+    config = BuildConfig.load(tmp_path)
+
+    dev_out = export_static_spa(tmp_path, config, development=True)
+    worker_file = dev_out / "worker.js"
+    assert worker_file.is_file()
+    worker_code = worker_file.read_text(encoding="utf-8")
+    assert "/__vertebra/hmr" not in worker_code
+    assert "vertebra-hmr.js" not in worker_code
+
+    dev_index = (dev_out / "index.html").read_text(encoding="utf-8")
+    assert "worker.js" not in dev_index
+    assert "vertebra-hmr.js" in dev_index
+
+    main_file = next(path for path in dev_out.glob("main-*.js") if path.suffix == ".js")
+    main_code = main_file.read_text(encoding="utf-8")
+    assert 'new URL("/lab/worker.js", import.meta.url)' in main_code
+    assert "/lab/worker.js" in policy.worker_paths
+
+    manifest = decode_json((dev_out / "manifest.json").read_bytes())
+    assert manifest["worker.js"]["file"] == "worker.js"
+    assert manifest["worker.js"]["isEntry"] is False
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+@pytest.mark.parametrize(
+    ("output_opt", "hash_opt", "expected_pattern", "expected_fingerprinted", "expected_wasm_prefix"),
+    [
+        ("workers/calc.js", True, r"workers/calc-[0-9a-f]{8}\.js", True, "../fixture-"),
+        (None, False, r"calc\.worker\.js", False, "./fixture-"),
+    ],
+)
+def test_static_export_worker_hashing_and_nested_relative_wasm_public_path(
+    tmp_path: Path,
+    output_opt: str | None,
+    hash_opt: bool,
+    expected_pattern: str,
+    expected_fingerprinted: bool,
+    expected_wasm_prefix: str,
+) -> None:
+    """Explicit hash flags control fingerprinting and nested workers use relative ../ publicPath for root WASM."""
+    _project(tmp_path, 'entry = "src/main.ts"\nprecompress = false')
+    src = tmp_path / "src"
+    (src / "fixture.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+    (src / "calc.worker.ts").write_text(
+        'import wasmUrl from "./fixture.wasm";\nself.onmessage = () => self.postMessage(wasmUrl);\n',
+        encoding="utf-8",
+    )
+    (src / "main.ts").write_text(
+        'globalThis.__W__ = new Worker(new URL("./calc.worker.ts", import.meta.url), { type: "module" });\n',
+        encoding="utf-8",
+    )
+    config = BuildConfig(
+        entry="src/main.ts",
+        precompress=False,
+        entry_configs=(BuildEntryConfig(src="src/calc.worker.ts", target="worker", output=output_opt, hash=hash_opt),),
+    )
+
+    output = export_static_spa(tmp_path, config)
+    manifest = decode_json((output / "manifest.json").read_bytes())
+    worker_keys = [key for key, item in manifest.items() if item.get("src") == "src/calc.worker.ts"]
+    assert len(worker_keys) == 1
+    worker_rel = worker_keys[0]
+    assert re.fullmatch(expected_pattern, worker_rel)
+    assert is_fingerprinted_asset(worker_rel) is expected_fingerprinted
+
+    worker_code = (output / worker_rel).read_text(encoding="utf-8")
+    assert expected_wasm_prefix in worker_code
+    wasm_rel = manifest[worker_rel]["assets"][0]
+    assert (output / wasm_rel).is_file()
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+@pytest.mark.parametrize("reserved", ["index.html", "manifest.json", "vertebra-config.js", "vertebra-hmr.js"])
+def test_static_export_rejects_worker_colliding_with_reserved_files(tmp_path: Path, reserved: str) -> None:
+    """Worker output targeting a reserved build artifact raises ValueError."""
+    _project(tmp_path)
+    (tmp_path / "src" / "calc.worker.ts").write_text("self.onmessage = () => {};\n", encoding="utf-8")
+    config = BuildConfig(
+        entry="src/main.ts",
+        precompress=False,
+        entry_configs=(BuildEntryConfig(src="src/calc.worker.ts", target="worker", output=reserved),),
+    )
+
+    with pytest.raises(ValueError, match=f"collides with a reserved build file: {re.escape(reserved)}"):
+        export_static_spa(tmp_path, config)
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_rejects_worker_collisions_and_deduplicates_identical_wasm(tmp_path: Path) -> None:
+    """Worker collisions with browser outputs, mismatched WASM, or public files raise ValueError; identical WASM deduplicates."""
+    _project(tmp_path, 'entry = "src/main.ts"\nprecompress = false')
+    src = tmp_path / "src"
+    wasm_bytes = b"\x00asm\x01\x00\x00\x00shared-bytes"
+    (src / "fixture.wasm").write_bytes(wasm_bytes)
+    (src / "main.ts").write_text(
+        'import wasmUrl from "./fixture.wasm";\n'
+        "globalThis.__MAIN_WASM__ = wasmUrl;\n"
+        'globalThis.__W__ = new Worker(new URL("./calc.worker.ts", import.meta.url), { type: "module" });\n',
+        encoding="utf-8",
+    )
+    (src / "calc.worker.ts").write_text(
+        'import wasmUrl from "./fixture.wasm";\nself.onmessage = () => self.postMessage(wasmUrl);\n',
+        encoding="utf-8",
+    )
+
+    shared_config = BuildConfig(
+        entry="src/main.ts",
+        precompress=False,
+        entry_configs=(BuildEntryConfig(src="src/calc.worker.ts", target="worker", output="worker.js"),),
+    )
+    shared_out = export_static_spa(tmp_path, shared_config)
+    wasm_files = list(shared_out.glob("fixture-*.wasm"))
+    assert len(wasm_files) == 1
+    assert wasm_files[0].read_bytes() == wasm_bytes
+    manifest = decode_json((shared_out / "manifest.json").read_bytes())
+    main_key = next(key for key, item in manifest.items() if item["isEntry"])
+    assert manifest[main_key]["assets"] == [wasm_files[0].name]
+    assert manifest["worker.js"]["assets"] == [wasm_files[0].name]
+
+    (tmp_path / "public").mkdir()
+    (tmp_path / "public" / "worker.js").write_text("console.log('public collision');\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="collides with a generated output: worker.js"):
+        export_static_spa(tmp_path, shared_config)
+    (tmp_path / "public" / "worker.js").unlink()
+
+    (src / "static_main.ts").write_text('document.body.dataset.ready = "static";\n', encoding="utf-8")
+    browser_only = export_static_spa(tmp_path, BuildConfig(entry="src/static_main.ts", precompress=False))
+    main_bundle_name = next(path.name for path in browser_only.glob("static_main-*.js") if path.suffix == ".js")
+    browser_collision = BuildConfig(
+        entry="src/static_main.ts",
+        precompress=False,
+        entry_configs=(BuildEntryConfig(src="src/calc.worker.ts", target="worker", output=main_bundle_name),),
+    )
+    with pytest.raises(ValueError, match=f"collides with another generated output: {re.escape(main_bundle_name)}"):
+        export_static_spa(tmp_path, browser_collision)
+
+    missing_worker = BuildConfig(
+        entry="src/static_main.ts",
+        precompress=False,
+        entry_configs=(BuildEntryConfig(src="src/missing.worker.ts", target="worker"),),
+    )
+    with pytest.raises(ValueError, match="worker entry must be an existing JS or TS module"):
+        export_static_spa(tmp_path, missing_worker)
+
+    stage = tmp_path / "stage-collision"
+    worker_stage = tmp_path / "worker-stage"
+    stage.mkdir()
+    worker_stage.mkdir()
+    (worker_stage / "calc.worker.js").write_text("export {};\n", encoding="utf-8")
+    (worker_stage / "fixture-deadbeef.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00worker-v2")
+    (stage / "fixture-deadbeef.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00browser-v1")
+    compiled = _CompiledWorker(
+        cfg=BuildEntryConfig(src="src/calc.worker.ts", target="worker", output="worker.js"),
+        rel_path="worker.js",
+        worker_stage=worker_stage,
+        entry_file="calc.worker.js",
+        asset_files=("fixture-deadbeef.wasm",),
+    )
+    with pytest.raises(ValueError, match="collides with another generated output: fixture-deadbeef.wasm"):
+        _stage_worker(compiled, stage)

@@ -6,7 +6,7 @@ title: "Remove verified Rust dead code in databricks, db2, and mssql crates"
 description: "Delete unused BinaryWriter.write_set_begin, BinaryReader.read_set_begin, UpstreamRowStream.with_columns, and bulk_load_batches."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: static_validation
 depends_on: []
@@ -42,6 +42,8 @@ tags:
   - dead-code
   - rust
   - database
+completed_at: 2026-12-09T23:36:30Z
+blocked_reason: null
 ---
 
 # Task t03: Remove Rust Dead Code in Databricks, DB2, and MSSQL Crates

@@ -1461,3 +1461,54 @@ async def test_proxy_async_driver_contended_sync_shm_broker_does_not_block_event
         await double_proxy.close()
         await double_provider.close()
         await double_upstream_cfg.close_pool()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("replica_owner", ["local", "wrapped", "none"])
+async def test_proxy_config_replica_properties_and_routing_local_vs_wrapped(
+    mode: Literal["sync", "async"],
+    replica_owner: Literal["local", "wrapped", "none"],
+) -> None:
+    """Proxy configs forward replica properties and session/connection routing for local and wrapped replicas."""
+    if mode == "sync":
+        replica_inner: Any = make_sync_items_config(bind_key="ro_sync", seed_rows=[(7, "replica-sync")])
+        primary_inner: Any = SQLiteSyncConfig(
+            path=":memory:",
+            bind_key="rw_sync",
+            share_pool=False,
+            replicas=[replica_inner] if replica_owner == "wrapped" else None,
+        )
+        local_replicas: Any = [ProxySyncConfig(replica_inner, is_replica=True)] if replica_owner == "local" else None
+        proxy: Any = ProxySyncConfig(primary_inner, replicas=local_replicas)
+    else:
+        replica_inner = await make_async_items_config(bind_key="ro_async", seed_rows=[(7, "replica-async")])
+        primary_inner = SQLiteAsyncConfig(
+            path=":memory:",
+            bind_key="rw_async",
+            share_pool=False,
+            replicas=[replica_inner] if replica_owner == "wrapped" else None,
+        )
+        local_replicas = [ProxyAsyncConfig(replica_inner, is_replica=True)] if replica_owner == "local" else None
+        proxy = ProxyAsyncConfig(primary_inner, replicas=local_replicas)
+
+    try:
+        expect_replicas = replica_owner != "none"
+        assert proxy.has_replicas is expect_replicas
+        assert proxy.supports_read_routing is (True if expect_replicas else primary_inner.supports_read_routing)
+        if expect_replicas:
+            assert "default" in proxy.replica_groups
+            async with enter_context(mode, proxy.provide_replica_session()) as replica_session:
+                expected_name = "replica-sync" if mode == "sync" else "replica-async"
+                assert (
+                    await settle(mode, replica_session.select_value("SELECT name FROM items WHERE id = ?", 7))
+                    == expected_name
+                )
+            async with enter_context(mode, proxy.provide_replica_connection()) as replica_conn:
+                assert replica_conn is not None
+            assert proxy.provide_routing_session() is not None
+        else:
+            assert not proxy.replica_groups
+    finally:
+        await settle(mode, primary_inner.close_pool())
+        await settle(mode, replica_inner.close_pool())

@@ -6,7 +6,7 @@ title: "Remove verified Rust dead code in mongodb and sybase crates"
 description: "Delete unused raw_bson_ref_to_py, bson_to_py, open_sybase_shm_writer, and TokenStreamReader.packet_stream_mut."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: static_validation
 depends_on: []
@@ -42,6 +42,8 @@ tags:
   - rust
   - mongodb
   - sybase
+completed_at: 2026-12-09T23:33:43Z
+blocked_reason: null
 ---
 
 # Task t04: Remove Rust Dead Code in MongoDB and Sybase Crates

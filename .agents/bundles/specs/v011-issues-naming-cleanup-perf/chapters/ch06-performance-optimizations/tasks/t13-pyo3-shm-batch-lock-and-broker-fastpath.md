@@ -6,7 +6,7 @@ title: "Hoist SHM_RESPONSE_LOCK once per batch and try lock-free LeaseBroker che
 description: "Pre-extract batch items before acquiring SHM_RESPONSE_LOCK once in submit_batch_raw and attempt lock-free try_acquire/try_acquire_in before Arc.clone and py.detach in LeaseBroker."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -47,6 +47,8 @@ tags:
   - shm
   - broker
   - rust
+completed_at: 2026-12-10T00:55:51Z
+blocked_reason: null
 ---
 
 # Task t13: Hoist `SHM_RESPONSE_LOCK` Once per Batch and Try Lock-Free `LeaseBroker` Checkout

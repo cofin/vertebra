@@ -1089,6 +1089,96 @@ def test_make_host_binder_chained_base_slots_post_bind_and_missing_dep(
         cycle_getattr("A")
 
 
+@pytest.mark.parametrize(
+    ("positional_args", "keyword_args", "expected_fields"),
+    [
+        pytest.param(
+            (object, "pkg.mod", "Base", "pkg-dist", None, ("a",), "Custom doc"),
+            {
+                "impl_cls": object,
+                "host_module": "pkg.mod",
+                "host_attr": "Base",
+                "package": "pkg-dist",
+                "base_name": None,
+                "slots": ("a",),
+                "doc": "Custom doc",
+            },
+            {
+                "impl_cls": object,
+                "host_module": "pkg.mod",
+                "host_attr": "Base",
+                "package": "pkg-dist",
+                "base_name": None,
+                "slots": ("a",),
+                "doc": "Custom doc",
+                "post_bind": None,
+            },
+            id="host-module-and-attr",
+        ),
+        pytest.param(
+            (object, None, None, None, "Primary"),
+            {
+                "impl_cls": object,
+                "base_name": "Primary",
+            },
+            {
+                "impl_cls": object,
+                "host_module": None,
+                "host_attr": None,
+                "package": None,
+                "base_name": "Primary",
+                "slots": None,
+                "doc": None,
+                "post_bind": None,
+            },
+            id="base-name-only",
+        ),
+    ],
+)
+def test_host_binding_spec_is_frozen_msgspec_struct(
+    positional_args: tuple[Any, ...],
+    keyword_args: dict[str, Any],
+    expected_fields: dict[str, Any],
+) -> None:
+    """Verify HostBindingSpec is a frozen msgspec.Struct preserving positional and keyword fields."""
+    positional = HostBindingSpec(*positional_args)
+    keyword = HostBindingSpec(**keyword_args)
+
+    assert isinstance(positional, msgspec.Struct)
+    assert positional == keyword
+    for attr_name, expected_value in expected_fields.items():
+        assert getattr(positional, attr_name) == expected_value
+
+    with pytest.raises(AttributeError):
+        cast("Any", positional).host_module = "mutated.mod"
+
+
+@pytest.mark.parametrize(
+    ("host_module", "host_attr", "base_name", "match"),
+    [
+        pytest.param("pkg.mod", None, None, "both be set or both be None", id="only-host-module"),
+        pytest.param(None, "Base", None, "both be set or both be None", id="only-host-attr"),
+        pytest.param("pkg.mod", None, "Primary", "both be set or both be None", id="half-host-with-base-name"),
+        pytest.param(None, None, None, "Specify exactly one", id="no-source"),
+        pytest.param("pkg.mod", "Base", "Primary", "Specify exactly one", id="both-sources"),
+    ],
+)
+def test_host_binding_spec_rejects_invalid_source_combinations(
+    host_module: str | None,
+    host_attr: str | None,
+    base_name: str | None,
+    match: str,
+) -> None:
+    """Verify HostBindingSpec __post_init__ rejects half-populated or ambiguous base sources."""
+    with pytest.raises(ValueError, match=match):
+        HostBindingSpec(
+            impl_cls=object,
+            host_module=host_module,
+            host_attr=host_attr,
+            base_name=base_name,
+        )
+
+
 class _IndexedAuditBase(DeclarativeBase):
     pass
 

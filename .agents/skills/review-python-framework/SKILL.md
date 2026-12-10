@@ -9,7 +9,7 @@ description: Use when reviewing Python framework architecture, server runners, L
 - **Structs**: Config, metadata, and wire frames are `msgspec.Struct(..., frozen=True, gc=False)` (`PY-04`).
 - **Serializers**: JSON serialization routes through `vertebra.utils.serializers` (`PY-05`).
 - **Imports**: Top-level grouped imports; public `vertebra.typing` shim only (never `vertebra._typing`); cached `vertebra.utils.module_loader` (`import_optional`, `ensure_module`) instead of raw `importlib.import_module`; PEP 562 lazy loading in packages (`PY-01`, `PY-06`, `PY-08`).
-- **Suppressions**: Respect `FP-PY-01`..`FP-PY-03` in the shared catalog.
+- **Suppressions**: Respect `FP-PY-07`..`FP-PY-09` in the shared catalog.
 <!-- truth: end -->
 
 # Python Framework Review (`review-python-framework`)
@@ -43,9 +43,9 @@ description: Use when reviewing Python framework architecture, server runners, L
 
 Shared catalog: [`false-positive-suppressions.md`](../review-core/references/false-positive-suppressions.md).
 
-- `FP-PY-01`: Absence of inline comments in Python
-- `FP-PY-02`: PEP 562 lazy attribute loading
-- `FP-PY-03`: ASGI direct send optimization
+- `FP-PY-07`: Absence of inline comments in Python
+- `FP-PY-08`: PEP 562 lazy attribute loading
+- `FP-PY-09`: ASGI direct send optimization
 
 ## Focused Commands
 

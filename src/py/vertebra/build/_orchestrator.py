@@ -208,15 +208,20 @@ class BuildOrchestrator:
         resolved_entries = self.config.resolved_entries
         if not resolved_entries:
             return
-        primary_entry = str(self.project_dir / resolved_entries[0].src)
+        frontend_root = self.config.resolve_frontend_root(self.project_dir)
+        resolved_entry_paths = [
+            self.config.resolve_frontend_path(self.project_dir, item.src, field_name="entry src")
+            for item in resolved_entries
+        ]
+        primary_entry = str(resolved_entry_paths[0])
         entry_specs = [
             bundler_mod.BundleEntrySpec(
-                entry=str(self.project_dir / item.src),
+                entry=str(entry_path),
                 target=item.target,
                 output_name=item.output,
                 hash=bool(item.hash) if item.hash is not None else False,
             )
-            for item in resolved_entries
+            for item, entry_path in zip(resolved_entries, resolved_entry_paths, strict=True)
         ]
         bundle_config = bundler_mod.BundleConfig(
             entry=primary_entry,
@@ -228,14 +233,21 @@ class BuildOrchestrator:
         dev_config = None
         if dev:
             roots: set[Path] = {
-                self.project_dir / "src",
-                *((self.project_dir / item.src).parent for item in resolved_entries),
+                frontend_root / "src",
+                *(entry_path.parent for entry_path in resolved_entry_paths),
             }
+            if self.config.html_template is not None:
+                template_path = self.config.resolve_frontend_path(
+                    self.project_dir,
+                    self.config.html_template,
+                    field_name="html_template",
+                )
+                roots.add(template_path.parent)
             if self._frontend_base is not None:
-                roots.add(self.project_dir / "public")
+                roots.add(frontend_root / "public")
             watch_dirs = sorted(str(directory) for directory in roots if directory.is_dir())
             if not watch_dirs:
-                watch_dirs = [str(self.project_dir / "src")]
+                watch_dirs = [str(frontend_root / "src")]
             dev_config = bundler_mod.BundleDevConfig(
                 entry=primary_entry,
                 watch_dirs=watch_dirs,
@@ -304,18 +316,20 @@ class BuildOrchestrator:
             self._dev_watch_thread.start()
 
     def _run_vite(self, *, dev: bool) -> None:
+        frontend_root = self.config.resolve_frontend_root(self.project_dir)
         if dev:
-            self._vite_server = DevServerProcess(self.project_dir, self._dev_port or 5173, base=self._frontend_base)
+            self._vite_server = DevServerProcess(frontend_root, self._dev_port or 5173, base=self._frontend_base)
             self._vite_server.start()
             if self._frontend_base is None:
                 os.environ["VERTEBRA_VITE_PROXY"] = self._vite_server.proxy_url
             atexit.register(self.stop)
         else:
-            run_vite_build(self.project_dir)
+            run_vite_build(frontend_root)
 
     def _resolve_js_deps(self) -> None:
-        lockfile = self.project_dir / "vertebra-js.lock"
-        if lockfile.is_file() and not (self.project_dir / "node_modules").is_dir():
+        frontend_root = self.config.resolve_frontend_root(self.project_dir)
+        lockfile = frontend_root / "vertebra-js.lock"
+        if lockfile.is_file() and not (frontend_root / "node_modules").is_dir():
             install_js_dependencies(self.project_dir, frozen=True, offline=True)
             return
         vertebra_dir = self.project_dir / ".vertebra"

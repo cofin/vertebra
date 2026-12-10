@@ -1,7 +1,7 @@
 """Tests for vertebra.server._handler_spec compilation, argument resolution, DI, and guards."""
 
 from collections.abc import AsyncIterator, Callable, Iterator
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import msgspec
 import pytest
@@ -9,7 +9,16 @@ import pytest
 from tests.unit.server._server_doubles import _dispatch_collect, _make_request
 from vertebra._vertebra import Request
 from vertebra.framework._app import Vertebra
-from vertebra.framework._router import Controller, Router, get, handler_id, post
+from vertebra.framework._exceptions import NotFoundException
+from vertebra.framework._router import (
+    Controller,
+    ParamSpec,
+    Router,
+    _compile_path_extractor,
+    get,
+    handler_id,
+    post,
+)
 from vertebra.framework.di import (
     Dependency,
     DIRegistrationError,
@@ -20,13 +29,16 @@ from vertebra.framework.di import (
 from vertebra.framework.params import (
     FromCookie,
     FromHeader,
+    FromPath,
     FromQuery,
     HeaderParameter,
     JSONBody,
     MsgPackBody,
     ParamConflictError,
+    ParamValidationError,
     QueryParameter,
     RequestBody,
+    SkipValidation,
 )
 from vertebra.framework.security import Principal, SecurityContext, requires_role
 from vertebra.server._dispatch import partition_batch
@@ -661,3 +673,218 @@ def test_dispatch_sync_fast_path_vs_provider_async_and_sync_to_thread_promotion(
         {"val": "threaded-val"},
         {"val": "async-val"},
     ]
+
+
+class _PathParamsStubRequest:
+    """Minimal request double for verifying zero-copy path_params identity reuse."""
+
+    def __init__(self, path: str, path_params: dict[str, str]) -> None:
+        self.path = path
+        self.path_params = path_params
+
+
+def _make_routed_request(
+    *,
+    handler_id: int = 1,
+    request_id: int = 1,
+    method: str = "GET",
+    path: str = "/test",
+    headers: dict[str, str] | None = None,
+    query: str | None = None,
+    path_params: dict[str, str] | None = None,
+) -> Request:
+    """Build a native Request carrying explicit path_params via Request.from_parts."""
+    full_path = f"{path}?{query}" if query else path
+    header_pairs = list(headers.items()) if headers else None
+    return Request.from_parts(
+        method,
+        full_path,
+        request_id=request_id,
+        handler_id=handler_id,
+        headers=header_pairs,
+        path_params=path_params,
+    )
+
+
+def test_flat_invoker_positional_single_multi_and_sequence_query() -> None:
+    """Compiled flat invokers execute single-param, multi-param, and sequence query handlers with exact errors."""
+
+    @get("/single")
+    def single(limit: FromQuery[int]) -> dict[str, int]:
+        return {"limit": limit}
+
+    @get("/items/{item_id:int}")
+    def typed_multi(
+        item_id: FromPath[int],
+        q: FromQuery[str] = "all",
+        x_tenant: FromHeader[str] = "public",
+    ) -> dict[str, Any]:
+        return {"item_id": item_id, "q": q, "tenant": x_tenant}
+
+    @get("/raw/{item_id}")
+    def untyped_int(item_id: FromPath[int]) -> dict[str, int]:
+        return {"item_id": item_id}
+
+    @get("/search")
+    def search(tags: FromQuery[list[str]], page: FromQuery[int] = 1) -> dict[str, Any]:
+        return {"tags": tags, "page": page}
+
+    app = Vertebra(route_handlers=[single, typed_multi, untyped_int, search])
+    compiled = compile_handler_table(app._handlers)
+
+    single_hid = handler_id("GET", "/single")
+    multi_hid = handler_id("GET", "/items/{item_id:int}")
+    raw_hid = handler_id("GET", "/raw/{item_id}")
+    search_hid = handler_id("GET", "/search")
+
+    assert compiled[single_hid].invoker is not None
+    assert compiled[multi_hid].invoker is not None
+    assert compiled[raw_hid].invoker is not None
+    assert compiled[search_hid].invoker is not None
+
+    with pytest.raises(ParamValidationError):
+        compiled[single_hid].invoker(_make_request(handler_id=single_hid, path="/single", query="limit=bad"))
+
+    with pytest.raises(NotFoundException):
+        compiled[multi_hid].invoker(
+            _make_routed_request(handler_id=multi_hid, path="/items/not-int", path_params={"item_id": "not-int"})
+        )
+
+    with pytest.raises(ParamValidationError):
+        compiled[raw_hid].invoker(
+            _make_routed_request(handler_id=raw_hid, path="/raw/not-int", path_params={"item_id": "not-int"})
+        )
+
+    with pytest.raises(ParamValidationError):
+        compiled[search_hid].invoker(_make_request(handler_id=search_hid, path="/search", query="tags=a&page=bad"))
+
+    batch = [
+        _make_request(handler_id=single_hid, request_id=1, path="/single", query="limit=15"),
+        _make_routed_request(
+            handler_id=multi_hid,
+            request_id=2,
+            path="/items/7",
+            query="q=open",
+            headers={"X-Tenant": "acme"},
+            path_params={"item_id": "7"},
+        ),
+        _make_routed_request(handler_id=raw_hid, request_id=3, path="/raw/42", path_params={"item_id": "42"}),
+        _make_request(
+            handler_id=search_hid,
+            request_id=4,
+            path="/search",
+            query="tags=py&tags=rs&page=2&page=3",
+        ),
+        _make_routed_request(handler_id=multi_hid, request_id=5, path="/items/bad", path_params={"item_id": "bad"}),
+        _make_routed_request(handler_id=raw_hid, request_id=6, path="/raw/bad", path_params={"item_id": "bad"}),
+    ]
+    replies = {r.request_id: r for r in _dispatch_collect(partition_batch(batch, compiled, []))}
+
+    assert replies[1].status == 200
+    assert decode_json(replies[1].body) == {"limit": 15}
+    assert replies[2].status == 200
+    assert decode_json(replies[2].body) == {"item_id": 7, "q": "open", "tenant": "acme"}
+    assert replies[3].status == 200
+    assert decode_json(replies[3].body) == {"item_id": 42}
+    assert replies[4].status == 200
+    assert decode_json(replies[4].body) == {"tags": ["py", "rs"], "page": 3}
+    assert replies[5].status == 404
+    assert replies[6].status == 400
+
+
+def test_flat_invoker_zero_arg_handler_with_layer_parameters_and_fallbacks() -> None:
+    """0-arg handlers with layer parameters and handlers mixing Request/Body/SkipValidation remain intact."""
+
+    @get("/ping")
+    def ping() -> dict[str, bool]:
+        return {"ok": True}
+
+    @post("/mixed")
+    def mixed(
+        request: Request,
+        payload: JSONBody[_OrderInput],
+        note: SkipValidation[FromQuery[str]] = "none",
+    ) -> dict[str, Any]:
+        return {"method": request.method, "sku": payload.sku, "qty": payload.qty, "note": note}
+
+    router = Router(path="/api", route_handlers=[ping], parameters=[HeaderParameter("X-Api-Key", annotation=str)])
+    app = Vertebra(route_handlers=[router, mixed])
+    compiled = compile_handler_table(app._handlers)
+
+    ping_hid = handler_id("GET", "/api/ping")
+    mixed_hid = handler_id("POST", "/mixed")
+    assert compiled[ping_hid].invoker is not None
+
+    with pytest.raises(ParamValidationError):
+        compiled[ping_hid].invoker(_make_request(handler_id=ping_hid, path="/api/ping"))
+
+    batch = [
+        _make_request(
+            handler_id=ping_hid,
+            request_id=1,
+            path="/api/ping",
+            headers={"X-Api-Key": "test-token-placeholder"},
+        ),
+        _make_request(handler_id=ping_hid, request_id=2, path="/api/ping"),
+        _make_request(
+            handler_id=mixed_hid,
+            request_id=3,
+            method="POST",
+            path="/mixed",
+            query="note=hello",
+            body=encode_json_bytes({"sku": "ABC", "qty": 3}),
+        ),
+    ]
+    replies = {r.request_id: r for r in _dispatch_collect(partition_batch(batch, compiled, []))}
+
+    assert replies[1].status == 200
+    assert decode_json(replies[1].body) == {"ok": True}
+    assert replies[2].status == 400
+    assert replies[3].status == 200
+    assert decode_json(replies[3].body) == {"method": "POST", "sku": "ABC", "qty": 3, "note": "hello"}
+
+
+@pytest.mark.parametrize(
+    ("segments", "path", "populated_params", "expected_from_path"),
+    [
+        (
+            ("items", ParamSpec(name="item_id", param_type="str")),
+            "/items/from-path",
+            {"item_id": "from-router"},
+            {"item_id": "from-path"},
+        ),
+        (
+            ("orgs", ParamSpec(name="org_id", param_type="str"), "items", ParamSpec(name="item_id", param_type="str")),
+            "/orgs/acme/items/99",
+            {"org_id": "router-org", "item_id": "router-item"},
+            {"org_id": "acme", "item_id": "99"},
+        ),
+    ],
+    ids=["single_untyped_segment", "multi_untyped_segments"],
+)
+def test_compile_path_extractor_untyped_reuses_path_params_and_falls_back(
+    segments: tuple[str | ParamSpec, ...],
+    path: str,
+    populated_params: dict[str, str],
+    expected_from_path: dict[str, str],
+) -> None:
+    """Untyped path templates return request.path_params directly when complete and fall back to request.path."""
+    extractor = _compile_path_extractor(segments)
+
+    stub = _PathParamsStubRequest(path="/unrelated", path_params=dict(populated_params))
+    reused = extractor(cast("Request", stub))
+    assert reused is stub.path_params
+
+    populated_req = _make_routed_request(path="/unrelated", path_params=populated_params)
+    assert extractor(populated_req) == populated_params
+
+    synthetic_req = _make_request(path=path)
+    assert extractor(synthetic_req) == expected_from_path
+
+    if len(populated_params) > 1:
+        partial_req = _make_routed_request(path=path, path_params={"org_id": "only-one"})
+        assert extractor(partial_req) == expected_from_path
+
+    bad_req = _make_request(path="/wrong/prefix")
+    with pytest.raises(NotFoundException):
+        extractor(bad_req)

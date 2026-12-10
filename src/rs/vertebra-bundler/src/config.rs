@@ -7,9 +7,9 @@ use std::path::{Component, Path, PathBuf};
 /// Validate a bundle entry target string.
 pub(crate) fn validate_entry_target(target: &str) -> std::result::Result<(), String> {
     match target {
-        "browser" | "service-worker" => Ok(()),
+        "browser" | "service-worker" | "worker" => Ok(()),
         other => Err(format!(
-            "Invalid bundle entry target '{other}'; expected 'browser' or 'service-worker'"
+            "Invalid bundle entry target '{other}'; expected 'browser', 'service-worker', or 'worker'"
         )),
     }
 }
@@ -60,7 +60,7 @@ pub struct BundleEntrySpec {
     #[pyo3(get, set)]
     pub entry: String,
 
-    /// Target runtime ("browser" or "service-worker")
+    /// Target runtime ("browser", "service-worker", or "worker")
     #[pyo3(get, set)]
     pub target: String,
 
@@ -293,7 +293,7 @@ pub struct BundleOutput {
     #[pyo3(get)]
     pub is_entry: bool,
 
-    /// Target runtime ("browser" or "service-worker")
+    /// Target runtime ("browser", "service-worker", or "worker")
     #[pyo3(get)]
     pub target: String,
 }
@@ -348,7 +348,48 @@ mod tests {
     fn test_validate_entry_target_and_output_name() {
         assert!(validate_entry_target("browser").is_ok());
         assert!(validate_entry_target("service-worker").is_ok());
-        assert!(validate_entry_target("node").is_err());
+        assert!(validate_entry_target("worker").is_ok());
+
+        let invalid_node = validate_entry_target("node").unwrap_err();
+        assert_eq!(
+            invalid_node,
+            "Invalid bundle entry target 'node'; expected 'browser', 'service-worker', or 'worker'"
+        );
+        let invalid_empty = validate_entry_target("").unwrap_err();
+        assert_eq!(
+            invalid_empty,
+            "Invalid bundle entry target ''; expected 'browser', 'service-worker', or 'worker'"
+        );
+
+        let worker_unhashed = BundleEntrySpec::new(
+            "src/worker.ts".to_string(),
+            "worker".to_string(),
+            Some("worker.js".to_string()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(worker_unhashed.target, "worker");
+        assert!(!worker_unhashed.hash);
+        assert_eq!(worker_unhashed.output_name.as_deref(), Some("worker.js"));
+
+        let worker_hashed = BundleEntrySpec::new(
+            "src/calc.ts".to_string(),
+            "worker".to_string(),
+            Some("workers/calc.js".to_string()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(worker_hashed.target, "worker");
+        assert!(worker_hashed.hash);
+        assert_eq!(
+            worker_hashed.output_name.as_deref(),
+            Some("workers/calc.js")
+        );
+
+        assert!(
+            BundleEntrySpec::new("src/a.ts".to_string(), "node".to_string(), None, false).is_err()
+        );
+        assert!(BundleEntrySpec::new("src/a.ts".to_string(), String::new(), None, false).is_err());
 
         assert!(validate_output_name("sw.js").is_ok());
         assert!(validate_output_name("./sw.js").is_ok());

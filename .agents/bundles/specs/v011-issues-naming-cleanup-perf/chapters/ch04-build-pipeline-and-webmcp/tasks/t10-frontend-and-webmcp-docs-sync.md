@@ -6,7 +6,7 @@ title: "Update frontend guides, TypeScript SDK reference, and OKF bundler knowle
 description: "Document frontend_root, HTML shell template options, dedicated worker targets, and WebMCP server confirmation options across user docs and the OKF frontend domain chapter."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: documentation_validation
 depends_on:
@@ -44,6 +44,8 @@ tags:
   - okf
   - frontend
   - webmcp
+completed_at: 2026-12-09T23:30:01Z
+blocked_reason: null
 ---
 
 # Task t10: Update Frontend Guides, TypeScript SDK Reference, and OKF Bundler Knowledge Chapter

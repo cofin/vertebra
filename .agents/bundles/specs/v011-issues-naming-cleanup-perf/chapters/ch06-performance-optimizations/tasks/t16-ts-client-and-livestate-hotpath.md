@@ -6,7 +6,7 @@ title: "Optimize TypeScript HttpClient requests, batch LiveStateClient clones, a
 description: "Precompute normalized default headers in HttpClient, keep baseURL parsing lazy, use a discriminated PreparedRequest union, skip redundant allocations, fix LiveStateClient snapshot/delta batching, and sync the JS bundle."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -45,6 +45,8 @@ tags:
   - client
   - live-state
   - bundle-sync
+completed_at: 2026-12-10T01:02:16Z
+blocked_reason: null
 ---
 
 # Task t16: Optimize TypeScript `HttpClient` Requests, Batch `LiveStateClient` Clones, and Sync JS Bundle

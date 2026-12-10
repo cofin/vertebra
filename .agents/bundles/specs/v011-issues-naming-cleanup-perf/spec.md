@@ -4,7 +4,7 @@ flow_id: v011-issues-naming-cleanup-perf
 title: "Vertebra v0.11 Issues, Naming Sweep, Deslop & Performance"
 description: "Deliver open GitHub issues #305-#315, clean-break domain naming across Python, Rust, and TypeScript, native SQLSpecPlugin, dead-code and anti-slop cleanup, workspace hygiene, and 14 benchmarked performance improvements."
 status: stable
-state: in_progress
+state: completed
 has_chapters: true
 chapters:
   - ch01-naming-sweep
@@ -13,8 +13,8 @@ chapters:
   - ch04-build-pipeline-and-webmcp
   - ch05-dead-code-deslop-and-hygiene
   - ch06-performance-optimizations
-current_chapter: ch04-build-pipeline-and-webmcp
-current_task: ch04-build-pipeline-and-webmcp:t01
+current_chapter: null
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 2
@@ -233,9 +233,9 @@ Maintainers and SDK users also get uniform domain-role names across Python, Rust
 - [x] ch01-naming-sweep — Clean-break domain naming sweep across Python, Rust, TypeScript, and PY-07 validator (chapters/ch01-naming-sweep/spec.md)
 - [x] ch02-auth-security-sqlspec — Open issues #305 passkey signup, #306 JWT refresh rotation and dual cookie/bearer, and #307 native SQLSpecPlugin (chapters/ch02-auth-security-sqlspec/spec.md)
 - [x] ch03-testing-static-live-wasm — Open issues #315 test client mounts and WebSockets, #308 StaticFilesPlugin and SPAPlugin, #309 LiveStateRoom projection, and #311 WASM exports timeout (chapters/ch03-testing-static-live-wasm/spec.md)
-- [ ] ch04-build-pipeline-and-webmcp — Open issues #314 frontend_root, #312 HTML shell template, #313 Web Worker target, and #310 WebMCP server confirmation loop (chapters/ch04-build-pipeline-and-webmcp/spec.md)
-- [ ] ch05-dead-code-deslop-and-hygiene — Dead code removal, Python/Rust/TS anti-slop cleanup, test hygiene, and .agents/OKF validation sync (chapters/ch05-dead-code-deslop-and-hygiene/spec.md)
-- [ ] ch06-performance-optimizations — Benchmarked Python import-time, Python/TS hot-path, Rust HTTP/SHM, and PyO3 FFI performance improvements (chapters/ch06-performance-optimizations/spec.md)
+- [x] ch04-build-pipeline-and-webmcp — Open issues #314 frontend_root, #312 HTML shell template, #313 Web Worker target, and #310 WebMCP server confirmation loop (chapters/ch04-build-pipeline-and-webmcp/spec.md)
+- [x] ch05-dead-code-deslop-and-hygiene — Dead code removal, Python/Rust/TS anti-slop cleanup, test hygiene, and .agents/OKF validation sync (chapters/ch05-dead-code-deslop-and-hygiene/spec.md)
+- [x] ch06-performance-optimizations — Benchmarked Python import-time, Python/TS hot-path, Rust HTTP/SHM, and PyO3 FFI performance improvements (chapters/ch06-performance-optimizations/spec.md)
 
 ### Verification Commands
 

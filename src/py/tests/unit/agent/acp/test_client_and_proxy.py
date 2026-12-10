@@ -188,7 +188,9 @@ async def test_acp_bridges_agent_to_acp_to_tools_and_a2a() -> None:
                 Message(message_id="m1", role="user", parts=(TextPart(text="via-a2a"),))
             )
             assert task.status.state == "completed"
-            assert task.artifacts[0].parts[0].text == "handled:via-a2a"
+            first_part = task.artifacts[0].parts[0]
+            assert isinstance(first_part, TextPart)
+            assert first_part.text == "handled:via-a2a"
 
 
 @pytest.mark.parametrize(

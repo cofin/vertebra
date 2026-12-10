@@ -92,6 +92,7 @@ class _BaseProxyConfig:
     provider: Any
     bind_key: str | None
     statement_config: Any
+    _replica_groups: dict[str, Any]
     connection_type = _ForwardedConfigTypeAttr("connection_type")
     driver_type = _ForwardedConfigTypeAttr("driver_type")
 
@@ -143,12 +144,12 @@ class _BaseProxyConfig:
     @property
     def has_replicas(self) -> bool:
         """Return whether this proxy or its wrapped configuration owns replica groups."""
-        return bool(getattr(self, "_replica_groups", None)) or bool(getattr(self.config, "has_replicas", False))
+        return bool(self._replica_groups) or bool(getattr(self.config, "has_replicas", False))
 
     @property
     def replica_groups(self) -> Mapping[str, Any]:
         """Return named replica groups from this proxy or the wrapped configuration."""
-        if getattr(self, "_replica_groups", None):
+        if self._replica_groups:
             return cast("Mapping[str, Any]", cast("Any", super()).replica_groups)
         wrapped_groups = getattr(self.config, "replica_groups", None)
         if isinstance(wrapped_groups, Mapping):
@@ -158,7 +159,7 @@ class _BaseProxyConfig:
     @property
     def supports_read_routing(self) -> bool:
         """Return whether replica read routing is available on this proxy or wrapped configuration."""
-        if getattr(self, "_replica_groups", None):
+        if self._replica_groups:
             return True
         return bool(getattr(self.config, "supports_read_routing", False))
 
@@ -177,7 +178,7 @@ class _BaseProxyConfig:
         **kwargs: Any,
     ) -> Any:
         """Provide a replica session from local replica groups or delegate to the wrapped configuration."""
-        if getattr(self, "_replica_groups", None):
+        if self._replica_groups:
             return cast("Any", super()).provide_replica_session(
                 *args,
                 replica_group=replica_group,
@@ -207,7 +208,7 @@ class _BaseProxyConfig:
 
     def provide_replica_connection(self, *args: Any, replica_group: str | None = None, **kwargs: Any) -> Any:
         """Provide a replica connection from local replica groups or delegate to the wrapped configuration."""
-        if getattr(self, "_replica_groups", None):
+        if self._replica_groups:
             return cast("Any", super()).provide_replica_connection(*args, replica_group=replica_group, **kwargs)
         fn = getattr(self.config, "provide_replica_connection", None)
         if callable(fn):
@@ -224,7 +225,7 @@ class _BaseProxyConfig:
         **kwargs: Any,
     ) -> Any:
         """Provide a read/write routing session using proxied replica groups or wrapped configuration."""
-        if getattr(self, "_replica_groups", None) or self.provider is not None or self.broker is not None:
+        if self._replica_groups or self.provider is not None or self.broker is not None:
             return cast("Any", super()).provide_routing_session(
                 *args,
                 replica_group=replica_group,

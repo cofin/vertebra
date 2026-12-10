@@ -302,6 +302,46 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     return delta;
   }
 
+  batchMutate(updates: Partial<TState>, nowMs?: bigint): StateDeltaMessage[] {
+    const keys = Object.keys(updates);
+    if (keys.length === 0) return [];
+    const current: Record<string, unknown> = this.state;
+    const source: Record<string, unknown> = updates;
+    let next: Record<string, unknown> | null = null;
+    const deltas: StateDeltaMessage[] = [];
+    for (const key of keys) {
+      const value = source[key];
+      const fieldId = this.fieldIdFor(key);
+      const ts = this.hlc.tick(nowMs);
+      this.fieldTimestamps.set(fieldId, ts);
+      if (!Object.is(current[key], value)) {
+        next ??= { ...current };
+        next[key] = value;
+      }
+      deltas.push({
+        opcode: StateOpcode.FieldSet,
+        stateId: this.stateId,
+        fieldId,
+        timestampNs: ts,
+        value,
+      });
+    }
+    if (next !== null) {
+      this.state = next as TState;
+    }
+    for (const delta of deltas) {
+      if (this.connected) {
+        this.sendDelta(delta);
+      } else {
+        this.offlineQueue.enqueue(delta);
+      }
+    }
+    if (next !== null) {
+      this.notify();
+    }
+    return deltas;
+  }
+
   applyServerDelta(delta: StateDeltaMessage): boolean {
     if (delta.stateId !== this.stateId) {
       return false;
@@ -309,33 +349,51 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     if (delta.opcode === StateOpcode.BatchPatch) {
       return this.applyBatchPatch(delta);
     }
-    const isSet = delta.opcode === StateOpcode.FieldSet || delta.opcode === StateOpcode.ObjectReplace;
-    if (
-      (isSet || delta.opcode === StateOpcode.FieldDelete) &&
-      delta.fieldId !== undefined &&
-      delta.timestampNs !== undefined
-    ) {
-      const currentTs = this.fieldTimestamps.get(delta.fieldId) ?? 0n;
-      if (delta.timestampNs < currentTs) {
-        return false;
-      }
-      this.hlc.receive(delta.timestampNs);
-      this.fieldTimestamps.set(delta.fieldId, delta.timestampNs);
-      const key = this.fieldIdToKey.get(delta.fieldId);
-      if (key === undefined) return true;
-      if (isSet) {
-        if (Object.is(this.state[key], delta.value)) return true;
-        this.state = { ...this.state, [key]: delta.value };
-      } else {
-        if (!Object.hasOwn(this.state, key)) return true;
-        const nextState = { ...this.state };
-        delete nextState[key];
-        this.state = nextState;
-      }
-      this.notify();
-      return true;
+    if (delta.opcode === StateOpcode.SyncResponse) {
+      return this.applyServerSnapshot(delta, false);
     }
-    return delta.opcode === StateOpcode.SyncResponse && this.applyServerSnapshot(delta, false);
+    const result = this.applySingleDeltaToDraft(delta, null);
+    if (result.next !== null) {
+      this.state = result.next as TState;
+      this.notify();
+    }
+    return result.accepted;
+  }
+
+  applyServerDeltas(deltas: readonly StateDeltaMessage[]): number {
+    let acceptedCount = 0;
+    let next: Record<string, unknown> | null = null;
+    let changed = false;
+
+    for (const delta of deltas) {
+      if (delta.stateId !== this.stateId) continue;
+      if (delta.opcode === StateOpcode.SyncResponse) {
+        if (next !== null) {
+          this.state = next as TState;
+          next = null;
+          changed = true;
+        }
+        const snapshotResult = this.applyServerSnapshotState(delta, false);
+        if (snapshotResult.accepted) acceptedCount++;
+        if (snapshotResult.changed) changed = true;
+        continue;
+      }
+      const result: { accepted: boolean; next: Record<string, unknown> | null } =
+        delta.opcode === StateOpcode.BatchPatch
+          ? this.applyBatchPatchToDraft(delta, next)
+          : this.applySingleDeltaToDraft(delta, next);
+      if (result.accepted) acceptedCount++;
+      next = result.next;
+    }
+
+    if (next !== null) {
+      this.state = next as TState;
+      changed = true;
+    }
+    if (changed) {
+      this.notify();
+    }
+    return acceptedCount;
   }
 
   flushOfflineQueue(): StateDeltaMessage[] {
@@ -389,15 +447,55 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     return fieldId;
   }
 
-  /** Apply every field that passes last-write-wins with one state copy and one notification. */
-  private applyBatchPatch(delta: StateDeltaMessage): boolean {
+  private applySingleDeltaToDraft(
+    delta: StateDeltaMessage,
+    next: Record<string, unknown> | null,
+  ): { accepted: boolean; next: Record<string, unknown> | null } {
+    const isSet = delta.opcode === StateOpcode.FieldSet || delta.opcode === StateOpcode.ObjectReplace;
+    if (
+      !(isSet || delta.opcode === StateOpcode.FieldDelete) ||
+      delta.fieldId === undefined ||
+      delta.timestampNs === undefined
+    ) {
+      return { accepted: false, next };
+    }
+    const currentTs = this.fieldTimestamps.get(delta.fieldId) ?? 0n;
+    if (delta.timestampNs < currentTs) {
+      return { accepted: false, next };
+    }
+    this.hlc.receive(delta.timestampNs);
+    this.fieldTimestamps.set(delta.fieldId, delta.timestampNs);
+    const key = this.fieldIdToKey.get(delta.fieldId);
+    if (key === undefined) {
+      return { accepted: true, next };
+    }
+    const base: Record<string, unknown> = next ?? this.state;
+    if (isSet) {
+      if (Object.is(base[key], delta.value) && Object.hasOwn(base, key)) {
+        return { accepted: true, next };
+      }
+      const draft = next ?? { ...base };
+      draft[key] = delta.value;
+      return { accepted: true, next: draft };
+    }
+    if (!Object.hasOwn(base, key)) {
+      return { accepted: true, next };
+    }
+    const draft = next ?? { ...base };
+    delete draft[key];
+    return { accepted: true, next: draft };
+  }
+
+  private applyBatchPatchToDraft(
+    delta: StateDeltaMessage,
+    next: Record<string, unknown> | null,
+  ): { accepted: boolean; next: Record<string, unknown> | null } {
     const { timestampNs, value } = delta;
     if (timestampNs === undefined || !isFieldRecord(value)) {
-      return false;
+      return { accepted: false, next };
     }
     this.hlc.receive(timestampNs);
-    const current: Record<string, unknown> = this.state;
-    let next: Record<string, unknown> | null = null;
+    let draft = next;
     let accepted = false;
     for (const key of Object.keys(value)) {
       const fieldId = this.fieldIdFor(key);
@@ -405,43 +503,59 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
       this.fieldTimestamps.set(fieldId, timestampNs);
       accepted = true;
       const fieldValue = value[key];
-      if (Object.is(current[key], fieldValue) && Object.hasOwn(current, key)) continue;
-      next ??= { ...current };
-      next[key] = fieldValue;
+      const base: Record<string, unknown> = draft ?? this.state;
+      if (Object.is(base[key], fieldValue) && Object.hasOwn(base, key)) continue;
+      draft ??= { ...base };
+      draft[key] = fieldValue;
     }
-    if (next !== null) {
-      this.state = next as TState;
-      this.notify();
-    }
-    return accepted;
+    return { accepted, next: draft };
   }
 
-  private applyServerSnapshot(delta: StateDeltaMessage, replace: boolean): boolean {
+  /** Apply every field that passes last-write-wins with one state copy and one notification. */
+  private applyBatchPatch(delta: StateDeltaMessage): boolean {
+    const result = this.applyBatchPatchToDraft(delta, null);
+    if (result.next !== null) {
+      this.state = result.next as TState;
+      this.notify();
+    }
+    return result.accepted;
+  }
+
+  private applyServerSnapshotState(
+    delta: StateDeltaMessage,
+    replace: boolean,
+  ): { accepted: boolean; changed: boolean } {
     if (delta.stateId !== this.stateId || !isFieldRecord(delta.value)) {
-      return false;
+      return { accepted: false, changed: false };
     }
     const current: Record<string, unknown> = this.state;
     const kept = replace ? this.fieldsWrittenAfter(this.syncMarks.shift()) : [];
-    let incoming = delta.value;
-    if (kept.length > 0) {
-      incoming = { ...incoming };
-      for (const key of kept) {
-        if (Object.hasOwn(current, key)) incoming[key] = current[key];
-        else delete incoming[key];
-      }
-    }
+    const incomingCloned = kept.length > 0;
+    const incoming = incomingCloned ? overlayKeptFields(delta.value, current, kept) : delta.value;
     const keys = Object.keys(incoming);
-    let differs = replace && keys.length !== Object.keys(current).length;
+    let differs = false;
     for (const key of keys) {
       this.fieldIdFor(key);
-      differs ||= !Object.is(current[key], incoming[key]) || !Object.hasOwn(current, key);
+      if (!differs && (!Object.is(current[key], incoming[key]) || !Object.hasOwn(current, key))) {
+        differs = true;
+      }
+    }
+    if (replace && !differs) {
+      differs = keys.length !== countOwnKeys(current);
     }
     if (differs) {
-      this.state = (replace ? { ...incoming } : { ...current, ...incoming }) as TState;
+      this.state = (replace ? (incomingCloned ? incoming : { ...incoming }) : { ...current, ...incoming }) as TState;
+    }
+    if (incomingCloned && this.transport?.socket.isConnected()) this.requestSync();
+    return { accepted: true, changed: differs };
+  }
+
+  private applyServerSnapshot(delta: StateDeltaMessage, replace: boolean): boolean {
+    const result = this.applyServerSnapshotState(delta, replace);
+    if (result.changed) {
       this.notify();
     }
-    if (kept.length > 0 && this.transport?.socket.isConnected()) this.requestSync();
-    return true;
+    return result.accepted;
   }
 
   private notify(): void {
@@ -450,6 +564,27 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
       listener(snapshot);
     }
   }
+}
+
+function countOwnKeys(record: Record<string, unknown>): number {
+  let count = 0;
+  for (const key in record) {
+    if (Object.hasOwn(record, key)) count++;
+  }
+  return count;
+}
+
+function overlayKeptFields(
+  incoming: Record<string, unknown>,
+  current: Record<string, unknown>,
+  kept: readonly string[],
+): Record<string, unknown> {
+  const cloned = { ...incoming };
+  for (const key of kept) {
+    if (Object.hasOwn(current, key)) cloned[key] = current[key];
+    else delete cloned[key];
+  }
+  return cloned;
 }
 
 function isFieldRecord(value: unknown): value is Record<string, unknown> {

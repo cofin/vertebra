@@ -6,7 +6,7 @@ title: "Convert literal for-loop tests to parametrize in MCP and A2A skill and t
 description: "Convert literal tuple for-loop test cases to @pytest.mark.parametrize in mcp/test_skills.py, mcp/test_tasks.py, and a2a/test_tasks.py."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on: []
@@ -42,6 +42,8 @@ tags:
   - testing
   - python
   - mcp
+completed_at: 2026-12-09T23:48:43Z
+blocked_reason: null
 ---
 
 # Task t14: Parametrize MCP and A2A Skill and Task Loop Tests

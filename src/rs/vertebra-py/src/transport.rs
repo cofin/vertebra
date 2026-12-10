@@ -1039,69 +1039,107 @@ fn extract_batch_tuple_parts<'py>(item: &Bound<'py, PyAny>) -> PyResult<RawBatch
     Ok((req_id, status, body_obj, headers_obj))
 }
 
+#[inline]
+fn prepare_raw_body(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<PreparedRawBody> {
+    if let Ok(py_bytes) = obj.cast::<PyBytes>() {
+        if py_bytes.as_bytes().is_empty() {
+            return Ok(PreparedRawBody::Empty);
+        }
+        return Ok(PreparedRawBody::PyBytes(py_bytes.clone().unbind()));
+    }
+    with_buffer_slice(py, obj, |s| {
+        if s.is_empty() {
+            Ok(PreparedRawBody::Empty)
+        } else {
+            Ok(PreparedRawBody::Owned(s.to_vec()))
+        }
+    })
+}
+
+fn submit_batch_raw_shm(
+    py: Python<'_>,
+    transport: &Transport,
+    items: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    let list_opt = items.cast::<PyList>().ok();
+    let tuple_opt = if list_opt.is_none() {
+        items.cast::<PyTuple>().ok()
+    } else {
+        None
+    };
+
+    let cap = if let Some(list) = list_opt {
+        if list.is_empty() {
+            return Ok(());
+        }
+        list.len()
+    } else if let Some(tup) = tuple_opt {
+        if tup.is_empty() {
+            return Ok(());
+        }
+        tup.len()
+    } else {
+        items.len().unwrap_or(8)
+    };
+
+    let mut prepared: Vec<(u64, u16, PreparedRawBody, PreparedRawBody)> = Vec::with_capacity(cap);
+    let mut prepare_one = |item: Bound<'_, PyAny>| -> PyResult<()> {
+        let (req_id, status, body_obj, headers_obj) = extract_batch_tuple_parts(&item)?;
+        let body = prepare_raw_body(py, &body_obj)?;
+        let headers = match headers_obj {
+            Some(ref hdr) => prepare_raw_body(py, hdr)?,
+            None => PreparedRawBody::Empty,
+        };
+        prepared.push((req_id, status, body, headers));
+        Ok(())
+    };
+
+    if let Some(list) = list_opt {
+        for item in list.iter() {
+            prepare_one(item)?;
+        }
+    } else if let Some(tup) = tuple_opt {
+        for item in tup.iter() {
+            prepare_one(item)?;
+        }
+    } else {
+        for item in items.try_iter()? {
+            prepare_one(item?)?;
+        }
+    }
+
+    if prepared.is_empty() {
+        return Ok(());
+    }
+
+    let _shm_guard = lock_shm_response(py);
+    let mut pending = false;
+    for (req_id, status, body, headers) in &prepared {
+        if let Err(err) = send_shm_response_inline_or_detached(
+            py,
+            transport,
+            &mut pending,
+            *req_id,
+            *status,
+            headers.as_slice(py),
+            body.as_slice(py),
+        ) {
+            let _ = flush_shm_response_notification(transport, &mut pending);
+            return Err(map_shm_submit_err(err));
+        }
+    }
+
+    flush_shm_response_notification(transport, &mut pending)
+        .map_err(|e| map_shm_submit_err((true, e)))?;
+    Ok(())
+}
+
 /// Submit a batch of raw responses directly without allocating `Response` pyclass instances.
 #[pyfunction]
 #[pyo3(name = "submit_batch_raw", signature = (items))]
 pub fn submit_batch_raw(py: Python<'_>, items: &Bound<'_, PyAny>) -> PyResult<()> {
     if let Some(transport) = SHM_TRANSPORT.get() {
-        let mut pending = false;
-        let mut process_one = |item: Bound<'_, PyAny>| -> PyResult<()> {
-            let (req_id, status, body_obj, headers_obj) = extract_batch_tuple_parts(&item)?;
-            with_buffer_slice(py, &body_obj, |body_slice| match headers_obj {
-                Some(ref hdr) => with_buffer_slice(py, hdr, |hdr_slice| {
-                    let _shm_guard = lock_shm_response(py);
-                    send_shm_response_inline_or_detached(
-                        py,
-                        transport,
-                        &mut pending,
-                        req_id,
-                        status,
-                        hdr_slice,
-                        body_slice,
-                    )
-                    .map_err(map_shm_submit_err)
-                }),
-                None => {
-                    let _shm_guard = lock_shm_response(py);
-                    send_shm_response_inline_or_detached(
-                        py,
-                        transport,
-                        &mut pending,
-                        req_id,
-                        status,
-                        b"",
-                        body_slice,
-                    )
-                    .map_err(map_shm_submit_err)
-                }
-            })
-        };
-
-        if let Ok(list) = items.cast::<PyList>() {
-            if list.is_empty() {
-                return Ok(());
-            }
-            for item in list.iter() {
-                if let Err(err) = process_one(item) {
-                    let _shm_guard = lock_shm_response(py);
-                    let _ = flush_shm_response_notification(transport, &mut pending);
-                    return Err(err);
-                }
-            }
-        } else {
-            for item in items.try_iter()? {
-                if let Err(err) = process_one(item?) {
-                    let _shm_guard = lock_shm_response(py);
-                    let _ = flush_shm_response_notification(transport, &mut pending);
-                    return Err(err);
-                }
-            }
-        }
-
-        let _shm_guard = lock_shm_response(py);
-        flush_shm_response_notification(transport, &mut pending)
-            .map_err(|e| map_shm_submit_err((true, e)))?;
-        return Ok(());
+        return submit_batch_raw_shm(py, transport, items);
     }
 
     let bridge = BatchBridge::get().ok_or_else(|| {
@@ -1943,6 +1981,235 @@ mod tests {
             assert_eq!(
                 single[0].headers_raw.as_ref(),
                 encode_headers_compact(&[(b"x-mode".to_vec(), b"single".to_vec())]).as_slice()
+            );
+        });
+    }
+
+    #[test]
+    fn prepare_raw_body_preserves_pybytes_and_copies_buffer_objects() {
+        pyo3::Python::attach(|py| {
+            let py_bytes = PyBytes::new(py, b"zero-copy-bytes");
+            let bytes_ptr = py_bytes.as_bytes().as_ptr();
+            let prepared_bytes =
+                prepare_raw_body(py, py_bytes.as_any()).expect("prepare non-empty PyBytes");
+            match &prepared_bytes {
+                PreparedRawBody::PyBytes(inner) => {
+                    assert_eq!(inner.bind(py).as_bytes().as_ptr(), bytes_ptr);
+                }
+                _ => panic!("expected PreparedRawBody::PyBytes"),
+            }
+            assert_eq!(prepared_bytes.as_slice(py), b"zero-copy-bytes");
+
+            let empty_bytes = PyBytes::new(py, b"");
+            let prepared_empty =
+                prepare_raw_body(py, empty_bytes.as_any()).expect("prepare empty PyBytes");
+            assert!(matches!(prepared_empty, PreparedRawBody::Empty));
+            assert_eq!(prepared_empty.as_slice(py), b"");
+
+            let locals = pyo3::types::PyDict::new(py);
+            py.run(
+                c"ba = bytearray(b'mutable-ba'); mv = memoryview(b'view-payload')",
+                None,
+                Some(&locals),
+            )
+            .expect("create bytearray and memoryview");
+
+            let ba = locals.get_item("ba").unwrap().unwrap();
+            let prepared_ba = prepare_raw_body(py, &ba).expect("prepare bytearray");
+            assert!(matches!(prepared_ba, PreparedRawBody::Owned(_)));
+            assert_eq!(prepared_ba.as_slice(py), b"mutable-ba");
+
+            let mv = locals.get_item("mv").unwrap().unwrap();
+            let prepared_mv = prepare_raw_body(py, &mv).expect("prepare memoryview");
+            assert!(matches!(prepared_mv, PreparedRawBody::Owned(_)));
+            assert_eq!(prepared_mv.as_slice(py), b"view-payload");
+        });
+    }
+
+    #[test]
+    fn submit_batch_raw_shm_extracts_before_locking_and_handles_errors() {
+        let pair = Arc::new(RingPair::create(RingPairConfig::default()).expect("create ring pair"));
+        let transport = Transport::new_shared_memory(Arc::clone(&pair));
+
+        pyo3::Python::attach(|py| {
+            let empty_list = PyList::empty(py);
+            submit_batch_raw_shm(py, &transport, empty_list.as_any())
+                .expect("empty list short-circuit");
+            let empty_tuple = PyTuple::empty(py);
+            submit_batch_raw_shm(py, &transport, empty_tuple.as_any())
+                .expect("empty tuple short-circuit");
+            assert!(
+                pair.response_rings
+                    .try_recv_response()
+                    .expect("recv empty")
+                    .is_none()
+            );
+
+            let reentrant_probe = pyo3::types::PyCFunction::new_closure(
+                py,
+                None,
+                None,
+                |args: &Bound<'_, PyTuple>, _| -> PyResult<()> {
+                    let _guard = lock_shm_response(args.py());
+                    Ok(())
+                },
+            )
+            .expect("create reentrant probe");
+
+            let locals = pyo3::types::PyDict::new(py);
+            locals
+                .set_item("probe_lock", reentrant_probe)
+                .expect("set probe_lock");
+            py.run(
+                c"
+compact_hdr = b'\\x04x-id\\x01\\x001'
+list_batch = [
+    (11, 200, b'bytes-body'),
+    (12, 201, bytearray(b'ba-body'), compact_hdr),
+    (13, 202, memoryview(b'mv-body'), memoryview(compact_hdr)),
+]
+def gen_batch():
+    probe_lock()
+    yield (21, 200, b'gen-bytes', None)
+    probe_lock()
+    yield (22, 204, bytearray(b'gen-ba'), compact_hdr)
+def failing_gen():
+    yield (31, 200, b'never-sent')
+    raise RuntimeError('mid-batch boom')
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .expect("define python batches");
+
+            let list_batch = locals.get_item("list_batch").unwrap().unwrap();
+            submit_batch_raw_shm(py, &transport, &list_batch).expect("submit list batch");
+
+            let gen_fn = locals.get_item("gen_batch").unwrap().unwrap();
+            let gen_iter = gen_fn.call0().expect("create generator");
+            submit_batch_raw_shm(py, &transport, &gen_iter)
+                .expect("submit generator batch without deadlock");
+
+            let mut received = Vec::new();
+            while let Some(resp) = pair
+                .response_rings
+                .try_recv_response()
+                .expect("drain responses")
+            {
+                received.push(resp);
+            }
+            assert_eq!(received.len(), 5);
+            assert_eq!(received[0].correlation_id, 11);
+            assert_eq!(received[0].status, 200);
+            assert!(received[0].headers_raw.is_empty());
+            assert_eq!(received[0].body.as_ref(), b"bytes-body");
+
+            assert_eq!(received[1].correlation_id, 12);
+            assert_eq!(received[1].status, 201);
+            assert_eq!(received[1].headers_raw.as_ref(), b"\x04x-id\x01\x001");
+            assert_eq!(received[1].body.as_ref(), b"ba-body");
+
+            assert_eq!(received[2].correlation_id, 13);
+            assert_eq!(received[2].status, 202);
+            assert_eq!(received[2].headers_raw.as_ref(), b"\x04x-id\x01\x001");
+            assert_eq!(received[2].body.as_ref(), b"mv-body");
+
+            assert_eq!(received[3].correlation_id, 21);
+            assert_eq!(received[3].status, 200);
+            assert!(received[3].headers_raw.is_empty());
+            assert_eq!(received[3].body.as_ref(), b"gen-bytes");
+
+            assert_eq!(received[4].correlation_id, 22);
+            assert_eq!(received[4].status, 204);
+            assert_eq!(received[4].headers_raw.as_ref(), b"\x04x-id\x01\x001");
+            assert_eq!(received[4].body.as_ref(), b"gen-ba");
+
+            let failing_fn = locals.get_item("failing_gen").unwrap().unwrap();
+            let failing_iter = failing_fn.call0().expect("create failing generator");
+            let err = submit_batch_raw_shm(py, &transport, &failing_iter)
+                .expect_err("mid-batch generator error must propagate");
+            assert!(err.is_instance_of::<PyRuntimeError>(py));
+            assert!(err.to_string().contains("mid-batch boom"));
+            assert!(
+                pair.response_rings
+                    .try_recv_response()
+                    .expect("check zero partial frames")
+                    .is_none(),
+                "mid-batch extraction failure must submit zero SHM frames"
+            );
+        });
+    }
+
+    #[test]
+    fn submit_batch_raw_shm_recovers_from_mid_batch_ring_full() {
+        let mut config = RingPairConfig::default();
+        config.response_tiers.small.slot_count = 2;
+
+        let pair = Arc::new(RingPair::create(config).expect("create ring pair"));
+        let transport = Transport::new_shared_memory(Arc::clone(&pair));
+        let pair_reader = Arc::clone(&pair);
+
+        pyo3::Python::attach(|py| {
+            let reader = std::thread::spawn(move || {
+                let mut drained = Vec::new();
+                loop {
+                    while let Some(resp) = pair_reader
+                        .response_rings
+                        .try_recv_response()
+                        .expect("drain response ring")
+                    {
+                        drained.push((resp.correlation_id, resp.status, resp.body.to_vec()));
+                    }
+                    if drained.len() >= 4 {
+                        break;
+                    }
+                    if pair_reader.prepare_response_sleep() {
+                        assert!(
+                            pair_reader
+                                .response_notifier
+                                .wait(5_000)
+                                .expect("wait response notifier"),
+                            "expected response notification"
+                        );
+                        pair_reader.cancel_response_sleep();
+                        pair_reader
+                            .response_notifier
+                            .clear()
+                            .expect("clear notifier");
+                    } else {
+                        pair_reader.cancel_response_sleep();
+                    }
+                }
+                drained
+            });
+
+            let locals = pyo3::types::PyDict::new(py);
+            py.run(
+                c"
+batch = (
+    (1, 200, b'one'),
+    (2, 201, bytearray(b'two')),
+    (3, 202, memoryview(b'three')),
+    (4, 203, b'four'),
+)
+",
+                None,
+                Some(&locals),
+            )
+            .expect("create tuple batch");
+            let batch = locals.get_item("batch").unwrap().unwrap();
+            submit_batch_raw_shm(py, &transport, &batch)
+                .expect("submit batch across ring-full boundary");
+
+            let drained = py.detach(|| reader.join().expect("reader thread joined"));
+            assert_eq!(
+                drained,
+                vec![
+                    (1, 200, b"one".to_vec()),
+                    (2, 201, b"two".to_vec()),
+                    (3, 202, b"three".to_vec()),
+                    (4, 203, b"four".to_vec()),
+                ]
             );
         });
     }

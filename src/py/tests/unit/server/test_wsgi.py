@@ -683,3 +683,97 @@ def test_wrap_with_error_handler_streams_lazily_closes_and_recovers_before_first
     adapter_reraise = WsgiAdapter(wrap_with_error_handler(data_then_fail, debug=False))
     with pytest.raises(RuntimeError, match="mid-stream failure"):
         adapter_reraise.handle_request(Request.from_parts("GET", "/hello", request_id=7))
+
+
+@pytest.mark.parametrize("missing_key", ["HTTP_X_MISSING", "custom.missing"])
+def test_wsgi_environ_missing_key_get_pop_setdefault(missing_key: str) -> None:
+    """Verify get, pop, and setdefault handle missing header and extra keys cleanly."""
+    env = WsgiEnviron.from_parts(method="GET", path="/items", headers=[(b"host", b"example.com")])
+
+    assert env.get(missing_key) is None
+    assert env.get(missing_key, "fallback") == "fallback"
+    assert env.pop(missing_key, "fallback") == "fallback"
+    with pytest.raises(KeyError, match=missing_key):
+        env.pop(missing_key)
+
+    assert env.setdefault(missing_key, "inserted") == "inserted"
+    assert env[missing_key] == "inserted"
+    assert env.setdefault(missing_key, "ignored") == "inserted"
+    assert env.pop(missing_key) == "inserted"
+    assert missing_key not in env
+
+
+def test_wsgi_environ_deleted_static_key_and_reinsertion() -> None:
+    """Verify deleting and re-inserting static WSGI keys avoids duplicates and preserves values."""
+    env = WsgiEnviron.from_parts(method="GET", path="/orig")
+    del env["PATH_INFO"]
+    assert "PATH_INFO" not in env
+    assert env.get("PATH_INFO") is None
+    assert env.get("PATH_INFO", "fallback") == "fallback"
+    assert env.pop("PATH_INFO", "fallback") == "fallback"
+    with pytest.raises(KeyError, match="PATH_INFO"):
+        env.pop("PATH_INFO")
+
+    assert env.setdefault("PATH_INFO", "/restored") == "/restored"
+    env["PATH_INFO"] = "/new"
+
+    items = env.items()
+    item_keys = [k for k, _ in items]
+    assert item_keys.count("PATH_INFO") == 1
+    assert env.copy()["PATH_INFO"] == "/new"
+
+
+def test_wsgi_environ_single_pass_materialization_shadowing_and_non_canonical_extras() -> None:
+    """Verify items, values, copy, and dict handle headers, body length, shadowing, deletions, and non-canonical extras."""
+    env = WsgiEnviron.from_parts(
+        method="POST",
+        path="/upload",
+        headers=[
+            (b"host", b"example.com"),
+            (b"x-foo", b"bar"),
+            (b"x-trace", b"trace-1"),
+            (b"content-type", b"application/json"),
+        ],
+        body=b"hello",
+    )
+
+    assert env["HTTP_HOST"] == "example.com"
+    env["REQUEST_METHOD"] = "HEAD"
+    env["HTTP_HOST"] = "override"
+    del env["PATH_INFO"]
+    env["PATH_INFO"] = "/new"
+    del env["HTTP_X_TRACE"]
+    del env["REMOTE_PORT"]
+    env["HTTP_host"] = "custom-host"
+    env["HTTP_X-FOO"] = "custom-hyphen"
+    env["HTTP_CONTENT_TYPE"] = "custom-ct"
+    env["HTTP_CONTENT_LENGTH"] = "custom-cl"
+    env["custom.extra"] = "extra-val"
+
+    keys = env.keys()
+    items = env.items()
+    values = env.values()
+    copied = env.copy()
+    as_dict = dict(env)
+
+    item_keys = [k for k, _ in items]
+    item_values = [v for _, v in items]
+    assert len(item_keys) == len(set(item_keys))
+    assert len(keys) == len(set(keys))
+    assert len(env) == len(keys) == len(items) == len(values) == len(copied) == len(as_dict)
+    assert dict(items) == copied == as_dict
+    assert item_values == values
+
+    assert copied["REQUEST_METHOD"] == "HEAD"
+    assert copied["PATH_INFO"] == "/new"
+    assert copied["CONTENT_TYPE"] == "application/json"
+    assert copied["CONTENT_LENGTH"] == "5"
+    assert copied["HTTP_HOST"] == "override"
+    assert copied["HTTP_X_FOO"] == "bar"
+    assert copied["HTTP_host"] == "custom-host"
+    assert copied["HTTP_X-FOO"] == "custom-hyphen"
+    assert copied["HTTP_CONTENT_TYPE"] == "custom-ct"
+    assert copied["HTTP_CONTENT_LENGTH"] == "custom-cl"
+    assert copied["custom.extra"] == "extra-val"
+    assert "HTTP_X_TRACE" not in copied
+    assert "REMOTE_PORT" not in copied

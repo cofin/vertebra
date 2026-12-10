@@ -867,3 +867,213 @@ def test_generic_param_validation_fallback_omits_source_and_key() -> None:
     err = _build_param_validation_error(msgspec.ValidationError("Expected `object`, got `int`"), {})
     assert err.status_code == 400
     assert err.errors == ({"message": "Expected `object`, got `int`"},)
+
+
+class _CountingHeaders:
+    """Minimal header reader double tracking direct get calls vs as_dict materialization."""
+
+    def __init__(self, pairs: Mapping[str, str]) -> None:
+        self._lower = {k.lower(): v for k, v in pairs.items()}
+        self.get_calls = 0
+        self.as_dict_calls = 0
+
+    def get(self, key: str, default: str | None = None) -> str | None:
+        self.get_calls += 1
+        return self._lower.get(key.lower(), default)
+
+    def as_dict(self) -> dict[str, str]:
+        self.as_dict_calls += 1
+        return dict(self._lower)
+
+
+class _HeaderOnlyRequest:
+    """Minimal request double exposing headers and empty path/query attributes."""
+
+    def __init__(self, headers: _CountingHeaders) -> None:
+        self.headers = headers
+        self.path_params: dict[str, str] = {}
+        self.query = ""
+
+
+@pytest.mark.parametrize(
+    "header_count",
+    [2, 3, 4, 6],
+    ids=["2_headers", "3_headers", "4_headers", "6_headers"],
+)
+def test_header_extraction_across_direct_and_dict_thresholds(header_count: int) -> None:
+    """2, 3, 4, and 6 declared headers produce identical values, defaults, case-insensitive lookup, and errors."""
+    decls: list[ParamDeclaration] = []
+    first = extract_param_declaration("h0", Annotated[int, HeaderParameter("X-H0")])
+    assert first is not None
+    decls.append(first)
+    for idx in range(1, header_count - 1):
+        decl = extract_param_declaration(f"h{idx}", Annotated[str, HeaderParameter(f"X-H{idx}")])
+        assert decl is not None
+        decls.append(decl)
+    last_idx = header_count - 1
+    last = extract_param_declaration(
+        f"h{last_idx}",
+        Annotated[str, HeaderParameter(f"X-H{last_idx}")],
+        has_default=True,
+        default="default-header-value",
+    )
+    assert last is not None
+    decls.append(last)
+
+    compiled = compile_request_params(decls)
+    param_keys = tuple(decl.param_key for decl in decls)
+    pos_extractor = compiled.compile_positional_extractor(param_keys)
+    assert pos_extractor is not None
+
+    wire_headers: dict[str, str] = {"x-h0": "42"}
+    for idx in range(1, header_count - 1):
+        name = f"x-h{idx}" if idx % 2 == 1 else f"X-H{idx}"
+        wire_headers[name] = f"val-{idx}"
+
+    request = _make_request(headers=wire_headers)
+    extracted = compiled.extract_and_validate(request)
+    positional = pos_extractor(request, {})
+
+    expected_tuple = (42, *(f"val-{idx}" for idx in range(1, header_count - 1)), "default-header-value")
+    expected_dict = dict(zip(param_keys, expected_tuple, strict=True))
+    assert extracted == expected_dict
+    assert positional == expected_tuple
+
+    bad_headers = dict(wire_headers)
+    bad_headers["x-h0"] = "not-an-int"
+    bad_request = _make_request(headers=bad_headers)
+
+    with pytest.raises(ParamValidationError) as exc_dict:
+        compiled.extract_and_validate(bad_request)
+    with pytest.raises(ParamValidationError) as exc_pos:
+        pos_extractor(bad_request, {})
+
+    assert exc_dict.value.status_code == 400
+    assert exc_pos.value.status_code == 400
+    assert exc_dict.value.errors == exc_pos.value.errors
+    assert exc_pos.value.errors[0]["source"] == "header"
+    assert exc_pos.value.errors[0]["key"] == "x-h0"
+
+
+@pytest.mark.parametrize(
+    ("header_count", "expect_as_dict"),
+    [(1, False), (2, False), (4, False), (5, True), (6, True)],
+    ids=["1_direct", "2_direct", "4_direct", "5_as_dict", "6_as_dict"],
+)
+def test_header_direct_lookup_threshold_avoids_as_dict(header_count: int, expect_as_dict: bool) -> None:
+    """Up to 4 declared headers use Headers.get without calling as_dict(); 5+ fall back to as_dict()."""
+    decls = [
+        decl
+        for idx in range(header_count)
+        if (decl := extract_param_declaration(f"h{idx}", Annotated[str, HeaderParameter(f"X-H{idx}")])) is not None
+    ]
+    compiled = compile_request_params(decls)
+    param_keys = tuple(decl.param_key for decl in decls)
+    pos_extractor = compiled.compile_positional_extractor(param_keys)
+    assert pos_extractor is not None
+
+    pairs = {f"X-H{idx}": f"v{idx}" for idx in range(header_count)}
+    headers_for_dict = _CountingHeaders(pairs)
+    extracted = compiled.extract_and_validate(cast("Request", _HeaderOnlyRequest(headers_for_dict)))
+    assert (headers_for_dict.as_dict_calls > 0) is expect_as_dict
+    assert extracted == {("header", f"x-h{idx}"): f"v{idx}" for idx in range(header_count)}
+
+    headers_for_pos = _CountingHeaders(pairs)
+    positional = pos_extractor(cast("Request", _HeaderOnlyRequest(headers_for_pos)), {})
+    assert (headers_for_pos.as_dict_calls > 0) is expect_as_dict
+    assert positional == tuple(f"v{idx}" for idx in range(header_count))
+
+
+def test_compile_positional_extractor_single_multi_and_sequence_query() -> None:
+    """Positional extractor handles 1-tuples, path+query+header+cookie, sequence queries, and validation errors."""
+    single_decl = extract_param_declaration("limit", FromQuery[int])
+    assert single_decl is not None
+    single_compiled = compile_request_params([single_decl])
+    single_extract = single_compiled.compile_positional_extractor((single_decl.param_key,))
+    assert single_extract is not None
+    assert single_extract(_make_request(query="limit=9"), {}) == (9,)
+
+    with pytest.raises(ParamValidationError) as missing_exc:
+        single_extract(_make_request(), {})
+    assert missing_exc.value.errors[0]["source"] == "query"
+    assert missing_exc.value.errors[0]["key"] == "limit"
+
+    with pytest.raises(ParamValidationError) as bad_type_exc:
+        single_extract(_make_request(query="limit=oops"), {})
+    assert bad_type_exc.value.errors[0]["source"] == "query"
+    assert bad_type_exc.value.errors[0]["key"] == "limit"
+
+    multi_decls = [
+        decl
+        for decl in (
+            extract_param_declaration("item_id", FromPath[int], path_param_names={"item_id"}),
+            extract_param_declaration("q", FromQuery[str], has_default=True, default="default-q"),
+            extract_param_declaration("x_tenant", FromHeader[str]),
+            extract_param_declaration("session_id", FromCookie[str]),
+        )
+        if decl is not None
+    ]
+    multi_compiled = compile_request_params(multi_decls)
+    multi_keys = tuple(decl.param_key for decl in multi_decls)
+    multi_extract = multi_compiled.compile_positional_extractor(multi_keys)
+    assert multi_extract is not None
+
+    req = _make_request(
+        query="q=custom",
+        headers={"X-Tenant": "acme", "Cookie": "session_id=test-token-placeholder"},
+        path_params={"item_id": "11"},
+    )
+    assert multi_extract(req, {}) == (11, "custom", "acme", "test-token-placeholder")
+    assert multi_extract(req, {"item_id": 99}) == (99, "custom", "acme", "test-token-placeholder")
+    req_default = _make_request(
+        headers={"X-Tenant": "acme", "Cookie": "session_id=test-token-placeholder"},
+        path_params={"item_id": "12"},
+    )
+    assert multi_extract(req_default, {}) == (12, "default-q", "acme", "test-token-placeholder")
+
+    seq_decls = [
+        decl
+        for decl in (
+            extract_param_declaration("tags", FromQuery[list[str]]),
+            extract_param_declaration("page", FromQuery[int], has_default=True, default=1),
+        )
+        if decl is not None
+    ]
+    seq_compiled = compile_request_params(seq_decls)
+    seq_extract = seq_compiled.compile_positional_extractor(tuple(decl.param_key for decl in seq_decls))
+    assert seq_extract is not None
+    assert seq_extract(_make_request(query="tags=a&tags=b&page=2&page=5"), {}) == (["a", "b"], 5)
+    assert seq_extract(_make_request(query="tags=solo"), {}) == (["solo"], 1)
+
+    with pytest.raises(ParamValidationError) as seq_err:
+        seq_extract(_make_request(query="tags=a&page=not-int"), {})
+    assert seq_err.value.errors[0]["source"] == "query"
+    assert seq_err.value.errors[0]["key"] == "page"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["empty_keys", "body_present", "skip_validation_present", "unknown_key"],
+    ids=["empty_keys", "body_present", "skip_validation_present", "unknown_key"],
+)
+def test_compile_positional_extractor_returns_none_when_ineligible(case: str) -> None:
+    """Empty param_keys, Body params, SkipValidation params, and unknown keys return None."""
+    q_decl = extract_param_declaration("limit", FromQuery[int])
+    assert q_decl is not None
+
+    if case == "empty_keys":
+        compiled = compile_request_params([q_decl])
+        assert compiled.compile_positional_extractor(()) is None
+    elif case == "body_present":
+        body_decl = extract_param_declaration("payload", JSONBody[ItemPayload])
+        assert body_decl is not None
+        compiled = compile_request_params([q_decl, body_decl])
+        assert compiled.compile_positional_extractor((q_decl.param_key,)) is None
+    elif case == "skip_validation_present":
+        skip_decl = extract_param_declaration("raw", SkipValidation[FromQuery[str]])
+        assert skip_decl is not None
+        compiled = compile_request_params([q_decl, skip_decl])
+        assert compiled.compile_positional_extractor((q_decl.param_key, skip_decl.param_key)) is None
+    else:
+        compiled = compile_request_params([q_decl])
+        assert compiled.compile_positional_extractor((("query", "absent"),)) is None

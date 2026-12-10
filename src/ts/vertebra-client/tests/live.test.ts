@@ -238,6 +238,161 @@ describe("LiveStateClient and HLC synchronization", () => {
     expect(client.getSnapshot()).toBe(before);
   });
 
+  it("batchMutate updates 3 fields with one notification and monotonic FieldSet deltas", () => {
+    const sent: StateDeltaMessage[] = [];
+    const client = new LiveStateClient(
+      "GameState",
+      { score: 0, lives: 3, title: "lobby" },
+      { onSend: (delta) => sent.push(delta) },
+    );
+    const listener = vi.fn();
+    client.subscribe(listener);
+
+    const deltas = client.batchMutate({ score: 15, lives: 2, title: "arena" }, 5000n);
+
+    expect(deltas).toHaveLength(3);
+    expect(sent).toEqual(deltas);
+    expect(deltas.every((d) => d.opcode === StateOpcode.FieldSet && d.stateId === client.stateId)).toBe(true);
+    const [d0, d1, d2] = deltas;
+    expect((d1?.timestampNs ?? 0n) > (d0?.timestampNs ?? 0n)).toBe(true);
+    expect((d2?.timestampNs ?? 0n) > (d1?.timestampNs ?? 0n)).toBe(true);
+    expect(client.getSnapshot()).toEqual({ score: 15, lives: 2, title: "arena" });
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveBeenLastCalledWith(client.getSnapshot());
+  });
+
+  it("batchMutate queues all 3 deltas while offline and avoids cloning on empty or no-op updates", () => {
+    const sent: StateDeltaMessage[] = [];
+    const client = new LiveStateClient(
+      "GameState",
+      { score: 10, lives: 3, title: "lobby" },
+      { connected: false, onSend: (delta) => sent.push(delta) },
+    );
+    const listener = vi.fn();
+    client.subscribe(listener);
+    const initial = client.getSnapshot();
+
+    expect(client.batchMutate({})).toEqual([]);
+    expect(client.getSnapshot()).toBe(initial);
+    expect(listener).not.toHaveBeenCalled();
+
+    const noOpDeltas = client.batchMutate({ score: 10, title: "lobby" }, 1000n);
+    expect(noOpDeltas).toHaveLength(2);
+    expect(client.getSnapshot()).toBe(initial);
+    expect(listener).not.toHaveBeenCalled();
+    expect(client.pendingOfflineCount).toBe(2);
+
+    const offlineDeltas = client.batchMutate({ score: 20, lives: 4, title: "boss" }, 2000n);
+    expect(offlineDeltas).toHaveLength(3);
+    expect(client.pendingOfflineCount).toBe(3);
+    expect(sent).toHaveLength(0);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    const flushed = client.setConnected(true);
+    expect(flushed).toHaveLength(3);
+    expect(sent).toHaveLength(3);
+  });
+
+  it("applyServerDeltas applies mixed frames including SyncResponse with one notification and exact counts", () => {
+    const client = new LiveStateClient<{
+      score: number;
+      title?: string;
+      level: number;
+      synced?: boolean;
+      extra?: string;
+    }>("GameState", { score: 0, title: "lobby", level: 1 });
+    const localScore = client.mutate("score", 50, 3000n);
+    const listener = vi.fn();
+    client.subscribe(listener);
+
+    const accepted = client.applyServerDeltas([
+      {
+        opcode: StateOpcode.FieldSet,
+        stateId: client.stateId,
+        fieldId: fnv1aFieldId("score"),
+        timestampNs: (localScore.timestampNs ?? 1n) - 1n,
+        value: 1,
+      },
+      {
+        opcode: StateOpcode.FieldSet,
+        stateId: 999n,
+        fieldId: fnv1aFieldId("level"),
+        timestampNs: (localScore.timestampNs ?? 0n) + 10n,
+        value: 99,
+      },
+      {
+        opcode: StateOpcode.FieldSet,
+        stateId: client.stateId,
+        fieldId: fnv1aFieldId("level"),
+        timestampNs: (localScore.timestampNs ?? 0n) + 10n,
+        value: 2,
+      },
+      {
+        opcode: StateOpcode.FieldDelete,
+        stateId: client.stateId,
+        fieldId: fnv1aFieldId("title"),
+        timestampNs: (localScore.timestampNs ?? 0n) + 11n,
+      },
+      {
+        opcode: StateOpcode.SyncResponse,
+        stateId: client.stateId,
+        value: { synced: true },
+      },
+      {
+        opcode: StateOpcode.BatchPatch,
+        stateId: client.stateId,
+        timestampNs: (localScore.timestampNs ?? 0n) + 12n,
+        value: { score: 60, extra: "ok" },
+      },
+    ]);
+
+    expect(accepted).toBe(4);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(client.getSnapshot()).toEqual({ score: 60, level: 2, synced: true, extra: "ok" });
+    expect("title" in client.getSnapshot()).toBe(false);
+    expect(listener).toHaveBeenLastCalledWith(client.getSnapshot());
+  });
+
+  it("applyServerDeltas notifies once when a pending draft flushes before a no-op SyncResponse and skips no-op batches", () => {
+    const client = new LiveStateClient("GameState", { score: 10, title: "lobby" });
+    const listener = vi.fn();
+    client.subscribe(listener);
+    const initial = client.getSnapshot();
+
+    expect(client.applyServerDeltas([])).toBe(0);
+    expect(
+      client.applyServerDeltas([
+        {
+          opcode: StateOpcode.FieldSet,
+          stateId: client.stateId,
+          fieldId: fnv1aFieldId("score"),
+          timestampNs: 1000n,
+          value: 10,
+        },
+      ]),
+    ).toBe(1);
+    expect(client.getSnapshot()).toBe(initial);
+    expect(listener).not.toHaveBeenCalled();
+
+    const accepted = client.applyServerDeltas([
+      {
+        opcode: StateOpcode.FieldSet,
+        stateId: client.stateId,
+        fieldId: fnv1aFieldId("score"),
+        timestampNs: 2000n,
+        value: 25,
+      },
+      {
+        opcode: StateOpcode.SyncResponse,
+        stateId: client.stateId,
+        value: { title: "lobby" },
+      },
+    ]);
+    expect(accepted).toBe(2);
+    expect(client.getSnapshot()).toEqual({ score: 25, title: "lobby" });
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
   it("applies a 50-field BatchPatch with one notification, adding unknown fields", () => {
     const client = new LiveStateClient<Record<string, number>>("GameState", { f0: -1 });
     const listener = vi.fn();
@@ -700,6 +855,30 @@ describe("LiveState ticket transport", () => {
     snapshot(socket, { score: 5, draft: "d" });
     expect(live.getSnapshot()).toEqual({ score: 5, draft: "d" });
     expect(requests()).toBe(4);
+    dispose();
+  });
+
+  it("preserves locally modified kept fields and notifies once on replace=true SyncResponse", async () => {
+    const initial: Record<string, unknown> = { score: 0, draft: "local-0", extra: "remove-me" };
+    const { live, socket, snapshot, dispose } = await openScoreRoom(initial);
+    const listener = vi.fn();
+    live.subscribe(listener);
+
+    live.mutate("draft", "local-1");
+    listener.mockClear();
+
+    snapshot(socket, { score: 42, draft: "stale-server" });
+    expect(live.getSnapshot()).toEqual({ score: 42, draft: "local-1" });
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    const settled = live.getSnapshot();
+    snapshot(socket, { score: 42, draft: "local-1" });
+    expect(live.getSnapshot()).toBe(settled);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    snapshot(socket, { score: 42 });
+    expect(live.getSnapshot()).toEqual({ score: 42 });
+    expect(listener).toHaveBeenCalledTimes(2);
     dispose();
   });
 

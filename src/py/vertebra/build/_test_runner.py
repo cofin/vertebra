@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 import msgspec
 
+from vertebra.build._config import BuildConfig
 from vertebra.build._import_map import ImportMapGenerator, load_client_subpaths
 from vertebra.utils.module_loader import ensure_module
 
@@ -84,23 +85,33 @@ def discover_js_test_files(project_dir: Path, paths: Sequence[Path | str] = ()) 
         FileNotFoundError: If an explicit entry in *paths* does not exist.
     """
     root = project_dir.resolve()
+    frontend_root = BuildConfig.load(root).resolve_frontend_root(root)
     found: set[Path] = set()
 
     if paths:
         for raw in paths:
             candidate = Path(raw)
-            if not candidate.is_absolute():
-                candidate = root / candidate
-            resolved = candidate.resolve()
+            if candidate.is_absolute():
+                resolved = candidate.resolve()
+                missing_target = candidate
+            else:
+                fe_candidate = frontend_root / candidate
+                resolved = fe_candidate.resolve()
+                missing_target = fe_candidate
+                if not resolved.exists() and frontend_root != root:
+                    root_candidate = root / candidate
+                    root_resolved = root_candidate.resolve()
+                    if root_resolved.exists():
+                        resolved = root_resolved
             if not resolved.exists():
-                msg = f"JavaScript test path not found: {candidate}"
+                msg = f"JavaScript test path not found: {missing_target}"
                 raise FileNotFoundError(msg)
             if resolved.is_file():
                 found.add(resolved)
             elif resolved.is_dir():
                 _walk_test_files(resolved, found)
-    else:
-        _walk_test_files(root, found)
+    elif frontend_root.is_dir():
+        _walk_test_files(frontend_root, found)
 
     return sorted(found)
 
@@ -139,6 +150,8 @@ def run_js_test_suite(
         raise ValueError(msg)
 
     root = project_dir.resolve()
+    frontend_root = BuildConfig.load(root).resolve_frontend_root(root)
+    runner_cwd = frontend_root if frontend_root.is_dir() else root
     test_files = discover_js_test_files(root, paths)
     resolved_runner, backend = _resolve_runner_backend(runner)
 
@@ -155,7 +168,7 @@ def run_js_test_suite(
         aliases = _resolve_client_aliases(root)
         report = backend.run_js_tests(
             list(file_strs),
-            str(root),
+            str(runner_cwd),
             aliases=aliases or None,
             filter=filter_pattern,
             timeout_ms=timeout_ms,
@@ -185,13 +198,13 @@ def run_js_test_suite(
         if bail:
             argv.append("--bail")
         argv.extend(file_strs)
-        return _run_subprocess_runner("bun", argv, root, file_strs)
+        return _run_subprocess_runner("bun", argv, runner_cwd, file_strs)
 
     argv = [str(backend), "--test"]
     if filter_pattern:
         argv.extend(["--test-name-pattern", filter_pattern])
     argv.extend(file_strs)
-    return _run_subprocess_runner("node", argv, root, file_strs)
+    return _run_subprocess_runner("node", argv, runner_cwd, file_strs)
 
 
 def _walk_test_files(directory: Path, output: set[Path]) -> None:
@@ -269,14 +282,14 @@ def _resolve_client_aliases(project_dir: Path) -> dict[str, str]:
 def _run_subprocess_runner(
     runner: Literal["bun", "node"],
     argv: list[str],
-    project_dir: Path,
+    cwd: Path,
     files: tuple[str, ...],
 ) -> JsTestSuiteOutcome:
     """Execute an external JS test runner subprocess and capture its outcome."""
     start = time.perf_counter()
     completed = subprocess.run(
         argv,
-        cwd=project_dir,
+        cwd=cwd,
         capture_output=True,
         text=True,
         check=False,

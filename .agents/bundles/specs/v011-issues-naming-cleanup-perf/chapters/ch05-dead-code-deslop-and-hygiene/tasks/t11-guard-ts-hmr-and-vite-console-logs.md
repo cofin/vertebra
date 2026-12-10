@@ -6,7 +6,7 @@ title: "Guard TypeScript HMR and Vite console logs behind debug option and sync 
 description: "Silence all 8 default console.log calls in hmr/index.ts and vite/index.ts unless debug is enabled and run make ts-build to sync _js/bundle/."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on: []

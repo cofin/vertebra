@@ -14,6 +14,7 @@ __all__ = ("ImportMapGenerator", "load_client_subpaths")
 
 _FALLBACK_CLIENT_SUBPATHS: tuple[tuple[str, str, str], ...] = (
     (".", "./index.js", "./index.d.ts"),
+    ("./csrf", "./csrf.js", "./csrf.d.ts"),
     ("./vite", "./vite/index.js", "./vite/index.d.ts"),
     ("./react", "./react/index.js", "./react/index.d.ts"),
     ("./vue", "./vue/index.js", "./vue/index.d.ts"),

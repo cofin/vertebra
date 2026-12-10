@@ -6,7 +6,7 @@ chapter_id: ch04-build-pipeline-and-webmcp
 title: "Build Pipeline and WebMCP"
 description: "Deliver unified frontend_root resolution (#314), customizable HTML shell templates (#312), dedicated Web Worker entry bundling (#313), and the WebMCP server confirmation loop with synced SDK bundles (#310)."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch01-naming-sweep
@@ -14,7 +14,7 @@ replan_trigger: null
 has_chapters: false
 chapters: []
 current_chapter: ch04-build-pipeline-and-webmcp
-current_task: ch04-build-pipeline-and-webmcp:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 1
@@ -166,16 +166,16 @@ In the cross-chapter DAG, `ch04-build-pipeline-and-webmcp` runs in Step 2 alongs
 
 ### Task Checklist
 
-- [ ] `ch04-build-pipeline-and-webmcp:t01` — Add `frontend_root`, HTML shell fields, `"worker"` target, and path helpers to `BuildConfig` (tasks/t01-build-config-schema-and-paths.md)
-- [ ] `ch04-build-pipeline-and-webmcp:t02` — Accept `"worker"` entry target and hashing in Rust `vertebra-bundler` (tasks/t02-rust-bundler-worker-target.md)
-- [ ] `ch04-build-pipeline-and-webmcp:t03` — Support `frontend_root` and customizable HTML shell rendering in `spa.py` (tasks/t03-spa-frontend-root-and-html-shell.md)
-- [ ] `ch04-build-pipeline-and-webmcp:t04` — Bundle dedicated ESM Web Workers with `.wasm`, URL rewriting, and manifest SRI in `spa.py` (tasks/t04-spa-web-worker-bundling.md)
-- [ ] `ch04-build-pipeline-and-webmcp:t05` — Anchor npm install, `tsgo` typecheck, and JS test runner at `frontend_root` (tasks/t05-frontend-root-npm-typecheck-tests.md)
-- [ ] `ch04-build-pipeline-and-webmcp:t06` — Anchor `BuildOrchestrator`, `tauri.py`, and `_executor.py` at `frontend_root` (tasks/t06-frontend-root-orchestrator-tauri-executor.md)
-- [ ] `ch04-build-pipeline-and-webmcp:t07` — Wire `frontend_root` into `vtb js` and `vtb doctor` CLI commands (tasks/t07-frontend-root-cli-js-and-doctor.md)
-- [ ] `ch04-build-pipeline-and-webmcp:t08` — Add `MCPCallOptions.meta` and fix cross-realm `Request`/`AbortSignal` handling in `mcp.ts` and `csrf.ts` (tasks/t08-ts-mcp-meta-and-cross-realm-csrf.md)
-- [ ] `ch04-build-pipeline-and-webmcp:t09` — Implement WebMCP `-32003` confirmation loop, `./csrf` fallback subpath, and bundle sync (tasks/t09-webmcp-confirmation-loop-and-bundle-sync.md)
-- [ ] `ch04-build-pipeline-and-webmcp:t10` — Update frontend guides, TypeScript SDK reference, and OKF bundler knowledge chapter (tasks/t10-frontend-and-webmcp-docs-sync.md)
+- [x] `ch04-build-pipeline-and-webmcp:t01` — Add `frontend_root`, HTML shell fields, `"worker"` target, and path helpers to `BuildConfig` (tasks/t01-build-config-schema-and-paths.md)
+- [x] `ch04-build-pipeline-and-webmcp:t02` — Accept `"worker"` entry target and hashing in Rust `vertebra-bundler` (tasks/t02-rust-bundler-worker-target.md)
+- [x] `ch04-build-pipeline-and-webmcp:t03` — Support `frontend_root` and customizable HTML shell rendering in `spa.py` (tasks/t03-spa-frontend-root-and-html-shell.md)
+- [x] `ch04-build-pipeline-and-webmcp:t04` — Bundle dedicated ESM Web Workers with `.wasm`, URL rewriting, and manifest SRI in `spa.py` (tasks/t04-spa-web-worker-bundling.md)
+- [x] `ch04-build-pipeline-and-webmcp:t05` — Anchor npm install, `tsgo` typecheck, and JS test runner at `frontend_root` (tasks/t05-frontend-root-npm-typecheck-tests.md)
+- [x] `ch04-build-pipeline-and-webmcp:t06` — Anchor `BuildOrchestrator`, `tauri.py`, and `_executor.py` at `frontend_root` (tasks/t06-frontend-root-orchestrator-tauri-executor.md)
+- [x] `ch04-build-pipeline-and-webmcp:t07` — Wire `frontend_root` into `vtb js` and `vtb doctor` CLI commands (tasks/t07-frontend-root-cli-js-and-doctor.md)
+- [x] `ch04-build-pipeline-and-webmcp:t08` — Add `MCPCallOptions.meta` and fix cross-realm `Request`/`AbortSignal` handling in `mcp.ts` and `csrf.ts` (tasks/t08-ts-mcp-meta-and-cross-realm-csrf.md)
+- [x] `ch04-build-pipeline-and-webmcp:t09` — Implement WebMCP `-32003` confirmation loop, `./csrf` fallback subpath, and bundle sync (tasks/t09-webmcp-confirmation-loop-and-bundle-sync.md)
+- [x] `ch04-build-pipeline-and-webmcp:t10` — Update frontend guides, TypeScript SDK reference, and OKF bundler knowledge chapter (tasks/t10-frontend-and-webmcp-docs-sync.md)
 
 ### Chapter Verification Commands
 

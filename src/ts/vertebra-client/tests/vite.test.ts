@@ -3,7 +3,7 @@ import vm from "node:vm";
 import type { Plugin, ViteDevServer } from "vite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type RouteRegistry, routeUrl, wsUrl } from "../src/router";
-import { vitePlugin } from "../src/vite/index";
+import { type VitePluginOptions, vitePlugin } from "../src/vite/index";
 import { jsonResponse } from "./helpers";
 
 function evaluateEmittedModule(code: string): {
@@ -193,5 +193,50 @@ describe("Vite plugin adapter", () => {
     httpServer.emit("close");
     await vi.advanceTimersByTimeAsync(5000);
     expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each<{ label: string; debug: VitePluginOptions["debug"]; expectLog: boolean }>([
+    { label: "default options (silent)", debug: undefined, expectLog: false },
+    { label: "debug: false (silent)", debug: false, expectLog: false },
+    { label: "debug: true (verbose)", debug: true, expectLog: true },
+  ])("guards pollTypes console.log behind debug option for $label", async ({ debug, expectLog }) => {
+    vi.useFakeTimers();
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    const mockFetch = vi.mocked(fetch);
+    mockFetch
+      .mockResolvedValueOnce(new Response("v1", { status: 200 }))
+      .mockResolvedValueOnce(new Response("v2", { status: 200 }));
+
+    const fakeMod = { id: "\0virtual:vertebra-types" };
+    const wsSend = vi.fn();
+    const httpServer = new EventEmitter();
+
+    const fakeServer = {
+      moduleGraph: { getModuleById: vi.fn().mockReturnValue(fakeMod), invalidateModule: vi.fn() },
+      ws: { send: wsSend },
+      httpServer,
+    } as unknown as ViteDevServer;
+
+    const options: VitePluginOptions =
+      debug === undefined
+        ? { serverUrl: "http://localhost:8000", hmr: true }
+        : { serverUrl: "http://localhost:8000", hmr: true, debug };
+    const plugin = vitePlugin(options);
+    callPluginHook(plugin.configureServer as Plugin["configureServer"], {}, fakeServer);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => expect(wsSend).toHaveBeenCalledTimes(1));
+
+    if (expectLog) {
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      expect(logSpy).toHaveBeenCalledWith("[vertebra] Types updated, triggering HMR");
+    } else {
+      expect(logSpy).not.toHaveBeenCalled();
+    }
+
+    httpServer.emit("close");
   });
 });

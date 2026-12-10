@@ -38,17 +38,19 @@ def collect_js_dependencies(
         Tuple of ``(dependencies, dev_dependencies)`` dictionaries mapping package name to semver range.
     """
     root = project_dir.resolve()
+    build_cfg = BuildConfig.load(root)
+    frontend_root = build_cfg.resolve_frontend_root(root)
     deps: dict[str, str] = {}
     dev_deps: dict[str, str] = {}
 
-    package_json = root / "package.json"
+    package_json = frontend_root / "package.json"
     if package_json.is_file():
         raw = decode_json(package_json.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             _merge_package_json_section(raw.get("dependencies"), deps)
             _merge_package_json_section(raw.get("devDependencies"), dev_deps)
 
-    cfg = js_config if js_config is not None else BuildConfig.load(root).js
+    cfg = js_config if js_config is not None else build_cfg.js
     for spec in cfg.dependencies:
         name, version = ImportMapGenerator.parse_spec(spec.strip())
         if name and not _is_local_client_spec(name, version):
@@ -92,6 +94,7 @@ def install_js_dependencies(
     """
     root = project_dir.resolve()
     config = BuildConfig.load(root)
+    frontend_root = config.resolve_frontend_root(root)
     deps, dev_deps = collect_js_dependencies(root, js_config=config.js)
     vertebra_dir = root / ".vertebra"
 
@@ -103,7 +106,7 @@ def install_js_dependencies(
 
     bundler_mod = ensure_module("vertebra._bundler", package="vertebra-core[bundler]", extra="bundler")
     npm_config = bundler_mod.NpmInstallConfig(
-        project_dir=str(root),
+        project_dir=str(frontend_root),
         dependencies=deps,
         dev_dependencies=dev_deps,
         registry_url=registry_url or _DEFAULT_NPM_REGISTRY,

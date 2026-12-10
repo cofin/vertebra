@@ -1,8 +1,11 @@
 //! Response finalization, native return conversion, and unhandled exception logging.
 
+use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PyString, PyTuple,
+    PyType,
 };
 
 use vertebra_core::transport::encode_headers_compact;
@@ -53,9 +56,10 @@ pub(crate) const JSON_CONTENT_TYPE_COMPACT: &[u8] = b"\x0ccontent-type\x10\x00ap
 pub(crate) const ERROR_403_BODY: &[u8] = b"forbidden";
 pub(crate) const ERROR_500_HANDLER_BODY: &[u8] = b"internal server error";
 
-static ENCODE_JSON_BYTES_FN: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
-static TRY_SUBMIT_NATIVE_SPECIAL_FN: pyo3::sync::PyOnceLock<Py<PyAny>> =
-    pyo3::sync::PyOnceLock::new();
+static ENCODE_JSON_BYTES_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static TRY_SUBMIT_NATIVE_SPECIAL_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static MSGSPEC_STRUCT_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static FORMAT_DEFAULT_NATIVE_ERROR_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 pub(super) enum SpecialOutcome<'py> {
     NotSpecial,
@@ -87,11 +91,24 @@ pub(super) fn try_submit_native_special<'py>(
         stream.get().finish_unfinished(py)?;
         return Ok(SpecialOutcome::SubmittedInline);
     }
-    let candidate = raw.is_instance_of::<PyTuple>()
-        || raw.hasattr(pyo3::intern!(py, "__aiter__"))?
-        || raw.hasattr(pyo3::intern!(py, "buffer_view"))?
-        || raw.hasattr(pyo3::intern!(py, "status_code"))?
-        || raw.hasattr(pyo3::intern!(py, "status"))?;
+    let struct_type = MSGSPEC_STRUCT_TYPE.get_or_try_init(py, || -> PyResult<Py<PyType>> {
+        let msgspec_mod = py.import(pyo3::intern!(py, "msgspec"))?;
+        let struct_cls = msgspec_mod
+            .getattr(pyo3::intern!(py, "Struct"))?
+            .cast_into::<PyType>()?;
+        Ok(struct_cls.unbind())
+    })?;
+    let candidate = if raw.is_instance(struct_type.bind(py))? {
+        let raw_type = raw.get_type();
+        raw_type.hasattr(pyo3::intern!(py, "to_fastpath_tuple"))?
+            || raw_type.hasattr(pyo3::intern!(py, "iter_tasks"))?
+    } else {
+        raw.is_instance_of::<PyTuple>()
+            || raw.hasattr(pyo3::intern!(py, "__aiter__"))?
+            || raw.hasattr(pyo3::intern!(py, "buffer_view"))?
+            || raw.hasattr(pyo3::intern!(py, "status_code"))?
+            || raw.hasattr(pyo3::intern!(py, "status"))?
+    };
     if !candidate {
         return Ok(SpecialOutcome::NotSpecial);
     }
@@ -163,9 +180,13 @@ pub(super) fn prepare_native_flushed_response(
         });
     }
     let encode_fn = ENCODE_JSON_BYTES_FN.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
-        let serializers = py.import(pyo3::intern!(py, "vertebra.utils.serializers"))?;
-        Ok(serializers
-            .getattr(pyo3::intern!(py, "encode_json_bytes"))?
+        let json_mod = py.import(pyo3::intern!(py, "vertebra.utils.serializers._json"))?;
+        let serializer = json_mod
+            .getattr(pyo3::intern!(py, "JSONSerializer"))?
+            .call_method0(pyo3::intern!(py, "default"))?;
+        Ok(serializer
+            .getattr(pyo3::intern!(py, "_encoder"))?
+            .getattr(pyo3::intern!(py, "encode"))?
             .unbind())
     })?;
     let encoded_any = encode_fn.bind(py).call1((raw,))?;
@@ -212,12 +233,67 @@ pub(super) fn prepare_native_error_response(
     }
 }
 
+pub(super) fn prepare_native_error_response_logged(
+    py: Python<'_>,
+    request_id: u64,
+    err: &PyErr,
+    method: &str,
+    path: &str,
+) -> FlushedProtocolResponse {
+    if err.is_instance_of::<PyException>(py) {
+        let formatted = (|| -> PyResult<Option<FlushedProtocolResponse>> {
+            let helper_fn =
+                FORMAT_DEFAULT_NATIVE_ERROR_FN.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+                    let mod_responses =
+                        py.import(pyo3::intern!(py, "vertebra.server._responses"))?;
+                    Ok(mod_responses
+                        .getattr(pyo3::intern!(py, "_format_default_native_error"))?
+                        .unbind())
+                })?;
+            let res = helper_fn
+                .bind(py)
+                .call1((err.value(py), request_id, method, path))?;
+            if let Ok(resp) = res.cast::<Response>() {
+                let r = resp.borrow();
+                let resolved_id = if r.request_id == 0 {
+                    request_id
+                } else {
+                    r.request_id
+                };
+                let headers_raw = encode_headers_compact(&r.headers);
+                return Ok(Some(FlushedProtocolResponse {
+                    request_id: resolved_id,
+                    status: r.status,
+                    headers_raw,
+                    body: PreparedRawBody::Owned(r.body.to_vec()),
+                }));
+            }
+            Ok(None)
+        })();
+        if let Ok(Some(flushed)) = formatted {
+            return flushed;
+        }
+    }
+    log_app_exception(
+        py,
+        "Native",
+        err,
+        AppExceptionContext {
+            method: Some(method),
+            path: Some(path),
+            request_id: Some(request_id),
+        },
+    );
+    prepare_native_error_response(py, request_id, err)
+}
+
 pub(crate) enum ProtocolFinalizer {
     Asgi(Py<AsgiProtocol>),
     Rsgi(Py<crate::rsgi::http::RsgiHttpProtocol>),
     Native {
         request_id: u64,
         default_status: u16,
+        error_meta: Option<(&'static str, String)>,
     },
     StreamDone,
 }
@@ -241,14 +317,58 @@ impl ProtocolFinalizer {
             Self::Native {
                 request_id,
                 default_status,
+                error_meta,
             } => {
-                match try_submit_native_special(py, *request_id, *default_status, ret_val)? {
+                let special =
+                    match try_submit_native_special(py, *request_id, *default_status, ret_val) {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            if let Some((method, path)) = error_meta {
+                                let flushed = prepare_native_error_response_logged(
+                                    py,
+                                    *request_id,
+                                    &err,
+                                    method,
+                                    path.as_str(),
+                                );
+                                ResponseSubmitter::submit_raw_inner(
+                                    py,
+                                    flushed.request_id,
+                                    flushed.status,
+                                    &flushed.headers_raw,
+                                    flushed.body.as_slice(py),
+                                )?;
+                                return Ok(None);
+                            }
+                            return Err(err);
+                        }
+                    };
+                match special {
                     SpecialOutcome::SubmittedInline => return Ok(None),
                     SpecialOutcome::StreamCoro(coro) => return Ok(Some(coro.unbind())),
                     SpecialOutcome::NotSpecial => {}
                 }
-                let flushed =
-                    prepare_native_flushed_response(py, *request_id, *default_status, ret_val)?;
+                let flushed = match prepare_native_flushed_response(
+                    py,
+                    *request_id,
+                    *default_status,
+                    ret_val,
+                ) {
+                    Ok(flushed) => flushed,
+                    Err(err) => {
+                        if let Some((method, path)) = error_meta {
+                            prepare_native_error_response_logged(
+                                py,
+                                *request_id,
+                                &err,
+                                method,
+                                path.as_str(),
+                            )
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                };
                 ResponseSubmitter::submit_raw_inner(
                     py,
                     flushed.request_id,
@@ -263,6 +383,15 @@ impl ProtocolFinalizer {
 
     pub(super) fn log_error(&self, py: Python<'_>, protocol_label: &str, err: &PyErr) {
         if matches!(self, Self::Asgi(_)) && is_payload_too_large(py, err) {
+            return;
+        }
+        if matches!(
+            self,
+            Self::Native {
+                error_meta: Some(_),
+                ..
+            }
+        ) {
             return;
         }
         let ctx = match self {
@@ -299,8 +428,21 @@ impl ProtocolFinalizer {
                 .finalize_async_error_status(py, is_payload_too_large(py, err)),
             Self::Rsgi(proto) => proto.bind(py).get().finalize_async_error(py),
             Self::StreamDone => Ok(()),
-            Self::Native { request_id, .. } => {
-                let flushed = prepare_native_error_response(py, *request_id, err);
+            Self::Native {
+                request_id,
+                error_meta,
+                ..
+            } => {
+                let flushed = match error_meta {
+                    Some((method, path)) => prepare_native_error_response_logged(
+                        py,
+                        *request_id,
+                        err,
+                        method,
+                        path.as_str(),
+                    ),
+                    None => prepare_native_error_response(py, *request_id, err),
+                };
                 ResponseSubmitter::submit_raw_inner(
                     py,
                     flushed.request_id,
@@ -389,4 +531,146 @@ pub(crate) fn log_app_exception(
         Ok(())
     };
     let _ = emit();
+}
+
+#[cfg(test)]
+mod tests {
+    use pyo3::exceptions::PyTypeError;
+    use pyo3::ffi::c_str;
+    use pyo3::types::PyModule;
+
+    use super::*;
+
+    #[test]
+    fn plain_struct_and_enc_hook_serialization_fastpath() {
+        Python::attach(|py| {
+            let helper = PyModule::from_code(
+                py,
+                c_str!(
+                    r#"
+import datetime
+import decimal
+import uuid
+import msgspec
+
+class OrderWithStatus(msgspec.Struct, frozen=True, gc=False):
+    order_id: int
+    status: str
+    status_code: int
+
+class RichPayload(msgspec.Struct, frozen=True, gc=False):
+    created_at: datetime.datetime
+    item_id: uuid.UUID
+    amount: decimal.Decimal
+
+class StructWithIterTasks(msgspec.Struct, frozen=True, gc=False):
+    name: str
+
+    def iter_tasks(self):
+        return ()
+
+def make_order():
+    return OrderWithStatus(order_id=9, status="shipped", status_code=200)
+
+def make_rich():
+    return RichPayload(
+        created_at=datetime.datetime(2026, 5, 1, 12, 30, 0, tzinfo=datetime.timezone.utc),
+        item_id=uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        amount=decimal.Decimal("19.95"),
+    )
+
+def make_iter_tasks_struct():
+    return StructWithIterTasks(name="plain")
+
+def make_unserializable():
+    return object()
+"#
+                ),
+                c_str!("test_finalize_helpers.py"),
+                c_str!("test_finalize_helpers"),
+            )
+            .expect("compile helper module");
+
+            let order = helper.getattr("make_order").unwrap().call0().unwrap();
+            let outcome = try_submit_native_special(py, 101, 200, &order).expect("order special");
+            assert!(matches!(outcome, SpecialOutcome::NotSpecial));
+
+            let flushed_order =
+                prepare_native_flushed_response(py, 101, 200, &order).expect("order flushed");
+            assert_eq!(flushed_order.request_id, 101);
+            assert_eq!(flushed_order.status, 200);
+            assert_eq!(flushed_order.headers_raw, JSON_CONTENT_TYPE_COMPACT);
+            assert_eq!(
+                flushed_order.body.as_slice(py),
+                br#"{"order_id":9,"status":"shipped","status_code":200}"#
+            );
+
+            let rich = helper.getattr("make_rich").unwrap().call0().unwrap();
+            let rich_outcome =
+                try_submit_native_special(py, 102, 200, &rich).expect("rich special");
+            assert!(matches!(rich_outcome, SpecialOutcome::NotSpecial));
+
+            let flushed_rich =
+                prepare_native_flushed_response(py, 102, 200, &rich).expect("rich flushed");
+            let serializers = py.import("vertebra.utils.serializers").unwrap();
+            let expected_rich = serializers
+                .getattr("encode_json_bytes")
+                .unwrap()
+                .call1((&rich,))
+                .unwrap();
+            let expected_bytes = expected_rich.cast::<PyBytes>().unwrap().as_bytes();
+            assert_eq!(flushed_rich.status, 200);
+            assert_eq!(flushed_rich.headers_raw, JSON_CONTENT_TYPE_COMPACT);
+            assert_eq!(flushed_rich.body.as_slice(py), expected_bytes);
+
+            let iter_struct = helper
+                .getattr("make_iter_tasks_struct")
+                .unwrap()
+                .call0()
+                .unwrap();
+            let iter_outcome =
+                try_submit_native_special(py, 103, 200, &iter_struct).expect("iter struct");
+            assert!(matches!(iter_outcome, SpecialOutcome::NotSpecial));
+
+            let bad = helper
+                .getattr("make_unserializable")
+                .unwrap()
+                .call0()
+                .unwrap();
+            let err = match prepare_native_flushed_response(py, 104, 200, &bad) {
+                Ok(_) => panic!("unserializable must raise TypeError"),
+                Err(err) => err,
+            };
+            assert!(err.is_instance_of::<PyTypeError>(py));
+        });
+    }
+
+    #[test]
+    fn prepare_native_error_response_logged_falls_back_for_base_exception() {
+        Python::attach(|py| {
+            let helper = PyModule::from_code(
+                py,
+                c_str!(
+                    r#"
+class CustomBaseError(BaseException):
+    pass
+
+def raise_base():
+    raise CustomBaseError("halt")
+"#
+                ),
+                c_str!("test_finalize_base_error.py"),
+                c_str!("test_finalize_base_error"),
+            )
+            .expect("compile base error helper");
+
+            let base_err = helper.getattr("raise_base").unwrap().call0().unwrap_err();
+            let base_resp =
+                prepare_native_error_response_logged(py, 205, &base_err, "GET", "/base");
+            assert_eq!(base_resp.request_id, 205);
+            assert_eq!(base_resp.status, 500);
+            assert_eq!(base_resp.headers_raw, ERROR_500_HEADERS_RAW);
+            assert_eq!(base_resp.body.as_slice(py), ERROR_500_HANDLER_BODY);
+        });
+    }
 }

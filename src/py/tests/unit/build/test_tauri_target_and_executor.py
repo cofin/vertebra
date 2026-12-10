@@ -11,6 +11,7 @@ import pytest
 from vertebra.build import (
     LOCKFILE_PRIORITY,
     TAURI_TARGET_ENV,
+    BuildConfig,
     TauriConfig,
     TauriTargetPlan,
     build_exec_argv,
@@ -219,3 +220,142 @@ def test_vite_dev_server_stderr_ring_buffer_and_stdin_eof_shutdown(
     assert len(dev_server.stderr_lines) == 100
     assert dev_server.stderr_lines[0] == "stderr-line-40"
     assert dev_server.stderr_lines[-1] == "stderr-line-139"
+
+
+@pytest.mark.parametrize(
+    ("frontend_dist", "error_match"),
+    [
+        ("frontend", "must not equal frontend_root"),
+        ("frontend/src", "overlaps protected directory"),
+        ("frontend/public", "overlaps protected directory"),
+        ("frontend/node_modules", "overlaps protected directory"),
+    ],
+)
+def test_resolve_tauri_target_protects_frontend_root_directories(
+    tmp_path: Path,
+    frontend_dist: str,
+    error_match: str,
+) -> None:
+    """resolve_tauri_target protects frontend_root and its src, public, and node_modules directories."""
+    (tmp_path / "frontend" / "src").mkdir(parents=True)
+    (tmp_path / "frontend" / "src" / "main.ts").write_text("export const ok = true;\n", encoding="utf-8")
+    (tmp_path / "src-tauri").mkdir()
+    (tmp_path / "src-tauri" / "tauri.conf.json").write_text(
+        encode_json({"productName": "VertebraDesktop", "build": {"frontendDist": f"../{frontend_dist}"}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.vertebra]\nfrontend_root = "frontend"\nentry = "src/main.ts"\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=error_match):
+        resolve_tauri_target(tmp_path, TauriConfig(frontend_dist=frontend_dist))
+
+
+def test_resolve_tauri_target_allows_dedicated_subdir_inside_frontend_root(tmp_path: Path) -> None:
+    """resolve_tauri_target allows frontend/native-dist when it does not collide with protected subdirs."""
+    (tmp_path / "frontend" / "src").mkdir(parents=True)
+    (tmp_path / "src-tauri").mkdir()
+    (tmp_path / "src-tauri" / "tauri.conf.json").write_text(
+        encode_json({"productName": "VertebraDesktop", "build": {"frontendDist": "../frontend/native-dist"}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.vertebra]\nfrontend_root = "frontend"\nentry = "src/main.ts"\n',
+        encoding="utf-8",
+    )
+
+    plan = resolve_tauri_target(
+        tmp_path,
+        TauriConfig(frontend_dist="frontend/native-dist"),
+        build_config=BuildConfig(frontend_root="frontend", entry="src/main.ts"),
+    )
+    assert plan.frontend_dist == (tmp_path / "frontend" / "native-dist").resolve()
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static SPA export uses Bun's browser bundler")
+def test_export_tauri_spa_with_frontend_root_exports_sources_and_public(tmp_path: Path) -> None:
+    """export_tauri_spa resolves frontend_root entries, public assets, and HTML metadata into project native-dist."""
+    fe_root = tmp_path / "frontend"
+    (fe_root / "src").mkdir(parents=True)
+    (fe_root / "public").mkdir(parents=True)
+    (fe_root / "src" / "main.ts").write_text('document.body.dataset.app = "tauri-fe";\n', encoding="utf-8")
+    (fe_root / "public" / "desktop-marker.txt").write_text("from-frontend-public\n", encoding="utf-8")
+    (tmp_path / "src-tauri").mkdir()
+    (tmp_path / "src-tauri" / "tauri.conf.json").write_text(
+        encode_json({"productName": "VertebraDesktop", "build": {"frontendDist": "../native-dist"}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.vertebra]\n"
+        'frontend_root = "frontend"\n'
+        'entry = "src/main.ts"\n'
+        'title = "Desktop App"\n'
+        'root_id = "desktop-root"\n\n'
+        "[tool.vertebra.tauri]\n",
+        encoding="utf-8",
+    )
+
+    plan = export_tauri_spa(tmp_path, development=True)
+    assert plan.frontend_dist == (tmp_path / "native-dist").resolve()
+    assert (plan.frontend_dist / "index.html").is_file()
+    index_html = (plan.frontend_dist / "index.html").read_text(encoding="utf-8")
+    assert "<title>Desktop App</title>" in index_html
+    assert 'id="desktop-root"' in index_html
+    assert (plan.frontend_dist / "desktop-marker.txt").read_text(encoding="utf-8") == "from-frontend-public\n"
+
+
+@pytest.mark.parametrize(
+    ("lockfile", "expected_manager", "which_bin", "expected_prefix"),
+    [
+        ("pnpm-lock.yaml", "pnpm", "pnpm", ["/bin/pnpm", "exec"]),
+        ("bun.lock", "bun", "bunx", ["/bin/bunx"]),
+        ("yarn.lock", "yarn", "yarn", ["/bin/yarn", "exec"]),
+    ],
+)
+@pytest.mark.parametrize("pass_frontend_root_directly", [False, True])
+def test_executor_resolves_frontend_root_lockfiles_and_local_bins_idempotently(
+    tmp_path: Path,
+    lockfile: str,
+    expected_manager: str,
+    which_bin: str,
+    expected_prefix: list[str],
+    pass_frontend_root_directly: bool,
+) -> None:
+    """Executor helpers detect lockfiles and node_modules/.bin under frontend_root idempotently."""
+    fe_root = tmp_path / "frontend"
+    fe_root.mkdir()
+    (tmp_path / "pyproject.toml").write_text('[tool.vertebra]\nfrontend_root = "frontend"\n', encoding="utf-8")
+    (fe_root / lockfile).write_text("", encoding="utf-8")
+
+    target_dir = fe_root if pass_frontend_root_directly else tmp_path
+    assert detect_package_manager(target_dir) == expected_manager
+    with patch("shutil.which", side_effect=lambda name, b=which_bin: f"/bin/{b}" if name == b else None):
+        assert build_exec_argv(["vite", "build"], project_dir=target_dir) == [*expected_prefix, "vite", "build"]
+        assert build_vite_argv("build", project_dir=target_dir) == [*expected_prefix, "vite", "build"]
+
+    bin_dir = fe_root / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    local_vite = bin_dir / "vite"
+    local_vite.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    local_vite.chmod(0o755)
+
+    assert resolve_local_bin(target_dir, "vite") == local_vite.resolve()
+    assert build_exec_argv(["vite", "--version"], project_dir=target_dir) == [str(local_vite.resolve()), "--version"]
+    assert build_vite_argv("--port", "5173", project_dir=target_dir) == [str(local_vite.resolve()), "--port", "5173"]
+
+
+@pytest.mark.parametrize("pass_frontend_root_directly", [False, True])
+def test_executor_detects_package_json_package_manager_under_frontend_root(
+    tmp_path: Path,
+    pass_frontend_root_directly: bool,
+) -> None:
+    """detect_package_manager reads package.json packageManager inside frontend_root idempotently."""
+    fe_root = tmp_path / "frontend"
+    fe_root.mkdir()
+    (tmp_path / "pyproject.toml").write_text('[tool.vertebra]\nfrontend_root = "frontend"\n', encoding="utf-8")
+    (fe_root / "package.json").write_text('{"packageManager": "pnpm@10.0.0"}\n', encoding="utf-8")
+
+    target_dir = fe_root if pass_frontend_root_directly else tmp_path
+    assert detect_package_manager(target_dir) == "pnpm"

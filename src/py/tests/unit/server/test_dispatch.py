@@ -14,9 +14,12 @@ from tests.unit.server._server_doubles import _dispatch_collect, _make_request, 
 from vertebra._vertebra import Request, Response, init_transport
 from vertebra.framework._app import Vertebra
 from vertebra.framework._router import Router, get
+from vertebra.framework.middleware._types import MiddlewareCallable, NextHandler
 from vertebra.server import _responses
+from vertebra.server import worker as worker_mod
 from vertebra.server._dispatch import (
     _MOUNT_HANDLER_MASK,
+    _compile_worker_middleware_pipeline,
     dispatch_batch,
     partition_batch,
     shutdown_worker_executor,
@@ -25,6 +28,7 @@ from vertebra.server._exception_policy import ExceptionDispatchContext
 from vertebra.server._handler_spec import compile_handler_table
 from vertebra.server._loops import EventLoopPool
 from vertebra.server._responses import _JSON_CONTENT_TYPE_COMPACT
+from vertebra.server.worker import Worker
 
 
 def test_partition_batch_sync_native_grouped() -> None:
@@ -920,3 +924,195 @@ def test_dispatch_batch_raises_without_scheduler_for_async_handlers() -> None:
 
     assert invoked == []
     assert submitted == []
+
+
+@pytest.mark.parametrize("use_precompiled", [True, False])
+def test_dispatch_batch_middleware_pipeline_handles_mixed_native_and_mounts(use_precompiled: bool) -> None:
+    """dispatch_batch runs native and unmatched requests via middleware while mounts dispatch independently."""
+
+    def sync_handler() -> str:
+        return "sync-ok"
+
+    async def async_handler() -> str:
+        await asyncio.sleep(0)
+        return "async-ok"
+
+    async def tag_middleware(request: Request, call_next: NextHandler) -> Response:
+        response = await call_next(request)
+        response.append_header("x-app-mw", "applied")
+        return response
+
+    def mock_wsgi_mount(req: Request) -> Response:
+        return Response(status=200, body=b"mount-ok", request_id=req.request_id)
+
+    handlers = compile_handler_table({1: sync_handler, 2: async_handler})
+    mounts: list[tuple[str, Any, str]] = [("/legacy", mock_wsgi_mount, "wsgi")]
+    batch = [
+        _make_request(handler_id=1, request_id=11, path="/sync"),
+        _make_request(handler_id=2, request_id=12, path="/async"),
+        _make_request(handler_id=999, request_id=13, path="/missing"),
+        Request.from_parts("GET", "/legacy/item", request_id=14, handler_id=_MOUNT_HANDLER_MASK | 0),
+    ]
+    plan = partition_batch(batch, handlers, mounts)
+    dispatch_ctx = ExceptionDispatchContext()
+    collector = _SubmitCollector()
+    pool = EventLoopPool(size=1)
+    try:
+        if use_precompiled:
+            pipeline = _compile_worker_middleware_pipeline(
+                [tag_middleware],
+                handlers,
+                dispatch_ctx,
+                None,
+                contexts_premerged=False,
+            )
+            dispatch_batch(
+                plan,
+                mounts,
+                pool,
+                submit=collector.append,
+                exception_context=dispatch_ctx,
+                app_middleware=None,
+                app_middleware_pipeline=pipeline,
+            )
+        else:
+            dispatch_batch(
+                plan,
+                mounts,
+                pool,
+                submit=collector.append,
+                exception_context=dispatch_ctx,
+                app_middleware=[tag_middleware],
+                app_middleware_pipeline=None,
+            )
+        responses = collector.wait_for(4)
+    finally:
+        pool.stop()
+
+    by_id = {resp.request_id: resp for resp in responses}
+    assert by_id[11].status == 200
+    assert by_id[11].body == b"sync-ok"
+    assert dict(by_id[11].headers)[b"x-app-mw"] == b"applied"
+
+    assert by_id[12].status == 200
+    assert by_id[12].body == b"async-ok"
+    assert dict(by_id[12].headers)[b"x-app-mw"] == b"applied"
+
+    assert by_id[13].status == 404
+    assert dict(by_id[13].headers)[b"x-app-mw"] == b"applied"
+
+    assert by_id[14].status == 200
+    assert by_id[14].body == b"mount-ok"
+    assert b"x-app-mw" not in dict(by_id[14].headers)
+
+
+def test_worker_process_batch_mixed_mount_reuses_precompiled_middleware_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker._process_batch forwards app_middleware_pipeline on mixed-mount batches without recompiling."""
+
+    def sync_handler() -> str:
+        return "native-sync"
+
+    async def async_handler() -> str:
+        await asyncio.sleep(0)
+        return "native-async"
+
+    async def precompiled_mw(request: Request, call_next: NextHandler) -> Response:
+        response = await call_next(request)
+        response.append_header("x-mw-source", "precompiled")
+        return response
+
+    async def fallback_mw(request: Request, call_next: NextHandler) -> Response:
+        response = await call_next(request)
+        response.append_header("x-mw-source", "recompiled")
+        return response
+
+    def mock_wsgi_mount(req: Request) -> Response:
+        return Response(status=200, body=b"mount-body", request_id=req.request_id)
+
+    handlers_map: dict[int, Any] = {1: sync_handler, 2: async_handler}
+    compiled = compile_handler_table(handlers_map)
+    mounts: list[tuple[str, Any, str]] = [("/mounted", mock_wsgi_mount, "wsgi")]
+    mount_lookup: dict[str, tuple[Any, str]] = {"/mounted": (mock_wsgi_mount, "wsgi")}
+    worker = Worker(handlers_map, mounts=mounts)
+    precompiled_pipeline = _compile_worker_middleware_pipeline(
+        [precompiled_mw],
+        compiled,
+        worker._exception_context,
+        None,
+        contexts_premerged=False,
+    )
+
+    batch = [
+        _make_request(handler_id=1, request_id=21, path="/sync"),
+        _make_request(handler_id=2, request_id=22, path="/async"),
+        _make_request(handler_id=999, request_id=23, path="/not-found"),
+        Request.from_parts("GET", "/mounted/check", request_id=24, handler_id=_MOUNT_HANDLER_MASK | 0),
+    ]
+    collector = _SubmitCollector()
+    monkeypatch.setattr(worker_mod, "submit_response", collector.append)
+    pool = EventLoopPool(size=1)
+    try:
+        worker._process_batch(
+            batch,
+            compiled_handlers=compiled,
+            mount_runners=mounts,
+            mount_lookup=mount_lookup,
+            all_sync_native=False,
+            native_only=False,
+            loop_pool=pool,
+            app_middlewares=(fallback_mw,),
+            app_middleware_pipeline=precompiled_pipeline,
+        )
+        responses = collector.wait_for(4)
+    finally:
+        pool.stop()
+
+    by_id = {resp.request_id: resp for resp in responses}
+    assert by_id[21].status == 200
+    assert by_id[21].body == b"native-sync"
+    assert dict(by_id[21].headers)[b"x-mw-source"] == b"precompiled"
+
+    assert by_id[22].status == 200
+    assert by_id[22].body == b"native-async"
+    assert dict(by_id[22].headers)[b"x-mw-source"] == b"precompiled"
+
+    assert by_id[23].status == 404
+    assert dict(by_id[23].headers)[b"x-mw-source"] == b"precompiled"
+
+    assert by_id[24].status == 200
+    assert by_id[24].body == b"mount-body"
+    assert b"x-mw-source" not in dict(by_id[24].headers)
+
+
+@pytest.mark.parametrize("mode", ["app_middleware_only", "pipeline_only", "both"])
+def test_dispatch_batch_raises_without_scheduler_when_middleware_configured(mode: str) -> None:
+    """dispatch_batch raises RuntimeError when scheduler is None and middleware or pipeline is passed."""
+
+    def sync_handler() -> str:
+        return "ok"
+
+    async def noop_mw(request: Request, call_next: NextHandler) -> Response:
+        return await call_next(request)
+
+    handlers = compile_handler_table({1: sync_handler})
+    plan = partition_batch([_make_request(handler_id=1, request_id=31, path="/ok")], handlers, [])
+    pipeline = _compile_worker_middleware_pipeline(
+        [noop_mw],
+        handlers,
+        ExceptionDispatchContext(),
+        None,
+        contexts_premerged=False,
+    )
+    app_mw: list[MiddlewareCallable] | None = [noop_mw] if mode in ("app_middleware_only", "both") else None
+    precompiled: NextHandler | None = pipeline if mode in ("pipeline_only", "both") else None
+
+    with pytest.raises(RuntimeError, match="EventLoopPool scheduler"):
+        dispatch_batch(
+            plan,
+            [],
+            None,
+            app_middleware=app_mw,
+            app_middleware_pipeline=precompiled,
+        )

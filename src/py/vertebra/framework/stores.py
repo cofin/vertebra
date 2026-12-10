@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -11,22 +12,18 @@ from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 
-from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
-from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
 from vertebra.framework._plugins import InitPlugin
+from vertebra.framework._store_utils import register_with_litestar_store
 from vertebra.framework.di import Provider
-from vertebra.utils.module_loader import import_optional, lazy_exports
+from vertebra.utils.module_loader import ensure_module, lazy_exports
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
-    from litestar.stores.base import Store as _StoreBase
-
+    from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
+    from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
     from vertebra.extensions.sqlalchemy.store import SQLAlchemyStore
     from vertebra.extensions.sqlspec.store import SQLSpecStore
     from vertebra.framework._config import AppConfig
-else:
-    _base_store_mod = import_optional("litestar.stores.base")
-    _StoreBase = _base_store_mod.Store if _base_store_mod is not None else object
 
 __all__ = (
     "BaseKeyValueStore",
@@ -81,7 +78,10 @@ class ExpirableStoreProtocol(KeyValueStoreProtocol, Protocol):
         ...
 
 
-class BaseKeyValueStore(_StoreBase):
+_LITESTAR_STORES_REGISTERED: bool = False
+
+
+class BaseKeyValueStore:
     """Thread-safe monotonic TTL store foundation with driver backing and RESP3 invalidation."""
 
     __slots__ = ("_client_tracking", "_driver", "_key_prefix", "_l1_cache", "_lock", "_max_l1_entries")
@@ -94,6 +94,8 @@ class BaseKeyValueStore(_StoreBase):
         client_tracking: bool = True,
         max_l1_entries: int = 4096,
     ) -> None:
+        if not _LITESTAR_STORES_REGISTERED and "litestar" in sys.modules:
+            _register_stores()
         if max_l1_entries < 0:
             msg = f"max_l1_entries must be >= 0, got {max_l1_entries}"
             raise ValueError(msg)
@@ -131,9 +133,10 @@ class BaseKeyValueStore(_StoreBase):
         max_l1_entries: int = 4096,
     ) -> Self:
         """Create a store backed by Valkey with client-side caching."""
-        cfg = ValkeyConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
+        valkey_mod = ensure_module("vertebra.db.adapters.valkey")
+        cfg = valkey_mod.ValkeyConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
         return cls(
-            driver=AsyncValkeyDriver(cfg),
+            driver=valkey_mod.AsyncValkeyDriver(cfg),
             key_prefix=key_prefix,
             client_tracking=client_tracking,
             max_l1_entries=max_l1_entries,
@@ -149,9 +152,10 @@ class BaseKeyValueStore(_StoreBase):
         max_l1_entries: int = 4096,
     ) -> Self:
         """Create a store backed by Redis."""
-        cfg = RedisConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
+        redis_mod = ensure_module("vertebra.db.adapters.redis")
+        cfg = redis_mod.RedisConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
         return cls(
-            driver=AsyncRedisDriver(cfg),
+            driver=redis_mod.AsyncRedisDriver(cfg),
             key_prefix=key_prefix,
             client_tracking=client_tracking,
             max_l1_entries=max_l1_entries,
@@ -374,11 +378,13 @@ class ValkeyStore(BaseKeyValueStore):
     ) -> None:
         if driver is not None:
             resolved_driver = driver
-        elif config_or_url is not None:
-            cfg = ValkeyConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
-            resolved_driver = AsyncValkeyDriver(cfg)
         else:
-            resolved_driver = AsyncValkeyDriver(ValkeyConfig())
+            valkey_mod = ensure_module("vertebra.db.adapters.valkey")
+            if config_or_url is not None:
+                cfg = valkey_mod.ValkeyConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
+            else:
+                cfg = valkey_mod.ValkeyConfig()
+            resolved_driver = valkey_mod.AsyncValkeyDriver(cfg)
         super().__init__(
             driver=resolved_driver,
             key_prefix=key_prefix,
@@ -420,11 +426,13 @@ class RedisStore(BaseKeyValueStore):
     ) -> None:
         if driver is not None:
             resolved_driver = driver
-        elif config_or_url is not None:
-            cfg = RedisConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
-            resolved_driver = AsyncRedisDriver(cfg)
         else:
-            resolved_driver = AsyncRedisDriver(RedisConfig())
+            redis_mod = ensure_module("vertebra.db.adapters.redis")
+            if config_or_url is not None:
+                cfg = redis_mod.RedisConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
+            else:
+                cfg = redis_mod.RedisConfig()
+            resolved_driver = redis_mod.AsyncRedisDriver(cfg)
         super().__init__(
             driver=resolved_driver,
             key_prefix=key_prefix,
@@ -498,6 +506,8 @@ class NamespacedStore:
     __slots__ = ("_namespace", "_store")
 
     def __init__(self, store: KeyValueStoreProtocol, namespace: str) -> None:
+        if not _LITESTAR_STORES_REGISTERED and "litestar" in sys.modules:
+            _register_stores()
         self._store = store
         self._namespace = namespace.strip(":")
 
@@ -653,17 +663,20 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 
 
 def _register_stores() -> None:
-    """Register stores with Litestar Store ABC if litestar is available."""
-    base_mod = import_optional("litestar.stores.base")
-    if base_mod is not None:
-        register_fn = getattr(base_mod.Store, "register", None)
-        if callable(register_fn):
-            register_fn(BaseKeyValueStore)
-            register_fn(MemoryStore)
-            register_fn(ValkeyStore)
-            register_fn(RedisStore)
-            register_fn(KeyValueStore)
-            register_fn(NamespacedStore)
+    """Register stores with Litestar Store ABC when Litestar is already loaded."""
+    global _LITESTAR_STORES_REGISTERED
+    if "litestar" not in sys.modules:
+        return
+    for store_cls in (
+        BaseKeyValueStore,
+        MemoryStore,
+        ValkeyStore,
+        RedisStore,
+        KeyValueStore,
+        NamespacedStore,
+    ):
+        register_with_litestar_store(store_cls)
+    _LITESTAR_STORES_REGISTERED = True
 
 
 _register_stores()

@@ -107,11 +107,19 @@ impl ShmDispatchScratch {
     }
 }
 
-/// Reclaim the heap allocation of an empty `Vec<&'a [u8]>` as `Vec<&'b [u8]>` without unsafe code.
+/// Reclaim the heap allocation of an empty `Vec<&'a [u8]>` as `Vec<&'b [u8]>`,
+/// preserving its pointer and capacity without reallocating.
 #[inline]
 fn recycle_slice_vec<'a, 'b>(mut v: Vec<&'a [u8]>) -> Vec<&'b [u8]> {
     v.clear();
-    v.into_iter().map(|_| -> &'b [u8] { &[] }).collect()
+    let mut v = std::mem::ManuallyDrop::new(v);
+    let ptr: *mut &'b [u8] = v.as_mut_ptr().cast();
+    let cap = v.capacity();
+    // SAFETY: `v.clear()` guarantees `len == 0` so no `&'a [u8]` elements remain
+    // initialized; `&'a [u8]` and `&'b [u8]` have identical size and alignment;
+    // and `ManuallyDrop` transfers backing buffer ownership (including the
+    // dangling aligned pointer when `cap == 0`) without double-free.
+    unsafe { Vec::from_raw_parts(ptr, 0, cap) }
 }
 
 /// Receiver of worker pub/sub publications as `(topic, payload, idempotency_key)`.
@@ -1126,6 +1134,38 @@ mod tests {
             },
             rx,
         )
+    }
+
+    #[test]
+    fn recycle_slice_vec_preserves_pointer_and_capacity_across_lifetimes() {
+        let empty: Vec<&'static [u8]> = recycle_slice_vec(Vec::new());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.capacity(), 0);
+
+        let local_a = vec![b'a'; 16];
+        let mut buf: Vec<&[u8]> = Vec::with_capacity(64);
+        for _ in 0..64 {
+            buf.push(local_a.as_slice());
+        }
+        let orig_ptr = buf.as_ptr() as usize;
+        let orig_cap = buf.capacity();
+        assert!(orig_cap >= 64);
+
+        let stored: Vec<&'static [u8]> = recycle_slice_vec(buf);
+        drop(local_a);
+        assert_eq!(stored.len(), 0);
+        assert_eq!(stored.capacity(), orig_cap);
+        assert_eq!(stored.as_ptr() as usize, orig_ptr);
+
+        let local_b = vec![b'b'; 8];
+        let mut reused: Vec<&[u8]> = recycle_slice_vec(stored);
+        assert_eq!(reused.len(), 0);
+        assert_eq!(reused.capacity(), orig_cap);
+        assert_eq!(reused.as_ptr() as usize, orig_ptr);
+        reused.push(local_b.as_slice());
+        assert_eq!(reused.len(), 1);
+        assert_eq!(reused[0], local_b.as_slice());
+        assert_eq!(reused.as_ptr() as usize, orig_ptr);
     }
 
     #[test]

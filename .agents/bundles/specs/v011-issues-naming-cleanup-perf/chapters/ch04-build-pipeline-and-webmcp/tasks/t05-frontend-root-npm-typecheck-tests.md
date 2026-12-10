@@ -6,7 +6,7 @@ title: "Anchor npm install, tsgo typecheck, and JS test runner at frontend_root"
 description: "Resolve package.json, node_modules/, lockfiles, default tsconfig.json, and JS test discovery against BuildConfig.frontend_root in _npm.py, _typecheck.py, and _test_runner.py."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:
@@ -48,6 +48,8 @@ tags:
   - npm
   - typecheck
   - testing
+completed_at: 2026-12-09T23:06:20Z
+blocked_reason: null
 ---
 
 # Task t05: Anchor npm Install, `tsgo` Typecheck, and JS Test Runner at `frontend_root`

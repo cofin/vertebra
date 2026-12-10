@@ -195,8 +195,7 @@ impl RequestBatcher {
                 }
             }
 
-            if pending.len() < max_size && (self.dispatcher.in_flight() > 0 || !self.rx.is_empty())
-            {
+            if pending.len() < max_size && !self.rx.is_empty() {
                 tokio::task::yield_now().await;
                 while pending.len() < max_size {
                     match self.rx.try_recv() {
@@ -228,5 +227,101 @@ impl RequestBatcher {
             shm_scratch,
         );
         draining.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use bytes::Bytes;
+    use http::uri::PathAndQuery;
+    use vertebra_core::transport::BatchSnapshot;
+    use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
+
+    use super::*;
+    use crate::dispatcher::DEFAULT_STREAM_QUEUE_DEPTH;
+
+    fn make_pending(path: &'static str) -> (PendingRequest, oneshot::Receiver<PendingResponse>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            PendingRequest {
+                handler_id: 1,
+                method_tag: 0,
+                http_version_tag: 1,
+                flags: 0,
+                path_and_query: PathAndQuery::from_static(path),
+                headers_mp: Bytes::new(),
+                body: Bytes::from_static(b"payload"),
+                path_params: Bytes::new(),
+                peer_addr: None,
+                reply: tx,
+            },
+            rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn drains_immediately_without_yield_when_channel_empty_and_in_flight_nonzero() {
+        let rp = Arc::new(RingPair::create(RingPairConfig::default()).expect("ring pair"));
+        let dispatcher = Arc::new(Dispatcher::new_shm(
+            vec![Arc::clone(&rp)],
+            64,
+            DEFAULT_STREAM_QUEUE_DEPTH,
+        ));
+        let (batcher, tx) = RequestBatcher::new(Arc::clone(&dispatcher), BatchLimit::new(8), 16);
+        let mut run_fut = pin!(batcher.run());
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let (r1, _rx1) = make_pending("/first");
+        tx.try_send(r1).expect("send first");
+        assert!(matches!(run_fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(dispatcher.in_flight(), 1);
+        let snap1 =
+            BatchSnapshot::from_mpmc_slot(rp.request_ring.try_recv_view().expect("batch 1"))
+                .expect("snap 1");
+        assert_eq!(snap1.len(), 1);
+        assert_eq!(snap1.path(0), "/first");
+
+        let (r2, _rx2) = make_pending("/second");
+        tx.try_send(r2).expect("send second");
+        assert!(matches!(run_fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(
+            dispatcher.in_flight(),
+            2,
+            "second request must drain in a single poll without yielding even while in_flight > 0"
+        );
+        let snap2 =
+            BatchSnapshot::from_mpmc_slot(rp.request_ring.try_recv_view().expect("batch 2"))
+                .expect("snap 2");
+        assert_eq!(snap2.len(), 1);
+        assert_eq!(snap2.path(0), "/second");
+
+        drop(tx);
+        assert!(matches!(run_fut.as_mut().poll(&mut cx), Poll::Ready(())));
+    }
+
+    #[tokio::test]
+    async fn coalesces_buffered_requests_up_to_batch_limit_and_flushes_on_close() {
+        let (dispatcher, mut batch_rx) = Dispatcher::new_direct(16);
+        let (batcher, tx) = RequestBatcher::new(Arc::new(dispatcher), BatchLimit::new(4), 16);
+
+        let mut reply_rxs = Vec::with_capacity(6);
+        for _ in 0..6 {
+            let (req, rx) = make_pending("/coalesce");
+            tx.try_send(req).expect("buffer request");
+            reply_rxs.push(rx);
+        }
+        drop(tx);
+
+        let handle = tokio::spawn(batcher.run());
+        let first = batch_rx.recv().await.expect("first batch");
+        let second = batch_rx.recv().await.expect("second batch");
+        assert_eq!(first.requests.len(), 4);
+        assert_eq!(second.requests.len(), 2);
+        handle.await.expect("batcher exited cleanly");
+        assert!(batch_rx.recv().await.is_none());
     }
 }

@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-09T23:50:00Z"
+    commit: ecf49a73
   - by: agent:codex
     at: '2026-11-29T02:53:38.051053+00:00'
     commit: 4a66a64f
@@ -102,7 +105,7 @@ sources:
 <!-- truth: start -->
 - `vertebra.build.packaging` exports user-facing production packaging (`BuildTarget`, `StandaloneBuilder`, `OnefileBuilder`) and stages project sources and lockfiles agnostically across pip, uv, pdm, poetry, and conda projects.
 - `StandaloneBuilder` writes `CHECKED_HASH` `.pyc` files with app-relative paths into `__pycache__/<name>.<tag>.pyc` for the building interpreter's tag; `OnefileBuilder` streams the tar into the compressor and defaults to stdlib `zlib` for ordinary onefiles (`--compression zstd` requires `zstandard`), normalizes tar metadata (`SOURCE_DATE_EPOCH` or `0`), checks the `VTB1FILE` SHA-256 trailer, and extracts with `filter="data"`.
-- `release.yaml` builds `vertebra-core` plus all 12 companion wheels and sdists, gated by `validate_release_manifest` (blocking git source pins) and `github.event_name == 'release'` on PyPI upload; `check_extras.py` enforces optional-import parity in `make lint`.
+- `release.yaml` builds `vertebra-core` plus all 16 companion wheels and sdists, gated by `validate_release_manifest` (blocking git source pins) and `github.event_name == 'release'` on PyPI upload; `check_extras.py` enforces optional-import parity in `make lint`.
 - Contributor PGO tooling lives only in `tools/pgo/` (`rust_pgo.py`, `python_pgo.py`, `make build-pgo`) and discovers extension crates from `src/rs/vertebra-*/pyproject.toml`.
 <!-- truth: end -->
 
@@ -114,7 +117,7 @@ sources:
 |---|---|---|
 | [`BuildTarget`](../../../../../src/py/vertebra/build/packaging/targets.py)[^src-build-packaging-targets-py] | `targets.py` | Frozen `msgspec.Struct` validating `SUPPORTED_PYTHON_VERSIONS` (`3.12`, `3.13`, `3.14`, `3.14t`, `3.15`, `3.15t`), resolving host/cross target triples (Linux glibc/musl, macOS, Windows), and formatting `python-build-standalone` URLs. |
 | [`StandaloneBuilder`](../../../../../src/py/vertebra/build/packaging/standalone.py)[^src-build-packaging-standalone-py] | `standalone.py` | Copies project sources and lockfiles (excluding VCS, `.venv*`, caches, `node_modules`, `dist`, `target`), precompiles `CHECKED_HASH` `.pyc` files into `__pycache__`, stages optional `server_binary` into `bin/` with `VERTEBRA_SERVER_BINARY` bootstrap in `__main__.py`, and writes `manifest.json` / `build-manifest.json`. |
-| [`OnefileBuilder`](../../../../../src/py/vertebra/build/packaging/onefile.py)[^src-build-packaging-onefile-py] | `onefile.py` | Streams a tar of a standalone dir with normalized ownership/mtimes (`SOURCE_DATE_EPOCH` or `0`) through `zlib` (level 9) or optional `zstandard` (level 19, up to 8 worker threads, content size in the frame header) with incremental SHA-256, prepends a `/bin/sh` extractor stub, and appends a 48-byte `ONEFILE_TRAILER_STRUCT` (`VTB1FILE` magic, length, SHA-256). |
+| [`OnefileBuilder`](../../../../../src/py/vertebra/build/packaging/onefile.py)[^src-build-packaging-onefile-py] | `onefile.py` | Streams a tar of a standalone dir with normalized ownership/mtimes (`SOURCE_DATE_EPOCH` or `0`) through `zlib` (level 9) or optional `zstandard` (level 19, up to 8 worker threads, content size in the frame header) with incremental SHA-256, prepends a `/bin/sh` extractor stub, and appends a 48-byte `TRAILER_STRUCT` (`VTB1FILE` magic, length, SHA-256). |
 
 - **Safe Verification & Extraction**: `OnefileBuilder.inspect_trailer` validates magic, payload length, and SHA-256; `extract_to` blocks path traversal and extracts with `filter="data"`.
 - **Release Workflow Guards**: [`release.yaml`](../../../../../.github/workflows/release.yaml)[^src-release-yaml] runs `validate_release_manifest` first to block `[tool.uv.sources]` git/rev/branch/tag pins before `build_wheels` (`pypa/cibuildwheel@v4.3.5`, `cp312-*`..`cp315t-*`) and `build_sdist` (`uv build --sdist`). `upload_release` and `upload_pypi` run only on `github.event_name == 'release'`. Release Rust binaries use `[profile.release]` in [`src/rs/Cargo.toml`](../../../../../src/rs/Cargo.toml)[^src-cargo-toml].
@@ -126,7 +129,7 @@ sources:
 
 ## 3. Companion Wheel Isolation & Extras Parity
 
-- **Wheel Ownership**: `vertebra-core` and all 12 companion distributions (`bigquery`, `bundler`, `duckdb`, `mssql`, `mysql`, `oracle`, `postgres`, `redis`, `spanner`, `sqlite`, `storage`, `valkey`) ship isolated wheels and sdists. Each companion manifest pins `vertebra-core==0.10.0`, includes only its own `vertebra/_<name>.pyi`, and excludes `vertebra/**/*.py`, `*.so`, `py.typed`, and sibling `.pyi` stubs; root [`pyproject.toml`](../../../../../pyproject.toml)[^src-pyproject-toml] excludes all 12 companion stubs from `vertebra-core`.
+- **Wheel Ownership**: `vertebra-core` and all 16 companion distributions (`bigquery`, `bundler`, `databricks`, `db2`, `duckdb`, `mongodb`, `mssql`, `mysql`, `oracle`, `postgres`, `redis`, `spanner`, `sqlite`, `storage`, `sybase`, `valkey`) ship isolated wheels and sdists. Each companion manifest pins `vertebra-core==0.11.0`, includes only its own `vertebra/_<name>.pyi`, and excludes `vertebra/**/*.py`, `*.so`, `py.typed`, and sibling `.pyi` stubs; root [`pyproject.toml`](../../../../../pyproject.toml)[^src-pyproject-toml] excludes all 16 companion stubs from `vertebra-core`.
 - **Extras Parity Gate**: [`tools/scripts/check_extras.py`](../../../../../tools/scripts/check_extras.py)[^src-check-extras-py] (run in `make lint` and `make lint-all`) verifies bidirectional parity between optional imports in `src/py/vertebra/**/*.py` and `[project.optional-dependencies]`.
 - **Wheel Verification Targets**: [`_wheel_verify.py`](../../../../../tools/scripts/_wheel_verify.py)[^src-wheel-verify-py] and [`verify_wheels.py`](../../../../../tools/scripts/verify_wheels.py)[^src-verify-wheels-py] back `make <name>-wheel-check`, building wheels/sdists and verifying archive isolation in fresh environments [^src-release-yaml][^src-bundler-wheel-manifest][^src-bigquery-wheel-manifest][^src-postgres-wheel-manifest][^src-sqlite-wheel-manifest][^src-redis-wheel-manifest][^src-valkey-wheel-manifest][^src-spanner-wheel-manifest][^src-storage-wheel-manifest].
 

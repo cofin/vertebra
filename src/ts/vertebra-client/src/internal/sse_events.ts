@@ -10,6 +10,12 @@ export interface SseEventReadOptions {
 
 const LINE_END = /\r\n|\r|\n/g;
 
+function assertSignalNotAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw signal.reason ?? new Error("The operation was aborted");
+  }
+}
+
 /**
  * Read `text/event-stream` events from a response body.
  *
@@ -52,7 +58,7 @@ export async function readSseEvents(
     if (!payload.length) return false;
     dispatched += 1;
     const stop = await onEvent(payload.join("\n"), name);
-    signal?.throwIfAborted();
+    assertSignalNotAborted(signal);
     return stop === true;
   };
 
@@ -61,10 +67,10 @@ export async function readSseEvents(
   };
   signal?.addEventListener("abort", abort, { once: true });
   try {
-    signal?.throwIfAborted();
+    assertSignalNotAborted(signal);
     for (;;) {
       const { done, value } = await reader.read();
-      signal?.throwIfAborted();
+      assertSignalNotAborted(signal);
       const chunk: string = (heldCr ? "\r" : "") + (done ? decoder.decode() : decoder.decode(value, { stream: true }));
       heldCr = !done && chunk.endsWith("\r");
       const text = heldCr ? chunk.slice(0, -1) : chunk;

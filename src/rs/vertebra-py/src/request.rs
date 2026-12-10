@@ -138,10 +138,7 @@ impl Request {
 
     pub fn get_headers(&self) -> Headers {
         self.cached_headers
-            .get_or_init(|| {
-                let raw = self.batch.headers_raw(self.index);
-                Headers::new(Bytes::copy_from_slice(raw))
-            })
+            .get_or_init(|| Headers::from_snapshot(Arc::clone(&self.batch), self.index))
             .clone()
     }
 }

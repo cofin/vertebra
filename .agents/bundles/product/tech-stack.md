@@ -13,6 +13,9 @@ generated:
   by: flow/0.30.1
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2026-12-09T23:50:00Z"
+    commit: ecf49a73
   - by: agent:coordinator
     at: "2026-12-08T02:36:00Z"
     commit: 8be11953
@@ -65,9 +68,18 @@ sources:
   - id: src-vertebra-spanner-cargo-toml
     resource: src/rs/vertebra-spanner/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-spanner/Cargo.toml)"
+  - id: src-vertebra-databricks-cargo-toml
+    resource: src/rs/vertebra-databricks/Cargo.toml
+    title: "Rust crate manifest (src/rs/vertebra-databricks/Cargo.toml)"
+  - id: src-vertebra-db2-cargo-toml
+    resource: src/rs/vertebra-db2/Cargo.toml
+    title: "Rust crate manifest (src/rs/vertebra-db2/Cargo.toml)"
   - id: src-vertebra-duckdb-cargo-toml
     resource: src/rs/vertebra-duckdb/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-duckdb/Cargo.toml)"
+  - id: src-vertebra-mongodb-cargo-toml
+    resource: src/rs/vertebra-mongodb/Cargo.toml
+    title: "Rust crate manifest (src/rs/vertebra-mongodb/Cargo.toml)"
   - id: src-vertebra-postgres-cargo-toml
     resource: src/rs/vertebra-postgres/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-postgres/Cargo.toml)"
@@ -80,6 +92,9 @@ sources:
   - id: src-vertebra-valkey-cargo-toml
     resource: src/rs/vertebra-valkey/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-valkey/Cargo.toml)"
+  - id: src-vertebra-sybase-cargo-toml
+    resource: src/rs/vertebra-sybase/Cargo.toml
+    title: "Rust crate manifest (src/rs/vertebra-sybase/Cargo.toml)"
   - id: src-vertebra-resp-cargo-toml
     resource: src/rs/vertebra-resp/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-resp/Cargo.toml)"
@@ -105,13 +120,13 @@ sources:
 <!-- truth: start -->
 ## Core Stack Invariants
 
-- **Python (`>=3.12`; CI & wheel matrix `3.12`, `3.13`, `3.14`, `3.14t`, `3.15`, `3.15t`)**: Published on PyPI as `vertebra-core` (`0.10.0`, `import vertebra`), managed with `uv`, and built via `maturin` (`>=1.5,<2`) and `cibuildwheel` across `vertebra-core` plus 12 companion wheels (`bundler`, `storage`, `mysql`, `bigquery`, `mssql`, `spanner`, `duckdb`, `oracle`, `postgres`, `sqlite`, `redis`, `valkey`). Runtime dependencies: `anyio>=4.0`, `msgspec>=0.18`, `rich>=13.0`, `rich-click>=1.7`.
-- **Rust (`edition = "2024"`, version `0.10.0`, stable toolchain `>=1.91.0`)**: 17 workspace crates under `src/rs/`:
+- **Python (`>=3.12`; CI & wheel matrix `3.12`, `3.13`, `3.14`, `3.14t`, `3.15`, `3.15t`)**: Published on PyPI as `vertebra-core` (`0.11.0`, `import vertebra`), managed with `uv`, and built via `maturin` (`>=1.5,<2`) and `cibuildwheel` across `vertebra-core` plus 16 companion wheels (`bundler`, `storage`, `mysql`, `bigquery`, `databricks`, `db2`, `mssql`, `spanner`, `duckdb`, `mongodb`, `oracle`, `postgres`, `sqlite`, `redis`, `valkey`, `sybase`). Runtime dependencies: `anyio>=4.0`, `msgspec>=0.18`, `pyyaml>=6.0`, `rich>=13.0`, `rich-click>=1.7`.
+- **Rust (`edition = "2024"`, version `0.11.0`, stable toolchain `>=1.91.0`)**: 21 workspace crates under `src/rs/`:
   - **Runtime & HTTP**: `vertebra-core` (IPC rings, `BatchBridge`, SHM broker/cache, JWT, compression, `gcp-auth`), `vertebra-http` (`vertebra-server` on `hyper 1`, `tokio 1.54`, `matchit 0.9`, `tokio-tungstenite 0.30`), and `vertebra-py` (`PyO3 0.30.1` `vertebra._vertebra`, `gil_used = false`).
   - **Frontend, Storage & DB Core**: `vertebra-bundler` (`oxc_* 0.155`, `rquickjs 0.14`, `rolldown-notify 11.0`), `vertebra-storage` (`object_store 0.13.2` + native OCI and signing), `vertebra-db` (shared streams, cloud dialers, Arrow SHM, wire codecs), and internal `vertebra-resp` `rlib` (linked by `_redis` and `_valkey`, no separate wheel).
-  - **Standalone Driver Extensions**: `vertebra-mysql` (`mysql_async =0.37.1`), `vertebra-bigquery` (`google-cloud-bigquery =0.19.0`), `vertebra-mssql` (`tiberius =0.13.0`), `vertebra-oracle` (`oracledb =26.0.0-beta.6`), `vertebra-spanner` (`google-cloud-spanner =0.34.8-preview`), `vertebra-duckdb` (bundled `duckdb =1.20000.2`), `vertebra-postgres` (`postgres-protocol =0.6.12`), `vertebra-sqlite` (bundled `rusqlite =0.41.1`), `vertebra-redis`, and `vertebra-valkey`.
-- **TypeScript (`@vertebra/client` `0.10.0`)**: Managed by `bun`, bundled with `tsup ^8.5.1`, type-checked with `typescript ^5.9.3`, linted with Biome `^2.6.10`, tested with Vitest `^5.1.2`, and synced into `src/py/vertebra/server/_js/bundle/`. Optional peers: `react ^19`, `vue ^3.5`, `@angular/core ^22`, `vite ^8`.
-- **Verification & Docs Toolchain**: `ruff` (`line-length = 120`, `py312`, `E,F,I,UP,B,SIM`), `mypy` (`strict = true`) + 13-extension `mypy.stubtest`, `pyright`, `pytest` + `pytest-cov`, `zensical` + `mkdocstrings-python`, `cargo fmt`, `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp -- -D warnings`, `cargo test`, `bunx biome check`, Criterion `0.8`, and `tools.benchmarks`.
+  - **Standalone Driver Extensions**: `vertebra-mysql` (`mysql_async =0.37.1`), `vertebra-bigquery` (`google-cloud-bigquery =0.19.0`), `vertebra-databricks`, `vertebra-db2` (`justybase-db2 =0.1.0-alpha.3`), `vertebra-mssql` (`tiberius =0.13.0`), `vertebra-mongodb` (`mongodb =3.10.2`, `bson =3.1.0`), `vertebra-oracle` (`oracledb =26.0.0-beta.6`), `vertebra-spanner` (`google-cloud-spanner =0.34.8-preview`), `vertebra-duckdb` (bundled `duckdb =1.20000.2`), `vertebra-postgres` (`postgres-protocol =0.6.12`), `vertebra-sqlite` (bundled `rusqlite =0.41.1`), `vertebra-sybase`, `vertebra-redis`, and `vertebra-valkey`.
+- **TypeScript (`@vertebra/client` `0.11.0`)**: Managed by `bun`, bundled with `tsup ^8.5.1`, type-checked with `typescript ^5.9.3`, linted with Biome `^2.6.10`, tested with Vitest `^5.1.2`, and synced into `src/py/vertebra/server/_js/bundle/`. Optional peers: `react ^19`, `vue ^3.5`, `@angular/core ^22`, `vite ^8`.
+- **Verification & Docs Toolchain**: `ruff` (`line-length = 120`, `py312`, `E,F,I,UP,B,SIM`), `mypy` (`strict = true`) + 17-extension `mypy.stubtest`, `pyright`, `pytest` + `pytest-cov`, `zensical` + `mkdocstrings-python`, `cargo fmt`, `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp -- -D warnings`, `cargo test`, `bunx biome check`, Criterion `0.8`, and `tools.benchmarks`.
 <!-- truth: end -->
 
 ## Rust Workspace Crates (`src/rs/Cargo.toml`)
@@ -129,19 +144,23 @@ sources:
 | `vertebra-mssql` | [`src/rs/vertebra-mssql`](../../../src/rs/vertebra-mssql/Cargo.toml)[^src-vertebra-mssql-cargo-toml] | `cdylib` + `rlib` (`_mssql`, `[mssql]`) | `extension-module` |
 | `vertebra-oracle` | [`src/rs/vertebra-oracle`](../../../src/rs/vertebra-oracle/Cargo.toml)[^src-vertebra-oracle-cargo-toml] | `cdylib` + `rlib` (`_oracle`, `[oracle]`) | `extension-module` |
 | `vertebra-spanner` | [`src/rs/vertebra-spanner`](../../../src/rs/vertebra-spanner/Cargo.toml)[^src-vertebra-spanner-cargo-toml] | `cdylib` + `rlib` (`_spanner`, `[spanner]`) | `extension-module` |
+| `vertebra-databricks` | [`src/rs/vertebra-databricks`](../../../src/rs/vertebra-databricks/Cargo.toml)[^src-vertebra-databricks-cargo-toml] | `cdylib` + `rlib` (`_databricks`, `[databricks]`) | `extension-module` |
+| `vertebra-db2` | [`src/rs/vertebra-db2`](../../../src/rs/vertebra-db2/Cargo.toml)[^src-vertebra-db2-cargo-toml] | `cdylib` + `rlib` (`_db2`, `[db2]`) | `extension-module` |
 | `vertebra-duckdb` | [`src/rs/vertebra-duckdb`](../../../src/rs/vertebra-duckdb/Cargo.toml)[^src-vertebra-duckdb-cargo-toml] | `cdylib` + `rlib` (`_duckdb`, `[duckdb]`) | `extension-module` |
+| `vertebra-mongodb` | [`src/rs/vertebra-mongodb`](../../../src/rs/vertebra-mongodb/Cargo.toml)[^src-vertebra-mongodb-cargo-toml] | `cdylib` + `rlib` (`_mongodb`, `[mongodb]`) | `extension-module`, `aws-auth` |
 | `vertebra-postgres` | [`src/rs/vertebra-postgres`](../../../src/rs/vertebra-postgres/Cargo.toml)[^src-vertebra-postgres-cargo-toml] | `cdylib` + `rlib` (`_postgres`, `[postgres]`) | `extension-module` |
 | `vertebra-sqlite` | [`src/rs/vertebra-sqlite`](../../../src/rs/vertebra-sqlite/Cargo.toml)[^src-vertebra-sqlite-cargo-toml] | `cdylib` + `rlib` (`_sqlite`, `[sqlite]`) | `extension-module` |
 | `vertebra-redis` | [`src/rs/vertebra-redis`](../../../src/rs/vertebra-redis/Cargo.toml)[^src-vertebra-redis-cargo-toml] | `cdylib` + `rlib` (`_redis`, `[redis]`) | `extension-module` |
 | `vertebra-valkey` | [`src/rs/vertebra-valkey`](../../../src/rs/vertebra-valkey/Cargo.toml)[^src-vertebra-valkey-cargo-toml] | `cdylib` + `rlib` (`_valkey`, `[valkey]`) | `extension-module` |
+| `vertebra-sybase` | [`src/rs/vertebra-sybase`](../../../src/rs/vertebra-sybase/Cargo.toml)[^src-vertebra-sybase-cargo-toml] | `cdylib` + `rlib` (`_sybase`, `[sybase]`) | `extension-module` |
 | `vertebra-resp` | [`src/rs/vertebra-resp`](../../../src/rs/vertebra-resp/Cargo.toml)[^src-vertebra-resp-cargo-toml] | `rlib` (`vertebra_resp`, linked into `_redis` and `_valkey`) | `pyo3` |
 
 ## Python Package Configuration (`pyproject.toml`)
 
-- **Distribution & Build Backend**: `[project] name = "vertebra-core"` publishes `vertebra_core-*.whl` while `[tool.maturin]` sets `python-source = "src/py"`, `python-packages = ["vertebra"]`, and `module-name = "vertebra._vertebra"`. `make dev` and `make build` install all 13 extensions via `maturin develop`; `make build-pgo` runs two-phase Rust PGO via `tools/pgo/rust_pgo.py`.
+- **Distribution & Build Backend**: `[project] name = "vertebra-core"` publishes `vertebra_core-*.whl` while `[tool.maturin]` sets `python-source = "src/py"`, `python-packages = ["vertebra"]`, and `module-name = "vertebra._vertebra"`. `make dev` and `make build` install all 17 extensions via `maturin develop`; `make build-pgo` runs two-phase Rust PGO via `tools/pgo/rust_pgo.py`.
 - **CLI & SQLAlchemy Entrypoints**: `vtb = "vertebra.cli:cli"` ([`cli/__init__.py`](../../../src/py/vertebra/cli/__init__.py)[^src-cli-init-py]). Nine database engines (`postgresql`, `oracle`, `mysql`, `sqlite`, `mssql`, `duckdb`, `bigquery`, `spanner`, `spangres`) each register `.vertebra`, `.vtb`, `.vertebra_async`, and `.vtb_async` dialects (36 entry points) in `vertebra.extensions.sqlalchemy.dialects`.
-- **Optional Extras & Test Ecosystem Floors**: `[project.optional-dependencies]` provides `arrow`, `aws`, `a2a`, `embeddings`, `iap`, `passkeys`, `cryptography` (`>=42.0`), `datafusion`, `numpy`, `opentelemetry`, `uuid-utils`, `wasmtime`, `zstandard`, event loops (`uvloop`, `winloop`, `rloop`, `zuvloop`), and all 12 companion `vertebra-*==0.10.0` wheels. `[dependency-groups].test` pins `sqlspec>=0.75.0`, `advanced-alchemy>=1.13.0b5`, `sqlalchemy>=2.1.0`, `alembic>=1.18.0`, `litestar>=2.23.0`, `django>=6.0`, `litestar-queues>=0.16.0`, `litestar-security>=0.10.0`, `litestar-autowire>=0.2.0`, `litestar-email>=0.4.0`, `litestar-mcp>=0.22.0`, `litestar-vite>=0.35.0`, `litestar-asyncapi>=0.2.0`, and `litestar-htmx>=0.5.0`.
-- **Dependency Groups**: `dev` (`test` + `lint` + `build`), `doc`, `bench` (`duckdb>=1.0; python_version < '3.14'`, `uvicorn`, `granian`, `spikard`), `duckdb` (`python_version < '3.14'`), and `postgres-bench` (`asyncpg`/`psycopg` on `<3.14`). `make install` runs `uv sync --all-extras --dev --group doc`.
+- **Optional Extras & Test Ecosystem Floors**: `[project.optional-dependencies]` provides `arrow`, `aws`, `a2a`, `embeddings`, `iap`, `passkeys`, `cryptography` (`>=42.0`), `datafusion`, `numpy`, `opentelemetry`, `uuid-utils`, `wasmtime`, `zstandard`, event loops (`uvloop`, `winloop`, `rloop`, `zuvloop`), and all 16 companion `vertebra-*==0.11.0` wheels. `[dependency-groups].test` pins `sqlspec>=0.75.0`, `advanced-alchemy>=1.13.0b5`, `sqlalchemy>=2.1.0`, `alembic>=1.18.0`, `litestar>=2.23.0`, `django>=6.0`, `litestar-queues>=0.16.0`, `litestar-security>=0.10.0`, `litestar-autowire>=0.2.0`, `litestar-email>=0.4.0`, `litestar-mcp>=0.22.0`, `litestar-vite>=0.35.0`, `litestar-asyncapi>=0.2.0`, and `litestar-htmx>=0.5.0`.
+- **Dependency Groups**: `dev` (`test` + `lint` + `build`), `doc`, `bench` (`duckdb>=1.0; python_version < '3.14'`, `uvicorn`, `granian`, `spikard`), `duckdb` (`python_version < '3.14'`), and `postgres-bench` (`asyncpg`/`psycopg` on `<3.14`). `make install` runs `uv sync --all-extras --dev --group doc --group polars`.
 - **Mypy Rules**: `[tool.mypy]` sets `strict = true`, `python_version = "3.12"`, covering `src/py/vertebra`, `src/py/tests/{unit,integration}`, `tools/{scripts,pgo,docs,benchmarks}`, and `docs/examples`. `ignore_missing_imports = true` is limited to untyped C or uninstalled optional modules, and `disallow_subclassing_any = false` is scoped to third-party SQLAlchemy/cache/Django adapter bases.
 
 ## TypeScript Package Configuration (`src/ts/vertebra-client/`)
@@ -167,11 +186,15 @@ See [Product Definition](product.md), [Product Guidelines](product-guidelines.md
 [^src-vertebra-mssql-cargo-toml]: `src/rs/vertebra-mssql/Cargo.toml` — Rust crate manifest (src/rs/vertebra-mssql/Cargo.toml).
 [^src-vertebra-oracle-cargo-toml]: `src/rs/vertebra-oracle/Cargo.toml` — Rust crate manifest (src/rs/vertebra-oracle/Cargo.toml).
 [^src-vertebra-spanner-cargo-toml]: `src/rs/vertebra-spanner/Cargo.toml` — Rust crate manifest (src/rs/vertebra-spanner/Cargo.toml).
+[^src-vertebra-databricks-cargo-toml]: `src/rs/vertebra-databricks/Cargo.toml` — Rust crate manifest (src/rs/vertebra-databricks/Cargo.toml).
+[^src-vertebra-db2-cargo-toml]: `src/rs/vertebra-db2/Cargo.toml` — Rust crate manifest (src/rs/vertebra-db2/Cargo.toml).
 [^src-vertebra-duckdb-cargo-toml]: `src/rs/vertebra-duckdb/Cargo.toml` — Rust crate manifest (src/rs/vertebra-duckdb/Cargo.toml).
+[^src-vertebra-mongodb-cargo-toml]: `src/rs/vertebra-mongodb/Cargo.toml` — Rust crate manifest (src/rs/vertebra-mongodb/Cargo.toml).
 [^src-vertebra-postgres-cargo-toml]: `src/rs/vertebra-postgres/Cargo.toml` — Rust crate manifest (src/rs/vertebra-postgres/Cargo.toml).
 [^src-vertebra-sqlite-cargo-toml]: `src/rs/vertebra-sqlite/Cargo.toml` — Rust crate manifest (src/rs/vertebra-sqlite/Cargo.toml).
 [^src-vertebra-redis-cargo-toml]: `src/rs/vertebra-redis/Cargo.toml` — Rust crate manifest (src/rs/vertebra-redis/Cargo.toml).
 [^src-vertebra-valkey-cargo-toml]: `src/rs/vertebra-valkey/Cargo.toml` — Rust crate manifest (src/rs/vertebra-valkey/Cargo.toml).
+[^src-vertebra-sybase-cargo-toml]: `src/rs/vertebra-sybase/Cargo.toml` — Rust crate manifest (src/rs/vertebra-sybase/Cargo.toml).
 [^src-vertebra-resp-cargo-toml]: `src/rs/vertebra-resp/Cargo.toml` — Rust crate manifest (src/rs/vertebra-resp/Cargo.toml).
 [^src-package-json]: `src/ts/vertebra-client/package.json` — TypeScript package manifest (src/ts/vertebra-client/package.json).
 [^src-tsup-config-ts]: `src/ts/vertebra-client/tsup.config.ts` — TypeScript client module (src/ts/vertebra-client/tsup.config.ts).

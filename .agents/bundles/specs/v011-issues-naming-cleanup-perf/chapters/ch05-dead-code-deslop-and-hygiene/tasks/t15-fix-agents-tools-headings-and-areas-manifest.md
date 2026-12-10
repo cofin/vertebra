@@ -6,7 +6,7 @@ title: "Fix all 32 agent validation errors and remove code_search from areas.tom
 description: "Remove code_search from areas.toml and all 16 .agents/agents/*.md files and convert ## subheadings to # H1 headings across all 16 agents."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: static_validation
 depends_on: []
@@ -53,6 +53,8 @@ tags:
   - hygiene
   - agents
   - validation
+completed_at: 2026-12-09T23:49:59Z
+blocked_reason: null
 ---
 
 # Task t15: Fix All 32 Agent Validation Errors

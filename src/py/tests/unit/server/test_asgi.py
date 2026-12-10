@@ -1,14 +1,17 @@
 """Tests for vertebra.server._asgi — scope, queues, runner, and wire helpers."""
 
 import asyncio
+import gc
 import logging
 import threading
 import traceback
+import weakref
 from collections.abc import Awaitable
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any, cast
 
+import msgspec
 import pytest
 
 from vertebra._vertebra import (
@@ -22,13 +25,19 @@ from vertebra._vertebra import (
     EmptyAwaitable,
     Headers,
     Request,
+    Response,
     ValueAwaitable,
     _set_stream_sink,
     drive_asgi_batch,
     drive_native_batch,
     init_transport,
 )
+from vertebra.framework._exceptions import NotFoundException
 from vertebra.framework._router import get
+from vertebra.framework.params import ParamValidationError
+from vertebra.framework.queues.background import BackgroundResponse
+from vertebra.framework.security import PermissionDeniedError
+from vertebra.server import _responses as _responses_mod
 from vertebra.server._asgi._queues import (
     AsgiProtocolError,
     AsgiReceive,
@@ -41,6 +50,7 @@ from vertebra.server._asgi._wire import (
     compile_guard_pattern,
     is_static_route,
 )
+from vertebra.server._exception_policy import ExceptionDispatchContext, handle_exception_sync
 from vertebra.server._fastpath_core import (
     FASTPATH_ATTR,
     CompiledRouteBase,
@@ -51,6 +61,7 @@ from vertebra.server._fastpath_core import (
 from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.server._loops import EventLoopPool
 from vertebra.server._mounts import _AsgiMountRunner
+from vertebra.server._responses import _await_async_item
 
 
 async def _noop_app(scope: Any, receive: Any, send: Any) -> None:
@@ -1389,3 +1400,194 @@ async def test_drive_native_batch_exception_logs_exc_info_and_request_id(
     assert extra["request_id"] == 99
     assert "method" not in extra
     assert "path" not in extra
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("suspend", [False, True], ids=["inline", "suspended"])
+@pytest.mark.parametrize(
+    ("case_id", "path", "expected_status", "expected_detail", "expect_error_log"),
+    [
+        ("not_found", "/items/404", 404, "item missing", False),
+        ("param_validation", "/items", 400, "Validation failed for GET /items", False),
+        ("permission_denied", "/secret", 403, "denied", False),
+        ("runtime_error", "/boom", 500, "Internal Server Error", True),
+        ("unserializable", "/bad-json", 500, "Internal Server Error", True),
+    ],
+)
+async def test_drive_native_batch_4tuple_delegates_default_errors_lazily(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    suspend: bool,
+    case_id: str,
+    path: str,
+    expected_status: int,
+    expected_detail: str,
+    expect_error_log: bool,
+) -> None:
+    """Verify 4-tuple drive_native_batch delegates default policy errors lazily for inline and suspended coroutines."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+    captured: list[Response] = []
+    real_handle = handle_exception_sync
+
+    def spy_handle_exception_sync(*args: Any, **kwargs: Any) -> Any:
+        resp = real_handle(*args, **kwargs)
+        if isinstance(resp, Response):
+            captured.append(resp)
+        return resp
+
+    monkeypatch.setattr(_responses_mod, "handle_exception_sync", spy_handle_exception_sync)
+
+    request_id = 9400 + (100 if suspend else 0) + expected_status
+    req = Request.from_parts("GET", path, request_id=request_id)
+
+    async def raw_handler() -> Any:
+        if suspend:
+            await asyncio.sleep(0)
+        if case_id == "not_found":
+            raise NotFoundException(detail="item missing")
+        if case_id == "param_validation":
+            raise ParamValidationError("bad")
+        if case_id == "permission_denied":
+            raise PermissionDeniedError("denied")
+        if case_id == "runtime_error":
+            msg = "boom"
+            raise RuntimeError(msg)
+        return object()
+
+    before = asyncio.all_tasks()
+    with caplog.at_level(logging.ERROR, logger="vertebra.server"):
+        inline = drive_native_batch([(req.request_id, raw_handler(), 200, req)], loop_obj=loop)
+        spawned = asyncio.all_tasks() - before
+        await asyncio.gather(*spawned)
+
+    assert inline == (0 if suspend else 1)
+    assert len(captured) == 1
+    resp = captured[0]
+    assert resp.status == expected_status
+    assert resp.request_id == request_id
+    headers_map = {k.lower(): v for k, v in resp.headers}
+    assert headers_map[b"content-type"] == b"application/json"
+    body = msgspec.json.decode(resp.body)
+    assert body["status_code"] == expected_status
+    assert body["detail"] == expected_detail
+
+    all_error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    if expect_error_log:
+        assert len(all_error_records) == 1
+        record = all_error_records[0]
+        assert record.name == "vertebra.server.exceptions"
+        message = record.getMessage()
+        assert "GET" in message
+        assert path in message
+        assert f"request_id={request_id}" in message
+        assert record.exc_info is not None
+    else:
+        assert all_error_records == []
+
+
+@pytest.mark.anyio
+async def test_drive_native_batch_4tuple_drops_request_before_await() -> None:
+    """Verify 4-tuple drive_native_batch releases Request before awaiting a suspended coroutine."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+    gate = asyncio.Event()
+
+    async def suspended_handler() -> dict[str, bool]:
+        await asyncio.wait_for(gate.wait(), timeout=2.0)
+        return {"ok": True}
+
+    def start_request() -> tuple[weakref.ref[Request], set[asyncio.Task[Any]]]:
+        req = Request.from_parts("GET", "/suspended", request_id=9501)
+        req_ref = weakref.ref(req)
+        before = asyncio.all_tasks()
+        inline = drive_native_batch([(req.request_id, suspended_handler(), 200, req)], loop_obj=loop)
+        assert inline == 0
+        spawned = asyncio.all_tasks() - before
+        return req_ref, spawned
+
+    req_ref, spawned = start_request()
+    gc.collect()
+    assert req_ref() is None
+    gate.set()
+    await asyncio.gather(*spawned)
+
+
+@pytest.mark.anyio
+async def test_drive_native_batch_reuses_cached_running_loop_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify repeated drive_native_batch calls reuse the cached asyncio._get_running_loop callable."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+
+    async def ok_coro() -> bytes:
+        return b"ok"
+
+    assert drive_native_batch([(9601, ok_coro(), 200)], loop_obj=loop) == 1
+
+    def fail_lookup() -> Any:
+        msg = "asyncio._get_running_loop must not be re-fetched after PyOnceLock initialization"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(asyncio, "_get_running_loop", fail_lookup)
+    for idx in range(3):
+        assert drive_native_batch([(9602 + idx, ok_coro(), 200)], loop_obj=loop) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("err_method", "err_path", "expected_detail"),
+    [
+        ("-", "-", "Validation failed"),
+        ("POST", "/widgets", "Validation failed for POST /widgets"),
+    ],
+    ids=["placeholder_stub", "explicit_method_path"],
+)
+async def test_await_async_item_lazy_error_stub_and_placeholder_validation_detail(
+    err_method: str,
+    err_path: str,
+    expected_detail: str,
+) -> None:
+    """Verify _await_async_item accepts err_target=None and ignores placeholder dashes in validation details."""
+    submitted: list[Response] = []
+
+    async def failing_coro() -> Any:
+        raise ParamValidationError("bad")
+
+    await _await_async_item(
+        failing_coro(),
+        9701,
+        None,
+        submitted.append,
+        None,
+        err_method=err_method,
+        err_path=err_path,
+    )
+    assert len(submitted) == 1
+    assert submitted[0].status == 400
+    assert msgspec.json.decode(submitted[0].body)["detail"] == expected_detail
+
+    hook_targets: list[tuple[str, str, int]] = []
+
+    def before_send_hook(response: Response, request: Any) -> Response:
+        hook_targets.append((request.method, request.path, request.request_id))
+        return response
+
+    bg_submitted: list[Response] = []
+
+    async def bg_coro() -> BackgroundResponse:
+        return BackgroundResponse(content={"ok": True}, background=())
+
+    await _await_async_item(
+        bg_coro(),
+        9702,
+        None,
+        bg_submitted.append,
+        None,
+        exception_context=ExceptionDispatchContext(before_send=(before_send_hook,)),
+        err_method=err_method,
+        err_path=err_path,
+    )
+    assert len(bg_submitted) == 1
+    assert hook_targets == [(err_method, err_path, 9702)]

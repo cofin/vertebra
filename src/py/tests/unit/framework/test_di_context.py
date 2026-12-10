@@ -1303,6 +1303,7 @@ async def test_lock_free_ready_cell_fast_path_skips_locks_sync_and_async(cached_
         assert async_calls == 1
 
         orig_ctx_lock = app_ctx._lock
+        assert app_ctx._cells is not None
         sync_cell = app_ctx._cells["sync_app"]
         async_cell = app_ctx._cells["async_app"]
         orig_sync_cond = sync_cell._cond
@@ -1360,6 +1361,7 @@ def test_concurrent_reads_of_ready_app_provider_hit_lock_free_path(mode: str) ->
         assert app_ctx.solve_sync("ready_app") is expected
 
     orig_ctx_lock = app_ctx._lock
+    assert app_ctx._cells is not None
     cell = app_ctx._cells["ready_app"]
     orig_cell_cond = cell._cond
     forbidden: Any = _ForbiddenLock()
@@ -1436,3 +1438,181 @@ async def test_outer_scope_seed_resolution_and_missing_or_mismatched_scope_error
 
     with pytest.raises(ScopeMismatchError, match="belongs to narrower scope 'request'"):
         DIContext.solve_sync_fast(registry, 0, SamplePrincipal)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("close_mode", ["sync", "async"])
+async def test_lazy_child_context_allocation_and_unused_close(close_mode: str) -> None:
+    """Root DIContext allocates _lock eagerly; unused child request scope skips _lock, _cells, _teardown, and empty _missing_seeds."""
+
+    def make_req() -> str:
+        return "req-val"
+
+    registry = DIRegistry([Provider(make_req, key="req_dep", scope="request")]).freeze()
+
+    with DIContext(registry, "app") as app_ctx:
+        assert app_ctx._lock is not None
+        assert app_ctx._cells is None
+        assert app_ctx._teardown is None
+        assert app_ctx._missing_seeds is None
+        assert app_ctx.missing_seeds == frozenset()
+        assert app_ctx.has_solved("req_dep") is False
+        assert app_ctx.get("req_dep", "fallback") == "fallback"
+
+        req_ctx = DIContext(registry, "request", parent=app_ctx)
+        assert req_ctx._lock is None
+        assert req_ctx._cells is None
+        assert req_ctx._teardown is None
+        assert req_ctx._missing_seeds is None
+        assert req_ctx.missing_seeds == frozenset()
+        assert req_ctx.has_solved("req_dep") is False
+        assert req_ctx.get("req_dep", "fallback") == "fallback"
+
+        if close_mode == "sync":
+            req_ctx.close()
+        else:
+            await req_ctx.aclose()
+
+        assert req_ctx.closed is True
+        assert req_ctx._lock is None
+        assert req_ctx._cells is None
+        assert req_ctx._teardown is None
+        assert req_ctx._missing_seeds is None
+
+        with pytest.raises(DIContextClosedError):
+            req_ctx.solve_sync("req_dep")
+        with pytest.raises(DIContextClosedError):
+            await req_ctx.solve("req_dep")
+
+
+def _raw_attr(ctx: DIContext, name: str) -> Any:
+    """Read a private DIContext slot dynamically to avoid stale type narrowing across mutations."""
+    return getattr(ctx, name)
+
+
+def test_seed_drain_and_rebind_registry_reset_missing_seeds_to_none() -> None:
+    """Completing all lazy seeds via seed() or rebind_registry() resets _missing_seeds to None."""
+    registry_v1 = DIRegistry()
+    registry_v1.register_seed(AppSeed, scope="app")
+    registry_v1.register_seed(SamplePrincipal, scope="request")
+    registry_v1.freeze()
+
+    registry_v2 = DIRegistry()
+    registry_v2.register_seed(AppSeed, scope="app")
+    registry_v2.register_seed(SamplePrincipal, scope="request")
+    registry_v2.register(Provider(lambda: "extra", key="extra_dep", scope="request"))
+    registry_v2.freeze()
+
+    with DIContext(registry_v1, "app", allow_lazy_seeds=True) as app_ctx:
+        assert _raw_attr(app_ctx, "_missing_seeds") == {AppSeed}
+        assert app_ctx.missing_seeds == frozenset({AppSeed})
+
+        app_ctx.seed({AppSeed: AppSeed("prod")})
+        assert _raw_attr(app_ctx, "_missing_seeds") is None
+        assert app_ctx.missing_seeds == frozenset()
+
+        with DIContext(registry_v1, "request", parent=app_ctx, allow_lazy_seeds=True) as req_ctx:
+            assert _raw_attr(req_ctx, "_lock") is None
+            assert _raw_attr(req_ctx, "_missing_seeds") == {SamplePrincipal}
+
+            req_ctx.seed({SamplePrincipal: SamplePrincipal("test-token-placeholder")})
+            assert _raw_attr(req_ctx, "_lock") is not None
+            assert _raw_attr(req_ctx, "_missing_seeds") is None
+            assert req_ctx.missing_seeds == frozenset()
+
+            req_ctx.rebind_registry(registry_v2)
+            assert _raw_attr(req_ctx, "_missing_seeds") is None
+            assert req_ctx.missing_seeds == frozenset()
+            assert req_ctx.solve_sync("extra_dep") == "extra"
+
+
+@pytest.mark.parametrize("scope_kind", ["root", "child"])
+def test_concurrent_solve_sync_initializes_once_on_root_and_child(scope_kind: str) -> None:
+    """Concurrent solve_sync calls across threads lazily initialize lock/cells once on root and child scopes."""
+    thread_count = 8
+    barrier = threading.Barrier(thread_count)
+    init_calls = 0
+    count_lock = threading.Lock()
+    target_scope = "app" if scope_kind == "root" else "request"
+
+    def make_dep() -> AppConfig:
+        nonlocal init_calls
+        with count_lock:
+            init_calls += 1
+        return AppConfig(f"{scope_kind}-shared")
+
+    registry = DIRegistry([Provider(make_dep, key="shared_dep", scope=target_scope)]).freeze()
+    app_ctx = DIContext(registry, "app")
+    target_ctx = app_ctx if scope_kind == "root" else DIContext(registry, "request", parent=app_ctx)
+    results: list[Any] = [None] * thread_count
+
+    def worker(idx: int) -> None:
+        barrier.wait(timeout=5.0)
+        results[idx] = target_ctx.solve_sync("shared_dep")
+
+    try:
+        with ThreadPoolExecutor(max_workers=thread_count) as executor:
+            futures = [executor.submit(worker, i) for i in range(thread_count)]
+            for fut in futures:
+                fut.result(timeout=10.0)
+    finally:
+        if target_ctx is not app_ctx:
+            target_ctx.close()
+        app_ctx.close()
+
+    assert init_calls == 1
+    assert all(item is results[0] for item in results)
+
+
+@pytest.mark.parametrize("scope_kind", ["root", "child"])
+def test_concurrent_close_vs_solve_sync_generator_never_leaks(scope_kind: str) -> None:
+    """Racing close() against solve_sync() on a generator provider yields clean teardown or DIContextClosedError with zero leaks."""
+    target_scope = "app" if scope_kind == "root" else "request"
+    total_entered = 0
+    total_exited = 0
+    count_lock = threading.Lock()
+
+    def make_gen() -> Generator[str, None, None]:
+        nonlocal total_entered, total_exited
+        with count_lock:
+            total_entered += 1
+        try:
+            yield "resource"
+        finally:
+            with count_lock:
+                total_exited += 1
+
+    registry = DIRegistry([Provider(make_gen, key="gen_dep", scope=target_scope)]).freeze()
+
+    for _ in range(25):
+        app_ctx = DIContext(registry, "app")
+        target_ctx = app_ctx if scope_kind == "root" else DIContext(registry, "request", parent=app_ctx)
+        barrier = threading.Barrier(5)
+
+        def solver(ctx: DIContext = target_ctx, sync_barrier: threading.Barrier = barrier) -> str | None:
+            sync_barrier.wait(timeout=5.0)
+            try:
+                val: str = ctx.solve_sync("gen_dep")
+            except DIContextClosedError:
+                return None
+            else:
+                return val
+
+        def closer(ctx: DIContext = target_ctx, sync_barrier: threading.Barrier = barrier) -> None:
+            sync_barrier.wait(timeout=5.0)
+            ctx.close()
+
+        try:
+            with ThreadPoolExecutor(max_workers=5) as executor:
+                solve_futs = [executor.submit(solver) for _ in range(4)]
+                close_fut = executor.submit(closer)
+                close_fut.result(timeout=10.0)
+                outcomes = [fut.result(timeout=10.0) for fut in solve_futs]
+            assert all(item in (None, "resource") for item in outcomes)
+            assert target_ctx.closed is True
+        finally:
+            if target_ctx is not app_ctx:
+                target_ctx.close()
+            app_ctx.close()
+
+    assert total_entered == total_exited

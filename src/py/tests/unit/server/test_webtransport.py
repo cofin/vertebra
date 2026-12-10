@@ -9,7 +9,7 @@ from typing import Any, Protocol, cast
 import pytest
 
 import vertebra._vertebra as _native
-from vertebra.server._webtransport import (
+from vertebra.server import (
     WebTransportDispatcher,
     WebTransportSession,
     WebTransportStream,

@@ -1,6 +1,5 @@
 """Tests for precompiled guard bindings and centralized exception handling in vertebra.server._dispatch."""
 
-import asyncio
 import inspect
 import logging
 import threading
@@ -11,9 +10,9 @@ from typing import Annotated, Any
 
 import pytest
 
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import Request, Response, init_transport
 from vertebra.framework._app import Vertebra
-from vertebra.framework._exceptions import NotFoundException
+from vertebra.framework._exceptions import HTTPException, NotFoundException
 from vertebra.framework._router import Route, get, post
 from vertebra.framework.di import CaptiveDependencyError, Dependency, DependencyKey, DIContext, DIScopeError, Provider
 from vertebra.framework.htmx import HTMXResponse
@@ -27,9 +26,9 @@ from vertebra.framework.params import (
 )
 from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
 from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
-from vertebra.server import _dispatch, _guards, _handler_spec
+from vertebra.server import _dispatch, _guards, _handler_spec, _responses
 from vertebra.server._dispatch import BatchDispatchPlan, dispatch_batch
-from vertebra.server._exception_policy import ExceptionDispatchContext
+from vertebra.server._exception_policy import ExceptionDispatchContext, handle_exception_sync
 from vertebra.server._handler_spec import HandlerSpec, compile_handler_spec
 from vertebra.server._loops import EventLoopPool
 from vertebra.utils.serializers import decode_json
@@ -292,29 +291,159 @@ def test_native_batch_keeps_flat_invoker_and_maps_bare_async_http_exception(
     assert flat.__qualname__ == missing.__qualname__
     flat.close()
 
-    driven: list[tuple[int, Any, int]] = []
+    driven: list[tuple[int, Any, int, Request]] = []
 
-    def fake_drive_native_batch(items: list[tuple[int, Any, int]], *, loop_obj: Any = None) -> int:
+    def fake_drive_native_batch(items: list[tuple[int, Any, int, Request]], *, loop_obj: Any = None) -> int:
+        del loop_obj
         driven.extend(items)
         return len(items)
 
     monkeypatch.setattr(_dispatch, "drive_native_batch", fake_drive_native_batch)
     monkeypatch.setattr(_dispatch, "submit_batch_raw", lambda _batch: None)
 
-    plan = BatchDispatchPlan(async_native=[(0, _req(request_id=41, path="/missing"), spec)])
-    with caplog.at_level(logging.DEBUG):
-        dispatch_batch(plan, [], None)
-        assert len(driven) == 1
-        req_id, coro, _status = driven[0]
-        result = asyncio.run(coro)
-
+    req = _req(request_id=41, path="/missing")
+    plan = BatchDispatchPlan(async_native=[(0, req, spec)])
+    dispatch_batch(plan, [], None)
+    assert len(driven) == 1
+    req_id, coro, status_code, driven_req = driven[0]
     assert req_id == 41
+    assert status_code == 200
+    assert driven_req is req
+    assert coro.__qualname__ == missing.__qualname__
+    coro.close()
+
+    monkeypatch.undo()
+    init_transport()
+    captured: list[Response] = []
+    real_handle = handle_exception_sync
+
+    def spy_handle_exception_sync(*args: Any, **kwargs: Any) -> Any:
+        resp = real_handle(*args, **kwargs)
+        if isinstance(resp, Response):
+            captured.append(resp)
+        return resp
+
+    monkeypatch.setattr(_responses, "handle_exception_sync", spy_handle_exception_sync)
+    real_plan = BatchDispatchPlan(async_native=[(0, _req(request_id=41, path="/missing"), spec)])
+    with caplog.at_level(logging.DEBUG):
+        dispatch_batch(real_plan, [], None)
+
+    assert len(captured) == 1
+    result = captured[0]
     assert isinstance(result, Response)
     assert result.status == 404
     assert result.request_id == 41
     assert decode_json(result.body) == {"status_code": 404, "detail": "gone"}
     assert _header_map(result)["content-type"] == "application/json"
     assert _policy_records(caplog) == []
+
+
+def test_static_async_route_skips_eager_error_stub_on_await_async_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Static single-verb routes cache error_method/error_path and avoid eager _AsyncErrorStub allocations."""
+
+    @get("/static-ok")
+    async def static_ok() -> dict[str, bool]:
+        return {"ok": True}
+
+    @get("/items/{item_id:int}")
+    async def dynamic_item(item_id: int) -> dict[str, int]:
+        return {"item_id": item_id}
+
+    app = Vertebra(route_handlers=[static_ok, dynamic_item])
+    static_spec = _spec_for(app, "/static-ok")
+    dynamic_spec = _spec_for(app, "/items/{item_id:int}")
+    assert static_spec.error_method == "GET"
+    assert static_spec.error_path == "/static-ok"
+    assert dynamic_spec.error_method is None
+    assert dynamic_spec.error_path is None
+
+    def fail_stub(*_args: Any, **_kwargs: Any) -> Any:
+        msg = "_AsyncErrorStub must not be allocated eagerly for static routes"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(_dispatch, "_AsyncErrorStub", fail_stub)
+    plan = BatchDispatchPlan(async_native=[(0, _req(request_id=71, path="/static-ok"), static_spec)])
+    responses = _dispatch_async(plan)
+    assert len(responses) == 1
+    assert responses[0].status == 200
+    assert decode_json(responses[0].body) == {"ok": True}
+
+
+class _CustomTag:
+    """Custom value serialized through route or app type_encoders."""
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+
+@pytest.mark.parametrize("scope", ["app", "route"], ids=["app-encoders", "route-encoders"])
+def test_async_route_with_type_encoders_bypasses_drive_native_batch(
+    scope: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Async routes with custom type_encoders bypass drive_native_batch and serialize HTTPException extra payloads."""
+    encoders: dict[Any, Callable[[Any], Any]] = {_CustomTag: lambda tag: f"tag:{tag.value}"}
+
+    if scope == "route":
+
+        @get("/encoded", type_encoders=encoders)
+        async def encoded() -> dict[str, bool]:
+            raise HTTPException(status_code=422, detail="bad tag", extra={"tag": _CustomTag("alpha")})
+
+        app = Vertebra(route_handlers=[encoded])
+    else:
+
+        @get("/encoded")
+        async def encoded() -> dict[str, bool]:
+            raise HTTPException(status_code=422, detail="bad tag", extra={"tag": _CustomTag("alpha")})
+
+        app = Vertebra(route_handlers=[encoded], type_encoders=encoders)
+
+    spec = _spec_for(app, "/encoded")
+    dispatch_ctx = ExceptionDispatchContext(type_encoders=encoders if scope == "app" else None)
+    assert not dispatch_ctx.has_custom_pipeline
+    if spec.exception_context is not None:
+        assert not spec.exception_context.has_custom_pipeline
+
+    def _forbidden_drive(*_args: Any, **_kwargs: Any) -> int:
+        msg = "type_encoders routes must not use drive_native_batch"
+        raise AssertionError(msg)
+
+    submitted: list[Any] = []
+    cond = threading.Condition()
+
+    def on_submit(resp: Any) -> None:
+        with cond:
+            submitted.append(resp)
+            cond.notify_all()
+
+    monkeypatch.setattr(_dispatch, "drive_native_batch", _forbidden_drive)
+    monkeypatch.setattr(_dispatch, "submit_response", on_submit)
+    monkeypatch.setattr(_dispatch, "submit_response_raw", lambda *_args: None)
+    monkeypatch.setattr(_dispatch, "submit_batch_raw", lambda _batch: None)
+
+    plan = BatchDispatchPlan(async_native=[(0, _req(request_id=88, path="/encoded"), spec)])
+    with pytest.raises(RuntimeError, match="EventLoopPool scheduler"):
+        dispatch_batch(plan, [], None, exception_context=dispatch_ctx)
+
+    pool = EventLoopPool(size=1)
+    try:
+        dispatch_batch(plan, [], pool, exception_context=dispatch_ctx)
+        with cond:
+            assert cond.wait_for(lambda: len(submitted) >= 1, timeout=2.0)
+    finally:
+        pool.stop()
+
+    assert len(submitted) == 1
+    assert submitted[0].status == 422
+    assert submitted[0].request_id == 88
+    assert decode_json(submitted[0].body) == {
+        "status_code": 422,
+        "detail": "bad tag",
+        "extra": {"tag": "tag:alpha"},
+    }
 
 
 @pytest.mark.parametrize(

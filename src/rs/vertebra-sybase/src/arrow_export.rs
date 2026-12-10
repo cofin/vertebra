@@ -415,14 +415,6 @@ fn encode_schema_ipc_frame(
     Ok((ipc_writer, schema_frame))
 }
 
-/// Encode the Arrow IPC schema header and open a [`ShmArrowStreamWriter`] at a unique `/vtb-sy-*` segment.
-pub fn open_sybase_shm_writer(schema: &Schema) -> Result<ShmArrowStreamWriter, SybaseError> {
-    let (_, schema_frame) = encode_schema_ipc_frame(schema)?;
-    let shm_name = next_shm_name(SYBASE_SHM_PREFIX, '-');
-    ShmArrowStreamWriter::create(&shm_name, DEFAULT_SYBASE_ARROW_SHM_CAPACITY, &schema_frame)
-        .map_err(SybaseError::protocol)
-}
-
 /// Bounded streaming exporter writing Sybase rows incrementally into a single `VTBARROW` SHM stream.
 pub struct SybaseArrowStreamExporter {
     shm_writer: ShmArrowStreamWriter,

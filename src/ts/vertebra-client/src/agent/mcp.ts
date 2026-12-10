@@ -1,7 +1,9 @@
 import { TraceContext } from "../telemetry";
 import { type JsonObject, rpcIdentifier, rpcObject } from "./json";
 import {
+  assertNotAborted,
   encodeMcpHeaderValue,
+  isRequestCompatibleSignal,
   MCP_ACCEPT,
   MCP_CAPABILITIES_META,
   MCP_CLIENT_INFO,
@@ -30,6 +32,7 @@ import {
   mcpTaskDelay,
   type ParameterHeader,
   parseMcpJsonRpcResponse,
+  raceWithAbort,
   setMcpParameterHeaders,
 } from "./mcp_protocol";
 
@@ -46,10 +49,46 @@ export {
   parseMcpJsonRpcResponse,
 } from "./mcp_protocol";
 
+function combinePollSignals(
+  deadline: AbortSignal,
+  callerSignal?: AbortSignal,
+): { signal: AbortSignal; cleanup?: () => void } {
+  if (!callerSignal) {
+    return { signal: deadline };
+  }
+  if (isRequestCompatibleSignal(callerSignal)) {
+    return { signal: AbortSignal.any([deadline, callerSignal]) };
+  }
+  const controller = new AbortController();
+  const abortFromCaller = () => {
+    controller.abort(callerSignal.reason ?? new Error("The operation was aborted"));
+  };
+  const abortFromDeadline = () => {
+    controller.abort(deadline.reason ?? new Error("The operation was aborted"));
+  };
+  if (callerSignal.aborted) {
+    abortFromCaller();
+    return { signal: controller.signal };
+  }
+  if (deadline.aborted) {
+    abortFromDeadline();
+    return { signal: controller.signal };
+  }
+  callerSignal.addEventListener("abort", abortFromCaller, { once: true });
+  deadline.addEventListener("abort", abortFromDeadline, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      callerSignal.removeEventListener("abort", abortFromCaller);
+      deadline.removeEventListener("abort", abortFromDeadline);
+    },
+  };
+}
+
 export class MCPClient {
   readonly baseUrl: string;
   private readonly endpoint: string;
-  private readonly transport: (req: Request) => Promise<Response>;
+  private readonly transport: (req: Request, signal?: AbortSignal) => Promise<Response>;
   private readonly traceContext?: TraceContext;
   private readonly configuredHeaders: Headers;
   private readonly clientInfo: JsonObject | null;
@@ -159,6 +198,19 @@ export class MCPClient {
     return headers;
   }
 
+  private dispatchPost(headers: Headers, body: string, signal: AbortSignal | undefined): Promise<Response> {
+    const attachSignal = signal !== undefined && isRequestCompatibleSignal(signal);
+    const request = new Request(this.endpoint, {
+      method: "POST",
+      redirect: "manual",
+      headers,
+      ...(attachSignal ? { signal } : {}),
+      body,
+    });
+    const responsePromise = this.transport(request, attachSignal ? request.signal : signal);
+    return !attachSignal && signal !== undefined ? raceWithAbort(responsePromise, signal) : responsePromise;
+  }
+
   private async post(
     method: string,
     original: JsonObject,
@@ -166,7 +218,7 @@ export class MCPClient {
     notification = false,
     capabilities = this.capabilities,
   ): Promise<{ result: JsonObject; sessionId?: string }> {
-    signal?.throwIfAborted();
+    assertNotAborted(signal);
     const headers = await this.requestHeaders();
     headers.set("content-type", "application/json");
     headers.set("accept", MCP_ACCEPT);
@@ -199,15 +251,7 @@ export class MCPClient {
       }
     }
     const id = notification ? undefined : rpcIdentifier();
-    const response = await this.transport(
-      new Request(this.endpoint, {
-        method: "POST",
-        redirect: "manual",
-        headers,
-        signal,
-        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-      }),
-    );
+    const response = await this.dispatchPost(headers, JSON.stringify({ jsonrpc: "2.0", id, method, params }), signal);
     const result =
       notification && response.ok
         ? {}
@@ -271,6 +315,15 @@ export class MCPClient {
   }
 
   async sendJsonRpc<T = unknown>(method: string, params: JsonObject = {}, options: MCPCallOptions = {}): Promise<T> {
+    const existingMeta = params._meta;
+    if (existingMeta !== undefined && !rpcObject(existingMeta)) {
+      throw new TypeError("MCP metadata must be an object");
+    }
+    if (options.meta !== undefined && !rpcObject(options.meta)) {
+      throw new TypeError("MCP metadata must be an object");
+    }
+    const requestParams: JsonObject =
+      options.meta !== undefined ? { ...params, _meta: { ...(existingMeta ?? {}), ...options.meta } } : params;
     const prepared = await this.prepare(options.signal);
     if (method === "server/discover" && (this.sessionMode || prepared))
       return (prepared ?? this.initialResult ?? {}) as T;
@@ -278,13 +331,13 @@ export class MCPClient {
       !this.sessionMode &&
       method === "tools/call" &&
       options.inputSchema &&
-      typeof params.name === "string" &&
-      this.toolSchemas.get(params.name) !== options.inputSchema
+      typeof requestParams.name === "string" &&
+      this.toolSchemas.get(requestParams.name) !== options.inputSchema
     ) {
-      this.toolHeaders.set(params.name, mcpParameterHeaders(options.inputSchema));
-      this.toolSchemas.set(params.name, options.inputSchema);
+      this.toolHeaders.set(requestParams.name, mcpParameterHeaders(options.inputSchema));
+      this.toolSchemas.set(requestParams.name, options.inputSchema);
     }
-    const result = await this.callReady(method, params, options);
+    const result = await this.callReady(method, requestParams, options);
     return result as T;
   }
 
@@ -388,9 +441,9 @@ export class MCPClient {
     });
     const responses: Array<[string, JsonObject]> = [];
     for (const { id, method, params, handler } of requests) {
-      signal?.throwIfAborted();
+      assertNotAborted(signal);
       const value = await handler(params, signal);
-      signal?.throwIfAborted();
+      assertNotAborted(signal);
       if (
         !rpcObject(value) ||
         (method === "roots/list" && !Array.isArray(value.roots)) ||
@@ -583,24 +636,28 @@ export class MCPClient {
     options: { signal?: AbortSignal; timeoutMs?: number; onTask?: (task: MCPTask) => void | Promise<void> } = {},
   ): Promise<MCPTask> {
     const deadline = AbortSignal.timeout(options.timeoutMs ?? 30_000);
-    const signal = options.signal ? AbortSignal.any([deadline, options.signal]) : deadline;
+    const { signal, cleanup } = combinePollSignals(deadline, options.signal);
     const submitted = new Set<string>();
-    for (;;) {
-      const task = await this.getTask(taskId, { signal });
-      await options.onTask?.(task);
-      if (task.status === "completed" || task.status === "failed" || task.status === "cancelled") return task;
-      if (task.status === "input_required" && rpcObject(task.inputRequests)) {
-        const pending = Object.fromEntries(Object.entries(task.inputRequests).filter(([key]) => !submitted.has(key)));
-        if (Object.keys(pending).length) {
-          await this.updateTask(taskId, await this.resolveInputs(pending, task, signal), { signal });
-          for (const key of Object.keys(pending)) submitted.add(key);
+    try {
+      for (;;) {
+        const task = await this.getTask(taskId, { signal });
+        await options.onTask?.(task);
+        if (task.status === "completed" || task.status === "failed" || task.status === "cancelled") return task;
+        if (task.status === "input_required" && rpcObject(task.inputRequests)) {
+          const pending = Object.fromEntries(Object.entries(task.inputRequests).filter(([key]) => !submitted.has(key)));
+          if (Object.keys(pending).length) {
+            await this.updateTask(taskId, await this.resolveInputs(pending, task, signal), { signal });
+            for (const key of Object.keys(pending)) submitted.add(key);
+          }
         }
+        const interval = task.pollIntervalMs;
+        await mcpTaskDelay(
+          typeof interval === "number" && Number.isFinite(interval) ? Math.max(1, interval) : 250,
+          signal,
+        );
       }
-      const interval = task.pollIntervalMs;
-      await mcpTaskDelay(
-        typeof interval === "number" && Number.isFinite(interval) ? Math.max(1, interval) : 250,
-        signal,
-      );
+    } finally {
+      cleanup?.();
     }
   }
 }

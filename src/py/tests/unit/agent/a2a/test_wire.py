@@ -98,7 +98,11 @@ def _protobuf_request(operation: str, params: dict[str, Any]) -> tuple[tuple[Any
     values: tuple[Any, ...]
     match operation:
         case "SendMessage" | "SendStreamingMessage":
-            values = request.tenant, sdk._message_from_wire(request.message), sdk._send_options(request)
+            values = (
+                request.tenant,
+                sdk.A2ARequestHandler._message_from_wire(request.message),
+                sdk.A2ARequestHandler._send_options(request),
+            )
         case "GetTask":
             values = request.tenant, request.id, optional("history_length")
         case "ListTasks":
@@ -113,11 +117,15 @@ def _protobuf_request(operation: str, params: dict[str, Any]) -> tuple[tuple[Any
                 request.include_artifacts,
             )
         case "CancelTask":
-            values = request.tenant, request.id, sdk._struct(request.metadata, request.HasField("metadata"))
+            values = (
+                request.tenant,
+                request.id,
+                sdk.A2ARequestHandler._struct(request.metadata, request.HasField("metadata")),
+            )
         case "SubscribeToTask":
             values = request.tenant, request.id
         case "CreateTaskPushNotificationConfig":
-            values = request.tenant, request.task_id, request.id, sdk._push_from_wire(request)
+            values = request.tenant, request.task_id, request.id, sdk.A2ARequestHandler._push_from_wire(request)
         case "GetTaskPushNotificationConfig" | "DeleteTaskPushNotificationConfig":
             values = request.tenant, request.task_id, request.id
         case "ListTaskPushNotificationConfigs":
@@ -276,7 +284,10 @@ def test_metadata_integers_keep_full_precision_on_the_direct_path() -> None:
     assert message.metadata == {"n": big}
     assert echoed["metadata"]["n"] == echoed["parts"][0]["data"] == big
     assert (
-        sdk._message_from_wire(json_format.ParseDict(decode_json(body), proto.SendMessageRequest()).message) != message
+        sdk.A2ARequestHandler._message_from_wire(
+            json_format.ParseDict(decode_json(body), proto.SendMessageRequest()).message
+        )
+        != message
     )
 
 

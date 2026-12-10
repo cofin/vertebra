@@ -6,7 +6,7 @@ title: "Wire frontend_root into vtb js and vtb doctor CLI commands"
 description: "Run vtb js exec inside BuildConfig.frontend_root and scan frontend_root lockfiles and public/ directories in FrontendDoctor."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: behavior_tdd
 depends_on:
@@ -40,6 +40,8 @@ tags:
   - frontend
   - cli
   - doctor
+completed_at: 2026-12-09T23:24:10Z
+blocked_reason: null
 ---
 
 # Task t07: Wire `frontend_root` into `vtb js` and `vtb doctor` CLI Commands
@@ -106,14 +108,14 @@ uv run --no-sync pyright src/py/vertebra/cli/js.py src/py/vertebra/cli/doctor.py
 
 ## Acceptance Criteria
 
-- [ ] `vtb js exec` resolves local binaries and runs subprocess commands with `cwd` set to `frontend_root`.
-- [ ] `FrontendDoctor` scans lockfiles and `public/` exposure under `frontend_root` while keeping `outdir`, `tauri.*`, and `.vertebra/` anchored at `project_dir`.
-- [ ] Invalid or symlinked `frontend_root` surfaces cleanly as a CLI error or `build_config` doctor issue.
-- [ ] `test_cli_js.py`, `test_doctor_cli.py`, Ruff, Mypy, and Pyright pass cleanly.
+- [x] `vtb js exec` resolves local binaries and runs subprocess commands with `cwd` set to `frontend_root`.
+- [x] `FrontendDoctor` scans lockfiles and `public/` exposure under `frontend_root` while keeping `outdir`, `tauri.*`, and `.vertebra/` anchored at `project_dir`.
+- [x] Invalid or symlinked `frontend_root` surfaces cleanly as a CLI error or `build_config` doctor issue.
+- [x] `test_cli_js.py`, `test_doctor_cli.py`, Ruff, Mypy, and Pyright pass cleanly.
 
 ## Notes & Discoveries
 
-Verify `vtb js install`, `typecheck`, `test`, and `build` inherit `frontend_root` automatically through `_npm.py`, `_typecheck.py`, `_test_runner.py`, and `_orchestrator.py`.
+Verified `vtb js install`, `typecheck`, `test`, and `build` inherit `frontend_root` automatically through `_npm.py`, `_typecheck.py`, `_test_runner.py`, `_orchestrator.py`, `_executor.py`, `spa.py`, and `tauri.py`, all of which call `BuildConfig.resolve_frontend_root`. No caveats encountered during implementation; sandboxed `uv run` requires `UV_CACHE_DIR=/tmp/uv-cache` when `~/.cache/uv` is read-only.
 
 [^src-cli-js]: `src/py/vertebra/cli/js.py` — vtb js CLI command group.
 [^src-cli-doctor]: `src/py/vertebra/cli/doctor.py` — FrontendDoctor and vtb doctor CLI command.

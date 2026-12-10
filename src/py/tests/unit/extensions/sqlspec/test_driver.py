@@ -1957,3 +1957,48 @@ async def test_sqlspec_bases_reuse_one_exception_handler() -> None:
     finally:
         sync_native.close()
         await async_native.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("override_style", [None, ParameterStyle.NUMERIC])
+async def test_base_drivers_resolve_direct_statement_config_and_folded_helpers(
+    mode: Literal["sync", "async"],
+    override_style: ParameterStyle | None,
+) -> None:
+    """Sync and async base drivers resolve direct statement_config for default and explicit overrides."""
+    default_cfg = BaseSyncDriver._build_statement_config("sqlite", ParameterStyle.QMARK)
+    explicit_cfg = (
+        BaseSyncDriver._build_statement_config("postgres", override_style) if override_style is not None else None
+    )
+    expected_sql = "SELECT $1" if override_style is ParameterStyle.NUMERIC else "SELECT ?"
+    expected_cfg = explicit_cfg if explicit_cfg is not None else default_cfg
+
+    native: Any = (
+        RecordingSyncNativeDriver(rows=[{"v": 7}], columns=["v"])
+        if mode == "sync"
+        else RecordingAsyncNativeDriver(rows=[{"v": 7}], columns=["v"])
+    )
+    driver: Any = (
+        BaseSyncDriver(native, statement_config=default_cfg)
+        if mode == "sync"
+        else BaseAsyncDriver(native, statement_config=default_cfg)
+    )
+    prepared = driver.prepare_statement(
+        "SELECT :val",
+        ({"val": 7},),
+        statement_config=explicit_cfg or driver.statement_config,
+    )
+    assert prepared.statement_config == expected_cfg
+    await settle(mode, driver.execute("SELECT :val", {"val": 7}, statement_config=explicit_cfg))
+    assert native.calls[-1][1:] == (expected_sql, (7,))
+
+    def _with_batch(sql: str, params: Any = None, *, batch_size: int = 10) -> Any:
+        return (sql, params, batch_size)
+
+    def _without_batch(sql: str, params: Any = None) -> Any:
+        return (sql, params)
+
+    assert BaseSyncDriver._arrow_call_options(_with_batch, 64) == {"batch_size": 64}
+    assert BaseSyncDriver._arrow_call_options(_without_batch, 64) == {}
+    assert BaseSyncDriver._arrow_call_options(_with_batch, None) == {}

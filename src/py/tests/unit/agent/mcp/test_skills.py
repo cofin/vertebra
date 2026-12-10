@@ -1530,6 +1530,13 @@ async def test_skills_binding_authorizers_fail_closed_on_non_string_uri(bad_uri:
     assert await binding.can_read_slug_resource(bad_uri, ctx) is False
 
 
+@pytest.mark.parametrize("bad_path", ["", "/abs.md", "../escape.md", "sub/../up.md", "a//b.md", "bad?q=1"])
+def test_skill_file_from_content_rejects_invalid_path(bad_path: str) -> None:
+    """SkillFile.from_content rejects empty, absolute, traversal, and malformed paths."""
+    with pytest.raises(ValueError, match="path|Path|Invalid"):
+        SkillFile.from_content(bad_path, "x")
+
+
 @pytest.mark.anyio
 async def test_skill_from_content_async_source_shadowing_duplicates_and_integrity(
     tmp_path: Path,
@@ -1541,10 +1548,6 @@ async def test_skill_from_content_async_source_shadowing_duplicates_and_integrit
     assert sf.size_bytes == 5
     assert sf.digest.startswith("sha256:")
     assert sf.content_bytes == b"hello"
-
-    for bad_path in ("", "/abs.md", "../escape.md", "sub/../up.md", "a//b.md", "bad?q=1"):
-        with pytest.raises(ValueError, match="path|Path|Invalid"):
-            SkillFile.from_content(bad_path, "x")
 
     built_empty_body = Skill.build("minimal", "Minimal skill")
     assert built_empty_body.body == ""

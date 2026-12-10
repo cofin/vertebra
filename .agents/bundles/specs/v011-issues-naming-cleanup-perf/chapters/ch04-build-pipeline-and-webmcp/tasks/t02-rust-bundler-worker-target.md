@@ -6,7 +6,7 @@ title: "Accept worker entry target and hashing in Rust vertebra-bundler"
 description: "Extend validate_entry_target and multi-entry build behavior in vertebra-bundler to support dedicated 'worker' entries with optional content hashing and Rust unit tests."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -39,6 +39,8 @@ tags:
   - rust
   - bundler
   - worker
+completed_at: 2026-12-09T23:02:00Z
+blocked_reason: null
 ---
 
 # Task t02: Accept `"worker"` Entry Target and Hashing in Rust `vertebra-bundler`
@@ -94,13 +96,18 @@ make stubtest
 
 ## Acceptance Criteria
 
-- [ ] `validate_entry_target` accepts `"browser"`, `"service-worker"`, and `"worker"` and rejects all other targets.
-- [ ] `vertebra-bundler` builds both hashed and unhashed `"worker"` entries with matching `BundleOutput.target` and sourcemaps.
-- [ ] `cargo test -p vertebra-bundler`, Clippy with `-D warnings`, `make dev-ext EXT=bundler`, and `make stubtest` pass cleanly.
+- [x] `validate_entry_target` accepts `"browser"`, `"service-worker"`, and `"worker"` and rejects all other targets.
+- [x] `vertebra-bundler` builds both hashed and unhashed `"worker"` entries with matching `BundleOutput.target` and sourcemaps.
+- [x] `cargo test -p vertebra-bundler`, Clippy with `-D warnings`, `make dev-ext EXT=bundler`, and `make stubtest` pass cleanly.
 
 ## Notes & Discoveries
 
 Use targeted `cargo test -p vertebra-bundler` instead of `make rs-test` so parallel workers do not unlink `/dev/shm/*vertebra*` files.
+
+- In the sandboxed environment, `~/.cache/uv` was read-only so `make dev-ext EXT=bundler` and `make stubtest` were run with `UV_CACHE_DIR=/tmp/uv-cache`.
+- Loopback `npm::tests` inside `cargo test -p vertebra-bundler` hit the sandbox `HTTP_PROXY` (`127.0.0.1:45555`) unless `NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost` was set; with loopback `no_proxy`, all 51 tests in `vertebra-bundler` passed.
+- Workspace-wide `make lint` was not run because parallel workers are actively editing Python and TypeScript files in the same checkout; Rust formatting (`cargo fmt --check`), Clippy (`-D warnings`), `make dev-ext EXT=bundler`, and `make stubtest` all passed cleanly.
+- `bb spec complete` failed on the host `bb` CLI due to a conflict marker in `/google/src/cloud/codyfincher/bb-studio/.../mcp-bridge.mjs:1055`, so worksheet frontmatter was updated directly.
 
 [^src-bundler-config-rs]: `src/rs/vertebra-bundler/src/config.rs` — Rust bundler entry target and output validation.
 [^src-bundler-rs]: `src/rs/vertebra-bundler/src/bundler.rs` — Rust Oxc bundler multi-entry build pipeline.

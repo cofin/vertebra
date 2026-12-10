@@ -12,7 +12,7 @@ import urllib.parse
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast, runtime_checkable
 
 import msgspec
 
@@ -30,6 +30,10 @@ from vertebra.framework.queues.base import (
     NonRetryableError,
     QueueBackendSettings,
     QueueConfig,
+    QueueControlCapable,
+    QueueIdentityCapable,
+    QueueIntrospectionCapable,
+    QueuePurgeCapable,
     QueueStatistics,
     TaskDef,
     TaskEnvelope,
@@ -64,6 +68,12 @@ __all__ = ("QueueService",)
 
 _logger = logging.getLogger(__name__)
 _VALID_LANES: Final[frozenset[str]] = frozenset({"cpu", "io", "agent"})
+
+
+@runtime_checkable
+class _ClaimIdCapable(Protocol):
+    @property
+    def claim_id(self) -> str | None: ...
 
 
 class QueueService:
@@ -521,11 +531,10 @@ class QueueService:
 
     async def get_task(self, task_id: str) -> TaskRecord | None:
         """Retrieve a ``TaskRecord`` snapshot for ``task_id`` from the backend or local result cache."""
-        get_task_fn: Callable[..., Any] | None = getattr(self._backend, "get_task", None)
-        if callable(get_task_fn):
-            raw = await get_task_fn(task_id)
+        if isinstance(self._backend, QueueIntrospectionCapable):
+            raw = await self._backend.get_task(task_id)
             if raw is not None:
-                return _coerce_task_record(raw)
+                return self._coerce_task_record(raw)
         cached = self._results_cache.get(task_id)
         if cached is not None:
             return TaskRecord(
@@ -566,9 +575,8 @@ class QueueService:
         offset: int = 0,
     ) -> TaskListPage:
         """List tasks with optional filtering and pagination."""
-        list_fn: Callable[..., Any] | None = getattr(self._backend, "list_tasks", None)
-        if callable(list_fn):
-            raw_res = await list_fn(
+        if isinstance(self._backend, QueueIntrospectionCapable):
+            raw_res = await self._backend.list_tasks(
                 status=status,
                 queue=queue,
                 lane=lane,
@@ -580,19 +588,18 @@ class QueueService:
             if isinstance(raw_res, TaskListPage):
                 return raw_res
             raw_items, total = raw_res
-            coerced = tuple(_coerce_task_record(item) for item in raw_items)
+            coerced = tuple(self._coerce_task_record(item) for item in raw_items)
             return TaskListPage(items=coerced, total=int(total), limit=limit, offset=offset)
         return TaskListPage(items=(), total=0, limit=limit, offset=offset)
 
     async def get_statistics(self, *, queue: str | None = None) -> QueueStatistics:
         """Return aggregated status and dead-letter queue statistics."""
-        stats_fn: Callable[..., Any] | None = getattr(self._backend, "get_statistics", None)
-        if callable(stats_fn):
-            raw = await stats_fn(queue=queue)
+        if isinstance(self._backend, QueueIntrospectionCapable):
+            raw = await self._backend.get_statistics(queue=queue)
             if isinstance(raw, QueueStatistics):
                 return raw
             if isinstance(raw, Mapping):
-                return _coerce_statistics(raw, queue=queue)
+                return self._coerce_statistics(raw, queue=queue)
         dlq_entries = await self._backend.list_dlq(limit=10_000)
         dlq_count = sum(1 for entry in dlq_entries if queue is None or entry.envelope.queue == queue)
         return QueueStatistics(dead_letter=dlq_count, dlq=dlq_count, total=dlq_count, queue=queue)
@@ -618,9 +625,8 @@ class QueueService:
                 running_task.cancel()
                 cancelled = True
 
-        cancel_fn: Callable[..., Any] | None = getattr(self._backend, "cancel_task", None)
-        if callable(cancel_fn):
-            backend_cancelled = bool(await cancel_fn(task_id, include_running=include_running))
+        if isinstance(self._backend, QueueControlCapable):
+            backend_cancelled = bool(await self._backend.cancel_task(task_id, include_running=include_running))
             cancelled = cancelled or backend_cancelled
 
         if cancelled:
@@ -634,9 +640,8 @@ class QueueService:
 
     async def retry_task(self, task_id: str) -> TaskEnvelope | None:
         """Retry a dead-lettered, failed, cancelled, or expired task."""
-        retry_fn: Callable[..., Any] | None = getattr(self._backend, "retry_task", None)
-        if callable(retry_fn):
-            replayed = cast("TaskEnvelope | None", await retry_fn(task_id))
+        if isinstance(self._backend, QueueControlCapable):
+            replayed = await self._backend.retry_task(task_id)
         else:
             replayed = await self._backend.replay_dlq(task_id)
         if replayed is not None:
@@ -687,9 +692,8 @@ class QueueService:
             if rec.status in TERMINAL_STATUSES and rec.completed_at <= cutoff:
                 self._results_cache.pop(tid, None)
 
-        purge_fn: Callable[..., Any] | None = getattr(self._backend, "purge_terminal", None)
-        if callable(purge_fn):
-            return int(await purge_fn(older_than_seconds=older_than_seconds, limit=limit))
+        if isinstance(self._backend, QueuePurgeCapable):
+            return int(await self._backend.purge_terminal(older_than_seconds=older_than_seconds, limit=limit))
         return 0
 
     async def list_events(
@@ -797,7 +801,7 @@ class QueueService:
 
         payload_sig: inspect.Signature | None = None
         if di_params:
-            payload_sig = _build_payload_signature(tdef.fn, di_params)
+            payload_sig = self._build_payload_signature(tdef.fn, di_params)
             if args:
                 bound = payload_sig.bind(*args, **kwargs)
                 has_positional_special = any(
@@ -825,7 +829,7 @@ class QueueService:
             resolved_key = task_identity(task_name)
         elif resolved_key is None and effective_unique_by == "arguments":
             if payload_sig is None:
-                payload_sig = _build_payload_signature(tdef.fn, di_params)
+                payload_sig = self._build_payload_signature(tdef.fn, di_params)
             resolved_key = arguments_identity(task_name, payload_sig, args, kwargs)
 
         now = time.time()
@@ -1053,9 +1057,8 @@ class QueueService:
         key = envelope.idempotency_key
         if key is None or (unique_by is None and unique_until != "forever"):
             return None, False
-        reserve_fn: Callable[..., Any] | None = getattr(self._backend, "reserve_identity", None)
-        if callable(reserve_fn):
-            acquired = await reserve_fn(key, envelope.task_id, ttl_seconds=None)
+        if isinstance(self._backend, QueueIdentityCapable):
+            acquired = await self._backend.reserve_identity(key, envelope.task_id, ttl_seconds=None)
             if not acquired:
                 return await self._resolve_existing_owner_async(key, envelope), False
             return None, True
@@ -1155,18 +1158,16 @@ class QueueService:
         await self._reset_backend_identity_async(key, task_id)
 
     async def _reset_backend_identity_async(self, key: str, task_id: str) -> None:
-        reset_fn: Callable[..., Any] | None = getattr(self._backend, "reset_identity", None)
-        if callable(reset_fn):
+        if isinstance(self._backend, QueueIdentityCapable):
             try:
-                await reset_fn(key, expected_task_id=task_id)
+                await self._backend.reset_identity(key, expected_task_id=task_id)
             except Exception:
                 _logger.exception(
                     "Failed to reset terminal identity %r for task %r",
                     key,
                     task_id,
                 )
-            else:
-                return
+            return
         release_fn: Callable[..., Any] | None = getattr(self._backend, "release_identity", None)
         if callable(release_fn):
             try:
@@ -1179,7 +1180,8 @@ class QueueService:
                 )
 
     def _create_execution_context(self, envelope: TaskEnvelope) -> TaskExecutionContext:
-        worker_id = str(getattr(self._backend, "claim_id", None) or self._config.consumer_name)
+        claim_id = self._backend.claim_id if isinstance(self._backend, _ClaimIdCapable) else None
+        worker_id = str(claim_id or self._config.consumer_name)
         return TaskExecutionContext(
             task_id=envelope.task_id,
             task_name=envelope.task_name,
@@ -1301,11 +1303,10 @@ class QueueService:
         task_ctx: TaskExecutionContext,
         exc: JobCancelledError,
     ) -> None:
-        cancel_fn: Callable[..., Any] | None = getattr(self._backend, "cancel_task", None)
         backend_settled = False
-        if callable(cancel_fn):
+        if isinstance(self._backend, QueueControlCapable):
             try:
-                backend_settled = bool(await cancel_fn(envelope.task_id, include_running=True))
+                backend_settled = bool(await self._backend.cancel_task(envelope.task_id, include_running=True))
             except Exception:
                 _logger.exception(
                     "Failed to cancel task %r in queue backend",
@@ -1513,6 +1514,115 @@ class QueueService:
         backend = backend_cls(config=effective_config) if key == "shm" else backend_cls(effective_config)
         return cast("QueueBackend", backend)
 
+    @staticmethod
+    def _build_payload_signature(fn: Callable[..., Any], di_params: frozenset[str]) -> inspect.Signature:
+        sig = inspect.signature(fn)
+        params = [param for name, param in sig.parameters.items() if name not in di_params]
+        return sig.replace(parameters=params)
+
+    @staticmethod
+    def _coerce_task_record(raw: Any) -> TaskRecord:
+        if isinstance(raw, TaskRecord):
+            return raw
+        lane_raw = str(raw.get("lane", "io"))
+        lane: TaskLane = cast("TaskLane", lane_raw if lane_raw in _VALID_LANES else "io")
+        raw_status = str(raw.get("status", "ready"))
+        status_norm = "running" if raw_status in ("claimed", "in_flight") else raw_status
+
+        env: TaskEnvelope | None = None
+        raw_payload = raw.get("payload")
+        if isinstance(raw_payload, (bytes, bytearray)) and raw_payload:
+            with contextlib.suppress(msgspec.DecodeError, msgspec.ValidationError):
+                env = msgspec.convert(decode_json(bytes(raw_payload)), type=TaskEnvelope)
+        elif isinstance(raw_payload, str) and raw_payload:
+            with contextlib.suppress(msgspec.DecodeError, msgspec.ValidationError):
+                env = msgspec.convert(decode_json(raw_payload.encode("utf-8")), type=TaskEnvelope)
+
+        raw_result = raw.get("result")
+        decoded_result: Any = raw_result
+        if isinstance(raw_result, (bytes, bytearray)):
+            try:
+                decoded_result = decode_json(bytes(raw_result))
+            except msgspec.DecodeError:
+                decoded_result = bytes(raw_result)
+
+        created_ms = raw.get("created_at_ms")
+        sched_ms = raw.get("scheduled_at_ms")
+        exp_ms = raw.get("expires_at_ms")
+        comp_ms = raw.get("completed_at_ms")
+
+        enqueued_at = (
+            float(created_ms) / 1000.0
+            if created_ms is not None
+            else float(raw.get("enqueued_at") or (env.enqueued_at if env is not None else 0.0))
+        )
+        scheduled_at = (
+            float(sched_ms) / 1000.0
+            if sched_ms is not None
+            else (
+                raw.get("scheduled_at") if raw.get("scheduled_at") is not None else (env.scheduled_at if env else None)
+            )
+        )
+        expires_at = (
+            float(exp_ms) / 1000.0
+            if exp_ms is not None
+            else (raw.get("expires_at") if raw.get("expires_at") is not None else (env.expires_at if env else None))
+        )
+        completed_at = float(comp_ms) / 1000.0 if comp_ms is not None else raw.get("completed_at")
+
+        return TaskRecord(
+            task_id=str(raw["task_id"]),
+            task_name=str(raw.get("task_name") or (env.task_name if env is not None else "")),
+            status=status_norm,
+            lane=lane,
+            queue=raw.get("queue") if raw.get("queue") is not None else (env.queue if env is not None else None),
+            priority=int(raw.get("priority") or (env.priority if env is not None else 0)),
+            attempt=int(raw.get("attempt") or (env.attempt if env is not None else 1)),
+            max_retries=int(raw.get("max_retries") or (env.max_retries if env is not None else 3)),
+            enqueued_at=enqueued_at,
+            scheduled_at=scheduled_at,
+            expires_at=expires_at,
+            completed_at=completed_at,
+            idempotency_key=raw.get("idempotency_key") or (env.idempotency_key if env is not None else None),
+            worker_id=raw.get("worker_id"),
+            result=decoded_result,
+            error=str(raw["error"]) if raw.get("error") is not None else None,
+            envelope=env,
+        )
+
+    @staticmethod
+    def _coerce_statistics(raw: Mapping[str, Any], *, queue: str | None) -> QueueStatistics:
+        by_status: dict[str, int] = {}
+        for k, v in raw.items():
+            if k not in ("total", "dlq"):
+                by_status[str(k)] = int(v)
+        ready = int(raw.get("ready", 0))
+        pending = int(raw.get("pending", 0))
+        scheduled = int(raw.get("scheduled", 0))
+        running = int(raw.get("running", 0)) + int(raw.get("claimed", 0)) + int(raw.get("in_flight", 0))
+        completed = int(raw.get("completed", 0))
+        failed = int(raw.get("failed", 0))
+        dead_letter = int(raw.get("dead_letter", 0))
+        cancelled = int(raw.get("cancelled", 0))
+        expired = int(raw.get("expired", 0))
+        dlq = int(raw.get("dlq", dead_letter))
+        total = int(raw.get("total", sum(by_status.values())))
+        return QueueStatistics(
+            pending=pending,
+            ready=ready,
+            scheduled=scheduled,
+            running=running,
+            completed=completed,
+            failed=failed,
+            dead_letter=dead_letter,
+            cancelled=cancelled,
+            expired=expired,
+            total=total,
+            dlq=dlq,
+            by_status=by_status,
+            queue=queue,
+        )
+
 
 _QUEUE_BACKEND_KIND_PATHS: Final[dict[str, str]] = {
     "shm": "vertebra.framework.queues.backends.SharedQueueBackend",
@@ -1533,110 +1643,3 @@ _QUEUE_BACKEND_SCHEME_PATHS: Final[dict[str, str]] = {
     "rediss": "vertebra.framework.queues.redis.RedisQueueBackend",
     "valkeys": "vertebra.framework.queues.valkey.ValkeyQueueBackend",
 }
-
-
-def _build_payload_signature(fn: Callable[..., Any], di_params: frozenset[str]) -> inspect.Signature:
-    sig = inspect.signature(fn)
-    params = [param for name, param in sig.parameters.items() if name not in di_params]
-    return sig.replace(parameters=params)
-
-
-def _coerce_task_record(raw: Any) -> TaskRecord:
-    if isinstance(raw, TaskRecord):
-        return raw
-    lane_raw = str(raw.get("lane", "io"))
-    lane: TaskLane = cast("TaskLane", lane_raw if lane_raw in _VALID_LANES else "io")
-    raw_status = str(raw.get("status", "ready"))
-    status_norm = "running" if raw_status in ("claimed", "in_flight") else raw_status
-
-    env: TaskEnvelope | None = None
-    raw_payload = raw.get("payload")
-    if isinstance(raw_payload, (bytes, bytearray)) and raw_payload:
-        with contextlib.suppress(msgspec.DecodeError, msgspec.ValidationError):
-            env = msgspec.convert(decode_json(bytes(raw_payload)), type=TaskEnvelope)
-    elif isinstance(raw_payload, str) and raw_payload:
-        with contextlib.suppress(msgspec.DecodeError, msgspec.ValidationError):
-            env = msgspec.convert(decode_json(raw_payload.encode("utf-8")), type=TaskEnvelope)
-
-    raw_result = raw.get("result")
-    decoded_result: Any = raw_result
-    if isinstance(raw_result, (bytes, bytearray)):
-        try:
-            decoded_result = decode_json(bytes(raw_result))
-        except msgspec.DecodeError:
-            decoded_result = bytes(raw_result)
-
-    created_ms = raw.get("created_at_ms")
-    sched_ms = raw.get("scheduled_at_ms")
-    exp_ms = raw.get("expires_at_ms")
-    comp_ms = raw.get("completed_at_ms")
-
-    enqueued_at = (
-        float(created_ms) / 1000.0
-        if created_ms is not None
-        else float(raw.get("enqueued_at") or (env.enqueued_at if env is not None else 0.0))
-    )
-    scheduled_at = (
-        float(sched_ms) / 1000.0
-        if sched_ms is not None
-        else (raw.get("scheduled_at") if raw.get("scheduled_at") is not None else (env.scheduled_at if env else None))
-    )
-    expires_at = (
-        float(exp_ms) / 1000.0
-        if exp_ms is not None
-        else (raw.get("expires_at") if raw.get("expires_at") is not None else (env.expires_at if env else None))
-    )
-    completed_at = float(comp_ms) / 1000.0 if comp_ms is not None else raw.get("completed_at")
-
-    return TaskRecord(
-        task_id=str(raw["task_id"]),
-        task_name=str(raw.get("task_name") or (env.task_name if env is not None else "")),
-        status=status_norm,
-        lane=lane,
-        queue=raw.get("queue") if raw.get("queue") is not None else (env.queue if env is not None else None),
-        priority=int(raw.get("priority") or (env.priority if env is not None else 0)),
-        attempt=int(raw.get("attempt") or (env.attempt if env is not None else 1)),
-        max_retries=int(raw.get("max_retries") or (env.max_retries if env is not None else 3)),
-        enqueued_at=enqueued_at,
-        scheduled_at=scheduled_at,
-        expires_at=expires_at,
-        completed_at=completed_at,
-        idempotency_key=raw.get("idempotency_key") or (env.idempotency_key if env is not None else None),
-        worker_id=raw.get("worker_id"),
-        result=decoded_result,
-        error=str(raw["error"]) if raw.get("error") is not None else None,
-        envelope=env,
-    )
-
-
-def _coerce_statistics(raw: Mapping[str, Any], *, queue: str | None) -> QueueStatistics:
-    by_status: dict[str, int] = {}
-    for k, v in raw.items():
-        if k not in ("total", "dlq"):
-            by_status[str(k)] = int(v)
-    ready = int(raw.get("ready", 0))
-    pending = int(raw.get("pending", 0))
-    scheduled = int(raw.get("scheduled", 0))
-    running = int(raw.get("running", 0)) + int(raw.get("claimed", 0)) + int(raw.get("in_flight", 0))
-    completed = int(raw.get("completed", 0))
-    failed = int(raw.get("failed", 0))
-    dead_letter = int(raw.get("dead_letter", 0))
-    cancelled = int(raw.get("cancelled", 0))
-    expired = int(raw.get("expired", 0))
-    dlq = int(raw.get("dlq", dead_letter))
-    total = int(raw.get("total", sum(by_status.values())))
-    return QueueStatistics(
-        pending=pending,
-        ready=ready,
-        scheduled=scheduled,
-        running=running,
-        completed=completed,
-        failed=failed,
-        dead_letter=dead_letter,
-        cancelled=cancelled,
-        expired=expired,
-        total=total,
-        dlq=dlq,
-        by_status=by_status,
-        queue=queue,
-    )

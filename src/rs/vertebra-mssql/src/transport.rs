@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use arrow_array::RecordBatch;
 use futures_util::TryStreamExt;
 use tiberius::error::Error as TiberiusError;
 use tiberius::{Client as TiberiusClient, Command, CommandItem, ToSql};
@@ -455,22 +454,8 @@ impl MssqlSession {
         Ok(())
     }
 
-    /// Stream Arrow [`RecordBatch`]es into `table` via TDS `0x07` `BulkLoadRequest`.
-    pub async fn bulk_load_batches(
-        &mut self,
-        table: &str,
-        batches: &[RecordBatch],
-        columns: Option<&[String]>,
-    ) -> Result<u64, MssqlError> {
-        let Some(first) = batches.first() else {
-            return Ok(0);
-        };
-        let input = ArrowFfiInput::from_batches(first.schema(), batches.to_vec());
-        self.bulk_load_stream(table, input, columns).await
-    }
-
     /// Stream an [`ArrowFfiInput`] directly into `table` via TDS `0x07` `BulkLoadRequest`
-    /// one [`RecordBatch`] and row at a time with bounded memory.
+    /// one Arrow `RecordBatch` and row at a time with bounded memory.
     pub async fn bulk_load_stream(
         &mut self,
         table: &str,

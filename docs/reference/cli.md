@@ -42,20 +42,23 @@ vtb run [OPTIONS] [APP]
 | --- | --- | --- | --- |
 | `--host` | `text` | `"127.0.0.1"` | Host to bind to |
 | `--port` | `integer` | `8000` | Port to bind to |
+| `--log-level` | `text` | - | Log level (default: info) |
+| `--log-format` | `choice(auto | plain | json | rich)` | - | Log output format (auto, plain, json, or rich) |
+| `--access-log`, `--no-access-log` | `flag` | `False` | Enable or disable HTTP access logs |
+| `--access-log-format` | `text` | - | HTTP access log format |
+| `--asgi` | `flag` | `False` | Run in ASGI mode (disable native pipeline) |
+| `--interface` | `choice(auto | asgi | rsgi | wsgi)` | `"auto"` | Gateway protocol interface (auto, asgi, rsgi, or wsgi) |
+| `--loop` | `choice(auto | uvloop | winloop | rloop | zuvloop | asyncio)` | `"auto"` | Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio) |
+| `--with-workers`, `--no-workers` | `flag` | `False` | Co-locate background WorkerRunner lanes inside the server process |
+| `--queues` | `text` | - | Comma-separated queue lane names for co-located workers (e.g. default,embeddings) |
+| `--lane-concurrency` | `text` | - | Comma-separated lane=limit assignments (e.g. default=4,embeddings=1) |
 | `--workers` | `integer` | - | Number of worker processes |
 | `--threads` | `integer` | - | Number of threads per process |
 | `--topology` | `choice(auto | embedded | shm)` | - | Runtime topology (auto, embedded, or shm) |
 | `--jit`, `--no-jit` | `flag` | `False` | Enable or disable CPython experimental JIT (PYTHON_JIT) |
 | `--config` | `path` | - | Path to application config |
-| `--log-level` | `text` | - | Log level (default: info) |
-| `--log-format` | `choice(auto | plain | json | rich)` | - | Log output format (auto, plain, json, or rich) |
-| `--access-log`, `--no-access-log` | `flag` | `False` | Enable or disable HTTP access logs |
-| `--access-log-format` | `text` | - | HTTP access log format |
 | `--drain-timeout` | `integer` | `5000` | Drain timeout in milliseconds |
 | `--shutdown-timeout` | `integer` | - | Shutdown timeout in milliseconds (default: max(30000, drain_timeout + 5000)) |
-| `--asgi` | `flag` | `False` | Run in ASGI mode (disable native pipeline) |
-| `--interface` | `choice(auto | asgi | rsgi | wsgi)` | `"auto"` | Gateway protocol interface (auto, asgi, rsgi, or wsgi) |
-| `--loop` | `choice(auto | uvloop | winloop | rloop | zuvloop | asyncio)` | `"auto"` | Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio) |
 | `--tls-cert` | `path` | - | Path to PEM certificate for HTTPS |
 | `--tls-key` | `path` | - | Path to PEM private key for HTTPS |
 | `--tls-profile` | `choice(compatible | strict)` | `"compatible"` | TLS profile for HTTPS: compatible (TLS 1.2 and 1.3) or strict (TLS 1.3 with X25519MLKEM768 or SECP384R1 key exchange) |
@@ -63,9 +66,8 @@ vtb run [OPTIONS] [APP]
 | `--health-host` | `text` | - | Host for the --worker-only health probe (default: --host) |
 | `--health-port` | `integer range` | - | Port for the --worker-only health probe (default: --port) |
 | `--oneshot-job` | `text` | - | Execute a single registered job inside the app lifespan and exit |
-| `--with-workers`, `--no-workers` | `flag` | `False` | Co-locate background WorkerRunner lanes inside the server process |
-| `--queues` | `text` | - | Comma-separated queue lane names for co-located workers (e.g. default,embeddings) |
-| `--lane-concurrency` | `text` | - | Comma-separated lane=limit assignments (e.g. default=4,embeddings=1) |
+| `--payload` | `text` | - | Optional JSON payload passed to --oneshot-job |
+| `--stdio` | `flag` | `False` | Serve the app's agent protocol (ACP or MCP) over standard input/output |
 | `--concurrency` | `integer range` | - | Concurrency limit for every worker lane without a --lane-concurrency entry |
 | `--zpages` | `flag` | `False` | Enable HTTP diagnostic Z-Pages (/taskz, /statusz, /varz, /rpcz, /brokerz) |
 | `--zpages-token` | `text` | - | Bearer token required for HTTP diagnostic Z-Pages |
@@ -90,22 +92,22 @@ vtb dev [OPTIONS] [APP]
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--host` | `text` | `"127.0.0.1"` | Bind host |
-| `--port` | `integer` | `8000` | Bind port |
+| `--host` | `text` | `"127.0.0.1"` | Host to bind to |
+| `--port` | `integer` | `8000` | Port to bind to |
 | `--log-level` | `text` | - | Log level (default: info) |
 | `--log-format` | `choice(auto | plain | json | rich)` | - | Log output format (auto, plain, json, or rich) |
 | `--access-log`, `--no-access-log` | `flag` | `False` | Enable or disable HTTP access logs |
 | `--access-log-format` | `text` | - | HTTP access log format |
-| `--no-reload` | `flag` | `False` | Disable file watching and auto-reload |
-| `--asgi` | `flag` | `False` | Use standard ASGI instead of native C ABI offload |
+| `--asgi` | `flag` | `False` | Run in ASGI mode (disable native pipeline) |
 | `--interface` | `choice(auto | asgi | rsgi | wsgi)` | `"auto"` | Gateway protocol interface (auto, asgi, rsgi, or wsgi) |
 | `--loop` | `choice(auto | uvloop | winloop | rloop | zuvloop | asyncio)` | `"auto"` | Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio) |
+| `--with-workers`, `--no-workers` | `flag` | `False` | Co-locate background WorkerRunner lanes inside the server process |
+| `--queues` | `text` | - | Comma-separated queue lane names for co-located workers (e.g. default,embeddings) |
+| `--lane-concurrency` | `text` | - | Comma-separated lane=limit assignments (e.g. default=4,embeddings=1) |
+| `--no-reload` | `flag` | `False` | Disable file watching and auto-reload |
 | `--no-banner` | `flag` | `False` | Suppress startup banner |
 | `--no-tui` | `flag` | `False` | Disable interactive TUI dashboard |
 | `--verbose` | `flag` | `False` | Enable verbose tracebacks with local variables |
-| `--with-workers`, `--no-workers` | `flag` | `False` | Co-locate background WorkerRunner lanes inside the dev server process |
-| `--queues` | `text` | - | Comma-separated queue lane names for co-located workers (e.g. default,embeddings) |
-| `--lane-concurrency` | `text` | - | Comma-separated lane=limit assignments (e.g. default=4,embeddings=1) |
 
 #### `vtb init`
 
@@ -338,6 +340,8 @@ vtb info [OPTIONS]
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--json` | `flag` | `False` | Emit application information as JSON. |
 
 #### `vtb routes`
@@ -350,6 +354,8 @@ vtb routes [OPTIONS]
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--method` | `text` | - | Filter routes by HTTP/WebSocket method (case-insensitive). |
 | `--tag` | `text` | - | Filter routes by tag (case-insensitive). |
 | `--json` | `flag` | `False` | Emit route entries as JSON. |
@@ -364,6 +370,8 @@ vtb schema [OPTIONS]
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--type` | `choice(openapi | asyncapi)` | `"openapi"` | Specification type to emit. |
 | `--format` | `choice(json | yaml)` | `"json"` | Serialization format for the emitted specification. |
 | `--output` | `file` | - | Write the rendered specification to a UTF-8 file instead of stdout. |
@@ -402,7 +410,7 @@ vtb ai models pull [OPTIONS] <MODEL>
 
 #### `vtb ai models stage`
 
-Stage a verified model bundle and deterministic manifest.json to a cloud bucket.
+Stage a verified model bundle and manifest.json to a cloud bucket.
 
 ```bash
 vtb ai models stage [OPTIONS] <MODEL>
@@ -437,34 +445,6 @@ vtb ai models warm [OPTIONS] <MODEL>
 | `--shm` | `flag` | `False` | Map verified model artifacts into /dev/shm (1x RAM across workers) |
 | `--cache-dir` | `path` | - | Local model cache directory |
 
-#### `vtb ai mcp bridge`
-
-Bridge local newline-delimited JSON-RPC 2.0 stdio to a remote HTTP/SSE MCP endpoint.
-
-```bash
-vtb ai mcp bridge [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--url` | `text` | - | **Required.** Remote MCP HTTP/SSE endpoint URL |
-| `--token` | `text` | - | Bearer / OAuth2 / OIDC access token |
-| `--audience` | `text` | - | Target OIDC audience URL for AsyncGcpIdTokenCache |
-| `--timeout` | `float` | `30.0` | Per-request HTTP timeout in seconds |
-
-#### `vtb ai mcp serve`
-
-Serve a discovered application MCP surface over standard input/output (stdio).
-
-```bash
-vtb ai mcp serve [OPTIONS]
-```
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Working directory for application autodiscovery |
-
 #### `vtb ai mcp list-tools`
 
 List MCP tools registered on the discovered application.
@@ -476,7 +456,7 @@ vtb ai mcp list-tools [OPTIONS]
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Working directory for application autodiscovery |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--json` | `flag` | `False` | Emit tool descriptors as JSON |
 
 #### `vtb ai mcp list-resources`
@@ -490,7 +470,7 @@ vtb ai mcp list-resources [OPTIONS]
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Working directory for application autodiscovery |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--json` | `flag` | `False` | Emit resource descriptors as JSON |
 
 #### `vtb ai mcp list-skills`
@@ -504,7 +484,7 @@ vtb ai mcp list-skills [OPTIONS]
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Working directory for application autodiscovery |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--json` | `flag` | `False` | Emit skill descriptors as JSON |
 
 #### `vtb ai mcp export-tool-spec`
@@ -518,7 +498,7 @@ vtb ai mcp export-tool-spec [OPTIONS]
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Working directory for application autodiscovery |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--compact` | `flag` | `False` | Emit compact single-line JSON output |
 | `--strict-bounds` | `flag` | `False` | Fail when any tool or nested JSON Schema description exceeds default character limits |
 | `--output` | `file` | - | Write exported specification to a file instead of stdout |
@@ -534,7 +514,7 @@ vtb ai a2a card [OPTIONS]
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Working directory for application autodiscovery |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--url` | `text` | - | Remote A2A server base URL or direct Agent Card JSON URL |
 | `--json` | `flag` | `False` | Emit raw Agent Card JSON |
 | `--timeout` | `float` | `30.0` | HTTP request timeout in seconds for --url |
@@ -554,7 +534,7 @@ vtb ai a2a send [OPTIONS] <MESSAGE>
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
-| `--app-dir` | `directory` | - | Working directory for application autodiscovery |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--url` | `text` | - | Remote A2A 1.0 JSON-RPC endpoint URL |
 | `--tenant` | `text` | - | Optional A2A tenant identifier (sent via X-A2A-Tenant) |
 | `--token` | `text` | - | Optional Bearer access token for remote calls |
@@ -562,6 +542,44 @@ vtb ai a2a send [OPTIONS] <MESSAGE>
 | `--skill-id` | `text` | - | Optional skill identifier attached in message metadata |
 | `--json` | `flag` | `False` | Emit raw JSON response |
 | `--timeout` | `float` | `30.0` | HTTP request timeout in seconds for --url |
+
+#### `vtb ai acp connect`
+
+Connect to a local subprocess command or remote ws(s):// ACP endpoint and run one prompt.
+
+```bash
+vtb ai acp connect [OPTIONS] <TARGET>
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `target` | `text` | Yes | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--prompt` | `text` | - | **Required.** Prompt text to send to the ACP agent |
+| `--cwd` | `directory` | `"."` | Workspace directory passed to session/new |
+| `--token` | `text` | - | Optional Bearer token for ws:// or wss:// targets |
+| `--timeout` | `float` | `300.0` | Per-request timeout in seconds |
+| `--json` | `flag` | `False` | Emit streamed updates and final result as JSON |
+
+#### `vtb ai bridge`
+
+Bridge newline-delimited JSON-RPC 2.0 stdio to a remote MCP HTTP/SSE or ACP WebSocket URL.
+
+```bash
+vtb ai bridge [OPTIONS] <URL>
+```
+
+| Argument | Type | Required | Default |
+| --- | --- | --- | --- |
+| `url` | `text` | Yes | - |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--token` | `text` | - | Bearer / OAuth2 / OIDC access token |
+| `--audience` | `text` | - | Target OIDC audience URL for AsyncGcpIdTokenCache |
+| `--timeout` | `float` | `30.0` | Per-request timeout in seconds |
 
 #### `vtb queues status`
 
@@ -573,7 +591,8 @@ vtb queues status [OPTIONS]
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--queue` | `text` | - | Optional logical queue filter. |
 | `--json` | `flag` | `False` | Emit queue statistics as JSON. |
 
@@ -587,7 +606,8 @@ vtb queues list [OPTIONS]
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--status` | `text` | - | Filter tasks by lifecycle status. |
 | `--queue` | `text` | - | Filter tasks by logical queue name. |
 | `--lane` | `text` | - | Filter tasks by execution lane (cpu, io, agent). |
@@ -611,7 +631,8 @@ vtb queues inspect [OPTIONS] <TASK_ID>
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--events` | `flag` | `False` | Include recorded lifecycle events. |
 | `--json` | `flag` | `False` | Emit task details as JSON. |
 
@@ -629,7 +650,8 @@ vtb queues cancel [OPTIONS] <TASK_ID>
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--include-running` | `flag` | `False` | Also signal cancellation for currently running tasks. |
 | `--json` | `flag` | `False` | Emit cancellation result as JSON. |
 
@@ -647,7 +669,8 @@ vtb queues retry [OPTIONS] <TASK_ID>
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--json` | `flag` | `False` | Emit re-enqueued envelope as JSON. |
 
 #### `vtb queues dlq`
@@ -660,7 +683,8 @@ vtb queues dlq [OPTIONS]
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--limit` | `integer` | `100` | Maximum dead-letter entries to list. |
 | `--json` | `flag` | `False` | Emit dead-letter entries as JSON. |
 
@@ -678,7 +702,8 @@ vtb queues replay-dlq [OPTIONS] <DLQ_ID>
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--json` | `flag` | `False` | Emit replayed envelope as JSON. |
 
 #### `vtb queues purge`
@@ -691,67 +716,22 @@ vtb queues purge [OPTIONS]
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--app` | `text` | - | Application import path in MODULE:ATTR format. |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--older-than` | `float` | - | Purge terminal tasks older than this many seconds. |
 | `--limit` | `integer` | - | Maximum number of terminal tasks to purge. |
 | `--json` | `flag` | `False` | Emit purge count as JSON. |
-
-#### `vtb queues run`
-
-Run admission-controlled background worker lanes for APP.
-
-```bash
-vtb queues run [OPTIONS] [APP]
-```
-
-| Argument | Type | Required | Default |
-| --- | --- | --- | --- |
-| `app` | `text` | No | - |
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--queues` | `text` | `"default"` | Comma-separated queue lane names. |
-| `--concurrency` | `text` | `"10"` | Comma-separated per-lane concurrency limits. |
-| `--drain-timeout` | `float` | `30.0` | Graceful drain timeout in seconds. |
-| `--oneshot` | `text` | - | Execute a single registered background job and exit. |
-| `--payload` | `text` | - | Optional JSON payload passed to --oneshot job. |
-| `--health-probe-host` | `text` | - | Host address for the worker HTTP health probe server. |
-| `--health-probe-port` | `integer range` | - | Port for worker health probe. |
 
 #### `vtb security routes`
 
 Display the compiled security posture of every registered application route.
 
 ```bash
-vtb security routes [OPTIONS] [APP_PATH]
+vtb security routes [OPTIONS]
 ```
-
-| Argument | Type | Required | Default |
-| --- | --- | --- | --- |
-| `app_path` | `text` | No | - |
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
+| `--app` | `text` | - | Application import path in MODULE:ATTR format |
+| `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--json` | `flag` | `False` | Emit route security posture as JSON. |
-
-#### `vtb workers run`
-
-Run admission-controlled background worker lanes or a single --oneshot job for APP.
-
-```bash
-vtb workers run [OPTIONS] [APP]
-```
-
-| Argument | Type | Required | Default |
-| --- | --- | --- | --- |
-| `app` | `text` | No | - |
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--queues` | `text` | `"default"` | Comma-separated queue lane names (e.g. default,etl) |
-| `--concurrency` | `text` | `"10"` | Comma-separated per-lane concurrency limits (e.g. 10,2) |
-| `--drain-timeout` | `float` | `30.0` | Graceful drain timeout in seconds |
-| `--oneshot` | `text` | - | Execute a single registered background job and exit |
-| `--payload` | `text` | - | Optional JSON payload passed to --oneshot job |
-| `--health-probe-host` | `text` | - | Host address for the worker HTTP health and Prometheus /metrics probe server |
-| `--health-probe-port` | `integer range` | - | TCP port for the worker HTTP health and Prometheus /metrics probe server |

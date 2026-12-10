@@ -892,3 +892,54 @@ def test_async_broker_eager_task_factory_no_deadlock() -> None:
     assert transport.metrics().active_leases == 0
     assert transport.metrics().total_acquired == 64
     assert transport.metrics().total_released == 64
+
+
+@pytest.mark.parametrize("use_partition", [False, True])
+def test_lease_broker_acquire_fastpath_contention_and_zero_timeout(use_partition: bool) -> None:
+    """Verify LeaseBroker.acquire and acquire_in fastpath, contended wakeup, and zero-timeout metrics."""
+    broker = LeaseBroker(pool_size=1, max_overflow=0)
+    pid = os.getpid()
+    partition = broker.register_partition(pool_key_hash=4242, pool_size=1, max_overflow=0) if use_partition else None
+
+    def _acquire(timeout_ms: int) -> Any:
+        if partition is None:
+            return broker.acquire(worker_pid=pid, ttl_ns=0, timeout_ms=timeout_ms, bind_key_hash=0)
+        return broker.acquire_in(partition=partition, worker_pid=pid, ttl_ns=0, timeout_ms=timeout_ms, bind_key_hash=0)
+
+    first = _acquire(timeout_ms=500)
+    assert first is not None
+    assert broker.stats().active_leases == 1
+    assert broker.stats().total_acquired == 1
+
+    assert _acquire(timeout_ms=0) is None
+    assert broker.stats().total_timeouts == 1
+    assert _acquire(timeout_ms=0) is None
+    assert broker.stats().total_timeouts == 2
+
+    acquired_event = threading.Event()
+    waiter_result: list[Any] = []
+
+    def _waiter() -> None:
+        waiter_result.append(_acquire(timeout_ms=2000))
+        acquired_event.set()
+
+    waiter_thread = threading.Thread(target=_waiter, daemon=True)
+    waiter_thread.start()
+    time.sleep(0.03)
+    assert not acquired_event.is_set()
+
+    assert broker.release(first.slot_index, first.generation) is True
+    assert acquired_event.wait(timeout=2.0)
+    waiter_thread.join(timeout=2.0)
+
+    assert len(waiter_result) == 1
+    second = waiter_result[0]
+    assert second is not None
+    assert broker.release(second.slot_index, second.generation) is True
+    assert broker.stats().active_leases == 0
+    assert broker.stats().total_acquired == 2
+    assert broker.stats().total_timeouts == 2
+
+    if partition is not None:
+        with pytest.raises(ValueError):
+            broker.acquire_in(partition=999, worker_pid=pid, ttl_ns=0, timeout_ms=100, bind_key_hash=0)

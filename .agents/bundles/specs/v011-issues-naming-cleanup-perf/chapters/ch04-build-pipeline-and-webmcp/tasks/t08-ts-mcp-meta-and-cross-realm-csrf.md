@@ -6,7 +6,7 @@ title: "Add MCPCallOptions.meta and fix cross-realm Request and AbortSignal hand
 description: "Extend MCPCallOptions with meta, forward _meta in stateless and session modes, and fix cross-realm AbortSignal, Request, and URL handling across mcp_protocol.ts, mcp.ts, sse_events.ts, and csrf.ts."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -53,6 +53,8 @@ tags:
   - mcp
   - csrf
   - webmcp
+completed_at: 2026-12-09T23:02:26Z
+blocked_reason: null
 ---
 
 # Task t08: Add `MCPCallOptions.meta` and Fix Cross-Realm `Request` and `AbortSignal` Handling in `mcp.ts` and `csrf.ts`

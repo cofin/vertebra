@@ -378,7 +378,7 @@ describe("HttpClient", () => {
     expect(mocked).toHaveBeenCalledTimes(3);
   });
 
-  it("parses the configured base URL once across bearer calls", async () => {
+  it("parses the configured base URL once across bearer calls and skips URL parsing for simple origin paths", async () => {
     const RealURL = globalThis.URL;
     const parsed: string[] = [];
     class CountingURL extends RealURL {
@@ -393,11 +393,12 @@ describe("HttpClient", () => {
       vi.mocked(fetch).mockImplementation(async () => new Response("ok"));
       expect(parsed).toEqual([]);
       for (let call = 0; call < 10; call++) {
-        await expect(bearer.call("GET", `/items/${call}`)).resolves.toBe("ok");
+        await expect(bearer.call("GET", `/items/${call}?page=${call}#top`)).resolves.toBe("ok");
       }
       expect(bearer.getOrigin()).toBe("https://api.test");
-      expect(parsed.filter((url) => url === "https://api.test")).toHaveLength(1);
-      expect(parsed).toHaveLength(11);
+      expect(parsed).toEqual(["https://api.test"]);
+      await expect(bearer.call("GET", "/items/user@host")).resolves.toBe("ok");
+      expect(parsed).toEqual(["https://api.test", "https://api.test/items/user@host"]);
     } finally {
       vi.stubGlobal("URL", RealURL);
     }
@@ -427,6 +428,155 @@ describe("HttpClient", () => {
     await expect(bearer.call("GET", "/private", undefined, { signal: AbortSignal.abort(stop) })).rejects.toBe(stop);
     expect(getAccessToken).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("normalizes and deduplicates mixed-case headers while keeping JSON content-type and accept authoritative", async () => {
+    const customClient = new HttpClient({
+      baseURL: "https://api.test",
+      headers: { "x-custom": "1", "Content-Type": "text/plain", Accept: "text/csv" },
+    });
+    const mockFetch = vi.mocked(fetch);
+    mockFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    await customClient.call(
+      "POST",
+      "/items",
+      { name: "widget" },
+      {
+        headers: {
+          "Content-Type": "text/plain",
+          "content-type": "text/xml",
+          accept: "text/html",
+          "X-Custom": "2",
+        },
+      },
+    );
+
+    const headers = mockFetch.mock.calls[0]?.[1]?.headers as Record<string, string>;
+    expect(headers).toEqual({
+      "x-custom": "2",
+      "content-type": "application/json",
+      accept: "application/json",
+    });
+  });
+
+  it.each([
+    { headerName: "Authorization", value: "Bearer test-token-placeholder" },
+    { headerName: "authorization", value: "Bearer test-token-placeholder" },
+  ])(
+    "respects case-insensitive $headerName override by disabling managed auth and rejecting requireBearer",
+    async ({ headerName, value }) => {
+      const getAccessToken = vi.fn(() => "managed-token");
+      const onUnauthorized = vi.fn(async () => true);
+      const secure = new HttpClient({ baseURL: "https://api.test", getAccessToken, onUnauthorized });
+      const insecure = new HttpClient({ baseURL: "http://api.test" });
+
+      await expect(
+        secure.call("POST", "/items", { name: "x" }, { headers: { [headerName]: value }, requireBearer: true }),
+      ).rejects.toThrow("requires a managed bearer token");
+      await expect(insecure.call("GET", "/items", undefined, { headers: { [headerName]: value } })).rejects.toThrow(
+        "configured HTTPS origin",
+      );
+
+      const mockFetch = vi.mocked(fetch);
+      mockFetch.mockResolvedValueOnce(new Response(null, { status: 401 }));
+      await expect(secure.call("GET", "/items", undefined, { headers: { [headerName]: value } })).rejects.toMatchObject(
+        { status: 401 },
+      );
+      expect(getAccessToken).not.toHaveBeenCalled();
+      expect(onUnauthorized).not.toHaveBeenCalled();
+      expect(new Headers(mockFetch.mock.lastCall?.[1]?.headers).get("authorization")).toBe(value);
+      expect(mockFetch.mock.lastCall?.[1]).toMatchObject({ credentials: "omit", redirect: "manual" });
+    },
+  );
+
+  it("defers baseURL parsing until getOrigin or authenticated verifyAuthTarget runs", async () => {
+    const invalid = new HttpClient({ baseURL: "http://[invalid", getAccessToken: () => "test-token-placeholder" });
+    expect(() => invalid.getOrigin()).toThrow(TypeError);
+    await expect(invalid.call("GET", "/items")).rejects.toThrow(TypeError);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "protocol-relative cross-origin path", baseURL: "", path: "//evil.example/steal" },
+    { name: "backslash cross-origin path", baseURL: "", path: "/\\evil.example" },
+    { name: "userinfo in protocol-relative path", baseURL: "", path: "//user:pass@app.test/api" },
+    { name: "userinfo in configured baseURL", baseURL: "https://user:pass@api.test", path: "/items" },
+  ])("rejects $name in verifyAuthTarget", async ({ baseURL, path }) => {
+    const originalLocation = globalThis.location;
+    vi.stubGlobal("location", { href: "https://app.test/index.html" });
+    try {
+      const getAccessToken = vi.fn(() => "test-token-placeholder");
+      const authClient = new HttpClient({ baseURL, getAccessToken });
+      await expect(authClient.call("GET", path)).rejects.toThrow(
+        "Managed credentials require the configured HTTPS origin or explicit HTTP loopback",
+      );
+      expect(getAccessToken).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      vi.stubGlobal("location", originalLocation);
+    }
+  });
+
+  it("forces URL parsing fallback for suspicious paths on absolute bases", async () => {
+    const RealURL = globalThis.URL;
+    const parsed: string[] = [];
+    class CountingURL extends RealURL {
+      constructor(url: string | URL, base?: string | URL) {
+        super(url, base);
+        parsed.push(String(url));
+      }
+    }
+    vi.stubGlobal("URL", CountingURL);
+    try {
+      const authClient = new HttpClient({
+        baseURL: "https://api.test",
+        getAccessToken: () => "test-token-placeholder",
+      });
+      vi.mocked(fetch).mockImplementation(async () => new Response("ok"));
+      for (const path of ["//evil.example/steal", "/\\evil.example", "https://evil.example/api", "/a://b", "/\tfoo"]) {
+        await authClient.call("GET", path);
+      }
+      expect(parsed).toHaveLength(6);
+    } finally {
+      vi.stubGlobal("URL", RealURL);
+    }
+  });
+
+  it("handles GET query params and POST bodies across placeholder and non-placeholder paths", async () => {
+    const mockFetch = vi.mocked(fetch);
+    mockFetch
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify([]), { status: 200, headers: { "Content-Type": "application/json" } }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify([]), { status: 200, headers: { "Content-Type": "application/json" } }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 7 }), { status: 200, headers: { "Content-Type": "application/json" } }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 8 }), { status: 200, headers: { "Content-Type": "application/json" } }),
+      );
+
+    await client.call("GET", "/items", { q: "rust", limit: 10, skip: undefined, filter: null });
+    await client.call("GET", "/items", { skip: undefined, filter: null });
+    await client.call("POST", "/items", { name: "bolt", qty: 3 });
+    await client.call("POST", "/users/{id}", { id: 7, name: "ada", active: true });
+
+    expect(mockFetch.mock.calls[0]?.[0]).toBe("http://api.test/items?q=rust&limit=10");
+    expect(mockFetch.mock.calls[0]?.[1]?.body).toBeUndefined();
+    expect(mockFetch.mock.calls[1]?.[0]).toBe("http://api.test/items");
+    expect(mockFetch.mock.calls[1]?.[1]?.body).toBeUndefined();
+    expect(mockFetch.mock.calls[2]?.[0]).toBe("http://api.test/items");
+    expect(mockFetch.mock.calls[2]?.[1]?.body).toBe(JSON.stringify({ name: "bolt", qty: 3 }));
+    expect(mockFetch.mock.calls[3]?.[0]).toBe("http://api.test/users/7");
+    expect(mockFetch.mock.calls[3]?.[1]?.body).toBe(JSON.stringify({ name: "ada", active: true }));
   });
 });
 

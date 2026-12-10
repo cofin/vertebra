@@ -6,7 +6,7 @@ title: "Remove internal getattr probing and fold helpers in SQLSpec driver and p
 description: "Replace internal getattr probes in BaseSyncDriver, BaseAsyncDriver, and _BaseProxyConfig with direct typed attributes and fold single-class helpers."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on: []

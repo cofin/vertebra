@@ -754,17 +754,22 @@ def benchmark_arrow_storage_pipeline(
     )
 
 
-def measure_import_time_ms(module_name: str, rounds: int = 5) -> float:
-    """Measure warm subprocess import time in milliseconds."""
-    subprocess.run([sys.executable, "-c", f"import {module_name}"], check=True)
+def measure_import_statement_ms(statement: str, rounds: int = 5) -> float:
+    """Measure warm subprocess import statement latency in milliseconds."""
+    subprocess.run([sys.executable, "-c", statement], check=True)
 
     durations: list[float] = []
     for _ in range(rounds):
         start = time.perf_counter_ns()
-        subprocess.run([sys.executable, "-c", f"import {module_name}"], check=True)
+        subprocess.run([sys.executable, "-c", statement], check=True)
         durations.append((time.perf_counter_ns() - start) / 1_000_000.0)
 
     return float(statistics.median(durations))
+
+
+def measure_import_time_ms(module_name: str, rounds: int = 5) -> float:
+    """Measure warm subprocess import time in milliseconds."""
+    return measure_import_statement_ms(f"import {module_name}", rounds=rounds)
 
 
 def benchmark_arrow_ipc_stream(
@@ -927,6 +932,7 @@ def run_all_micro_benchmarks(*, iterations: int = 2000) -> MicroBenchSuiteResult
     import_timings: dict[str, float] = {
         "import_vertebra_ms": measure_import_time_ms("vertebra"),
         "import_vertebra_framework_ms": measure_import_time_ms("vertebra.framework"),
+        "import_vertebra_app_ms": measure_import_statement_ms("from vertebra import Vertebra, get"),
     }
 
     return MicroBenchSuiteResult(

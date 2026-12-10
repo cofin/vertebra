@@ -6,7 +6,7 @@ title: "Fold single-class private helpers onto A2ARequestHandler and A2AService"
 description: "Move single-class private module functions onto A2ARequestHandler and A2AService as static methods below public methods and update direct test references."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: medium
 verification_strategy: characterization
 depends_on: []
@@ -45,6 +45,8 @@ tags:
   - deslop
   - python
   - a2a
+completed_at: 2026-12-09T23:42:19Z
+blocked_reason: null
 ---
 
 # Task t08: Fold Single-Class Helpers in A2A SDK and Service

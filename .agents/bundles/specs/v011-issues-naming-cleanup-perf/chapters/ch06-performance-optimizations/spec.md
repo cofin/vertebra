@@ -6,7 +6,7 @@ chapter_id: ch06-performance-optimizations
 title: "Performance Optimizations"
 description: "Deliver all 14 benchmarked Python startup, Python/TypeScript hot-path, Rust HTTP/SHM, and PyO3 FFI performance improvements (perf-01 through perf-14) with microbenchmark verification and OKF knowledge sync."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters:
   - ch01-naming-sweep
@@ -18,7 +18,7 @@ replan_trigger: null
 has_chapters: false
 chapters: []
 current_chapter: ch06-performance-optimizations
-current_task: ch06-performance-optimizations:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 1
@@ -202,23 +202,23 @@ This chapter implements `REQ-16`, `REQ-17`, and `REQ-18` from the root specifica
 
 ### Task Checklist
 
-- [ ] t01 — Defer eager startup imports in `stores.py` and `_app.py` and add app import benchmark (`perf-02`) (tasks/t01-defer-eager-startup-imports.md)
-- [ ] t02 — Add direct header lookup and positional parameter extraction (`perf-06`) (tasks/t02-direct-headers-and-positional-params.md)
-- [ ] t03 — Switch serializer typed-decoder caches to lock-free snapshots and cache custom JSON encoders (`perf-08`) (tasks/t03-lockfree-serializer-caches-and-encoders.md)
-- [ ] t04 — Lazily initialize child `DIContext` fields and add `__slots__` to `LiveState` and `State` (`perf-10` part 1) (tasks/t04-lazy-di-context-and-state-layout.md)
-- [ ] t05 — Mark acyclic frozen security structs `gc=False` (`perf-10` part 2) (tasks/t05-gc-false-security-and-response-structs.md)
-- [ ] t06 — Optimize `MemoryCache` with `Lock`, in-place entry updates, and conditional clock skipping (`perf-11`) (tasks/t06-memory-cache-lock-and-inplace-overwrite.md)
-- [ ] t07 — Pass `Worker`'s startup-compiled middleware pipeline into `dispatch_batch` (`perf-07`) (tasks/t07-cache-worker-middleware-pipeline.md)
-- [ ] t08 — Preserve `ShmDispatchScratch.components` capacity and tune `RequestBatcher` yields (`perf-01`, `perf-12`) (tasks/t08-rust-shm-scratch-and-batcher-yields.md)
-- [ ] t09 — Borrow `Cow` paths and pre-size `HeaderMap` in `AssetManager` and use stack `itoa_buf` in `SseHub` (`perf-12`) (tasks/t09-rust-assets-cow-path-and-sse-itoa.md)
-- [ ] t10 — Back `Headers` with zero-copy snapshot views, `Option` lookups, and direct `PyList_New` (`perf-03`) (tasks/t10-pyo3-headers-snapshot-and-pylist.md)
-- [ ] t11 — Fast-path `msgspec.Struct` checks and bind `JSONSerializer._encoder.encode` in ASGI finalize (`perf-04`) (tasks/t11-pyo3-asgi-finalize-struct-and-encoder.md)
-- [ ] t12 — Rewrite `AsgiScope` and `WsgiEnviron` materialization as single-pass loops with `Option` `get()` (`perf-05`) (tasks/t12-pyo3-asgi-scope-and-wsgi-environ.md)
-- [ ] t13 — Hoist `SHM_RESPONSE_LOCK` once per batch and try lock-free `LeaseBroker` checkout (`perf-09`) (tasks/t13-pyo3-shm-batch-lock-and-broker-fastpath.md)
-- [ ] t14 — Cache `asyncio._get_running_loop` and delegate default native coroutine errors lazily (`perf-13` Rust) (tasks/t14-pyo3-cached-loop-and-lazy-native-error.md)
-- [ ] t15 — Defer `_AsyncErrorStub` and drop eager `_guard_native_coro` on default async native routes (`perf-13` Python) (tasks/t15-python-lazy-async-error-metadata.md)
-- [ ] t16 — Optimize TypeScript `HttpClient` requests, batch `LiveStateClient` clones, and sync JS bundle (`perf-14`) (tasks/t16-ts-client-and-livestate-hotpath.md)
-- [ ] t17 — Verify before/after benchmarks, free-threaded safety, and OKF knowledge chapters (tasks/t17-benchmarks-verification-and-okf-sync.md)
+- [x] t01 — Defer eager startup imports in `stores.py` and `_app.py` and add app import benchmark (`perf-02`) (tasks/t01-defer-eager-startup-imports.md)
+- [x] t02 — Add direct header lookup and positional parameter extraction (`perf-06`) (tasks/t02-direct-headers-and-positional-params.md)
+- [x] t03 — Switch serializer typed-decoder caches to lock-free snapshots and cache custom JSON encoders (`perf-08`) (tasks/t03-lockfree-serializer-caches-and-encoders.md)
+- [x] t04 — Lazily initialize child `DIContext` fields and add `__slots__` to `LiveState` and `State` (`perf-10` part 1) (tasks/t04-lazy-di-context-and-state-layout.md)
+- [x] t05 — Mark acyclic frozen security structs `gc=False` (`perf-10` part 2) (tasks/t05-gc-false-security-and-response-structs.md)
+- [x] t06 — Optimize `MemoryCache` with `Lock`, in-place entry updates, and conditional clock skipping (`perf-11`) (tasks/t06-memory-cache-lock-and-inplace-overwrite.md)
+- [x] t07 — Pass `Worker`'s startup-compiled middleware pipeline into `dispatch_batch` (`perf-07`) (tasks/t07-cache-worker-middleware-pipeline.md)
+- [x] t08 — Preserve `ShmDispatchScratch.components` capacity and tune `RequestBatcher` yields (`perf-01`, `perf-12`) (tasks/t08-rust-shm-scratch-and-batcher-yields.md)
+- [x] t09 — Borrow `Cow` paths and pre-size `HeaderMap` in `AssetManager` and use stack `itoa_buf` in `SseHub` (`perf-12`) (tasks/t09-rust-assets-cow-path-and-sse-itoa.md)
+- [x] t10 — Back `Headers` with zero-copy snapshot views, `Option` lookups, and direct `PyList_New` (`perf-03`) (tasks/t10-pyo3-headers-snapshot-and-pylist.md)
+- [x] t11 — Fast-path `msgspec.Struct` checks and bind `JSONSerializer._encoder.encode` in ASGI finalize (`perf-04`) (tasks/t11-pyo3-asgi-finalize-struct-and-encoder.md)
+- [x] t12 — Rewrite `AsgiScope` and `WsgiEnviron` materialization as single-pass loops with `Option` `get()` (`perf-05`) (tasks/t12-pyo3-asgi-scope-and-wsgi-environ.md)
+- [x] t13 — Hoist `SHM_RESPONSE_LOCK` once per batch and try lock-free `LeaseBroker` checkout (`perf-09`) (tasks/t13-pyo3-shm-batch-lock-and-broker-fastpath.md)
+- [x] t14 — Cache `asyncio._get_running_loop` and delegate default native coroutine errors lazily (`perf-13` Rust) (tasks/t14-pyo3-cached-loop-and-lazy-native-error.md)
+- [x] t15 — Defer `_AsyncErrorStub` and drop eager `_guard_native_coro` on default async native routes (`perf-13` Python) (tasks/t15-python-lazy-async-error-metadata.md)
+- [x] t16 — Optimize TypeScript `HttpClient` requests, batch `LiveStateClient` clones, and sync JS bundle (`perf-14`) (tasks/t16-ts-client-and-livestate-hotpath.md)
+- [x] t17 — Verify before/after benchmarks, free-threaded safety, and OKF knowledge chapters (tasks/t17-benchmarks-verification-and-okf-sync.md)
 
 ### Chapter Verification Commands
 

@@ -10,7 +10,6 @@ import os
 import pathlib
 import threading
 import uuid as _uuid_mod
-from collections import OrderedDict
 from typing import Any, ClassVar, Final
 
 from msgspec.msgpack import Decoder, Encoder
@@ -40,7 +39,7 @@ class MsgPackSerializer:
         self._encoder: Final[Encoder] = Encoder(enc_hook=_normalize_msgpack_enc_value)
         self._decoder: Final[Decoder[Any]] = Decoder(dec_hook=_normalize_msgpack_dec_value)
         self._decoder_lock: Final[threading.Lock] = threading.Lock()
-        self._typed_decoders: OrderedDict[Any, Decoder[Any]] = OrderedDict()
+        self._typed_decoders: dict[Any, Decoder[Any]] = {}
 
     @classmethod
     def default(cls) -> MsgPackSerializer:
@@ -68,18 +67,21 @@ class MsgPackSerializer:
         if type is Any or type is object:
             return self._decoder.decode(raw)
         try:
-            with self._decoder_lock:
-                decoder = self._typed_decoders.get(type)
-                if decoder is not None:
-                    self._typed_decoders.move_to_end(type)
-                else:
-                    decoder = Decoder(type=type, dec_hook=_normalize_msgpack_dec_value)
-                    if len(self._typed_decoders) >= _MAX_TYPED_DECODERS:
-                        self._typed_decoders.popitem(last=False)
-                    self._typed_decoders[type] = decoder
+            decoder = self._typed_decoders.get(type)
         except TypeError:
-            decoder = Decoder(type=type, dec_hook=_normalize_msgpack_dec_value)
+            return Decoder(type=type, dec_hook=_normalize_msgpack_dec_value).decode(raw)
+        if decoder is not None:
             return decoder.decode(raw)
+        with self._decoder_lock:
+            current = self._typed_decoders
+            decoder = current.get(type)
+            if decoder is None:
+                decoder = Decoder(type=type, dec_hook=_normalize_msgpack_dec_value)
+                updated = dict(current)
+                if len(updated) >= _MAX_TYPED_DECODERS:
+                    del updated[next(iter(updated))]
+                updated[type] = decoder
+                self._typed_decoders = updated
         return decoder.decode(raw)
 
 

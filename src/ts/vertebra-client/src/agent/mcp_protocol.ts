@@ -10,6 +10,8 @@ export const MCP_CAPABILITIES_META = "io.modelcontextprotocol/clientCapabilities
 export const MCP_CLIENT_META = "io.modelcontextprotocol/clientInfo";
 export const MCP_TASKS = "io.modelcontextprotocol/tasks";
 export const MCP_SKILLS = "io.modelcontextprotocol/skills";
+export const MCP_CONFIRMATION_REQUIRED_CODE = -32003;
+export const MCP_CONFIRMATION_TOKEN_META_KEY = "vertebra/confirmationToken";
 export const MCP_STATELESS_ERRORS = new Set([-32020, -32021, -32022]);
 export const MCP_INPUT_METHODS = new Set(["tools/call", "prompts/get", "resources/read"]);
 export const MCP_RESERVED_HEADERS = new Set(["mcp-session-id", "mcp-protocol-version", "mcp-method", "mcp-name"]);
@@ -232,7 +234,7 @@ export async function parseMcpJsonRpcResponse(
 export interface MCPClientOptions {
   baseUrl?: string;
   endpoint?: string;
-  transport?: (req: Request) => Promise<Response>;
+  transport?: (req: Request, signal?: AbortSignal) => Promise<Response>;
   mode?: MCPMode;
   protocolVersion?: string;
   sessionId?: string;
@@ -250,6 +252,60 @@ export interface MCPCallOptions {
   signal?: AbortSignal;
   driveInputs?: boolean;
   inputSchema?: JsonObject;
+  meta?: JsonObject;
+}
+
+type AbortSignalCtor = abstract new (...args: never[]) => unknown;
+let cachedRequestSignalCtor: AbortSignalCtor | null | undefined;
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new Error("The operation was aborted");
+}
+
+export function assertNotAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw abortReason(signal);
+  }
+}
+
+export function isRequestCompatibleSignal(signal: AbortSignal): boolean {
+  if (typeof Request === "undefined") {
+    return true;
+  }
+  if (cachedRequestSignalCtor === undefined) {
+    try {
+      const probe = new Request("http://localhost");
+      const ctor = probe.signal?.constructor;
+      cachedRequestSignalCtor = typeof ctor === "function" ? (ctor as AbortSignalCtor) : null;
+    } catch {
+      cachedRequestSignalCtor = null;
+    }
+  }
+  return cachedRequestSignalCtor === null ? true : signal instanceof cachedRequestSignalCtor;
+}
+
+export async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    throw abortReason(signal);
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      reject(abortReason(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
 }
 
 export interface MCPTask extends JsonObject {
@@ -271,10 +327,10 @@ export function mcpTask(result: JsonObject): MCPTask {
 
 export function mcpTaskDelay(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    signal.throwIfAborted();
+    assertNotAborted(signal);
     const abort = () => {
       clearTimeout(timer);
-      reject(signal.reason);
+      reject(abortReason(signal));
     };
     const timer = setTimeout(() => {
       signal.removeEventListener("abort", abort);

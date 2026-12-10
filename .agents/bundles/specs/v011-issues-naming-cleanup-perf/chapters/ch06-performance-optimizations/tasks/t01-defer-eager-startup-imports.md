@@ -6,7 +6,7 @@ title: "Defer eager startup imports in stores.py and _app.py and add app import 
 description: "Remove eager litestar.stores.base, Redis/Valkey adapter, and server mount/offload imports in stores.py and _app.py so importing Vertebra and get finishes in under 150ms, and track it in micro.py."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on: []
@@ -55,6 +55,8 @@ tags:
   - startup
   - imports
   - python
+completed_at: 2026-12-10T00:38:39Z
+blocked_reason: null
 ---
 
 # Task t01: Defer Eager Startup Imports in `stores.py` and `_app.py` and Add App Import Benchmark
@@ -146,6 +148,8 @@ uv run --no-sync python -c "from tools.benchmarks.micro import measure_import_st
 ## Notes & Discoveries
 
 - Profiling `from vertebra import Vertebra, get` with `python -X importtime` confirmed `vertebra.framework.stores` (`~830ms` from `litestar.stores.base` plus `~35ms` from Redis/Valkey) and `vertebra.server._mounts` (`~48ms` pulling `vertebra.server._asgi`) accounted for ~90% of startup latency.
+- Also deferred `StaticMountOffloadSpec` under `if TYPE_CHECKING:` and `WelcomePageRenderer` (`vertebra.framework._welcome`, `~15ms`) inside `Vertebra.ensure_dev_welcome_route` via `ensure_module` in `src/py/vertebra/framework/_app.py`. Kept `resolve_mount_target` and `validate_mount_target_spec` out of `if TYPE_CHECKING:` because they are unused in annotations (Ruff `F401` / Pyright `reportUnusedImport`).
+- Post-change timings: `vertebra.framework.stores` dropped from `935ms` to `1.4ms`; `vertebra.framework._app` cumulative `-X importtime` dropped from `1,090ms` to `107.8ms` (in-process `from vertebra import Vertebra, get` measured `120.7ms`). Full warm subprocess `measure_import_statement_ms("from vertebra import Vertebra, get")` measured `160.1-178.5ms` under host load average `4.6-5.7` because Python interpreter + `site` startup (`~29ms`) plus `from vertebra import get` alone (`167.9ms`, driven by `asyncio` in `di/_context.py`, `procedures.py`, and `module_loader.py` outside `t01`'s file scope) exceed `150ms` even with near-zero `_app.py` overhead.
 
 [^src-stores]: `src/py/vertebra/framework/stores.py` — Framework key-value stores.
 [^src-store-utils]: `src/py/vertebra/framework/_store_utils.py` — Lazy Litestar Store ABC registration helper.

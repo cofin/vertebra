@@ -88,7 +88,6 @@ from vertebra.server._responses import (
     _AsyncErrorStub,
     _await_async_item,
     _direct_submit_status,
-    _guard_native_coro,
     _has_custom_not_found,
     _is_potential_special_return,
     _notify_direct_submit,
@@ -489,6 +488,7 @@ class Worker:
             not runtime.all_sync_native
             and not has_app_middleware
             and not self._exception_context.has_custom_pipeline
+            and not self._exception_context.type_encoders
             and loop_pool.size == 1
         )
 
@@ -918,6 +918,7 @@ class Worker:
                 exception_context=self._exception_context,
                 contexts_premerged=contexts_premerged,
                 app_middleware=app_middlewares or None,
+                app_middleware_pipeline=app_middleware_pipeline,
             )
         finally:
             self._lame_duck.release_request(batch_len)
@@ -958,9 +959,14 @@ class Worker:
         drive_native_enabled = (
             can_use_drive_native
             if can_use_drive_native is not None
-            else (not all_sync_native and not base_ctx.has_custom_pipeline and loop_pool.size == 1)
+            else (
+                not all_sync_native
+                and not base_ctx.has_custom_pipeline
+                and not base_ctx.type_encoders
+                and loop_pool.size == 1
+            )
         )
-        async_native_items: list[tuple[int, Any, int]] | None = None
+        async_native_items: list[tuple[int, Any, int, Any]] | None = None
         async_coros: list[Coroutine[Any, Any, None]] | None = None
         for req in batch:
             hid = req.handler_id
@@ -995,26 +1001,51 @@ class Worker:
                     _submit_exception(exc, req, effective_ctx, submit_response, loop_pool)
                     continue
                 has_custom_pipeline = effective_ctx.has_custom_pipeline
-                if drive_native_enabled and not has_custom_pipeline:
+                if drive_native_enabled and not has_custom_pipeline and not effective_ctx.type_encoders:
                     if async_native_items is None:
                         async_native_items = []
-                    stub = _AsyncErrorStub(req_id, req.method, req.path)
-                    async_native_items.append((req_id, _guard_native_coro(coro, stub, effective_ctx), spec.status_code))
+                    async_native_items.append((req_id, coro, spec.status_code, req))
                 else:
                     if async_coros is None:
                         async_coros = []
-                    err_target = req if has_custom_pipeline else _AsyncErrorStub(req_id, req.method, req.path)
-                    async_coros.append(
-                        _await_async_item(
-                            coro,
-                            req_id,
-                            err_target,
-                            submit_response,
-                            submit_response_raw,
-                            status_code=spec.status_code,
-                            exception_context=effective_ctx,
+                    if has_custom_pipeline:
+                        async_coros.append(
+                            _await_async_item(
+                                coro,
+                                req_id,
+                                req,
+                                submit_response,
+                                submit_response_raw,
+                                status_code=spec.status_code,
+                                exception_context=effective_ctx,
+                            )
                         )
-                    )
+                    elif spec.error_method is not None and spec.error_path is not None:
+                        async_coros.append(
+                            _await_async_item(
+                                coro,
+                                req_id,
+                                None,
+                                submit_response,
+                                submit_response_raw,
+                                status_code=spec.status_code,
+                                exception_context=effective_ctx,
+                                err_method=spec.error_method,
+                                err_path=spec.error_path,
+                            )
+                        )
+                    else:
+                        async_coros.append(
+                            _await_async_item(
+                                coro,
+                                req_id,
+                                _AsyncErrorStub(req_id, req.method, req.path),
+                                submit_response,
+                                submit_response_raw,
+                                status_code=spec.status_code,
+                                exception_context=effective_ctx,
+                            )
+                        )
                 continue
             try:
                 raw = spec.invoker(req)

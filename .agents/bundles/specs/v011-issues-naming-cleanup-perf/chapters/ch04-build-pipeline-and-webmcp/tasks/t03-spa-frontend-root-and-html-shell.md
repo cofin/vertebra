@@ -6,7 +6,7 @@ title: "Support frontend_root and customizable HTML shell rendering in spa.py"
 description: "Anchor entries, public/, and Bun cwd at BuildConfig.frontend_root while keeping outdir at project_dir, and render custom html_template or escaped title and root_id in export_static_spa."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: behavior_tdd
 depends_on:

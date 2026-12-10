@@ -6,7 +6,7 @@ title: "Lazily initialize child DIContext fields and add __slots__ to LiveState 
 description: "Keep eager _lock on root DIContext scopes, defer _lock/_cells/_teardown and empty _missing_seeds on child scopes with striped close synchronization, and add __slots__ to LiveState and State."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: high
 verification_strategy: characterization
 depends_on:
@@ -49,6 +49,8 @@ tags:
   - di
   - live-state
   - python
+completed_at: 2026-12-10T00:48:32Z
+blocked_reason: null
 ---
 
 # Task t04: Lazily Initialize Child `DIContext` Fields and Add `__slots__` to `LiveState` and `State`
@@ -145,6 +147,8 @@ uv run --no-sync python -c "from tools.benchmarks.micro import benchmark_di_guar
 ## Notes & Discoveries
 
 - `src/py/tests/unit/framework/security/test_security_platform_e2e.py:1137` instantiates `LiveState(ready=True)` directly, which is why `"__dict__"` must stay in `LiveState.__slots__`.
+- Guarded `_instantiate_sync` and `_instantiate_async` with a `self._closed` check and generator teardown on `DIContextClosedError` from `_append_teardown` so racing `close()` against a generator provider never leaks an entered generator.
+- Verified with Python 3.12 in `.venv` (95 targeted tests, Ruff, Mypy, Pyright, and `benchmark_di_guard_invoke`); free-threaded `3.14t`/`3.15t` execution was not run in this task session.
 
 [^src-di-context]: `src/py/vertebra/framework/di/_context.py` — Scoped DIContext runtime container.
 [^src-live]: `src/py/vertebra/framework/live.py` — LiveState and LiveStateRoom wire protocol.

@@ -34,7 +34,19 @@ use crate::codec::{DatabricksCellValue, DatabricksColumnSchema};
 use crate::errors::DatabricksError;
 
 fn unix_epoch_date() -> NaiveDate {
-    NaiveDate::from_ymd_opt(1970, 1, 1).expect("1970-01-01 is a valid date")
+    DateTime::UNIX_EPOCH.date_naive()
+}
+
+fn downcast_array<'a, T: Array + 'static>(
+    array: &'a dyn Array,
+    expected: &str,
+) -> Result<&'a T, DatabricksError> {
+    array.as_any().downcast_ref::<T>().ok_or_else(|| {
+        DatabricksError::Codec(format!(
+            "Arrow array type mismatch: expected {expected} for data type {}",
+            array.data_type()
+        ))
+    })
 }
 
 fn parse_decimal128_str(raw: &str, precision: u8, scale: i8) -> Result<i128, DatabricksError> {
@@ -519,158 +531,83 @@ fn arrow_cell_to_json(array: &dyn Array, row: usize) -> Result<JsonValue, Databr
     }
     match array.data_type() {
         DataType::Boolean => Ok(JsonValue::Bool(
-            array
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .expect("BooleanArray")
-                .value(row),
+            downcast_array::<BooleanArray>(array, "BooleanArray")?.value(row),
         )),
         DataType::Int8 => Ok(JsonValue::from(
-            array
-                .as_any()
-                .downcast_ref::<Int8Array>()
-                .expect("Int8Array")
-                .value(row),
+            downcast_array::<Int8Array>(array, "Int8Array")?.value(row),
         )),
         DataType::Int16 => Ok(JsonValue::from(
-            array
-                .as_any()
-                .downcast_ref::<Int16Array>()
-                .expect("Int16Array")
-                .value(row),
+            downcast_array::<Int16Array>(array, "Int16Array")?.value(row),
         )),
         DataType::Int32 => Ok(JsonValue::from(
-            array
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("Int32Array")
-                .value(row),
+            downcast_array::<Int32Array>(array, "Int32Array")?.value(row),
         )),
         DataType::Int64 => Ok(JsonValue::from(
-            array
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("Int64Array")
-                .value(row),
+            downcast_array::<Int64Array>(array, "Int64Array")?.value(row),
         )),
         DataType::UInt8 => Ok(JsonValue::from(
-            array
-                .as_any()
-                .downcast_ref::<UInt8Array>()
-                .expect("UInt8Array")
-                .value(row),
+            downcast_array::<UInt8Array>(array, "UInt8Array")?.value(row),
         )),
         DataType::UInt16 => Ok(JsonValue::from(
-            array
-                .as_any()
-                .downcast_ref::<UInt16Array>()
-                .expect("UInt16Array")
-                .value(row),
+            downcast_array::<UInt16Array>(array, "UInt16Array")?.value(row),
         )),
         DataType::UInt32 => Ok(JsonValue::from(
-            array
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .expect("UInt32Array")
-                .value(row),
+            downcast_array::<UInt32Array>(array, "UInt32Array")?.value(row),
         )),
         DataType::UInt64 => Ok(JsonValue::from(
-            array
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .expect("UInt64Array")
-                .value(row),
+            downcast_array::<UInt64Array>(array, "UInt64Array")?.value(row),
         )),
         DataType::Float32 => {
-            let v = f64::from(
-                array
-                    .as_any()
-                    .downcast_ref::<Float32Array>()
-                    .expect("Float32Array")
-                    .value(row),
-            );
+            let v = f64::from(downcast_array::<Float32Array>(array, "Float32Array")?.value(row));
             Ok(JsonNumber::from_f64(v).map_or(JsonValue::Null, JsonValue::Number))
         }
         DataType::Float64 => {
-            let v = array
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("Float64Array")
-                .value(row);
+            let v = downcast_array::<Float64Array>(array, "Float64Array")?.value(row);
             Ok(JsonNumber::from_f64(v).map_or(JsonValue::Null, JsonValue::Number))
         }
         DataType::Utf8 => Ok(JsonValue::String(
-            array
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("StringArray")
+            downcast_array::<StringArray>(array, "StringArray")?
                 .value(row)
                 .to_string(),
         )),
         DataType::LargeUtf8 => Ok(JsonValue::String(
-            array
-                .as_any()
-                .downcast_ref::<LargeStringArray>()
-                .expect("LargeStringArray")
+            downcast_array::<LargeStringArray>(array, "LargeStringArray")?
                 .value(row)
                 .to_string(),
         )),
         DataType::Binary => Ok(JsonValue::String(
-            BASE64_STD.encode(
-                array
-                    .as_any()
-                    .downcast_ref::<BinaryArray>()
-                    .expect("BinaryArray")
-                    .value(row),
-            ),
+            BASE64_STD.encode(downcast_array::<BinaryArray>(array, "BinaryArray")?.value(row)),
         )),
         DataType::LargeBinary => Ok(JsonValue::String(
-            BASE64_STD.encode(
-                array
-                    .as_any()
-                    .downcast_ref::<LargeBinaryArray>()
-                    .expect("LargeBinaryArray")
-                    .value(row),
-            ),
+            BASE64_STD
+                .encode(downcast_array::<LargeBinaryArray>(array, "LargeBinaryArray")?.value(row)),
         )),
         DataType::Decimal128(_, scale) => {
-            let val = array
-                .as_any()
-                .downcast_ref::<Decimal128Array>()
-                .expect("Decimal128Array")
-                .value(row);
+            let val = downcast_array::<Decimal128Array>(array, "Decimal128Array")?.value(row);
             Ok(JsonValue::String(format_decimal128(val, *scale)))
         }
         DataType::Date32 => {
-            let days = array
-                .as_any()
-                .downcast_ref::<Date32Array>()
-                .expect("Date32Array")
-                .value(row);
+            let days = downcast_array::<Date32Array>(array, "Date32Array")?.value(row);
             Ok(JsonValue::String(format_date32(days)))
         }
         DataType::Timestamp(unit, tz) => {
             let raw = match unit {
-                TimeUnit::Second => array
-                    .as_any()
-                    .downcast_ref::<TimestampSecondArray>()
-                    .expect("TimestampSecondArray")
-                    .value(row),
-                TimeUnit::Millisecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .expect("TimestampMillisecondArray")
-                    .value(row),
-                TimeUnit::Microsecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMicrosecondArray>()
-                    .expect("TimestampMicrosecondArray")
-                    .value(row),
-                TimeUnit::Nanosecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampNanosecondArray>()
-                    .expect("TimestampNanosecondArray")
-                    .value(row),
+                TimeUnit::Second => {
+                    downcast_array::<TimestampSecondArray>(array, "TimestampSecondArray")?
+                        .value(row)
+                }
+                TimeUnit::Millisecond => {
+                    downcast_array::<TimestampMillisecondArray>(array, "TimestampMillisecondArray")?
+                        .value(row)
+                }
+                TimeUnit::Microsecond => {
+                    downcast_array::<TimestampMicrosecondArray>(array, "TimestampMicrosecondArray")?
+                        .value(row)
+                }
+                TimeUnit::Nanosecond => {
+                    downcast_array::<TimestampNanosecondArray>(array, "TimestampNanosecondArray")?
+                        .value(row)
+                }
             };
             Ok(JsonValue::String(format_timestamp(
                 raw,
@@ -679,10 +616,7 @@ fn arrow_cell_to_json(array: &dyn Array, row: usize) -> Result<JsonValue, Databr
             )))
         }
         DataType::List(_) => {
-            let list = array
-                .as_any()
-                .downcast_ref::<ListArray>()
-                .expect("ListArray");
+            let list = downcast_array::<ListArray>(array, "ListArray")?;
             let values = list.value(row);
             let mut items = Vec::with_capacity(values.len());
             for i in 0..values.len() {
@@ -691,10 +625,7 @@ fn arrow_cell_to_json(array: &dyn Array, row: usize) -> Result<JsonValue, Databr
             Ok(JsonValue::Array(items))
         }
         DataType::LargeList(_) => {
-            let list = array
-                .as_any()
-                .downcast_ref::<LargeListArray>()
-                .expect("LargeListArray");
+            let list = downcast_array::<LargeListArray>(array, "LargeListArray")?;
             let values = list.value(row);
             let mut items = Vec::with_capacity(values.len());
             for i in 0..values.len() {
@@ -703,10 +634,7 @@ fn arrow_cell_to_json(array: &dyn Array, row: usize) -> Result<JsonValue, Databr
             Ok(JsonValue::Array(items))
         }
         DataType::FixedSizeList(_, _) => {
-            let list = array
-                .as_any()
-                .downcast_ref::<FixedSizeListArray>()
-                .expect("FixedSizeListArray");
+            let list = downcast_array::<FixedSizeListArray>(array, "FixedSizeListArray")?;
             let values = list.value(row);
             let mut items = Vec::with_capacity(values.len());
             for i in 0..values.len() {
@@ -715,10 +643,7 @@ fn arrow_cell_to_json(array: &dyn Array, row: usize) -> Result<JsonValue, Databr
             Ok(JsonValue::Array(items))
         }
         DataType::Struct(fields) => {
-            let st = array
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .expect("StructArray");
+            let st = downcast_array::<StructArray>(array, "StructArray")?;
             let mut obj = JsonMap::with_capacity(fields.len());
             for (idx, f) in fields.iter().enumerate() {
                 obj.insert(
@@ -729,7 +654,7 @@ fn arrow_cell_to_json(array: &dyn Array, row: usize) -> Result<JsonValue, Databr
             Ok(JsonValue::Object(obj))
         }
         DataType::Map(_, _) => {
-            let map = array.as_any().downcast_ref::<MapArray>().expect("MapArray");
+            let map = downcast_array::<MapArray>(array, "MapArray")?;
             let entry_struct = map.value(row);
             let keys = entry_struct.column(0);
             let vals = entry_struct.column(1);
@@ -761,155 +686,81 @@ fn arrow_cell_to_value(
     match array.data_type() {
         DataType::Null => Ok(DatabricksCellValue::Null),
         DataType::Boolean => Ok(DatabricksCellValue::Bool(
-            array
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .expect("BooleanArray")
-                .value(row),
+            downcast_array::<BooleanArray>(array, "BooleanArray")?.value(row),
         )),
         DataType::Int8 => Ok(DatabricksCellValue::Int64(i64::from(
-            array
-                .as_any()
-                .downcast_ref::<Int8Array>()
-                .expect("Int8Array")
-                .value(row),
+            downcast_array::<Int8Array>(array, "Int8Array")?.value(row),
         ))),
         DataType::Int16 => Ok(DatabricksCellValue::Int64(i64::from(
-            array
-                .as_any()
-                .downcast_ref::<Int16Array>()
-                .expect("Int16Array")
-                .value(row),
+            downcast_array::<Int16Array>(array, "Int16Array")?.value(row),
         ))),
         DataType::Int32 => Ok(DatabricksCellValue::Int64(i64::from(
-            array
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("Int32Array")
-                .value(row),
+            downcast_array::<Int32Array>(array, "Int32Array")?.value(row),
         ))),
         DataType::Int64 => Ok(DatabricksCellValue::Int64(
-            array
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("Int64Array")
-                .value(row),
+            downcast_array::<Int64Array>(array, "Int64Array")?.value(row),
         )),
         DataType::UInt8 => Ok(DatabricksCellValue::Int64(i64::from(
-            array
-                .as_any()
-                .downcast_ref::<UInt8Array>()
-                .expect("UInt8Array")
-                .value(row),
+            downcast_array::<UInt8Array>(array, "UInt8Array")?.value(row),
         ))),
         DataType::UInt16 => Ok(DatabricksCellValue::Int64(i64::from(
-            array
-                .as_any()
-                .downcast_ref::<UInt16Array>()
-                .expect("UInt16Array")
-                .value(row),
+            downcast_array::<UInt16Array>(array, "UInt16Array")?.value(row),
         ))),
         DataType::UInt32 => Ok(DatabricksCellValue::Int64(i64::from(
-            array
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .expect("UInt32Array")
-                .value(row),
+            downcast_array::<UInt32Array>(array, "UInt32Array")?.value(row),
         ))),
         DataType::UInt64 => {
-            let v = array
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .expect("UInt64Array")
-                .value(row);
+            let v = downcast_array::<UInt64Array>(array, "UInt64Array")?.value(row);
             match i64::try_from(v) {
                 Ok(n) => Ok(DatabricksCellValue::Int64(n)),
                 Err(_) => Ok(DatabricksCellValue::String(v.to_string())),
             }
         }
         DataType::Float32 => Ok(DatabricksCellValue::Float64(f64::from(
-            array
-                .as_any()
-                .downcast_ref::<Float32Array>()
-                .expect("Float32Array")
-                .value(row),
+            downcast_array::<Float32Array>(array, "Float32Array")?.value(row),
         ))),
         DataType::Float64 => Ok(DatabricksCellValue::Float64(
-            array
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("Float64Array")
-                .value(row),
+            downcast_array::<Float64Array>(array, "Float64Array")?.value(row),
         )),
         DataType::Utf8 => Ok(DatabricksCellValue::String(
-            array
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("StringArray")
+            downcast_array::<StringArray>(array, "StringArray")?
                 .value(row)
                 .to_string(),
         )),
         DataType::LargeUtf8 => Ok(DatabricksCellValue::String(
-            array
-                .as_any()
-                .downcast_ref::<LargeStringArray>()
-                .expect("LargeStringArray")
+            downcast_array::<LargeStringArray>(array, "LargeStringArray")?
                 .value(row)
                 .to_string(),
         )),
         DataType::Binary => Ok(DatabricksCellValue::Bytes(
-            array
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .expect("BinaryArray")
+            downcast_array::<BinaryArray>(array, "BinaryArray")?
                 .value(row)
                 .to_vec(),
         )),
         DataType::LargeBinary => Ok(DatabricksCellValue::Bytes(
-            array
-                .as_any()
-                .downcast_ref::<LargeBinaryArray>()
-                .expect("LargeBinaryArray")
+            downcast_array::<LargeBinaryArray>(array, "LargeBinaryArray")?
                 .value(row)
                 .to_vec(),
         )),
         DataType::FixedSizeBinary(_) => Ok(DatabricksCellValue::Bytes(
-            array
-                .as_any()
-                .downcast_ref::<FixedSizeBinaryArray>()
-                .expect("FixedSizeBinaryArray")
+            downcast_array::<FixedSizeBinaryArray>(array, "FixedSizeBinaryArray")?
                 .value(row)
                 .to_vec(),
         )),
         DataType::Decimal128(_, scale) => {
-            let val = array
-                .as_any()
-                .downcast_ref::<Decimal128Array>()
-                .expect("Decimal128Array")
-                .value(row);
+            let val = downcast_array::<Decimal128Array>(array, "Decimal128Array")?.value(row);
             Ok(DatabricksCellValue::String(format_decimal128(val, *scale)))
         }
         DataType::Decimal256(_, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Decimal256Array>()
-                .expect("Decimal256Array");
+            let arr = downcast_array::<Decimal256Array>(array, "Decimal256Array")?;
             Ok(DatabricksCellValue::String(arr.value_as_string(row)))
         }
         DataType::Date32 => {
-            let days = array
-                .as_any()
-                .downcast_ref::<Date32Array>()
-                .expect("Date32Array")
-                .value(row);
+            let days = downcast_array::<Date32Array>(array, "Date32Array")?.value(row);
             Ok(DatabricksCellValue::String(format_date32(days)))
         }
         DataType::Date64 => {
-            let ms = array
-                .as_any()
-                .downcast_ref::<Date64Array>()
-                .expect("Date64Array")
-                .value(row);
+            let ms = downcast_array::<Date64Array>(array, "Date64Array")?.value(row);
             let formatted = DateTime::from_timestamp_millis(ms)
                 .map(|dt| dt.format("%Y-%m-%d").to_string())
                 .unwrap_or_else(|| ms.to_string());
@@ -917,26 +768,22 @@ fn arrow_cell_to_value(
         }
         DataType::Timestamp(unit, tz) => {
             let raw = match unit {
-                TimeUnit::Second => array
-                    .as_any()
-                    .downcast_ref::<TimestampSecondArray>()
-                    .expect("TimestampSecondArray")
-                    .value(row),
-                TimeUnit::Millisecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .expect("TimestampMillisecondArray")
-                    .value(row),
-                TimeUnit::Microsecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampMicrosecondArray>()
-                    .expect("TimestampMicrosecondArray")
-                    .value(row),
-                TimeUnit::Nanosecond => array
-                    .as_any()
-                    .downcast_ref::<TimestampNanosecondArray>()
-                    .expect("TimestampNanosecondArray")
-                    .value(row),
+                TimeUnit::Second => {
+                    downcast_array::<TimestampSecondArray>(array, "TimestampSecondArray")?
+                        .value(row)
+                }
+                TimeUnit::Millisecond => {
+                    downcast_array::<TimestampMillisecondArray>(array, "TimestampMillisecondArray")?
+                        .value(row)
+                }
+                TimeUnit::Microsecond => {
+                    downcast_array::<TimestampMicrosecondArray>(array, "TimestampMicrosecondArray")?
+                        .value(row)
+                }
+                TimeUnit::Nanosecond => {
+                    downcast_array::<TimestampNanosecondArray>(array, "TimestampNanosecondArray")?
+                        .value(row)
+                }
             };
             Ok(DatabricksCellValue::String(format_timestamp(
                 raw,
@@ -1228,5 +1075,21 @@ mod tests {
         let (empty_cols, empty_rows) = arrow_streams_to_rows(&[]).expect("empty streams");
         assert!(empty_cols.is_empty());
         assert!(empty_rows.is_empty());
+    }
+
+    #[test]
+    fn downcast_array_mismatch_returns_codec_error_and_unix_epoch_matches() {
+        assert_eq!(unix_epoch_date().to_string(), "1970-01-01");
+
+        let strings = StringArray::from(vec!["alpha"]);
+        let err = downcast_array::<Int64Array>(&strings, "Int64Array")
+            .expect_err("string array should not downcast to Int64Array");
+        match err {
+            DatabricksError::Codec(msg) => {
+                assert!(msg.contains("expected Int64Array"), "unexpected msg: {msg}");
+                assert!(msg.contains("Utf8"), "unexpected msg: {msg}");
+            }
+            other => panic!("expected DatabricksError::Codec, got {other:?}"),
+        }
     }
 }
