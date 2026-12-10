@@ -30,73 +30,73 @@ verified:
     commit: 067fa901
 sources:
   - id: src-bundler-wheel-manifest
-    resource: src/rs/vertebra-bundler/pyproject.toml
+    resource: repo:src/rs/vertebra-bundler/pyproject.toml
     title: "Bundler wheel source ownership"
   - id: src-storage-wheel-manifest
-    resource: src/rs/vertebra-storage/pyproject.toml
+    resource: repo:src/rs/vertebra-storage/pyproject.toml
     title: "Storage wheel source ownership"
   - id: src-spanner-wheel-manifest
-    resource: src/rs/vertebra-spanner/pyproject.toml
+    resource: repo:src/rs/vertebra-spanner/pyproject.toml
     title: "Spanner wheel source ownership"
   - id: src-bigquery-wheel-manifest
-    resource: src/rs/vertebra-bigquery/pyproject.toml
+    resource: repo:src/rs/vertebra-bigquery/pyproject.toml
     title: "BigQuery wheel source ownership"
   - id: src-postgres-wheel-manifest
-    resource: src/rs/vertebra-postgres/pyproject.toml
+    resource: repo:src/rs/vertebra-postgres/pyproject.toml
     title: "PostgreSQL wheel source ownership"
   - id: src-sqlite-wheel-manifest
-    resource: src/rs/vertebra-sqlite/pyproject.toml
+    resource: repo:src/rs/vertebra-sqlite/pyproject.toml
     title: "SQLite wheel source ownership"
   - id: src-redis-wheel-manifest
-    resource: src/rs/vertebra-redis/pyproject.toml
+    resource: repo:src/rs/vertebra-redis/pyproject.toml
     title: "Redis wheel source ownership"
   - id: src-valkey-wheel-manifest
-    resource: src/rs/vertebra-valkey/pyproject.toml
+    resource: repo:src/rs/vertebra-valkey/pyproject.toml
     title: "Valkey wheel source ownership"
   - id: src-pyproject-toml
-    resource: pyproject.toml
+    resource: repo:pyproject.toml
     title: "Root package manifest, optional extras, and maturin exclusions"
   - id: src-check-extras-py
-    resource: tools/scripts/check_extras.py
+    resource: repo:tools/scripts/check_extras.py
     title: "Bidirectional pyproject.toml optional extras verifier"
   - id: src-wheel-verify-py
-    resource: tools/scripts/_wheel_verify.py
+    resource: repo:tools/scripts/_wheel_verify.py
     title: "Shared wheel and sdist ownership verifier"
   - id: src-verify-wheels-py
-    resource: tools/scripts/verify_wheels.py
+    resource: repo:tools/scripts/verify_wheels.py
     title: "Table-driven companion and standalone wheel isolation verifier"
   - id: src-build-packaging-init-py
-    resource: src/py/vertebra/build/packaging/__init__.py
+    resource: repo:src/py/vertebra/build/packaging/__init__.py
     title: "Python implementation module (src/py/vertebra/build/packaging/__init__.py)"
   - id: src-build-packaging-standalone-py
-    resource: src/py/vertebra/build/packaging/standalone.py
+    resource: repo:src/py/vertebra/build/packaging/standalone.py
     title: "Python implementation module (src/py/vertebra/build/packaging/standalone.py)"
   - id: src-build-packaging-onefile-py
-    resource: src/py/vertebra/build/packaging/onefile.py
+    resource: repo:src/py/vertebra/build/packaging/onefile.py
     title: "Python implementation module (src/py/vertebra/build/packaging/onefile.py)"
   - id: src-build-packaging-targets-py
-    resource: src/py/vertebra/build/packaging/targets.py
+    resource: repo:src/py/vertebra/build/packaging/targets.py
     title: "Python implementation module (src/py/vertebra/build/packaging/targets.py)"
   - id: src-cli-build-py
-    resource: src/py/vertebra/cli/build.py
+    resource: repo:src/py/vertebra/cli/build.py
     title: "Python implementation module (src/py/vertebra/cli/build.py)"
   - id: src-tools-pgo-init-py
-    resource: tools/pgo/__init__.py
+    resource: repo:tools/pgo/__init__.py
     title: "Repository tooling module (tools/pgo/__init__.py)"
   - id: src-tools-pgo-rust-pgo-py
-    resource: tools/pgo/rust_pgo.py
+    resource: repo:tools/pgo/rust_pgo.py
     title: "Repository tooling module (tools/pgo/rust_pgo.py)"
   - id: src-tools-pgo-python-pgo-py
-    resource: tools/pgo/python_pgo.py
+    resource: repo:tools/pgo/python_pgo.py
     title: "Repository tooling module (tools/pgo/python_pgo.py)"
   - id: src-makefile
-    resource: Makefile
+    resource: repo:Makefile
     title: "Canonical polyglot build, test, lint, docs, and benchmark targets"
   - id: src-cargo-toml
-    resource: src/rs/Cargo.toml
+    resource: repo:src/rs/Cargo.toml
     title: "Rust crate manifest (src/rs/Cargo.toml)"
   - id: src-release-yaml
-    resource: .github/workflows/release.yaml
+    resource: repo:.github/workflows/release.yaml
     title: "GitHub Actions workflow (release.yaml)"
 ---
 

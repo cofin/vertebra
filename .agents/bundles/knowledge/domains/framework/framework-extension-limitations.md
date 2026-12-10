@@ -21,31 +21,31 @@ verified:
     commit: 5a833832
 sources:
   - id: django-mysql-base
-    resource: src/py/vertebra/extensions/django/db/backends/mysql/base.py
+    resource: repo:src/py/vertebra/extensions/django/db/backends/mysql/base.py
     title: Driver-free Django MySQL BaseDatabaseWrapper subclass
   - id: django-oracle-base
-    resource: src/py/vertebra/extensions/django/db/backends/oracle/base.py
+    resource: repo:src/py/vertebra/extensions/django/db/backends/oracle/base.py
     title: Driver-free Django Oracle BaseDatabaseWrapper subclass
   - id: django-spanner-base
-    resource: src/py/vertebra/extensions/django/db/backends/spanner/base.py
+    resource: repo:src/py/vertebra/extensions/django/db/backends/spanner/base.py
     title: Django Spanner BaseDatabaseWrapper requiring django-google-spanner
   - id: flask-cache-py
-    resource: src/py/vertebra/extensions/flask/cache.py
+    resource: repo:src/py/vertebra/extensions/flask/cache.py
     title: Lazy FlaskCachingBackend subclassing flask_caching BaseCache
   - id: starlette-plugin-py
-    resource: src/py/vertebra/extensions/starlette/plugin.py
+    resource: repo:src/py/vertebra/extensions/starlette/plugin.py
     title: Starlette VertebraPlugin.init_app idempotency guard
   - id: fastapi-plugin-py
-    resource: src/py/vertebra/extensions/fastapi/plugin.py
+    resource: repo:src/py/vertebra/extensions/fastapi/plugin.py
     title: FastAPI VertebraPlugin.init_app idempotency guard
   - id: queue-ring-rs
-    resource: src/rs/vertebra-py/src/queue_ring.rs
+    resource: repo:src/rs/vertebra-py/src/queue_ring.rs
     title: SharedQueue POSIX shared-memory path hashing and bounds
   - id: pyproject-toml
-    resource: pyproject.toml
+    resource: repo:pyproject.toml
     title: Optional host extra dependencies for framework extensions
   - id: litestar-vite-plugin-py
-    resource: src/py/vertebra/extensions/litestar/vite/plugin.py
+    resource: repo:src/py/vertebra/extensions/litestar/vite/plugin.py
     title: Slotted VertebraVitePlugin(VitePlugin) exposing client_aliases
 ---
 

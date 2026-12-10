@@ -3,7 +3,7 @@
   "last_successful_step": "complete",
   "root_directory": ".agents",
   "bundle_root": ".agents/bundles",
-  "okf_version": "0.2",
+  "okf_version": "0.3",
   "stop_check": "enforce",
   "workflow_preferences": {
     "ignore_policy": "shared",

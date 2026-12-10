@@ -25,28 +25,28 @@ verified:
     commit: f741701
 sources:
   - id: src-extensions-apex-init-py
-    resource: src/py/vertebra/extensions/apex/__init__.py
+    resource: repo:src/py/vertebra/extensions/apex/__init__.py
     title: "Python implementation module (src/py/vertebra/extensions/apex/__init__.py)"
   - id: src-extensions-apex-session-py
-    resource: src/py/vertebra/extensions/apex/session.py
+    resource: repo:src/py/vertebra/extensions/apex/session.py
     title: "Python implementation module (src/py/vertebra/extensions/apex/session.py)"
   - id: src-extensions-apex-bridge-py
-    resource: src/py/vertebra/extensions/apex/bridge.py
+    resource: repo:src/py/vertebra/extensions/apex/bridge.py
     title: "Python implementation module (src/py/vertebra/extensions/apex/bridge.py)"
   - id: src-extensions-apex-gateway-py
-    resource: src/py/vertebra/extensions/apex/gateway.py
+    resource: repo:src/py/vertebra/extensions/apex/gateway.py
     title: "Python implementation module (src/py/vertebra/extensions/apex/gateway.py)"
   - id: src-agent-confirmation-py
-    resource: src/py/vertebra/agent/confirmation.py::ConfirmationGate
+    resource: repo:src/py/vertebra/agent/confirmation.py::ConfirmationGate
     title: "Shared ConfirmationGate implementation imported by APEX gateway"
   - id: src-extensions-apex-openapi-py
-    resource: src/py/vertebra/extensions/apex/openapi.py
+    resource: repo:src/py/vertebra/extensions/apex/openapi.py
     title: "Python implementation module (src/py/vertebra/extensions/apex/openapi.py)"
   - id: src-src-apex-index-ts
-    resource: src/ts/vertebra-client/src/apex/index.ts
+    resource: repo:src/ts/vertebra-client/src/apex/index.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/apex/index.ts)"
   - id: src-tests-unit-extensions-apex-test-apex-py
-    resource: src/py/tests/unit/extensions/apex/test_apex.py
+    resource: repo:src/py/tests/unit/extensions/apex/test_apex.py
     title: "Python implementation module (src/py/tests/unit/extensions/apex/test_apex.py)"
 ---
 

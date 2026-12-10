@@ -31,58 +31,58 @@ verified:
     commit: 067fa901
 sources:
   - id: src-server-worker-py
-    resource: src/py/vertebra/server/worker.py
+    resource: repo:src/py/vertebra/server/worker.py
     title: "Python implementation module (src/py/vertebra/server/worker.py)"
   - id: src-server-mounts-py
-    resource: src/py/vertebra/server/_mounts.py
+    resource: repo:src/py/vertebra/server/_mounts.py
     title: "Lazy mount resolution and mount adapter/runner builders (src/py/vertebra/server/_mounts.py)"
   - id: src-server-loops-py
-    resource: src/py/vertebra/server/_loops.py
+    resource: repo:src/py/vertebra/server/_loops.py
     title: "Python implementation module (src/py/vertebra/server/_loops.py)"
   - id: src-server-dispatch-py
-    resource: src/py/vertebra/server/_dispatch.py
+    resource: repo:src/py/vertebra/server/_dispatch.py
     title: "Batch partitioning and O(1) mount decoding (src/py/vertebra/server/_dispatch.py)"
   - id: src-server-fastpath-core-py
-    resource: src/py/vertebra/server/_fastpath_core.py
+    resource: repo:src/py/vertebra/server/_fastpath_core.py
     title: "Python implementation module (src/py/vertebra/server/_fastpath_core.py)"
   - id: src-server-fastpath-py
-    resource: src/py/vertebra/server/_fastpath.py
+    resource: repo:src/py/vertebra/server/_fastpath.py
     title: "Python implementation module (src/py/vertebra/server/_fastpath.py)"
   - id: src-server-asgi-runner-py
-    resource: src/py/vertebra/server/_asgi/_runner.py
+    resource: repo:src/py/vertebra/server/_asgi/_runner.py
     title: "Python implementation module (src/py/vertebra/server/_asgi/_runner.py)"
   - id: src-server-asgi-queues-py
-    resource: src/py/vertebra/server/_asgi/_queues.py
+    resource: repo:src/py/vertebra/server/_asgi/_queues.py
     title: "Python implementation module (src/py/vertebra/server/_asgi/_queues.py)"
   - id: src-server-asgi-wire-py
-    resource: src/py/vertebra/server/_asgi/_wire.py
+    resource: repo:src/py/vertebra/server/_asgi/_wire.py
     title: "Python implementation module (src/py/vertebra/server/_asgi/_wire.py)"
   - id: src-server-rsgi-adapter-py
-    resource: src/py/vertebra/server/_rsgi/_adapter.py
+    resource: repo:src/py/vertebra/server/_rsgi/_adapter.py
     title: "Python implementation module (src/py/vertebra/server/_rsgi/_adapter.py)"
   - id: src-server-wsgi-adapter-py
-    resource: src/py/vertebra/server/_wsgi/_adapter.py
+    resource: repo:src/py/vertebra/server/_wsgi/_adapter.py
     title: "Python implementation module (src/py/vertebra/server/_wsgi/_adapter.py)"
   - id: src-vertebra-py-src-asgi-rs
-    resource: src/rs/vertebra-py/src/asgi/mod.rs
+    resource: repo:src/rs/vertebra-py/src/asgi/mod.rs
     title: "Rust ASGI module root and submodule exports (src/rs/vertebra-py/src/asgi/mod.rs)"
   - id: src-vertebra-py-src-rsgi-mod-rs
-    resource: src/rs/vertebra-py/src/rsgi/mod.rs
+    resource: repo:src/rs/vertebra-py/src/rsgi/mod.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/rsgi/mod.rs)"
   - id: src-vertebra-py-src-rsgi-scope-rs
-    resource: src/rs/vertebra-py/src/rsgi/scope.rs
+    resource: repo:src/rs/vertebra-py/src/rsgi/scope.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/rsgi/scope.rs)"
   - id: src-vertebra-py-src-rsgi-http-rs
-    resource: src/rs/vertebra-py/src/rsgi/http.rs
+    resource: repo:src/rs/vertebra-py/src/rsgi/http.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/rsgi/http.rs)"
   - id: src-vertebra-py-src-wsgi-environ-rs
-    resource: src/rs/vertebra-py/src/wsgi/environ.rs
+    resource: repo:src/rs/vertebra-py/src/wsgi/environ.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/wsgi/environ.rs)"
   - id: src-vertebra-py-src-wsgi-runner-rs
-    resource: src/rs/vertebra-py/src/wsgi/runner.rs
+    resource: repo:src/rs/vertebra-py/src/wsgi/runner.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/wsgi/runner.rs)"
   - id: src-vertebra-py-src-wsgi-pool-rs
-    resource: src/rs/vertebra-py/src/wsgi/pool.rs
+    resource: repo:src/rs/vertebra-py/src/wsgi/pool.rs
     title: "Rust adaptive WSGI executor and lazy thread pool (src/rs/vertebra-py/src/wsgi/pool.rs)"
 ---
 

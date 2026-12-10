@@ -12,7 +12,7 @@ tags:
 generated:
   by: flow/0.30.1
   at: "2026-11-17T02:30:00Z"
-last_reviewed_commit: 8be11953
+x-last_reviewed_commit: 8be11953
 verified:
   - by: agent:coordinator
     at: "2026-12-08T02:15:00Z"
@@ -25,46 +25,46 @@ verified:
     commit: 7ae5ae50
 sources:
   - id: src-pyproject
-    resource: pyproject.toml
+    resource: repo:pyproject.toml
     title: Advanced Alchemy >=1.13.0b5 PyPI dependency floor without upstream git pins
   - id: src-rs-broker
-    resource: src/rs/vertebra-core/src/broker/cache.rs
+    resource: repo:src/rs/vertebra-core/src/broker/cache.rs
     title: Native SHM_CACHE_MAX_KEY_BYTES (128), inline 856-byte slots, and overflow ring arena bounds
   - id: src-cache-sync
-    resource: src/py/vertebra/cache/_sync.py
+    resource: repo:src/py/vertebra/cache/_sync.py
     title: SyncCacheStore facade over shared cache backends
   - id: src-cache-keys
-    resource: src/py/vertebra/cache/_keys.py
+    resource: repo:src/py/vertebra/cache/_keys.py
     title: BLAKE2b SHM key encoding, envelope codecs, and cache URL helpers
   - id: src-cache-backends
-    resource: src/py/vertebra/cache/_backends.py
+    resource: repo:src/py/vertebra/cache/_backends.py
     title: Shared sync and async cache backends including SHM L1 oversized-value eviction
   - id: src-extensions-alchemy-cache-py
-    resource: src/py/vertebra/extensions/alchemy/cache.py
+    resource: repo:src/py/vertebra/extensions/alchemy/cache.py
     title: SyncCacheRegion, AsyncCacheRegion, and create_cache_config region factory
   - id: src-extensions-alchemy-plugin-py
-    resource: src/py/vertebra/extensions/alchemy/plugin.py
+    resource: repo:src/py/vertebra/extensions/alchemy/plugin.py
     title: Framework-aware Alchemy config factories and RoutingConfig passthrough
   - id: src-extensions-alchemy-init-py
-    resource: src/py/vertebra/extensions/alchemy/__init__.py
+    resource: repo:src/py/vertebra/extensions/alchemy/__init__.py
     title: Lazy exports for R2.09 Advanced Alchemy main surface
   - id: src-extensions-sqlalchemy-pg-py
-    resource: src/py/vertebra/extensions/sqlalchemy/dialects/postgresql.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/postgresql.py
     title: PostgreSQL +vtb dialect cast-rendering colspecs and BindTyping.RENDER_CASTS
   - id: src-extensions-sqlalchemy-types-py
-    resource: src/py/vertebra/extensions/sqlalchemy/types.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/types.py
     title: Custom PgVector SQLAlchemy UserDefinedType definition
   - id: src-extensions-sqlalchemy-duckdb-py
-    resource: src/py/vertebra/extensions/sqlalchemy/dialects/duckdb.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/duckdb.py
     title: DuckDB +vtb dialect bridging duckdb_engine onto Vertebra DBAPI
   - id: src-extensions-sqlalchemy-mysql-py
-    resource: src/py/vertebra/extensions/sqlalchemy/dialects/mysql.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/mysql.py
     title: MySQL +vtb dialect error extraction, charset detection, and disconnect checks
   - id: src-extensions-sqlalchemy-mssql-py
-    resource: src/py/vertebra/extensions/sqlalchemy/dialects/mssql.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/mssql.py
     title: SQL Server +vtb dialect version lookup, OUTPUT nextset, and disconnect checks
   - id: src-extensions-alchemy-native-py
-    resource: src/py/vertebra/extensions/alchemy/native.py
+    resource: repo:src/py/vertebra/extensions/alchemy/native.py
     title: Native AlchemyPlugin same-thread sync before_send and after_exception hooks
 ---
 

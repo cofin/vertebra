@@ -30,31 +30,31 @@ verified:
     commit: 067fa901
 sources:
   - id: src-framework-live-py
-    resource: src/py/vertebra/framework/live.py
+    resource: repo:src/py/vertebra/framework/live.py
     title: "Python implementation module (src/py/vertebra/framework/live.py)"
   - id: src-src-live-index-ts
-    resource: src/ts/vertebra-client/src/live/index.ts
+    resource: repo:src/ts/vertebra-client/src/live/index.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/live/index.ts)"
   - id: src-live-counter-example
-    resource: docs/examples/live_state_and_ssr.py
+    resource: repo:docs/examples/live_state_and_ssr.py
     title: "Native HTTP live-state counter example"
   - id: src-tests-live-test-ts
-    resource: src/ts/vertebra-client/tests/live.test.ts
+    resource: repo:src/ts/vertebra-client/tests/live.test.ts
     title: "TypeScript client module (src/ts/vertebra-client/tests/live.test.ts)"
   - id: live-auth
-    resource: src/py/vertebra/framework/realtime_auth.py
+    resource: repo:src/py/vertebra/framework/realtime_auth.py
     title: "LiveStateTicketMount ticket route, ingress methods, and ASGI socket"
   - id: live-worker
-    resource: src/py/vertebra/server/_realtime.py
+    resource: repo:src/py/vertebra/server/_realtime.py
     title: "Worker registry for realtime operations"
   - id: live-ingress
-    resource: src/rs/vertebra-http/src/realtime.rs
+    resource: repo:src/rs/vertebra-http/src/realtime.rs
     title: "Ingress grant store, authorized upgrade, and connection task"
   - id: live-grants
-    resource: src/rs/vertebra-core/src/realtime.rs
+    resource: repo:src/rs/vertebra-core/src/realtime.rs
     title: "Grant record and shared-memory grant table"
   - id: live-client
-    resource: src/ts/vertebra-client/src/websocket.ts
+    resource: repo:src/ts/vertebra-client/src/websocket.ts
     title: "TypeScript ticket transport"
 ---
 

@@ -25,76 +25,76 @@ verified:
     commit: 067fa901
 sources:
   - id: src-framework-queues-init-py
-    resource: src/py/vertebra/framework/queues/__init__.py
+    resource: repo:src/py/vertebra/framework/queues/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/queues/__init__.py)"
   - id: src-framework-email-init-py
-    resource: src/py/vertebra/framework/email/__init__.py
+    resource: repo:src/py/vertebra/framework/email/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/email/__init__.py)"
   - id: src-server-lanes-py
-    resource: src/py/vertebra/server/lanes.py
+    resource: repo:src/py/vertebra/server/lanes.py
     title: "Python implementation module (src/py/vertebra/server/lanes.py)"
   - id: src-vertebra-storage-src-lib-rs
-    resource: src/rs/vertebra-storage/src/lib.rs
+    resource: repo:src/rs/vertebra-storage/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-storage/src/lib.rs)"
   - id: src-tests-unit-framework-test-queue-worker-and-scheduler-py
-    resource: src/py/tests/unit/framework/test_queue_worker_and_scheduler.py
+    resource: repo:src/py/tests/unit/framework/test_queue_worker_and_scheduler.py
     title: "Distributed queue workers, retry/DLQ lifecycle, cron scheduler, and Django tasks tests"
   - id: src-tests-unit-framework-test-queue-backends-and-channels-py
-    resource: src/py/tests/unit/framework/test_queue_backends_and_channels.py
+    resource: repo:src/py/tests/unit/framework/test_queue_backends_and_channels.py
     title: "Queue backend configuration, stores, Lua promotion, and channel wiring tests"
   - id: src-tests-unit-framework-test-email-providers-py
-    resource: src/py/tests/unit/framework/test_email_providers.py
+    resource: repo:src/py/tests/unit/framework/test_email_providers.py
     title: "Python implementation module (src/py/tests/unit/framework/test_email_providers.py)"
   - id: src-db-capabilities-py
-    resource: src/py/vertebra/db/driver/capabilities.py
+    resource: repo:src/py/vertebra/db/driver/capabilities.py
     title: "SyncQueueStore, AsyncQueueStore, and QueueEntry capability contracts"
   - id: src-db-pg-queue-py
-    resource: src/py/vertebra/db/adapters/postgres/queue.py
+    resource: repo:src/py/vertebra/db/adapters/postgres/queue.py
     title: "SyncPostgresQueueStore and AsyncPostgresQueueStore"
   - id: src-db-ora-queue-py
-    resource: src/py/vertebra/db/adapters/oracle/queue.py
+    resource: repo:src/py/vertebra/db/adapters/oracle/queue.py
     title: "SyncOracleQueueStore and AsyncOracleQueueStore"
   - id: src-db-spn-queue-py
-    resource: src/py/vertebra/db/adapters/spanner/queue.py
+    resource: repo:src/py/vertebra/db/adapters/spanner/queue.py
     title: "SyncSpannerQueueStore and AsyncSpannerQueueStore"
   - id: src-framework-queues-service-py
-    resource: src/py/vertebra/framework/queues/service.py::QueueService._build_backend
+    resource: repo:src/py/vertebra/framework/queues/service.py::QueueService._build_backend
     title: "Queue URL scheme routing and QueueBackendSettings construction"
   - id: src-framework-queues-postgres-py
-    resource: src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend
+    resource: repo:src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend
     title: "PostgreSQL queue backend over Sync/AsyncPostgresQueueStore"
   - id: src-framework-queues-backends-py
-    resource: src/py/vertebra/framework/queues/backends.py::SharedQueueBackend
+    resource: repo:src/py/vertebra/framework/queues/backends.py::SharedQueueBackend
     title: "Cross-process SharedQueueBackend over Rust SharedQueue"
   - id: src-rs-queue-ring-rs
-    resource: src/rs/vertebra-py/src/queue_ring.rs::SharedQueue
+    resource: repo:src/rs/vertebra-py/src/queue_ring.rs::SharedQueue
     title: "POSIX shared-memory queue ring and CAS record store"
   - id: src-framework-queues-resp-py
-    resource: src/py/vertebra/framework/queues/_resp.py
+    resource: repo:src/py/vertebra/framework/queues/_resp.py
     title: "Shared RESPQueueDialect, RESPStreamQueueBackend, and RESPQueueStoreBase"
   - id: src-framework-queues-redis-py
-    resource: src/py/vertebra/framework/queues/redis.py::RedisQueueBackend
+    resource: repo:src/py/vertebra/framework/queues/redis.py::RedisQueueBackend
     title: "Redis Streams queue backend over vertebra._redis"
   - id: src-framework-queues-valkey-py
-    resource: src/py/vertebra/framework/queues/valkey.py::ValkeyQueueBackend
+    resource: repo:src/py/vertebra/framework/queues/valkey.py::ValkeyQueueBackend
     title: "Valkey Streams queue backend over vertebra._valkey"
   - id: src-db-redis-queue-py
-    resource: src/py/vertebra/db/adapters/redis/queue.py
+    resource: repo:src/py/vertebra/db/adapters/redis/queue.py
     title: "SyncRedisQueueStore and AsyncRedisQueueStore"
   - id: src-db-valkey-queue-py
-    resource: src/py/vertebra/db/adapters/valkey/queue.py
+    resource: repo:src/py/vertebra/db/adapters/valkey/queue.py
     title: "SyncValkeyQueueStore and AsyncValkeyQueueStore"
   - id: src-framework-queues-oracle-py
-    resource: src/py/vertebra/framework/queues/oracle.py::OracleQueueBackend
+    resource: repo:src/py/vertebra/framework/queues/oracle.py::OracleQueueBackend
     title: "Oracle queue backend over Sync/AsyncOracleQueueStore"
   - id: src-framework-queues-spanner-py
-    resource: src/py/vertebra/framework/queues/spanner.py::SpannerQueueBackend
+    resource: repo:src/py/vertebra/framework/queues/spanner.py::SpannerQueueBackend
     title: "Spanner queue backend"
   - id: src-framework-stores-py
-    resource: src/py/vertebra/framework/stores.py
+    resource: repo:src/py/vertebra/framework/stores.py
     title: "ValkeyStore, RedisStore, MemoryStore, and KeyValueStore"
   - id: src-framework-channels-py
-    resource: src/py/vertebra/framework/channels.py
+    resource: repo:src/py/vertebra/framework/channels.py
     title: "ChannelsBackend and create_channels_backend across 5 backends"
 ---
 

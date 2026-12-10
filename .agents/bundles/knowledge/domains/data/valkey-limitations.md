@@ -13,22 +13,22 @@ verified:
     commit: 5a833832
 sources:
   - id: valkey-config-py
-    resource: src/py/vertebra/db/adapters/valkey/config.py::ValkeyConfig
+    resource: repo:src/py/vertebra/db/adapters/valkey/config.py::ValkeyConfig
     title: Valkey URL validation, memory rejection, Azure Entra scope, and cluster/sentinel topologies
   - id: valkey-sync-py
-    resource: src/py/vertebra/db/adapters/valkey/_sync.py::SyncValkeyDriver
+    resource: repo:src/py/vertebra/db/adapters/valkey/_sync.py::SyncValkeyDriver
     title: Sync/async Valkey driver layout, slot_map, and Sentinel rediscovery
   - id: resp-py
-    resource: src/py/vertebra/db/driver/_resp.py::ClusterRedirect
+    resource: repo:src/py/vertebra/db/driver/_resp.py::ClusterRedirect
     title: Shared RESP3 cluster redirect, CRC16-XMODEM slot, and RESP3Error primitives
   - id: valkey-client-rs
-    resource: src/rs/vertebra-valkey/src/client.rs::AsyncValkeyClient
+    resource: repo:src/rs/vertebra-valkey/src/client.rs::AsyncValkeyClient
     title: Pure-Rust RESP3 client engine, cluster slot_map, Valkey 9.0 hash expiration, and CLIENT CAPA
   - id: valkey-pubsub-rs
-    resource: src/rs/vertebra-valkey/src/pubsub.rs::AsyncValkeyListener
+    resource: repo:src/rs/vertebra-valkey/src/pubsub.rs::AsyncValkeyListener
     title: Dedicated socket pub/sub listener and multiplexed push streaming
   - id: valkey-queue-py
-    resource: src/py/vertebra/framework/queues/valkey.py::ValkeyQueueBackend
+    resource: repo:src/py/vertebra/framework/queues/valkey.py::ValkeyQueueBackend
     title: Valkey Streams consumer groups and sorted-set delayed task scheduling
 ---
 

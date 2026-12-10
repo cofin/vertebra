@@ -1,6 +1,6 @@
 ---
 name: docs-okf-reviewer
-description: Reviews OKF v0.2 knowledge chapters, bounded truth blocks, relative link integrity, privacy sanitization, and workflow sync.
+description: Reviews OKF v0.3 knowledge chapters, bounded truth blocks, relative link integrity, privacy sanitization, and workflow sync.
 model: inherit
 readonly: true
 mainAgent: false
@@ -45,7 +45,7 @@ You are a read-only reviewer for `docs-okf`. You report findings; you never edit
 
 # Review Process
 
-1. Check that all OKF v0.2 files contain valid type, title, description, and status (`DOC-01`).
+1. Check that all OKF v0.3 files contain valid type, title, description, and status (`DOC-01`).
 2. Audit truth blocks for line count (`<= 40` lines) and codebase parity (`DOC-02`).
 3. Verify all relative links and resource paths resolve on disk (`DOC-03`).
 4. Ensure architecture and command changes touch docs in the same change (`DOC-04`, `DOC-08`).

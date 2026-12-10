@@ -8,6 +8,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-10T22:36:00Z"
+    commit: 045964f1
   - by: agent:flow-setup
     at: "2026-11-07T03:55:00Z"
     commit: 067fa901
@@ -16,35 +19,38 @@ verified:
     commit: f741701
 sources:
   - id: src-init-py
-    resource: src/py/vertebra/__init__.py
+    resource: repo:src/py/vertebra/__init__.py
     title: "Python implementation module (src/py/vertebra/__init__.py)"
   - id: src-server-dispatch-py
-    resource: src/py/vertebra/server/_dispatch.py
+    resource: repo:src/py/vertebra/server/_dispatch.py
     title: "Python implementation module (src/py/vertebra/server/_dispatch.py)"
   - id: src-server-asgi-runner-py
-    resource: src/py/vertebra/server/_asgi/_runner.py
+    resource: repo:src/py/vertebra/server/_asgi/_runner.py
     title: "Python implementation module (src/py/vertebra/server/_asgi/_runner.py)"
   - id: src-framework-router-py
-    resource: src/py/vertebra/framework/_router.py
+    resource: repo:src/py/vertebra/framework/_router.py
     title: "Python implementation module (src/py/vertebra/framework/_router.py)"
   - id: src-utils-serializers-py
-    resource: src/py/vertebra/utils/serializers/__init__.py
+    resource: repo:src/py/vertebra/utils/serializers/__init__.py
     title: "Python implementation module (src/py/vertebra/utils/serializers/__init__.py)"
   - id: src-typing-py
-    resource: src/py/vertebra/typing.py
+    resource: repo:src/py/vertebra/typing.py
     title: "Python implementation module (src/py/vertebra/typing.py)"
   - id: src-typing-py-2
-    resource: src/py/vertebra/_typing.py
+    resource: repo:src/py/vertebra/_typing.py
     title: "Python implementation module (src/py/vertebra/_typing.py)"
   - id: src-vertebra-core-src-channel-rs
-    resource: src/rs/vertebra-core/src/channel.rs
+    resource: repo:src/rs/vertebra-core/src/channel.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/channel.rs)"
   - id: src-vertebra-http-src-lib-rs
-    resource: src/rs/vertebra-http/src/lib.rs
+    resource: repo:src/rs/vertebra-http/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/lib.rs)"
   - id: src-src-index-ts
-    resource: src/ts/vertebra-client/src/index.ts
+    resource: repo:src/ts/vertebra-client/src/index.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/index.ts)"
+  - id: src-review-validator
+    resource: repo:tools/scripts/review_setup/validator.py
+    title: "PY-07 naming enforcement in make review-check"
 ---
 
 # Vertebra Product and Engineering Guidelines
@@ -66,6 +72,9 @@ Public and internal symbols across Python, Rust, and TypeScript name *what* the 
 - **Domain-Role Names**: Core framework (`App`, `Controller`, `Router`, `Route`, `Procedure`), server/FFI (`Request`, `Response`, `AsgiScope`, `RsgiAdapter`, `WsgiAdapter`, `EventLoopPool`), frontend (`Bundler`, `SourceWatcher`, `SSRPool`, `BuildOrchestrator`, `HttpClient`), storage/data (`SyncObjectStore`, `AsyncObjectStore`, `LeaseBroker`, `ArrowCursor`, `SyncPostgreSQLDialect`, `SyncCloudSQLDialer`), and platform (`WorkerRunner`, `LaneConfig`, `LogSink`, `TraceContext`, `ZPagesRegistry`).
 - **Sync/Async Split Convention**: Classes split across execution modes use explicit leading `Sync*` and `Async*` prefixes with un-suffixed method names (`put`, `get`, `execute`, `render`, `connect`) and zero mixed `*_async` methods. The only exceptions are upstream-imposed SQLSpec naming (`<Engine>SyncConfig`/`<Engine>AsyncConfig`, `<Engine>SyncDriver`/`<Engine>AsyncDriver`, `SQLSpecSyncProvider`/`SQLSpecAsyncProvider`) and upstream Advanced Alchemy / SQLSpec `ObjectStoreBackend` protocol adapters.
 - **No Compatibility Shims**: Do not reintroduce removed `Vertebra*`, `Native*`, or host-prefixed aliases (`VertebraApp`, `NativeRouter`, `VertebraClient`, `LitestarPlugin`, `PostgresVtbDialect`, `NativeLeaseBroker`, etc.). [`tools/scripts/review_setup/validator.py`](../../../tools/scripts/review_setup/validator.py) (`make review-check`) is the sole `PY-07` naming enforcer, while [`alchemy/test_exports.py`](../../../src/py/tests/unit/extensions/alchemy/test_exports.py) verifies canonical public exports.
+- **Implementation-Free Names**: Name the role, not the library, technique, or binding layer behind it. Avoid codec names (`Msgspec*`), optimization techniques (`FastPath`, `Pushdown*`, `ZeroCopy*`), public shared-memory prefixes (`Shm*`/`SHM*`), `*Shim`, binding markers (`_Rust*`, `Py*`, `py_*`), and brand suffixes (`*_vtb`, `AsyncAdapt_vertebra_*`); current names include `DirectRouteDispatcher`, `DatabaseEmbedder`, `SharedCache`, `StructuredView`, and `JSONRenderer`. The validator rejects `Vertebra*`, `*Vtb*`, `Native*`, public `Shm*`/`SHM*`, `ZeroCopy*`, `*_vtb`, and `AsyncAdapt_vertebra_*` classes, top-level `py_*` functions in `.pyi` stubs, and aliases of forbidden names; `SHMAllocationPolicy` and `ZeroCopySendResponse` (the ASGI `http.response.zerocopysend` extension) are its only allowlisted exceptions [^src-review-validator].
+- **Backing Kind First**: Store and backend classes lead with the backing kind (`MemoryPasskeyStore`, `KVRateLimitStore`, `KVSessionStore`, `MemoryRefreshTokenStore`, `KVRefreshTokenStore`).
+- **Cross-SDK Acronyms**: Public protocol acronyms stay upper case in Python, PyO3 stubs, and TypeScript (`MCPClient`, `A2AClient`, `MCPCallOptions`, `SyncDB2Client`, `RESP3Error`, `ParsedPostgresDSN`), while `Http` stays camel case (`HttpClient`, `ProviderHttpError`). Internal Rust structs follow Rust casing (`Db2Connection`).
 - **Permitted `Vertebra*` Exceptions**: [`VertebraError`](../../../src/py/vertebra/_typing.py)[^src-typing-py-2] (root exception), `VertebraPlugin` / `VertebraConfig` / `VertebraAppConfig` (inside host-framework extension packages `vertebra.extensions.{litestar,starlette,fastapi,flask,django}`), and `VertebraEnv` / `VertebraGroup` / `VertebraExtensionGroup` (for `vtb` CLI extension groups).
 
 ## 2. Zero-Copy and Allocation-Minimal Hot Paths
@@ -130,3 +139,4 @@ Provenance sources: [^src-server-asgi-runner-py], [^src-vertebra-http-src-lib-rs
 [^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel.rs` — Rust implementation module (src/rs/vertebra-core/src/channel.rs).
 [^src-vertebra-http-src-lib-rs]: `src/rs/vertebra-http/src/lib.rs` — Rust implementation module (src/rs/vertebra-http/src/lib.rs).
 [^src-src-index-ts]: `src/ts/vertebra-client/src/index.ts` — TypeScript client module (src/ts/vertebra-client/src/index.ts).
+[^src-review-validator]: `tools/scripts/review_setup/validator.py` — `PY-07` naming enforcement run by `make review-check`.

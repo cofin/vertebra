@@ -42,97 +42,97 @@ verified:
     commit: 18baadcd
 sources:
   - id: src-makefile
-    resource: Makefile
+    resource: repo:Makefile
     title: "Canonical polyglot build, test, lint, docs, and benchmark targets"
   - id: src-pyproject-toml
-    resource: pyproject.toml
+    resource: repo:pyproject.toml
     title: "Python package metadata, dependencies, and tool configuration"
   - id: src-tools-benchmarks-cli-py
-    resource: tools/benchmarks/cli.py
+    resource: repo:tools/benchmarks/cli.py
     title: "Repository tooling module (tools/benchmarks/cli.py)"
   - id: src-tools-benchmarks-micro-py
-    resource: tools/benchmarks/micro.py
+    resource: repo:tools/benchmarks/micro.py
     title: "Python hot-path microbenchmark harness and import latency measurements"
   - id: src-tools-benchmarks-drivers-py
-    resource: tools/benchmarks/drivers.py
+    resource: repo:tools/benchmarks/drivers.py
     title: "Unified closed-loop and open-loop load-generator drivers (oha, h2load, ghz, k6)"
   - id: src-tools-benchmarks-fixtures-py
-    resource: tools/benchmarks/fixtures.py
+    resource: repo:tools/benchmarks/fixtures.py
     title: "Container fixture specs (RustFS, Floci, Azurite, SQL, cache) and storage config builders"
   - id: src-tools-benchmarks-runner-py
-    resource: tools/benchmarks/runner.py
+    resource: repo:tools/benchmarks/runner.py
     title: "Repository tooling module (tools/benchmarks/runner.py)"
   - id: src-tools-benchmarks-scenarios-py
-    resource: tools/benchmarks/scenarios.py
+    resource: repo:tools/benchmarks/scenarios.py
     title: "Repository tooling module (tools/benchmarks/scenarios.py)"
   - id: src-tools-benchmarks-targets-py
-    resource: tools/benchmarks/targets.py
+    resource: repo:tools/benchmarks/targets.py
     title: "Repository tooling module (tools/benchmarks/targets.py)"
   - id: src-tools-benchmarks-store-py
-    resource: tools/benchmarks/store.py
+    resource: repo:tools/benchmarks/store.py
     title: "Repository tooling module (tools/benchmarks/store.py)"
   - id: src-tools-benchmarks-postgres-py
-    resource: tools/benchmarks/postgres.py
+    resource: repo:tools/benchmarks/postgres.py
     title: "PostgreSQL comparative benchmark capture and comparator CLI"
   - id: src-tools-benchmarks-adapters-base-py
-    resource: tools/benchmarks/adapters/base.py
+    resource: repo:tools/benchmarks/adapters/base.py
     title: "Shared standalone adapter comparator contract, schema_version=1, and driver_mode stratification"
   - id: src-tools-benchmarks-adapters-sql-py
-    resource: tools/benchmarks/adapters/sql/__init__.py
+    resource: repo:tools/benchmarks/adapters/sql/__init__.py
     title: "Standalone SQL and ORM adapter comparators (PostgreSQL, SQLite, DuckDB, MySQL, Oracle, MSSQL, Spanner, BigQuery, SQLAlchemy, SQLSpec, Advanced Alchemy)"
   - id: src-tools-benchmarks-adapters-cache-py
-    resource: tools/benchmarks/adapters/cache.py
+    resource: repo:tools/benchmarks/adapters/cache.py
     title: "Standalone Redis and Valkey cache comparators"
   - id: src-tools-benchmarks-adapters-storage-py
-    resource: tools/benchmarks/adapters/storage.py
+    resource: repo:tools/benchmarks/adapters/storage.py
     title: "Standalone ObjectStore storage comparators across Memory, Local, RustFS, Floci, and Azurite"
   - id: src-tools-benchmarks-data-backend-py
-    resource: tools/benchmarks/apps/_data_backend.py
+    resource: repo:tools/benchmarks/apps/_data_backend.py
     title: "Shared full-stack benchmark data backend, pool budget, and MinIO ban enforcement"
   - id: src-tools-benchmarks-db-core-py
-    resource: tools/benchmarks/apps/db/core.py
+    resource: repo:tools/benchmarks/apps/db/core.py
     title: "Shared WorldDriver protocol, DSN/row helpers, broker transport resolution, and factory"
   - id: src-tools-benchmarks-db-seed-py
-    resource: tools/benchmarks/apps/db/seed.py
+    resource: repo:tools/benchmarks/apps/db/seed.py
     title: "Idempotent SQLite and PostgreSQL world table seeding helpers"
   - id: src-tools-benchmarks-db-sqlite-py
-    resource: tools/benchmarks/apps/db/sqlite.py
+    resource: repo:tools/benchmarks/apps/db/sqlite.py
     title: "SQLite WorldDriver implementations (SQLiteWorldDriver and Sqlite3WorldDriver)"
   - id: src-tools-benchmarks-db-postgres-py
-    resource: tools/benchmarks/apps/db/postgres.py
+    resource: repo:tools/benchmarks/apps/db/postgres.py
     title: "PostgreSQL WorldDriver implementations (PostgresWorldDriver and PsycopgWorldDriver)"
   - id: src-tools-benchmarks-db-orm-drivers-py
-    resource: tools/benchmarks/apps/_db_orm_drivers.py
+    resource: repo:tools/benchmarks/apps/_db_orm_drivers.py
     title: "SQLSpec and Advanced Alchemy WorldDriver implementations for SQLite and PostgreSQL"
   - id: src-tools-pgo-init-py
-    resource: tools/pgo/__init__.py
+    resource: repo:tools/pgo/__init__.py
     title: "Repository tooling module (tools/pgo/__init__.py)"
   - id: src-tools-pgo-rust-pgo-py
-    resource: tools/pgo/rust_pgo.py
+    resource: repo:tools/pgo/rust_pgo.py
     title: "Repository tooling module (tools/pgo/rust_pgo.py)"
   - id: src-tools-pgo-python-pgo-py
-    resource: tools/pgo/python_pgo.py
+    resource: repo:tools/pgo/python_pgo.py
     title: "Repository tooling module (tools/pgo/python_pgo.py)"
   - id: src-benchmark-yml
-    resource: .github/workflows/benchmark.yml
+    resource: repo:.github/workflows/benchmark.yml
     title: "GitHub Actions workflow (benchmark.yml)"
   - id: src-tests-unit-test-freethreaded-gil-py
-    resource: src/py/tests/unit/test_freethreaded_gil.py
+    resource: repo:src/py/tests/unit/test_freethreaded_gil.py
     title: "Python implementation module (src/py/tests/unit/test_freethreaded_gil.py)"
   - id: src-tests-unit-tools-test-e2e-benchmarks-py
-    resource: src/py/tests/unit/tools/test_e2e_benchmarks.py
+    resource: repo:src/py/tests/unit/tools/test_e2e_benchmarks.py
     title: "Consolidated offline end-to-end benchmark test suite"
   - id: src-vertebra-core-cargo-toml
-    resource: src/rs/vertebra-core/Cargo.toml
+    resource: repo:src/rs/vertebra-core/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-core/Cargo.toml)"
   - id: src-vertebra-http-cargo-toml
-    resource: src/rs/vertebra-http/Cargo.toml
+    resource: repo:src/rs/vertebra-http/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-http/Cargo.toml)"
   - id: src-vertebra-postgres-cargo-toml
-    resource: src/rs/vertebra-postgres/Cargo.toml
+    resource: repo:src/rs/vertebra-postgres/Cargo.toml
     title: "Rust crate manifest (src/rs/vertebra-postgres/Cargo.toml)"
   - id: src-postgres-native-bench-rs
-    resource: src/rs/vertebra-postgres/benches/postgres_native.rs
+    resource: repo:src/rs/vertebra-postgres/benches/postgres_native.rs
     title: "PostgreSQL native codec, wire bind, PGCOPY, and pgoutput Criterion benches"
 ---
 

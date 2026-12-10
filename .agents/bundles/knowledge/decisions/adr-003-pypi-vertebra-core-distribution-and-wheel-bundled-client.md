@@ -28,22 +28,22 @@ verified:
     commit: f741701
 sources:
   - id: src-pyproject-toml
-    resource: pyproject.toml
+    resource: repo:pyproject.toml
     title: "Python package metadata, dependencies, and tool configuration"
   - id: src-package-json
-    resource: src/ts/vertebra-client/package.json
+    resource: repo:src/ts/vertebra-client/package.json
     title: "TypeScript package manifest (src/ts/vertebra-client/package.json)"
   - id: src-tsup-config-ts
-    resource: src/ts/vertebra-client/tsup.config.ts
+    resource: repo:src/ts/vertebra-client/tsup.config.ts
     title: "TypeScript client module (src/ts/vertebra-client/tsup.config.ts)"
   - id: src-sync-bundle-mjs
-    resource: src/ts/vertebra-client/scripts/sync-bundle.mjs
+    resource: repo:src/ts/vertebra-client/scripts/sync-bundle.mjs
     title: "Client bundle sync script (src/ts/vertebra-client/scripts/sync-bundle.mjs)"
   - id: src-build-import-map-py
-    resource: src/py/vertebra/build/_import_map.py
+    resource: repo:src/py/vertebra/build/_import_map.py
     title: "Python implementation module (src/py/vertebra/build/_import_map.py)"
   - id: src-framework-dev-py
-    resource: src/py/vertebra/framework/dev.py
+    resource: repo:src/py/vertebra/framework/dev.py
     title: "Python implementation module (src/py/vertebra/framework/dev.py)"
 ---
 

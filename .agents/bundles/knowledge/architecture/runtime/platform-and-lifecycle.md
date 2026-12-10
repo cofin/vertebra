@@ -33,49 +33,49 @@ verified:
     commit: f741701
 sources:
   - id: src-supervisor-supervisor-py
-    resource: src/py/vertebra/supervisor/_supervisor.py
+    resource: repo:src/py/vertebra/supervisor/_supervisor.py
     title: "Python implementation module (src/py/vertebra/supervisor/_supervisor.py)"
   - id: src-cli-run-py
-    resource: src/py/vertebra/cli/run.py
+    resource: repo:src/py/vertebra/cli/run.py
     title: "Python implementation module (src/py/vertebra/cli/run.py)"
   - id: src-cli-launch-py
-    resource: src/py/vertebra/cli/_launch.py
+    resource: repo:src/py/vertebra/cli/_launch.py
     title: "Python implementation module (src/py/vertebra/cli/_launch.py)"
   - id: src-cli-dev-py
-    resource: src/py/vertebra/cli/dev.py
+    resource: repo:src/py/vertebra/cli/dev.py
     title: "Python implementation module (src/py/vertebra/cli/dev.py)"
   - id: src-server-worker-py
-    resource: src/py/vertebra/server/worker.py
+    resource: repo:src/py/vertebra/server/worker.py
     title: "Python implementation module (src/py/vertebra/server/worker.py)"
   - id: src-server-responses-py
-    resource: src/py/vertebra/server/_responses.py
+    resource: repo:src/py/vertebra/server/_responses.py
     title: "Worker executor lifecycle and response dispatch (src/py/vertebra/server/_responses.py)"
   - id: src-server-mounts-py
-    resource: src/py/vertebra/server/_mounts.py
+    resource: repo:src/py/vertebra/server/_mounts.py
     title: "Mount specification, lazy resolution, and sharded mount runners (src/py/vertebra/server/_mounts.py)"
   - id: src-server-loops-py
-    resource: src/py/vertebra/server/_loops.py
+    resource: repo:src/py/vertebra/server/_loops.py
     title: "Python implementation module (src/py/vertebra/server/_loops.py)"
   - id: src-server-lanes-py
-    resource: src/py/vertebra/server/lanes.py
+    resource: repo:src/py/vertebra/server/lanes.py
     title: "Python implementation module (src/py/vertebra/server/lanes.py)"
   - id: src-server-gil-audit-py
-    resource: src/py/vertebra/server/_gil_audit.py
+    resource: repo:src/py/vertebra/server/_gil_audit.py
     title: "Python implementation module (src/py/vertebra/server/_gil_audit.py)"
   - id: src-server-platform-py
-    resource: src/py/vertebra/server/platform.py
+    resource: repo:src/py/vertebra/server/platform.py
     title: "Python implementation module (src/py/vertebra/server/platform.py)"
   - id: src-telemetry-otel-py
-    resource: src/py/vertebra/telemetry/otel.py
+    resource: repo:src/py/vertebra/telemetry/otel.py
     title: "Python implementation module (src/py/vertebra/telemetry/otel.py)"
   - id: src-utils-sync-tools-py
-    resource: src/py/vertebra/utils/sync_tools.py
+    resource: repo:src/py/vertebra/utils/sync_tools.py
     title: "Python implementation module (src/py/vertebra/utils/sync_tools.py)"
   - id: src-vertebra-http-src-health-rs
-    resource: src/rs/vertebra-http/src/health.rs
+    resource: repo:src/rs/vertebra-http/src/health.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/health.rs)"
   - id: src-vertebra-http-src-response-rs
-    resource: src/rs/vertebra-http/src/response.rs
+    resource: repo:src/rs/vertebra-http/src/response.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/response.rs)"
 ---
 

@@ -14,19 +14,19 @@ generated:
 verified: []
 sources:
   - id: core-client
-    resource: src/rs/vertebra-core/src/outbound/client.rs::OutboundClient
+    resource: repo:src/rs/vertebra-core/src/outbound/client.rs::OutboundClient
     title: "Pooled reqwest client, permits, timeouts, and address policy"
   - id: core-provider
-    resource: src/rs/vertebra-core/src/outbound/provider/stream.rs::ProviderStreamHandle
+    resource: repo:src/rs/vertebra-core/src/outbound/provider/stream.rs::ProviderStreamHandle
     title: "Provider stream reader task and bounded delta queue"
   - id: py-http
-    resource: src/rs/vertebra-py/src/http_client.rs::PyAsyncHttpClient
+    resource: repo:src/rs/vertebra-py/src/http_client.rs::PyAsyncHttpClient
     title: "AsyncHttpClient, SyncHttpClient, HttpResponse, HttpResponseStream bindings"
   - id: py-provider
-    resource: src/rs/vertebra-py/src/provider_stream.rs::PyProviderStream
+    resource: repo:src/rs/vertebra-py/src/provider_stream.rs::PyProviderStream
     title: "ProviderStream and batch bindings"
   - id: py-transport
-    resource: src/py/vertebra/agent/providers/_http.py::stream_batches
+    resource: repo:src/py/vertebra/agent/providers/_http.py::stream_batches
     title: "Adapter batch loop over the native stream"
 ---
 # Native Outbound HTTP Client and Provider Streams

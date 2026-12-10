@@ -12,6 +12,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-10T22:36:00Z"
+    commit: 045964f1
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -29,70 +32,70 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-http-src-dispatcher-streams-rs
-    resource: src/rs/vertebra-http/src/dispatcher/streams.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/streams.rs
     title: Bounded response stream registry and worker lifecycle cleanup
   - id: src-vertebra-http-src-lib-rs
-    resource: src/rs/vertebra-http/src/lib.rs
+    resource: repo:src/rs/vertebra-http/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/lib.rs)"
   - id: src-vertebra-http-src-config-rs
-    resource: src/rs/vertebra-http/src/config.rs
+    resource: repo:src/rs/vertebra-http/src/config.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/config.rs)"
   - id: src-vertebra-http-src-server-rs
-    resource: src/rs/vertebra-http/src/server.rs
+    resource: repo:src/rs/vertebra-http/src/server.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/server.rs)"
   - id: src-vertebra-http-src-response-rs
-    resource: src/rs/vertebra-http/src/response.rs
+    resource: repo:src/rs/vertebra-http/src/response.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/response.rs)"
   - id: src-vertebra-http-src-routing-rs
-    resource: src/rs/vertebra-http/src/routing.rs
+    resource: repo:src/rs/vertebra-http/src/routing.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/routing.rs)"
   - id: src-vertebra-http-src-cors-rs
-    resource: src/rs/vertebra-http/src/cors.rs
+    resource: repo:src/rs/vertebra-http/src/cors.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/cors.rs)"
   - id: src-vertebra-http-src-compression-rs
-    resource: src/rs/vertebra-http/src/compression.rs
+    resource: repo:src/rs/vertebra-http/src/compression.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/compression.rs)"
   - id: src-vertebra-http-src-tls-rs
-    resource: src/rs/vertebra-http/src/tls.rs
+    resource: repo:src/rs/vertebra-http/src/tls.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/tls.rs)"
   - id: src-vertebra-http-src-batcher-rs
-    resource: src/rs/vertebra-http/src/batcher.rs
+    resource: repo:src/rs/vertebra-http/src/batcher.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/batcher.rs)"
   - id: src-vertebra-http-src-dispatcher-mod-rs
-    resource: src/rs/vertebra-http/src/dispatcher/mod.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/mod.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/mod.rs)"
   - id: src-vertebra-http-src-dispatcher-bridge-rs
-    resource: src/rs/vertebra-http/src/dispatcher/bridge.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/bridge.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/bridge.rs)"
   - id: src-vertebra-http-src-dispatcher-shm-rs
-    resource: src/rs/vertebra-http/src/dispatcher/shm.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/shm.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm.rs)"
   - id: src-vertebra-http-src-dispatcher-direct-rs
-    resource: src/rs/vertebra-http/src/dispatcher/direct.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/direct.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/direct.rs)"
   - id: src-vertebra-http-src-dispatcher-correlation-rs
-    resource: src/rs/vertebra-http/src/dispatcher/correlation.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/correlation.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/correlation.rs)"
   - id: src-vertebra-http-src-dispatcher-shm-reader-rs
-    resource: src/rs/vertebra-http/src/dispatcher/shm_reader.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/shm_reader.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm_reader.rs)"
   - id: src-vertebra-http-src-backpressure-rs
-    resource: src/rs/vertebra-http/src/backpressure.rs
+    resource: repo:src/rs/vertebra-http/src/backpressure.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/backpressure.rs)"
   - id: src-vertebra-http-src-workers-factory-rs
-    resource: src/rs/vertebra-http/src/workers/factory.rs
+    resource: repo:src/rs/vertebra-http/src/workers/factory.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/workers/factory.rs)"
   - id: src-vertebra-http-src-assets-rs
-    resource: src/rs/vertebra-http/src/assets.rs
+    resource: repo:src/rs/vertebra-http/src/assets.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/assets.rs)"
   - id: src-vertebra-http-src-zpages-rs
-    resource: src/rs/vertebra-http/src/zpages.rs
+    resource: repo:src/rs/vertebra-http/src/zpages.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/zpages.rs)"
   - id: src-vertebra-http-src-access-log-rs
-    resource: src/rs/vertebra-http/src/access_log.rs
+    resource: repo:src/rs/vertebra-http/src/access_log.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/access_log.rs)"
   - id: src-vertebra-http-src-main-rs
-    resource: src/rs/vertebra-http/src/main.rs
+    resource: repo:src/rs/vertebra-http/src/main.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/main.rs)"
 ---
 
@@ -131,7 +134,7 @@ sources:
 
 | Symbol | Module | Responsibility |
 |---|---|---|
-| [`RequestBatcher`](../../../../../src/rs/vertebra-http/src/batcher.rs)[^src-vertebra-http-src-batcher-rs] / `BatchLimit` / `PendingRequest` / `PendingResponse` / `method_tag` / `http_version_tag` | `vertebra_http::batcher` | Double-buffered opportunistic batcher (`spawn_pool`, `with_shard`; `1..8` shards, capacity `16,384`, `BatchLimit::default()` = `64`) draining ready requests and gating `yield_now().await` on `dispatcher.in_flight() > 0 \|\| !rx.is_empty()` into `Dispatcher::dispatch_requests_from_shard_with_scratch`. |
+| [`RequestBatcher`](../../../../../src/rs/vertebra-http/src/batcher.rs)[^src-vertebra-http-src-batcher-rs] / `BatchLimit` / `PendingRequest` / `PendingResponse` / `method_tag` / `http_version_tag` | `vertebra_http::batcher` | Double-buffered opportunistic batcher (`spawn_pool`, `with_shard`; `1..8` shards, capacity `16,384`, `BatchLimit::default()` = `64`) draining ready requests and gating `yield_now().await` on `!rx.is_empty() \|\| rx.capacity() < rx.max_capacity()` into `Dispatcher::dispatch_requests_from_shard_with_scratch`. |
 | [`Dispatcher`](../../../../../src/rs/vertebra-http/src/dispatcher/mod.rs)[^src-vertebra-http-src-dispatcher-mod-rs] / `DispatchBackend` (`Direct`, `Bridge`, `Shm`) / `BridgeCorrelation` | `vertebra_http::dispatcher` | Routes batches by backend; `BridgeCorrelation` uses 8 `Mutex<InFlightRequests>` shards, zero-copy `BatchBridge::submit_inprocess_batch`, direct `BatchResponseSink`/`ResponseSink` (`complete_many` / `complete_bridge_batch`) and bounded `StreamSink` completion, `register_pending` / `dispatch_single`, and `spawn_bridge_sweeper`. |
 | [`ShmDispatcher`](../../../../../src/rs/vertebra-http/src/dispatcher/shm.rs)[^src-vertebra-http-src-dispatcher-shm-rs] / `ShmDispatchScratch` / `ShmTargetError` | `vertebra_http::dispatcher::shm` | Lock-free 1:1 shard-sticky worker routing (`home = shard_idx % worker_count`, MRU warm-worker affinity at `prev_active == 0`, least-loaded spillover when unhealthy/full/`in_flight > 64`), per-worker `healthy` and `in_flight` state, reusable `ShmDispatchScratch`, direct `try_send_with` slot serialization (`VQOV` overflow spill for `> 64 KiB`), targeted `dispatch_to_worker`, Dekker `notify_request_if_sleeping`, and 8 `Mutex<InFlightRequests>` shards. |
 | [`InFlightRequests`](../../../../../src/rs/vertebra-http/src/dispatcher/correlation.rs)[^src-vertebra-http-src-dispatcher-correlation-rs] / `CorrelationId` | `vertebra_http::dispatcher::correlation` | Generation-tagged slab (`(generation << 32) \| (slot << 8) \| shard`): `insert`, `insert_with_now`, `take_completed`, `take_completed_with_worker`, `complete`, `take_expired`, `take_expired_with_worker`, `sweep_expired`, `take_for_worker`, `sweep_for_worker`. |

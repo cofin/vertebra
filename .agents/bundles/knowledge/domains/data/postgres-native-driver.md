@@ -11,7 +11,7 @@ tags:
   - arrow
   - replication
 generated:
-  by: flow-setup
+  by: agent:flow-setup
   at: "2026-11-12T23:35:00Z"
 verified:
   - by: agent:flow-executor
@@ -28,88 +28,88 @@ verified:
     commit: 18baadcd
 sources:
   - id: pg-lib-rs
-    resource: src/rs/vertebra-postgres/src/lib.rs
+    resource: repo:src/rs/vertebra-postgres/src/lib.rs
     title: "Standalone gil_used=false vertebra._postgres PyO3 module registration"
   - id: pg-pyi
-    resource: src/py/vertebra/_postgres.pyi
+    resource: repo:src/py/vertebra/_postgres.pyi
     title: "Typed PyO3 surface for vertebra._postgres"
   - id: pg-protocol-rs
-    resource: src/rs/vertebra-postgres/src/protocol.rs
+    resource: repo:src/rs/vertebra-postgres/src/protocol.rs
     title: "Bounded PostgreSQL Wire Protocol 3.0 frame codec and startup negotiation"
   - id: pg-auth-rs
-    resource: src/rs/vertebra-postgres/src/auth.rs
+    resource: repo:src/rs/vertebra-postgres/src/auth.rs
     title: "Cleartext, MD5, SCRAM-SHA-256, and SCRAM-SHA-256-PLUS tls-server-end-point channel binding"
   - id: pg-cloud-mod-rs
-    resource: src/rs/vertebra-postgres/src/cloud/mod.rs
+    resource: repo:src/rs/vertebra-postgres/src/cloud/mod.rs
     title: "Cached Cloud SQL Admin v1beta4 and AlloyDB Admin v1alpha ephemeral mTLS material and IAM tokens"
   - id: pg-codecs-mod-rs
-    resource: src/rs/vertebra-postgres/src/codecs/mod.rs
+    resource: repo:src/rs/vertebra-postgres/src/codecs/mod.rs
     title: "Lossless scalar, numeric, temporal, interval, JSON/JSONB, array, composite, and pgvector codecs"
   - id: pg-pool-rs
-    resource: src/rs/vertebra-postgres/src/pool.rs
+    resource: repo:src/rs/vertebra-postgres/src/pool.rs
     title: "Physical LIFO connection pool, reset/evict hygiene, and PgBouncer statement-cache gating"
   - id: pg-sync-cursor-rs
-    resource: src/rs/vertebra-postgres/src/cursor.rs::SyncPostgresCursor
+    resource: repo:src/rs/vertebra-postgres/src/cursor.rs::SyncPostgresCursor
     title: "Synchronous DB-API cursor (SyncPostgresCursor) backed by pooled one-shot autocommit and direct sessions"
   - id: pg-async-cursor-rs
-    resource: src/rs/vertebra-postgres/src/cursor.rs::AsyncPostgresCursor
+    resource: repo:src/rs/vertebra-postgres/src/cursor.rs::AsyncPostgresCursor
     title: "Asynchronous DB-API cursor (AsyncPostgresCursor) backed by pooled one-shot autocommit and direct sessions"
   - id: pg-pipeline-rs
-    resource: src/rs/vertebra-postgres/src/pipeline.rs
+    resource: repo:src/rs/vertebra-postgres/src/pipeline.rs
     title: "Single-Sync extended-query pipeline execution, transaction scopes, and out-of-band CancelRequest"
   - id: pg-copy-rs
-    resource: src/rs/vertebra-postgres/src/copy/mod.rs
+    resource: repo:src/rs/vertebra-postgres/src/copy/mod.rs
     title: "Binary COPY IN / COPY OUT streaming codecs and session state machines"
   - id: pg-arrow-rs
-    resource: src/rs/vertebra-postgres/src/arrow/mod.rs
+    resource: repo:src/rs/vertebra-postgres/src/arrow/mod.rs
     title: "Native Arrow 60 RecordBatch builders, VTBARROW ShmCapsule cursors, and Arrow COPY import"
   - id: pg-notifications-rs
-    resource: src/rs/vertebra-postgres/src/notifications.rs
+    resource: repo:src/rs/vertebra-postgres/src/notifications.rs
     title: "Dedicated AsyncPostgresListener LISTEN/UNLISTEN notification pump"
   - id: pg-pgoutput-rs
-    resource: src/rs/vertebra-postgres/src/replication/pgoutput.rs::PgOutputDecoder
+    resource: repo:src/rs/vertebra-postgres/src/replication/pgoutput.rs::PgOutputDecoder
     title: "Incremental pgoutput v1 logical decoding into bounded transaction envelopes"
   - id: pg-feedback-rs
-    resource: src/rs/vertebra-postgres/src/replication/feedback.rs::ReplicationFeedback
+    resource: repo:src/rs/vertebra-postgres/src/replication/feedback.rs::ReplicationFeedback
     title: "XLogData/keepalive codecs and commit-fenced StandbyStatusUpdate tracking"
   - id: pg-stream-rs
-    resource: "src/rs/vertebra-postgres/src/replication/stream.rs::ReplicationSession"
+    resource: repo:src/rs/vertebra-postgres/src/replication/stream.rs::ReplicationSession
     title: "Bounded single-generation CopyBoth replication pump, delivery leases, and deadline shutdown"
   - id: pg-supervisor-rs
-    resource: "src/rs/vertebra-postgres/src/replication/supervisor.rs::ReplicationSupervisor"
+    resource: repo:src/rs/vertebra-postgres/src/replication/supervisor.rs::ReplicationSupervisor
     title: "Generation-fenced ReplicationSupervisor, ReplicationEventDelivery leases, and identity-verified reconnect recovery"
   - id: pg-types-py
-    resource: src/py/vertebra/db/adapters/postgres/types.py
+    resource: repo:src/py/vertebra/db/adapters/postgres/types.py
     title: "Python Pg* value wrappers, PgUnchangedToast sentinel, and replication structs"
   - id: pg-driver-py
-    resource: src/py/vertebra/db/adapters/postgres/driver.py
+    resource: repo:src/py/vertebra/db/adapters/postgres/driver.py
     title: "Public SyncPostgreSQLDriver and AsyncPostgreSQLDriver exports backed by _sync.py and _async.py"
   - id: pg-core-py
-    resource: src/py/vertebra/db/adapters/postgres/core.py::PostgreSQLCore
+    resource: repo:src/py/vertebra/db/adapters/postgres/core.py::PostgreSQLCore
     title: "PostgreSQLCore protocol codecs, query preparation, and validation helpers"
   - id: pg-base-py
-    resource: src/py/vertebra/db/adapters/postgres/_base.py::_PostgresDriverBase
+    resource: repo:src/py/vertebra/db/adapters/postgres/_base.py::_PostgresDriverBase
     title: "Shared no-I/O base class for SyncPostgreSQLDriver and AsyncPostgreSQLDriver"
   - id: pg-sync-py
-    resource: src/py/vertebra/db/adapters/postgres/_sync.py::SyncPostgreSQLDriver
+    resource: repo:src/py/vertebra/db/adapters/postgres/_sync.py::SyncPostgreSQLDriver
     title: "Synchronous native PostgreSQL driver over SyncPostgresPool"
   - id: pg-async-py
-    resource: src/py/vertebra/db/adapters/postgres/_async.py::AsyncPostgreSQLDriver
+    resource: repo:src/py/vertebra/db/adapters/postgres/_async.py::AsyncPostgreSQLDriver
     title: "Asynchronous native PostgreSQL driver over AsyncPostgresPool and AsyncCompletionQueue"
   - id: pg-binds-py
-    resource: src/py/vertebra/db/adapters/postgres/binds.py
+    resource: repo:src/py/vertebra/db/adapters/postgres/binds.py
     title: "Rust bind-compiler bridge and immutable parameter normalizer"
   - id: pg-dsn-py
-    resource: src/py/vertebra/db/adapters/postgres/_dsn.py::parse_postgres_dsn
+    resource: repo:src/py/vertebra/db/adapters/postgres/_dsn.py::parse_postgres_dsn
     title: "Libpq URI and conninfo DSN parsers (ParsedPostgresDSN, parse_postgres_dsn, parse_libpq_conninfo, parse_query_pairs_strict)"
   - id: pg-options-py
-    resource: src/py/vertebra/db/adapters/postgres/options.py::build_native_client_options
+    resource: repo:src/py/vertebra/db/adapters/postgres/options.py::build_native_client_options
     title: "Staged PostgreSQL option resolution (_resolve_target_options, _resolve_auth_options, _resolve_tls_options, _resolve_pool_options)"
   - id: pg-change-stream-py
-    resource: src/py/vertebra/db/adapters/postgres/change_stream.py
+    resource: repo:src/py/vertebra/db/adapters/postgres/change_stream.py
     title: "Durable AsyncPostgresChangeStreamSource with single-flight shielded CAS checkpoints"
   - id: pg-events-py
-    resource: src/py/vertebra/db/adapters/postgres/events.py
+    resource: repo:src/py/vertebra/db/adapters/postgres/events.py
     title: "EventSessionRegistry tracking active listeners and replication handles"
 ---
 

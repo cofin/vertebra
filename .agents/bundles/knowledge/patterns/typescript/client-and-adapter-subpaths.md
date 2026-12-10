@@ -12,6 +12,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-10T22:36:00Z"
+    commit: 045964f1
   - by: agent:flow-executor
     at: "2026-11-29T03:55:00Z"
     commit: dd43135e
@@ -29,52 +32,61 @@ verified:
     commit: f741701
 sources:
   - id: src-package-json
-    resource: src/ts/vertebra-client/package.json
+    resource: repo:src/ts/vertebra-client/package.json
     title: "TypeScript package manifest (src/ts/vertebra-client/package.json)"
   - id: src-tsup-config-ts
-    resource: src/ts/vertebra-client/tsup.config.ts
+    resource: repo:src/ts/vertebra-client/tsup.config.ts
     title: "TypeScript client module (src/ts/vertebra-client/tsup.config.ts)"
   - id: src-tsconfig-json
-    resource: src/ts/vertebra-client/tsconfig.json
+    resource: repo:src/ts/vertebra-client/tsconfig.json
     title: "TypeScript client module (src/ts/vertebra-client/tsconfig.json)"
   - id: src-biome-json
-    resource: src/ts/vertebra-client/biome.json
+    resource: repo:src/ts/vertebra-client/biome.json
     title: "TypeScript client module (src/ts/vertebra-client/biome.json)"
   - id: src-src-index-ts
-    resource: src/ts/vertebra-client/src/index.ts
+    resource: repo:src/ts/vertebra-client/src/index.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/index.ts)"
   - id: src-src-router-ts
-    resource: src/ts/vertebra-client/src/router.ts
+    resource: repo:src/ts/vertebra-client/src/router.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/router.ts)"
   - id: src-src-webmcp-ts
-    resource: src/ts/vertebra-client/src/webmcp.ts
+    resource: repo:src/ts/vertebra-client/src/webmcp.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/webmcp.ts)"
   - id: src-src-react-index-tsx
-    resource: src/ts/vertebra-client/src/react/index.tsx
+    resource: repo:src/ts/vertebra-client/src/react/index.tsx
     title: "TypeScript client module (src/ts/vertebra-client/src/react/index.tsx)"
   - id: src-src-svelte-index-ts
-    resource: src/ts/vertebra-client/src/svelte/index.ts
+    resource: repo:src/ts/vertebra-client/src/svelte/index.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/svelte/index.ts)"
   - id: src-src-vue-index-ts
-    resource: src/ts/vertebra-client/src/vue/index.ts
+    resource: repo:src/ts/vertebra-client/src/vue/index.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/vue/index.ts)"
   - id: src-src-angular-index-ts
-    resource: src/ts/vertebra-client/src/angular/index.ts
+    resource: repo:src/ts/vertebra-client/src/angular/index.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/angular/index.ts)"
   - id: src-makefile
-    resource: Makefile
+    resource: repo:Makefile
     title: "Canonical polyglot build, test, lint, docs, and benchmark targets"
   - id: src-sync-bundle-mjs
-    resource: src/ts/vertebra-client/scripts/sync-bundle.mjs
+    resource: repo:src/ts/vertebra-client/scripts/sync-bundle.mjs
     title: "Bundle sync script run by bun run build"
   - id: src-internal-reconnect-ts
-    resource: src/ts/vertebra-client/src/internal/reconnect.ts
+    resource: repo:src/ts/vertebra-client/src/internal/reconnect.ts
     title: "Reconnect attempt scheduler shared by the WebSocket, SSE, and HMR clients"
   - id: src-internal-sse-events-ts
-    resource: src/ts/vertebra-client/src/internal/sse_events.ts
+    resource: repo:src/ts/vertebra-client/src/internal/sse_events.ts
     title: "Event-stream reader shared by chat, MCP, and A2A streams"
+  - id: src-acp-ts
+    resource: repo:src/ts/vertebra-client/src/acp.ts::ACPClient
+    title: "ACP protocol version 1 client, constants, and wire types"
+  - id: src-csrf-ts
+    resource: repo:src/ts/vertebra-client/src/csrf.ts
+    title: "CSRF token reader and csrfFetch wrapper"
+  - id: src-agent-a2ui-ts
+    resource: repo:src/ts/vertebra-client/src/agent/a2ui.ts::A2UISurfaceStore
+    title: "A2UI v1.0 surface store, projection, and escaped HTML rendering"
   - id: src-live-index-ts
-    resource: src/ts/vertebra-client/src/live/index.ts
+    resource: repo:src/ts/vertebra-client/src/live/index.ts
     title: "LiveState client, offline queue, and sync ordering"
 ---
 
@@ -83,7 +95,7 @@ sources:
 <!-- truth: start -->
 - `@vertebra/client` is an ESM-only package (`"type": "module"`, `"sideEffects": false`, zero runtime `dependencies`) shipped in the `vertebra-core` Python wheel under `src/py/vertebra/server/_js/bundle/`.
 - `src/index.ts` re-exports `HttpClient`, `SseClient`, `WebSocketClient`, `SessionStore`, `LiveStateClient`, `HotReloadClient`, `RouteDefinition`/`RouteRegistry`/`routeUrl`/`wsUrl`, `registerWebMCPTools`, `ArrowStreamClient`, `WASMClient`, `TraceContext`, `ApexRegion`, and `MCPClient`/`A2AClient`.
-- Subpath exports (`./react`, `./vue`, `./svelte`, `./angular`, `./htmx`, `./vite`, `./store`, `./hmr`, `./live`, `./apex`, `./telemetry`, `./wasm`, `./arrow`, `./router`, `./webmcp`, and `./agent`) stay in lockstep across `package.json` `exports` and `tsup.config.ts` `entry`.
+- Subpath exports (`./csrf`, `./react`, `./vue`, `./svelte`, `./angular`, `./htmx`, `./vite`, `./store`, `./hmr`, `./live`, `./apex`, `./telemetry`, `./wasm`, `./arrow`, `./router`, `./webmcp`, `./agent`, and `./acp`) stay in lockstep across `package.json` `exports` and `tsup.config.ts` `entry`.
 - Peer framework imports (`react`, `vue`, `svelte`, `@angular/core`, `vite`) are declared in `peerDependencies` with `peerDependenciesMeta` `optional: true`, live strictly in their subpath modules, and are marked `external` in `tsup.config.ts`.
 - Type safety enforces `strict`, `noUncheckedIndexedAccess`, `noUnusedLocals`, `noUnusedParameters`, `noImplicitOverride`, `noFallthroughCasesInSwitch`, and `noImplicitReturns` in `tsconfig.json` / `tsconfig.test.json` and Biome `noExplicitAny`, `noExcessiveCognitiveComplexity <= 25`, `noEmptyBlockStatements`, and `noConsole` (allowing `warn`/`error`), while route types and `fnv1aStateId` / `fnv1aFieldId` stay synchronized with `src/py/vertebra/build/codegen/` and `LiveState`.
 <!-- truth: end -->
@@ -113,7 +125,7 @@ export { type BrowserModelContext, type BrowserModelContextTool, type RegisterWe
 export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions } from "./websocket";
 ```
 
-`SseClient`, `WebSocketClient`, `HotReloadClient`, `initHotReload`, `routeUrl`, `wsUrl`, and `registerWebMCPTools` are exported from the root entry.
+`SseClient`, `WebSocketClient`, `HotReloadClient`, `initHotReload`, `routeUrl`, `wsUrl`, and `registerWebMCPTools` are exported from the root entry. The root entry also re-exports `ACPClient`, `ACPClientError`, and the ACP constants and types from `./acp` [^src-acp-ts], the A2UI helpers (`A2UISurfaceStore`, `projectA2UISurface`, `renderA2UISurfaceToHtml`, `A2UI_*` constants) from `./agent` [^src-agent-a2ui-ts], and `csrfFetch`, `createCsrfFetch`, `getCsrfToken`, and `isTrustedOrigin` from `./csrf` [^src-csrf-ts].
 
 ## Subpath exports vs tsup entries
 
@@ -122,6 +134,7 @@ export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions } fr
 | Export | Source | Contents | tsup entry |
 | --- | --- | --- | --- |
 | `.` | `src/index.ts` | Everything above | yes |
+| `./csrf` | `src/csrf.ts` | `csrfFetch`, `createCsrfFetch`, `getCsrfToken`, `isTrustedOrigin`, `isSafeMethod`, `DEFAULT_CSRF_COOKIE_NAME` (`vtb_csrf`), `DEFAULT_CSRF_HEADER_NAME` (`x-csrf-token`) | yes |
 | `./react` | `src/react/index.tsx` | `ClientProvider`, `ClientContext`, `QueryCacheContext`, `useClient`, `useQueryCache`, `useQuery` (`staleTime: 0` epoch-stable via `QueryCache` + `useSyncExternalStore`), `useMutation`, `useInvalidateQueries`, `QueryCache`/`queryCache` | yes (`src/react/index.tsx`) |
 | `./vue` | `src/vue/index.ts` | `provideClient`, `useClient`, `useQuery`, `useMutation` | yes |
 | `./svelte` | `src/svelte/index.ts` | `setClient`, `getClient`, `createQuery`/`createMutation` backed by `svelte/store` (`writable`, `derived`) without Svelte 5 runes | yes |
@@ -137,7 +150,8 @@ export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions } fr
 | `./arrow` | `src/arrow.ts` | `ArrowStreamClient`, `ARROW_*` constants | yes |
 | `./router` | `src/router.ts` | `RouteDefinition`, `RouteRegistry`, `routeUrl`, `wsUrl`, `interpolateRoutePath`, `RouteUrlOptions` | yes |
 | `./webmcp` | `src/webmcp.ts` | `registerWebMCPTools`, `WebMCPConfirmationHandler` (fail-closed `requiresConfirmation`), `WebMCPRegistrationHandle`, `WebMCPManifest`, `WebMCPToolDescriptor`, `RegisterWebMCPOptions` | yes |
-| `./agent` | `src/agent/index.ts` | `MCPClient`, `A2AClient`, `AgentStreamClient`, `WorkflowLiveSubscriber`, `parseMcpJsonRpcResponse` | yes |
+| `./agent` | `src/agent/index.ts` | `MCPClient`, `A2AClient`, `AgentStreamClient`, `WorkflowLiveSubscriber`, `parseMcpJsonRpcResponse`, and the A2UI v1.0 surface helpers (`A2UISurfaceStore`, `projectA2UISurface`, `renderA2UISurfaceToHtml`) | yes |
+| `./acp` | `src/acp.ts` | `ACPClient`, `ACPClientError`, `ACP_PROTOCOL_VERSION` (`1`), ACP error codes, and wire types | yes |
 
 `bun run build` runs `tsup` and then [`scripts/sync-bundle.mjs`](../../../../../src/ts/vertebra-client/scripts/sync-bundle.mjs)[^src-sync-bundle-mjs], which replaces `src/py/vertebra/server/_js/bundle/` (ignored by Git) with the full `dist/` directory for `DevMiddleware` and `ImportMapGenerator.sync_wheel_client`. tsup places shared declarations in hashed chunk files such as `index-<hash>.d.ts`, and `index.d.ts` re-exports from them. `ImportMapGenerator.load_client_subpaths` derives `_CLIENT_SUBPATHS` dynamically from `src/ts/vertebra-client/package.json` `exports` so subpath additions never drift. When `src/py/vertebra/server/_js/bundle/` is absent in source checkouts (such as `make py-test` running before `make ts-build`), `DevMiddleware` and `ImportMapGenerator.sync_wheel_client` fall back to `src/ts/vertebra-client/dist/` or `src/ts/vertebra-client/src/`.
 
@@ -181,4 +195,7 @@ Provenance sources: [^src-biome-json], [^src-src-index-ts], [^src-src-router-ts]
 [^src-sync-bundle-mjs]: `src/ts/vertebra-client/scripts/sync-bundle.mjs` — Bundle sync script run by `bun run build`.
 [^src-internal-reconnect-ts]: `src/ts/vertebra-client/src/internal/reconnect.ts` — Reconnect attempt scheduler shared by the WebSocket, SSE, and HMR clients.
 [^src-internal-sse-events-ts]: `src/ts/vertebra-client/src/internal/sse_events.ts` — Event-stream reader shared by chat, MCP, and A2A streams.
+[^src-acp-ts]: `src/ts/vertebra-client/src/acp.ts::ACPClient` — ACP protocol version 1 client, constants, and wire types.
+[^src-csrf-ts]: `src/ts/vertebra-client/src/csrf.ts` — CSRF token reader and `csrfFetch` wrapper.
+[^src-agent-a2ui-ts]: `src/ts/vertebra-client/src/agent/a2ui.ts::A2UISurfaceStore` — A2UI v1.0 surface store, projection, and escaped HTML rendering.
 [^src-live-index-ts]: `src/ts/vertebra-client/src/live/index.ts` — LiveState client, offline queue, and sync ordering.

@@ -40,112 +40,112 @@ verified:
     commit: 80ff8a65e43a2bcef9e48a7763e89a7352118232
 sources:
   - id: src-vertebra-http-src-main-rs
-    resource: src/rs/vertebra-http/src/main.rs
+    resource: repo:src/rs/vertebra-http/src/main.rs
     title: "Embedded interpreter init and inittab registration"
   - id: src-vertebra-py-src-lib-rs
-    resource: src/rs/vertebra-py/src/lib.rs
+    resource: repo:src/rs/vertebra-py/src/lib.rs
     title: "Core PyO3 extension module exports and gil_used = false"
   - id: src-vertebra-py-src-request-rs
-    resource: src/rs/vertebra-py/src/request.rs
+    resource: repo:src/rs/vertebra-py/src/request.rs
     title: "Zero-copy Request buffer protocol and PyBuffer_FillInfo refcounting"
   - id: src-vertebra-py-src-transport-rs
-    resource: src/rs/vertebra-py/src/transport.rs
+    resource: repo:src/rs/vertebra-py/src/transport.rs
     title: "Writable and non-contiguous PyBuffer copying before py.detach and ShmResponseLock"
   - id: src-vertebra-py-src-asgi-rs
-    resource: src/rs/vertebra-py/src/asgi/stepped.rs
+    resource: repo:src/rs/vertebra-py/src/asgi/stepped.rs
     title: "SteppedCoroutine cyclic GC slots without freelist"
   - id: src-vertebra-py-src-msgspec-bridge-rs
-    resource: src/rs/vertebra-py/src/msgspec_bridge.rs
+    resource: repo:src/rs/vertebra-py/src/msgspec_bridge.rs
     title: "Weakref-keyed decoder caches and CachedCallableBox GC traversal"
   - id: src-vertebra-py-src-rsgi-http-rs
-    resource: src/rs/vertebra-py/src/rsgi/http.rs
+    resource: repo:src/rs/vertebra-py/src/rsgi/http.rs
     title: "Frozen RsgiReadyAwaitable singleton and PyIter_Send stepping"
   - id: src-vertebra-py-src-wsgi-runner-rs
-    resource: src/rs/vertebra-py/src/wsgi/runner.rs
+    resource: repo:src/rs/vertebra-py/src/wsgi/runner.rs
     title: "PEP 3333 _WsgiStartResponse called vs headers_sent state machine"
   - id: src-vertebra-py-src-wsgi-pool-rs
-    resource: src/rs/vertebra-py/src/wsgi/pool.rs
+    resource: repo:src/rs/vertebra-py/src/wsgi/pool.rs
     title: "WsgiExecutor GilSafePyObject drop safety and GIL-detached shutdown"
   - id: src-server-gil-audit-py
-    resource: src/py/vertebra/server/_gil_audit.py
+    resource: repo:src/py/vertebra/server/_gil_audit.py
     title: "Free-threaded extension GIL audit enforcement"
   - id: src-server-asgi-runner-py
-    resource: src/py/vertebra/server/_asgi/_runner.py
+    resource: repo:src/py/vertebra/server/_asgi/_runner.py
     title: "Task-free ASGI batch stepping and task promotion"
   - id: src-server-responses-py
-    resource: src/py/vertebra/server/_responses.py
+    resource: repo:src/py/vertebra/server/_responses.py
     title: "Worker-scoped ThreadPoolExecutor lifecycle and shutdown"
   - id: src-server-worker-py
-    resource: src/py/vertebra/server/worker.py
+    resource: repo:src/py/vertebra/server/worker.py
     title: "Single-root ASGI, RSGI, and WSGI batch routing and executor teardown in Worker"
   - id: src-vertebra-pyi
-    resource: src/py/vertebra/_vertebra.pyi
+    resource: repo:src/py/vertebra/_vertebra.pyi
     title: "Native _vertebra type stub rules for Buffer and non-instantiable classes"
   - id: src-supervisor-supervisor-py
-    resource: src/py/vertebra/supervisor/_supervisor.py
+    resource: repo:src/py/vertebra/supervisor/_supervisor.py
     title: "Server binary mtime resolution across target directories"
   - id: src-extensions-litestar-plugin-py
-    resource: src/py/vertebra/extensions/litestar/plugin.py
+    resource: repo:src/py/vertebra/extensions/litestar/plugin.py
     title: "Guarded Litestar compression offload activation"
   - id: src-extensions-litestar-fastpath-py
-    resource: src/py/vertebra/extensions/litestar/fastpath.py
+    resource: repo:src/py/vertebra/extensions/litestar/fastpath.py
     title: "Litestar DirectRouteDispatcher compression and CORS disqualifiers"
   - id: src-extensions-litestar-handlers-py
-    resource: src/py/vertebra/extensions/litestar/_handlers.py
+    resource: repo:src/py/vertebra/extensions/litestar/_handlers.py
     title: "Litestar v2/v3 ownership_layers handler introspection"
   - id: src-extensions-litestar-offload-py
-    resource: src/py/vertebra/extensions/litestar/offload.py
+    resource: repo:src/py/vertebra/extensions/litestar/offload.py
     title: "Litestar v2/v3 resolve_opts and zstd_compress_level offload extraction"
   - id: src-utils-text-py
-    resource: src/py/vertebra/utils/text.py
+    resource: repo:src/py/vertebra/utils/text.py
     title: "Direct native text primitive imports from vertebra._vertebra"
   - id: src-utils-init-py
-    resource: src/py/vertebra/utils/__init__.py
+    resource: repo:src/py/vertebra/utils/__init__.py
     title: "Thin vertebra.utils package contract"
   - id: src-embeddings-google-py
-    resource: src/py/vertebra/embeddings/_google.py
+    resource: repo:src/py/vertebra/embeddings/_google.py
     title: "Direct GCP token cache and HTTP/2 imports from vertebra._vertebra"
   - id: src-tools-docs-generate-cli-docs-py
-    resource: tools/docs/generate_cli_docs.py
+    resource: repo:tools/docs/generate_cli_docs.py
     title: "Doc-only native module stubbing in _make_stub_getattr"
   - id: src-pyproject-toml
-    resource: pyproject.toml
+    resource: repo:pyproject.toml
     title: "Root maturin, coverage, and optional dependency configuration"
   - id: src-provider-bridge
-    resource: src/py/vertebra/agent/tools/__init__.py
+    resource: repo:src/py/vertebra/agent/tools/__init__.py
     title: "Owned tool invocation snapshots and recursive type-sensitive approval"
   - id: src-stack-implementation
-    resource: src/py/vertebra/extensions/sqlspec/_driver/base.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/_driver/base.py
     title: "Prepared SQLSpec result metadata and native bind placeholders"
   - id: src-channel-implementation
-    resource: src/py/vertebra/server/_channels.py
+    resource: repo:src/py/vertebra/server/_channels.py
     title: "Non-null shared-feed identity and independent output channels"
   - id: src-core-py-async
-    resource: src/rs/vertebra-core/src/py_async.rs
+    resource: repo:src/rs/vertebra-core/src/py_async.rs
     title: "Shared PyO3 Tokio completion bridge with per-extension drainer_attr"
   - id: src-db-arrow-shm
-    resource: src/rs/vertebra-db/src/arrow_shm.rs
+    resource: repo:src/rs/vertebra-db/src/arrow_shm.rs
     title: "Unregistered Arrow SHM writers for cross-extension transfer"
   - id: src-db-py-async
-    resource: src/rs/vertebra-db/src/py_async.rs
+    resource: repo:src/rs/vertebra-db/src/py_async.rs
     title: "Per-extension completion drainers and capsule destructors"
   - id: src-core-shm-capsule
-    resource: src/rs/vertebra-core/src/shm.rs
+    resource: repo:src/rs/vertebra-core/src/shm.rs
     title: "Named vertebra.ShmCapsule ABI and unlink vs mapping lifetime"
   - id: src-py-arrow-cursor
-    resource: src/rs/vertebra-py/src/db/cursor.rs
+    resource: repo:src/rs/vertebra-py/src/db/cursor.rs
     title: "Single-consumer ArrowCursor capsule adoption, release, and SHM read GIL detachment"
   - id: src-vertebra-postgres-src-lib-rs
-    resource: src/rs/vertebra-postgres/src/lib.rs
+    resource: repo:src/rs/vertebra-postgres/src/lib.rs
     title: "Native PostgreSQL PyO3 extension exports and gil_used = false"
   - id: src-vertebra-postgres-src-replication-mod-rs
-    resource: src/rs/vertebra-postgres/src/replication/mod.rs
+    resource: repo:src/rs/vertebra-postgres/src/replication/mod.rs
     title: "Replication future cancellation and RAII delivery drop ordering"
   - id: src-vertebra-postgres-src-replication-supervisor-rs
-    resource: src/rs/vertebra-postgres/src/replication/supervisor.rs
+    resource: repo:src/rs/vertebra-postgres/src/replication/supervisor.rs
     title: "PostgreSQL replication supervisor and ReplicationEventDelivery leases"
   - id: src-vertebra-postgres-src-async-client-rs
-    resource: src/rs/vertebra-postgres/src/async_client.rs
+    resource: repo:src/rs/vertebra-postgres/src/async_client.rs
     title: "PostgreSQL async listener PendingDeliveryGuard cancellation bridge"
 ---
 

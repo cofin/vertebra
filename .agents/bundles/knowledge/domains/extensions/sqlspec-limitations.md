@@ -14,7 +14,7 @@ tags:
 generated:
   by: flow/0.30.1
   at: "2026-11-17T06:55:00Z"
-last_reviewed_commit: 8be11953
+x-last_reviewed_commit: 8be11953
 verified:
   - by: agent:coordinator
     at: "2026-12-08T02:15:00Z"
@@ -33,67 +33,67 @@ verified:
     commit: 7ae5ae50
 sources:
   - id: src-sqlspec-driver
-    resource: src/py/vertebra/extensions/sqlspec/_driver/base.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/_driver/base.py
     title: BaseSyncDriver and BaseAsyncDriver native cursor dispatch and statement config pass-through
   - id: src-pyproject
-    resource: pyproject.toml
+    resource: repo:pyproject.toml
     title: SQLSpec >=0.75.0 PyPI dependency floor without upstream git pins
   - id: src-sqlspec-mysql-dict
-    resource: src/py/vertebra/extensions/sqlspec/adapters/mysql/data_dictionary.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/mysql/data_dictionary.py
     title: MySQL data dictionary subclassing upstream sqlspec.data_dictionary.dialects.mysql.dictionary
   - id: src-sqlspec-pg-dict
-    resource: src/py/vertebra/extensions/sqlspec/adapters/postgres/data_dictionary.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/postgres/data_dictionary.py
     title: PostgreSQL data dictionary subclassing upstream sqlspec.data_dictionary.dialects.postgres.dictionary
   - id: src-sqlspec-oracle-driver
-    resource: src/py/vertebra/extensions/sqlspec/adapters/oracle/driver.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/oracle/driver.py
     title: Oracle SQLSpec driver sessionless transaction FFI checks
   - id: src-sqlspec-oracle-events
-    resource: src/py/vertebra/extensions/sqlspec/adapters/oracle/events.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/oracle/events.py
     title: Oracle AQ and TxEventQ dequeue-commit and nack republish behavior
   - id: src-sqlspec-bigquery-typing
-    resource: src/py/vertebra/extensions/sqlspec/adapters/bigquery/_typing.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/bigquery/_typing.py
     title: BigQuery reset_session_on_release and stateless REST no-op behavior
   - id: src-sqlspec-spanner-typing
-    resource: src/py/vertebra/extensions/sqlspec/adapters/spanner/_typing.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/spanner/_typing.py
     title: Spanner reset_session_on_release local flag cleanup
   - id: src-sqlspec-duckdb-typing
-    resource: src/py/vertebra/extensions/sqlspec/adapters/duckdb/_typing.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/duckdb/_typing.py
     title: DuckDB reset_session_on_release temporary object cleanup and baseline pragma restoration
   - id: src-sqlspec-mssql-typing
-    resource: src/py/vertebra/extensions/sqlspec/adapters/mssql/_typing.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/mssql/_typing.py
     title: MSSQL reset_session_on_release EXEC sp_reset_connection batch fallback
   - id: src-sqlspec-storage
-    resource: src/py/vertebra/extensions/sqlspec/storage.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/storage.py
     title: SQLSpec ObjectStoreRegistry, StorageRegistry.register_alias delegation, and direct ObjectStoreBackend construction
   - id: src-sqlspec-adk
-    resource: src/py/vertebra/extensions/sqlspec/_adk/__init__.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/_adk/__init__.py
     title: Shared ADK store bases and google-adk extra enforcement via ensure_module
   - id: src-sqlspec-reconcile
-    resource: src/py/vertebra/extensions/sqlspec/_reconcile.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/_reconcile.py
     title: Shared extension schema reconciler factory over public sqlspec helpers
   - id: src-sqlspec-postgres-adk
-    resource: src/py/vertebra/extensions/sqlspec/adapters/postgres/adk/__init__.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/postgres/adk/__init__.py
     title: PostgreSQL ADK memory and artifact store google-adk extra enforcement via ensure_module
   - id: src-sqlspec-bigquery-driver
-    resource: src/py/vertebra/extensions/sqlspec/adapters/bigquery/driver.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/bigquery/driver.py
     title: BigQuery tenant isolation rejection guard
   - id: src-sqlspec-spanner-driver
-    resource: src/py/vertebra/extensions/sqlspec/adapters/spanner/driver.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/spanner/driver.py
     title: Spanner tenant isolation rejection guard
   - id: src-sqlspec-postgres-config
-    resource: src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py
     title: PostgresSyncConfig and PostgresAsyncConfig derive_pool cloud auth preservation
   - id: src-sqlspec-mysql-config
-    resource: src/py/vertebra/extensions/sqlspec/adapters/mysql/config.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/mysql/config.py
     title: MySQLSyncConfig and MySQLAsyncConfig derive_pool cloud auth and ssl_ca preservation
   - id: src-dbapi-sync
-    resource: src/py/vertebra/db/dbapi/_sync.py
+    resource: repo:src/py/vertebra/db/dbapi/_sync.py
     title: PEP 249 connect_args allowlists and +vtb scheme normalization
   - id: src-sqlspec-store
-    resource: src/py/vertebra/extensions/sqlspec/store.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/store.py
     title: Standalone SQLSpecStore key-value store and SQLite schema-qualified index DDL
   - id: src-spanner-events
-    resource: src/py/vertebra/extensions/sqlspec/adapters/spanner/events.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/spanner/events.py
     title: SpannerEventQueueStore DDL OPTIONS normalization across GoogleSQL and spangres
 ---
 

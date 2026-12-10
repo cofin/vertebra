@@ -27,55 +27,55 @@ verified:
     commit: 067fa901
 sources:
   - id: agent-provider-adapters
-    resource: src/py/vertebra/agent/providers/__init__.py
+    resource: repo:src/py/vertebra/agent/providers/__init__.py
     title: Native and compatible provider adapter exports
   - id: agent-genai-telemetry
-    resource: src/py/vertebra/agent/telemetry.py
+    resource: repo:src/py/vertebra/agent/telemetry.py
     title: Agent telemetry and optional OpenTelemetry integration
   - id: src-vertebra-core-src-logger-rs
-    resource: src/rs/vertebra-core/src/logger.rs
+    resource: repo:src/rs/vertebra-core/src/logger.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/logger.rs)"
   - id: src-vertebra-core-src-telemetry-rs
-    resource: src/rs/vertebra-core/src/telemetry.rs
+    resource: repo:src/rs/vertebra-core/src/telemetry.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/telemetry.rs)"
   - id: src-vertebra-py-src-telemetry-rs
-    resource: src/rs/vertebra-py/src/telemetry.rs
+    resource: repo:src/rs/vertebra-py/src/telemetry.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/telemetry.rs)"
   - id: src-vertebra-http-src-access-log-rs
-    resource: src/rs/vertebra-http/src/access_log.rs
+    resource: repo:src/rs/vertebra-http/src/access_log.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/access_log.rs)"
   - id: src-telemetry-init-py
-    resource: src/py/vertebra/telemetry/__init__.py
+    resource: repo:src/py/vertebra/telemetry/__init__.py
     title: "Python implementation module (src/py/vertebra/telemetry/__init__.py)"
   - id: src-telemetry-logger-py
-    resource: src/py/vertebra/telemetry/logger.py
+    resource: repo:src/py/vertebra/telemetry/logger.py
     title: "Python implementation module (src/py/vertebra/telemetry/logger.py)"
   - id: src-telemetry-otel-py
-    resource: src/py/vertebra/telemetry/otel.py
+    resource: repo:src/py/vertebra/telemetry/otel.py
     title: "Python implementation module (src/py/vertebra/telemetry/otel.py)"
   - id: src-telemetry-genai-py
-    resource: src/py/vertebra/telemetry/genai.py
+    resource: repo:src/py/vertebra/telemetry/genai.py
     title: "Python implementation module (src/py/vertebra/telemetry/genai.py)"
   - id: src-telemetry-db-propagation-py
-    resource: src/py/vertebra/telemetry/db_propagation.py
+    resource: repo:src/py/vertebra/telemetry/db_propagation.py
     title: "Python implementation module (src/py/vertebra/telemetry/db_propagation.py)"
   - id: src-src-telemetry-ts
-    resource: src/ts/vertebra-client/src/telemetry.ts
+    resource: repo:src/ts/vertebra-client/src/telemetry.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/telemetry.ts)"
   - id: src-tests-unit-telemetry-test-logger-py
-    resource: src/py/tests/unit/telemetry/test_logger.py
+    resource: repo:src/py/tests/unit/telemetry/test_logger.py
     title: "Telemetry logger unit tests (src/py/tests/unit/telemetry/test_logger.py)"
   - id: src-tests-unit-telemetry-test-otel-py
-    resource: src/py/tests/unit/telemetry/test_otel.py
+    resource: repo:src/py/tests/unit/telemetry/test_otel.py
     title: "Telemetry OTel unit tests (src/py/tests/unit/telemetry/test_otel.py)"
   - id: src-tests-unit-telemetry-test-genai-py
-    resource: src/py/tests/unit/telemetry/test_genai.py
+    resource: repo:src/py/tests/unit/telemetry/test_genai.py
     title: "Telemetry GenAI unit tests (src/py/tests/unit/telemetry/test_genai.py)"
   - id: src-tests-unit-telemetry-test-db-propagation-py
-    resource: src/py/tests/unit/telemetry/test_db_propagation.py
+    resource: repo:src/py/tests/unit/telemetry/test_db_propagation.py
     title: "Telemetry DB propagation unit tests (src/py/tests/unit/telemetry/test_db_propagation.py)"
   - id: src-tests-unit-telemetry-test-plugin-py
-    resource: src/py/tests/unit/telemetry/test_plugin.py
+    resource: repo:src/py/tests/unit/telemetry/test_plugin.py
     title: "Telemetry plugin unit tests (src/py/tests/unit/telemetry/test_plugin.py)"
 ---
 

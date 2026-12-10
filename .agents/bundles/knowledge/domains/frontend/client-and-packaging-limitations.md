@@ -23,46 +23,46 @@ verified:
     commit: 5a833832
 sources:
   - id: bundler-rs
-    resource: src/rs/vertebra-bundler/src/bundler.rs
+    resource: repo:src/rs/vertebra-bundler/src/bundler.rs
     title: "Single-entry Oxc Bundler.build implementation"
   - id: build-orchestrator-py
-    resource: src/py/vertebra/build/_orchestrator.py
+    resource: repo:src/py/vertebra/build/_orchestrator.py
     title: "BuildOrchestrator native dev watch_dirs configuration"
   - id: onefile-py
-    resource: src/py/vertebra/build/packaging/onefile.py
+    resource: repo:src/py/vertebra/build/packaging/onefile.py
     title: "OnefileBuilder zlib default and optional zstandard extra"
   - id: cli-build-py
-    resource: src/py/vertebra/cli/build.py
+    resource: repo:src/py/vertebra/cli/build.py
     title: "vtb build --compression option defaulting to zlib"
   - id: wasm-init-py
-    resource: src/py/vertebra/wasm/__init__.py
+    resource: repo:src/py/vertebra/wasm/__init__.py
     title: "WASMSandboxPolicy fail-closed _validate_policy_support enforcement"
   - id: webmcp-ts
-    resource: src/ts/vertebra-client/src/webmcp.ts
+    resource: repo:src/ts/vertebra-client/src/webmcp.ts
     title: "WebMCP fail-closed requiresConfirmation execution gate"
   - id: release-yaml
-    resource: .github/workflows/release.yaml
+    resource: repo:.github/workflows/release.yaml
     title: "Release workflow validate_release_manifest git-pin blocker"
   - id: pyproject-toml
-    resource: pyproject.toml
+    resource: repo:pyproject.toml
     title: "Root pyproject.toml [tool.uv.sources] and [zstandard] extra"
   - id: bundler-npm-rs
-    resource: src/rs/vertebra-bundler/src/npm.rs
+    resource: repo:src/rs/vertebra-bundler/src/npm.rs
     title: "Native npm tarball bounds, atomic staging extraction, and verify_lockfile_satisfies"
   - id: bundler-test-runner-rs
-    resource: src/rs/vertebra-bundler/src/test_runner.rs
+    resource: repo:src/rs/vertebra-bundler/src/test_runner.rs
     title: "Embedded Oxc transform diagnostics and QuickJS runtime/context reset"
   - id: build-typecheck-py
-    resource: src/py/vertebra/build/_typecheck.py
+    resource: repo:src/py/vertebra/build/_typecheck.py
     title: "Managed tsgo checksum table defaulting empty (fail-closed)"
   - id: ssr-ipc-py
-    resource: src/py/vertebra/framework/ssr/_ipc.py
+    resource: repo:src/py/vertebra/framework/ssr/_ipc.py
     title: "StdioIPCTransport correlation ID validation, deadlines, and shutdown sync"
   - id: inertia-redirects-py
-    resource: src/py/vertebra/framework/inertia/_redirects.py
+    resource: repo:src/py/vertebra/framework/inertia/_redirects.py
     title: "Inertia redirect header percent-encoding for non-ASCII locations"
   - id: codegen-ts-py
-    resource: src/py/vertebra/build/codegen/_typescript.py
+    resource: repo:src/py/vertebra/build/codegen/_typescript.py
     title: "toRoute() specificity ranking (static, parameterized, catch-all)"
 ---
 

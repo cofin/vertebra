@@ -33,103 +33,103 @@ verified:
   commit: 1b191388
 sources:
 - id: gcs-secrets
-  resource: src/py/vertebra/storage/_secrets.py::SyncGcsBearerSecretProvider
+  resource: repo:src/py/vertebra/storage/_secrets.py::SyncGcsBearerSecretProvider
   title: Shipped DuckDB GCS OAuth2 bearer secret providers in vertebra.storage
 - id: pg-driver
-  resource: src/py/vertebra/db/adapters/postgres/driver.py::SyncPostgreSQLDriver
+  resource: repo:src/py/vertebra/db/adapters/postgres/driver.py::SyncPostgreSQLDriver
   title: PostgreSQL drivers re-exported over native _sync and _async engines
 - id: pg-queue
-  resource: src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend
+  resource: repo:src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend
   title: PostgreSQL queue backend native queue stores
 - id: pg-stub
-  resource: src/py/vertebra/_postgres.pyi
+  resource: repo:src/py/vertebra/_postgres.pyi
   title: Native vertebra._postgres client, pool, COPY, Arrow, and listener stubs
 - id: duckdb-core
-  resource: src/py/vertebra/db/adapters/duckdb/core.py::DuckDBCore
+  resource: repo:src/py/vertebra/db/adapters/duckdb/core.py::DuckDBCore
   title: DuckDBCore parameter normalization for Arrow row ingestion
 - id: duckdb-secret
-  resource: src/py/vertebra/db/adapters/duckdb/config.py::DuckDBSecretConfig
+  resource: repo:src/py/vertebra/db/adapters/duckdb/config.py::DuckDBSecretConfig
   title: Cloud-agnostic DuckDB CREATE SECRET declaration
 - id: duckdb-driver
-  resource: src/py/vertebra/db/adapters/duckdb/driver.py::SyncDuckDBDriver
+  resource: repo:src/py/vertebra/db/adapters/duckdb/driver.py::SyncDuckDBDriver
   title: DuckDB driver HTTP 401/403 regex invalidation and startup cleanup
 - id: ci-workflow
-  resource: .github/workflows/ci.yml
+  resource: repo:.github/workflows/ci.yml
   title: Non-blocking conformance-oracle job and test-db-conformance matrix
 - id: datafusion-core
-  resource: src/py/vertebra/db/adapters/datafusion/core.py::DataFusionCore
+  resource: repo:src/py/vertebra/db/adapters/datafusion/core.py::DataFusionCore
   title: DataFusion session builder, source registration, and planner helpers
 - id: entra-auth
-  resource: src/py/vertebra/db/driver/_entra_auth.py::AzureEntraTokenProvider
+  resource: repo:src/py/vertebra/db/driver/_entra_auth.py::AzureEntraTokenProvider
   title: Azure Entra ID database token provider and PostgreSQL/MySQL default scope wiring
 - id: gcp-wif
-  resource: src/rs/vertebra-core/src/gcp_auth/source.rs::parse_external_account_json
+  resource: repo:src/rs/vertebra-core/src/gcp_auth/source.rs::parse_external_account_json
   title: Google Cloud external_account workload identity federation parser and restrictions
 - id: mssql-entra
-  resource: src/py/vertebra/db/adapters/mssql/config.py::MSSQLConfig
+  resource: repo:src/py/vertebra/db/adapters/mssql/config.py::MSSQLConfig
   title: SQL Server AZURE_MSSQL_SCOPE normalization and set_aad_token reconnect override behavior
 - id: driver-stubs
-  resource: src/py/vertebra/_bigquery.pyi::BigQueryQueryResult
+  resource: repo:src/py/vertebra/_bigquery.pyi::BigQueryQueryResult
   title: Native driver stub TypedDict shapes and type_check_only stubtest contract
 - id: crdb-alloydb
-  resource: src/rs/vertebra-postgres/src/session/connection_tx.rs::PostgresConnection::reset_for_pool_return
+  resource: repo:src/rs/vertebra-postgres/src/session/connection_tx.rs::PostgresConnection.reset_for_pool_return
   title: CockroachDB RESET ALL / cockroach_restart and AlloyDB v1beta/v1alpha fallback wire contracts
 - id: queue-store-protocol
-  resource: src/py/vertebra/db/driver/capabilities.py::AsyncQueueStore
+  resource: repo:src/py/vertebra/db/driver/capabilities.py::AsyncQueueStore
   title: Extended AsyncQueueStore and SyncQueueStore runtime-checkable protocol contract
 - id: oracle-queue
-  resource: src/py/vertebra/db/adapters/oracle/queue.py::AsyncOracleQueueStore
+  resource: repo:src/py/vertebra/db/adapters/oracle/queue.py::AsyncOracleQueueStore
   title: Oracle queue store extended capabilities and named-bind MERGE/JSON_VALUE queries
 - id: spanner-queue
-  resource: src/py/vertebra/db/adapters/spanner/queue.py::AsyncSpannerQueueStore
+  resource: repo:src/py/vertebra/db/adapters/spanner/queue.py::AsyncSpannerQueueStore
   title: Spanner queue store extended capabilities and transactional reservation checks
 - id: aws-azure-rs-dialers
-  resource: src/rs/vertebra-db/src/dialer.rs::AwsRdsDialer
+  resource: repo:src/rs/vertebra-db/src/dialer.rs::AwsRdsDialer
   title: Native AWS RDS, Aurora DSQL, and Azure Entra endpoint dialer metadata and RDS Root CA bundle
 - id: aws-sigv4-auth
-  resource: src/py/vertebra/db/driver/_aws_auth.py::AWSRDSIAMTokenProvider
+  resource: repo:src/py/vertebra/db/driver/_aws_auth.py::AWSRDSIAMTokenProvider
   title: Ambient AWS RDS and Aurora DSQL SigV4 credential chains and temporary credential expiry clamping
 - id: py-aws-azure-dialers
-  resource: src/py/vertebra/db/dialer/aws.py::SyncAWSRDSDialer
+  resource: repo:src/py/vertebra/db/dialer/aws.py::SyncAWSRDSDialer
   title: Python sync and async AWS RDS, Aurora DSQL, and Azure Entra TLS dialers
 - id: pg-mysql-cloud-tls
-  resource: src/py/vertebra/db/adapters/postgres/options.py::build_native_client_options
+  resource: repo:src/py/vertebra/db/adapters/postgres/options.py::build_native_client_options
   title: PostgreSQL and MySQL Azure Entra default scopes, bundled RDS Root CA attachment, and remote TLS enforcement
 - id: cargo-release-profile
-  resource: src/rs/Cargo.toml
+  resource: repo:src/rs/Cargo.toml
   title: Rust workspace release profile with panic = "unwind" for PyO3 PanicException safety
 - id: arrow-cursor-ipc
-  resource: src/rs/vertebra-py/src/db/cursor.rs::ArrowCursor
+  resource: repo:src/rs/vertebra-py/src/db/cursor.rs::ArrowCursor
   title: Single-pass CompiledIpcLayout validation, overflow guards, cached validation flag, and to_pylist signal checks
 - id: bench-arrow-ipc
-  resource: tools/benchmarks/micro.py::benchmark_arrow_ipc_stream
+  resource: repo:tools/benchmarks/micro.py::benchmark_arrow_ipc_stream
   title: Arrow IPC stream open and single-pass iteration microbenchmark
 - id: bench-sql-check
-  resource: tools/benchmarks/adapters/sql/comparators.py::check_report_against_comparators
+  resource: repo:tools/benchmarks/adapters/sql/comparators.py::check_report_against_comparators
   title: Adapter benchmark comparator check and allow-list enforcement
 - id: driver-common
-  resource: src/py/vertebra/db/driver/_common.py::CommonDriverMixin
+  resource: repo:src/py/vertebra/db/driver/_common.py::CommonDriverMixin
   title: Shared driver base mixin, build_dialer_driver, and normalize_tls_profile helpers
 - id: gcp-driver-helpers
-  resource: src/py/vertebra/db/driver/_gcp.py::hydrate_query_rows
+  resource: repo:src/py/vertebra/db/driver/_gcp.py::hydrate_query_rows
   title: Shared Google Cloud BigQuery and Spanner row hydration, Arrow capsule proxy, and tool helpers
 - id: resp-driver-base
-  resource: src/py/vertebra/db/driver/_resp_driver.py::_RESPDriverBase
+  resource: repo:src/py/vertebra/db/driver/_resp_driver.py::_RESPDriverBase
   title: Shared synchronous and asynchronous RESP driver bases for Redis and Valkey
 - id: resp-notify-base
-  resource: src/py/vertebra/db/driver/_resp_notify.py::_SyncRESPNotificationSource
+  resource: repo:src/py/vertebra/db/driver/_resp_notify.py::_SyncRESPNotificationSource
   title: Shared RESP notification source bases and strict payload hydration
 - id: queue-rows
-  resource: src/py/vertebra/db/driver/_queue_rows.py::row_to_reservation
+  resource: repo:src/py/vertebra/db/driver/_queue_rows.py::row_to_reservation
   title: Shared SQL queue row decoding, header serialization, and table identifier helpers
 - id: oracle-core
-  resource: src/py/vertebra/db/adapters/oracle/core.py::OracleCore
+  resource: repo:src/py/vertebra/db/adapters/oracle/core.py::OracleCore
   title: Oracle native codec bindings (TNS, TTC session attributes, VECTOR, and OSON)
 - id: mssql-core
-  resource: src/py/vertebra/db/adapters/mssql/core.py::MSSQLCore
+  resource: repo:src/py/vertebra/db/adapters/mssql/core.py::MSSQLCore
   title: MSSQL native placeholder rewriter binding
 - id: pg-core
-  resource: src/py/vertebra/db/adapters/postgres/core.py::PostgreSQLCore
+  resource: repo:src/py/vertebra/db/adapters/postgres/core.py::PostgreSQLCore
   title: PostgreSQL native JSONB and PGCOPY codec bindings
 ---
 
@@ -256,7 +256,7 @@ Comparatorless async timings: Spanner `2.52 ms`, BigQuery `54.34 ms`, PostgreSQL
 [^gcp-wif]: `src/rs/vertebra-core/src/gcp_auth/source.rs::parse_external_account_json` — Google Cloud `external_account` workload identity federation parser and restrictions.
 [^mssql-entra]: `src/py/vertebra/db/adapters/mssql/config.py::MSSQLConfig` — SQL Server `AZURE_MSSQL_SCOPE` normalization and `set_aad_token` reconnect override behavior.
 [^driver-stubs]: `src/py/vertebra/_bigquery.pyi::BigQueryQueryResult` — Stub-only `@type_check_only` `TypedDict` shapes in `_bigquery.pyi` and `_spanner.pyi`.
-[^crdb-alloydb]: `src/rs/vertebra-postgres/src/session/connection_tx.rs::PostgresConnection::reset_for_pool_return` — CockroachDB `RESET ALL` / `cockroach_restart` and AlloyDB `v1beta`/`v1alpha` fallback wire contracts.
+[^crdb-alloydb]: `src/rs/vertebra-postgres/src/session/connection_tx.rs::PostgresConnection.reset_for_pool_return` — CockroachDB `RESET ALL` / `cockroach_restart` and AlloyDB `v1beta`/`v1alpha` fallback wire contracts.
 [^oracle-queue]: `src/py/vertebra/db/adapters/oracle/queue.py::AsyncOracleQueueStore` — Extended Oracle queue store methods, `JSON_VALUE` key lookups, and forever-safe `vertebra_queue_unique_keys` cleanup.
 [^spanner-queue]: `src/py/vertebra/db/adapters/spanner/queue.py::AsyncSpannerQueueStore` — Extended Spanner queue store methods across GoogleSQL and Spangres dialects with transactional `reserve_identity` and `cleanup_terminal`.
 [^aws-azure-rs-dialers]: `src/rs/vertebra-db/src/dialer.rs::AwsRdsDialer` — Native AWS RDS, Aurora DSQL, and Azure Entra dialer metadata, SigV4 token signing, and bundled AWS RDS Root CAs.

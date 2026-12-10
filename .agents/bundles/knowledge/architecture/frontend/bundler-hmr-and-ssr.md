@@ -30,55 +30,55 @@ verified:
     commit: 067fa901
 sources:
   - id: src-vertebra-bundler-src-lib-rs
-    resource: src/rs/vertebra-bundler/src/lib.rs
+    resource: repo:src/rs/vertebra-bundler/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-bundler/src/lib.rs)"
   - id: src-vertebra-bundler-src-bundler-rs
-    resource: src/rs/vertebra-bundler/src/bundler.rs
+    resource: repo:src/rs/vertebra-bundler/src/bundler.rs
     title: "Rust implementation module (src/rs/vertebra-bundler/src/bundler.rs)"
   - id: src-vertebra-bundler-src-config-rs
-    resource: src/rs/vertebra-bundler/src/config.rs
+    resource: repo:src/rs/vertebra-bundler/src/config.rs
     title: "Rust implementation module (src/rs/vertebra-bundler/src/config.rs)"
   - id: src-vertebra-bundler-src-css-rs
-    resource: src/rs/vertebra-bundler/src/css.rs
+    resource: repo:src/rs/vertebra-bundler/src/css.rs
     title: "Rust implementation module (src/rs/vertebra-bundler/src/css.rs)"
   - id: src-vertebra-bundler-src-hmr-rs
-    resource: src/rs/vertebra-bundler/src/hmr.rs
+    resource: repo:src/rs/vertebra-bundler/src/hmr.rs
     title: "Rust implementation module (src/rs/vertebra-bundler/src/hmr.rs)"
   - id: src-vertebra-bundler-src-ssr-rs
-    resource: src/rs/vertebra-bundler/src/ssr.rs
+    resource: repo:src/rs/vertebra-bundler/src/ssr.rs
     title: "Rust implementation module (src/rs/vertebra-bundler/src/ssr.rs)"
   - id: src-vertebra-bundler-src-declarations-rs
-    resource: src/rs/vertebra-bundler/src/declarations.rs
+    resource: repo:src/rs/vertebra-bundler/src/declarations.rs
     title: "Rust implementation module (src/rs/vertebra-bundler/src/declarations.rs)"
   - id: src-vertebra-bundler-src-errors-rs
-    resource: src/rs/vertebra-bundler/src/errors.rs
+    resource: repo:src/rs/vertebra-bundler/src/errors.rs
     title: "Rust implementation module (src/rs/vertebra-bundler/src/errors.rs)"
   - id: src-bundler-pyi
-    resource: src/py/vertebra/_bundler.pyi
+    resource: repo:src/py/vertebra/_bundler.pyi
     title: "Python implementation module (src/py/vertebra/_bundler.pyi)"
   - id: src-build-orchestrator-py
-    resource: src/py/vertebra/build/_orchestrator.py
+    resource: repo:src/py/vertebra/build/_orchestrator.py
     title: "Python implementation module (src/py/vertebra/build/_orchestrator.py)"
   - id: src-build-config-py
-    resource: src/py/vertebra/build/_config.py
+    resource: repo:src/py/vertebra/build/_config.py
     title: "Python implementation module (src/py/vertebra/build/_config.py)"
   - id: src-build-vite-py
-    resource: src/py/vertebra/build/_vite.py
+    resource: repo:src/py/vertebra/build/_vite.py
     title: "Python implementation module (src/py/vertebra/build/_vite.py)"
   - id: src-build-import-map-py
-    resource: src/py/vertebra/build/_import_map.py
+    resource: repo:src/py/vertebra/build/_import_map.py
     title: "Python implementation module (src/py/vertebra/build/_import_map.py)"
   - id: src-framework-ssr-init-py
-    resource: src/py/vertebra/framework/ssr/__init__.py
+    resource: repo:src/py/vertebra/framework/ssr/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/ssr/__init__.py)"
   - id: src-framework-vite-py
-    resource: src/py/vertebra/framework/vite.py
+    resource: repo:src/py/vertebra/framework/vite.py
     title: "Framework-neutral Vite asset manifest, HMR tags, and @vertebra/client alias helpers"
   - id: src-litestar-vite-plugin-py
-    resource: src/py/vertebra/extensions/litestar/vite/plugin.py
+    resource: repo:src/py/vertebra/extensions/litestar/vite/plugin.py
     title: "Litestar VertebraVitePlugin integration exposing client_aliases"
   - id: src-ts-vite-index-ts
-    resource: src/ts/vertebra-client/src/vite/index.ts
+    resource: repo:src/ts/vertebra-client/src/vite/index.ts
     title: "Vite plugin fetching /__vertebra/manifest.json and polling /__vertebra/types/version"
 ---
 

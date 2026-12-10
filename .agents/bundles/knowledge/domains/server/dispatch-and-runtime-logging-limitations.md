@@ -15,37 +15,37 @@ tags:
 - limitations
 sources:
 - id: vtb-dispatch
-  resource: src/py/vertebra/server/_dispatch.py::dispatch_batch
+  resource: repo:src/py/vertebra/server/_dispatch.py::dispatch_batch
   title: Native batch dispatch and exception policy routing
 - id: vtb-handler-spec
-  resource: src/py/vertebra/server/_handler_spec.py::compile_handler_table
+  resource: repo:src/py/vertebra/server/_handler_spec.py::compile_handler_table
   title: Handler spec compilation and pre-merged route exception contexts
 - id: vtb-guards
-  resource: src/py/vertebra/server/_guards.py::_GuardPlan
+  resource: repo:src/py/vertebra/server/_guards.py::_GuardPlan
   title: Precompiled guard plans and security context resolution
 - id: vtb-responses
-  resource: src/py/vertebra/server/_responses.py::_await_async_item
+  resource: repo:src/py/vertebra/server/_responses.py::_await_async_item
   title: Async response completion, _guard_native_coro, and before_send predicate
 - id: vtb-worker
-  resource: src/py/vertebra/server/worker.py::Worker._process_native_batch
+  resource: repo:src/py/vertebra/server/worker.py::Worker._process_native_batch
   title: Worker native batch loop and exception context wiring
 - id: vtb-dispatch-tests
-  resource: src/py/tests/unit/server/test_dispatch_exceptions_and_guards.py
+  resource: repo:src/py/tests/unit/server/test_dispatch_exceptions_and_guards.py
   title: Guard binding and dispatch exception handling tests
 - id: vtb-http-tls
-  resource: src/rs/vertebra-http/src/tls.rs
+  resource: repo:src/rs/vertebra-http/src/tls.rs
   title: RFC 7239 Forwarded parsing and CompiledProxyHeaders.identity_trusted isolation
 - id: vtb-http-config
-  resource: src/rs/vertebra-http/src/config.rs
+  resource: repo:src/rs/vertebra-http/src/config.rs
   title: CompiledAllowedHosts optional port matching and proxy header configuration
 - id: vtb-http-access-log
-  resource: src/rs/vertebra-http/src/access_log.rs
+  resource: repo:src/rs/vertebra-http/src/access_log.rs
   title: Default obfuscate_cookies set including CSRF, session binding, and inertia flash
 - id: vtb-py-response
-  resource: src/rs/vertebra-py/src/response.rs
+  resource: repo:src/rs/vertebra-py/src/response.rs
   title: RFC 9110 tchar and CTL-free header validation in set_header and append_header
 - id: vtb-middleware-builtin
-  resource: src/py/vertebra/framework/middleware/_builtin.py
+  resource: repo:src/py/vertebra/framework/middleware/_builtin.py
   title: Python Forwarded trust boundary, AllowedHostsMiddleware port matching, and RequestLoggingMiddleware
 ---
 

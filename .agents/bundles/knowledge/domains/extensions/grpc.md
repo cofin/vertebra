@@ -30,40 +30,40 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-core-src-grpc-rs
-    resource: src/rs/vertebra-core/src/grpc.rs
+    resource: repo:src/rs/vertebra-core/src/grpc.rs
     title: "gRPC status, LPM frame, percent-encoding, and timeout codec"
   - id: src-vertebra-py-src-grpc-rs
-    resource: src/rs/vertebra-py/src/grpc.rs::GrpcResponseStream
+    resource: repo:src/rs/vertebra-py/src/grpc.rs::GrpcResponseStream
     title: "GrpcResponseStream and grpc_timeout_seconds"
   - id: src-extensions-grpc-routes-py
-    resource: src/py/vertebra/extensions/grpc/routes.py
+    resource: repo:src/py/vertebra/extensions/grpc/routes.py
     title: "grpc_unary_route and grpc_stream_route"
   - id: src-vertebra-http-src-grpc-rs
-    resource: src/rs/vertebra-http/src/grpc.rs
+    resource: repo:src/rs/vertebra-http/src/grpc.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/grpc.rs)"
   - id: src-extensions-grpc-init-py
-    resource: src/py/vertebra/extensions/grpc/__init__.py
+    resource: repo:src/py/vertebra/extensions/grpc/__init__.py
     title: "Public gRPC package re-export facade (src/py/vertebra/extensions/grpc/__init__.py)"
   - id: src-extensions-grpc-status-py
-    resource: src/py/vertebra/extensions/grpc/status.py
+    resource: repo:src/py/vertebra/extensions/grpc/status.py
     title: "gRPC status codes, errors, context, and method specs (src/py/vertebra/extensions/grpc/status.py)"
   - id: src-extensions-grpc-framing-py
-    resource: src/py/vertebra/extensions/grpc/framing.py
+    resource: repo:src/py/vertebra/extensions/grpc/framing.py
     title: "gRPC LPM framing and status percent-encoding (src/py/vertebra/extensions/grpc/framing.py)"
   - id: src-extensions-grpc-registry-py
-    resource: src/py/vertebra/extensions/grpc/registry.py
+    resource: repo:src/py/vertebra/extensions/grpc/registry.py
     title: "gRPC @grpc_method decorator and GrpcServiceRegistry (src/py/vertebra/extensions/grpc/registry.py)"
   - id: src-extensions-grpc-proto-py
-    resource: src/py/vertebra/extensions/grpc/proto.py
+    resource: repo:src/py/vertebra/extensions/grpc/proto.py
     title: "Protobuf v3 schema generator (src/py/vertebra/extensions/grpc/proto.py)"
   - id: src-extensions-grpc-plugin-py
-    resource: src/py/vertebra/extensions/grpc/plugin.py
+    resource: repo:src/py/vertebra/extensions/grpc/plugin.py
     title: "GrpcPlugin InitPlugin integration (src/py/vertebra/extensions/grpc/plugin.py)"
   - id: src-build-codegen-protobuf-py
-    resource: src/py/vertebra/build/codegen/protobuf.py
+    resource: repo:src/py/vertebra/build/codegen/protobuf.py
     title: "Python implementation module (src/py/vertebra/build/codegen/protobuf.py)"
   - id: src-framework-security-jwks-py
-    resource: src/py/vertebra/framework/security/jwt.py::JWKSVerifier
+    resource: repo:src/py/vertebra/framework/security/jwt.py::JWKSVerifier
     title: "Shared JWKSVerifier for inbound gRPC bearer authentication"
 ---
 

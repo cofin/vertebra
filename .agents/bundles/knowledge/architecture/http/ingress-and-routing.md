@@ -33,70 +33,70 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-http-src-main-rs
-    resource: src/rs/vertebra-http/src/main.rs
+    resource: repo:src/rs/vertebra-http/src/main.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/main.rs)"
   - id: src-vertebra-http-src-server-rs
-    resource: src/rs/vertebra-http/src/server.rs
+    resource: repo:src/rs/vertebra-http/src/server.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/server.rs)"
   - id: src-vertebra-http-src-response-rs
-    resource: src/rs/vertebra-http/src/response.rs
+    resource: repo:src/rs/vertebra-http/src/response.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/response.rs)"
   - id: src-vertebra-http-src-config-rs
-    resource: src/rs/vertebra-http/src/config.rs
+    resource: repo:src/rs/vertebra-http/src/config.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/config.rs)"
   - id: src-vertebra-http-src-routing-rs
-    resource: src/rs/vertebra-http/src/routing.rs
+    resource: repo:src/rs/vertebra-http/src/routing.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/routing.rs)"
   - id: src-vertebra-http-src-cors-rs
-    resource: src/rs/vertebra-http/src/cors.rs
+    resource: repo:src/rs/vertebra-http/src/cors.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/cors.rs)"
   - id: src-vertebra-http-src-compression-rs
-    resource: src/rs/vertebra-http/src/compression.rs
+    resource: repo:src/rs/vertebra-http/src/compression.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/compression.rs)"
   - id: src-vertebra-http-src-assets-rs
-    resource: src/rs/vertebra-http/src/assets.rs
+    resource: repo:src/rs/vertebra-http/src/assets.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/assets.rs)"
   - id: src-vertebra-http-src-tls-rs
-    resource: src/rs/vertebra-http/src/tls.rs
+    resource: repo:src/rs/vertebra-http/src/tls.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/tls.rs)"
   - id: src-vertebra-http-src-hmr-rs
-    resource: src/rs/vertebra-http/src/hmr.rs
+    resource: repo:src/rs/vertebra-http/src/hmr.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/hmr.rs)"
   - id: src-vertebra-http-src-health-rs
-    resource: src/rs/vertebra-http/src/health.rs
+    resource: repo:src/rs/vertebra-http/src/health.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/health.rs)"
   - id: src-vertebra-http-src-payload-rs
-    resource: src/rs/vertebra-http/src/payload.rs
+    resource: repo:src/rs/vertebra-http/src/payload.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/payload.rs)"
   - id: src-vertebra-http-src-multipart-rs
-    resource: src/rs/vertebra-http/src/multipart.rs
+    resource: repo:src/rs/vertebra-http/src/multipart.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/multipart.rs)"
   - id: src-vertebra-http-src-access-log-rs
-    resource: src/rs/vertebra-http/src/access_log.rs
+    resource: repo:src/rs/vertebra-http/src/access_log.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/access_log.rs)"
   - id: src-vertebra-http-src-profile-rs
-    resource: src/rs/vertebra-http/src/profile.rs
+    resource: repo:src/rs/vertebra-http/src/profile.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/profile.rs)"
   - id: src-vertebra-http-src-discovery-rs
-    resource: src/rs/vertebra-http/src/discovery.rs
+    resource: repo:src/rs/vertebra-http/src/discovery.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/discovery.rs)"
   - id: src-vertebra-core-src-router-rs
-    resource: src/rs/vertebra-core/src/router.rs
+    resource: repo:src/rs/vertebra-core/src/router.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/router.rs)"
   - id: src-framework-router-py
-    resource: src/py/vertebra/framework/_router.py
+    resource: repo:src/py/vertebra/framework/_router.py
     title: "Python implementation module (src/py/vertebra/framework/_router.py)"
   - id: src-vertebra-http-src-ws-mount-rs
-    resource: src/rs/vertebra-http/src/ws_mount.rs
+    resource: repo:src/rs/vertebra-http/src/ws_mount.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/ws_mount.rs)"
   - id: src-vertebra-http-src-pubsub-rs
-    resource: src/rs/vertebra-http/src/pubsub.rs
+    resource: repo:src/rs/vertebra-http/src/pubsub.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/pubsub.rs)"
   - id: src-vertebra-http-src-webtransport-rs
-    resource: src/rs/vertebra-http/src/webtransport.rs
+    resource: repo:src/rs/vertebra-http/src/webtransport.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/webtransport.rs)"
   - id: src-vertebra-http-src-zpages-rs
-    resource: src/rs/vertebra-http/src/zpages.rs
+    resource: repo:src/rs/vertebra-http/src/zpages.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/zpages.rs)"
 ---
 

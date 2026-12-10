@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-10T22:36:00Z"
+    commit: 045964f1
   - by: agent:flow-setup
     at: "2026-11-27T22:10:00Z"
     commit: f3b624a2
@@ -27,40 +30,40 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-core-src-buffer-rs
-    resource: src/rs/vertebra-core/src/buffer.rs
+    resource: repo:src/rs/vertebra-core/src/buffer.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/buffer.rs)"
   - id: src-vertebra-core-src-channel-rs
-    resource: src/rs/vertebra-core/src/channel.rs
+    resource: repo:src/rs/vertebra-core/src/channel.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/channel.rs)"
   - id: src-vertebra-core-src-transport-mod-rs
-    resource: src/rs/vertebra-core/src/transport/mod.rs
+    resource: repo:src/rs/vertebra-core/src/transport/mod.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/transport/mod.rs)"
   - id: src-vertebra-core-src-transport-ring-pair-rs
-    resource: src/rs/vertebra-core/src/transport/ring_pair.rs
+    resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs)"
   - id: src-vertebra-core-src-bridge-rs
-    resource: src/rs/vertebra-core/src/bridge.rs
+    resource: repo:src/rs/vertebra-core/src/bridge.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/bridge.rs)"
   - id: src-vertebra-http-src-backpressure-rs
-    resource: src/rs/vertebra-http/src/backpressure.rs
+    resource: repo:src/rs/vertebra-http/src/backpressure.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/backpressure.rs)"
   - id: src-vertebra-http-src-batcher-rs
-    resource: src/rs/vertebra-http/src/batcher.rs
+    resource: repo:src/rs/vertebra-http/src/batcher.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/batcher.rs)"
   - id: src-vertebra-http-src-server-rs
-    resource: src/rs/vertebra-http/src/server.rs
+    resource: repo:src/rs/vertebra-http/src/server.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/server.rs)"
   - id: src-vertebra-http-src-dispatcher-correlation-rs
-    resource: src/rs/vertebra-http/src/dispatcher/correlation.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/correlation.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/correlation.rs)"
   - id: src-vertebra-http-src-dispatcher-shm-rs
-    resource: src/rs/vertebra-http/src/dispatcher/shm.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/shm.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm.rs)"
   - id: src-vertebra-http-src-dispatcher-shm-reader-rs
-    resource: src/rs/vertebra-http/src/dispatcher/shm_reader.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/shm_reader.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm_reader.rs)"
   - id: src-vertebra-http-src-main-rs
-    resource: src/rs/vertebra-http/src/main.rs
+    resource: repo:src/rs/vertebra-http/src/main.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/main.rs)"
 ---
 
@@ -111,7 +114,7 @@ Treat every `SlotHeader::len` read from shared memory as untrusted: clamp it to 
 
 ## Sharded & Lock-Free Hot Paths in `vertebra-http`
 
-- **Collector**: `RequestBatcher::spawn_pool(dispatcher, limit, shard_count, channel_capacity)` ([`batcher.rs`](../../../../../src/rs/vertebra-http/src/batcher.rs)[^src-vertebra-http-src-batcher-rs]) starts one batcher task per shard sized via `compute_batcher_shard_count` (`config.workers.count.clamp(1, 8)` in `Topology::Shm` and `embedded_consumers.clamp(1, 8)` in `Topology::Embedded`), tagging each batcher with `shard_idx: Option<usize>`, maintaining double-buffered `Vec<PendingRequest>` storage (`BatchLimit::default()` = `64`) and reusable `ShmDispatchScratch`, draining bursts via `try_recv()`, and gating `tokio::task::yield_now().await` on `dispatcher.in_flight() > 0 || !rx.is_empty()` so isolated `c=1` requests flush with zero yield delay.
+- **Collector**: `RequestBatcher::spawn_pool(dispatcher, limit, shard_count, channel_capacity)` ([`batcher.rs`](../../../../../src/rs/vertebra-http/src/batcher.rs)[^src-vertebra-http-src-batcher-rs]) starts one batcher task per shard sized via `compute_batcher_shard_count` (`config.workers.count.clamp(1, 8)` in `Topology::Shm` and `embedded_consumers.clamp(1, 8)` in `Topology::Embedded`), tagging each batcher with `shard_idx: Option<usize>`, maintaining double-buffered `Vec<PendingRequest>` storage (`BatchLimit::default()` = `64`) and reusable `ShmDispatchScratch`, draining bursts via `try_recv()`, and gating `tokio::task::yield_now().await` on `!rx.is_empty() || rx.capacity() < rx.max_capacity()` (queued items or a sender holding a reserved permit, never on in-flight count) so isolated `c=1` requests flush with zero yield delay.
 - **Correlation & 1:1 Shard-Sticky SHM Routing**: `ShmDispatcher::new` ([`dispatcher/shm.rs`](../../../../../src/rs/vertebra-http/src/dispatcher/shm.rs)[^src-vertebra-http-src-dispatcher-shm-rs]) splits `max_inflight` across 8 `Mutex<InFlightRequests>` shards (`(generation << 32) | (slot << 8) | shard` ABA-safe keys), binds each `RequestBatcher` shard `i` to home worker `i % worker_count` and correlation shard `worker_idx & SHM_CORRELATION_MASK` (sticking to the warm MRU worker when `prev_active == 0` and spilling to the least-loaded healthy worker when `home` is unhealthy, full, or `in_flight > 64`), and releases the shard `Mutex` *before* calling `oneshot::Sender::send`. [`ResponseReaderRegistry`](../../../../../src/rs/vertebra-http/src/dispatcher/shm_reader.rs)[^src-vertebra-http-src-dispatcher-shm-reader-rs] isolates slow streams via per-stream `StreamPumpTable` pumps so one stalled client cannot block a worker's response ring.
 - **Lock-Free Admission & Circuit Breaker**: [`BackpressureController`](../../../../../src/rs/vertebra-http/src/backpressure.rs)[^src-vertebra-http-src-backpressure-rs] issues borrowed zero-`Arc` `AdmissionPermit`s, enforces `SeqCst` ordering between `in_flight` and `queue_depth`, and tracks failure thresholds with a 4-shard × 16-bucket cache-line-padded atomic sliding window (`[[CacheLine<AtomicU64>; 16]; 4]`) driven by `CLOCK_MONOTONIC_COARSE` on Linux.
 - **Bounded Stream Channels**: `ResponseStreamRegistry` (`src/rs/vertebra-http/src/dispatcher/streams.rs`, `64`-frame default capacity) manages ordered streaming response channels separate from `InFlightRequests`.

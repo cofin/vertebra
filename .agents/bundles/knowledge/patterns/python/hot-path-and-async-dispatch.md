@@ -39,85 +39,85 @@ verified:
     commit: f741701
 sources:
   - id: src-server-worker-py
-    resource: src/py/vertebra/server/worker.py
+    resource: repo:src/py/vertebra/server/worker.py
     title: "Python implementation module (src/py/vertebra/server/worker.py)"
   - id: src-server-dispatch-py
-    resource: src/py/vertebra/server/_dispatch.py
+    resource: repo:src/py/vertebra/server/_dispatch.py
     title: "Batch partitioning and dispatch execution (src/py/vertebra/server/_dispatch.py)"
   - id: src-server-handler-spec-py
-    resource: src/py/vertebra/server/_handler_spec.py
+    resource: repo:src/py/vertebra/server/_handler_spec.py
     title: "HandlerSpec compilation and specialized invoker builders (src/py/vertebra/server/_handler_spec.py)"
   - id: src-server-responses-py
-    resource: src/py/vertebra/server/_responses.py
+    resource: repo:src/py/vertebra/server/_responses.py
     title: "Response coercion, streaming, async completion, and worker executor lifecycle (src/py/vertebra/server/_responses.py)"
   - id: src-framework-params-request-py
-    resource: src/py/vertebra/framework/params/_request.py
+    resource: repo:src/py/vertebra/framework/params/_request.py
     title: "One-shot RequestParams compiler (src/py/vertebra/framework/params/_request.py)"
   - id: src-framework-di-context-py
-    resource: src/py/vertebra/framework/di/_context.py
+    resource: repo:src/py/vertebra/framework/di/_context.py
     title: "DIContext scoped resolution and solve_sync_fast (src/py/vertebra/framework/di/_context.py)"
   - id: src-framework-stores-py
-    resource: src/py/vertebra/framework/stores.py
+    resource: repo:src/py/vertebra/framework/stores.py
     title: "Lazy Litestar and Redis/Valkey key-value store registrations (src/py/vertebra/framework/stores.py)"
   - id: src-framework-app-py
-    resource: src/py/vertebra/framework/_app.py
+    resource: repo:src/py/vertebra/framework/_app.py
     title: "Vertebra application container, deferred offload/mount imports, and slotted State (src/py/vertebra/framework/_app.py)"
   - id: src-framework-live-py
-    resource: src/py/vertebra/framework/live.py
+    resource: repo:src/py/vertebra/framework/live.py
     title: "Slotted LiveState and HLC containers (src/py/vertebra/framework/live.py)"
   - id: src-framework-security-principal-py
-    resource: src/py/vertebra/framework/security/_principal.py
+    resource: repo:src/py/vertebra/framework/security/_principal.py
     title: "Acyclic frozen gc=False security value objects (src/py/vertebra/framework/security/_principal.py)"
   - id: src-utils-serializers-json-py
-    resource: src/py/vertebra/utils/serializers/_json.py
+    resource: repo:src/py/vertebra/utils/serializers/_json.py
     title: "Lock-free copy-on-write JSON typed decoder and custom encoder caches (src/py/vertebra/utils/serializers/_json.py)"
   - id: src-utils-serializers-msgpack-py
-    resource: src/py/vertebra/utils/serializers/_msgpack.py
+    resource: repo:src/py/vertebra/utils/serializers/_msgpack.py
     title: "Lock-free copy-on-write MsgPack typed decoder cache (src/py/vertebra/utils/serializers/_msgpack.py)"
   - id: src-cache-memory-py
-    resource: src/py/vertebra/cache/_memory.py
+    resource: repo:src/py/vertebra/cache/_memory.py
     title: "MemoryCache Lock, in-place entry updates, and conditional clock skipping (src/py/vertebra/cache/_memory.py)"
   - id: src-server-loops-py
-    resource: src/py/vertebra/server/_loops.py
+    resource: repo:src/py/vertebra/server/_loops.py
     title: "Python implementation module (src/py/vertebra/server/_loops.py)"
   - id: src-server-fastpath-py
-    resource: src/py/vertebra/server/_fastpath.py
+    resource: repo:src/py/vertebra/server/_fastpath.py
     title: "Python implementation module (src/py/vertebra/server/_fastpath.py)"
   - id: src-server-fastpath-core-py
-    resource: src/py/vertebra/server/_fastpath_core.py
+    resource: repo:src/py/vertebra/server/_fastpath_core.py
     title: "Shared RouteDispatchProvider registry and direct route compilation core (src/py/vertebra/server/_fastpath_core.py)"
   - id: src-server-asgi-runner-py
-    resource: src/py/vertebra/server/_asgi/_runner.py
+    resource: repo:src/py/vertebra/server/_asgi/_runner.py
     title: "Python implementation module (src/py/vertebra/server/_asgi/_runner.py)"
   - id: src-server-rsgi-adapter-py
-    resource: src/py/vertebra/server/_rsgi/_adapter.py
+    resource: repo:src/py/vertebra/server/_rsgi/_adapter.py
     title: "Python implementation module (src/py/vertebra/server/_rsgi/_adapter.py)"
   - id: src-server-wsgi-adapter-py
-    resource: src/py/vertebra/server/_wsgi/_adapter.py
+    resource: repo:src/py/vertebra/server/_wsgi/_adapter.py
     title: "Python implementation module (src/py/vertebra/server/_wsgi/_adapter.py)"
   - id: src-utils-sync-tools-py
-    resource: src/py/vertebra/utils/sync_tools.py
+    resource: repo:src/py/vertebra/utils/sync_tools.py
     title: "Python implementation module (src/py/vertebra/utils/sync_tools.py)"
   - id: src-extensions-litestar-fastpath-py
-    resource: src/py/vertebra/extensions/litestar/fastpath.py
+    resource: repo:src/py/vertebra/extensions/litestar/fastpath.py
     title: "Python implementation module (src/py/vertebra/extensions/litestar/fastpath.py)"
   - id: src-extensions-litestar-direct-plan-py
-    resource: src/py/vertebra/extensions/litestar/_direct_plan.py
+    resource: repo:src/py/vertebra/extensions/litestar/_direct_plan.py
     title: "Litestar direct signature plan compilation and execution (src/py/vertebra/extensions/litestar/_direct_plan.py)"
   - id: src-extensions-web-fastpath-base-py
-    resource: src/py/vertebra/extensions/_web/fastpath_base.py
+    resource: repo:src/py/vertebra/extensions/_web/fastpath_base.py
     title: "Shared ASGI DirectRouteDispatcher base class (src/py/vertebra/extensions/_web/fastpath_base.py)"
   - id: src-extensions-web-wsgi-fastpath-py
-    resource: src/py/vertebra/extensions/_web/wsgi_fastpath.py
+    resource: repo:src/py/vertebra/extensions/_web/wsgi_fastpath.py
     title: "Shared WSGI/ASGI DirectRouteDispatcher base class (src/py/vertebra/extensions/_web/wsgi_fastpath.py)"
   - id: src-agent-core-context-py
-    resource: src/py/vertebra/agent/core/context.py::enter_request_task
+    resource: repo:src/py/vertebra/agent/core/context.py::enter_request_task
     title: "Task entry before agent context binding on the native eager path"
   - id: src-vertebra-py-src-asgi-rs
-    resource: src/rs/vertebra-py/src/asgi/batch.rs::drive_native_batch
+    resource: repo:src/rs/vertebra-py/src/asgi/batch.rs::drive_native_batch
     title: "Eager native coroutine stepping with PyIter_Send"
   - id: src-vertebra-py-src-request-rs
-    resource: src/rs/vertebra-py/src/request.rs
+    resource: repo:src/rs/vertebra-py/src/request.rs
     title: "Rust Request PyO3 binding and direct Request::body access (src/rs/vertebra-py/src/request.rs)"
 ---
 

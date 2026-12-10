@@ -32,94 +32,94 @@ verified:
   commit: 18baadcd
 sources:
 - id: core-gcp-auth
-  resource: src/rs/vertebra-core/src/gcp_auth/mod.rs
+  resource: repo:src/rs/vertebra-core/src/gcp_auth/mod.rs
   title: Shared Rust GCP OAuth2 token cache and capsule name
 - id: core-gcp-identity
-  resource: src/rs/vertebra-core/src/gcp_identity.rs
+  resource: repo:src/rs/vertebra-core/src/gcp_identity.rs
   title: Audience-scoped GCP OIDC ID token cache
 - id: py-gcp-auth
-  resource: src/rs/vertebra-py/src/gcp_auth.rs
+  resource: repo:src/rs/vertebra-py/src/gcp_auth.rs
   title: PyO3 GCP token cache bindings in vertebra._vertebra
 - id: py-gcp-identity
-  resource: src/rs/vertebra-py/src/gcp_identity.rs
+  resource: repo:src/rs/vertebra-py/src/gcp_identity.rs
   title: PyO3 GCP OIDC ID token cache bindings in vertebra._vertebra
 - id: storage-lib
-  resource: src/rs/vertebra-storage/src/lib.rs
+  resource: repo:src/rs/vertebra-storage/src/lib.rs
   title: PyO3 module bindings, buffer extraction, and error mapping for vertebra._storage
 - id: storage-store
-  resource: src/rs/vertebra-storage/src/store/engine.rs
+  resource: repo:src/rs/vertebra-storage/src/store/engine.rs
   title: ObjectStoreEngine, GCS compose, file transfers, and HTTP clients
 - id: storage-gcp-auth
-  resource: src/rs/vertebra-storage/src/gcp_auth.rs
+  resource: repo:src/rs/vertebra-storage/src/gcp_auth.rs
   title: RefreshingGcpCredentialProvider over vertebra_core::gcp_auth
 - id: storage-oci
-  resource: src/rs/vertebra-storage/src/oci.rs
+  resource: repo:src/rs/vertebra-storage/src/oci.rs
   title: Streaming OCI REST v2 ObjectStore and PAR support
 - id: storage-r2
-  resource: src/rs/vertebra-storage/src/r2.rs
+  resource: repo:src/rs/vertebra-storage/src/r2.rs
   title: Cloudflare R2 uniform multipart chunking
 - id: storage-signing
-  resource: src/rs/vertebra-storage/src/signing.rs
+  resource: repo:src/rs/vertebra-storage/src/signing.rs
   title: Multicloud URL and header signing with pooled IAM clients
 - id: storage-pyi
-  resource: src/py/vertebra/_storage.pyi
+  resource: repo:src/py/vertebra/_storage.pyi
   title: Type stubs for vertebra._storage
 - id: py-store
-  resource: src/py/vertebra/storage/_store.py
+  resource: repo:src/py/vertebra/storage/_store.py
   title: SyncObjectStore and AsyncObjectStore facades
 - id: py-signing
-  resource: src/py/vertebra/storage/_signing.py
+  resource: repo:src/py/vertebra/storage/_signing.py
   title: SigningConfig and _ObjectStoreSigner multicloud presigning bridge
 - id: py-config
-  resource: src/py/vertebra/storage/_config.py
+  resource: repo:src/py/vertebra/storage/_config.py
   title: Provider storage config structs, ObjectMeta, PutResult, and ArtifactReference
 - id: py-files
-  resource: src/py/vertebra/storage/_files.py
+  resource: repo:src/py/vertebra/storage/_files.py
   title: SyncReadableFile, AsyncReadableFile, SyncWritableFile, and AsyncWritableFile
 - id: py-secrets
-  resource: src/py/vertebra/storage/_secrets.py
+  resource: repo:src/py/vertebra/storage/_secrets.py
   title: SyncGcsBearerSecretProvider and AsyncGcsBearerSecretProvider for DuckDB GCS rotation
 - id: py-streaming
-  resource: src/py/vertebra/storage/_streaming.py
+  resource: repo:src/py/vertebra/storage/_streaming.py
   title: StreamingStorageResponse and byte-range parsing
 - id: py-arrow
-  resource: src/py/vertebra/storage/_arrow.py
+  resource: repo:src/py/vertebra/storage/_arrow.py
   title: Demand-driven Arrow and Parquet codec bridge
 - id: py-typing
-  resource: src/py/vertebra/_typing.py
+  resource: repo:src/py/vertebra/_typing.py
   title: PreconditionError and IntegrityError definitions
 - id: db-arrow
-  resource: src/py/vertebra/db/arrow.py
+  resource: repo:src/py/vertebra/db/arrow.py
   title: ArrowCursor and zero-copy read_arrow_shm
 - id: core-notify
-  resource: src/rs/vertebra-core/src/notify.rs
+  resource: repo:src/rs/vertebra-core/src/notify.rs
   title: Native Notifier event-loop completion wakeups
 - id: ext-litestar-store
-  resource: src/py/vertebra/extensions/litestar/store.py
+  resource: repo:src/py/vertebra/extensions/litestar/store.py
   title: Persistent Litestar Store and confined async filesystem
 - id: ext-alchemy-storage
-  resource: src/py/vertebra/extensions/alchemy/storage.py
+  resource: repo:src/py/vertebra/extensions/alchemy/storage.py
   title: Advanced Alchemy StorageBackend adapter
 - id: ext-sqlspec-storage
-  resource: src/py/vertebra/extensions/sqlspec/storage.py
+  resource: repo:src/py/vertebra/extensions/sqlspec/storage.py
   title: SQLSpec ObjectStoreProtocol adapter
 - id: ext-django-storage
-  resource: src/py/vertebra/extensions/django/storage.py
+  resource: repo:src/py/vertebra/extensions/django/storage.py
   title: Deconstructible Django Storage with native readers
 - id: tests-storage-engine
-  resource: src/rs/vertebra-storage/tests/it/main.rs
+  resource: repo:src/rs/vertebra-storage/tests/it/main.rs
   title: Rust integration tests for vertebra-storage
 - id: tests-storage-core
-  resource: src/py/tests/unit/storage/test_storage_core_and_ranges.py
+  resource: repo:src/py/tests/unit/storage/test_storage_core_and_ranges.py
   title: Python core CRUD, range, and conditional check tests
 - id: tests-storage-arrow
-  resource: src/py/tests/unit/storage/test_storage_arrow_and_streaming.py
+  resource: repo:src/py/tests/unit/storage/test_storage_arrow_and_streaming.py
   title: Python Arrow, Parquet, IPC streaming, and buffered reader/writer tests
 - id: tests-storage-bulk
-  resource: src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py
+  resource: repo:src/py/tests/unit/storage/test_storage_bulk_checksums_and_backends.py
   title: Python bulk transfer, multipart, checksum, and backend wiring tests
 - id: verify-storage-wheel
-  resource: tools/scripts/verify_wheels.py::main
+  resource: repo:tools/scripts/verify_wheels.py::main
   title: Table-driven companion and standalone wheel isolation verifier
 ---
 

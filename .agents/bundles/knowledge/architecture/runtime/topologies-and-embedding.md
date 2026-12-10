@@ -24,34 +24,34 @@ verified:
     commit: 067fa901
 sources:
   - id: src-vertebra-http-src-main-rs
-    resource: src/rs/vertebra-http/src/main.rs
+    resource: repo:src/rs/vertebra-http/src/main.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/main.rs)"
   - id: src-vertebra-http-src-config-rs
-    resource: src/rs/vertebra-http/src/config.rs
+    resource: repo:src/rs/vertebra-http/src/config.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/config.rs)"
   - id: src-vertebra-http-src-server-rs
-    resource: src/rs/vertebra-http/src/server.rs
+    resource: repo:src/rs/vertebra-http/src/server.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/server.rs)"
   - id: src-vertebra-http-src-workers-factory-rs
-    resource: src/rs/vertebra-http/src/workers/factory.rs
+    resource: repo:src/rs/vertebra-http/src/workers/factory.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/workers/factory.rs)"
   - id: src-vertebra-py-src-lib-rs
-    resource: src/rs/vertebra-py/src/lib.rs
+    resource: repo:src/rs/vertebra-py/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/lib.rs)"
   - id: src-vertebra-py-src-transport-rs
-    resource: src/rs/vertebra-py/src/transport.rs
+    resource: repo:src/rs/vertebra-py/src/transport.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/transport.rs)"
   - id: src-server-worker-py
-    resource: src/py/vertebra/server/worker.py
+    resource: repo:src/py/vertebra/server/worker.py
     title: "Python implementation module (src/py/vertebra/server/worker.py)"
   - id: src-supervisor-worker-py
-    resource: src/py/vertebra/supervisor/_worker.py
+    resource: repo:src/py/vertebra/supervisor/_worker.py
     title: "Python implementation module (src/py/vertebra/supervisor/_worker.py)"
   - id: src-cli-launch-py
-    resource: src/py/vertebra/cli/_launch.py
+    resource: repo:src/py/vertebra/cli/_launch.py
     title: "Python implementation module (src/py/vertebra/cli/_launch.py)"
   - id: src-cli-run-py
-    resource: src/py/vertebra/cli/run.py
+    resource: repo:src/py/vertebra/cli/run.py
     title: "Python implementation module (src/py/vertebra/cli/run.py)"
 ---
 

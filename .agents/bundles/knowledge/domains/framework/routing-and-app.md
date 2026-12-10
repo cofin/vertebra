@@ -27,67 +27,67 @@ verified:
     commit: 067fa901
 sources:
   - id: src-init-py
-    resource: src/py/vertebra/__init__.py
+    resource: repo:src/py/vertebra/__init__.py
     title: "Python implementation module (src/py/vertebra/__init__.py)"
   - id: src-framework-init-py
-    resource: src/py/vertebra/framework/__init__.py
+    resource: repo:src/py/vertebra/framework/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/__init__.py)"
   - id: src-framework-app-py
-    resource: src/py/vertebra/framework/_app.py
+    resource: repo:src/py/vertebra/framework/_app.py
     title: "Python implementation module (src/py/vertebra/framework/_app.py)"
   - id: src-framework-config-py
-    resource: src/py/vertebra/framework/_config.py
+    resource: repo:src/py/vertebra/framework/_config.py
     title: "Python implementation module (src/py/vertebra/framework/_config.py)"
   - id: src-framework-plugins-py
-    resource: src/py/vertebra/framework/_plugins.py
+    resource: repo:src/py/vertebra/framework/_plugins.py
     title: "Python implementation module (src/py/vertebra/framework/_plugins.py)"
   - id: src-framework-router-py
-    resource: src/py/vertebra/framework/_router.py
+    resource: repo:src/py/vertebra/framework/_router.py
     title: "Python implementation module (src/py/vertebra/framework/_router.py)"
   - id: src-framework-exceptions-py
-    resource: src/py/vertebra/framework/_exceptions.py
+    resource: repo:src/py/vertebra/framework/_exceptions.py
     title: "HTTP and WebSocket exception hierarchy, handler lookup, and error response builders (src/py/vertebra/framework/_exceptions.py)"
   - id: src-framework-problem-details-py
-    resource: src/py/vertebra/framework/problem_details.py
+    resource: repo:src/py/vertebra/framework/problem_details.py
     title: "RFC 9457 Problem Details exception, configuration, and InitPlugin (src/py/vertebra/framework/problem_details.py)"
   - id: src-framework-static-py
-    resource: src/py/vertebra/framework/static.py
+    resource: repo:src/py/vertebra/framework/static.py
     title: "Native StaticFilesConfig, StaticFilesPlugin, SPAConfig, and SPAPlugin with Rust offload and fallback middleware (src/py/vertebra/framework/static.py)"
   - id: src-framework-di-init-py
-    resource: src/py/vertebra/framework/di/__init__.py
+    resource: repo:src/py/vertebra/framework/di/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/di/__init__.py)"
   - id: src-framework-params-init-py
-    resource: src/py/vertebra/framework/params/__init__.py
+    resource: repo:src/py/vertebra/framework/params/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/params/__init__.py)"
   - id: src-framework-welcome-py
-    resource: src/py/vertebra/framework/_welcome.py
+    resource: repo:src/py/vertebra/framework/_welcome.py
     title: "Python implementation module (src/py/vertebra/framework/_welcome.py)"
   - id: src-framework-welcome-html
-    resource: src/py/vertebra/framework/assets/welcome.html
+    resource: repo:src/py/vertebra/framework/assets/welcome.html
     title: "Development welcome HTML5 template (src/py/vertebra/framework/assets/welcome.html)"
   - id: src-framework-welcome-css
-    resource: src/py/vertebra/framework/assets/welcome.css
+    resource: repo:src/py/vertebra/framework/assets/welcome.css
     title: "Development welcome stylesheet (src/py/vertebra/framework/assets/welcome.css)"
   - id: src-framework-inertia-init-py
-    resource: src/py/vertebra/framework/inertia/__init__.py
+    resource: repo:src/py/vertebra/framework/inertia/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/inertia/__init__.py)"
   - id: src-utils-serializers-json-py
-    resource: src/py/vertebra/utils/serializers/_json.py
+    resource: repo:src/py/vertebra/utils/serializers/_json.py
     title: "Python implementation module (src/py/vertebra/utils/serializers/_json.py)"
   - id: src-utils-serializers-msgpack-py
-    resource: src/py/vertebra/utils/serializers/_msgpack.py
+    resource: repo:src/py/vertebra/utils/serializers/_msgpack.py
     title: "Python implementation module (src/py/vertebra/utils/serializers/_msgpack.py)"
   - id: src-utils-module-loader-py
-    resource: src/py/vertebra/utils/module_loader.py
+    resource: repo:src/py/vertebra/utils/module_loader.py
     title: "Python implementation module (src/py/vertebra/utils/module_loader.py)"
   - id: src-typing-py
-    resource: src/py/vertebra/typing.py
+    resource: repo:src/py/vertebra/typing.py
     title: "Python implementation module (src/py/vertebra/typing.py)"
   - id: src-vertebra-py-src-request-rs
-    resource: src/rs/vertebra-py/src/request.rs
+    resource: repo:src/rs/vertebra-py/src/request.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/request.rs)"
   - id: src-vertebra-py-src-response-rs
-    resource: src/rs/vertebra-py/src/response.rs
+    resource: repo:src/rs/vertebra-py/src/response.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/response.rs)"
 ---
 
@@ -150,7 +150,7 @@ sources:
 
 - **[`JSONSerializer`](../../../../../src/py/vertebra/utils/serializers/_json.py)[^src-utils-serializers-json-py]** (`get_default_json_serializer`, `encode_json`, `encode_json_bytes`, `encode_json_into`, `decode_json`, `format_json`) & **[`MsgPackSerializer`](../../../../../src/py/vertebra/utils/serializers/_msgpack.py)[^src-utils-serializers-msgpack-py]** (`get_default_msgpack_serializer`, `encode_msgpack_bytes`, `encode_msgpack_into`, `decode_msgpack`): Centralized `msgspec.json` and `msgspec.msgpack` serializers with reusable `bytearray` buffer encoding and typed `msgspec` struct/adapter caches.
 - **[`module_loader`](../../../../../src/py/vertebra/utils/module_loader.py)[^src-utils-module-loader-py] & [`vertebra.typing`](../../../../../src/py/vertebra/typing.py)[^src-typing-py]**: `import_app`, `sys.modules`-backed `import_optional` / `ensure_module` (`module_available`, `reset_dependency_cache`), `import_string`, and public struct/sentinel/exception exports (`BaseStruct`, `FrozenBaseStruct`, `Empty`, `EmptyType`, `UNSET`, `VertebraError`, `MissingDependencyError`, `ImproperConfigurationError`, `IntegrityError`, `PreconditionError`, `UnsupportedBackendError`, `OptionalDependency`).
-- **PEP 810 `__lazy_modules__` & Framework Subdomains**: Both [`vertebra/__init__.py`](../../../../../src/py/vertebra/__init__.py) and [`vertebra/framework/__init__.py`](../../../../../src/py/vertebra/framework/__init__.py) declare PEP 810 `__lazy_modules__` alongside PEP 562 `__getattr__` for fast startup on Python 3.12–3.15+. They lazily export [`di`](../../../../../src/py/vertebra/framework/di/__init__.py)[^src-framework-di-init-py] (`Provider`, `provide`, `ProviderPlan`, `Dependency`, `NamedDependency`, `TypeDependency`, `DIRegistry`, `DIContext`), [`params`](../../../../../src/py/vertebra/framework/params/__init__.py)[^src-framework-params-init-py] (`FromPath`, `FromQuery`, `FromHeader`, `FromCookie`, `FromBody`, `JSONBody`, `MsgPackBody`, `Parameter`, `Body`, `SkipValidation`), `State`, and the 15 capability subdomains in [Framework Subdomains](subdomains.md) and [Live State Synchronization](live-state.md).
+- **PEP 810 `__lazy_modules__` & [Framework Subdomains](subdomains.md)**: Both [`vertebra/__init__.py`](../../../../../src/py/vertebra/__init__.py) and [`vertebra/framework/__init__.py`](../../../../../src/py/vertebra/framework/__init__.py) declare PEP 810 `__lazy_modules__` alongside PEP 562 `__getattr__` for fast startup on Python 3.12–3.15+. They lazily export [`di`](../../../../../src/py/vertebra/framework/di/__init__.py)[^src-framework-di-init-py] (`Provider`, `provide`, `ProviderPlan`, `Dependency`, `NamedDependency`, `TypeDependency`, `DIRegistry`, `DIContext`), [`params`](../../../../../src/py/vertebra/framework/params/__init__.py)[^src-framework-params-init-py] (`FromPath`, `FromQuery`, `FromHeader`, `FromCookie`, `FromBody`, `JSONBody`, `MsgPackBody`, `Parameter`, `Body`, `SkipValidation`), `State`, and the 15 capability subdomains in [Framework Subdomains](subdomains.md) and [Live State Synchronization](live-state.md).
 
 [^src-init-py]: `src/py/vertebra/__init__.py` — Python implementation module (src/py/vertebra/__init__.py).
 [^src-framework-init-py]: `src/py/vertebra/framework/__init__.py` — Python implementation module (src/py/vertebra/framework/__init__.py).

@@ -30,73 +30,73 @@ verified:
     commit: 067fa901
 sources:
   - id: src-vertebra-bundler-src-lib-rs
-    resource: src/rs/vertebra-bundler/src/lib.rs
+    resource: repo:src/rs/vertebra-bundler/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-bundler/src/lib.rs)"
   - id: src-bundler-pyi
-    resource: src/py/vertebra/_bundler.pyi
+    resource: repo:src/py/vertebra/_bundler.pyi
     title: "Python implementation module (src/py/vertebra/_bundler.pyi)"
   - id: src-build-init-py
-    resource: src/py/vertebra/build/__init__.py
+    resource: repo:src/py/vertebra/build/__init__.py
     title: "Python implementation module (src/py/vertebra/build/__init__.py)"
   - id: src-build-config-py
-    resource: src/py/vertebra/build/_config.py
+    resource: repo:src/py/vertebra/build/_config.py
     title: "Python implementation module (src/py/vertebra/build/_config.py)"
   - id: src-build-spa-py
-    resource: src/py/vertebra/build/spa.py
+    resource: repo:src/py/vertebra/build/spa.py
     title: "Python implementation module (src/py/vertebra/build/spa.py)"
   - id: src-build-orchestrator-py
-    resource: src/py/vertebra/build/_orchestrator.py
+    resource: repo:src/py/vertebra/build/_orchestrator.py
     title: "Python implementation module (src/py/vertebra/build/_orchestrator.py)"
   - id: src-build-import-map-py
-    resource: src/py/vertebra/build/_import_map.py
+    resource: repo:src/py/vertebra/build/_import_map.py
     title: "Python implementation module (src/py/vertebra/build/_import_map.py)"
   - id: src-framework-dev-py
-    resource: src/py/vertebra/framework/dev.py
+    resource: repo:src/py/vertebra/framework/dev.py
     title: "Python implementation module (src/py/vertebra/framework/dev.py)"
   - id: src-build-codegen-extractor-py
-    resource: src/py/vertebra/build/codegen/_extractor.py
+    resource: repo:src/py/vertebra/build/codegen/_extractor.py
     title: "Python implementation module (src/py/vertebra/build/codegen/_extractor.py)"
   - id: src-build-codegen-plugin-py
-    resource: src/py/vertebra/build/codegen/plugin.py
+    resource: repo:src/py/vertebra/build/codegen/plugin.py
     title: "Python implementation module (src/py/vertebra/build/codegen/plugin.py)"
   - id: src-vertebra-http-src-hmr-rs
-    resource: src/rs/vertebra-http/src/hmr.rs
+    resource: repo:src/rs/vertebra-http/src/hmr.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/hmr.rs)"
   - id: src-src-index-ts
-    resource: src/ts/vertebra-client/src/index.ts
+    resource: repo:src/ts/vertebra-client/src/index.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/index.ts)"
   - id: src-src-client-client-ts
-    resource: src/ts/vertebra-client/src/client/client.ts
+    resource: repo:src/ts/vertebra-client/src/client/client.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/client/client.ts)"
   - id: src-src-client-retry-ts
-    resource: src/ts/vertebra-client/src/client/retry.ts
+    resource: repo:src/ts/vertebra-client/src/client/retry.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/client/retry.ts)"
   - id: src-src-react-cache-ts
-    resource: src/ts/vertebra-client/src/react/cache.ts
+    resource: repo:src/ts/vertebra-client/src/react/cache.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/react/cache.ts)"
   - id: src-src-react-index-tsx
-    resource: src/ts/vertebra-client/src/react/index.tsx
+    resource: repo:src/ts/vertebra-client/src/react/index.tsx
     title: "TypeScript React adapter module (src/ts/vertebra-client/src/react/index.tsx)"
   - id: src-src-svelte-index-ts
-    resource: src/ts/vertebra-client/src/svelte/index.ts
+    resource: repo:src/ts/vertebra-client/src/svelte/index.ts
     title: "TypeScript Svelte store adapter module (src/ts/vertebra-client/src/svelte/index.ts)"
   - id: src-src-htmx-index-ts
-    resource: src/ts/vertebra-client/src/htmx/index.ts
+    resource: repo:src/ts/vertebra-client/src/htmx/index.ts
     title: "TypeScript HTMX adapter module (src/ts/vertebra-client/src/htmx/index.ts)"
   - id: src-src-vite-index-ts
-    resource: src/ts/vertebra-client/src/vite/index.ts
+    resource: repo:src/ts/vertebra-client/src/vite/index.ts
     title: "TypeScript Vite plugin module (src/ts/vertebra-client/src/vite/index.ts)"
   - id: src-src-hmr-index-ts
-    resource: src/ts/vertebra-client/src/hmr/index.ts
+    resource: repo:src/ts/vertebra-client/src/hmr/index.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/hmr/index.ts)"
   - id: src-src-router-ts
-    resource: src/ts/vertebra-client/src/router.ts
+    resource: repo:src/ts/vertebra-client/src/router.ts
     title: "TypeScript client router module (src/ts/vertebra-client/src/router.ts)"
   - id: src-src-webmcp-ts
-    resource: src/ts/vertebra-client/src/webmcp.ts
+    resource: repo:src/ts/vertebra-client/src/webmcp.ts
     title: "TypeScript WebMCP client module (src/ts/vertebra-client/src/webmcp.ts)"
   - id: src-src-agent-index-ts
-    resource: src/ts/vertebra-client/src/agent/index.ts
+    resource: repo:src/ts/vertebra-client/src/agent/index.ts
     title: "TypeScript agent SDK module (src/ts/vertebra-client/src/agent/index.ts)"
 ---
 

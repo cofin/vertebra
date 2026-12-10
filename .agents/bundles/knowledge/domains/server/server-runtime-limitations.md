@@ -23,70 +23,70 @@ verified:
   commit: 05d88d00
 sources:
 - id: asgi-protocol-rs
-  resource: src/rs/vertebra-py/src/asgi/protocol.rs::AsgiProtocol
+  resource: repo:src/rs/vertebra-py/src/asgi/protocol.rs::AsgiProtocol
   title: Rust ASGI progressive stream flush and mid-stream FLAG_ERROR emission
 - id: rsgi-http-rs
-  resource: src/rs/vertebra-py/src/rsgi/http.rs::RsgiHttpProtocol
+  resource: repo:src/rs/vertebra-py/src/rsgi/http.rs::RsgiHttpProtocol
   title: Rust RSGI HTTP progressive response_stream flush
 - id: bridge-http-rs
-  resource: src/rs/vertebra-http/src/dispatcher/bridge.rs::BridgeCorrelation
+  resource: repo:src/rs/vertebra-http/src/dispatcher/bridge.rs::BridgeCorrelation
   title: Embedded bridge correlation completion
 - id: ring-pair-rs
-  resource: src/rs/vertebra-core/src/transport/ring_pair.rs::RingPair
+  resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs::RingPair
   title: SHM unary VRES and ordered VRSF streaming frames
 - id: shm-reader-rs
-  resource: src/rs/vertebra-http/src/dispatcher/shm_reader.rs::drain_worker
+  resource: repo:src/rs/vertebra-http/src/dispatcher/shm_reader.rs::drain_worker
   title: Per-worker reader StreamPumpTable isolation and shutdown cancellation
 - id: streams-http-rs
-  resource: src/rs/vertebra-http/src/dispatcher/streams.rs::ResponseStreamRegistry
+  resource: repo:src/rs/vertebra-http/src/dispatcher/streams.rs::ResponseStreamRegistry
   title: Stream frame receiver Infallible contract and disconnect notification
 - id: core-id-rs
-  resource: src/rs/vertebra-core/src/id.rs
+  resource: repo:src/rs/vertebra-core/src/id.rs
   title: Fail-loud OS entropy pool and Unix fork reseed hook
 - id: supervisor-py
-  resource: src/py/vertebra/supervisor/_supervisor.py::EmbeddedPythonRuntime
+  resource: repo:src/py/vertebra/supervisor/_supervisor.py::EmbeddedPythonRuntime
   title: Shared libpython runtime verification for packaged vertebra-server
 - id: queue-base-py
-  resource: src/py/vertebra/framework/queues/base.py::QueueBackendSettings
+  resource: repo:src/py/vertebra/framework/queues/base.py::QueueBackendSettings
   title: Platform-aware queue backend default (memory on win32, shm on POSIX)
 - id: shm-queue-py
-  resource: src/py/vertebra/framework/queues/backends.py::SharedQueueBackend
+  resource: repo:src/py/vertebra/framework/queues/backends.py::SharedQueueBackend
   title: Multi-process POSIX SharedQueue queue backend
 - id: queue-ring-rs
-  resource: src/rs/vertebra-py/src/queue_ring.rs::SharedQueue
+  resource: repo:src/rs/vertebra-py/src/queue_ring.rs::SharedQueue
   title: Rust SharedQueue fixed-capacity POSIX SHM ring and CAS store
 - id: transport-py-rs
-  resource: src/rs/vertebra-py/src/transport.rs::init_transport
+  resource: repo:src/rs/vertebra-py/src/transport.rs::init_transport
   title: Unix-only SHM transport and Windows notify-FD fallback
 - id: channel-bus-py
-  resource: src/py/vertebra/server/_channels.py::ChannelBus
+  resource: repo:src/py/vertebra/server/_channels.py::ChannelBus
   title: Bounded subscriber backpressure and notification bridge
 - id: pg-notify-py
-  resource: src/py/vertebra/db/adapters/postgres/notify.py::AsyncPostgresNotificationSource
+  resource: repo:src/py/vertebra/db/adapters/postgres/notify.py::AsyncPostgresNotificationSource
   title: PostgreSQL NOTIFY 8000-byte frame limit and spill envelopes
 - id: ora-notify-py
-  resource: src/py/vertebra/db/adapters/oracle/notify.py::AsyncOracleNotificationSource
+  resource: repo:src/py/vertebra/db/adapters/oracle/notify.py::AsyncOracleNotificationSource
   title: Oracle TxEventQ and DBMS_AQ notification transport
 - id: wt-bridge-py
-  resource: src/rs/vertebra-py/src/webtransport.rs::register_webtransport_handler
+  resource: repo:src/rs/vertebra-py/src/webtransport.rs::register_webtransport_handler
   title: Embedded-only WebTransport BatchBridge session dispatch and Shm 501 guard
 - id: broker-py
-  resource: src/rs/vertebra-py/src/broker.rs::pubsub_publish
+  resource: repo:src/rs/vertebra-py/src/broker.rs::pubsub_publish
   title: Worker pubsub_publish Embedded and SHM bridge routing
 - id: core-bridge-rs
-  resource: src/rs/vertebra-core/src/ipc.rs::encode_pubsub_message
+  resource: repo:src/rs/vertebra-core/src/ipc.rs::encode_pubsub_message
   title: Pub/sub message encoding bounded by the transport limit (256-byte CHAN_MAX_PAYLOAD_BYTES on the SHM broker channel)
 - id: http-profile-rs
-  resource: src/rs/vertebra-http/src/profile.rs::ProfileEndpoint
+  resource: repo:src/rs/vertebra-http/src/profile.rs::ProfileEndpoint
   title: Diagnostic /debug/pprof/* authorization and 404 guards
 - id: server-loops-py
-  resource: src/py/vertebra/server/_loops.py::EventLoopPool
+  resource: repo:src/py/vertebra/server/_loops.py::EventLoopPool
   title: Inline EventLoopPool exit hook and fast-loop eager task factory
 - id: server-platform-py
-  resource: src/py/vertebra/server/platform.py::ZPagesRegistry
+  resource: repo:src/py/vertebra/server/platform.py::ZPagesRegistry
   title: Diagnostic /taskz cross-shard call-graph timeout and fallback boundaries
 - id: http-zpages-rs
-  resource: src/rs/vertebra-http/src/zpages.rs::ZPagesEndpoint
+  resource: repo:src/rs/vertebra-http/src/zpages.rs::ZPagesEndpoint
   title: Opt-in HTTP Z-Pages authorization, timeout, and SHM fan-out aggregation
 ---
 

@@ -1,8 +1,9 @@
 ---
-okf_version: "0.2"
+okf_version: "0.3"
 bundle: "vertebra"
 title: "Vertebra OKF Knowledge Bundle"
-description: "Root index for Vertebra's Open Knowledge Format (OKF v0.2) product definition, nested engineering knowledge base, and bundle activity log."
+description: "Root index for Vertebra's Open Knowledge Format (OKF v0.3) product
+  definition, nested engineering knowledge base, and bundle activity log."
 tags:
   - okf
   - index
@@ -10,7 +11,7 @@ tags:
 tracking_mode: shared
 ---
 
-# Vertebra OKF Bundle (`v0.2`)
+# Vertebra OKF Bundle (`v0.3`)
 
 Root index for **Vertebra** — a Rust-backed Python and TypeScript web runtime and application framework.
 
@@ -32,7 +33,7 @@ Root index for **Vertebra** — a Rust-backed Python and TypeScript web runtime 
   - `frontend/`: [Oxc Bundler, HMR Watcher & QuickJS SSR Pool](knowledge/architecture/frontend/bundler-hmr-and-ssr.md), [Route Codegen Targets & Inertia v3 Middleware](knowledge/architecture/frontend/codegen-and-inertia.md)
 - **[Domains](knowledge/domains/index.md)**:
   - `framework/`: [Python Framework, Routing & Serialization Domain](knowledge/domains/framework/routing-and-app.md), [Framework Subdomains](knowledge/domains/framework/subdomains.md), [Distributed Queues, Cron Leader Election & Transactional Email](knowledge/domains/framework/distributed-queues-and-email.md), [Live State Synchronization](knowledge/domains/framework/live-state.md), [Framework Extension Limitations](knowledge/domains/framework/framework-extension-limitations.md), [Built-In Plugin Limitations](knowledge/domains/framework/plugin-limitations.md), [`vtb` Command-Line Interface](knowledge/domains/framework/cli.md)
-  - `agent/`: [Agentic Harness, MCP 2026-07-28 & A2A 1.0 Protocols](knowledge/domains/agent/mcp-and-a2a-protocol-harness.md), [MCP Implementation Limitations](knowledge/domains/agent/mcp-limitations.md), [Shared-Memory Vector Slabs, Cloud & SQL Embeddings, and Local Broker](knowledge/domains/agent/embeddings-and-vectors.md), [Embeddings Limitations](knowledge/domains/agent/embeddings-limitations.md)
+  - `agent/`: [Agentic Harness, MCP 2026-07-28 & A2A 1.0 Protocols](knowledge/domains/agent/mcp-and-a2a-protocol-harness.md), [A2UI Surfaces, AI Studio Export & Gemini Live Bridge](knowledge/domains/agent/a2ui-aistudio-and-gemini-live.md), [MCP Implementation Limitations](knowledge/domains/agent/mcp-limitations.md), [Shared-Memory Vector Slabs, Cloud & SQL Embeddings, and Local Broker](knowledge/domains/agent/embeddings-and-vectors.md), [Embeddings Limitations](knowledge/domains/agent/embeddings-limitations.md)
   - `server/`: [Python Server, Worker Loop & Protocol Adapters Domain](knowledge/domains/server/worker-and-protocols.md), [Multi-Lane Worker Runner](knowledge/domains/server/worker-lanes.md), [Server Runtime Limitations](knowledge/domains/server/server-runtime-limitations.md), [Native Dispatch Guard and Exception Handling Limitations](knowledge/domains/server/dispatch-and-runtime-logging-limitations.md)
   - `ipc/` & `http/`: [Rust IPC, Shared Memory & Ring Transport Domain](knowledge/domains/ipc/transport-and-rings.md), [Rust HTTP Ingress, Batching & Dispatch Domain](knowledge/domains/http/server-and-dispatch.md)
   - `frontend/`: [Frontend Bundler, Codegen & Client SDK Domain](knowledge/domains/frontend/bundler-and-client-sdk.md), [Standalone & Onefile Packaging and PGO Tooling](knowledge/domains/frontend/packaging-and-pgo.md), [WASM Plugin Host & Browser Bridge](knowledge/domains/frontend/wasm.md), [Client, Bundler, WASM, and Packaging Limitations](knowledge/domains/frontend/client-and-packaging-limitations.md)

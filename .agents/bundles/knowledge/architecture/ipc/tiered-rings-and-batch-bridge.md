@@ -30,34 +30,34 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-http-src-dispatcher-streams-rs
-    resource: src/rs/vertebra-http/src/dispatcher/streams.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/streams.rs
     title: Bounded response stream registry and worker lifecycle cleanup
   - id: src-vertebra-core-src-transport-mod-rs
-    resource: src/rs/vertebra-core/src/transport/mod.rs
+    resource: repo:src/rs/vertebra-core/src/transport/mod.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/transport/mod.rs)"
   - id: src-vertebra-http-src-routing-rs
-    resource: src/rs/vertebra-http/src/routing.rs
+    resource: repo:src/rs/vertebra-http/src/routing.rs
     title: "Native router and RouteMatch::encoded_params (src/rs/vertebra-http/src/routing.rs)"
   - id: src-vertebra-core-src-transport-ring-pair-rs
-    resource: src/rs/vertebra-core/src/transport/ring_pair.rs
+    resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs)"
   - id: src-vertebra-core-src-tiered-ring-rs
-    resource: src/rs/vertebra-core/src/tiered_ring.rs
+    resource: repo:src/rs/vertebra-core/src/tiered_ring.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/tiered_ring.rs)"
   - id: src-vertebra-core-src-bridge-rs
-    resource: src/rs/vertebra-core/src/bridge.rs
+    resource: repo:src/rs/vertebra-core/src/bridge.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/bridge.rs)"
   - id: src-vertebra-core-src-protocol-codec-rs
-    resource: src/rs/vertebra-core/src/protocol/codec.rs
+    resource: repo:src/rs/vertebra-core/src/protocol/codec.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/protocol/codec.rs)"
   - id: src-vertebra-py-src-transport-rs
-    resource: src/rs/vertebra-py/src/transport.rs
+    resource: repo:src/rs/vertebra-py/src/transport.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/transport.rs)"
   - id: src-vertebra-http-src-dispatcher-shm-reader-rs
-    resource: src/rs/vertebra-http/src/dispatcher/shm_reader.rs
+    resource: repo:src/rs/vertebra-http/src/dispatcher/shm_reader.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm_reader.rs)"
   - id: src-vertebra-py-src-webtransport-rs
-    resource: src/rs/vertebra-py/src/webtransport.rs
+    resource: repo:src/rs/vertebra-py/src/webtransport.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/webtransport.rs)"
 ---
 

@@ -32,100 +32,100 @@ verified:
     commit: 067fa901
 sources:
   - id: src-vertebra-core-src-gcp-auth-rs
-    resource: src/rs/vertebra-core/src/gcp_auth/mod.rs
+    resource: repo:src/rs/vertebra-core/src/gcp_auth/mod.rs
     title: Shared GcpTokenCache, ProxyPolicy, ExternalAccount WIF, and GcloudCli ADC provider
   - id: src-vertebra-db-src-gcp-rs
-    resource: src/rs/vertebra-db/src/gcp.rs
+    resource: repo:src/rs/vertebra-db/src/gcp.rs
     title: Optional gcp feature credential adapter and error classification
   - id: src-vertebra-db-src-py-async-rs
-    resource: src/rs/vertebra-db/src/py_async.rs
+    resource: repo:src/rs/vertebra-db/src/py_async.rs
     title: 5-argument spawn_rust_db_task_with_attr and ShmCapsule bridge
   - id: src-vertebra-py-src-errors-rs
-    resource: src/rs/vertebra-py/src/errors.rs
+    resource: repo:src/rs/vertebra-py/src/errors.rs
     title: Multi-base BigQueryError and SpannerError exception definitions
   - id: src-vertebra-bigquery-src-lib-rs
-    resource: src/rs/vertebra-bigquery/src/lib.rs
+    resource: repo:src/rs/vertebra-bigquery/src/lib.rs
     title: gil_used = false PyO3 vertebra._bigquery extension entrypoint
   - id: src-vertebra-bigquery-src-client-rs
-    resource: src/rs/vertebra-bigquery/src/client.rs
+    resource: repo:src/rs/vertebra-bigquery/src/client.rs
     title: BigQuery REST v2 and Storage Read/Write v1 client
   - id: src-vertebra-bigquery-src-errors-rs
-    resource: src/rs/vertebra-bigquery/src/errors.rs
+    resource: repo:src/rs/vertebra-bigquery/src/errors.rs
     title: PyOnceLock BigQueryError and BigQueryRowError exception bridge
   - id: src-vertebra-bigquery-src-arrow-ipc-rs
-    resource: src/rs/vertebra-bigquery/src/arrow_ipc.rs
+    resource: repo:src/rs/vertebra-bigquery/src/arrow_ipc.rs
     title: Unregistered VTBARROW writers and zero-copy ArrowAppendPlan framing
   - id: src-vertebra-bigquery-src-codec-rs
-    resource: src/rs/vertebra-bigquery/src/codec.rs
+    resource: repo:src/rs/vertebra-bigquery/src/codec.rs
     title: BigQueryWriteMode, GoogleSQL parameters, and REST error checks
   - id: src-vertebra-spanner-src-lib-rs
-    resource: src/rs/vertebra-spanner/src/lib.rs
+    resource: repo:src/rs/vertebra-spanner/src/lib.rs
     title: gil_used = false PyO3 vertebra._spanner extension entrypoint
   - id: src-vertebra-spanner-src-py-client-rs
-    resource: src/rs/vertebra-spanner/src/py_client.rs
+    resource: repo:src/rs/vertebra-spanner/src/py_client.rs
     title: PyO3 SyncSpannerClient, AsyncSpannerClient, and read-write transaction bindings
   - id: src-vertebra-spanner-src-client-rs
-    resource: src/rs/vertebra-spanner/src/client.rs
+    resource: repo:src/rs/vertebra-spanner/src/client.rs
     title: Multiplexed Spanner gRPC client and REST DatabaseAdmin DDL LROs
   - id: src-vertebra-spanner-src-rw-tx-rs
-    resource: src/rs/vertebra-spanner/src/rw_tx.rs
+    resource: repo:src/rs/vertebra-spanner/src/rw_tx.rs
     title: Stateful interactive SpannerReadWriteTx session handle
   - id: src-vertebra-spanner-src-errors-rs
-    resource: src/rs/vertebra-spanner/src/errors.rs
+    resource: repo:src/rs/vertebra-spanner/src/errors.rs
     title: PyOnceLock SpannerError and SpannerAbortedError exception bridge
   - id: src-vertebra-spanner-src-arrow-ipc-rs
-    resource: src/rs/vertebra-spanner/src/arrow_ipc.rs
+    resource: repo:src/rs/vertebra-spanner/src/arrow_ipc.rs
     title: Unregistered /vtb-sp-* VTBARROW cursor writer
   - id: src-vertebra-spanner-src-codec-rs
-    resource: src/rs/vertebra-spanner/src/codec.rs
+    resource: repo:src/rs/vertebra-spanner/src/codec.rs
     title: SpannerDialect, mutations, staleness bounds, and Spangres placeholders
   - id: src-db-staging-py
-    resource: src/py/vertebra/db/_staging.py
+    resource: repo:src/py/vertebra/db/_staging.py
     title: Shared multicloud ObjectStoreStaging cursor serialization and URI resolution
   - id: src-db-driver-gcp-py
-    resource: src/py/vertebra/db/driver/_gcp.py::hydrate_query_rows
+    resource: repo:src/py/vertebra/db/driver/_gcp.py::hydrate_query_rows
     title: Shared BigQuery and Spanner row hydration, embedding extraction, and SQL tool verb helpers
   - id: src-db-bigquery-base-py
-    resource: src/py/vertebra/db/adapters/bigquery/_base.py::_BigQueryDriverBase
+    resource: repo:src/py/vertebra/db/adapters/bigquery/_base.py::_BigQueryDriverBase
     title: Shared no-I/O base class for SyncBigQueryDriver and AsyncBigQueryDriver
   - id: src-db-bigquery-init-py
-    resource: src/py/vertebra/db/adapters/bigquery/__init__.py
+    resource: repo:src/py/vertebra/db/adapters/bigquery/__init__.py
     title: BigQueryConfig, BigQueryCore, and Sync/AsyncBigQueryDriver exports
   - id: src-db-bigquery-object-tables-py
-    resource: src/py/vertebra/db/adapters/bigquery/object_tables.py
+    resource: repo:src/py/vertebra/db/adapters/bigquery/object_tables.py
     title: ObjectRef, ObjectTableConfig, and presigned reference hydration helpers
   - id: src-db-bigquery-tools-py
-    resource: src/py/vertebra/db/adapters/bigquery/tools.py
+    resource: repo:src/py/vertebra/db/adapters/bigquery/tools.py
     title: BigQueryToolProvider operations and billing-cap enforcement
   - id: src-db-spanner-base-py
-    resource: src/py/vertebra/db/adapters/spanner/_base.py::_SpannerDriverBase
+    resource: repo:src/py/vertebra/db/adapters/spanner/_base.py::_SpannerDriverBase
     title: Shared no-I/O base class for SyncSpannerDriver and AsyncSpannerDriver
   - id: src-db-spanner-init-py
-    resource: src/py/vertebra/db/adapters/spanner/__init__.py
+    resource: repo:src/py/vertebra/db/adapters/spanner/__init__.py
     title: SpannerConfig, SpannerCore, and Sync/AsyncSpannerDriver exports
   - id: src-db-spanner-mutations-py
-    resource: src/py/vertebra/db/adapters/spanner/mutations.py
+    resource: repo:src/py/vertebra/db/adapters/spanner/mutations.py
     title: Mutation, MutationGroup, and StalenessBound structs
   - id: src-db-spanner-transactions-py
-    resource: src/py/vertebra/db/adapters/spanner/transactions.py
+    resource: repo:src/py/vertebra/db/adapters/spanner/transactions.py
     title: Sync/AsyncSpannerSnapshot and interactive Sync/AsyncSpannerTransaction contexts
   - id: src-db-spanner-farmhash-py
-    resource: src/py/vertebra/db/adapters/spanner/_farmhash.py::farm_fingerprint64
+    resource: repo:src/py/vertebra/db/adapters/spanner/_farmhash.py::farm_fingerprint64
     title: Single pure-Python Google FarmHash Fingerprint64 implementation
   - id: src-db-spanner-queue-schema-py
-    resource: src/py/vertebra/db/adapters/spanner/_queue_schema.py::SPANNER_QUEUE_STORE_DDL_GOOGLESQL
+    resource: repo:src/py/vertebra/db/adapters/spanner/_queue_schema.py::SPANNER_QUEUE_STORE_DDL_GOOGLESQL
     title: Spanner queue DDL statements for GoogleSQL and Spangres dialects
   - id: src-db-spanner-queue-sql-py
-    resource: src/py/vertebra/db/adapters/spanner/_queue_sql.py::_render_spanner_sql
+    resource: repo:src/py/vertebra/db/adapters/spanner/_queue_sql.py::_render_spanner_sql
     title: Spanner queue SQL builders, dialect template compilation, and row/payload codecs
   - id: src-db-spanner-queue-py
-    resource: src/py/vertebra/db/adapters/spanner/queue.py
+    resource: repo:src/py/vertebra/db/adapters/spanner/queue.py
     title: SyncSpannerQueueStore, AsyncSpannerQueueStore, and FarmHash compute_spanner_shard_id
   - id: src-db-spanner-tools-py
-    resource: src/py/vertebra/db/adapters/spanner/tools.py
+    resource: repo:src/py/vertebra/db/adapters/spanner/tools.py
     title: SpannerToolProvider operations and staleness snapshot policies
   - id: src-typing-public-py
-    resource: src/py/vertebra/typing.py
+    resource: repo:src/py/vertebra/typing.py
     title: Neutral ToolProvider protocol and ToolPolicyError exception
 ---
 

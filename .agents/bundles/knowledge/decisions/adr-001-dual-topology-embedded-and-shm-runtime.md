@@ -25,19 +25,19 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-http-src-main-rs
-    resource: src/rs/vertebra-http/src/main.rs
+    resource: repo:src/rs/vertebra-http/src/main.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/main.rs)"
   - id: src-vertebra-http-src-config-rs
-    resource: src/rs/vertebra-http/src/config.rs
+    resource: repo:src/rs/vertebra-http/src/config.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/config.rs)"
   - id: src-vertebra-core-src-bridge-rs
-    resource: src/rs/vertebra-core/src/bridge.rs
+    resource: repo:src/rs/vertebra-core/src/bridge.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/bridge.rs)"
   - id: src-vertebra-core-src-transport-ring-pair-rs
-    resource: src/rs/vertebra-core/src/transport/ring_pair.rs
+    resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs)"
   - id: src-cli-launch-py
-    resource: src/py/vertebra/cli/_launch.py
+    resource: repo:src/py/vertebra/cli/_launch.py
     title: "Python implementation module (src/py/vertebra/cli/_launch.py)"
 ---
 

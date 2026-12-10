@@ -14,13 +14,13 @@ generated:
   at: '2026-11-08T18:27:30Z'
 sources:
 - id: litestar-store
-  resource: src/py/vertebra/extensions/litestar/store.py::ObjectKVStore
+  resource: repo:src/py/vertebra/extensions/litestar/store.py::ObjectKVStore
   title: Versioned envelope encoding and expiration semantics
 - id: native-storage
-  resource: src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine
+  resource: repo:src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine
   title: Local backend fallback without unsupported attributes
 - id: store-consumers
-  resource: src/py/tests/unit/extensions/litestar/test_plugin.py
+  resource: repo:src/py/tests/unit/extensions/litestar/test_plugin.py
   title: Native Local reconstruction, namespace, and corruption consumers
 verified:
 - by: agent:flow-setup

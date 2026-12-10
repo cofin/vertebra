@@ -10,13 +10,13 @@ tags:
 - limitations
 sources:
 - id: vtb-cli-logging
-  resource: src/py/vertebra/cli/_logging.py::configure_logging
+  resource: repo:src/py/vertebra/cli/_logging.py::configure_logging
   title: CLI logging formatters and root logger setup
 - id: vtb-telemetry-logger
-  resource: src/py/vertebra/telemetry/logger.py::LogHandler
+  resource: repo:src/py/vertebra/telemetry/logger.py::LogHandler
   title: Telemetry LogHandler and LoggingConfig
 - id: vtb-cli-logging-tests
-  resource: src/py/tests/unit/cli/test_cli_logging.py
+  resource: repo:src/py/tests/unit/cli/test_cli_logging.py
   title: CLI logging formatter and configuration tests
 ---
 

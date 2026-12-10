@@ -23,19 +23,19 @@ verified:
     commit: f741701
 sources:
   - id: src-tools-scripts-review-setup-py
-    resource: tools/scripts/review_setup/validator.py
+    resource: repo:tools/scripts/review_setup/validator.py
     title: "Repository tooling module (tools/scripts/review_setup/validator.py)"
   - id: src-review-core-references-areas-toml
-    resource: .agents/skills/review-core/references/areas.toml
+    resource: repo:.agents/skills/review-core/references/areas.toml
     title: "Repository source (.agents/skills/review-core/references/areas.toml)"
   - id: src-tools-benchmarks-cli-py
-    resource: tools/benchmarks/cli.py
+    resource: repo:tools/benchmarks/cli.py
     title: "Repository tooling module (tools/benchmarks/cli.py)"
   - id: src-makefile
-    resource: Makefile
+    resource: repo:Makefile
     title: "Canonical polyglot build, test, lint, docs, and benchmark targets"
   - id: src-check-extras-py
-    resource: tools/scripts/check_extras.py
+    resource: repo:tools/scripts/check_extras.py
     title: "Bidirectional pyproject.toml optional extras parity checker"
 ---
 

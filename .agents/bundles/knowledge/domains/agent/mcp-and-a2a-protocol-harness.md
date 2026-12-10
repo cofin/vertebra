@@ -15,6 +15,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-10T22:36:00Z"
+    commit: 045964f1
   - by: agent:flow-executor
     at: "2026-11-29T05:45:00Z"
     commit: ba0cc261
@@ -55,140 +58,149 @@ verified:
     at: "2026-11-12T23:30:00Z"
     commit: 18baadcd
 sources:
+  - id: mcp-client
+    resource: repo:src/py/vertebra/agent/mcp/client.py::MCPClient
+    title: "Unified multi-transport MCPClient and typed CallToolResult"
+  - id: mcp-transports
+    resource: repo:src/py/vertebra/agent/mcp/transports/multi.py::MultiServerMCPTransport
+    title: "In-memory, stdio, and mcpServers aggregate MCP transports"
+  - id: mcp-host-mounts
+    resource: repo:src/py/vertebra/extensions/fastapi/mcp.py::mount_mcp_routes
+    title: "FastAPI and Starlette MCP route mounts"
   - id: a2a-grpc-routes
-    resource: src/py/vertebra/agent/a2a/grpc_routes.py::mount_a2a_grpc
+    resource: repo:src/py/vertebra/agent/a2a/grpc_routes.py::mount_a2a_grpc
     title: A2A gRPC on the native ingress
   - id: native-a2a-bindings
-    resource: src/py/vertebra/agent/a2a/routes.py
+    resource: repo:src/py/vertebra/agent/a2a/routes.py
     title: Native A2A HTTP and SSE bindings
   - id: a2a-sdk-binding
-    resource: src/py/vertebra/agent/a2a/sdk.py
+    resource: repo:src/py/vertebra/agent/a2a/sdk.py
     title: Shared A2A Protobuf handler
   - id: a2a-wire
-    resource: src/py/vertebra/agent/a2a/wire.py
+    resource: repo:src/py/vertebra/agent/a2a/wire.py
     title: ProtoJSON wire structs for A2A 1.0 JSON bindings
   - id: a2a-tasks
-    resource: src/py/vertebra/agent/a2a/tasks.py
+    resource: repo:src/py/vertebra/agent/a2a/tasks.py
     title: Indexed A2A task store and listeners
   - id: workflow-checkpoint-store
-    resource: src/py/vertebra/agent/workflow_store.py
+    resource: repo:src/py/vertebra/agent/workflow_store.py
     title: Revisioned owner-scoped workflow checkpoints on the native SQLite client
   - id: agent-runtime
-    resource: src/py/vertebra/agent/runtime.py
+    resource: repo:src/py/vertebra/agent/runtime.py
     title: Shared agent turn runner and model replay
   - id: agent-confirmation
-    resource: src/py/vertebra/agent/confirmation.py::ConfirmationGate
+    resource: repo:src/py/vertebra/agent/confirmation.py::ConfirmationGate
     title: Single-use caller- and argument-bound tool confirmation gate
   - id: agent-chat-controller
-    resource: src/py/vertebra/agent/controller.py
+    resource: repo:src/py/vertebra/agent/controller.py
     title: Chat entry points, session persistence, and background stream replay
   - id: agent-context
-    resource: src/py/vertebra/agent/core/context.py::AgentContext
+    resource: repo:src/py/vertebra/agent/core/context.py::AgentContext
     title: Trusted context construction, independent forks, and binding restoration
   - id: agent-identity
-    resource: src/py/vertebra/agent/core/identity.py::IapIdentitySource
+    resource: repo:src/py/vertebra/agent/core/identity.py::IapIdentitySource
     title: IAP ES256, mTLS CIDR, and callable identity sources
   - id: mcp-sse
-    resource: src/py/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker
+    resource: repo:src/py/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker
     title: SSE replay broker with per-frame SyncCacheStore slots
   - id: mcp-tasks
-    resource: src/py/vertebra/agent/mcp/tasks.py::MCPTaskStore
+    resource: repo:src/py/vertebra/agent/mcp/tasks.py::MCPTaskStore
     title: Exact-owner async task store, deadline-heap expiry, QueueService dispatch, and CacheMCPTaskStore
   - id: mcp-cache-index
-    resource: src/py/vertebra/agent/mcp/_cache_index.py::CacheSlotIndex
+    resource: repo:src/py/vertebra/agent/mcp/_cache_index.py::CacheSlotIndex
     title: Time-bucketed member index and leased revision claims over AsyncCacheStore
   - id: mcp-catalog-pages
-    resource: src/py/vertebra/agent/mcp/_catalog_pages.py::CatalogPageCache
+    resource: repo:src/py/vertebra/agent/mcp/_catalog_pages.py::CatalogPageCache
     title: Bounded cache of encoded MCP list-result pages and owner-scoped ETags
   - id: mcp-sessions
-    resource: src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore
+    resource: repo:src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore
     title: Owner-scoped MCP sessions, subscriptions, and AsyncCacheStore CacheMCPSessionStore
   - id: agent-plugin
-    resource: src/py/vertebra/agent/plugin.py::AgentPlugin
+    resource: repo:src/py/vertebra/agent/plugin.py::AgentPlugin
     title: Native and framework MCP/A2A mounting with SkillCatalog and UI validation
   - id: src-typing-public-py
-    resource: src/py/vertebra/typing.py
+    resource: repo:src/py/vertebra/typing.py
     title: Public neutral ToolProvider and ToolPolicyError exports
   - id: src-db-tools-py
-    resource: src/py/vertebra/db/adapters/bigquery/tools.py
+    resource: repo:src/py/vertebra/db/adapters/bigquery/tools.py
     title: Adapter-owned BigQuery and Spanner ToolProvider policies
   - id: src-agent-core-schema-py
-    resource: src/py/vertebra/agent/core/schema.py
+    resource: repo:src/py/vertebra/agent/core/schema.py
     title: Single-pass Tool.authorize/Tool.call and SchemaBuilder compilation
   - id: src-agent-tools-init-py
-    resource: src/py/vertebra/agent/tools/__init__.py
+    resource: repo:src/py/vertebra/agent/tools/__init__.py
     title: Generic provider adaptation and caller-bound confirmation
   - id: src-agent-mcp-models-py
-    resource: src/py/vertebra/agent/mcp/models.py
+    resource: repo:src/py/vertebra/agent/mcp/models.py
     title: SUPPORTED_PROTOCOL_VERSIONS, UI/skills constants, and MCPHttpResponse
   - id: src-agent-mcp-registry-py
-    resource: src/py/vertebra/agent/mcp/registry.py
+    resource: repo:src/py/vertebra/agent/mcp/registry.py
     title: ToolRegistry capability catalog and UI link validation
   - id: src-agent-mcp-webmcp-py
-    resource: src/py/vertebra/agent/mcp/webmcp.py
+    resource: repo:src/py/vertebra/agent/mcp/webmcp.py
     title: WebMCP manifest builder and app-only tool filtering
   - id: src-agent-mcp-service-py
-    resource: src/py/vertebra/agent/mcp/service.py
+    resource: repo:src/py/vertebra/agent/mcp/service.py
     title: Dual-mode MCPCore engine composing mcp/_core mixin handlers
   - id: src-agent-mcp-core-http-py
-    resource: src/py/vertebra/agent/mcp/_core/http.py
+    resource: repo:src/py/vertebra/agent/mcp/_core/http.py
     title: MCPCore HTTP, version, header, and early-rejection handlers
   - id: src-agent-mcp-routes-py
-    resource: src/py/vertebra/agent/mcp/routes.py
+    resource: repo:src/py/vertebra/agent/mcp/routes.py
     title: AsgiMCPApp, WsgiMCPApp, and .well-known/mcp.json handlers
   - id: src-agent-mcp-stdio-py
-    resource: src/py/vertebra/agent/mcp/stdio.py
+    resource: repo:src/py/vertebra/agent/mcp/stdio.py
     title: Incremental cancellable stdio server with session relay
   - id: src-agent-mcp-stdio-bridge-py
-    resource: src/py/vertebra/agent/mcp/stdio_bridge.py
+    resource: repo:src/py/vertebra/agent/mcp/stdio_bridge.py
     title: Dual-mode stdio-to-HTTP bridge, GET SSE relay, and OidcTokenSource
   - id: src-agent-mcp-skills-py
-    resource: src/py/vertebra/agent/mcp/skills.py
+    resource: repo:src/py/vertebra/agent/mcp/skills.py
     title: SkillCatalog progressive disclosure and skill:// resource resolution
   - id: src-agent-a2a-service-py
-    resource: src/py/vertebra/agent/a2a/service.py
+    resource: repo:src/py/vertebra/agent/a2a/service.py
     title: A2A 1.0 AgentCard JWS signing, dynamic URLs, and task lifecycle
   - id: src-agent-a2a-config-py
-    resource: src/py/vertebra/agent/a2a/config.py::A2AConfig
+    resource: repo:src/py/vertebra/agent/a2a/config.py::A2AConfig
     title: A2A service configuration
   - id: src-agent-a2a-push-py
-    resource: src/py/vertebra/agent/a2a/push.py::PushNotificationDispatcher
+    resource: repo:src/py/vertebra/agent/a2a/push.py::PushNotificationDispatcher
     title: Background A2A webhook delivery with DNS validation and address policy
   - id: src-agent-a2a-task-cache-py
-    resource: src/py/vertebra/agent/a2a/task_cache.py::CacheA2ATaskStore
+    resource: repo:src/py/vertebra/agent/a2a/task_cache.py::CacheA2ATaskStore
     title: SyncCacheStore-backed A2A task store
   - id: src-agent-workflow-py
-    resource: src/py/vertebra/agent/workflow.py
+    resource: repo:src/py/vertebra/agent/workflow.py
     title: Workflow, WorkflowStep, WorkflowEngine, and WorkflowLiveState DAG orchestration
   - id: src-agent-planning-py
-    resource: src/py/vertebra/agent/planning.py
+    resource: repo:src/py/vertebra/agent/planning.py
     title: Hierarchical PlanTree, PlanNode, and PlanNodeStatus goal decomposition
   - id: src-agent-agents-py
-    resource: src/py/vertebra/agent/agents.py
+    resource: repo:src/py/vertebra/agent/agents.py
     title: Agent, AgentGroup, and AgentMessage multi-agent transfer primitives
   - id: src-vertebra-py-src-agent-rs
-    resource: src/rs/vertebra-py/src/agent.rs
+    resource: repo:src/rs/vertebra-py/src/agent.rs
     title: Rust JSON-RPC classification and SchemaDigestCache fastpaths
   - id: src-vertebra-http-src-discovery-rs
-    resource: src/rs/vertebra-http/src/discovery.rs
+    resource: repo:src/rs/vertebra-http/src/discovery.rs
     title: Rust WellKnownDiscoveryCache discovery document cache
   - id: src-agent-acp-routes-py
-    resource: src/py/vertebra/agent/acp/routes.py
+    resource: repo:src/py/vertebra/agent/acp/routes.py
     title: ACPMount WebSocket and optional Streamable HTTP handler
   - id: src-agent-mcp-server-py
-    resource: src/py/vertebra/agent/mcp/server.py
+    resource: repo:src/py/vertebra/agent/mcp/server.py
     title: Standalone MCPServer facade, composition, proxy, and OpenAPI import
   - id: src-agent-mcp-oauth-proxy-py
-    resource: src/py/vertebra/agent/mcp/oauth_proxy.py
+    resource: repo:src/py/vertebra/agent/mcp/oauth_proxy.py
     title: OAuthProxy, OIDCProxy, RFC 7662 introspection, and PKCE provider
   - id: src-agent-ui-builder-py
-    resource: src/py/vertebra/agent/ui/builder.py
+    resource: repo:src/py/vertebra/agent/ui/builder.py
     title: A2UI v1.0 dual Surface builder and SEP-1865 HTML fallback
   - id: src-agent-aistudio-py
-    resource: src/py/vertebra/agent/aistudio/exporter.py
+    resource: repo:src/py/vertebra/agent/aistudio/exporter.py
     title: Google AI Studio Build exporter for Python 3.12+ and Node 22 runtimes
   - id: src-agent-live-gemini-py
-    resource: src/py/vertebra/agent/live/gemini.py
+    resource: repo:src/py/vertebra/agent/live/gemini.py
     title: GeminiLiveBridge ASGI WebSocket mount and server-side tool dispatch
 ---
 
@@ -204,6 +216,7 @@ sources:
 - ACP (`protocolVersion: 1`, `ACPMount` WebSocket + opt-in `enable_http_transport` Streamable HTTP + `@vertebra/client/acp`), A2UI v1.0 (`org.a2ui/ui` + A2A extension + native `msgspec` dual `Surface` builder + TS `A2UISurfaceStore`), `export_aistudio_app` (`--runtime python|web`), and `GeminiLiveBridge` (`/agent/live`) extend the harness without Pydantic dependencies [^src-agent-acp-routes-py] [^src-agent-ui-builder-py] [^src-agent-aistudio-py] [^src-agent-live-gemini-py].
 - `A2AService.stream_message` cleans up broker subscriptions in `finally`, `PushNotificationDispatcher.validate_webhook_url` pins DNS-resolved public IPs against SSRF, and the asynchronous `MCPTaskStore` dispatches via `QueueService` and expires records from a deadline heap [^src-agent-a2a-service-py] [^src-agent-a2a-push-py] [^mcp-tasks].
 - `MCPCore`, `A2AService`, and `AgentChatController` resolve their SSE broker on first use: a configured broker, else `HubStreamBroker` for a service mounted only on native routes with the hub transport ready, else the Python brokers; Python hosts call `require_python_streams()` [^src-agent-mcp-service-py].
+- `MCPClient(target)` picks its transport from the target: in-process `InMemoryMCPTransport` for an `MCPServer`, `MCPCore`, or `MCPHttpHandler`; `StdioMCPTransport` for a `StdioServerConfig` or argv; `MCPStreamableHttpClient` for an `http(s)://` URL; `MultiServerMCPTransport` for an `{"mcpServers": ...}` mapping, whose stdio entries require `allow_stdio=True` [^mcp-client] [^mcp-transports].
 - An MCP request does work proportional to the request: the combined schema digest is kept current on `put`, stateless list pages are served from encoded bytes with `304` decided first, skill packages are built once per catalog generation, and session and task stores expire lazily and index owners without scans [^src-vertebra-py-src-agent-rs] [^mcp-catalog-pages] [^mcp-cache-index].
 <!-- truth: end -->
 
@@ -245,6 +258,14 @@ With a Redis or Valkey `cache_store`, `HubStreamBroker` runs in shared mode: `pu
 - **Publish targets.** `MCPCore.open_session_stream` records session-mode `GET` and stdio streams; list-changed frames and `log` reach only those streams that are open on this worker, never other streams on a shared broker. `log` reads levels for open streams with one `log_levels` call. Event ids come from `SseEventIdSequence("mcp-evt")`, unique per worker. [^src-agent-mcp-service-py] [^mcp-sse]
 - **Request plumbing.** The native mount lowers header names once into `LoweredHeaders`, answers host, origin, and stateless `GET`/`DELETE` rejections through `MCPCore.reject_early` before entering a task, builds one `AgentContext`, and hands it to `MCPCore.handle(..., adopt_context=True)`. Requests that reach dispatch await `enter_request_task()` first; see [Hot-Path Caching & Single-Wake Async Dispatch](../../patterns/python/hot-path-and-async-dispatch.md). [^agent-context] [^src-agent-mcp-core-http-py] [^src-agent-mcp-routes-py]
 - **Outbound clients.** `MCPStreamableHttpClient`, `MCPToolBridge`, and the stdio bridge's `PooledBridgeTransport` each own one native `AsyncHttpClient` shared by every event loop, or use an injected client they never close. SSE responses are read with `HttpResponseStream.next_events()`. Model provider adapters run on `AsyncHttpClient.provider_stream`. An injected MCP client must not follow redirects. [^src-agent-mcp-stdio-bridge-py]
+
+## MCP Client Transports & Host Mount Invariants
+
+- **Transport selection.** `MCPClient` resolves one `MCPTransport` at construction and exposes it as `.transport`; any explicit `MCPTransport` instance is used as is. `InMemoryMCPTransport` drives the server object without sockets, which makes it the test client for `MCPServer` apps. `StdioMCPTransport` spawns `StdioServerConfig(command, args, env, cwd)` without a shell, escalates SIGTERM to SIGKILL after `shutdown_timeout_s`, and can keep a 64 KiB stderr tail. `MultiServerMCPTransport` aggregates an `mcpServers` config and namespaces tools as `<server>_<tool>` (resources and prompts likewise), routing each call back to its owner. A command or `StdioServerConfig` entry inside an `mcpServers` config is refused unless `allow_stdio=True`; a direct stdio target is the caller's explicit choice and needs no flag. [^mcp-client] [^mcp-transports]
+- **Typed results.** `MCPClient.call_tool` returns `CallToolResult` (`content`, `structured_content`, `is_error`, `meta`) with `.text()`, `.decode(T)` (from `structuredContent` or JSON text), and `.to_dict()`; list and read calls return wire dictionaries. [^mcp-client]
+- **Host mount parity.** FastAPI and Starlette `mount_mcp_routes` register the MCP endpoint for `POST`, `GET`, `DELETE`, and `OPTIONS`, so session teardown (`DELETE`) works on every host. `AsgiMCPApp` and `WsgiMCPApp` take `bindings: MCPBindingsConfig` and apply authorization (RFC 9728 metadata, `WWW-Authenticate`, tool scopes) and the Server Card exactly as the native mount does. [^mcp-host-mounts] [^src-agent-mcp-routes-py]
+- **Lifecycle.** `AgentPlugin` registers `MCPServer.shutdown` (or `MCPCore.aclose`), `A2AService.aclose`, and `ACPService.aclose` as shutdown hooks on native and host applications, once each. `notifications/cancelled` is a registered `MCPCore` handler, so a Streamable HTTP `POST` cancels the caller's in-flight request just as stdio does. [^agent-plugin] [^src-agent-mcp-service-py]
+- **A2UI, AI Studio, and Gemini Live** are covered in [A2UI Surfaces, AI Studio Export & Gemini Live Bridge](a2ui-aistudio-and-gemini-live.md).
 
 ## 3. Caller Identity, Provider Tools & Task Ownership
 
@@ -292,6 +313,9 @@ Native wire fixtures live in `src/py/tests/unit/agent/mcp/{test_extensions,test_
 
 MCP resource reads preserve binary data and return private zero-TTL cache hints. Configure `allowed_hosts` for exact local or public authority validation. Native A2A SDK handlers carry incoming W3C trace context through request and task transition spans in JSON-RPC, HTTP+JSON and gRPC. [A2A usage](../../../../../docs/usage/a2a-and-workflows.md)
 
+[^mcp-client]: `src/py/vertebra/agent/mcp/client.py::MCPClient` — Unified multi-transport client facade and typed `CallToolResult`.
+[^mcp-transports]: `src/py/vertebra/agent/mcp/transports/multi.py::MultiServerMCPTransport` — `mcpServers` aggregation, with `transports/memory.py::InMemoryMCPTransport` and `transports/stdio.py::StdioMCPTransport`.
+[^mcp-host-mounts]: `src/py/vertebra/extensions/fastapi/mcp.py::mount_mcp_routes` — FastAPI MCP mount; `extensions/starlette/mcp.py` mirrors it.
 [^agent-context]: `src/py/vertebra/agent/core/context.py::AgentContext` — Trusted constructors, independent forks, and binding restoration.
 [^agent-identity]: `src/py/vertebra/agent/core/identity.py::IapIdentitySource` — ES256 IAP JWT, mTLS CIDR, and callable identity policies.
 [^mcp-sse]: `src/py/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker` — SSE replay broker with per-frame `SyncCacheStore` slots alongside `SseStreamBroker` in `agent/core/sse.py`.

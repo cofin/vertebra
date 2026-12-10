@@ -24,16 +24,16 @@ verified:
     commit: 067fa901
 sources:
   - id: src-server-lanes-py
-    resource: src/py/vertebra/server/lanes.py
+    resource: repo:src/py/vertebra/server/lanes.py
     title: "Python implementation module (src/py/vertebra/server/lanes.py)"
   - id: src-cli-workers-py
-    resource: src/py/vertebra/cli/workers.py
+    resource: repo:src/py/vertebra/cli/workers.py
     title: "Python implementation module (src/py/vertebra/cli/workers.py)"
   - id: src-cli-run-py
-    resource: src/py/vertebra/cli/run.py
+    resource: repo:src/py/vertebra/cli/run.py
     title: "Python implementation module (src/py/vertebra/cli/run.py)"
   - id: src-cli-dev-py
-    resource: src/py/vertebra/cli/dev.py
+    resource: repo:src/py/vertebra/cli/dev.py
     title: "Python implementation module (src/py/vertebra/cli/dev.py)"
 ---
 

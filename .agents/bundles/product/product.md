@@ -19,85 +19,85 @@ verified:
     commit: 05d88d00
 sources:
   - id: src-vertebra-mysql-lib-rs
-    resource: src/rs/vertebra-mysql/src/lib.rs
+    resource: repo:src/rs/vertebra-mysql/src/lib.rs
     title: "Rust PyO3 extension module (vertebra._mysql)"
   - id: src-vertebra-bigquery-lib-rs
-    resource: src/rs/vertebra-bigquery/src/lib.rs
+    resource: repo:src/rs/vertebra-bigquery/src/lib.rs
     title: "Rust PyO3 extension module (vertebra._bigquery)"
   - id: src-vertebra-mssql-lib-rs
-    resource: src/rs/vertebra-mssql/src/lib.rs
+    resource: repo:src/rs/vertebra-mssql/src/lib.rs
     title: "Rust PyO3 extension module (vertebra._mssql)"
   - id: src-vertebra-spanner-lib-rs
-    resource: src/rs/vertebra-spanner/src/lib.rs
+    resource: repo:src/rs/vertebra-spanner/src/lib.rs
     title: "Rust PyO3 extension module (vertebra._spanner)"
   - id: src-vertebra-duckdb-lib-rs
-    resource: src/rs/vertebra-duckdb/src/lib.rs
+    resource: repo:src/rs/vertebra-duckdb/src/lib.rs
     title: "Rust PyO3 extension module (vertebra._duckdb)"
   - id: src-vertebra-oracle-lib-rs
-    resource: src/rs/vertebra-oracle/src/lib.rs
+    resource: repo:src/rs/vertebra-oracle/src/lib.rs
     title: "Rust PyO3 extension module (vertebra._oracle)"
   - id: src-vertebra-postgres-lib-rs
-    resource: src/rs/vertebra-postgres/src/lib.rs
+    resource: repo:src/rs/vertebra-postgres/src/lib.rs
     title: "Rust PyO3 extension module (vertebra._postgres)"
   - id: src-vertebra-redis-lib-rs
-    resource: src/rs/vertebra-redis/src/lib.rs
+    resource: repo:src/rs/vertebra-redis/src/lib.rs
     title: "Rust PyO3 extension module (vertebra._redis)"
   - id: src-vertebra-valkey-lib-rs
-    resource: src/rs/vertebra-valkey/src/lib.rs
+    resource: repo:src/rs/vertebra-valkey/src/lib.rs
     title: "Rust PyO3 extension module (vertebra._valkey)"
   - id: src-tenant-rls-py
-    resource: src/py/vertebra/db/rls.py
+    resource: repo:src/py/vertebra/db/rls.py
     title: "Engine-neutral tenant configuration and ANSI predicates"
   - id: src-tenant-sqlspec-py
-    resource: src/py/vertebra/extensions/sqlspec/_driver/base.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/_driver/base.py
     title: "Engine-owned session enforcement and unsupported-adapter refusal"
   - id: src-bigquery-tools-py
-    resource: src/py/vertebra/db/adapters/bigquery/tools.py
+    resource: repo:src/py/vertebra/db/adapters/bigquery/tools.py
     title: "Adapter-owned BigQuery tool provider"
   - id: src-spanner-tools-py
-    resource: src/py/vertebra/db/adapters/spanner/tools.py
+    resource: repo:src/py/vertebra/db/adapters/spanner/tools.py
     title: "Adapter-owned Spanner tool provider"
   - id: src-agent-tools-py
-    resource: src/py/vertebra/agent/tools/__init__.py
+    resource: repo:src/py/vertebra/agent/tools/__init__.py
     title: "Generic tool-provider bridge"
   - id: src-readme-md
-    resource: README.md
+    resource: repo:README.md
     title: "Repository overview and quickstart documentation"
   - id: src-pyproject-toml
-    resource: pyproject.toml
+    resource: repo:pyproject.toml
     title: "Python package metadata, dependencies, and tool configuration"
   - id: src-init-py
-    resource: src/py/vertebra/__init__.py
+    resource: repo:src/py/vertebra/__init__.py
     title: "Python implementation module (src/py/vertebra/__init__.py)"
   - id: src-framework-init-py
-    resource: src/py/vertebra/framework/__init__.py
+    resource: repo:src/py/vertebra/framework/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/__init__.py)"
   - id: src-storage-init-py
-    resource: src/py/vertebra/storage/__init__.py
+    resource: repo:src/py/vertebra/storage/__init__.py
     title: "Python implementation module (src/py/vertebra/storage/__init__.py)"
   - id: src-db-init-py
-    resource: src/py/vertebra/db/__init__.py
+    resource: repo:src/py/vertebra/db/__init__.py
     title: "Python implementation module (src/py/vertebra/db/__init__.py)"
   - id: src-telemetry-init-py
-    resource: src/py/vertebra/telemetry/__init__.py
+    resource: repo:src/py/vertebra/telemetry/__init__.py
     title: "Python implementation module (src/py/vertebra/telemetry/__init__.py)"
   - id: src-server-platform-py
-    resource: src/py/vertebra/server/platform.py
+    resource: repo:src/py/vertebra/server/platform.py
     title: "Python implementation module (src/py/vertebra/server/platform.py)"
   - id: src-wasm-init-py
-    resource: src/py/vertebra/wasm/__init__.py
+    resource: repo:src/py/vertebra/wasm/__init__.py
     title: "Python implementation module (src/py/vertebra/wasm/__init__.py)"
   - id: src-cli-init-py
-    resource: src/py/vertebra/cli/__init__.py
+    resource: repo:src/py/vertebra/cli/__init__.py
     title: "Python implementation module (src/py/vertebra/cli/__init__.py)"
   - id: src-cargo-toml
-    resource: src/rs/Cargo.toml
+    resource: repo:src/rs/Cargo.toml
     title: "Rust crate manifest (src/rs/Cargo.toml)"
   - id: src-package-json
-    resource: src/ts/vertebra-client/package.json
+    resource: repo:src/ts/vertebra-client/package.json
     title: "TypeScript package manifest (src/ts/vertebra-client/package.json)"
   - id: src-src-index-ts
-    resource: src/ts/vertebra-client/src/index.ts
+    resource: repo:src/ts/vertebra-client/src/index.ts
     title: "TypeScript client module (src/ts/vertebra-client/src/index.ts)"
 ---
 
@@ -107,7 +107,7 @@ sources:
 
 Vertebra is a Rust-backed runtime and application framework for Python and TypeScript covering web APIs, gRPC, frontend bundling, background workers, and standalone binaries. Its Rust HTTP ingress and IPC core hosts Python handlers (native, ASGI, RSGI, and WSGI) either in-process or across shared-memory worker processes.
 
-Around that runtime sit a Rust object-storage extension, database and cache drivers, telemetry, platform diagnostics, live state synchronization, framework extensions, the `vtb` CLI, and the `@vertebra/client` TypeScript SDK.
+Around that runtime sit a Rust object-storage extension, database and cache drivers, telemetry, platform diagnostics, [live state synchronization](../knowledge/domains/framework/live-state.md), framework extensions, the `vtb` CLI, and the `@vertebra/client` TypeScript SDK.
 
 [`vertebra/__init__.py`](../../../src/py/vertebra/__init__.py)[^src-init-py] and [`vertebra/framework/__init__.py`](../../../src/py/vertebra/framework/__init__.py)[^src-framework-init-py] declare PEP 810 `__lazy_modules__` alongside PEP 562 `__getattr__`, so `import vertebra` defers loading framework, server, and native extension modules until first attribute access across Python 3.12–3.15. CI targets Linux and macOS; `vertebra-core` also carries a Windows platform module ([`platform/windows.rs`](../../../src/rs/vertebra-core/src/platform/windows.rs)).
 

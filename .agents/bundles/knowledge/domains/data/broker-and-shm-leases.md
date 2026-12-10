@@ -37,64 +37,64 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-core-src-broker-rs
-    resource: src/rs/vertebra-core/src/broker/mod.rs
+    resource: repo:src/rs/vertebra-core/src/broker/mod.rs
     title: "Rust broker module root, lease table, and statement cache exports (src/rs/vertebra-core/src/broker/mod.rs)"
   - id: src-vertebra-py-src-lib-rs
-    resource: src/rs/vertebra-py/src/lib.rs
+    resource: repo:src/rs/vertebra-py/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/lib.rs)"
   - id: src-extensions-broker-transport-py
-    resource: src/py/vertebra/extensions/broker/transport.py
+    resource: repo:src/py/vertebra/extensions/broker/transport.py
     title: "Python implementation module (src/py/vertebra/extensions/broker/transport.py)"
   - id: src-extensions-broker-config-py
-    resource: src/py/vertebra/extensions/broker/_config.py
+    resource: repo:src/py/vertebra/extensions/broker/_config.py
     title: "BrokerConfig, BrokerMetrics, PoolMetrics, ChannelMessage, and StatementPlan structs"
   - id: src-extensions-broker-lease-py
-    resource: src/py/vertebra/extensions/broker/_lease.py
+    resource: repo:src/py/vertebra/extensions/broker/_lease.py
     title: "SyncBrokerLeaseSource, AsyncBrokerLeaseSource, SyncConnectionLease, and AsyncConnectionLease"
   - id: src-extensions-broker-stream-py
-    resource: src/py/vertebra/extensions/broker/_stream.py
+    resource: repo:src/py/vertebra/extensions/broker/_stream.py
     title: "SyncBrokerStream and AsyncBrokerStream DBRPC stream iterators"
   - id: src-extensions-broker-host-py
-    resource: src/py/vertebra/extensions/broker/host.py
+    resource: repo:src/py/vertebra/extensions/broker/host.py
     title: "Python implementation module (src/py/vertebra/extensions/broker/host.py)"
   - id: src-extensions-broker-engines-py
-    resource: src/py/vertebra/extensions/broker/engines.py
+    resource: repo:src/py/vertebra/extensions/broker/engines.py
     title: "Python implementation module (src/py/vertebra/extensions/broker/engines.py)"
   - id: src-extensions-broker-plugin-py
-    resource: src/py/vertebra/extensions/broker/plugin.py
+    resource: repo:src/py/vertebra/extensions/broker/plugin.py
     title: "Python implementation module (src/py/vertebra/extensions/broker/plugin.py)"
   - id: src-extensions-sqlalchemy-pool-py
-    resource: src/py/vertebra/extensions/sqlalchemy/pool.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/pool.py
     title: "Python implementation module (src/py/vertebra/extensions/sqlalchemy/pool.py)"
   - id: src-extensions-sqlalchemy-async-adapter-py
-    resource: src/py/vertebra/extensions/sqlalchemy/async_adapter.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/async_adapter.py
     title: "Python implementation module (src/py/vertebra/extensions/sqlalchemy/async_adapter.py)"
   - id: src-db-dbapi-sync-py
-    resource: src/py/vertebra/db/dbapi/_sync.py
+    resource: repo:src/py/vertebra/db/dbapi/_sync.py
     title: "Python implementation module (src/py/vertebra/db/dbapi/_sync.py)"
   - id: src-db-registry-py
-    resource: src/py/vertebra/db/registry.py
+    resource: repo:src/py/vertebra/db/registry.py
     title: "Python implementation module (src/py/vertebra/db/registry.py)"
   - id: src-db-driver-common-py
-    resource: src/py/vertebra/db/driver/_common.py
+    resource: repo:src/py/vertebra/db/driver/_common.py
     title: "Python implementation module (src/py/vertebra/db/driver/_common.py)"
   - id: src-utils-sync-tools-py
-    resource: src/py/vertebra/utils/sync_tools.py
+    resource: repo:src/py/vertebra/utils/sync_tools.py
     title: "Python implementation module (src/py/vertebra/utils/sync_tools.py)"
   - id: src-tests-unit-db-test-registry-py
-    resource: src/py/tests/unit/db/test_registry.py
+    resource: repo:src/py/tests/unit/db/test_registry.py
     title: "DatabaseRegistry pool_key isolation, provide_driver, and shared SHM broker resolution"
   - id: src-tests-unit-db-driver-test-lease-py
-    resource: src/py/tests/unit/db/driver/test_lease.py
+    resource: repo:src/py/tests/unit/db/driver/test_lease.py
     title: "Sync and async driver broker lease acquisition, attachment, and release tests"
   - id: src-tests-unit-extensions-broker-test-transport-py
-    resource: src/py/tests/unit/extensions/broker/test_transport.py
+    resource: repo:src/py/tests/unit/extensions/broker/test_transport.py
     title: "SHM broker transport, DBRPC stream, and BrokerPlugin tests"
   - id: src-tests-unit-extensions-broker-test-shm-broker-py
-    resource: src/py/tests/unit/extensions/broker/test_shm_broker.py
+    resource: repo:src/py/tests/unit/extensions/broker/test_shm_broker.py
     title: "SHM broker co-located cache, channel ring, capsule discovery, and BrokerHost tests"
   - id: src-tests-unit-extensions-broker-test-lease-broker-py
-    resource: src/py/tests/unit/extensions/broker/test_lease_broker.py
+    resource: repo:src/py/tests/unit/extensions/broker/test_lease_broker.py
     title: "Native LeaseBroker cross-process reclamation, waiter queue, and session broker tests"
 ---
 

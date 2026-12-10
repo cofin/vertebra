@@ -28,100 +28,100 @@ verified:
     commit: 5a833832
 sources:
   - id: src-vertebra-core-src-py-async-rs
-    resource: src/rs/vertebra-core/src/py_async.rs
+    resource: repo:src/rs/vertebra-core/src/py_async.rs
     title: "Shared PyO3 Tokio completion bridge (src/rs/vertebra-core/src/py_async.rs)"
   - id: src-vertebra-py-build-rs
-    resource: src/rs/vertebra-py/build.rs
+    resource: repo:src/rs/vertebra-py/build.rs
     title: "Rust implementation module (src/rs/vertebra-py/build.rs)"
   - id: src-vertebra-py-src-lib-rs
-    resource: src/rs/vertebra-py/src/lib.rs
+    resource: repo:src/rs/vertebra-py/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/lib.rs)"
   - id: src-vertebra-py-src-transport-rs
-    resource: src/rs/vertebra-py/src/transport.rs
+    resource: repo:src/rs/vertebra-py/src/transport.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/transport.rs)"
   - id: src-vertebra-py-src-request-rs
-    resource: src/rs/vertebra-py/src/request.rs
+    resource: repo:src/rs/vertebra-py/src/request.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/request.rs)"
   - id: src-vertebra-py-src-response-rs
-    resource: src/rs/vertebra-py/src/response.rs
+    resource: repo:src/rs/vertebra-py/src/response.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/response.rs)"
   - id: src-vertebra-py-src-headers-rs
-    resource: src/rs/vertebra-py/src/headers.rs
+    resource: repo:src/rs/vertebra-py/src/headers.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/headers.rs)"
   - id: src-vertebra-py-src-asgi-rs
-    resource: src/rs/vertebra-py/src/asgi/mod.rs
+    resource: repo:src/rs/vertebra-py/src/asgi/mod.rs
     title: "Rust ASGI module root and submodule exports (src/rs/vertebra-py/src/asgi/mod.rs)"
   - id: src-vertebra-py-src-asgi-batch-rs
-    resource: src/rs/vertebra-py/src/asgi/batch.rs
+    resource: repo:src/rs/vertebra-py/src/asgi/batch.rs
     title: "PyIter_Send batch stepper, PyOnceLock running-loop lookup, and 4-tuple native error metadata (src/rs/vertebra-py/src/asgi/batch.rs)"
   - id: src-vertebra-py-src-asgi-finalize-rs
-    resource: src/rs/vertebra-py/src/asgi/finalize.rs
+    resource: repo:src/rs/vertebra-py/src/asgi/finalize.rs
     title: "msgspec.Struct fast-path finalization, cached JSONSerializer._encoder.encode, and ProtocolFinalizer::Native (src/rs/vertebra-py/src/asgi/finalize.rs)"
   - id: src-vertebra-py-src-asgi-scope-rs
-    resource: src/rs/vertebra-py/src/asgi/scope.rs
+    resource: repo:src/rs/vertebra-py/src/asgi/scope.rs
     title: "Lazy AsgiScope with Option lookups and single-pass materialization (src/rs/vertebra-py/src/asgi/scope.rs)"
   - id: src-vertebra-py-src-broker-rs
-    resource: src/rs/vertebra-py/src/broker.rs
+    resource: repo:src/rs/vertebra-py/src/broker.rs
     title: "LeaseBroker lock-free try_acquire fast path before py.detach (src/rs/vertebra-py/src/broker.rs)"
   - id: src-vertebra-py-src-msgspec-bridge-rs
-    resource: src/rs/vertebra-py/src/msgspec_bridge.rs
+    resource: repo:src/rs/vertebra-py/src/msgspec_bridge.rs
     title: "Weakref-keyed decoder and validator caches (src/rs/vertebra-py/src/msgspec_bridge.rs)"
   - id: src-vertebra-py-src-db-rs
-    resource: src/rs/vertebra-py/src/db/cursor.rs
+    resource: repo:src/rs/vertebra-py/src/db/cursor.rs
     title: "ArrowCursor SHM IPC read GIL detachment (src/rs/vertebra-py/src/db/cursor.rs)"
   - id: src-vertebra-py-src-wsgi-environ-rs
-    resource: src/rs/vertebra-py/src/wsgi/environ.rs
+    resource: repo:src/rs/vertebra-py/src/wsgi/environ.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/wsgi/environ.rs)"
   - id: src-vertebra-py-src-wsgi-input-rs
-    resource: src/rs/vertebra-py/src/wsgi/input.rs
+    resource: repo:src/rs/vertebra-py/src/wsgi/input.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/wsgi/input.rs)"
   - id: src-vertebra-py-src-wsgi-runner-rs
-    resource: src/rs/vertebra-py/src/wsgi/runner.rs
+    resource: repo:src/rs/vertebra-py/src/wsgi/runner.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/wsgi/runner.rs)"
   - id: src-vertebra-py-src-rsgi-scope-rs
-    resource: src/rs/vertebra-py/src/rsgi/scope.rs
+    resource: repo:src/rs/vertebra-py/src/rsgi/scope.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/rsgi/scope.rs)"
   - id: src-vertebra-py-src-rsgi-http-rs
-    resource: src/rs/vertebra-py/src/rsgi/http.rs
+    resource: repo:src/rs/vertebra-py/src/rsgi/http.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/rsgi/http.rs)"
   - id: src-vertebra-py-src-async-bridge-rs
-    resource: src/rs/vertebra-py/src/async_bridge.rs
+    resource: repo:src/rs/vertebra-py/src/async_bridge.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/async_bridge.rs)"
   - id: src-vertebra-py-src-webtransport-rs
-    resource: src/rs/vertebra-py/src/webtransport.rs
+    resource: repo:src/rs/vertebra-py/src/webtransport.rs
     title: "WebTransport PyO3 bindings and PyBuffer copy helper (src/rs/vertebra-py/src/webtransport.rs)"
   - id: src-vertebra-py-src-errors-rs
-    resource: src/rs/vertebra-py/src/errors.rs
+    resource: repo:src/rs/vertebra-py/src/errors.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/errors.rs)"
   - id: src-vertebra-http-src-main-rs
-    resource: src/rs/vertebra-http/src/main.rs
+    resource: repo:src/rs/vertebra-http/src/main.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/main.rs)"
   - id: src-vertebra-storage-src-lib-rs
-    resource: src/rs/vertebra-storage/src/lib.rs
+    resource: repo:src/rs/vertebra-storage/src/lib.rs
     title: "Storage PyO3 completion bridge drainer attribute (src/rs/vertebra-storage/src/lib.rs)"
   - id: src-vertebra-db-src-py-async-rs
-    resource: src/rs/vertebra-db/src/py_async.rs
+    resource: repo:src/rs/vertebra-db/src/py_async.rs
     title: "Rust implementation module (src/rs/vertebra-db/src/py_async.rs)"
   - id: src-vertebra-bigquery-src-lib-rs
-    resource: src/rs/vertebra-bigquery/src/lib.rs
+    resource: repo:src/rs/vertebra-bigquery/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-bigquery/src/lib.rs)"
   - id: src-vertebra-spanner-src-lib-rs
-    resource: src/rs/vertebra-spanner/src/lib.rs
+    resource: repo:src/rs/vertebra-spanner/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-spanner/src/lib.rs)"
   - id: src-vertebra-postgres-src-lib-rs
-    resource: src/rs/vertebra-postgres/src/lib.rs
+    resource: repo:src/rs/vertebra-postgres/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-postgres/src/lib.rs)"
   - id: src-vertebra-postgres-src-replication-mod-rs
-    resource: src/rs/vertebra-postgres/src/replication/mod.rs
+    resource: repo:src/rs/vertebra-postgres/src/replication/mod.rs
     title: "PostgreSQL native replication bridge (src/rs/vertebra-postgres/src/replication/mod.rs)"
   - id: src-vertebra-postgres-src-replication-supervisor-rs
-    resource: src/rs/vertebra-postgres/src/replication/supervisor.rs
+    resource: repo:src/rs/vertebra-postgres/src/replication/supervisor.rs
     title: "PostgreSQL replication supervisor and delivery leases (src/rs/vertebra-postgres/src/replication/supervisor.rs)"
   - id: src-vertebra-postgres-src-async-client-rs
-    resource: src/rs/vertebra-postgres/src/async_client.rs
+    resource: repo:src/rs/vertebra-postgres/src/async_client.rs
     title: "PostgreSQL async client and PendingDeliveryGuard listener bridge (src/rs/vertebra-postgres/src/async_client.rs)"
   - id: src-vertebra-pyi
-    resource: src/py/vertebra/_vertebra.pyi
+    resource: repo:src/py/vertebra/_vertebra.pyi
     title: "Native _vertebra extension type stubs (src/py/vertebra/_vertebra.pyi)"
 ---
 

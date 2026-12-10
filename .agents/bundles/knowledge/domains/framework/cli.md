@@ -12,6 +12,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-10T22:36:00Z"
+    commit: 045964f1
   - by: agent:flow-executor
     at: "2026-11-29T22:00:00Z"
     commit: d45b88de
@@ -29,52 +32,52 @@ verified:
     commit: 067fa901
 sources:
   - id: src-cli-init-py
-    resource: src/py/vertebra/cli/__init__.py
+    resource: repo:src/py/vertebra/cli/__init__.py
     title: "Python implementation module (src/py/vertebra/cli/__init__.py)"
   - id: src-cli-banner-renderer-py
-    resource: src/py/vertebra/cli/banner/renderer.py
+    resource: repo:src/py/vertebra/cli/banner/renderer.py
     title: "Python implementation module (src/py/vertebra/cli/banner/renderer.py)"
   - id: src-cli-run-py
-    resource: src/py/vertebra/cli/run.py
+    resource: repo:src/py/vertebra/cli/run.py
     title: "Python implementation module (src/py/vertebra/cli/run.py)"
   - id: src-cli-launch-py
-    resource: src/py/vertebra/cli/_launch.py
+    resource: repo:src/py/vertebra/cli/_launch.py
     title: "Python implementation module (src/py/vertebra/cli/_launch.py)"
   - id: src-cli-dev-py
-    resource: src/py/vertebra/cli/dev.py
+    resource: repo:src/py/vertebra/cli/dev.py
     title: "Python implementation module (src/py/vertebra/cli/dev.py)"
   - id: src-cli-build-py
-    resource: src/py/vertebra/cli/build.py
+    resource: repo:src/py/vertebra/cli/build.py
     title: "Python implementation module (src/py/vertebra/cli/build.py)"
   - id: src-cli-init-py-2
-    resource: src/py/vertebra/cli/init.py
+    resource: repo:src/py/vertebra/cli/init.py
     title: "Python implementation module (src/py/vertebra/cli/init.py)"
   - id: src-cli-inspect-cmd-py
-    resource: src/py/vertebra/cli/inspect_cmd.py
+    resource: repo:src/py/vertebra/cli/inspect_cmd.py
     title: "Python implementation module (src/py/vertebra/cli/inspect_cmd.py)"
   - id: src-cli-js-py
-    resource: src/py/vertebra/cli/js.py
+    resource: repo:src/py/vertebra/cli/js.py
     title: "Python implementation module (src/py/vertebra/cli/js.py)"
   - id: src-cli-ai-py
-    resource: src/py/vertebra/cli/ai/__init__.py
+    resource: repo:src/py/vertebra/cli/ai/__init__.py
     title: "Python implementation package (src/py/vertebra/cli/ai/__init__.py)"
   - id: src-cli-workers-py
-    resource: src/py/vertebra/cli/workers.py
+    resource: repo:src/py/vertebra/cli/workers.py
     title: "Python implementation module (src/py/vertebra/cli/workers.py)"
   - id: src-cli-plugin-registry-py
-    resource: src/py/vertebra/cli/plugin_registry.py
+    resource: repo:src/py/vertebra/cli/plugin_registry.py
     title: "Python implementation module (src/py/vertebra/cli/plugin_registry.py)"
   - id: src-cli-theme-py
-    resource: src/py/vertebra/cli/theme.py
+    resource: repo:src/py/vertebra/cli/theme.py
     title: "Python implementation module (src/py/vertebra/cli/theme.py)"
   - id: src-cli-tui-py
-    resource: src/py/vertebra/cli/tui.py
+    resource: repo:src/py/vertebra/cli/tui.py
     title: "Python implementation module (src/py/vertebra/cli/tui.py)"
   - id: src-cli-logging-py
-    resource: src/py/vertebra/cli/_logging.py
+    resource: repo:src/py/vertebra/cli/_logging.py
     title: "Python implementation module (src/py/vertebra/cli/_logging.py)"
   - id: src-cli-errors-py
-    resource: src/py/vertebra/cli/errors.py
+    resource: repo:src/py/vertebra/cli/errors.py
     title: "Python implementation module (src/py/vertebra/cli/errors.py)"
 ---
 
@@ -100,7 +103,7 @@ sources:
 | `vtb routes` | [`cli/inspect_cmd.py`](../../../../../src/py/vertebra/cli/inspect_cmd.py) | Lists application routes sorted by path and method with case-insensitive `--method` and `--tag` filters plus `--json` output. |
 | `vtb schema` | [`cli/inspect_cmd.py`](../../../../../src/py/vertebra/cli/inspect_cmd.py) | Exports OpenAPI (`--type openapi`) or AsyncAPI (`--type asyncapi`) specifications as `--format json\|yaml` (YAML requires optional PyYAML) to stdout or `--output <path>`. |
 | `vtb ai models <subcmd>` | [`cli/ai/models.py`](../../../../../src/py/vertebra/cli/ai/models.py)[^src-cli-ai-py] | Embedding model lifecycle subcommands: `list` (`--provider`, `--json`), `pull` (`--quant`, `--cache-dir`, `--source`), `stage` (`--to`, `--quant`), and `warm` (`--from`, `--shm`) with SHA-256 manifest verification and `/dev/shm` `1x` RAM warming. |
-| `vtb ai mcp/a2a/acp/bridge/export` | [`cli/ai/__init__.py`](../../../../../src/py/vertebra/cli/ai/__init__.py) | Agent protocol subcommands split across `cli/ai/{mcp,a2a,acp,bridge,export,models}.py`: `vtb ai bridge URL` with `OidcTokenSource` auth and dual-mode `GET` SSE relay; `vtb ai mcp list-tools`/`list-resources`/`list-skills`/`export-tool-spec`/`validate`/`inspect`/`call`/`install`; `vtb ai a2a card`/`send`; `vtb ai acp connect`; and `vtb ai export aistudio --runtime python\|web --out <dir\|zip>`. Stdio serving runs via `vtb run APP --stdio`. |
+| `vtb ai mcp/a2a/acp/bridge/export` | [`cli/ai/__init__.py`](../../../../../src/py/vertebra/cli/ai/__init__.py) | Agent protocol subcommands split across `cli/ai/{mcp,a2a,acp,bridge,export,models}.py`: `vtb ai bridge URL` with `OidcTokenSource` auth and dual-mode `GET` SSE relay; `vtb ai mcp list-tools`/`list-resources`/`list-skills`/`export-tool-spec`/`validate`/`inspect`/`call`/`install`; `vtb ai a2a card`/`send`; `vtb ai acp connect`; and `vtb ai export aistudio [APP] --runtime python\|web --out <dir\|zip>` (`--mocks/--no-mocks`, `--force`, `--name`, `--description`, `--json`; see [A2UI Surfaces, AI Studio Export & Gemini Live Bridge](../agent/a2ui-aistudio-and-gemini-live.md)). Stdio serving runs via `vtb run APP --stdio`. |
 | Worker execution (`cli/workers.py`) | [`cli/workers.py`](../../../../../src/py/vertebra/cli/workers.py)[^src-cli-workers-py] | Internal `execute_worker_cli` helper invoked by `vtb run APP --worker-only` and `vtb run APP --oneshot-job NAME --payload JSON` to run [`WorkerRunner`](../server/worker-lanes.md) lanes (`--queues`, `--concurrency`, `--lane-concurrency`, `--drain-timeout`, `--health-host`/`--health-port`) with `ZPagesRegistry` loop registration and optional `EventLoopRecorder` lag sampling (`VERTEBRA_LOOP_TELEMETRY`). |
 
 ## 2. Pluggable CLI Extension System, TUI, Theme & Logging

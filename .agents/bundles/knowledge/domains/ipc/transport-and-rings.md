@@ -24,58 +24,58 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-core-src-lib-rs
-    resource: src/rs/vertebra-core/src/lib.rs
+    resource: repo:src/rs/vertebra-core/src/lib.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/lib.rs)"
   - id: src-vertebra-core-src-shm-rs
-    resource: src/rs/vertebra-core/src/shm.rs
+    resource: repo:src/rs/vertebra-core/src/shm.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/shm.rs)"
   - id: src-vertebra-core-src-buffer-rs
-    resource: src/rs/vertebra-core/src/buffer.rs
+    resource: repo:src/rs/vertebra-core/src/buffer.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/buffer.rs)"
   - id: src-vertebra-core-src-channel-rs
-    resource: src/rs/vertebra-core/src/channel.rs
+    resource: repo:src/rs/vertebra-core/src/channel.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/channel.rs)"
   - id: src-vertebra-core-src-notify-rs
-    resource: src/rs/vertebra-core/src/notify.rs
+    resource: repo:src/rs/vertebra-core/src/notify.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/notify.rs)"
   - id: src-vertebra-core-src-sync-rs
-    resource: src/rs/vertebra-core/src/sync.rs
+    resource: repo:src/rs/vertebra-core/src/sync.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/sync.rs)"
   - id: src-vertebra-core-src-ipc-rs
-    resource: src/rs/vertebra-core/src/ipc.rs
+    resource: repo:src/rs/vertebra-core/src/ipc.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/ipc.rs)"
   - id: src-vertebra-core-src-protocol-mod-rs
-    resource: src/rs/vertebra-core/src/protocol/mod.rs
+    resource: repo:src/rs/vertebra-core/src/protocol/mod.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/protocol/mod.rs)"
   - id: src-vertebra-core-src-protocol-codec-rs
-    resource: src/rs/vertebra-core/src/protocol/codec.rs
+    resource: repo:src/rs/vertebra-core/src/protocol/codec.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/protocol/codec.rs)"
   - id: src-vertebra-core-src-transport-mod-rs
-    resource: src/rs/vertebra-core/src/transport/mod.rs
+    resource: repo:src/rs/vertebra-core/src/transport/mod.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/transport/mod.rs)"
   - id: src-vertebra-core-src-transport-ring-pair-rs
-    resource: src/rs/vertebra-core/src/transport/ring_pair.rs
+    resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs)"
   - id: src-vertebra-core-src-tiered-ring-rs
-    resource: src/rs/vertebra-core/src/tiered_ring.rs
+    resource: repo:src/rs/vertebra-core/src/tiered_ring.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/tiered_ring.rs)"
   - id: src-vertebra-core-src-bridge-rs
-    resource: src/rs/vertebra-core/src/bridge.rs
+    resource: repo:src/rs/vertebra-core/src/bridge.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/bridge.rs)"
   - id: src-vertebra-py-src-transport-rs
-    resource: src/rs/vertebra-py/src/transport.rs
+    resource: repo:src/rs/vertebra-py/src/transport.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/transport.rs)"
   - id: src-vertebra-py-src-request-rs
-    resource: src/rs/vertebra-py/src/request.rs
+    resource: repo:src/rs/vertebra-py/src/request.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/request.rs)"
   - id: src-vertebra-core-src-broker-rs
-    resource: src/rs/vertebra-core/src/broker/mod.rs
+    resource: repo:src/rs/vertebra-core/src/broker/mod.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs)"
   - id: src-vertebra-py-src-broker-rs
-    resource: src/rs/vertebra-py/src/broker.rs
+    resource: repo:src/rs/vertebra-py/src/broker.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/broker.rs)"
   - id: src-vertebra-py-src-webtransport-rs
-    resource: src/rs/vertebra-py/src/webtransport.rs
+    resource: repo:src/rs/vertebra-py/src/webtransport.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/webtransport.rs)"
 ---
 

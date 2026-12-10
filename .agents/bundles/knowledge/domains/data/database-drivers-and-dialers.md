@@ -39,142 +39,142 @@ verified:
     commit: 1b191388
 sources:
   - id: src-vertebra-core-src-shm-rs
-    resource: src/rs/vertebra-core/src/shm.rs
+    resource: repo:src/rs/vertebra-core/src/shm.rs
     title: ShmRegion and ShmCapsule shared-memory primitives
   - id: src-vertebra-core-src-proto-rs
-    resource: src/rs/vertebra-core/src/proto.rs
+    resource: repo:src/rs/vertebra-core/src/proto.rs
     title: Zero-dependency Protobuf v3 wire helpers
   - id: src-vertebra-db-src-lib-rs
-    resource: src/rs/vertebra-db/src/lib.rs
+    resource: repo:src/rs/vertebra-db/src/lib.rs
     title: Explicit vertebra-db Rust crate exports
   - id: src-vertebra-db-src-arrow-ffi-rs
-    resource: src/rs/vertebra-db/src/arrow_ffi.rs
+    resource: repo:src/rs/vertebra-db/src/arrow_ffi.rs
     title: Shared Arrow FFI extraction and decode_arrow_ipc / decode_arrow_ipc_or_vtbarrow helpers
   - id: src-vertebra-db-src-arrow-shm-rs
-    resource: src/rs/vertebra-db/src/arrow_shm.rs
+    resource: repo:src/rs/vertebra-db/src/arrow_shm.rs
     title: Shared-memory Arrow IPC writers and unregistered regions
   - id: src-vertebra-db-src-connection-rs
-    resource: src/rs/vertebra-db/src/connection.rs
+    resource: repo:src/rs/vertebra-db/src/connection.rs
     title: TransportStream, TlsMode, EndpointTarget, and Connection traits
   - id: src-vertebra-db-src-py-async-rs
-    resource: src/rs/vertebra-db/src/py_async.rs
+    resource: repo:src/rs/vertebra-db/src/py_async.rs
     title: Per-extension event-loop completion drainer and ShmCapsule bridge
   - id: src-vertebra-db-src-py-bytes-rs
-    resource: src/rs/vertebra-db/src/py_bytes.rs
+    resource: repo:src/rs/vertebra-db/src/py_bytes.rs
     title: Shared Python bytes, bytearray, and C-contiguous buffer extraction helpers
   - id: src-vertebra-db-src-py-cursor-rs
-    resource: src/rs/vertebra-db/src/py_cursor.rs
+    resource: repo:src/rs/vertebra-db/src/py_cursor.rs
     title: Shared PEP 249 buffered cursor state, execution guards, lock recovery, and tuple converters
   - id: src-vertebra-resp-src-py-commands-rs
-    resource: src/rs/vertebra-resp/src/py_commands.rs
+    resource: repo:src/rs/vertebra-resp/src/py_commands.rs
     title: Shared PyO3 RESP command builders, executors, and reply converters for Redis and Valkey
   - id: src-vertebra-db-src-dialer-rs
-    resource: src/rs/vertebra-db/src/dialer.rs
+    resource: repo:src/rs/vertebra-db/src/dialer.rs
     title: Zero-sidecar Cloud SQL, AlloyDB, AWS RDS, Aurora DSQL, and Azure Entra dialers plus AWS RDS Root CAs
   - id: src-dialer-base-py
-    resource: src/py/vertebra/db/dialer/_base.py
+    resource: repo:src/py/vertebra/db/dialer/_base.py
     title: Shared _BaseGCPDialer, EphemeralCertBundle, and VALID_GCP_IP_TYPES primitives
   - id: src-dialer-aws-py
-    resource: src/py/vertebra/db/dialer/aws.py
+    resource: repo:src/py/vertebra/db/dialer/aws.py
     title: Python SyncAWSRDSDialer, AsyncAWSRDSDialer, SyncAWSAuroraDSQLDialer, and AsyncAWSAuroraDSQLDialer
   - id: src-dialer-azure-py
-    resource: src/py/vertebra/db/dialer/azure.py
+    resource: repo:src/py/vertebra/db/dialer/azure.py
     title: Python SyncAzureEntraDialer and AsyncAzureEntraDialer TLS and token dialers
   - id: src-vertebra-postgres-src-lib-rs
-    resource: src/rs/vertebra-postgres/src/lib.rs
+    resource: repo:src/rs/vertebra-postgres/src/lib.rs
     title: Standalone vertebra._postgres free-threaded extension exports
   - id: src-postgres-driver-py
-    resource: src/py/vertebra/db/adapters/postgres/driver.py
+    resource: repo:src/py/vertebra/db/adapters/postgres/driver.py
     title: PostgreSQL SyncPostgreSQLDriver and AsyncPostgreSQLDriver re-exports
   - id: src-vertebra-mysql-src-lib-rs
-    resource: src/rs/vertebra-mysql/src/lib.rs
+    resource: repo:src/rs/vertebra-mysql/src/lib.rs
     title: Native MySQL and MariaDB binary wire extension crate
   - id: src-vertebra-oracle-src-lib-rs
-    resource: src/rs/vertebra-oracle/src/lib.rs
+    resource: repo:src/rs/vertebra-oracle/src/lib.rs
     title: Standalone vertebra._oracle gil_used=false PyO3 extension exports
   - id: src-oracle-driver-py
-    resource: src/py/vertebra/db/adapters/oracle/driver.py
+    resource: repo:src/py/vertebra/db/adapters/oracle/driver.py
     title: Python SyncOracleDriver and AsyncOracleDriver barrel over _sync.py and _async.py
   - id: src-oracle-pipeline-py
-    resource: src/py/vertebra/db/adapters/oracle/pipeline.py
+    resource: repo:src/py/vertebra/db/adapters/oracle/pipeline.py
     title: Delayed-commit SyncOraclePipeline and AsyncOraclePipeline
   - id: src-bigquery-object-tables-py
-    resource: src/py/vertebra/db/adapters/bigquery/object_tables.py
+    resource: repo:src/py/vertebra/db/adapters/bigquery/object_tables.py
     title: BigQuery ObjectRef and ObjectTableConfig domain helpers
   - id: src-spanner-mutations-py
-    resource: src/py/vertebra/db/adapters/spanner/mutations.py
+    resource: repo:src/py/vertebra/db/adapters/spanner/mutations.py
     title: Spanner StalenessBound, Mutation, and MutationGroup structs
   - id: src-mssql-driver-py
-    resource: src/py/vertebra/db/adapters/mssql/driver.py
+    resource: repo:src/py/vertebra/db/adapters/mssql/driver.py
     title: Python SyncMSSQLDriver and AsyncMSSQLDriver over vertebra._mssql
   - id: src-vertebra-duckdb-src-client-rs
-    resource: src/rs/vertebra-duckdb/src/client.rs
+    resource: repo:src/rs/vertebra-duckdb/src/client.rs
     title: Native DuckDB 2.0 PyO3 client wrappers paired with inner.rs, exec.rs, values.rs, sql.rs, cursor.rs, and broker.rs
   - id: src-duckdb-driver-py
-    resource: src/py/vertebra/db/adapters/duckdb/driver.py
+    resource: repo:src/py/vertebra/db/adapters/duckdb/driver.py
     title: SyncDuckDBDriver and AsyncDuckDBDriver native DuckDB 2.0 adapters
   - id: src-vertebra-sqlite-src-lib-rs
-    resource: src/rs/vertebra-sqlite/src/lib.rs
+    resource: repo:src/rs/vertebra-sqlite/src/lib.rs
     title: Native SQLite PyO3 client, WAL worker pool, and Arrow SHM bridge
   - id: src-sqlite-driver-py
-    resource: src/py/vertebra/db/adapters/sqlite/driver.py
+    resource: repo:src/py/vertebra/db/adapters/sqlite/driver.py
     title: SyncSQLiteDriver and AsyncSQLiteDriver barrel over _sync.py and _async.py
   - id: src-redis-driver-py
-    resource: src/py/vertebra/db/adapters/redis/driver.py
+    resource: repo:src/py/vertebra/db/adapters/redis/driver.py
     title: SyncRedisDriver and AsyncRedisDriver barrel over _sync.py and _async.py
   - id: src-valkey-driver-py
-    resource: src/py/vertebra/db/adapters/valkey/driver.py
+    resource: repo:src/py/vertebra/db/adapters/valkey/driver.py
     title: SyncValkeyDriver and AsyncValkeyDriver barrel over _sync.py and _async.py
   - id: src-datafusion-core-py
-    resource: src/py/vertebra/db/adapters/datafusion/core.py
+    resource: repo:src/py/vertebra/db/adapters/datafusion/core.py
     title: DataFusionCore session builder, source registration, and explain helpers
   - id: src-datafusion-driver-py
-    resource: src/py/vertebra/db/adapters/datafusion/driver.py
+    resource: repo:src/py/vertebra/db/adapters/datafusion/driver.py
     title: DataFusionEngine federated Arrow session context
   - id: src-vertebra-py-src-errors-rs
-    resource: src/rs/vertebra-py/src/errors.rs
+    resource: repo:src/rs/vertebra-py/src/errors.rs
     title: Canonical DatabaseError and multi-base cloud exception hierarchy
   - id: src-db-init-py
-    resource: src/py/vertebra/db/__init__.py
+    resource: repo:src/py/vertebra/db/__init__.py
     title: Lazy engine-agnostic vertebra.db public exports
   - id: src-db-registry-py
-    resource: src/py/vertebra/db/registry.py
+    resource: repo:src/py/vertebra/db/registry.py
     title: Declarative DatabaseRegistry URL parsing and pool deduplication
   - id: src-db-driver-init-py
-    resource: src/py/vertebra/db/driver/__init__.py
+    resource: repo:src/py/vertebra/db/driver/__init__.py
     title: SyncDatabaseDriver and AsyncDatabaseDriver base hierarchy
   - id: src-db-driver-common-py
-    resource: src/py/vertebra/db/driver/_common.py
+    resource: repo:src/py/vertebra/db/driver/_common.py
     title: CommonDriverMixin shared checkout broker lease, trace annotation, and row hydration helpers
   - id: src-db-driver-resp-py
-    resource: src/py/vertebra/db/driver/_resp.py
+    resource: repo:src/py/vertebra/db/driver/_resp.py
     title: Shared RESP3 ClusterRedirect, PubSubMessage, CRC16-XMODEM, and RESP3Error helpers
   - id: src-db-driver-resp-queue-scripts-py
-    resource: src/py/vertebra/db/driver/_resp_queue_scripts.py
+    resource: repo:src/py/vertebra/db/driver/_resp_queue_scripts.py
     title: Shared Redis and Valkey Lua scripts for RESP queue stores
   - id: src-db-driver-cloud-auth-py
-    resource: src/py/vertebra/db/driver/_cloud_auth.py
+    resource: repo:src/py/vertebra/db/driver/_cloud_auth.py
     title: DatabaseTokenProvider, TokenSnapshot, and Azure scope constants
   - id: src-db-driver-auth-http-py
-    resource: src/py/vertebra/db/driver/_auth_http.py
+    resource: repo:src/py/vertebra/db/driver/_auth_http.py
     title: Cloud credential HTTP validation, redirect refusal, and AWS profile helpers
   - id: src-db-driver-aws-auth-py
-    resource: src/py/vertebra/db/driver/_aws_auth.py
+    resource: repo:src/py/vertebra/db/driver/_aws_auth.py
     title: AWSRDSIAMTokenProvider and AWSAuroraDSQLIAMTokenProvider
   - id: src-db-driver-entra-auth-py
-    resource: src/py/vertebra/db/driver/_entra_auth.py
+    resource: repo:src/py/vertebra/db/driver/_entra_auth.py
     title: AzureEntraTokenProvider OAuth2, WIF, Managed Identity, and IMDS provider
   - id: src-db-driver-capabilities-py
-    resource: src/py/vertebra/db/driver/capabilities.py
+    resource: repo:src/py/vertebra/db/driver/capabilities.py
     title: Runtime-checkable driver capability protocols
   - id: src-tests-integration-db-conformance-py
-    resource: src/py/tests/integration/db/test_driver_conformance.py
+    resource: repo:src/py/tests/integration/db/test_driver_conformance.py
     title: Cross-driver acceptance and conformance suite
   - id: src-module-loader
-    resource: src/py/vertebra/utils/module_loader.py::ensure_module
+    resource: repo:src/py/vertebra/utils/module_loader.py::ensure_module
     title: Dynamic optional dependency loader and MissingDependencyError
   - id: src-packaging-extras-gate
-    resource: src/py/tests/unit/tools/test_check_extras.py
+    resource: repo:src/py/tests/unit/tools/test_check_extras.py
     title: Packaging extras gate verifying ensure_module extra literals
 ---
 

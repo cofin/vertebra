@@ -5,7 +5,7 @@ description: Operational boundaries for native PostgreSQL pooler modes, logical 
 status: stable
 tags: [postgres, limitations, driver, replication]
 generated:
-  by: flow-implement
+  by: agent:flow-implement
   at: "2026-11-12T02:22:54Z"
 verified:
   - by: agent:coordinator
@@ -22,28 +22,28 @@ verified:
     commit: 7116ba13
 sources:
   - id: pg-config-py
-    resource: src/py/vertebra/db/adapters/postgres/config.py::PostgreSQLConfig
+    resource: repo:src/py/vertebra/db/adapters/postgres/config.py::PostgreSQLConfig
     title: Pooler mode gating, derive_direct_config, and direct_dsn resolution
   - id: pg-supervisor
-    resource: src/rs/vertebra-postgres/src/replication/supervisor.rs::ReplicationSupervisor
+    resource: repo:src/rs/vertebra-postgres/src/replication/supervisor.rs::ReplicationSupervisor
     title: Multi-generation verified reconnect supervisor and pooler/identity checks
   - id: pg-change-stream
-    resource: src/py/vertebra/db/adapters/postgres/change_stream.py::AsyncPostgresChangeStreamSource
+    resource: repo:src/py/vertebra/db/adapters/postgres/change_stream.py::AsyncPostgresChangeStreamSource
     title: Durable CAS checkpoint-before-ack change stream coordinator and SQLPostgresCheckpointStore
   - id: pg-queue-py
-    resource: src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend
+    resource: repo:src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend
     title: Native PostgreSQL queue store integration
   - id: pg-sqlspec-py
-    resource: src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py::PostgresSyncConfig
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py::PostgresSyncConfig
     title: PostgreSQL SQLSpec adapter configs and ParameterStyle.NUMERIC driver
   - id: pg-arrow-py
-    resource: src/py/vertebra/db/arrow.py::ArrowCursor
+    resource: repo:src/py/vertebra/db/arrow.py::ArrowCursor
     title: Zero-copy VTBARROW cursor, Arrow C Stream export, and optional pyarrow/polars conversion
   - id: pg-session-rs
-    resource: src/rs/vertebra-postgres/src/session/connection_tx.rs::PostgresConnection::reset_for_pool_return
+    resource: repo:src/rs/vertebra-postgres/src/session/connection_tx.rs::PostgresConnection.reset_for_pool_return
     title: CockroachDB RESET ALL / cockroach_restart and AlloyDB v1beta/v1alpha fallback contracts
   - id: pg-notify-py
-    resource: src/py/vertebra/db/adapters/postgres/notify.py
+    resource: repo:src/py/vertebra/db/adapters/postgres/notify.py
     title: Sync and async PostgresNotificationSource eager LISTEN and listener reuse
 ---
 
@@ -85,5 +85,5 @@ sources:
 [^pg-queue-py]: `src/py/vertebra/framework/queues/postgres.py::PostgreSQLQueueBackend` — Native PostgreSQL queue store integration.
 [^pg-sqlspec-py]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/config.py::PostgresSyncConfig` — PostgreSQL SQLSpec adapter configs and `ParameterStyle.NUMERIC` driver.
 [^pg-arrow-py]: `src/py/vertebra/db/arrow.py::ArrowCursor` — Zero-copy `VTBARROW` cursor, Arrow C Stream export, and optional `pyarrow`/`polars` conversion.
-[^pg-session-rs]: `src/rs/vertebra-postgres/src/session/connection_tx.rs::PostgresConnection::reset_for_pool_return` — CockroachDB `RESET ALL` / `cockroach_restart` and AlloyDB `v1beta`/`v1alpha` fallback contracts.
+[^pg-session-rs]: `src/rs/vertebra-postgres/src/session/connection_tx.rs::PostgresConnection.reset_for_pool_return` — CockroachDB `RESET ALL` / `cockroach_restart` and AlloyDB `v1beta`/`v1alpha` fallback contracts.
 [^pg-notify-py]: `src/py/vertebra/db/adapters/postgres/notify.py` — Sync and async `PostgresNotificationSource` eager `LISTEN` and listener reuse.

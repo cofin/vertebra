@@ -14,8 +14,11 @@ tags:
 generated:
   by: flow/0.26.0
   at: '2026-11-04T04:33:00Z'
-last_reviewed_commit: 234bd468
+x-last_reviewed_commit: 234bd468
 verified:
+- by: agent:flow-learn
+  at: '2026-12-10T22:36:00Z'
+  commit: 045964f1
 - by: agent:flow-executor
   at: '2026-12-06T23:05:00Z'
   commit: 234bd468
@@ -51,118 +54,121 @@ verified:
   commit: 067fa901
 sources:
 - id: src-oracle-driver-py
-  resource: src/py/vertebra/db/adapters/oracle/_sync.py::SyncOracleDriver
+  resource: repo:src/py/vertebra/db/adapters/oracle/_sync.py::SyncOracleDriver
   title: Oracle drivers over the standalone vertebra._oracle module
 - id: src-extensions-sqlspec-init-py
-  resource: src/py/vertebra/extensions/sqlspec/__init__.py
+  resource: repo:src/py/vertebra/extensions/sqlspec/__init__.py
   title: Python implementation module (src/py/vertebra/extensions/sqlspec/__init__.py)
+- id: src-extensions-sqlspec-native-py
+  resource: repo:src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin
+  title: Native Vertebra SQLSpecPlugin without a Litestar dependency
 - id: src-extensions-sqlspec-plugin-py
-  resource: src/py/vertebra/extensions/sqlspec/plugin.py
+  resource: repo:src/py/vertebra/extensions/sqlspec/plugin.py
   title: Python implementation module (src/py/vertebra/extensions/sqlspec/plugin.py)
 - id: src-extensions-sqlspec-driver-py
-  resource: src/py/vertebra/extensions/sqlspec/_driver/__init__.py
+  resource: repo:src/py/vertebra/extensions/sqlspec/_driver/__init__.py
   title: Shared SQLSpec _driver package (SyncAdapterConfig, AsyncAdapterConfig, BaseSyncDriver, BaseAsyncDriver, and strict connection/session contexts)
 - id: src-extensions-sqlspec-adk-py
-  resource: src/py/vertebra/extensions/sqlspec/_adk/__init__.py
+  resource: repo:src/py/vertebra/extensions/sqlspec/_adk/__init__.py
   title: Shared ADK template bases (_exec, session, memory, artifact) and missing-table decorators
 - id: src-extensions-sqlspec-leases-py
-  resource: src/py/vertebra/extensions/sqlspec/_leases.py
+  resource: repo:src/py/vertebra/extensions/sqlspec/_leases.py
   title: Shared SQLSpec broker lease helpers typed to SyncBrokerLeaseSource and AsyncBrokerLeaseSource
 - id: src-extensions-sqlspec-adapters-py
-  resource: src/py/vertebra/extensions/sqlspec/adapters/__init__.py
+  resource: repo:src/py/vertebra/extensions/sqlspec/adapters/__init__.py
   title: Per-engine SQLSpec 0.75.0+ adapter packages (postgres, sqlite, mysql, oracle, mssql, duckdb, bigquery, spanner)
 - id: src-extensions-sqlspec-postgres-typing-py
-  resource: src/py/vertebra/extensions/sqlspec/adapters/postgres/_typing.py
+  resource: repo:src/py/vertebra/extensions/sqlspec/adapters/postgres/_typing.py
   title: Per-session and connection contexts plus TypedDict schemas across adapter packages
 - id: src-extensions-sqlspec-postgres-reconcile-py
-  resource: src/py/vertebra/extensions/sqlspec/adapters/postgres/reconcile.py
+  resource: repo:src/py/vertebra/extensions/sqlspec/adapters/postgres/reconcile.py
   title: Per-adapter extension schema reconcilers (reconcile.py)
 - id: src-extensions-sqlspec-spanner-adk-session-py
-  resource: src/py/vertebra/extensions/sqlspec/adapters/spanner/adk/session.py
+  resource: repo:src/py/vertebra/extensions/sqlspec/adapters/spanner/adk/session.py
   title: Spanner ADK session store with explicit ReadWrite/ReadOnly split and select-before-write mutations
 - id: src-extensions-sqlspec-spanner-core-py
-  resource: src/py/vertebra/extensions/sqlspec/adapters/spanner/core.py
+  resource: repo:src/py/vertebra/extensions/sqlspec/adapters/spanner/core.py
   title: Spanner SQLSpec core helpers re-exporting farmhash_fingerprint64
 - id: src-db-spanner-farmhash-py
-  resource: src/py/vertebra/db/adapters/spanner/_farmhash.py
+  resource: repo:src/py/vertebra/db/adapters/spanner/_farmhash.py
   title: Single FarmHash fingerprint64 implementation (farm_fingerprint64)
 - id: src-extensions-sqlspec-proxy-py
-  resource: src/py/vertebra/extensions/sqlspec/proxy.py
+  resource: repo:src/py/vertebra/extensions/sqlspec/proxy.py
   title: Python implementation module (src/py/vertebra/extensions/sqlspec/proxy.py)
 - id: src-extensions-sqlspec-provider-py
-  resource: src/py/vertebra/extensions/sqlspec/provider/__init__.py
+  resource: repo:src/py/vertebra/extensions/sqlspec/provider/__init__.py
   title: SQLSpec host provider package (_base, sync, aio, arrow, rpc) accepting only SQLSpec configs and drivers
 - id: src-extensions-sqlspec-storage-py
-  resource: src/py/vertebra/extensions/sqlspec/storage.py
+  resource: repo:src/py/vertebra/extensions/sqlspec/storage.py
   title: Python implementation module (src/py/vertebra/extensions/sqlspec/storage.py)
 - id: src-extensions-sqlspec-events-py
-  resource: src/py/vertebra/extensions/sqlspec/events.py
+  resource: repo:src/py/vertebra/extensions/sqlspec/events.py
   title: Python implementation module (src/py/vertebra/extensions/sqlspec/events.py)
 - id: src-extensions-alchemy-init-py
-  resource: src/py/vertebra/extensions/alchemy/__init__.py
+  resource: repo:src/py/vertebra/extensions/alchemy/__init__.py
   title: Python implementation module (src/py/vertebra/extensions/alchemy/__init__.py)
 - id: src-cache-init-py
-  resource: src/py/vertebra/cache/__init__.py
+  resource: repo:src/py/vertebra/cache/__init__.py
   title: Framework-neutral cache store package (src/py/vertebra/cache/__init__.py)
 - id: src-extensions-alchemy-cache-py
-  resource: src/py/vertebra/extensions/alchemy/cache.py
+  resource: repo:src/py/vertebra/extensions/alchemy/cache.py
   title: Advanced Alchemy cache regions, serializers, and SchemaServiceMixin (src/py/vertebra/extensions/alchemy/cache.py)
 - id: src-extensions-alchemy-plugin-py
-  resource: src/py/vertebra/extensions/alchemy/plugin.py
+  resource: repo:src/py/vertebra/extensions/alchemy/plugin.py
   title: Python implementation module (src/py/vertebra/extensions/alchemy/plugin.py)
 - id: src-extensions-broker-transport-py
-  resource: src/py/vertebra/extensions/broker/transport.py
+  resource: repo:src/py/vertebra/extensions/broker/transport.py
   title: Python implementation module (src/py/vertebra/extensions/broker/transport.py)
 - id: src-extensions-broker-config-py
-  resource: src/py/vertebra/extensions/broker/_config.py
+  resource: repo:src/py/vertebra/extensions/broker/_config.py
   title: BrokerConfig, BrokerMetrics, PoolMetrics, ChannelMessage, and StatementPlan structs
 - id: src-extensions-broker-lease-py
-  resource: src/py/vertebra/extensions/broker/_lease.py
+  resource: repo:src/py/vertebra/extensions/broker/_lease.py
   title: SyncBrokerLeaseSource, AsyncBrokerLeaseSource, SyncConnectionLease, and AsyncConnectionLease
 - id: src-extensions-broker-stream-py
-  resource: src/py/vertebra/extensions/broker/_stream.py
+  resource: repo:src/py/vertebra/extensions/broker/_stream.py
   title: SyncBrokerStream and AsyncBrokerStream DBRPC stream iterators
 - id: src-extensions-alchemy-broker-py
-  resource: src/py/vertebra/extensions/alchemy/broker.py
+  resource: repo:src/py/vertebra/extensions/alchemy/broker.py
   title: Python implementation module (src/py/vertebra/extensions/alchemy/broker.py)
 - id: src-extensions-alchemy-storage-py
-  resource: src/py/vertebra/extensions/alchemy/storage.py
+  resource: repo:src/py/vertebra/extensions/alchemy/storage.py
   title: Python implementation module (src/py/vertebra/extensions/alchemy/storage.py)
 - id: src-extensions-sqlalchemy-dialects-py
-  resource: src/py/vertebra/extensions/sqlalchemy/dialects/__init__.py
+  resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/__init__.py
   title: Python implementation module (src/py/vertebra/extensions/sqlalchemy/dialects/__init__.py)
 - id: src-extensions-sqlalchemy-dialects-base-py
-  resource: src/py/vertebra/extensions/sqlalchemy/dialects/_base.py
+  resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/_base.py
   title: Shared SQLAlchemy 2.1 dialect mixins and disconnect checks (src/py/vertebra/extensions/sqlalchemy/dialects/_base.py)
 - id: src-extensions-sqlalchemy-async-adapter-py
-  resource: src/py/vertebra/extensions/sqlalchemy/async_adapter.py
+  resource: repo:src/py/vertebra/extensions/sqlalchemy/async_adapter.py
   title: AsyncAdapt_dbapi_* subclasses and AsyncSQLAlchemyDBAPI (src/py/vertebra/extensions/sqlalchemy/async_adapter.py)
 - id: src-extensions-sqlalchemy-pool-py
-  resource: src/py/vertebra/extensions/sqlalchemy/pool.py
+  resource: repo:src/py/vertebra/extensions/sqlalchemy/pool.py
   title: Python implementation module (src/py/vertebra/extensions/sqlalchemy/pool.py)
 - id: src-db-dbapi-init-py
-  resource: src/py/vertebra/db/dbapi/__init__.py
+  resource: repo:src/py/vertebra/db/dbapi/__init__.py
   title: Python implementation module (src/py/vertebra/db/dbapi/__init__.py)
 - id: src-extensions-sqlalchemy-types-py
-  resource: src/py/vertebra/extensions/sqlalchemy/types.py
+  resource: repo:src/py/vertebra/extensions/sqlalchemy/types.py
   title: Python implementation module (src/py/vertebra/extensions/sqlalchemy/types.py)
 - id: src-extensions-sqlalchemy-alembic-py
-  resource: src/py/vertebra/extensions/sqlalchemy/alembic/__init__.py
+  resource: repo:src/py/vertebra/extensions/sqlalchemy/alembic/__init__.py
   title: Python implementation module (src/py/vertebra/extensions/sqlalchemy/alembic/__init__.py)
 - id: src-extensions-sqlalchemy-alembic-hooks-py
-  resource: src/py/vertebra/extensions/sqlalchemy/alembic/hooks.py
+  resource: repo:src/py/vertebra/extensions/sqlalchemy/alembic/hooks.py
   title: Alembic 1.18+ column comparator and item rendering hooks (src/py/vertebra/extensions/sqlalchemy/alembic/hooks.py)
 - id: src-extensions-sqlalchemy-alembic-impl-py
-  resource: src/py/vertebra/extensions/sqlalchemy/alembic/impl.py
+  resource: repo:src/py/vertebra/extensions/sqlalchemy/alembic/impl.py
   title: Alembic DefaultImpl subclasses and Spanner DDL batching (src/py/vertebra/extensions/sqlalchemy/alembic/impl.py)
 - id: src-extensions-sqlalchemy-alembic-ops-py
-  resource: src/py/vertebra/extensions/sqlalchemy/alembic/ops.py
+  resource: repo:src/py/vertebra/extensions/sqlalchemy/alembic/ops.py
   title: Alembic MigrateOperation view and vector index operations (src/py/vertebra/extensions/sqlalchemy/alembic/ops.py)
 - id: src-pyproject-toml
-  resource: pyproject.toml
+  resource: repo:pyproject.toml
   title: Python package metadata, dependencies, and tool configuration
 - id: src-storage-arrow-codecs
-  resource: src/py/vertebra/storage/_arrow.py
+  resource: repo:src/py/vertebra/storage/_arrow.py
   title: Bounded PyArrow codec scheduling and native I/O adapters
 ---
 
@@ -170,6 +176,7 @@ sources:
 
 <!-- truth: start -->
 - Across all eight SQL engines, SQLSpec and SQLAlchemy share the engine's native cursor as their execution seam; cached SQLSpec statements execute in one native call via `set_cached_statement_executor` with no Python row-coercion, SQL-scanning, or error-translation layer.
+- `vertebra.extensions.sqlspec.SQLSpecPlugin` is the native Vertebra plugin (no `litestar` import); `create_sqlspec_plugin(..., framework="vertebra")` returns it, and the default `framework="litestar"` returns the upstream Litestar plugin [^src-extensions-sqlspec-native-py].
 - `create_sqlspec_plugin` and `create_alchemy_plugin` (plus FastAPI, Starlette, and Flask factories) return upstream plugin instances wired to `LeaseBroker` (`SyncBrokerPool` / `AsyncBrokerPool` for brokered configs, `NullPool` on direct `+vtb` URLs), `ObjectStoreBackend`, and `CacheConfig`.
 - Per-engine `sqlspec>=0.75.0` adapters (`vertebra.extensions.sqlspec.adapters.*`), `ProxySyncConfig` / `ProxyAsyncConfig` wrappers, and 36 SQLAlchemy 2.1 `+vertebra`/`+vtb` dialect entry points share pools through `DatabaseRegistry.default()` with zero monkeypatching.
 - Each SQLSpec adapter isolates `core.py` helpers, pairs Sync/Async twins (configs, ADK stores, providers, drivers) over no-I/O shared bases, builds fresh drivers per `_typing.py` context with strict rollback/reset/release cleanup across all eight engines (`_driver/`), declares stores via `LazyStoreAttr`, and wires `lazy_exports` across all 10 SQLSpec `__init__.py` packages [^src-extensions-sqlspec-init-py] [^src-extensions-sqlspec-driver-py].
@@ -188,7 +195,8 @@ Shared plugin wiring (`on_app_init`) installs state into `app_config.state` and 
 
 | Component | Source | Responsibility |
 |---|---|---|
-| `create_sqlspec_plugin` | `sqlspec/plugin.py` | Returns upstream `SQLSpecPlugin`, registering optional `ObjectStoreBackend` under `storage_alias` and binding configs without shadow wrappers. |
+| `create_sqlspec_plugin` | `sqlspec/plugin.py` | Builds one `SQLSpec` container from the given configs, registers an optional `ObjectStoreBackend` under `storage_alias`, and returns the native `SQLSpecPlugin` for `framework="vertebra"` or the upstream `sqlspec.extensions.litestar.SQLSpecPlugin` for `framework="litestar"` (default). |
+| [`SQLSpecPlugin`](../../../../../src/py/vertebra/extensions/sqlspec/native.py)[^src-extensions-sqlspec-native-py] | `sqlspec/native.py`, `sqlspec/cli.py` | Native `InitPlugin` + `CLIPlugin` mirroring `AlchemyPlugin`; see the native plugin notes below. |
 | `create_alchemy_plugin` / `create_{fastapi,starlette,flask}_alchemy` | `alchemy/plugin.py`, `alchemy/__init__.py` | Returns upstream `SQLAlchemyPlugin` or `AdvancedAlchemy` with `storage_key` uniqueness validation and lazy exports (`ServiceGroup`, `FilterSet`, `RelationshipFilter`, `SchemaDumpConfig`). |
 | `create_{sync,async}_alchemy_config` / `normalize_alchemy_url` | `alchemy/plugin.py` | Framework-aware PEP 695 helpers normalizing shorthand URLs to `+vtb`/`+vtb_async` and wiring `SyncBrokerPool`, `ObjectStoreBackend`, and `CacheConfig` without calling global `setup_cache_listeners()`. |
 | [`SyncAdapterConfig` / `AsyncAdapterConfig`](../../../../../src/py/vertebra/extensions/sqlspec/_driver/__init__.py)[^src-extensions-sqlspec-driver-py] & [`adapters/`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/__init__.py)[^src-extensions-sqlspec-adapters-py] | `sqlspec/_driver/`, `sqlspec/adapters/<engine>/` | **Tier-1 native adapters (`sqlspec>=0.75.0`)**: `_driver/` (`base.py`, `config.py`, `contexts.py`) provides 4-arg engine configs (`adapter_name = "vertebra_<engine>"`), drivers, `LazyStoreAttr` store descriptors, and generic contexts; per-engine packages ship `adk/`, data dictionaries, events, [`reconcile.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/postgres/reconcile.py)[^src-extensions-sqlspec-postgres-reconcile-py], `replicas=`, routing sessions, and streaming `select_to_storage`. |
@@ -204,6 +212,14 @@ Shared plugin wiring (`on_app_init`) installs state into `app_config.state` and 
 - **ADK Template Architecture, Data Dictionaries & Events**: [`sqlspec/_adk/`](../../../../../src/py/vertebra/extensions/sqlspec/_adk/__init__.py)[^src-extensions-sqlspec-adk-py] (`_exec.py`, `session.py`, `memory.py`, `artifact.py`) holds shared session/memory/artifact/cloud cores, sync/async template bases (`AdapterSyncADK*`, `AdapterAsyncADK*`, `CloudSyncADKArtifactStore`, `CloudAsyncADKArtifactStore`), and missing-table decorators (`returns_when_table_missing`, `returns_when_table_missing_async`), subclassing upstream SQLSpec ADK bases via `ensure_module(..., package="google-adk", extra="adk")` with zero fallback stores. Engine `adapters/<engine>/adk/` packages (`_common.py`, `session.py`, `memory.py`, `artifact.py`) supply SQL hooks and I/O twins; Spanner keeps `get_session` and `append_event_and_update_state` explicit in [`adapters/spanner/adk/session.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/spanner/adk/session.py)[^src-extensions-sqlspec-spanner-adk-session-py] for its ReadWrite/ReadOnly split and select-before-write mutation sequence. All eight adapters subclass upstream sync/async dialect dictionaries (Oracle adds 26ai Duality View helpers; BigQuery adds `get_partitions`; Postgres and Oracle ship native event backends).
 - **Lazy Exports & Single FarmHash Source**: All 10 SQLSpec `__init__.py` packages (`sqlspec/__init__.py`, `sqlspec/adapters/__init__.py`, and all eight `sqlspec/adapters/<engine>/__init__.py`) bind `__getattr__` / `__dir__` via `lazy_exports` so optional engine and store symbols stay lazy while preserving root and engine exports [^src-extensions-sqlspec-init-py] [^src-extensions-sqlspec-adapters-py]. Spanner FarmHash lives solely in [`vertebra.db.adapters.spanner._farmhash`](../../../../../src/py/vertebra/db/adapters/spanner/_farmhash.py)[^src-db-spanner-farmhash-py] (`farm_fingerprint64`) and is re-exported by [`sqlspec/adapters/spanner/core.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/spanner/core.py)[^src-extensions-sqlspec-spanner-core-py] as `farmhash_fingerprint64`.
 - **Tenant Predicates & Pooling**: `apply_tenant_predicate` raises `NotSupportedError` by default. Postgres compiles `set_config($1, $2, $3)` over `vertebra._postgres`, Oracle runs `OracleCore.build_session_context_sql` over `vertebra._oracle` [^src-oracle-driver-py], and BigQuery/Spanner reject tenant predicates in constructors. Shared pools resolve via `DatabaseRegistry.default()`; brokered Alchemy configs use `SyncBrokerPool` / `AsyncBrokerPool`, while direct `+vtb` URLs with `?shm_broker=true` default to `NullPool`.
+
+### Native `SQLSpecPlugin`
+
+[`SQLSpecPlugin`](../../../../../src/py/vertebra/extensions/sqlspec/native.py)[^src-extensions-sqlspec-native-py] accepts a `SQLSpec` container, one config, or a sequence of sync, async, or no-pool SQLSpec configs, and never imports `sqlspec.extensions.litestar`.
+
+- **Per-config settings**: each config reads `extension_config["litestar"]` and then `extension_config["vertebra"]`, with `vertebra` keys overriding. Dependency keys default to `db_session` / `db_connection` (or `<bind_key>_session` / `<bind_key>_connection`) and must be unique across configs. `commit_mode` is `manual`, `autocommit` (default), or `autocommit_include_redirect`; configs without transaction support accept only `manual`.
+- **Wiring**: `on_app_init` stores `sqlspec` and `sqlspec_plugin` in app state, registers app-scoped `SQLSpec` and pool providers plus request-scoped session and connection providers (by key and by driver type), and appends startup and shutdown hooks. Shutdown rolls back lingering request sessions and closes managed pools.
+- **Transactions**: commit policy, including `extra_commit_statuses` and `extra_rollback_statuses`, applies to handler responses through `before_send` and its attached `on_direct_submit` hook. An unhandled handler exception always rolls back the request's sessions through `after_exception`, whatever status the exception handler produces.
 
 ## 2. Connection Broker (`extensions/broker/`, `alchemy/broker.py`, `sqlalchemy/pool.py`)
 
@@ -236,6 +252,7 @@ Shared plugin wiring (`on_app_init`) installs state into `app_config.state` and 
 Provenance sources: [^src-extensions-sqlspec-init-py], [^src-extensions-sqlspec-plugin-py], [^src-extensions-sqlspec-provider-py], [^src-extensions-alchemy-init-py], [^src-extensions-alchemy-plugin-py], [^src-pyproject-toml].
 
 [^src-extensions-sqlspec-init-py]: `src/py/vertebra/extensions/sqlspec/__init__.py` — Python implementation module (src/py/vertebra/extensions/sqlspec/__init__.py).
+[^src-extensions-sqlspec-native-py]: `src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin` — Native Vertebra `SQLSpecPlugin` (`InitPlugin`, `CLIPlugin`) without a Litestar dependency.
 [^src-extensions-sqlspec-plugin-py]: `src/py/vertebra/extensions/sqlspec/plugin.py` — Python implementation module (src/py/vertebra/extensions/sqlspec/plugin.py).
 [^src-extensions-sqlspec-driver-py]: `src/py/vertebra/extensions/sqlspec/_driver/__init__.py` — Shared SQLSpec `_driver` package (`SyncAdapterConfig`, `AsyncAdapterConfig`, `BaseSyncDriver`, `BaseAsyncDriver`, and strict connection/session contexts).
 [^src-extensions-sqlspec-adk-py]: `src/py/vertebra/extensions/sqlspec/_adk/__init__.py` — Shared ADK template bases (`_exec`, `session`, `memory`, `artifact`) and missing-table decorators.
