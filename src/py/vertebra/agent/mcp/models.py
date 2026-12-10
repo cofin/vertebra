@@ -16,6 +16,7 @@ from vertebra.agent.core._validation import (
     require_positive_int,
     validate_allowed_host_patterns,
 )
+from vertebra.agent.core.schema import IconDescriptor
 from vertebra.cache._keys import parse_url_scheme
 from vertebra.typing import FrozenBaseStruct
 
@@ -46,6 +47,7 @@ __all__ = [
     "BlobContent",
     "ContentBlock",
     "EmbeddedResourceContent",
+    "IconDescriptor",
     "MCPConfig",
     "MCPHttpRequest",
     "MCPHttpResponse",
@@ -329,28 +331,12 @@ class ToolCallOutput(FrozenBaseStruct, frozen=True, kw_only=True):
     """Whether the tool execution resulted in an application-level error."""
 
 
-class MCPIcon(FrozenBaseStruct, frozen=True, cache_hash=True):
-    """SEP-1865 / MCP icon metadata descriptor for resources, templates, and skills."""
-
-    src: str
-    """Icon source URL or data URI."""
-    mimeType: str | None = None
-    """Optional IANA media type of the icon asset."""
-    sizes: tuple[str, ...] = ()
-    """Optional size specifications such as ``("32x32", "any")``."""
-
-    def to_mcp_dict(self) -> dict[str, Any]:
-        """Serialize this icon into its wire MCP dictionary representation."""
-        out: dict[str, Any] = {"src": self.src}
-        if self.mimeType is not None:
-            out["mimeType"] = self.mimeType
-        if self.sizes:
-            out["sizes"] = list(self.sizes)
-        return out
+class MCPIcon(IconDescriptor, frozen=True, cache_hash=True):
+    """SEP-1865 / MCP icon metadata descriptor for tools, resources, templates, prompts, and skills."""
 
 
-def coerce_mcp_icons(icons: Sequence[MCPIcon | Mapping[str, Any]] | None) -> tuple[MCPIcon, ...]:
-    """Normalize a sequence of ``MCPIcon`` objects or mappings into a canonical tuple."""
+def coerce_mcp_icons(icons: Sequence[IconDescriptor | Mapping[str, Any]] | None) -> tuple[MCPIcon, ...]:
+    """Normalize a sequence of ``MCPIcon``, ``IconDescriptor``, or mappings into a canonical tuple."""
     if not icons:
         return ()
     resolved: list[MCPIcon] = []
@@ -358,6 +344,8 @@ def coerce_mcp_icons(icons: Sequence[MCPIcon | Mapping[str, Any]] | None) -> tup
         item: Any = raw_item
         if isinstance(item, MCPIcon):
             resolved.append(item)
+        elif isinstance(item, IconDescriptor):
+            resolved.append(MCPIcon(src=item.src, mimeType=item.mimeType, sizes=item.sizes))
         elif isinstance(item, Mapping):
             src = item.get("src")
             if not isinstance(src, str) or not src:
@@ -389,6 +377,8 @@ class ResourceEntry(FrozenBaseStruct, frozen=True, kw_only=True):
     """Optional icons advertised alongside this resource."""
     meta: dict[str, Any] | None = None
     """Optional ``_meta`` extension payload (for example SEP-1865 UI settings)."""
+    guards: tuple[Any, ...] = ()
+    """Ordered sequence of authorization guards enforced before reading this resource."""
     reader: Callable[..., Any] | None = None
     """Sync or async callable invoked to read the resource payload."""
 
@@ -410,6 +400,8 @@ class ResourceTemplateEntry(FrozenBaseStruct, frozen=True, kw_only=True):
     """Optional icons advertised alongside this resource template."""
     meta: dict[str, Any] | None = None
     """Optional ``_meta`` extension payload."""
+    guards: tuple[Any, ...] = ()
+    """Ordered sequence of authorization guards enforced before reading a matched resource."""
     reader: Callable[..., Any] | None = None
     """Sync or async callable receiving extracted URI template parameters."""
 
@@ -439,9 +431,15 @@ class PromptEntry(FrozenBaseStruct, frozen=True, kw_only=True):
 
     name: str
     """Unique identifier of the prompt template."""
+    title: str | None = None
+    """Optional human-readable display title for the prompt template."""
     description: str = ""
     """Summary of what the prompt template generates."""
     arguments: tuple[PromptArgument, ...] = ()
     """Declared arguments accepted when rendering the prompt via `prompts/get`."""
+    icons: tuple[IconDescriptor, ...] = ()
+    """Optional icons advertised alongside this prompt template."""
+    meta: dict[str, Any] | None = None
+    """Optional ``_meta`` extension payload attached to this prompt descriptor."""
     getter: Callable[..., Any] | None = None
     """Sync or async callable returning rendered `PromptMessage` items."""

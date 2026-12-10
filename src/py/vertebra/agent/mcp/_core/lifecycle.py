@@ -2,25 +2,36 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Hashable, Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 import msgspec
 
 from vertebra.agent.core.context import AgentContext, ProgressReporter, current_agent_context
+from vertebra.agent.core.guards import BudgetExceededError, PermissionDeniedError, RateLimitExceededError
 from vertebra.agent.core.jsonrpc import (
+    INTERNAL_ERROR,
     INVALID_PARAMS,
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
     JSONRPCError,
     JSONRPCException,
     JSONRPCRequest,
+    JSONRPCRouter,
     parse_request,
     truncate_method_name,
 )
 from vertebra.agent.mcp._catalog_pages import CatalogPage, page_etag
-from vertebra.agent.mcp._core.base import CACHEABLE_METHODS, EXTENSION_OWNABLE_METHODS, CoreBase
+from vertebra.agent.mcp._core.base import (
+    CACHEABLE_METHODS,
+    EXTENSION_OWNABLE_METHODS,
+    PERMISSION_DENIED,
+    RATE_LIMITED,
+    CoreBase,
+)
+from vertebra.agent.mcp.context import MCPContext
 from vertebra.agent.mcp.models import (
     HEADER_MISMATCH,
     MCP_LOG_LEVELS,
@@ -42,13 +53,25 @@ from vertebra.agent.mcp.sessions import SessionLimitExceededError
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
+    import threading
+
     from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionCatalogScope
+    from vertebra.agent.mcp.middleware import MCPMiddleware
 
 __all__ = ("LifecycleHandlers",)
+
+logger = logging.getLogger("vertebra.agent.mcp")
+
+type _InflightRequestKey = tuple[str | None, str | None, type[str] | type[int], str | int]
 
 
 class LifecycleHandlers(CoreBase):
     """Capabilities, version negotiation, JSON-RPC dispatch, page cache, and lifecycle RPCs for ``MCPCore``."""
+
+    _middleware: tuple[MCPMiddleware, ...]
+    _lifespan_state: Any
+    _inflight_requests: dict[_InflightRequestKey, list[tuple[anyio.CancelScope, AgentContext]]]
+    _inflight_requests_lock: threading.Lock
 
     @property
     def _has_protected_skills(self) -> bool:
@@ -240,8 +263,9 @@ class LifecycleHandlers(CoreBase):
                     "message": f"Method not found: {truncate_method_name(req.method)}",
                 },
             }
+        has_middleware = bool(getattr(self, "_middleware", ()))
         page_key: Hashable | None = None
-        if stateless and req.method in CACHEABLE_METHODS and not req.is_notification:
+        if stateless and not has_middleware and req.method in CACHEABLE_METHODS and not req.is_notification:
             page_key = self._page_key(req.method, req.params, context)
             if page_key is not None and (cached := self._pages.get(page_key)) is not None:
                 context.metadata["mcp_response_etag"] = page_etag(cached, self.caller_owner(context))
@@ -253,6 +277,13 @@ class LifecycleHandlers(CoreBase):
             req = msgspec.structs.replace(req, params={})
         req_meta = req_params.get("_meta") if params_mapping else None
         req_progress_token = req_meta.get("progressToken") if type(req_meta) is dict else None
+
+        inflight_key: _InflightRequestKey | None = None
+        if not req.is_notification and isinstance(req.id, (str, int)) and not isinstance(req.id, bool):
+            inflight_key = self._inflight_request_key(req.id, context)
+
+        prior_reporter: ProgressReporter | None = None
+        replaced_reporter = False
         if (
             not stateless
             and isinstance(req_progress_token, (str, int))
@@ -278,11 +309,34 @@ class LifecycleHandlers(CoreBase):
                 callback=_emit_session_progress,
                 progress_token=req_progress_token,
             )
-            try:
-                return await router.dispatch(req, context)
-            finally:
+            replaced_reporter = True
+
+        result: dict[str, Any] | None = None
+        try:
+            if inflight_key is not None:
+                with anyio.CancelScope() as cancel_scope:
+                    entry = (cancel_scope, context)
+                    self._register_inflight_request(inflight_key, entry)
+                    try:
+                        result = (
+                            await self._dispatch_with_middleware(router, req, context)
+                            if has_middleware
+                            else await router.dispatch(req, context)
+                        )
+                    finally:
+                        self._unregister_inflight_request(inflight_key, entry)
+                if cancel_scope.cancelled_caught:
+                    return None
+            else:
+                result = (
+                    await self._dispatch_with_middleware(router, req, context)
+                    if has_middleware
+                    else await router.dispatch(req, context)
+                )
+        finally:
+            if replaced_reporter and prior_reporter is not None:
                 context.progress_reporter = prior_reporter
-        result = await router.dispatch(req, context)
+
         if stateless and result is not None:
             code = result.get("error", {}).get("code")
             if code == -32021:
@@ -299,6 +353,138 @@ class LifecycleHandlers(CoreBase):
             else:
                 result["result"] = payload
         return result
+
+    async def _dispatch_with_middleware(
+        self,
+        router: JSONRPCRouter,
+        req: JSONRPCRequest,
+        context: AgentContext,
+    ) -> dict[str, Any] | None:
+        mcp_ctx = MCPContext.from_agent_context(
+            context,
+            core=cast("Any", self),
+            lifespan_state=getattr(self, "_lifespan_state", None),
+        )
+        prior_method = mcp_ctx.metadata.get("mcp_method")
+        prior_req_id = mcp_ctx.metadata.get("mcp_request_id")
+        mcp_ctx.metadata["mcp_method"] = req.method
+        mcp_ctx.metadata["mcp_request_id"] = None if req.is_notification else req.id
+
+        async def _invoke_terminal(ctx: MCPContext, params: dict[str, Any]) -> Any:
+            entry = router._handlers.get(req.method)
+            if entry is None:
+                raise JSONRPCException(
+                    JSONRPCError(
+                        code=METHOD_NOT_FOUND,
+                        message=f"Method not found: {truncate_method_name(req.method)}",
+                    )
+                )
+            return await router._invoke_handler(entry[0], entry[1], params, ctx)
+
+        chain = _invoke_terminal
+        for middleware in reversed(self._middleware):
+            next_call = chain
+            mw = middleware
+
+            async def _wrapped(
+                ctx: MCPContext,
+                params: dict[str, Any],
+                _mw: MCPMiddleware = mw,
+                _next: Any = next_call,
+            ) -> Any:
+                return await _mw(ctx, params, _next)
+
+            chain = _wrapped
+
+        params_dict = req.params if isinstance(req.params, dict) else {}
+        try:
+            raw_result = await chain(mcp_ctx, params_dict)
+        except JSONRPCException as exc:
+            if req.is_notification:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req.id if exc.request_id is None else exc.request_id,
+                "error": exc.error.to_dict(),
+            }
+        except PermissionDeniedError as exc:
+            if req.is_notification:
+                return None
+            reason = str(exc) or "Permission denied"
+            err_data: dict[str, Any] = {"method": req.method, "reason": reason}
+            if req.method == "tools/call" and isinstance(params_dict.get("name"), str):
+                err_data["tool"] = params_dict["name"]
+            return {
+                "jsonrpc": "2.0",
+                "id": req.id,
+                "error": JSONRPCError(code=PERMISSION_DENIED, message=reason, data=err_data).to_dict(),
+            }
+        except (RateLimitExceededError, BudgetExceededError) as exc:
+            if req.is_notification:
+                return None
+            reason = str(exc) or "Rate limit exceeded"
+            rate_data: dict[str, Any] = {"method": req.method, "reason": reason}
+            if req.method == "tools/call" and isinstance(params_dict.get("name"), str):
+                rate_data["tool"] = params_dict["name"]
+            return {
+                "jsonrpc": "2.0",
+                "id": req.id,
+                "error": JSONRPCError(code=RATE_LIMITED, message=reason, data=rate_data).to_dict(),
+            }
+        except Exception as exc:
+            logger.exception("MCP middleware or handler raised unhandled exception for method %s", req.method)
+            if req.is_notification:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req.id,
+                "error": {
+                    "code": INTERNAL_ERROR,
+                    "message": "Internal error",
+                    "data": {"error": type(exc).__name__},
+                },
+            }
+        finally:
+            if prior_method is None:
+                mcp_ctx.metadata.pop("mcp_method", None)
+            else:
+                mcp_ctx.metadata["mcp_method"] = prior_method
+            if prior_req_id is None:
+                mcp_ctx.metadata.pop("mcp_request_id", None)
+            else:
+                mcp_ctx.metadata["mcp_request_id"] = prior_req_id
+
+        if req.is_notification:
+            return None
+        return {"jsonrpc": "2.0", "id": req.id, "result": raw_result}
+
+    def _inflight_request_key(self, req_id: str | int, context: AgentContext) -> _InflightRequestKey:
+        raw_sid = context.metadata.get("mcp_session_id") or context.session_id
+        session_id = raw_sid if isinstance(raw_sid, str) and raw_sid else None
+        return (self.caller_owner(context), session_id, type(req_id), req_id)
+
+    def _register_inflight_request(
+        self,
+        key: _InflightRequestKey,
+        entry: tuple[anyio.CancelScope, AgentContext],
+    ) -> None:
+        with self._inflight_requests_lock:
+            self._inflight_requests.setdefault(key, []).append(entry)
+
+    def _unregister_inflight_request(
+        self,
+        key: _InflightRequestKey,
+        entry: tuple[anyio.CancelScope, AgentContext],
+    ) -> None:
+        with self._inflight_requests_lock:
+            entries = self._inflight_requests.get(key)
+            if entries is None:
+                return
+            remaining = [item for item in entries if item is not entry]
+            if remaining:
+                self._inflight_requests[key] = remaining
+            else:
+                self._inflight_requests.pop(key, None)
 
     def _page_key(self, method: str, params: Any, context: AgentContext) -> Hashable | None:
         """Return the page-cache key of a stateless list request, or ``None`` to bypass the cache.
@@ -453,6 +639,7 @@ class LifecycleHandlers(CoreBase):
         self.router.register("ping", self._handle_ping)
         self.router.register("logging/setLevel", self._handle_logging_set_level)
         self.router.register("notifications/initialized", self._handle_initialized_notif)
+        self.router.register("notifications/cancelled", self._handle_cancelled_notif)
         self.router.register("server/discover", self._handle_discover)
         self.router.register("tools/list", self._handle_tools_list)
         self.router.register("tools/call", self._route_tools_call)
@@ -547,6 +734,22 @@ class LifecycleHandlers(CoreBase):
     async def _handle_initialized_notif(self, params: dict[str, Any] | None, context: AgentContext) -> None:
         """Process notifications/initialized confirmation."""
         return
+
+    async def _handle_cancelled_notif(self, params: dict[str, Any] | None, context: AgentContext) -> None:
+        """Cancel active in-flight request scopes owned by the requesting caller and session."""
+        if not isinstance(params, Mapping):
+            return
+        req_id = params.get("requestId")
+        if not isinstance(req_id, (str, int)) or isinstance(req_id, bool):
+            return
+        raw_reason = params.get("reason")
+        reason = raw_reason if isinstance(raw_reason, str) and raw_reason else "Request cancelled by client"
+        key = self._inflight_request_key(req_id, context)
+        with self._inflight_requests_lock:
+            targets = list(self._inflight_requests.get(key, ()))
+        for scope, target_ctx in targets:
+            target_ctx.cancellation_token.cancel(reason)
+            scope.cancel()
 
     def _client_supports_ui(self, context: AgentContext | None) -> bool:
         if context is None or self._apps_binding is None:

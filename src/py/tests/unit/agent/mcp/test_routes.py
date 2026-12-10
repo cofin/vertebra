@@ -9,13 +9,16 @@ import anyio
 import pytest
 from django.conf import settings as django_settings
 from django.http import StreamingHttpResponse
+from fastapi import FastAPI
 from flask import Flask
 from litestar import Litestar
 from litestar.response import Stream as LitestarStream
 from litestar.routes import HTTPRoute
 from litestar.testing import create_test_client
+from starlette.applications import Starlette
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import StreamingResponse
+from starlette.testclient import TestClient as StarletteTestClient
 
 import vertebra.agent.mcp.service as mcp_service_mod
 from tests.unit.agent._sse import generator_stream
@@ -42,11 +45,16 @@ from vertebra.agent.mcp import (
     MCPHttpResponse,
     ToolRegistry,
 )
-from vertebra.agent.mcp.routes import AsgiMCPApp, WsgiMCPApp
+from vertebra.agent.mcp.auth import MCPAuthError, MCPAuthPolicy, OAuthServerMetadata
+from vertebra.agent.mcp.routes import AsgiMCPApp, MCPBindingsConfig, WsgiMCPApp
+from vertebra.agent.mcp.server_card import MCPServerCard
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.django.mcp import dispatch_mcp_request as dispatch_django_mcp
+from vertebra.extensions.fastapi.mcp import mount_mcp_routes as mount_fastapi_mcp
+from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
 from vertebra.framework import Vertebra
+from vertebra.framework.security import AuthenticatedPrincipal
 from vertebra.server._handler_spec import compile_handler_spec
 from vertebra.utils.module_loader import MissingDependencyError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -590,3 +598,311 @@ class AsyncMockBytes:
 
     async def __call__(self) -> bytes:
         return b""
+
+
+@pytest.mark.parametrize("framework", ["fastapi", "starlette"])
+def test_fastapi_and_starlette_mcp_mounts_support_delete_session_teardown(framework: str) -> None:
+    """FastAPI and Starlette mount_mcp_routes expose DELETE /mcp for 2025-11-25 session teardown."""
+    if framework == "fastapi":
+        app: Any = FastAPI()
+        mount_fastapi_mcp(app, config=MCPConfig(server_name="fa-mcp"))
+    else:
+        app = Starlette()
+        mount_starlette_mcp(app, config=MCPConfig(server_name="st-mcp"))
+
+    with StarletteTestClient(app) as client:
+        init_resp = client.post(
+            "/mcp",
+            content=encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            headers={"Content-Type": "application/json", "MCP-Protocol-Version": "2025-11-25"},
+        )
+        assert init_resp.status_code == 200
+        session_id = init_resp.headers["mcp-session-id"]
+
+        deleted = client.delete(
+            "/mcp",
+            headers={"MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": session_id},
+        )
+        assert deleted.status_code == 204
+
+        deleted_again = client.delete(
+            "/mcp",
+            headers={"MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": session_id},
+        )
+        assert deleted_again.status_code == 404
+
+
+def _build_test_bindings() -> MCPBindingsConfig:
+    def _verify(token: str) -> AuthenticatedPrincipal:
+        if token == "valid-alice-token":
+            return AuthenticatedPrincipal(
+                sub="alice",
+                scopes=("mcp:read",),
+                claims={
+                    "sub": "alice",
+                    "iss": "https://auth.example.test",
+                    "aud": "https://mcp.example.test/mcp",
+                    "exp": 4_102_444_800,
+                },
+            )
+        raise MCPAuthError("invalid token")
+
+    policy = MCPAuthPolicy(
+        resource="https://mcp.example.test/mcp",
+        metadata=OAuthServerMetadata(
+            issuer="https://auth.example.test",
+            token_endpoint="https://auth.example.test/token",
+            grant_types=("client_credentials",),
+            auth_methods=("client_secret_basic",),
+        ),
+        verify_access=_verify,
+        scopes=("mcp:read",),
+    )
+    card = MCPServerCard(
+        name="example.test/bound-mcp",
+        version="1.0.0",
+        title="Bound MCP",
+        description="Authenticated MCP server",
+        public_url="https://mcp.example.test/mcp",
+    )
+    return MCPBindingsConfig(server_card=card, authorization=policy)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("surface", ["asgi", "starlette", "wsgi", "flask"])
+async def test_asgi_and_wsgi_mcp_apps_enforce_bindings_config(surface: str) -> None:
+    """AsgiMCPApp and WsgiMCPApp enforce MCPBindingsConfig bearer auth, duplicate headers, and metadata routes."""
+    bindings = _build_test_bindings()
+    core = MCPCore(config=MCPConfig(server_name="example.test/bound-mcp", server_version="1.0.0"))
+
+    @tool(name="whoami")
+    def whoami(context: AgentContext) -> str:
+        return str(context.identity.user_id)
+
+    core.registry.register_tool(whoami)
+    call_body = encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "whoami"}})
+
+    if surface in ("asgi", "starlette"):
+        asgi_app = AsgiMCPApp(core, bindings=bindings)
+
+        async def _call_asgi(
+            method: str,
+            path: str,
+            headers: list[tuple[bytes, bytes]],
+            body: bytes = b"",
+        ) -> tuple[int, dict[str, str], bytes]:
+            scope: dict[str, Any] = {"type": "http", "method": method, "path": path, "headers": headers}
+
+            async def _receive() -> dict[str, Any]:
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            if surface == "starlette":
+                resp = await asgi_app.handle_starlette_request(StarletteRequest(scope, _receive))
+                return resp.status_code, {k.lower(): v for k, v in resp.headers.items()}, bytes(resp.body)
+            sent: list[dict[str, Any]] = []
+
+            async def _send(msg: dict[str, Any]) -> None:
+                sent.append(msg)
+
+            await asgi_app(scope, _receive, _send)
+            resp_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in sent[0]["headers"]}
+            return sent[0]["status"], resp_headers, bytes(sent[-1]["body"])
+
+        unauth_status, unauth_hdrs, _ = await _call_asgi(
+            "POST", "/mcp", [(b"mcp-protocol-version", b"2025-11-25")], call_body
+        )
+        assert unauth_status == 401
+        assert "bearer" in unauth_hdrs.get("www-authenticate", "").lower()
+
+        dup_status, _, _ = await _call_asgi(
+            "POST",
+            "/mcp",
+            [
+                (b"mcp-protocol-version", b"2025-11-25"),
+                (b"authorization", b"Bearer valid-alice-token"),
+                (b"authorization", b"Bearer valid-alice-token"),
+            ],
+            call_body,
+        )
+        assert dup_status == 401
+
+        ok_status, _, ok_body = await _call_asgi(
+            "POST",
+            "/mcp",
+            [(b"mcp-protocol-version", b"2025-11-25"), (b"authorization", b"Bearer valid-alice-token")],
+            call_body,
+        )
+        assert ok_status == 200
+        assert decode_json(ok_body)["result"]["content"][0]["text"] == "alice"
+
+        card_status, _, card_body = await _call_asgi("GET", "/mcp/server-card", [])
+        assert card_status == 200
+        assert decode_json(card_body)["name"] == "example.test/bound-mcp"
+    else:
+        wsgi_app = WsgiMCPApp(core, bindings=bindings)
+
+        def _call_wsgi(
+            method: str,
+            path: str,
+            headers: dict[str, str],
+            body: bytes = b"",
+        ) -> tuple[int, dict[str, str], bytes]:
+            if surface == "flask":
+                flask_app = Flask(__name__)
+                with flask_app.test_request_context(path, method=method, data=body, headers=headers):
+                    result = wsgi_app.handle_flask_view()
+                assert isinstance(result, tuple)
+                payload, status_code, resp_hdrs = result
+                assert isinstance(payload, bytes)
+                return status_code, {k.lower(): v for k, v in resp_hdrs.items()}, payload
+
+            captured: dict[str, Any] = {}
+
+            def _start(status_line: str, hdrs: list[tuple[str, str]]) -> None:
+                captured["status"] = int(status_line.split(" ", 1)[0])
+                captured["headers"] = {k.lower(): v for k, v in hdrs}
+
+            environ: dict[str, Any] = {
+                "REQUEST_METHOD": method,
+                "PATH_INFO": path,
+                "wsgi.input": io.BytesIO(body),
+            }
+            for k, v in headers.items():
+                environ["HTTP_" + k.upper().replace("-", "_")] = v
+            payload_bytes = b"".join(wsgi_app(environ, _start))
+            return captured["status"], captured["headers"], payload_bytes
+
+        unauth_status, unauth_hdrs, _ = _call_wsgi("POST", "/mcp", {"MCP-Protocol-Version": "2025-11-25"}, call_body)
+        assert unauth_status == 401
+        assert "bearer" in unauth_hdrs.get("www-authenticate", "").lower()
+
+        ok_status, _, ok_body = _call_wsgi(
+            "POST",
+            "/mcp",
+            {"MCP-Protocol-Version": "2025-11-25", "Authorization": "Bearer valid-alice-token"},
+            call_body,
+        )
+        assert ok_status == 200
+        assert decode_json(ok_body)["result"]["content"][0]["text"] == "alice"
+
+        card_status, _, card_body = _call_wsgi("GET", "/mcp/server-card", {})
+        assert card_status == 200
+        assert decode_json(card_body)["name"] == "example.test/bound-mcp"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["stateful", "stateless"])
+async def test_http_post_notifications_cancelled_cancels_owned_inflight_request_only(mode: str) -> None:
+    """HTTP POST notifications/cancelled cancels only the requesting caller/session's active request."""
+    core = MCPCore()
+    started = anyio.Event()
+    observed: dict[str, Any] = {"cancelled": False, "token_cancelled": False, "reason": ""}
+
+    @tool(name="slow_op")
+    async def slow_op(context: AgentContext) -> str:
+        started.set()
+        try:
+            await anyio.sleep(10)
+        except BaseException:
+            observed["cancelled"] = True
+            observed["token_cancelled"] = context.cancellation_token.is_cancelled
+            observed["reason"] = context.cancellation_token.reason
+            raise
+        return "completed"
+
+    core.registry.register_tool(slow_op)
+    alice_ctx = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    bob_ctx = AgentContext(identity=CallerIdentity(user_id="bob", tenant_id="t1"))
+
+    if mode == "stateful":
+        alice_sid = await _init_session(core, context=alice_ctx)
+        bob_sid = await _init_session(core, context=bob_ctx)
+        call_headers = {"MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": alice_sid}
+        call_body = encode_json_bytes(
+            {"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "slow_op", "arguments": {}}}
+        )
+        bob_cancel_headers = {"MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": bob_sid}
+        alice_cancel_headers = {"MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": alice_sid}
+        unknown_cancel_body = encode_json_bytes(
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 999}}
+        )
+        matching_cancel_body = encode_json_bytes(
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": 77, "reason": "user aborted"},
+            }
+        )
+    else:
+        call_headers, call_body = _stateless_request(
+            "tools/call", params={"name": "slow_op", "arguments": {}}, request_id=77
+        )
+        bob_cancel_headers, matching_cancel_body = _stateless_request(
+            "notifications/cancelled",
+            params={"requestId": 77, "reason": "user aborted"},
+            request_id=None,
+        )
+        alice_cancel_headers = dict(bob_cancel_headers)
+        _, unknown_cancel_body = _stateless_request(
+            "notifications/cancelled",
+            params={"requestId": 999},
+            request_id=None,
+        )
+
+    call_response: list[MCPHttpResponse] = []
+
+    async def _run_slow_call() -> None:
+        resp = await core.handle(
+            MCPHttpRequest(method="POST", path="/mcp", headers=call_headers, body=call_body, context=alice_ctx)
+        )
+        call_response.append(resp)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_run_slow_call)
+        await started.wait()
+
+        unknown_resp = await core.handle(
+            MCPHttpRequest(
+                method="POST",
+                path="/mcp",
+                headers=alice_cancel_headers,
+                body=unknown_cancel_body,
+                context=alice_ctx,
+            )
+        )
+        assert unknown_resp.status == 202
+        assert unknown_resp.body == b""
+        assert observed["cancelled"] is False
+
+        cross_caller_resp = await core.handle(
+            MCPHttpRequest(
+                method="POST",
+                path="/mcp",
+                headers=bob_cancel_headers,
+                body=matching_cancel_body,
+                context=bob_ctx,
+            )
+        )
+        assert cross_caller_resp.status == 202
+        assert cross_caller_resp.body == b""
+        await anyio.sleep(0)
+        assert observed["cancelled"] is False
+
+        cancel_resp = await core.handle(
+            MCPHttpRequest(
+                method="POST",
+                path="/mcp",
+                headers=alice_cancel_headers,
+                body=matching_cancel_body,
+                context=alice_ctx,
+            )
+        )
+        assert cancel_resp.status == 202
+        assert cancel_resp.body == b""
+
+    assert observed["cancelled"] is True
+    assert observed["token_cancelled"] is True
+    assert observed["reason"] == "user aborted"
+    assert len(call_response) == 1
+    assert call_response[0].status == 202
+    assert call_response[0].body == b""

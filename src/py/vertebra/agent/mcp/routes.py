@@ -320,16 +320,26 @@ class MCPHttpHandler:
             app.publish_discovery_document(document)
 
     async def dispatch(
-        self, method: str, path: str, headers: Mapping[str, str], body: bytes, context: AgentContext | None
+        self,
+        method: str,
+        path: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        context: AgentContext | None,
+        *,
+        adopt_context: bool = True,
     ) -> MCPHttpResponse:
         """Authorize regular MCP operations before handing them to the protocol core.
 
         ``context`` must be request-local, as :meth:`request_context` builds it: the core adopts
-        it without a copy, and an authorization policy writes the authorized identity into it.
+        it without a copy when ``adopt_context`` is True, and an authorization policy writes the
+        authorized identity into it.
         """
         origin = None
         lower = headers if type(headers) is LoweredHeaders else LoweredHeaders.from_pairs(headers.items())
         if (policy := self.bindings.authorization) is not None and method.upper() != "OPTIONS":
+            if "authorization" in lower.duplicates:
+                lower = lower.without("authorization")
             request_host = lower.get("host")
             request_origin = lower.get("origin")
             config = self.service.config
@@ -350,9 +360,11 @@ class MCPHttpHandler:
                 else:
                     context.identity = authorized
                 origin = resolved_origin if resolved_origin and resolved_origin != "*" else None
-        response = await self.service.handle(
-            MCPHttpRequest(method=method, path=path, headers=lower, body=body, context=context),
-            adopt_context=True,
+        http_request = MCPHttpRequest(method=method, path=path, headers=lower, body=body, context=context)
+        response = (
+            await self.service.handle(http_request, adopt_context=True)
+            if adopt_context
+            else await self.service.handle(http_request)
         )
         if origin is not None:
             response.headers["Access-Control-Allow-Origin"] = origin
@@ -406,10 +418,20 @@ class MCPHttpHandler:
 class AsgiMCPApp:
     """Shared ASGI 3.0 application and Starlette/FastAPI endpoint wrapper over MCPCore."""
 
-    def __init__(self, core: MCPCore) -> None:
+    def __init__(self, core: MCPCore, *, bindings: MCPBindingsConfig | None = None) -> None:
         core.require_python_streams()
         self.core = core
         self.config: MCPConfig = core.config
+        self.handler = MCPHttpHandler(core, bindings=bindings)
+        self.bindings: MCPBindingsConfig = self.handler.bindings
+
+    def metadata_paths(self) -> tuple[str, ...]:
+        """Return opted-in static discovery metadata routes from ``MCPBindingsConfig``."""
+        return self.handler.metadata_paths()
+
+    def metadata_response(self, method: str, path: str, if_none_match: str = "") -> MCPHttpResponse:
+        """Serve one static discovery metadata document."""
+        return self.handler.metadata_response(method, path, if_none_match)
 
     async def __call__(
         self,
@@ -421,22 +443,20 @@ class AsgiMCPApp:
         method = str(scope.get("method", "POST") if hasattr(scope, "get") else scope["method"]).upper()
         path = str(scope.get("path", self.config.path) if hasattr(scope, "get") else scope["path"])
         headers = self._extract_scope_headers(scope)
-        body = await self._read_scope_body(scope, receive)
-        resp = await self.core.handle(
-            MCPHttpRequest(
-                method=method,
-                path=path,
-                headers=headers,
-                body=body,
-                context=AgentContext.from_headers(
-                    headers,
-                    identity_source=self.config.identity_source,
-                    peer=self._scope_client_host(scope),
-                    user=self._scope_value(scope, "user"),
-                    auth=self._scope_value(scope, "auth"),
-                ),
+        norm_path = path.rstrip("/") or "/"
+        if norm_path in self.handler._discovery and method in ("GET", "HEAD", "OPTIONS"):
+            resp = self.handler.metadata_response(method, norm_path, headers.get("if-none-match", ""))
+        else:
+            body = await self._read_scope_body(scope, receive)
+            identity_source = None if self.bindings.authorization is not None else self.config.identity_source
+            context = AgentContext.from_headers(
+                headers,
+                identity_source=identity_source,
+                peer=self._scope_client_host(scope),
+                user=self._scope_value(scope, "user"),
+                auth=self._scope_value(scope, "auth"),
             )
-        )
+            resp = await self.handler.dispatch(method, path, headers, body, context, adopt_context=False)
         raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in resp.headers.items()]
         if resp.stream is not None:
             await self._send_streaming_response(resp.status, raw_headers, _python_stream(resp), receive, send)
@@ -459,35 +479,35 @@ class AsgiMCPApp:
             or self.config.path
         )
         req_headers = getattr(request, "headers", None)
-        if isinstance(req_headers, Mapping):
-            headers = {str(k): str(v) for k, v in req_headers.items()}
-        elif isinstance(scope, Mapping):
+        if isinstance(scope, Mapping) and scope.get("headers") is not None:
             headers = self._extract_scope_headers(scope)
+        elif isinstance(req_headers, Mapping):
+            headers = LoweredHeaders.from_pairs((str(k), str(v)) for k, v in req_headers.items())
         else:
-            headers = {}
+            headers = LoweredHeaders()
 
-        body_fn = getattr(request, "body", None)
-        body_bytes_fn = getattr(scope, "body_bytes", None) if scope is not None else None
-        if method in {"GET", "HEAD", "DELETE", "OPTIONS"}:
-            raw_body = b""
-        elif callable(body_fn):
-            raw_body = bytes(await cast("Awaitable[bytes]", body_fn()))
-        elif callable(body_bytes_fn):
-            raw_body = bytes(cast("bytes", body_bytes_fn()))
+        norm_path = path.rstrip("/") or "/"
+        if norm_path in self.handler._discovery and method in ("GET", "HEAD", "OPTIONS"):
+            resp = self.handler.metadata_response(method, norm_path, headers.get("if-none-match", ""))
         else:
-            raw_body = b""
+            body_fn = getattr(request, "body", None)
+            body_bytes_fn = getattr(scope, "body_bytes", None) if scope is not None else None
+            if method in {"GET", "HEAD", "DELETE", "OPTIONS"}:
+                raw_body = b""
+            elif callable(body_fn):
+                raw_body = bytes(await cast("Awaitable[bytes]", body_fn()))
+            elif callable(body_bytes_fn):
+                raw_body = bytes(cast("bytes", body_bytes_fn()))
+            else:
+                raw_body = b""
 
-        resp = await self.core.handle(
-            MCPHttpRequest(
-                method=method,
-                path=path,
-                headers=headers,
-                body=raw_body,
-                context=AgentContext.from_scope(scope, identity_source=self.config.identity_source)
+            identity_source = None if self.bindings.authorization is not None else self.config.identity_source
+            context = (
+                AgentContext.from_scope(scope, identity_source=identity_source)
                 if isinstance(scope, Mapping)
-                else AgentContext.from_headers(headers, identity_source=self.config.identity_source),
+                else AgentContext.from_headers(headers, identity_source=identity_source)
             )
-        )
+            resp = await self.handler.dispatch(method, path, headers, raw_body, context, adopt_context=False)
         responses_mod = import_optional("starlette.responses")
         if responses_mod is not None:
             if resp.stream is not None and hasattr(responses_mod, "StreamingResponse"):
@@ -566,20 +586,20 @@ class AsgiMCPApp:
         return str(client[0]) if client else None
 
     @staticmethod
-    def _extract_scope_headers(scope: Any) -> dict[str, str]:
+    def _extract_scope_headers(scope: Any) -> LoweredHeaders:
         raw = scope.get("headers") if hasattr(scope, "get") else None
         if raw is None:
-            return {}
+            return LoweredHeaders()
         if isinstance(raw, Mapping):
-            return {str(k): str(v) for k, v in raw.items()}
-        headers: dict[str, str] = {}
+            return LoweredHeaders.from_pairs((str(k), str(v)) for k, v in raw.items())
+        pairs: list[tuple[str, str]] = []
         for item in raw:
             if isinstance(item, tuple) and len(item) == 2:
                 k, v = item
                 key_str = k.decode("latin-1") if isinstance(k, (bytes, bytearray)) else str(k)
                 val_str = v.decode("latin-1") if isinstance(v, (bytes, bytearray)) else str(v)
-                headers[key_str] = val_str
-        return headers
+                pairs.append((key_str, val_str))
+        return LoweredHeaders.from_pairs(pairs)
 
     @staticmethod
     async def _read_scope_body(scope: Any, receive: Callable[..., Any]) -> bytes:
@@ -603,11 +623,27 @@ class WsgiMCPApp:
     rather than spinning up a new ``asyncio.run`` loop per request.
     """
 
-    def __init__(self, core: MCPCore, *, portal: Portal | None = None) -> None:
+    def __init__(
+        self,
+        core: MCPCore,
+        *,
+        portal: Portal | None = None,
+        bindings: MCPBindingsConfig | None = None,
+    ) -> None:
         core.require_python_streams()
         self.core = core
         self.config: MCPConfig = core.config
+        self.handler = MCPHttpHandler(core, bindings=bindings)
+        self.bindings: MCPBindingsConfig = self.handler.bindings
         self._portal = portal
+
+    def metadata_paths(self) -> tuple[str, ...]:
+        """Return opted-in static discovery metadata routes from ``MCPBindingsConfig``."""
+        return self.handler.metadata_paths()
+
+    def metadata_response(self, method: str, path: str, if_none_match: str = "") -> MCPHttpResponse:
+        """Serve one static discovery metadata document."""
+        return self.handler.metadata_response(method, path, if_none_match)
 
     def iter_stream(self, stream: AsyncIterator[bytes]) -> _WsgiStreamIterator:
         """Wrap an async byte stream into a closeable PEP 3333 WSGI iterator."""
@@ -622,18 +658,14 @@ class WsgiMCPApp:
         body: bytes,
         context: AgentContext | None = None,
     ) -> MCPHttpResponse:
-        """Execute ``MCPCore.handle`` synchronously on the persistent ``Portal``."""
+        """Execute ``MCPHttpHandler.dispatch`` synchronously on the persistent ``Portal``."""
+        lower = headers if type(headers) is LoweredHeaders else LoweredHeaders.from_pairs(headers.items())
+        upper_method = method.upper()
+        norm_path = path.rstrip("/") or "/"
+        if norm_path in self.handler._discovery and upper_method in ("GET", "HEAD", "OPTIONS"):
+            return self.handler.metadata_response(upper_method, norm_path, lower.get("if-none-match", ""))
         portal = self._portal if self._portal is not None else PortalProvider.default()
-        return portal.call(
-            self.core.handle,
-            MCPHttpRequest(
-                method=method,
-                path=path,
-                headers=headers,
-                body=body,
-                context=context,
-            ),
-        )
+        return portal.call(self._dispatch_bound, upper_method, path, lower, body, context)
 
     def handle_vertebra_request(
         self,
@@ -667,11 +699,12 @@ class WsgiMCPApp:
             raw_headers = getattr(request, "headers", {})
             as_dict_fn = getattr(raw_headers, "as_dict", None)
             headers = (
-                cast("dict[str, str]", as_dict_fn())
+                LoweredHeaders.from_pairs(cast("dict[str, str]", as_dict_fn()).items())
                 if callable(as_dict_fn)
-                else {str(k): str(v) for k, v in dict(raw_headers).items()}
+                else LoweredHeaders.from_pairs((str(k), str(v)) for k, v in dict(raw_headers).items())
             )
-            context = AgentContext.from_headers(headers, identity_source=self.config.identity_source)
+            identity_source = None if self.bindings.authorization is not None else self.config.identity_source
+            context = AgentContext.from_headers(headers, identity_source=identity_source)
             resp = self.handle_http(method, path, headers, bytes(request.body or b""), context=context)
             if resp.stream is not None:
                 return self.iter_stream(_python_stream(resp)), resp.status, resp.headers
@@ -682,9 +715,10 @@ class WsgiMCPApp:
             fl_req = flask_mod.request
             method = str(getattr(fl_req, "method", "POST") or "POST").upper()
             path = str(getattr(fl_req, "path", self.config.path) or self.config.path)
-            headers = {str(k): str(v) for k, v in getattr(fl_req, "headers", {}).items()}
+            headers = LoweredHeaders.from_pairs((str(k), str(v)) for k, v in getattr(fl_req, "headers", {}).items())
             raw = bytes(fl_req.get_data() or b"")
-            context = AgentContext.from_wsgi_environ(fl_req.environ, identity_source=self.config.identity_source)
+            identity_source = None if self.bindings.authorization is not None else self.config.identity_source
+            context = AgentContext.from_wsgi_environ(fl_req.environ, identity_source=identity_source)
         else:
             raise MissingDependencyError("flask", install_package="flask")
         resp = self.handle_http(method, path, headers, raw, context=context)
@@ -715,13 +749,24 @@ class WsgiMCPApp:
         headers = self._extract_wsgi_headers(environ)
         wsgi_in = environ.get("wsgi.input")
         raw = bytes(wsgi_in.read()) if wsgi_in is not None and hasattr(wsgi_in, "read") else b""
-        context = AgentContext.from_wsgi_environ(environ, identity_source=self.config.identity_source)
+        identity_source = None if self.bindings.authorization is not None else self.config.identity_source
+        context = AgentContext.from_wsgi_environ(environ, identity_source=identity_source)
         resp = self.handle_http(method, path, headers, raw, context=context)
         status_line = f"{resp.status} OK" if resp.status < 400 else f"{resp.status} ERROR"
         start_response(status_line, list(resp.headers.items()))
         if resp.stream is not None:
             return self.iter_stream(_python_stream(resp))
         return [resp.body]
+
+    async def _dispatch_bound(
+        self,
+        method: str,
+        path: str,
+        headers: LoweredHeaders,
+        body: bytes,
+        context: AgentContext | None,
+    ) -> MCPHttpResponse:
+        return await self.handler.dispatch(method, path, headers, body, context, adopt_context=False)
 
     def _dispatch_vertebra_http(
         self,
@@ -731,17 +776,20 @@ class WsgiMCPApp:
         default_path: str | None = None,
     ) -> tuple[MCPHttpResponse, int]:
         resolved_path = default_path or self.config.path
+        identity_source = None if self.bindings.authorization is not None else self.config.identity_source
         if isinstance(request, Request):
             method = request.method.upper()
             path = request.path or resolved_path
-            headers = request.headers_dict()
+            headers = LoweredHeaders.from_pairs(cast("Mapping[str, str]", request.headers).items(), lowered=True)
+            if self.bindings.authorization is not None and len(request.headers.get_all("authorization")) > 1:
+                headers = headers.without("authorization")
             body = bytes(request.body or b"")
             req_id = int(request.request_id)
-            context = AgentContext.from_headers(headers, identity_source=self.config.identity_source)
+            context = AgentContext.from_headers(headers, identity_source=identity_source)
         else:
             method = default_method.upper()
             path = resolved_path
-            headers = {"content-type": "application/json"}
+            headers = LoweredHeaders.from_pairs((("content-type", "application/json"),), lowered=True)
             body = bytes(request)
             req_id = 0
             context = AgentContext()

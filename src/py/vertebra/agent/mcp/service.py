@@ -14,20 +14,31 @@ import threading
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+import anyio
 import msgspec
 
 from vertebra.agent.confirmation import ConfirmationGate
 from vertebra.agent.core._stream_host import StreamHostMixin
 from vertebra.agent.core._validation import match_allowed_host, origin_allowed
 from vertebra.agent.core.context import AgentContext, LoweredHeaders, bind_agent_context, reset_agent_context
+from vertebra.agent.core.cursor import paginate_sequence
+from vertebra.agent.core.guards import (
+    BudgetExceededError,
+    PermissionDeniedError,
+    RateLimitExceededError,
+)
+from vertebra.agent.core.guards import authorize as authorize_guards
 from vertebra.agent.core.jsonrpc import (
     INTERNAL_ERROR,
+    INVALID_PARAMS,
     PARSE_ERROR,
     CallableShape,
+    JSONRPCError,
+    JSONRPCException,
     JSONRPCRouter,
     callable_shape,
 )
-from vertebra.agent.core.schema import Tool, ToolExposure, ToolSpec
+from vertebra.agent.core.schema import Tool, ToolArgumentError, ToolExposure, ToolSpec
 from vertebra.agent.core.sse import SseEventIdSequence, SseStreamBroker
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
@@ -43,6 +54,7 @@ from vertebra.agent.mcp._core.base import (
     RATE_LIMITED,
     SUBSCRIPTION_ID_META,
     TASKS_EXTENSION,
+    logger,
 )
 from vertebra.agent.mcp._core.http import HttpHandlers
 from vertebra.agent.mcp._core.lifecycle import LifecycleHandlers
@@ -52,6 +64,7 @@ from vertebra.agent.mcp._core.streams import PendingServerRequest, StreamHandler
 from vertebra.agent.mcp._core.subscriptions import ListenRegistration, SubscriptionHandlers
 from vertebra.agent.mcp._core.tasks import TaskHandlers
 from vertebra.agent.mcp._core.tools import ToolHandlers
+from vertebra.agent.mcp.controllers import coerce_prompt_messages
 from vertebra.agent.mcp.extensions import ExtensionBinding, MCPExtensionRegistry
 from vertebra.agent.mcp.models import (
     MCP_LOG_LEVELS,
@@ -64,7 +77,10 @@ from vertebra.agent.mcp.models import (
     MCPHttpResponse,
     MCPLogLevel,
     PromptEntry,
+    PromptMessage,
+    coerce_mcp_icons,
 )
+from vertebra.agent.mcp.mrtr import MCPInputRequired, MCPStepContinuation
 from vertebra.agent.mcp.protocol import SERVER_INFO_META, MCPParameterHeaders
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore, MCPSessionStore
@@ -76,6 +92,7 @@ from vertebra.cache import AsyncCacheStore
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
+    from vertebra.agent.mcp.middleware import MCPMiddleware
     from vertebra.agent.mcp.mrtr import MRTRManager
     from vertebra.framework.di import DIContext, DIRegistry
 
@@ -122,6 +139,7 @@ class MCPCore(
         session_store: MCPSessionStore | CacheMCPSessionStore | None = None,
         di_registry: DIRegistry | None = None,
         app_di_context: DIContext | None = None,
+        middleware: Sequence[MCPMiddleware] = (),
     ) -> None:
         self.config = config if config is not None else MCPConfig()
         self.confirmation_gate = confirmation_gate if confirmation_gate is not None else ConfirmationGate()
@@ -208,6 +226,13 @@ class MCPCore(
         self._server_request_counter = itertools.count(1)
         self._pending_server_requests_lock = threading.Lock()
         self._pending_server_requests: dict[tuple[str, str | int], PendingServerRequest] = {}
+        self._inflight_requests_lock = threading.Lock()
+        self._inflight_requests: dict[
+            tuple[str | None, str | None, type[str] | type[int], str | int],
+            list[tuple[anyio.CancelScope, AgentContext]],
+        ] = {}
+        self._middleware: tuple[MCPMiddleware, ...] = tuple(middleware)
+        self._lifespan_state: Any = None
         self._pages = CatalogPageCache()
         self._binding_generation = 0
         self._prompts_map: tuple[tuple[int, int], dict[str, PromptEntry]] | None = None
@@ -251,6 +276,25 @@ class MCPCore(
             self._resolved_broker = broker
             self._owned_stream_broker = None
 
+    @property
+    def middleware(self) -> tuple[MCPMiddleware, ...]:
+        """Return registered bidirectional MCP middleware in execution order."""
+        return self._middleware
+
+    @property
+    def lifespan_state(self) -> Any:
+        """Return the active lifespan state bound to this core, or ``None``."""
+        return self._lifespan_state
+
+    def add_middleware(self, middleware: MCPMiddleware) -> None:
+        """Append a bidirectional ``MCPMiddleware`` to the request dispatch pipeline."""
+        self._middleware = (*self._middleware, middleware)
+        self._pages.clear()
+
+    def set_lifespan_state(self, state: Any) -> None:
+        """Bind or clear the active server lifespan state exposed through ``MCPContext.lifespan``."""
+        self._lifespan_state = state
+
     def bind_di(
         self,
         registry: DIRegistry,
@@ -293,6 +337,12 @@ class MCPCore(
     async def aclose(self) -> None:
         """Release owned cache stores and cancel active background task runs."""
         self.cancel_pending_server_requests(reason="MCPCore closing")
+        with self._inflight_requests_lock:
+            inflight_entries = [entry for entries in self._inflight_requests.values() for entry in entries]
+            self._inflight_requests.clear()
+        for scope, target_ctx in inflight_entries:
+            target_ctx.cancellation_token.cancel("MCPCore closing")
+            scope.cancel()
         for stream_id, dispatch_run in list(self._dispatch_runs.items()):
             dispatch_run.cancel()
             self._dispatch_runs.pop(stream_id, None)
@@ -722,3 +772,161 @@ class MCPCore(
             self._owned_stream_broker = broker
             return broker
         return SseStreamBroker()
+
+    async def _handle_resources_read(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        """Enforce resource guards before delegating to ``ResourceHandlers._handle_resources_read``."""
+        if params is not None and "uri" in params:
+            uri = str(params["uri"])
+            guards = self._resource_guards_for_uri(uri)
+            if guards:
+                try:
+                    await authorize_guards(context, _GuardCarrier(guards))
+                except (PermissionDeniedError, RateLimitExceededError, BudgetExceededError) as exc:
+                    self._raise_guard_error(uri, exc)
+        return await super()._handle_resources_read(params, context)
+
+    def _resource_guards_for_uri(self, uri: str) -> tuple[Any, ...]:
+        res_entry = self.registry.get_resource(uri)
+        if res_entry is not None:
+            if res_entry.guards:
+                return res_entry.guards
+            raw_meta = getattr(res_entry.reader, "_mcp_resource", None)
+            if isinstance(raw_meta, Mapping) and raw_meta.get("guards"):
+                return tuple(raw_meta["guards"])
+            return ()
+        matched = self.registry.match_resource_template(uri)
+        if matched is not None:
+            tmpl, _ = matched
+            if tmpl.guards:
+                return tmpl.guards
+            raw_tmpl = getattr(tmpl.reader, "_mcp_resource_template", None)
+            if isinstance(raw_tmpl, Mapping) and raw_tmpl.get("guards"):
+                return tuple(raw_tmpl["guards"])
+        return ()
+
+    async def _handle_prompts_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        """List registered prompt templates including ``title``, ``icons``, and ``_meta`` metadata."""
+        cursor = params.get("cursor") if params is not None else None
+        prompts_map = await self._acombined_prompts_map(context)
+        prompts = [prompts_map[k] for k in sorted(prompts_map.keys())]
+        page = paginate_sequence(prompts, cursor=cursor, page_size=50)
+
+        prompt_dicts: list[dict[str, Any]] = []
+        for entry in page.items:
+            title = entry.title
+            icons = entry.icons
+            meta = entry.meta
+            if entry.getter is not None and (title is None or not icons or meta is None):
+                raw_meta = getattr(entry.getter, "_mcp_prompt", None)
+                if isinstance(raw_meta, Mapping):
+                    if title is None:
+                        title = raw_meta.get("title")
+                    if not icons:
+                        icons = coerce_mcp_icons(raw_meta.get("icons"))
+                    if meta is None and isinstance(raw_meta.get("meta"), Mapping):
+                        meta = dict(raw_meta["meta"])
+            item: dict[str, Any] = {
+                "name": entry.name,
+                "description": entry.description,
+                "arguments": [
+                    {"name": arg.name, "description": arg.description, "required": arg.required}
+                    for arg in entry.arguments
+                ],
+            }
+            if title:
+                item["title"] = title
+            if icons:
+                item["icons"] = [icon.to_mcp_dict() for icon in icons]
+            if meta:
+                item["_meta"] = dict(meta)
+            prompt_dicts.append(item)
+
+        res: dict[str, Any] = {"prompts": prompt_dicts}
+        if page.next_cursor is not None:
+            res["nextCursor"] = page.next_cursor
+        return self._with_meta("prompts/list", res, cacheable=True, context=context)
+
+    async def _handle_prompts_get(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
+        """Retrieve and instantiate an MCP prompt template, coercing string returns to user messages."""
+        if params is None or "name" not in params:
+            msg = "Missing required 'name' in prompts/get parameters"
+            raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
+
+        prompt_name = str(params["name"])
+        arguments = params.get("arguments", {})
+        if not isinstance(arguments, dict):
+            arguments = {}
+
+        with self.telemetry.span_prompt(prompt_name):
+            prompt_entry = (await self._acombined_prompts_map(context)).get(prompt_name)
+            if prompt_entry is None:
+                msg = f"Prompt not found: {prompt_name}"
+                raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=msg))
+
+            stateless = bool(context.metadata.get("mcp_stateless_mode"))
+            resumed_prompt = await self._consume_continuation("prompts/get", params, context)
+            if isinstance(resumed_prompt, dict):
+                return resumed_prompt
+            exec_ctx = self._context_with_continuation(
+                context, resumed_prompt if isinstance(resumed_prompt, MCPStepContinuation) else None
+            )
+            messages: list[dict[str, Any]] = []
+            if prompt_entry.getter is not None:
+                try:
+                    raw_messages = await self._invoke_with_context(prompt_entry.getter, exec_ctx, context, **arguments)
+                    rounds = 0
+                    while isinstance(raw_messages, MCPInputRequired):
+                        if (
+                            not stateless
+                            and self._has_stateful_request_channel(context)
+                            and raw_messages.input_requests
+                        ):
+                            rounds += 1
+                            self._check_stateful_input_rounds(rounds)
+                            fulfilled = await self._fulfill_stateful_input_requests(
+                                context, raw_messages, timeout_s=self.config.confirmation_timeout_seconds
+                            )
+                            exec_ctx = self._context_with_continuation(context, fulfilled)
+                            raw_messages = await self._invoke_with_context(
+                                prompt_entry.getter, exec_ctx, context, **arguments
+                            )
+                            continue
+                        return await self._issue_continuation("prompts/get", params, context, raw_messages)
+                except JSONRPCException:
+                    raise
+                except ToolArgumentError as exc:
+                    raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message=str(exc))) from exc
+                except (PermissionDeniedError, RateLimitExceededError, BudgetExceededError) as exc:
+                    self._raise_guard_error(prompt_name, exc)
+                except Exception as exc:
+                    logger.exception("Unexpected error rendering prompt '%s'", prompt_name)
+                    raise JSONRPCException(
+                        JSONRPCError(code=INTERNAL_ERROR, message="Prompt rendering failed")
+                    ) from exc
+
+                for msg_item in coerce_prompt_messages(raw_messages):
+                    if isinstance(msg_item, PromptMessage):
+                        messages.append({"role": msg_item.role, "content": self._format_content(msg_item.content)})
+                    else:
+                        msg_content = msg_item.get("content")
+                        if isinstance(msg_content, Mapping):
+                            self._check_raw_content_blob_size(msg_content)
+                        messages.append(msg_item)
+
+            return self._with_meta(
+                "prompts/get",
+                {
+                    "description": prompt_entry.description,
+                    "messages": messages,
+                },
+                context=context,
+            )
+
+
+class _GuardCarrier:
+    """Lightweight guard container passed to ``authorize_guards`` for resource entries."""
+
+    __slots__ = ("guards",)
+
+    def __init__(self, guards: tuple[Any, ...]) -> None:
+        self.guards = guards

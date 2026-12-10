@@ -20,6 +20,7 @@ export default defineConfig({
     "src/router.ts",
     "src/webmcp.ts",
     "src/agent/index.ts",
+    "src/acp.ts",
   ],
   format: ["esm"],
   dts: true,

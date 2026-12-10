@@ -1,19 +1,29 @@
-"""ASGI 3.0 WebSocket mount serving Agent Client Protocol (ACP) over ``/acp``."""
+"""ASGI 3.0 WebSocket and optional Streamable HTTP mount serving Agent Client Protocol (ACP)."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import secrets
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any
 
+import anyio
+import msgspec
+
+from vertebra.agent.acp.connection import ACPConnection, ACPProtocolError
+from vertebra.agent.acp.models import ACP_RESOURCE_NOT_FOUND
 from vertebra.agent.acp.service import ACPService
+from vertebra.agent.core._async import aclose_quietly
 from vertebra.agent.core._validation import match_allowed_host, origin_allowed
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
+from vertebra.agent.core.sse import SseEventIdSequence, SseFrame, SseStreamBroker, StreamLimitExceededError
 from vertebra.framework.security.websocket import (
     WebSocketSecurityConfig,
     extract_websocket_handshake,
 )
-from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.validation import FrozenDict
 
 __all__ = (
@@ -25,6 +35,10 @@ logger = logging.getLogger(__name__)
 
 type _ASGIReceive = Callable[[], Awaitable[Mapping[str, Any]]]
 type _ASGISend = Callable[[Mapping[str, Any]], Awaitable[None]]
+
+_ACP_SESSION_HEADER = "acp-session-id"
+_ACP_SESSION_HEADER_BYTES = b"acp-session-id"
+_MAX_HTTP_SESSIONS = 10_000
 
 
 class AsgiWebSocketACPTransport:
@@ -76,7 +90,7 @@ class AsgiWebSocketACPTransport:
 
 
 class ACPMount:
-    """ASGI 3.0 callable mounting an ``ACPService`` over WebSocket (and 426 on plain HTTP)."""
+    """ASGI 3.0 callable mounting an ``ACPService`` over WebSocket and optional Streamable HTTP."""
 
     def __init__(
         self,
@@ -88,6 +102,10 @@ class ACPMount:
         self.service = service
         self.route_name = route_name
         self.ws_security = ws_security if ws_security is not None else service.config.ws_security
+        self._http_sessions: dict[str, _HttpACPSession] = {}
+        self._http_sessions_lock = threading.Lock()
+        self._sse_broker = SseStreamBroker()
+        self._sse_event_ids = SseEventIdSequence("acp-evt")
 
     async def __call__(self, scope: Mapping[str, Any], receive: _ASGIReceive, send: _ASGISend) -> None:
         """Dispatch ASGI ``websocket`` and ``http`` scopes for ACP."""
@@ -96,7 +114,7 @@ class ACPMount:
             await self._handle_websocket(scope, receive, send)
             return
         if scope_type == "http":
-            await self._handle_http(send)
+            await self._handle_http(scope, receive, send)
             return
         if scope_type == "lifespan":
             await self._handle_lifespan(receive, send)
@@ -107,14 +125,7 @@ class ACPMount:
             return
 
         raw_headers = scope.get("headers") or ()
-        decoded_pairs = [
-            (
-                key.decode("latin-1") if isinstance(key, (bytes, bytearray)) else str(key),
-                val.decode("latin-1") if isinstance(val, (bytes, bytearray)) else str(val),
-            )
-            for key, val in raw_headers
-        ]
-        headers = LoweredHeaders.from_pairs(decoded_pairs)
+        headers = self._extract_headers(scope)
 
         if "host" in headers.duplicates or not match_allowed_host(
             headers.get("host"), self.service.config.allowed_hosts
@@ -165,26 +176,382 @@ class ACPMount:
         transport = AsgiWebSocketACPTransport(receive, send)
         await self.service.serve_connection(transport, context=context)
 
-    async def _handle_http(self, send: _ASGISend) -> None:
-        body = encode_json_bytes(
-            {
-                "error": "Upgrade Required",
-                "detail": "Connect to this ACP endpoint over WebSocket.",
-            }
+    async def _handle_http(self, scope: Mapping[str, Any], receive: _ASGIReceive, send: _ASGISend) -> None:
+        if not self.service.config.enable_http_transport:
+            await self._send_json(
+                send,
+                426,
+                {
+                    "error": "Upgrade Required",
+                    "detail": "Connect to this ACP endpoint over WebSocket.",
+                },
+                extra_headers=[(b"upgrade", b"websocket"), (b"connection", b"Upgrade")],
+            )
+            return
+
+        headers = self._extract_headers(scope)
+        if "host" in headers.duplicates or not match_allowed_host(
+            headers.get("host"), self.service.config.allowed_hosts
+        ):
+            await self._send_json(send, 403, {"error": "Forbidden", "detail": "Host not allowed"})
+            return
+
+        if "origin" in headers.duplicates or not origin_allowed(
+            headers.get("origin"),
+            headers.get("host"),
+            self.service.config.allowed_origins,
+        ):
+            await self._send_json(send, 403, {"error": "Forbidden", "detail": "Origin not allowed"})
+            return
+
+        context = AgentContext.from_scope(dict(scope), identity_source=self.service.config.identity_source)
+        if self.service.config.require_authentication and not context.identity.is_authenticated:
+            await self._send_json(send, 401, {"error": "Unauthorized", "detail": "Authentication required"})
+            return
+
+        method = str(scope.get("method") or "GET").upper()
+        if method == "POST":
+            await self._handle_http_post(headers, context, receive, send)
+            return
+        if method == "GET":
+            await self._handle_http_get(headers, context, receive, send)
+            return
+        if method == "DELETE":
+            await self._handle_http_delete(headers, context, send)
+            return
+        await self._send_json(
+            send,
+            405,
+            {"error": "Method Not Allowed", "detail": f"HTTP method {method} is not supported for ACP."},
+            extra_headers=[(b"allow", b"POST, GET, DELETE")],
         )
+
+    async def _handle_http_post(
+        self,
+        headers: LoweredHeaders,
+        context: AgentContext,
+        receive: _ASGIReceive,
+        send: _ASGISend,
+    ) -> None:
+        max_bytes = self.service.config.max_message_bytes
+        raw_content_length = headers.get("content-length")
+        if raw_content_length is not None:
+            try:
+                declared_length = int(raw_content_length.strip())
+            except ValueError:
+                declared_length = -1
+            if declared_length > max_bytes:
+                await self._send_json(
+                    send,
+                    413,
+                    {"error": "Payload Too Large", "detail": f"Message exceeded max size of {max_bytes} bytes"},
+                )
+                return
+
+        if _ACP_SESSION_HEADER in headers.duplicates:
+            await self._send_jsonrpc_error(send, 400, None, -32600, "Duplicate ACP-Session-Id header")
+            return
+
+        raw_body = await self._read_http_body(receive, max_bytes=max_bytes)
+        if raw_body is None:
+            await self._send_json(
+                send,
+                413,
+                {"error": "Payload Too Large", "detail": f"Message exceeded max size of {max_bytes} bytes"},
+            )
+            return
+
+        frame = raw_body.strip()
+        if not frame:
+            await self._send_jsonrpc_error(send, 400, None, -32700, "Parse error")
+            return
+
+        try:
+            decoded = decode_json(frame)
+        except msgspec.DecodeError:
+            await self._send_jsonrpc_error(send, 400, None, -32700, "Parse error")
+            return
+
+        if isinstance(decoded, list):
+            await self._send_jsonrpc_error(send, 400, None, -32600, "JSON-RPC batch requests are not supported by ACP")
+            return
+
+        if not isinstance(decoded, Mapping):
+            await self._send_jsonrpc_error(send, 400, None, -32600, "Invalid Request")
+            return
+
+        if decoded.get("jsonrpc") != "2.0":
+            await self._send_jsonrpc_error(send, 400, None, -32600, "Invalid Request: jsonrpc must be '2.0'")
+            return
+
+        rpc_method = decoded.get("method")
+        if not isinstance(rpc_method, str) or not rpc_method:
+            await self._send_jsonrpc_error(send, 400, None, -32600, "Invalid Request: missing method")
+            return
+
+        is_notification = "id" not in decoded
+        req_id: str | int | None = None
+        if not is_notification:
+            raw_id = decoded["id"]
+            if isinstance(raw_id, bool) or not isinstance(raw_id, (str, int)):
+                await self._send_jsonrpc_error(
+                    send,
+                    400,
+                    None,
+                    -32600,
+                    "Invalid Request: request id must be a string or integer",
+                )
+                return
+            req_id = raw_id
+
+        raw_params = decoded.get("params")
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, Mapping):
+            params = dict(raw_params)
+        else:
+            await self._send_jsonrpc_error(send, 400, req_id, -32602, "Invalid params: expected JSON object")
+            return
+
+        caller_owner = context.identity.owner_key()
+        header_session_id = (headers.get(_ACP_SESSION_HEADER) or "").strip()
+        session: _HttpACPSession | None = None
+        created_new = False
+
+        if header_session_id:
+            session = self._get_http_session(header_session_id, caller_owner)
+            if session is None:
+                await self._send_jsonrpc_error(
+                    send,
+                    404,
+                    req_id,
+                    ACP_RESOURCE_NOT_FOUND,
+                    f"ACP HTTP session not found: {header_session_id}",
+                )
+                return
+        elif is_notification:
+            await self._send_empty(send, 202)
+            return
+        elif rpc_method == "initialize":
+            with self._http_sessions_lock:
+                at_capacity = len(self._http_sessions) >= _MAX_HTTP_SESSIONS
+            if at_capacity:
+                await self._send_json(
+                    send,
+                    503,
+                    {"error": "Service Unavailable", "detail": "ACP HTTP session capacity exceeded"},
+                )
+                return
+            session = self._create_http_session(context, caller_owner)
+            created_new = True
+        else:
+            await self._send_jsonrpc_error(
+                send,
+                200,
+                req_id,
+                -32600,
+                "ACP connection must be initialized before invoking session methods",
+            )
+            return
+
+        session_headers = [(_ACP_SESSION_HEADER_BYTES, session.session_token.encode("ascii"))]
+
+        if is_notification:
+            on_notification = session.connection._on_notification
+            if on_notification is not None:
+                await on_notification(rpc_method, params)
+            await self._send_empty(send, 202, extra_headers=session_headers)
+            return
+
+        if session.in_flight >= self.service.config.max_pending_requests:
+            await self._send_jsonrpc_error(
+                send,
+                200,
+                req_id,
+                -32000,
+                "Too many concurrent ACP requests",
+                extra_headers=session_headers if not created_new else (),
+            )
+            return
+
+        on_request = session.connection._on_request
+        if on_request is None:
+            if created_new:
+                await self._close_http_session(session)
+            await self._send_jsonrpc_error(
+                send,
+                200,
+                req_id,
+                -32601,
+                f"Method not found: {rpc_method}",
+                extra_headers=() if created_new else session_headers,
+            )
+            return
+
+        session.in_flight += 1
+        try:
+            result = await on_request(rpc_method, params)
+        except ACPProtocolError as exc:
+            if created_new:
+                await self._close_http_session(session)
+            await self._send_jsonrpc_error(
+                send,
+                200,
+                req_id,
+                exc.code,
+                exc.message,
+                data=exc.data,
+                extra_headers=() if created_new else session_headers,
+            )
+            return
+        except Exception as exc:
+            logger.exception("Unhandled error in ACP HTTP request handler for %s", rpc_method)
+            if created_new:
+                await self._close_http_session(session)
+            await self._send_jsonrpc_error(
+                send,
+                200,
+                req_id,
+                -32603,
+                f"Internal error: {type(exc).__name__}",
+                extra_headers=() if created_new else session_headers,
+            )
+            return
+        finally:
+            session.in_flight -= 1
+
+        if created_new:
+            self._sse_broker.open_topic(session.session_token, owner_id=session.owner_key)
+            with self._http_sessions_lock:
+                self._http_sessions[session.session_token] = session
+
+        await self._send_json(
+            send,
+            200,
+            {"jsonrpc": "2.0", "id": req_id, "result": result},
+            extra_headers=session_headers,
+        )
+
+    async def _handle_http_get(
+        self,
+        headers: LoweredHeaders,
+        context: AgentContext,
+        receive: _ASGIReceive,
+        send: _ASGISend,
+    ) -> None:
+        accept_types = _parse_accept_header(headers.get("accept"))
+        if "text/event-stream" not in accept_types:
+            await self._send_json(
+                send,
+                406,
+                {"error": "Not Acceptable", "detail": "Accept header must include text/event-stream."},
+            )
+            return
+
+        if _ACP_SESSION_HEADER in headers.duplicates:
+            await self._send_json(send, 400, {"error": "Bad Request", "detail": "Duplicate ACP-Session-Id header."})
+            return
+
+        session_token = (headers.get(_ACP_SESSION_HEADER) or "").strip()
+        if not session_token:
+            await self._send_json(send, 400, {"error": "Bad Request", "detail": "Missing ACP-Session-Id header."})
+            return
+
+        session = self._get_http_session(session_token, context.identity.owner_key())
+        if session is None:
+            await self._send_json(
+                send,
+                404,
+                {"error": "Not Found", "detail": f"ACP HTTP session not found: {session_token}"},
+            )
+            return
+
+        last_event_id = (headers.get("last-event-id") or "").strip()
+        try:
+            stream = self._sse_broker.open_stream(
+                session.session_token,
+                owner_id=session.owner_key,
+                last_event_id=last_event_id,
+            )
+        except StreamLimitExceededError as exc:
+            await self._send_json(send, 503, {"error": "Service Unavailable", "detail": str(exc)})
+            return
+
         await send(
             {
                 "type": "http.response.start",
-                "status": 426,
+                "status": 200,
                 "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"upgrade", b"websocket"),
-                    (b"connection", b"Upgrade"),
-                    (b"content-length", str(len(body)).encode("ascii")),
+                    (b"content-type", b"text/event-stream"),
+                    (b"cache-control", b"no-cache"),
+                    (b"connection", b"keep-alive"),
+                    (_ACP_SESSION_HEADER_BYTES, session.session_token.encode("ascii")),
                 ],
             }
         )
-        await send({"type": "http.response.body", "body": body, "more_body": False})
+        try:
+            async with anyio.create_task_group() as tg:
+
+                async def _watch_disconnect() -> None:
+                    while True:
+                        try:
+                            event = await receive()
+                        except BaseException:
+                            logger.debug("ACP SSE disconnect watcher exited after receive exception", exc_info=True)
+                            return
+                        event_type = event.get("type")
+                        if event_type == "http.disconnect":
+                            tg.cancel_scope.cancel()
+                            return
+                        if event_type == "http.request":
+                            continue
+                        return
+
+                async def _pump_stream() -> None:
+                    try:
+                        async for chunk in stream:
+                            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                        await send({"type": "http.response.body", "body": b"", "more_body": False})
+                    finally:
+                        tg.cancel_scope.cancel()
+
+                tg.start_soon(_watch_disconnect)
+                tg.start_soon(_pump_stream)
+        finally:
+            await aclose_quietly(stream)
+
+    async def _handle_http_delete(
+        self,
+        headers: LoweredHeaders,
+        context: AgentContext,
+        send: _ASGISend,
+    ) -> None:
+        if _ACP_SESSION_HEADER in headers.duplicates:
+            await self._send_json(send, 400, {"error": "Bad Request", "detail": "Duplicate ACP-Session-Id header."})
+            return
+
+        session_token = (headers.get(_ACP_SESSION_HEADER) or "").strip()
+        if not session_token:
+            await self._send_json(send, 400, {"error": "Bad Request", "detail": "Missing ACP-Session-Id header."})
+            return
+
+        caller_owner = context.identity.owner_key()
+        session: _HttpACPSession | None = None
+        with self._http_sessions_lock:
+            existing = self._http_sessions.get(session_token)
+            if existing is not None and existing.owner_key == caller_owner:
+                session = self._http_sessions.pop(session_token)
+
+        if session is None:
+            await self._send_json(
+                send,
+                404,
+                {"error": "Not Found", "detail": f"ACP HTTP session not found: {session_token}"},
+            )
+            return
+
+        await self._close_http_session(session)
+        await self._send_empty(send, 204)
 
     async def _handle_lifespan(self, receive: _ASGIReceive, send: _ASGISend) -> None:
         while True:
@@ -193,6 +560,202 @@ class ACPMount:
             if event_type == "lifespan.startup":
                 await send({"type": "lifespan.startup.complete"})
             elif event_type == "lifespan.shutdown":
+                with self._http_sessions_lock:
+                    sessions = list(self._http_sessions.values())
+                    self._http_sessions.clear()
+                for session in sessions:
+                    await self._close_http_session(session)
                 await self.service.aclose()
                 await send({"type": "lifespan.shutdown.complete"})
                 return
+
+    def _create_http_session(self, context: AgentContext, owner_key: str | None) -> _HttpACPSession:
+        session_token = f"acp-http-{secrets.token_urlsafe(24)}"
+        transport = _HttpACPTransport(session_token, self._sse_broker, self._sse_event_ids)
+        connection = self.service.build_connection(transport, context=context)
+        connection._closed_inbound = True
+        return _HttpACPSession(
+            session_token=session_token,
+            owner_key=owner_key,
+            connection=connection,
+            transport=transport,
+        )
+
+    def _get_http_session(self, session_token: str, owner_key: str | None) -> _HttpACPSession | None:
+        with self._http_sessions_lock:
+            session = self._http_sessions.get(session_token)
+        if session is None or session.owner_key != owner_key:
+            return None
+        return session
+
+    async def _close_http_session(self, session: _HttpACPSession) -> None:
+        with contextlib.suppress(Exception):
+            await self.service._cancel_connection_turns(session.connection)
+        with contextlib.suppress(Exception):
+            await self.service._cleanup_connection_sessions(session.connection)
+        with contextlib.suppress(Exception):
+            await session.connection.aclose()
+        self._sse_broker.close_session(session.session_token)
+
+    @staticmethod
+    def _extract_headers(scope: Mapping[str, Any]) -> LoweredHeaders:
+        raw_headers = scope.get("headers") or ()
+        decoded_pairs = [
+            (
+                key.decode("latin-1") if isinstance(key, (bytes, bytearray)) else str(key),
+                val.decode("latin-1") if isinstance(val, (bytes, bytearray)) else str(val),
+            )
+            for key, val in raw_headers
+        ]
+        return LoweredHeaders.from_pairs(decoded_pairs)
+
+    @staticmethod
+    async def _read_http_body(receive: _ASGIReceive, *, max_bytes: int) -> bytes | None:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            event = await receive()
+            if event.get("type") == "http.disconnect":
+                break
+            chunk = event.get("body") or b""
+            if chunk:
+                chunk_bytes = bytes(chunk)
+                total += len(chunk_bytes)
+                if total > max_bytes:
+                    return None
+                chunks.append(chunk_bytes)
+            if not event.get("more_body", False):
+                break
+        return b"".join(chunks)
+
+    @staticmethod
+    async def _send_json(
+        send: _ASGISend,
+        status: int,
+        payload: Any,
+        *,
+        extra_headers: tuple[tuple[bytes, bytes], ...] | list[tuple[bytes, bytes]] = (),
+    ) -> None:
+        body = encode_json_bytes(payload)
+        headers: list[tuple[bytes, bytes]] = [
+            (b"content-type", b"application/json"),
+            *extra_headers,
+            (b"content-length", str(len(body)).encode("ascii")),
+        ]
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+
+    @staticmethod
+    async def _send_jsonrpc_error(
+        send: _ASGISend,
+        status: int,
+        req_id: Any,
+        code: int,
+        message: str,
+        *,
+        data: Any = None,
+        extra_headers: tuple[tuple[bytes, bytes], ...] | list[tuple[bytes, bytes]] = (),
+    ) -> None:
+        error_obj: dict[str, Any] = {"code": code, "message": message}
+        if data is not None:
+            error_obj["data"] = data
+        await ACPMount._send_json(
+            send,
+            status,
+            {"jsonrpc": "2.0", "id": req_id, "error": error_obj},
+            extra_headers=extra_headers,
+        )
+
+    @staticmethod
+    async def _send_empty(
+        send: _ASGISend,
+        status: int,
+        *,
+        extra_headers: tuple[tuple[bytes, bytes], ...] | list[tuple[bytes, bytes]] = (),
+    ) -> None:
+        headers: list[tuple[bytes, bytes]] = [*extra_headers, (b"content-length", b"0")]
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+
+class _HttpACPTransport:
+    """Server-to-client ``ACPTransport`` adapter publishing outbound ACP notifications as SSE frames."""
+
+    __slots__ = ("_broker", "_closed", "_event_ids", "_session_token")
+
+    def __init__(
+        self,
+        session_token: str,
+        broker: SseStreamBroker,
+        event_ids: SseEventIdSequence,
+    ) -> None:
+        self._session_token = session_token
+        self._broker = broker
+        self._event_ids = event_ids
+        self._closed = False
+
+    @property
+    def is_disconnected(self) -> bool:
+        """Return True once the HTTP session transport has been closed."""
+        return self._closed
+
+    async def send(self, payload: bytes) -> None:
+        """Publish one serialized JSON-RPC notification frame to the session SSE stream."""
+        if self._closed:
+            return
+        frame = SseFrame(id=self._event_ids.next(), event="message", data=payload)
+        self._broker.publish(self._session_token, frame)
+
+    def receive(self) -> AsyncIterator[bytes]:
+        """Return an empty iterator because HTTP POST requests dispatch directly."""
+        return _EmptyFrameIterator()
+
+    async def aclose(self) -> None:
+        """Mark the HTTP transport closed and terminate attached SSE streams."""
+        if self._closed:
+            return
+        self._closed = True
+        self._broker.close_session(self._session_token)
+
+
+class _EmptyFrameIterator:
+    """Empty async iterator used by unidirectional HTTP transports."""
+
+    __slots__ = ()
+
+    def __aiter__(self) -> _EmptyFrameIterator:
+        return self
+
+    async def __anext__(self) -> bytes:
+        raise StopAsyncIteration
+
+
+class _HttpACPSession:
+    """Mutable state tracking one active ACP Streamable HTTP transport session."""
+
+    __slots__ = ("connection", "in_flight", "owner_key", "session_token", "transport")
+
+    def __init__(
+        self,
+        *,
+        session_token: str,
+        owner_key: str | None,
+        connection: ACPConnection,
+        transport: _HttpACPTransport,
+    ) -> None:
+        self.session_token = session_token
+        self.owner_key = owner_key
+        self.connection = connection
+        self.transport = transport
+        self.in_flight = 0
+
+
+def _parse_accept_header(raw_accept: str | None) -> tuple[str, ...]:
+    if not raw_accept:
+        return ()
+    media_types: list[str] = []
+    for part in raw_accept.split(","):
+        media = part.split(";", 1)[0].strip().lower()
+        if media:
+            media_types.append(media)
+    return tuple(media_types)

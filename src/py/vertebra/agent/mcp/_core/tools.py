@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import inspect
 import logging
+import types
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any, Final, NoReturn
+from typing import TYPE_CHECKING, Annotated, Any, Final, NoReturn, Union, cast, get_args, get_origin
 
+import anyio.to_thread
 import msgspec
 
 from vertebra.agent.core.context import (
@@ -21,7 +24,7 @@ from vertebra.agent.core.context import (
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.guards import BudgetExceededError, PermissionDeniedError, RateLimitExceededError
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
-from vertebra.agent.core.schema import ToolArgumentError, ToolExposure, ToolSpec
+from vertebra.agent.core.schema import SchemaBuilder, ToolArgumentError, ToolExposure, ToolSpec
 from vertebra.agent.mcp._core.base import (
     CONFIRMATION_CONTEXT_KEY,
     CONFIRMATION_REQUIRED,
@@ -32,6 +35,7 @@ from vertebra.agent.mcp._core.base import (
     RATE_LIMITED,
     CoreBase,
 )
+from vertebra.agent.mcp.context import MCPContext
 from vertebra.agent.mcp.models import (
     MCP_PROTOCOL_VERSION,
     BlobContent,
@@ -45,12 +49,17 @@ from vertebra.agent.mcp.mrtr import (
     _CONFIRMATION_INPUT_KEY,
     _CONFIRMATION_STATE_KEY,
     CONTINUATION_CONTEXT_KEY,
+    ElicitParameter,
     MCPInputRequest,
     MCPInputRequired,
+    MCPInputRequiredError,
     MCPStepContinuation,
     MRTRManager,
+    build_elicit_request,
     check_request,
     check_response,
+    extract_elicit_parameters,
+    extract_elicit_value,
 )
 from vertebra.framework.di import (
     DependencyBinding,
@@ -71,6 +80,7 @@ __all__ = ("ToolHandlers",)
 
 logger = logging.getLogger("vertebra.agent.mcp.service")
 _UNSET_META: Final[object] = object()
+_ELICIT_STATE_KEY: Final[str] = "__vertebra_elicit__"
 
 
 class ToolHandlers(CoreBase):
@@ -134,8 +144,10 @@ class ToolHandlers(CoreBase):
         tool_dicts: list[dict[str, Any]] = []
         for spec in page.items:
             item = self.registry.project_mcp_tool(spec, apps_enabled=supported_ui)
-            if scopes or bindings:
+            if scopes or bindings or spec.icons:
                 item = dict(item)
+            if spec.icons and "icons" not in item:
+                item["icons"] = [icon.to_mcp_dict() for icon in spec.icons]
             for scoped in scopes:
                 if (description := scoped.tools.get(spec.name)) is not None:
                     item["description"] = description
@@ -402,6 +414,18 @@ class ToolHandlers(CoreBase):
         if promoted_task is not None:
             return promoted_task
 
+        resolved_arguments, elicit_continuation = await self._resolve_declarative_elicitations(
+            target_tool,
+            arguments,
+            params,
+            caller,
+            resumed_continuation=resumed_continuation,
+            stateless=stateless,
+            allow_continuation=allow_continuation,
+        )
+        if elicit_continuation is not None:
+            return elicit_continuation
+
         borrow_http_ctx = (
             caller is not None
             and bool(caller.metadata.get("mcp_http_transport"))
@@ -421,9 +445,11 @@ class ToolHandlers(CoreBase):
                 confirmed_action=confirmed_action,
                 meta=frozen_meta,
             )
+        if target_tool._expects_mcp_context:
+            exec_ctx = self._ensure_mcp_context(exec_ctx)
         with self.telemetry.span_tool(tool_name, call_id):
             try:
-                raw_result = await self._invoke_tool_with_di(target_tool, arguments, exec_ctx, caller)
+                raw_result = await self._invoke_tool_with_di(target_tool, resolved_arguments, exec_ctx, caller)
                 rounds = 0
                 while isinstance(raw_result, MCPInputRequired):
                     self._ensure_continuation_allowed(allow_continuation)
@@ -465,9 +491,11 @@ class ToolHandlers(CoreBase):
                                 confirmed_action=confirmed_action,
                                 meta=frozen_meta,
                             )
-                        raw_result = await self._invoke_tool_with_di(target_tool, arguments, exec_ctx, caller)
+                        if target_tool._expects_mcp_context:
+                            exec_ctx = self._ensure_mcp_context(exec_ctx)
+                        raw_result = await self._invoke_tool_with_di(target_tool, resolved_arguments, exec_ctx, caller)
                         continue
-                    bound_required = self._bind_confirmation_state(raw_result, tool_name, arguments, caller)
+                    bound_required = self._bind_confirmation_state(raw_result, tool_name, resolved_arguments, caller)
                     return await self._issue_continuation("tools/call", params, caller, bound_required)
                 result = self._format_tool_output(raw_result, is_error=False)
                 output_schema = target_tool.output_schema
@@ -602,6 +630,9 @@ class ToolHandlers(CoreBase):
             provider = mcp_registry.providers.get(AgentContext)
             if provider is not None and provider.is_seed and provider.scope == "request":
                 request_seeds[AgentContext] = exec_ctx
+            mcp_provider = mcp_registry.providers.get(MCPContext)
+            if mcp_provider is not None and mcp_provider.is_seed and mcp_provider.scope == "request":
+                request_seeds[MCPContext] = self._ensure_mcp_context(exec_ctx)
 
         if "request" in mcp_registry.scopes and "handler" in mcp_registry.scopes:
             async with (
@@ -738,6 +769,72 @@ class ToolHandlers(CoreBase):
             resolved[binding.name] = await active_ctx.solve(dep_key)
         return resolved
 
+    def _ensure_mcp_context(self, context: AgentContext | None) -> MCPContext:
+        return MCPContext.from_agent_context(
+            context,
+            core=cast("Any", self),
+            lifespan_state=getattr(self, "_lifespan_state", None),
+        )
+
+    async def _resolve_declarative_elicitations(
+        self,
+        target_tool: Tool,
+        arguments: dict[str, Any],
+        params: Mapping[str, Any],
+        caller: AgentContext | None,
+        *,
+        resumed_continuation: MCPStepContinuation | None,
+        stateless: bool,
+        allow_continuation: bool,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        elicit_params = _tool_elicit_parameters(target_tool)
+        if not elicit_params:
+            return arguments, None
+        missing = [param for param in elicit_params if param.name not in arguments]
+        if not missing:
+            return arguments, None
+
+        existing_responses = dict(resumed_continuation.input_responses) if resumed_continuation is not None else {}
+        unfulfilled = [param for param in missing if param.name not in existing_responses]
+        if unfulfilled:
+            pending_requests = {param.name: build_elicit_request(param) for param in unfulfilled}
+            if not stateless and self._has_stateful_request_channel(caller):
+                fulfilled = await self._fulfill_stateful_input_requests(
+                    caller,
+                    MCPInputRequired(input_requests=pending_requests, received_responses=existing_responses),
+                    timeout_s=self.config.confirmation_timeout_seconds,
+                )
+                existing_responses = dict(fulfilled.input_responses)
+            else:
+                self._ensure_continuation_allowed(allow_continuation)
+                prior_state = (
+                    dict(resumed_continuation.state)
+                    if resumed_continuation is not None and isinstance(resumed_continuation.state, Mapping)
+                    else {}
+                )
+                prior_state[_ELICIT_STATE_KEY] = True
+                issued = await self._issue_continuation(
+                    "tools/call",
+                    params,
+                    caller,
+                    MCPInputRequired(
+                        input_requests=pending_requests,
+                        state=prior_state,
+                        received_responses=existing_responses,
+                    ),
+                )
+                return arguments, issued
+
+        resolved_arguments = dict(arguments)
+        for param in missing:
+            response = existing_responses.get(param.name)
+            if response is None:
+                continue
+            should_bind, value = extract_elicit_value(param, response)
+            if should_bind:
+                resolved_arguments[param.name] = value
+        return resolved_arguments, None
+
     async def _invoke_with_context(
         self,
         fn: Callable[..., Any],
@@ -748,19 +845,36 @@ class ToolHandlers(CoreBase):
     ) -> Any:
         """Invoke a resource reader, prompt getter, or tool with ``exec_ctx`` bound as the active context."""
         del caller
-        if exec_ctx is not None and current_agent_context() is not exec_ctx:
-            token = bind_agent_context(exec_ctx)
-            try:
-                value = fn(*args, **kwargs)
-                if inspect.isawaitable(value):
-                    value = await value
-                return value
-            finally:
-                reset_agent_context(token)
-        value = fn(*args, **kwargs)
-        if inspect.isawaitable(value):
-            value = await value
-        return value
+        call_kwargs = kwargs
+        is_tool_call = getattr(fn, "__name__", None) == "call" and hasattr(getattr(fn, "__self__", None), "spec")
+        sync_offload = False
+        if not is_tool_call:
+            ctx_param, expects_mcp, sync_offload = _callable_dispatch_meta(fn)
+            if ctx_param is not None:
+                if ctx_param in kwargs:
+                    raise ToolArgumentError(
+                        param_name=ctx_param,
+                        message=f"Argument '{ctx_param}' collides with an injected dependency or context parameter",
+                        pointer=f"/{ctx_param}",
+                    )
+                if expects_mcp:
+                    exec_ctx = self._ensure_mcp_context(exec_ctx)
+                if exec_ctx is not None:
+                    call_kwargs = {**kwargs, ctx_param: exec_ctx}
+
+        try:
+            if exec_ctx is not None and current_agent_context() is not exec_ctx:
+                token = bind_agent_context(exec_ctx)
+                try:
+                    value = await _call_maybe_offload(fn, sync_offload, args, call_kwargs)
+                finally:
+                    reset_agent_context(token)
+            else:
+                value = await _call_maybe_offload(fn, sync_offload, args, call_kwargs)
+        except MCPInputRequiredError as suspend:
+            return suspend.input_required
+        else:
+            return value
 
     def _get_continuation_manager(self, *, create_ephemeral: bool = False) -> MRTRManager | None:
         if self.config.continuation is not None:
@@ -1131,6 +1245,98 @@ class ToolHandlers(CoreBase):
 
 
 _MCP_CONTENT_BLOCK_TYPES: Final[frozenset[str]] = frozenset({"text", "image", "audio", "resource", "resource_link"})
+
+
+def _tool_elicit_parameters(target_tool: Tool) -> tuple[ElicitParameter, ...]:
+    cached = target_tool._cached_elicit_parameters
+    if cached is not None:
+        return cast("tuple[ElicitParameter, ...]", cached)
+    extracted = extract_elicit_parameters(target_tool.fn, target_tool._all_hints)
+    target_tool._cached_elicit_parameters = extracted
+    return extracted
+
+
+def _is_agent_context_annotation(ann: Any) -> bool:
+    if isinstance(ann, type) and issubclass(ann, AgentContext):
+        return True
+    if getattr(ann, "__name__", "") in ("AgentContext", "MCPContext"):
+        return True
+    if isinstance(ann, str):
+        stripped = ann.replace(" ", "")
+        return stripped in (
+            "AgentContext",
+            "AgentContext|None",
+            "None|AgentContext",
+            "Optional[AgentContext]",
+            "MCPContext",
+            "MCPContext|None",
+            "None|MCPContext",
+            "Optional[MCPContext]",
+        )
+    origin = get_origin(ann)
+    if origin is Annotated:
+        args = get_args(ann)
+        return bool(args) and _is_agent_context_annotation(args[0])
+    if origin is types.UnionType or origin is Union:
+        non_none = [arg for arg in get_args(ann) if arg is not types.NoneType]
+        return bool(non_none) and all(_is_agent_context_annotation(arg) for arg in non_none)
+    return False
+
+
+def _callable_dispatch_meta(fn: Callable[..., Any]) -> tuple[str | None, bool, bool]:
+    """Return ``(context_param_name, expects_mcp_context, sync_to_thread)`` for a resource or prompt callable."""
+    try:
+        return _callable_dispatch_meta_cached(fn)
+    except TypeError:
+        return _compute_callable_dispatch_meta(fn)
+
+
+@functools.lru_cache(maxsize=512)
+def _callable_dispatch_meta_cached(fn: Callable[..., Any]) -> tuple[str | None, bool, bool]:
+    return _compute_callable_dispatch_meta(fn)
+
+
+def _compute_callable_dispatch_meta(fn: Callable[..., Any]) -> tuple[str | None, bool, bool]:
+    sync_flag = bool(getattr(fn, "_mcp_sync_to_thread", False))
+    unwrapped = inspect.unwrap(fn)
+    is_async = inspect.iscoroutinefunction(unwrapped) or (
+        not isinstance(unwrapped, type)
+        and callable(unwrapped)
+        and inspect.iscoroutinefunction(inspect.unwrap(type(unwrapped).__call__))
+    )
+    sync_offload = sync_flag and not is_async
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return None, False, sync_offload
+    hints = SchemaBuilder.resolve_callable_hints(fn)
+    for param_name, param in sig.parameters.items():
+        if param_name in ("self", "cls"):
+            continue
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        ann = hints.get(param_name, param.annotation)
+        if SchemaBuilder._is_mcp_context_annotation(ann):
+            return param_name, True, sync_offload
+        if _is_agent_context_annotation(ann):
+            return param_name, False, sync_offload
+    return None, False, sync_offload
+
+
+async def _call_maybe_offload(
+    fn: Callable[..., Any],
+    sync_offload: bool,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    if sync_offload:
+        bound = functools.partial(fn, *args, **kwargs)
+        value = await anyio.to_thread.run_sync(bound)
+    else:
+        value = fn(*args, **kwargs)
+    if inspect.isawaitable(value):
+        return await value
+    return value
 
 
 def _validate_base64_blob_size(encoded: str, max_bytes: int) -> None:

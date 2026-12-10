@@ -1,12 +1,14 @@
 """Unit tests for AgentPlugin dual-host mounting, WebMCP manifest, and skill catalogs."""
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
+from litestar.testing import create_test_client
 
 from tests.unit.agent.mcp._doubles import (
     _stateless_request,
@@ -37,7 +39,9 @@ from vertebra.agent.core.schema import ToolAnnotations, ToolSpec, tool
 from vertebra.agent.mcp import (
     CONFIRMATION_TOKEN_META_KEY,
     MCPConfig,
+    MCPContext,
     MCPCore,
+    MCPServer,
     PromptMessage,
     Skill,
     SkillCatalog,
@@ -666,3 +670,95 @@ def test_agent_plugin_litestar_a2a_merges_agent_card_route_opt() -> None:
     default_by_path = {route.path: route.route_handlers for route in default_app.routes}
     for handler in default_by_path["/.well-known/agent-card.json"]:
         assert handler.opt == {"exclude_from_auth": True}
+
+
+@pytest.mark.anyio
+async def test_agent_plugin_registers_deduplicated_mcp_shutdown_hook_across_hosts() -> None:
+    """AgentPlugin registers mcp_service.aclose once across native mount_native, AppConfig, and Litestar."""
+    pytest.importorskip("litestar")
+
+    closed_hosts: list[str] = []
+
+    def _track_aclose(service: MCPCore, label: str) -> None:
+        original = service.aclose
+
+        async def _wrapped() -> None:
+            closed_hosts.append(label)
+            await original()
+
+        cast("Any", service).aclose = _wrapped
+
+    native_plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="shutdown-native")))
+    assert native_plugin.mcp_service is not None
+    _track_aclose(native_plugin.mcp_service, "mount_native")
+    native_app = Vertebra()
+    native_plugin.mount_native(native_app)
+    native_plugin.mount_native(native_app)
+    assert native_app._shutdown_hooks.count(native_plugin.mcp_service.aclose) == 1
+    await native_app.shutdown()
+    assert closed_hosts == ["mount_native"]
+
+    config_plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="shutdown-app-config")))
+    assert config_plugin.mcp_service is not None
+    _track_aclose(config_plugin.mcp_service, "app_config")
+    config_app = Vertebra(plugins=[config_plugin])
+    assert config_app._shutdown_hooks.count(config_plugin.mcp_service.aclose) == 1
+    await config_app.shutdown()
+    assert closed_hosts == ["mount_native", "app_config"]
+
+    litestar_plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="shutdown-litestar")))
+    assert litestar_plugin.mcp_service is not None
+    _track_aclose(litestar_plugin.mcp_service, "litestar")
+    with create_test_client(route_handlers=[], plugins=[litestar_plugin]) as client:
+        assert litestar_plugin.mcp_service.aclose in client.app.on_shutdown
+    assert closed_hosts == ["mount_native", "app_config", "litestar"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("host", ["native", "litestar"])
+async def test_agent_plugin_mounts_mcp_server_facade_and_runs_lifespan(host: str) -> None:
+    """AgentPluginConfig(mcp=MCPServer(...)) shares registry/core and wires startup/shutdown lifespan."""
+    events: list[str] = []
+
+    @asynccontextmanager
+    async def server_lifespan(srv: MCPServer) -> AsyncIterator[dict[str, str]]:
+        events.append(f"enter:{srv.name}")
+        try:
+            yield {"region": "us-central1"}
+        finally:
+            events.append(f"exit:{srv.name}")
+
+    mcp_server = MCPServer("billing-mcp", version="2.4.0", lifespan=server_lifespan)
+
+    @mcp_server.tool
+    async def active_region(ctx: MCPContext) -> str:
+        return str(ctx.lifespan["region"])
+
+    plugin = AgentPlugin(AgentPluginConfig(mcp=mcp_server))
+    assert plugin.mcp_server is mcp_server
+    assert plugin.mcp_service is mcp_server.core
+    assert plugin.mcp_registry is mcp_server.registry
+
+    call_headers, call_body = _stateless_request("tools/call", params={"name": "active_region", "arguments": {}})
+
+    if host == "native":
+        app = Vertebra(plugins=[plugin])
+        await app.startup()
+        assert events == ["enter:billing-mcp"]
+        route_map = {(r.method.upper(), r.path): r.handler for r in app.routes}
+        status, _, raw = await compile_handler_spec(route_map[("POST", "/mcp")]).invoker(
+            NativeRequest.from_parts("POST", "/mcp", call_body, headers=list(call_headers.items()))
+        )
+        assert status == 200
+        assert decode_json(raw)["result"]["content"][0]["text"] == "us-central1"
+        await app.shutdown()
+        assert events == ["enter:billing-mcp", "exit:billing-mcp"]
+    else:
+        pytest.importorskip("litestar")
+
+        with create_test_client(route_handlers=[], plugins=[plugin]) as client:
+            assert events == ["enter:billing-mcp"]
+            resp = client.post("/mcp", content=call_body, headers=call_headers)
+            assert resp.status_code == 200
+            assert resp.json()["result"]["content"][0]["text"] == "us-central1"
+        assert events == ["enter:billing-mcp", "exit:billing-mcp"]

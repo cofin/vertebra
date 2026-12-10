@@ -1,0 +1,475 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  A2UI_BASIC_CATALOG_ID,
+  A2UI_PROTOCOL_VERSION,
+  type A2UIError,
+  type A2UIMessage,
+  A2UISurfaceStore,
+  type A2UISurfaceStoreEvent,
+  createA2UIActionPayload,
+  escapeA2UIText,
+  isA2UIPathBinding,
+  projectA2UISurface,
+  renderA2UISurfaceToHtml,
+  resolveA2UIBinding,
+  resolveA2UIPointer,
+} from "../../src/agent/a2ui";
+import { A2UISurfaceStore as AgentBarrelStore } from "../../src/agent/index";
+import { A2UISurfaceStore as RootStore, createA2UIActionPayload as rootCreateAction } from "../../src/index";
+
+describe("A2UI v1.0 processor and renderer", () => {
+  it("re-exports A2UI APIs from agent subpath and root @vertebra/client entrypoint", () => {
+    expect(AgentBarrelStore).toBe(A2UISurfaceStore);
+    expect(RootStore).toBe(A2UISurfaceStore);
+    expect(rootCreateAction).toBe(createA2UIActionPayload);
+  });
+
+  it("processes createSurface, updateComponents, updateDataModel (replace/merge), and deleteSurface", () => {
+    const store = new A2UISurfaceStore();
+
+    const created = store.processMessage({
+      version: A2UI_PROTOCOL_VERSION,
+      createSurface: {
+        surfaceId: "flight_search",
+        catalogId: A2UI_BASIC_CATALOG_ID,
+        sendDataModel: true,
+        components: [
+          { id: "root", component: "Card", title: { "@path": "/title" }, child: "summary" },
+          { id: "summary", component: "Text", text: { "@path": "/greeting" } },
+        ],
+        dataModel: {
+          title: "Flight Search",
+          greeting: "Where to?",
+          user: { name: "Ada", tier: "gold" },
+          flights: [{ code: "LH458", price: 450 }],
+        },
+      },
+    });
+    expect(created).toEqual({ ok: true, surfaceId: "flight_search" });
+
+    const s1 = store.getSurface("flight_search");
+    expect(s1?.revision).toBe(1);
+    expect(s1?.rootId).toBe("root");
+    expect(s1?.components.size).toBe(2);
+
+    // Incremental updateComponents
+    const updatedComps = store.processMessage({
+      version: "1.0",
+      updateComponents: {
+        surfaceId: "flight_search",
+        components: [
+          { id: "root", component: "Card", title: { "@path": "/title" }, children: ["summary", "cta"] },
+          { id: "cta", component: "Button", label: "Book" },
+        ],
+      },
+    });
+    expect(updatedComps.ok).toBe(true);
+    expect(store.getSurface("flight_search")?.components.size).toBe(3);
+
+    // Nested replace upsert
+    expect(
+      store.processMessage({
+        version: "1.0",
+        updateDataModel: {
+          surfaceId: "flight_search",
+          path: "/greeting",
+          value: "Updated greeting",
+        },
+      }).ok,
+    ).toBe(true);
+    expect(store.resolveBinding("flight_search", { "@path": "/greeting" })).toBe("Updated greeting");
+
+    // Nested deep merge preserving sibling fields
+    expect(
+      store.processMessage({
+        version: "1.0",
+        updateDataModel: {
+          surfaceId: "flight_search",
+          path: "/user",
+          op: "merge",
+          value: { tier: "platinum", seat: "12A" },
+        },
+      }).ok,
+    ).toBe(true);
+    expect(store.resolveBinding("flight_search", { "@path": "/user" })).toEqual({
+      name: "Ada",
+      tier: "platinum",
+      seat: "12A",
+    });
+
+    // Array element update and append
+    expect(
+      store.processMessage({
+        version: "1.0",
+        updateDataModel: {
+          surfaceId: "flight_search",
+          path: "/flights/0/price",
+          value: 425,
+        },
+      }).ok,
+    ).toBe(true);
+    expect(
+      store.processMessage({
+        version: "1.0",
+        updateDataModel: {
+          surfaceId: "flight_search",
+          path: "/flights/-",
+          value: { code: "UA901", price: 510 },
+        },
+      }).ok,
+    ).toBe(true);
+    expect(store.resolveBinding("flight_search", { "@path": "/flights/0/price" })).toBe(425);
+    expect(store.resolveBinding("flight_search", { "@path": "/flights/1/code" })).toBe("UA901");
+
+    // Key deletion via null value
+    expect(
+      store.processMessage({
+        version: "1.0",
+        updateDataModel: {
+          surfaceId: "flight_search",
+          path: "/user/seat",
+          value: null,
+        },
+      }).ok,
+    ).toBe(true);
+    expect(store.resolveBinding("flight_search", { "@path": "/user/seat" })).toBeUndefined();
+
+    // Root merge preserves existing keys AND handles literal "code" property safely
+    expect(
+      store.processMessage({
+        version: "1.0",
+        updateDataModel: {
+          surfaceId: "flight_search",
+          path: "/",
+          op: "merge",
+          value: { code: "OK-200", currency: "USD" },
+        },
+      }).ok,
+    ).toBe(true);
+    expect(store.resolveBinding("flight_search", { "@path": "/code" })).toBe("OK-200");
+    expect(store.resolveBinding("flight_search", { "@path": "/title" })).toBe("Flight Search");
+
+    // Root replace overwrites entire model
+    expect(
+      store.processMessage({
+        version: "1.0",
+        updateDataModel: {
+          surfaceId: "flight_search",
+          value: { code: "FRESH", reset: true },
+        },
+      }).ok,
+    ).toBe(true);
+    expect(store.getSurface("flight_search")?.dataModel).toEqual({ code: "FRESH", reset: true });
+
+    // deleteSurface removes surface cleanly
+    const deleted = store.processMessage({
+      version: "1.0",
+      deleteSurface: { surfaceId: "flight_search" },
+    });
+    expect(deleted).toEqual({ ok: true, surfaceId: "flight_search" });
+    expect(store.getSurface("flight_search")).toBeUndefined();
+    expect(store.listSurfaceIds()).toEqual([]);
+  });
+
+  it("rejects unknown catalog IDs with structured A2UIError without throwing and accepts caller-allowed catalogs", () => {
+    const errors: A2UIError[] = [];
+    const store = new A2UISurfaceStore({
+      allowedCatalogIds: ["https://acme.example/a2ui/custom/v1.json"],
+      onError: (err) => errors.push(err),
+    });
+
+    const rejected = store.processMessage({
+      version: "1.0",
+      createSurface: {
+        surfaceId: "untrusted",
+        catalogId: "https://evil.example/unapproved-catalog.json",
+      },
+    });
+    expect(rejected.ok).toBe(false);
+    expect(rejected.error).toMatchObject({
+      code: "UNKNOWN_CATALOG",
+      surfaceId: "untrusted",
+      catalogId: "https://evil.example/unapproved-catalog.json",
+    });
+    expect(store.getSurface("untrusted")).toBeUndefined();
+    expect(store.getLastError()?.code).toBe("UNKNOWN_CATALOG");
+    expect(errors).toHaveLength(1);
+
+    // Allowed custom catalog succeeds
+    const accepted = store.processMessage({
+      version: "1.0",
+      createSurface: {
+        surfaceId: "custom_surface",
+        catalogId: "https://acme.example/a2ui/custom/v1.json",
+        components: [{ id: "root", component: "AcmeChart" }],
+      },
+    });
+    expect(accepted.ok).toBe(true);
+    expect(store.getSurface("custom_surface")?.catalogId).toBe("https://acme.example/a2ui/custom/v1.json");
+
+    // Component-level unknown @catalogId rejected atomically
+    const badMixin = store.processMessage({
+      version: "1.0",
+      updateComponents: {
+        surfaceId: "custom_surface",
+        components: [
+          { id: "ok_child", component: "Text", text: "ok" },
+          { id: "bad_child", component: "Widget", "@catalogId": "https://unknown.example/v1.json" },
+        ],
+      },
+    });
+    expect(badMixin.ok).toBe(false);
+    expect(badMixin.error?.code).toBe("UNKNOWN_CATALOG");
+    expect(badMixin.error?.componentId).toBe("bad_child");
+    expect(store.getSurface("custom_surface")?.components.has("ok_child")).toBe(false);
+  });
+
+  it("evaluates RFC 6901 JSON Pointer @path bindings for nested, array, escaped, missing, and literal values", () => {
+    const model = {
+      outbound: {
+        flight: { code: "LH458", price: 450 },
+      },
+      items: [{ title: "Alpha" }, { title: "Beta" }],
+      "a/b": { "c~d": "escaped-hit" },
+    };
+
+    expect(isA2UIPathBinding({ "@path": "/outbound/flight/code" })).toBe(true);
+    expect(isA2UIPathBinding({ path: "/outbound/flight/code" })).toBe(false);
+
+    expect(resolveA2UIBinding({ "@path": "/outbound/flight/price" }, model)).toBe(450);
+    expect(resolveA2UIBinding({ "@path": "/items/1/title" }, model)).toBe("Beta");
+    expect(resolveA2UIBinding({ "@path": "/a~1b/c~0d" }, model)).toBe("escaped-hit");
+    expect(resolveA2UIBinding({ "@path": "" }, model)).toBe(model);
+    expect(resolveA2UIBinding({ "@path": "/" }, model)).toBe(model);
+
+    // Missing / out-of-bounds / malformed / prototype paths safely return undefined or fallback
+    expect(resolveA2UIBinding({ "@path": "/missing/branch" }, model)).toBeUndefined();
+    expect(resolveA2UIBinding({ "@path": "/missing/branch" }, model, "fallback")).toBe("fallback");
+    expect(resolveA2UIBinding({ "@path": "/items/99/title" }, model)).toBeUndefined();
+    expect(resolveA2UIBinding({ "@path": "relative/without/slash" }, model)).toBeUndefined();
+    expect(resolveA2UIPointer("/__proto__/toString", model)).toBeUndefined();
+    expect(resolveA2UIPointer("/constructor/prototype", model)).toBeUndefined();
+
+    // Literal objects containing `"path"` (no `@`) are preserved unchanged
+    expect(resolveA2UIBinding({ path: "/outbound/flight/code" }, model)).toEqual({ path: "/outbound/flight/code" });
+
+    // Recursive nested binding resolution
+    expect(
+      resolveA2UIBinding(
+        {
+          selectedCode: { "@path": "/outbound/flight/code" },
+          labels: [{ "@path": "/items/0/title" }, "Static"],
+        },
+        model,
+      ),
+    ).toEqual({
+      selectedCode: "LH458",
+      labels: ["Alpha", "Static"],
+    });
+  });
+
+  it("escapes HTML text cleanly and renders XSS-safe markup and structured render trees", () => {
+    expect(escapeA2UIText(`<script>alert("x" & 'y')</script>`)).toBe(
+      "&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;",
+    );
+    expect(escapeA2UIText(null)).toBe("");
+    expect(escapeA2UIText(42)).toBe("42");
+
+    const store = new A2UISurfaceStore();
+    store.processMessage({
+      version: "1.0",
+      createSurface: {
+        surfaceId: "xss_demo",
+        components: [
+          {
+            id: "root",
+            component: "Card",
+            title: { "@path": "/heading" },
+            children: { explicitList: ["body", "metric", "img", "btn"] },
+          },
+          { id: "body", component: "Text", text: { "@path": "/bio" } },
+          { id: "metric", component: "Metric", label: "Score", value: { "@path": "/score" } },
+          { id: "img", component: "Image", url: "javascript:alert(1)", alt: "Unsafe <img />" },
+          { id: "btn", component: "Button", label: { "@path": "/missingLabel" } },
+        ],
+        dataModel: {
+          heading: `Welcome <img src=x onerror=alert(1)>`,
+          bio: `Hello "world" & <script>evil()</script>`,
+          score: 98,
+        },
+      },
+    });
+
+    const surface = store.getSurface("xss_demo");
+    expect(surface).toBeDefined();
+    if (!surface) {
+      throw new Error("Expected surface");
+    }
+
+    const tree = projectA2UISurface(surface);
+    expect(tree?.component).toBe("Card");
+    expect(tree?.children.map((c) => c.id)).toEqual(["body", "metric", "img", "btn"]);
+    expect(tree?.children[1]?.props.value).toBe(98);
+
+    const html = renderA2UISurfaceToHtml(surface);
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain("javascript:");
+    expect(html).toContain("&lt;script&gt;evil()&lt;/script&gt;");
+    expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    expect(html).toContain("<strong>98</strong>");
+  });
+
+  it("handles cyclic component graphs safely without infinite recursion", () => {
+    const store = new A2UISurfaceStore();
+    store.processMessage({
+      version: "1.0",
+      createSurface: {
+        surfaceId: "cycle",
+        components: [
+          { id: "root", component: "Column", children: ["child_a"] },
+          { id: "child_a", component: "Column", children: ["root"] },
+        ],
+      },
+    });
+    const surface = store.getSurface("cycle");
+    expect(surface).toBeDefined();
+    if (!surface) {
+      throw new Error("Expected cycle surface");
+    }
+    const tree = projectA2UISurface(surface);
+    expect(tree?.id).toBe("root");
+    expect(tree?.children).toHaveLength(1);
+    expect(tree?.children[0]?.children).toEqual([]);
+  });
+
+  it("notifies subscribed listeners on every mutation and stops after unsubscribe", () => {
+    const store = new A2UISurfaceStore();
+    const events: A2UISurfaceStoreEvent[] = [];
+    const unsubscribe = store.subscribe((_surfaces, event) => {
+      events.push(event);
+    });
+    const secondListener = vi.fn();
+    const unsubSecond = store.subscribe(secondListener);
+
+    const batch: A2UIMessage[] = [
+      { version: "1.0", createSurface: { surfaceId: "s1", dataModel: { count: 1 } } },
+      { version: "1.0", updateDataModel: { surfaceId: "s1", path: "/count", value: 2 } },
+    ];
+    store.processMessages(batch);
+    expect(events.map((e) => e.type)).toEqual(["createSurface", "updateDataModel"]);
+    expect(secondListener).toHaveBeenCalledTimes(2);
+
+    unsubscribe();
+    store.processMessage({ version: "1.0", deleteSurface: { surfaceId: "s1" } });
+    expect(events).toHaveLength(2);
+    expect(secondListener).toHaveBeenCalledTimes(3);
+    unsubSecond();
+  });
+
+  it("rejects prototype-polluting and invalid paths in updateDataModel with structured INVALID_PATH errors", () => {
+    const store = new A2UISurfaceStore();
+    store.processMessage({ version: "1.0", createSurface: { surfaceId: "s1", dataModel: { ok: true } } });
+
+    const badProto = store.processMessage({
+      version: "1.0",
+      updateDataModel: { surfaceId: "s1", path: "/__proto__/polluted", value: true },
+    });
+    expect(badProto.ok).toBe(false);
+    expect(badProto.error?.code).toBe("INVALID_PATH");
+
+    const badRelative = store.processMessage({
+      version: "1.0",
+      updateDataModel: { surfaceId: "s1", path: "no/leading/slash", value: 1 },
+    });
+    expect(badRelative.ok).toBe(false);
+    expect(badRelative.error?.code).toBe("INVALID_PATH");
+  });
+
+  it("synthesizes A2UI v1.0 action payloads with resolved @path context bindings", () => {
+    const payload = createA2UIActionPayload({
+      surfaceId: "flight_search",
+      sourceComponentId: "btn_select_lh458",
+      name: "select_flight",
+      timestamp: "2026-12-10T16:00:00.000Z",
+      userMessage: "Selected flight LH458",
+      dataModel: {
+        selected: { id: "LH458", price: 450, refundable: false },
+      },
+      context: {
+        flightId: { "@path": "/selected/id" },
+        price: { "@path": "/selected/price" },
+        refundable: { "@path": "/selected/refundable" },
+        missingField: { "@path": "/does/not/exist" },
+        quantity: 2,
+      },
+      metadata: { source: "web" },
+    });
+
+    expect(payload).toEqual({
+      version: "1.0",
+      action: {
+        name: "select_flight",
+        surfaceId: "flight_search",
+        sourceComponentId: "btn_select_lh458",
+        timestamp: "2026-12-10T16:00:00.000Z",
+        userMessage: "Selected flight LH458",
+        context: {
+          flightId: "LH458",
+          price: 450,
+          refundable: false,
+          quantity: 2,
+        },
+        metadata: { source: "web" },
+      },
+    });
+  });
+
+  it("handles unknown surfaces, malformed messages, and Table/Form/TextField/Image HTML rendering cleanly", () => {
+    const store = new A2UISurfaceStore();
+    expect(store.processMessage(null)).toMatchObject({ ok: false, error: { code: "INVALID_MESSAGE" } });
+    expect(store.processMessage({})).toMatchObject({ ok: false, error: { code: "INVALID_MESSAGE" } });
+    expect(
+      store.processMessage({
+        updateComponents: { surfaceId: "missing", components: [{ id: "root", component: "Text", text: "x" }] },
+      }),
+    ).toMatchObject({ ok: false, error: { code: "UNKNOWN_SURFACE", surfaceId: "missing" } });
+    expect(
+      store.processMessage({
+        updateDataModel: { surfaceId: "missing", path: "/a", value: 1 },
+      }),
+    ).toMatchObject({ ok: false, error: { code: "UNKNOWN_SURFACE", surfaceId: "missing" } });
+
+    store.processMessage({
+      version: "1.0",
+      createSurface: {
+        surfaceId: "report",
+        components: [
+          { id: "root", component: "Form", children: ["tbl", "field", "pic", "sep"] },
+          {
+            id: "tbl",
+            component: "Table",
+            columns: ["Flight", "Price"],
+            rows: [{ Flight: "LH458", Price: { "@path": "/price" } }, ["<b>UA901</b>", "$510"]],
+          },
+          { id: "field", component: "TextField", label: "Notes", value: { "@path": "/note" } },
+          { id: "pic", component: "Image", url: "https://cdn.example.com/logo.png", alt: "Logo" },
+          { id: "sep", component: "Divider" },
+        ],
+        dataModel: { price: "$450", note: `A"B` },
+      },
+    });
+
+    const surface = store.getSurface("report");
+    expect(surface).toBeDefined();
+    if (!surface) {
+      throw new Error("Expected report surface");
+    }
+    const html = renderA2UISurfaceToHtml(surface);
+    expect(html).toContain("<th>Flight</th><th>Price</th>");
+    expect(html).toContain("<td>LH458</td><td>$450</td>");
+    expect(html).toContain("&lt;b&gt;UA901&lt;/b&gt;");
+    expect(html).toContain(`value="A&quot;B"`);
+    expect(html).toContain(`src="https://cdn.example.com/logo.png"`);
+    expect(html).toContain("<hr ");
+  });
+});

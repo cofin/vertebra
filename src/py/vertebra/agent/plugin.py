@@ -25,6 +25,7 @@ from vertebra.agent.mcp.controllers import PromptController, SkillController
 from vertebra.agent.mcp.models import MCPConfig, PromptEntry, ResourceEntry, ResourceTemplateEntry
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.mcp.routes import MCPBindingsConfig, MCPHttpHandler
+from vertebra.agent.mcp.server import MCPServer
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.skills import MCPSkillsConfig, SkillCatalog
 from vertebra.agent.runtime import AgentRuntime
@@ -66,8 +67,8 @@ __all__ = [
 class AgentPluginConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Configuration options for mounting the agentic harness."""
 
-    mcp: MCPConfig | None = msgspec.field(default_factory=MCPConfig)
-    """Model Context Protocol server configuration, or `None` to disable MCP endpoints."""
+    mcp: MCPConfig | MCPServer | None = msgspec.field(default_factory=MCPConfig)
+    """Model Context Protocol server configuration, pre-built ``MCPServer``, or ``None`` to disable MCP."""
     mcp_bindings: MCPBindingsConfig | None = None
     """Optional public MCP Server Card and transport authorization."""
     a2a: A2AConfig | None = None
@@ -119,30 +120,49 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         self.observability = self.config.observability or AgentTelemetryRecorder()
         recorder = getattr(self.observability, "recorder", self.observability)
         self.runtime = self.config.runtime or AgentRuntime(telemetry=recorder)
-        infer_annotations = self.config.mcp.infer_http_method_annotations if self.config.mcp is not None else True
-        self.mcp_registry = ToolRegistry(
-            confirmation_gate=self.runtime.confirmation_gate,
-            infer_http_method_annotations=infer_annotations,
-        )
-        for item in tools:
-            self._inspect_item(item)
-        self.skill_catalog = SkillCatalog.coerce(self.config.skills, telemetry=recorder)
-        self.mcp_service = (
-            MCPCore(
-                registry=self.mcp_registry,
-                config=self.config.mcp,
-                telemetry=recorder,
-                confirmation_gate=self.runtime.confirmation_gate,
-                skill_catalog=self.skill_catalog,
+        raw_mcp = self.config.mcp
+        if isinstance(raw_mcp, MCPServer):
+            self.mcp_server: MCPServer | None = raw_mcp
+            self.mcp_registry = raw_mcp.registry
+            for item in tools:
+                self._inspect_item(item)
+            self.skill_catalog = (
+                SkillCatalog.coerce(self.config.skills, telemetry=recorder) or raw_mcp.core.skill_catalog
             )
-            if self.config.mcp is not None
-            else None
-        )
-        self.mcp_http_handler = (
-            MCPHttpHandler(self.mcp_service, bindings=self.config.mcp_bindings)
-            if self.mcp_service is not None
-            else None
-        )
+            self.mcp_service: MCPCore | None = raw_mcp.core
+            self.mcp_http_handler: MCPHttpHandler | None = (
+                MCPHttpHandler(raw_mcp.core, bindings=self.config.mcp_bindings)
+                if self.config.mcp_bindings is not None
+                else raw_mcp.http_handler
+            )
+        else:
+            self.mcp_server = None
+            mcp_cfg = raw_mcp
+            infer_annotations = mcp_cfg.infer_http_method_annotations if mcp_cfg is not None else True
+            self.mcp_registry = ToolRegistry(
+                confirmation_gate=self.runtime.confirmation_gate,
+                infer_http_method_annotations=infer_annotations,
+            )
+            for item in tools:
+                self._inspect_item(item)
+            self.skill_catalog = SkillCatalog.coerce(self.config.skills, telemetry=recorder)
+            self.mcp_service = (
+                MCPCore(
+                    registry=self.mcp_registry,
+                    config=mcp_cfg,
+                    telemetry=recorder,
+                    confirmation_gate=self.runtime.confirmation_gate,
+                    skill_catalog=self.skill_catalog,
+                )
+                if mcp_cfg is not None
+                else None
+            )
+            self.mcp_http_handler = (
+                MCPHttpHandler(self.mcp_service, bindings=self.config.mcp_bindings)
+                if self.mcp_service is not None
+                else None
+            )
+        self._mcp_shutdown_apps: list[Vertebra] = []
         self.a2a_service = (
             A2AService(
                 config=self.config.a2a,
@@ -200,6 +220,15 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         """Mount native MCP and A2A protocol handlers and discovery documents onto ``app``."""
         if self.mcp_service is not None:
             self.mcp_service.bind_di(app.dependency_registry, app.dependency_context)
+            if not any(mounted is app for mounted in self._mcp_shutdown_apps):
+                self._mcp_shutdown_apps.append(app)
+                if self.mcp_server is not None and self.mcp_server.has_lifespan:
+                    if self.mcp_server.startup not in app._startup_hooks:
+                        app.on_startup(self.mcp_server.startup)
+                    if self.mcp_server.shutdown not in app._shutdown_hooks:
+                        app.on_shutdown(self.mcp_server.shutdown)
+                elif self.mcp_service.aclose not in app._shutdown_hooks:
+                    app.on_shutdown(self.mcp_service.aclose)
         if self.mcp_http_handler is not None:
             self.mcp_http_handler.mount(app, identity_source=self.config.identity_source)
 
@@ -264,6 +293,8 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             )
             app_config.state["mcp_registry"] = self.mcp_registry
             app_config.state["mcp_service"] = self.mcp_service
+            if self.mcp_server is not None:
+                app_config.state["mcp_server"] = self.mcp_server
             app_config.state["skill_catalog"] = self.skill_catalog
             app_config.state["a2a_service"] = self.a2a_service
             app_config.state["acp_service"] = self.acp_service
@@ -300,6 +331,11 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                     MCPCore,
                     Provider.value(self.mcp_service, key=MCPCore, scope="app"),
                 )
+            if self.mcp_server is not None:
+                app_config.dependencies.setdefault(
+                    MCPServer,
+                    Provider.value(self.mcp_server, key=MCPServer, scope="app"),
+                )
             if self.a2a_service is not None:
                 app_config.dependencies.setdefault(
                     A2AService,
@@ -315,6 +351,14 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             app_config.route_handlers.extend(self._native_chat_routes())
             app_config.on_app_ready.append(self._mount_native_protocols)
 
+            if self.mcp_service is not None:
+                if self.mcp_server is not None and self.mcp_server.has_lifespan:
+                    if self.mcp_server.startup not in app_config.on_startup:
+                        app_config.on_startup.append(self.mcp_server.startup)
+                    if self.mcp_server.shutdown not in app_config.on_shutdown:
+                        app_config.on_shutdown.append(self.mcp_server.shutdown)
+                elif self.mcp_service.aclose not in app_config.on_shutdown:
+                    app_config.on_shutdown.append(self.mcp_service.aclose)
             if self.a2a_service is not None:
                 if self.a2a_http_handler is None:
                     self.a2a_http_handler = self._build_a2a_handler(self.a2a_service)
@@ -335,6 +379,8 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             )
             app_config.state["mcp_registry"] = self.mcp_registry
             app_config.state["mcp_service"] = self.mcp_service
+            if self.mcp_server is not None:
+                app_config.state["mcp_server"] = self.mcp_server
             app_config.state["skill_catalog"] = self.skill_catalog
             app_config.state["a2a_service"] = self.a2a_service
             app_config.state["acp_service"] = self.acp_service
@@ -369,6 +415,17 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             if self.mcp_service is not None:
                 self.mcp_service.validate()
             self._mount_litestar_routes(handlers, app_config=app_config)
+
+        if self.mcp_service is not None:
+            startup = getattr(app_config, "on_startup", None)
+            shutdown = getattr(app_config, "on_shutdown", None)
+            if self.mcp_server is not None and self.mcp_server.has_lifespan:
+                if isinstance(startup, list) and self.mcp_server.startup not in startup:
+                    startup.append(self.mcp_server.startup)
+                if isinstance(shutdown, list) and self.mcp_server.shutdown not in shutdown:
+                    shutdown.append(self.mcp_server.shutdown)
+            elif isinstance(shutdown, list) and self.mcp_service.aclose not in shutdown:
+                shutdown.append(self.mcp_service.aclose)
 
         return app_config
 
